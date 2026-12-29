@@ -6,7 +6,12 @@ mod settings;
 use crate::core::Core;
 use crate::state::*;
 pub use devices::Level;
-pub use envs::{LinkedMac, MacSnapshot, MacState, PairError, display_mac_name as envs_display_name};
+#[cfg(test)]
+pub(crate) use envs::DesktopActionError;
+#[cfg(test)]
+pub(crate) use envs::tests::{add_mac_for_test as envs_add_mac_for_test, set_status_for_test as envs_set_status_for_test};
+
+pub use envs::{DesktopAction, DesktopActionKind, DesktopActionResult, LinkedMac, MacSnapshot, MacState, PairError, display_mac_name as envs_display_name};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -166,6 +171,11 @@ impl Remote {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn load_for_test(core: &Core) -> Remote {
+        Self::load(core)
+    }
+
     pub fn reach(&self) -> Reach {
         self.reach.lock().unwrap().clone()
     }
@@ -193,6 +203,13 @@ impl Remote {
     fn repeated(&self, scope: &str, body: &Value) -> bool {
         let key = body["id"].as_str().filter(|k| !k.is_empty() && k.len() <= 64);
         key.is_some_and(|key| !self.first_time(format!("{scope} {key}")))
+    }
+
+    fn forget(&self, scope: &str, body: &Value) {
+        if let Some(key) = body["id"].as_str() {
+            let sent = format!("{scope} {key}");
+            self.sent.lock().unwrap().retain(|k| *k != sent);
+        }
     }
 
     fn set_reach(&self, reach: Reach) -> bool {
@@ -3162,7 +3179,10 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             }
             mark_uploads_sent(remote, body);
             if steer && images.is_empty() && !(busy && !provider.supports_steer()) {
-                core.steer(id, &text).map_err(|_| 409u16)?;
+                core.steer(id, &text).map_err(|_| {
+                    remote.forget(id, body);
+                    409u16
+                })?;
             } else {
                 core.send_with(id, &text, images);
             }

@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 const MACS_FILE: &str = "env-macs";
@@ -76,7 +76,171 @@ pub enum PairError {
     Save(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DesktopAction {
+    SendMessage { thread_id: String, text: String, id: String, steer: bool },
+    Stop { thread_id: String },
+    AnswerApproval { thread_id: String, item_id: String, allow: Option<bool>, answers: Option<Vec<Vec<String>>> },
+    NewThread { project_id: String, provider: String, model: String, effort: Option<String>, text: String, id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DesktopActionKind {
+    SendMessage,
+    Stop,
+    AnswerApproval { item_id: String },
+    NewThread { project_id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopActionError {
+    pub status: u16,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopActionResult {
+    pub mac_id: String,
+    pub thread_id: Option<String>,
+    pub msg_id: Option<String>,
+    pub kind: DesktopActionKind,
+    pub outcome: Result<Option<String>, DesktopActionError>,
+}
+
+fn desktop_action_meta(action: &DesktopAction) -> (Option<String>, Option<String>, DesktopActionKind, ForwardSpec, Vec<u8>) {
+    let err_spec = |target_path: &str, needs: Level| ForwardSpec {
+        kind: ForwardKind::Env,
+        needs,
+        target_path: target_path.into(),
+        log_path: "",
+    };
+    match action {
+        DesktopAction::SendMessage { thread_id, text, id, steer } => {
+            let mode = if *steer { "steer" } else { "queue" };
+            let body = json!({"text": text, "id": id, "mode": mode}).to_string().into_bytes();
+            let spec = forward_spec("POST", &["threads", thread_id, "messages"]).unwrap_or_else(|| err_spec("", Level::Send));
+            (Some(thread_id.clone()), Some(id.clone()), DesktopActionKind::SendMessage, spec, body)
+        }
+        DesktopAction::Stop { thread_id } => {
+            let spec = forward_spec("POST", &["threads", thread_id, "stop"]).unwrap_or_else(|| err_spec("", Level::Send));
+            (Some(thread_id.clone()), None, DesktopActionKind::Stop, spec, b"{}".to_vec())
+        }
+        DesktopAction::AnswerApproval { thread_id, item_id, allow, answers } => {
+            let mut obj = serde_json::Map::new();
+            if let Some(a) = allow {
+                obj.insert("allow".into(), json!(a));
+            }
+            if let Some(ans) = answers {
+                obj.insert("answers".into(), json!(ans));
+            }
+            let body = Value::Object(obj).to_string().into_bytes();
+            let spec = forward_spec("POST", &["threads", thread_id, "approvals", item_id]).unwrap_or_else(|| err_spec("", Level::Approve));
+            (Some(thread_id.clone()), None, DesktopActionKind::AnswerApproval { item_id: item_id.clone() }, spec, body)
+        }
+        DesktopAction::NewThread { project_id, provider, model, effort, text, id } => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("provider".into(), json!(provider));
+            obj.insert("model".into(), json!(model));
+            if let Some(e) = effort.as_deref().filter(|e| !e.is_empty()) {
+                obj.insert("effort".into(), json!(e));
+            }
+            obj.insert("text".into(), json!(text));
+            obj.insert("id".into(), json!(id));
+            let body = Value::Object(obj).to_string().into_bytes();
+            let spec = forward_spec("POST", &["projects", project_id, "threads"]).unwrap_or_else(|| err_spec("", Level::Send));
+            (None, Some(id.clone()), DesktopActionKind::NewThread { project_id: project_id.clone() }, spec, body)
+        }
+    }
+}
+
+fn interpret_desktop_reply(
+    mac_name: &str,
+    mac_key: &str,
+    kind: &DesktopActionKind,
+    status: u16,
+    text: &str,
+) -> Result<Option<String>, DesktopActionError> {
+    if text.contains(mac_key) {
+        return Err(DesktopActionError { status: 502, message: "Refused unsafe response from the other Mac.".into() });
+    }
+    if status == 200 || status == 202 {
+        if matches!(kind, DesktopActionKind::NewThread { .. }) {
+            let parsed: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+            let tid = parsed["thread"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| valid_seg(s) && !echoes(s, mac_key))
+                .map(str::to_string);
+            return Ok(tid);
+        }
+        return Ok(None);
+    }
+    let parsed_err = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(|s| clean_text(s, 200, "")))
+        .filter(|s| !s.is_empty() && !echoes(s, mac_key));
+    let message = match status {
+        401 => format!("Removed on {mac_name}. Remove it in Settings → Environments and pair again."),
+        403 => format!("{mac_name} does not allow this from here. Change it on {mac_name} in Settings → Environments."),
+        404 => match kind {
+            DesktopActionKind::AnswerApproval { .. } => format!("That request is no longer on {mac_name}."),
+            DesktopActionKind::NewThread { .. } => format!("That project is no longer open on {mac_name}."),
+            _ => format!("That thread is no longer open on {mac_name}."),
+        },
+        409 => match kind {
+            DesktopActionKind::AnswerApproval { .. } => format!("That request changed or was already answered on {mac_name}."),
+            DesktopActionKind::SendMessage => parsed_err.unwrap_or_else(|| format!("That message could not be sent to {mac_name} right now.")),
+            DesktopActionKind::NewThread { .. } => parsed_err.unwrap_or_else(|| format!("That provider is turned off on {mac_name}.")),
+            DesktopActionKind::Stop => parsed_err.unwrap_or_else(|| format!("Could not stop that thread on {mac_name}.")),
+        },
+        400 => parsed_err.unwrap_or_else(|| "That request was rejected by the other Mac.".into()),
+        _ => parsed_err.unwrap_or_else(|| format!("Could not reach {mac_name} (HTTP {status}).")),
+    };
+    Err(DesktopActionError { status, message })
+}
+
+fn desktop_action_over_stream(
+    stream: TcpStream,
+    mac: &LinkedMac,
+    spec: &ForwardSpec,
+    body: Option<&str>,
+    kind: &DesktopActionKind,
+    deadline: Instant,
+) -> Result<(u16, Result<Option<String>, DesktopActionError>), String> {
+    let (status, text) = exchange_http_bounded(
+        stream,
+        "POST",
+        &spec.target_path,
+        &mac.host,
+        Some(&mac.key),
+        body,
+        HttpOpts { relayed: None, max_bytes: MAX_FORWARD_REPLY_BYTES, deadline },
+    )?;
+    let outcome = interpret_desktop_reply(&mac.name, &mac.key, kind, status, &text);
+    Ok((status, outcome))
+}
+
+struct OwnedInFlightGuard {
+    core: Arc<Core>,
+    mac_id: String,
+}
+
+impl Drop for OwnedInFlightGuard {
+    fn drop(&mut self) {
+        if let Some(remote) = self.core.remote.get() {
+            let mut envs = remote.envs.lock().unwrap();
+            envs.in_flight_total = envs.in_flight_total.saturating_sub(1);
+            if let Some(count) = envs.in_flight.get_mut(&self.mac_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    envs.in_flight.remove(&self.mac_id);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MacSnapshot {
     pub mac: LinkedMac,
     pub state: MacState,
@@ -1188,6 +1352,113 @@ impl Remote {
         });
     }
 
+    pub fn desktop_send_action(&self, core: &Arc<Core>, mac_id: &str, action: DesktopAction) -> mpsc::Receiver<DesktopActionResult> {
+        let (tx, rx) = mpsc::channel();
+        let (thread_id, msg_id, kind, spec, raw_body) = desktop_action_meta(&action);
+        let fail = |status: u16, message: String| {
+            let _ = tx.send(DesktopActionResult {
+                mac_id: mac_id.to_string(),
+                thread_id: thread_id.clone(),
+                msg_id: msg_id.clone(),
+                kind: kind.clone(),
+                outcome: Err(DesktopActionError { status, message }),
+            });
+        };
+        if !valid_seg(mac_id) || spec.log_path.is_empty() {
+            fail(400, "Invalid request.".into());
+            return rx;
+        }
+        let body = match sanitize_forward_body(&spec, &raw_body) {
+            Ok(b) => b,
+            Err(_) => {
+                fail(400, "That request is not allowed.".into());
+                return rx;
+            }
+        };
+        let (mac, endpoint) = {
+            let mut envs = self.envs.lock().unwrap();
+            let Some(mac) = envs.list.iter().find(|m| m.id == mac_id).cloned() else {
+                fail(404, "That Mac is no longer linked.".into());
+                return rx;
+            };
+            if envs.revoked.contains(mac_id) {
+                fail(401, format!("Removed on {}. Remove it in Settings → Environments and pair again.", mac.name));
+                return rx;
+            }
+            if mac.level < spec.needs {
+                fail(
+                    403,
+                    format!(
+                        "{} allows {}. Change it on {} in Settings → Environments.",
+                        mac.name,
+                        mac.level.label(),
+                        mac.name
+                    ),
+                );
+                return rx;
+            }
+            let mac_count = envs.in_flight.get(mac_id).copied().unwrap_or(0);
+            if mac_count >= MAX_IN_FLIGHT_PER_MAC || envs.in_flight_total >= MAX_IN_FLIGHT_TOTAL {
+                fail(503, format!("{} is busy or slow to respond. Try again.", mac.name));
+                return rx;
+            }
+            let Some(endpoint) = envs.dial.clone() else {
+                fail(502, "Tailscale is off.".into());
+                return rx;
+            };
+            envs.in_flight_total += 1;
+            *envs.in_flight.entry(mac.id.clone()).or_insert(0) += 1;
+            (mac, endpoint)
+        };
+        let core = core.clone();
+        std::thread::spawn(move || {
+            let _guard = OwnedInFlightGuard { core: core.clone(), mac_id: mac.id.clone() };
+            let started = Instant::now();
+            let deadline = started + FORWARD_TIMEOUT;
+            let raw = open_peer_deadline(&endpoint, &mac.host, deadline).and_then(|stream| {
+                desktop_action_over_stream(stream, &mac, &spec, body.as_deref(), &kind, deadline)
+            });
+            let latency = started.elapsed().as_millis() as u64;
+            let now = unix_now();
+            let mut recheck = false;
+            let outcome = if let Some(remote) = core.remote.get() {
+                let mut envs = remote.envs.lock().unwrap();
+                // The person is told what happened to their request, but a pairing that ended keeps nothing.
+                let paired = envs.still_paired(&mac);
+                match raw {
+                    Ok((status, outcome)) => {
+                        if !paired {
+                        } else if status == 401 {
+                            envs.revoke(&mac.id);
+                        } else if (status == 200 || status == 202) && outcome.is_ok() {
+                            envs.statuses.insert(mac.id.clone(), MacState::Online);
+                            envs.caches.entry(mac.id.clone()).or_default().latency_ms = Some(latency);
+                            if let Some(m) = envs.list.iter_mut().find(|m| m.id == mac.id) {
+                                m.seen = now;
+                            }
+                        } else if status == 403 {
+                            envs.checked = None;
+                            recheck = true;
+                        }
+                        outcome
+                    }
+                    Err(why) => {
+                        envs.set_offline(&mac, &why);
+                        Err(DesktopActionError { status: if why.contains("Timed out") { 504 } else { 502 }, message: why })
+                    }
+                }
+            } else {
+                Err(DesktopActionError { status: 502, message: "Remote access is unavailable.".into() })
+            };
+            if recheck && let Some(remote) = core.remote.get() {
+                remote.recheck_mac_statuses(&core);
+            }
+            let _ = tx.send(DesktopActionResult { mac_id: mac.id, thread_id, msg_id, kind, outcome });
+            core.update(|_| {});
+        });
+        rx
+    }
+
     pub fn peers_snapshot(&self) -> (Vec<PeerInfo>, bool, Option<String>) {
         let envs = self.envs.lock().unwrap();
         (envs.peers.clone(), envs.peers_loading, envs.peers_error.clone())
@@ -1258,8 +1529,8 @@ impl Remote {
         self.check_macs(core, true);
     }
 
-    /// Asks again while a phone is looking, so a level changed on the other Mac arrives without a manual refresh.
-    pub(super) fn recheck_mac_statuses(&self, core: &Arc<Core>) {
+    /// Asks again while a phone or desktop is looking, so a level changed on the other Mac arrives without a manual refresh.
+    pub fn recheck_mac_statuses(&self, core: &Arc<Core>) {
         if self.envs.lock().unwrap().checked.is_none_or(|at| at.elapsed() >= RECHECK_AFTER) {
             self.check_macs(core, false);
         }
@@ -1602,7 +1873,7 @@ pub(super) mod tests {
         &mac.key
     }
 
-    pub(in crate::remote) fn add_mac_for_test(remote: &Remote, core: &Core, host: &str, name: &str, level: Level, key: &str) -> String {
+    pub(crate) fn add_mac_for_test(remote: &Remote, core: &Core, host: &str, name: &str, level: Level, key: &str) -> String {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let mac = LinkedMac {
             id: id.clone(),
@@ -1765,5 +2036,152 @@ pub(super) mod tests {
         let (_, at, cached) = remote.cached_listing(&mac_id).unwrap();
         assert_eq!(at, 100);
         assert_eq!(cached["threads"][0]["title"], "Rotate logs");
+    }
+
+    #[test]
+    fn desktop_actions_enforce_levels_before_connecting() {
+        let dir = TestDir::new();
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let remote = Remote::load(&core);
+        let look_id = add_mac_for_test(&remote, &core, "leo-look", "Look Mac", Level::Look, "k1");
+        let send_id = add_mac_for_test(&remote, &core, "leo-send", "Send Mac", Level::Send, "k2");
+        let approve_id = add_mac_for_test(&remote, &core, "leo-appr", "Approve Mac", Level::Approve, "k3");
+
+        let send_msg = DesktopAction::SendMessage { thread_id: "t1".into(), text: "hi".into(), id: "m1".into(), steer: false };
+        let stop = DesktopAction::Stop { thread_id: "t1".into() };
+        let approve = DesktopAction::AnswerApproval { thread_id: "t1".into(), item_id: "a1".into(), allow: Some(true), answers: None };
+        let new_thread = DesktopAction::NewThread {
+            project_id: "p1".into(),
+            provider: "claude".into(),
+            model: "default".into(),
+            effort: None,
+            text: "hi".into(),
+            id: "n1".into(),
+        };
+
+        for act in [&send_msg, &stop, &approve, &new_thread] {
+            let res = remote.desktop_send_action(&core, &look_id, act.clone()).recv().unwrap();
+            let err = res.outcome.unwrap_err();
+            assert_eq!(err.status, 403);
+            assert!(err.message.contains("Look only") && err.message.contains("Settings → Environments"), "{}", err.message);
+        }
+
+        let err = remote.desktop_send_action(&core, &send_id, approve.clone()).recv().unwrap().outcome.unwrap_err();
+        assert_eq!(err.status, 403);
+        assert!(err.message.contains("Send work") && err.message.contains("Settings → Environments"), "{}", err.message);
+
+        for act in [send_msg, stop, approve, new_thread] {
+            let err = remote.desktop_send_action(&core, &approve_id, act).recv().unwrap().outcome.unwrap_err();
+            assert_eq!(err.status, 502, "Approve level passes gate and reaches dial check");
+        }
+    }
+
+    #[test]
+    fn desktop_action_http_uses_existing_routes_without_relayed_header() {
+        let roundtrip = |action: DesktopAction, resp_status: &str, resp_body: &str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let status_line = resp_status.to_string();
+            let body = resp_body.to_string();
+            let server = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let resp = format!("HTTP/1.1 {status_line}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes());
+                req
+            });
+            let (_, _, kind, spec, raw_body) = desktop_action_meta(&action);
+            let sanitized = sanitize_forward_body(&spec, &raw_body).unwrap();
+            let mac = LinkedMac {
+                id: "m1".into(),
+                name: "Mac Studio".into(),
+                host: "leo-studio".into(),
+                level: Level::Approve,
+                version: env!("CARGO_PKG_VERSION").into(),
+                seen: 0,
+                key: "secret-key-0123456789abcdef".into(),
+            };
+            let stream = TcpStream::connect(addr).unwrap();
+            let (code, outcome) = desktop_action_over_stream(
+                stream,
+                &mac,
+                &spec,
+                sanitized.as_deref(),
+                &kind,
+                Instant::now() + IO_TIMEOUT,
+            )
+            .unwrap();
+            let req = server.join().unwrap();
+            assert!(!req.to_ascii_lowercase().contains("x-leo-relayed"), "desktop calls are not relayed");
+            (req, code, outcome)
+        };
+
+        let (req, code, out) = roundtrip(
+            DesktopAction::SendMessage { thread_id: "t1".into(), text: "hello".into(), id: "msg-99".into(), steer: true },
+            "202 Accepted",
+            "{}",
+        );
+        assert_eq!(code, 202);
+        assert_eq!(out, Ok(None));
+        assert!(req.starts_with("POST /api/threads/t1/messages HTTP/1.1\r\n"));
+        let body: Value = serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body, json!({"text": "hello", "id": "msg-99", "mode": "steer"}));
+
+        let (req, code, out) = roundtrip(
+            DesktopAction::AnswerApproval { thread_id: "t1".into(), item_id: "req-42".into(), allow: Some(true), answers: None },
+            "409 Conflict",
+            "{}",
+        );
+        assert_eq!(code, 409);
+        assert!(req.starts_with("POST /api/threads/t1/approvals/req-42 HTTP/1.1\r\n"));
+        assert!(out.unwrap_err().message.contains("changed or was already answered"));
+
+        let (req, code, out) = roundtrip(
+            DesktopAction::NewThread {
+                project_id: "p1".into(),
+                provider: "codex".into(),
+                model: "gpt-5".into(),
+                effort: Some("high".into()),
+                text: "start".into(),
+                id: "new-1".into(),
+            },
+            "200 OK",
+            r#"{"thread":"t-new"}"#,
+        );
+        assert_eq!(code, 200);
+        assert_eq!(out, Ok(Some("t-new".into())));
+        assert!(req.starts_with("POST /api/projects/p1/threads HTTP/1.1\r\n"));
+
+        let (_, code, out) = roundtrip(
+            DesktopAction::NewThread {
+                project_id: "p1".into(),
+                provider: "codex".into(),
+                model: "gpt-5".into(),
+                effort: None,
+                text: "start".into(),
+                id: "new-1".into(),
+            },
+            "200 OK",
+            "{}",
+        );
+        assert_eq!(code, 200);
+        assert_eq!(out, Ok(None));
+
+        let (_, code, out) = roundtrip(
+            DesktopAction::Stop { thread_id: "t1".into() },
+            "200 OK",
+            r#"{"error":"secret-key-0123456789abcdef"}"#,
+        );
+        assert_eq!(code, 200);
+        assert_eq!(out.unwrap_err().status, 502);
+
+        let err = interpret_desktop_reply("Mac Studio", "secret-key-0123456789abcdef", &DesktopActionKind::Stop, 500, "leaked secret-key-0123456789abcdef").unwrap_err();
+        assert_eq!(err.status, 502);
+
+        let new_thread = DesktopActionKind::NewThread { project_id: "p1".into() };
+        let part = interpret_desktop_reply("Mac Studio", "secret-key-0123456789abcdef", &new_thread, 200, r#"{"thread":"0123456789abcdef"}"#);
+        assert_eq!(part.unwrap(), None);
     }
 }

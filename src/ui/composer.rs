@@ -519,6 +519,10 @@ pub(super) fn skill_layout(text: &str, names: &HashSet<&str>, allow_leading: boo
     job
 }
 
+pub(super) fn typing(ui: &Ui) -> bool {
+    ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_))))
+}
+
 pub(super) fn ime_composing_for(ui: &Ui, id: egui::Id) -> bool {
     let id = id.with("composer-ime");
     let was = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
@@ -612,7 +616,7 @@ pub(super) fn shown_choice(t: &Thread) -> Choice {
     (t.provider, if t.auto { AUTO.into() } else { t.model.clone() }, effort)
 }
 
-fn dashed_outline(ui: &Ui, rect: egui::Rect) {
+pub(super) fn dashed_outline(ui: &Ui, rect: egui::Rect) {
     let mut points = Vec::new();
     egui::epaint::tessellator::path::rounded_rectangle(&mut points, rect, egui::CornerRadius::same(14).into());
     points.extend(points.first().copied());
@@ -620,7 +624,7 @@ fn dashed_outline(ui: &Ui, rect: egui::Rect) {
 }
 
 /// The number key that picks an option, filled once it is picked.
-fn digit_key(ui: &mut Ui, digit: usize, on: bool) {
+pub(super) fn digit_key(ui: &mut Ui, digit: usize, on: bool) {
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(20.0), Sense::hover());
     let (fill, line, ink) = if on { (p().accent, p().accent, p().on_accent) } else { (p().raised, p().line, p().muted) };
     ui.painter().rect(rect, 6, fill, Stroke::new(1.0, line), egui::StrokeKind::Inside);
@@ -1007,7 +1011,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 // Ordinary typing can return to an unfocused draft without taking Escape from the app.
-                let typing = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_))));
+                let typing = typing(ui);
                 let terminal_focused = self.terminal_focused();
                 let preview_id = edit_id.with("md-preview");
                 let mut preview = ui.data(|d| d.get_temp::<bool>(preview_id)).unwrap_or(false);
