@@ -506,6 +506,7 @@ fn suggestion_box(ui: &mut Ui, id: egui::Id, before: &str, after: &str, actions:
                     });
                 }
             });
+            ui.add_space(5.0);
         });
 }
 
