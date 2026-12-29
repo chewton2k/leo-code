@@ -323,12 +323,13 @@ impl App {
         with_trailing(
             ui,
             |ui| {
-                changes = toggle_button(ui, icon::GIT_COMMIT, "Commit changes", "", false).clicked();
-                ui.spacing_mut().item_spacing.x = 4.0;
                 if let Some((added, removed)) = totals {
+                    ui.spacing_mut().button_padding.x = 4.0;
                     let counts = ui.add(egui::Button::new(line_counts(added, removed)).frame_when_inactive(false).min_size(egui::vec2(0.0, ROW)));
-                    changes |= counts.on_hover_text(format!("Changes vs main · +{added} −{removed}")).clicked();
-                } else if !loaded {
+                    changes = counts.on_hover_text(format!("Commit changes · vs main +{added} −{removed}")).clicked();
+                } else if loaded {
+                    changes = toggle_button(ui, icon::GIT_COMMIT, "Commit changes", "", false).clicked();
+                } else {
                     ui.label(small("…")).on_hover_text("Reading changes");
                 }
             },
