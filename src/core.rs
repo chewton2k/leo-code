@@ -3052,6 +3052,7 @@ impl Core {
             self.store.save_meta(st);
         });
         self.memory.forget(&self.store, project);
+        self.forget_pr_findings(project);
     }
 
     fn project_tops(&self, project: &str) -> Vec<String> {

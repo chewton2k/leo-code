@@ -8530,6 +8530,25 @@ function prSeverityInfo(sev) {
   return ["Note", "is-link"];
 }
 
+function prDeltaInfo(delta) {
+  if (delta === "new") return ["New", "is-new"];
+  if (delta === "back") return ["Back", "is-back"];
+  if (delta === "moved") return ["Moved", "is-moved"];
+  return null;
+}
+
+function prFixedRow(it) {
+  const item = el("div", "pr-finding is-fixed");
+  const fHead = el("div", "pr-finding-head");
+  fHead.append(
+    el("span", "pr-finding-dot is-fixed"),
+    el("code", "pr-file-ref", `${it.file}:${it.line}`),
+    el("span", "pr-finding-delta is-fixed", "Fixed"),
+  );
+  item.append(fHead, el("p", "pr-plain-text", it.comment || ""));
+  return item;
+}
+
 function prAnswerHeading(action) {
   if (action === "explain") return "Explanation";
   if (action === "review") return "Review";
@@ -8693,63 +8712,93 @@ function showPrDetail(data) {
       const sec = el("section", "block");
       const card = el("div", "group pr-answer-card");
       const head = el("div", "pr-answer-head");
-      head.append(el("strong", "", prAnswerHeading(ans.action)), el("span", "meta", ans.by || ""));
+      const issues = Array.isArray(ans.issues) ? ans.issues : [];
+      const fixed = Array.isArray(ans.fixed) ? ans.fixed : [];
+      if (ans.action === "review" && ans.stale) {
+        head.append(el("strong", "", "Outdated review"), el("span", "meta", "New commits"));
+        card.classList.add("pr-stale-card");
+      } else if (ans.action === "review" && !issues.length && fixed.length) {
+        head.append(el("strong", "", "All fixed"), el("span", "meta", "0 open"));
+        card.classList.add("pr-all-fixed");
+      } else if (ans.action === "review" && issues.length) {
+        const sum = ans.repeat ? `${issues.length} open · ${fixed.length} fixed` : `${issues.length} found`;
+        head.append(el("strong", "", "Findings"), el("span", "meta", sum));
+      } else {
+        head.append(el("strong", "", prAnswerHeading(ans.action)), el("span", "meta", ans.by || ""));
+      }
       card.append(head);
-      if (ans.stale) card.append(el("p", "pr-warn-text", "New commits since this answer."));
-      if (ans.cut) card.append(el("p", "pr-warn-text", "Large diff cut short. Covers only the first part."));
-      if (ans.skipped > 0) card.append(el("p", "meta", `Left out, outside diff: ${ans.skipped}`));
+      if (ans.stale && ans.action !== "review") card.append(el("p", "pr-warn-text", "New commits since this answer."));
+      if (ans.cut && !(ans.action === "review" && ans.stale)) card.append(el("p", "pr-warn-text", "Large diff cut short. Covers only the first part."));
+      if (ans.skipped > 0 && !(ans.action === "review" && ans.stale)) card.append(el("p", "meta", `Left out, outside diff: ${ans.skipped}`));
       if (ans.question) card.append(el("p", "pr-question-text", ans.question));
       if (ans.action === "review") {
-        const issues = Array.isArray(ans.issues) ? ans.issues : [];
-        if (!issues.length) {
+        if (ans.stale) {
+          card.append(el("p", "pr-plain-text", "Re-review to check the latest commit."));
+        } else if (!issues.length && !fixed.length) {
           card.append(el("p", "pr-plain-text", "No findings in the reviewed lines."));
         } else {
-          const chips = el("div", "pr-row-meta");
-          for (const sev of ["bug", "risk", "note"]) {
-            const [word, sCls] = prSeverityInfo(sev);
-            const count = issues.filter((it) => it.severity === sev).length;
-            chips.append(prChip(`${word} · ${count}`, sCls));
-          }
-          card.append(chips);
-          for (let n = 0; n < issues.length; n += 1) {
-            const it = issues[n];
-            const [word, sCls] = prSeverityInfo(it.severity);
-            const item = el("div", "pr-finding " + sCls);
-            const fHead = el("div", "pr-finding-head");
-            fHead.append(el("span", "pr-sev " + sCls, word), el("code", "pr-file-ref", `${it.file}:${it.line}`));
-            item.append(fHead, el("p", "pr-plain-text", it.comment || ""));
-            const lineKey = `${ans.index}:${n}`;
-            const open = prOpenLines.has(lineKey);
-            const actions = el("div", "pr-finding-actions");
-            if (Array.isArray(it.lines) && it.lines.length) {
-              const toggle = button(open ? "Hide lines" : "Show lines", "pr-pill-btn", () => {
-                if (prOpenLines.has(lineKey)) prOpenLines.delete(lineKey);
-                else prOpenLines.add(lineKey);
-                shown = "";
-                showPrDetail(data);
-              });
-              actions.append(toggle);
+          if (issues.length) {
+            const chips = el("div", "pr-row-meta");
+            for (const sev of ["bug", "risk", "note"]) {
+              const [word, sCls] = prSeverityInfo(sev);
+              const count = issues.filter((it) => it.severity === sev).length;
+              chips.append(prChip(`${word} · ${count}`, sCls));
             }
-            if (may("send") && !busy && allowed.length) {
-              actions.append(button("Ask about it", "pr-pill-btn", () => {
-                prFinding = [ans.index, n];
-                prQuestion = `How would I fix finding ${n + 1} on line ${it.line}?`;
-                shown = "";
-                showPrDetail(data);
-                const input = content.querySelector(".pr-ask-input");
-                if (input) input.focus();
-              }));
-            }
-            item.append(actions);
-            if (open && Array.isArray(it.lines) && it.lines.length) {
-              const code = el("div", "diff-view pr-snippet");
-              for (const [ln, txt] of it.lines) {
-                const kind = String(txt || "").startsWith("+") ? "is-add" : String(txt || "").startsWith("-") ? "is-del" : "";
-                code.append(el("div", "diff-line " + kind, `${ln} ${txt || ""}`));
+            card.append(chips);
+            for (let n = 0; n < issues.length; n += 1) {
+              const it = issues[n];
+              const [word, sCls] = prSeverityInfo(it.severity);
+              const delta = prDeltaInfo(it.delta);
+              const dotCls = delta ? delta[1] : sCls;
+              const item = el("div", "pr-finding " + sCls);
+              const fHead = el("div", "pr-finding-head");
+              fHead.append(
+                el("span", "pr-finding-dot " + dotCls),
+                el("span", "pr-sev " + sCls, word),
+                el("code", "pr-file-ref", `${it.file}:${it.line}`),
+              );
+              if (delta) {
+                const dEl = el("span", "pr-finding-delta " + delta[1], delta[0]);
+                if (it.delta === "moved" && it.movedFrom) dEl.title = `Moved from line ${it.movedFrom}`;
+                fHead.append(dEl);
               }
-              item.append(code);
+              item.append(fHead, el("p", "pr-plain-text", it.comment || ""));
+              const lineKey = `${ans.index}:${n}`;
+              const open = prOpenLines.has(lineKey);
+              const actions = el("div", "pr-finding-actions");
+              if (Array.isArray(it.lines) && it.lines.length) {
+                const toggle = button(open ? "Hide lines" : "Show lines", "pr-pill-btn", () => {
+                  if (prOpenLines.has(lineKey)) prOpenLines.delete(lineKey);
+                  else prOpenLines.add(lineKey);
+                  shown = "";
+                  showPrDetail(data);
+                });
+                actions.append(toggle);
+              }
+              if (may("send") && !busy && allowed.length) {
+                actions.append(button("Ask about it", "pr-pill-btn", () => {
+                  prFinding = [ans.index, n];
+                  prQuestion = `How would I fix finding ${n + 1} on line ${it.line}?`;
+                  shown = "";
+                  showPrDetail(data);
+                  const input = content.querySelector(".pr-ask-input");
+                  if (input) input.focus();
+                }));
+              }
+              item.append(actions);
+              if (open && Array.isArray(it.lines) && it.lines.length) {
+                const code = el("div", "diff-view pr-snippet");
+                for (const [ln, txt] of it.lines) {
+                  const kind = String(txt || "").startsWith("+") ? "is-add" : String(txt || "").startsWith("-") ? "is-del" : "";
+                  code.append(el("div", "diff-line " + kind, `${ln} ${txt || ""}`));
+                }
+                item.append(code);
+              }
+              card.append(item);
             }
-            card.append(item);
+          }
+          if ((ans.repeat || !issues.length) && fixed.length) {
+            for (const f of fixed) card.append(prFixedRow(f));
           }
         }
       } else {
@@ -8768,7 +8817,16 @@ function showPrDetail(data) {
         link.target = "_blank";
         link.rel = "noopener noreferrer";
         foot.append(link);
-      } else if (!sess.posting && !(ans.stale && ans.action === "review") && data.canPost && may("approve")) {
+      } else if (ans.action === "review") {
+        if (data.canPost && may("approve") && (ans.stale || issues.length)) {
+          const prevBtn = button("Preview post", "pr-pill-btn", () => openPrPreviewSheet(pull.number, ans.index));
+          prevBtn.disabled = Boolean(sess.posting || ans.stale || !issues.length);
+          foot.append(prevBtn);
+        }
+        const reBtn = button("Re-review", "pr-pill-btn is-primary", () => startPrAction("review", ""));
+        reBtn.disabled = busy || !may("send") || !allowed.length;
+        foot.append(reBtn);
+      } else if (!sess.posting && data.canPost && may("approve")) {
         foot.append(button("Preview post", "pr-pill-btn is-primary", () => openPrPreviewSheet(pull.number, ans.index)));
       }
       if (foot.children.length) card.append(foot);

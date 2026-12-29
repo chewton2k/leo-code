@@ -1,8 +1,18 @@
 use super::*;
 use crate::github::{self, PullInfo};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-pub(super) type Sessions = HashMap<(String, String), Arc<Mutex<Session>>>;
+const MAX_PULLS_PER_PROJECT: usize = 50;
+const MAX_REVIEWS_PER_PULL: usize = 10;
+const MAX_ISSUES_PER_REVIEW: usize = 30;
+const MAX_LINE_TEXT: usize = 400;
+const MAX_COMMENT_TEXT: usize = 2000;
+
+#[derive(Default)]
+pub(super) struct Sessions {
+    live: HashMap<(String, String), Arc<Mutex<Session>>>,
+    saved: HashMap<String, ProjectFindings>,
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct Session {
@@ -62,12 +72,32 @@ impl Action {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Severity {
     Bug,
     Risk,
     Note,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Delta {
+    #[default]
+    Plain,
+    New,
+    Back,
+    Moved,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FixedIssue {
+    pub severity: Severity,
+    pub file: String,
+    pub line: usize,
+    pub comment: String,
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,6 +110,12 @@ pub(crate) struct Issue {
     pub deleted: bool,
     #[serde(skip)]
     pub lines: Vec<(usize, String)>,
+    #[serde(skip)]
+    pub code_line: String,
+    #[serde(skip)]
+    pub delta: Delta,
+    #[serde(skip)]
+    pub moved_from: Option<usize>,
 }
 
 pub(crate) struct Answer {
@@ -91,6 +127,258 @@ pub(crate) struct Answer {
     pub text: String,
     pub issues: Vec<Issue>,
     pub skipped: usize,
+    pub repeat: bool,
+    pub fixed: Vec<FixedIssue>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ProjectFindings {
+    pulls: Vec<PullHistory>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PullHistory {
+    url: String,
+    reviews: Vec<SavedReview>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SavedReview {
+    head: String,
+    by: Provider,
+    #[serde(default)]
+    cut: bool,
+    #[serde(default)]
+    skipped: usize,
+    issues: Vec<SavedIssue>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SavedIssue {
+    severity: Severity,
+    file: String,
+    line: usize,
+    #[serde(default)]
+    deleted: bool,
+    comment: String,
+    code_line: String,
+    #[serde(default)]
+    lines: Vec<(usize, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MatchItem {
+    pub file: String,
+    pub line: usize,
+    pub code_line: String,
+    pub severity: Severity,
+    pub comment: String,
+    pub deleted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MatchOutcome {
+    pub marks: Vec<(Delta, Option<usize>)>,
+    pub fixed: Vec<FixedIssue>,
+    pub repeat: bool,
+}
+
+pub(crate) fn code_line_from_diff(raw: &str) -> String {
+    let stripped = raw.strip_prefix(['+', '-', ' ']).unwrap_or(raw);
+    truncate(stripped.trim(), MAX_LINE_TEXT)
+}
+
+pub(crate) fn match_findings(history: &[Vec<MatchItem>], current: &[MatchItem]) -> MatchOutcome {
+    let Some(last) = history.last() else {
+        return MatchOutcome { marks: vec![(Delta::New, None); current.len()], fixed: vec![], repeat: false };
+    };
+    let mut resolved: HashMap<(String, String), usize> = HashMap::new();
+    let mut prev_counts: HashMap<(String, String), usize> = HashMap::new();
+    for (idx, review) in history.iter().enumerate() {
+        let mut cur_counts: HashMap<(String, String), usize> = HashMap::new();
+        for item in review {
+            let code = item.code_line.trim();
+            if !code.is_empty() {
+                *cur_counts.entry((item.file.clone(), code.to_string())).or_default() += 1;
+            }
+        }
+        if idx > 0 {
+            for (key, &prev_n) in &prev_counts {
+                let cur_n = cur_counts.get(key).copied().unwrap_or(0);
+                if cur_n < prev_n {
+                    *resolved.entry(key.clone()).or_default() += prev_n - cur_n;
+                }
+            }
+            for (key, &cur_n) in &cur_counts {
+                let prev_n = prev_counts.get(key).copied().unwrap_or(0);
+                if cur_n > prev_n
+                    && let Some(slot) = resolved.get_mut(key)
+                {
+                    *slot = slot.saturating_sub(cur_n - prev_n);
+                }
+            }
+        }
+        prev_counts = cur_counts;
+    }
+    let mut marks = vec![(Delta::New, None); current.len()];
+    let mut cur_matched = vec![false; current.len()];
+    let mut prev_used = vec![false; last.len()];
+    for (ci, cur) in current.iter().enumerate() {
+        let code = cur.code_line.trim();
+        if let Some(pi) = last.iter().enumerate().find_map(|(pi, prev)| {
+            (!prev_used[pi] && prev.file == cur.file && prev.line == cur.line && prev.code_line.trim() == code).then_some(pi)
+        }) {
+            cur_matched[ci] = true;
+            prev_used[pi] = true;
+            marks[ci] = (Delta::Plain, None);
+        }
+    }
+    let mut candidates = Vec::new();
+    for (ci, cur) in current.iter().enumerate() {
+        if cur_matched[ci] {
+            continue;
+        }
+        let code = cur.code_line.trim();
+        if code.is_empty() {
+            continue;
+        }
+        for (pi, prev) in last.iter().enumerate() {
+            if !prev_used[pi] && prev.file == cur.file && prev.code_line.trim() == code {
+                candidates.push((cur.line.abs_diff(prev.line), ci, pi));
+            }
+        }
+    }
+    candidates.sort_unstable();
+    for (_, ci, pi) in candidates {
+        if !cur_matched[ci] && !prev_used[pi] {
+            cur_matched[ci] = true;
+            prev_used[pi] = true;
+            marks[ci] = (Delta::Moved, Some(last[pi].line));
+        }
+    }
+    for (ci, cur) in current.iter().enumerate() {
+        if cur_matched[ci] {
+            continue;
+        }
+        let code = cur.code_line.trim();
+        if !code.is_empty()
+            && let Some(slot) = resolved.get_mut(&(cur.file.clone(), code.to_string()))
+            && *slot > 0
+        {
+            *slot -= 1;
+            marks[ci] = (Delta::Back, None);
+        }
+    }
+    let fixed = last
+        .iter()
+        .enumerate()
+        .filter(|(pi, _)| !prev_used[*pi])
+        .map(|(_, prev)| FixedIssue {
+            severity: prev.severity,
+            file: prev.file.clone(),
+            line: prev.line,
+            comment: prev.comment.clone(),
+            deleted: prev.deleted,
+        })
+        .collect();
+    MatchOutcome { marks, fixed, repeat: true }
+}
+
+fn match_item_from_issue(issue: &Issue) -> MatchItem {
+    MatchItem {
+        file: issue.file.clone(),
+        line: issue.line,
+        code_line: issue.code_line.clone(),
+        severity: issue.severity,
+        comment: issue.comment.clone(),
+        deleted: issue.deleted,
+    }
+}
+
+fn match_item_from_saved(issue: &SavedIssue) -> MatchItem {
+    MatchItem {
+        file: issue.file.clone(),
+        line: issue.line,
+        code_line: issue.code_line.clone(),
+        severity: issue.severity,
+        comment: issue.comment.clone(),
+        deleted: issue.deleted,
+    }
+}
+
+fn saved_issue_from_issue(issue: &Issue) -> SavedIssue {
+    SavedIssue {
+        severity: issue.severity,
+        file: issue.file.clone(),
+        line: issue.line,
+        deleted: issue.deleted,
+        comment: truncate(&issue.comment, MAX_COMMENT_TEXT),
+        code_line: truncate(&issue.code_line, MAX_LINE_TEXT),
+        lines: issue.lines.clone(),
+    }
+}
+
+fn format_review_text(issues: &[Issue]) -> String {
+    issues
+        .iter()
+        .enumerate()
+        .map(|(n, i)| format!("{}. {}:{} {}", n + 1, i.file, i.line, i.comment))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn apply_outcome(issues: &mut [Issue], outcome: &MatchOutcome) {
+    for (issue, &(delta, moved_from)) in issues.iter_mut().zip(&outcome.marks) {
+        issue.delta = delta;
+        issue.moved_from = moved_from;
+    }
+}
+
+fn load_project_findings(store: &Store, project: &str) -> ProjectFindings {
+    store
+        .read_pr_findings(project)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn answer_from_history(reviews: &[SavedReview]) -> Option<Answer> {
+    let last = reviews.last()?;
+    let prior: Vec<Vec<MatchItem>> = reviews[..reviews.len() - 1]
+        .iter()
+        .map(|rev| rev.issues.iter().map(match_item_from_saved).collect())
+        .collect();
+    let current: Vec<MatchItem> = last.issues.iter().map(match_item_from_saved).collect();
+    let outcome = match_findings(&prior, &current);
+    let mut issues: Vec<Issue> = last
+        .issues
+        .iter()
+        .take(MAX_ISSUES_PER_REVIEW)
+        .map(|i| Issue {
+            severity: i.severity,
+            file: i.file.clone(),
+            line: i.line,
+            comment: i.comment.clone(),
+            deleted: i.deleted,
+            lines: i.lines.clone(),
+            code_line: i.code_line.clone(),
+            delta: Delta::Plain,
+            moved_from: None,
+        })
+        .collect();
+    apply_outcome(&mut issues, &outcome);
+    let text = truncate(&format_review_text(&issues), 32_000);
+    Some(Answer {
+        action: Action::Review,
+        by: last.by,
+        head: last.head.clone(),
+        cut: last.cut,
+        question: String::new(),
+        text,
+        issues,
+        skipped: last.skipped,
+        repeat: outcome.repeat,
+        fixed: outcome.fixed,
+    })
 }
 
 fn issues(reply: &str, diff: &str) -> Result<(Vec<Issue>, usize), String> {
@@ -107,6 +395,7 @@ fn issues(reply: &str, diff: &str) -> Result<(Vec<Issue>, usize), String> {
         let on_line = |&(old, new): &(usize, usize)| i.line > 0 && if i.deleted { old == i.line && new == 0 } else { new == i.line };
         let Some(at) = file.nums.iter().position(on_line) else { return false };
         i.comment = github::post_text(&i.comment, 2000);
+        i.code_line = code_line_from_diff(&file.lines[at]);
         for n in at.saturating_sub(3)..(at + 4).min(file.lines.len()) {
             let (old, new) = file.nums[n];
             let text = &file.lines[n];
@@ -118,7 +407,7 @@ fn issues(reply: &str, diff: &str) -> Result<(Vec<Issue>, usize), String> {
         return Err("No finding matched a line in this diff. Try reviewing again.".into());
     }
     let skipped = total - issues.len();
-    issues.truncate(30);
+    issues.truncate(MAX_ISSUES_PER_REVIEW);
     Ok((issues, skipped))
 }
 
@@ -183,7 +472,78 @@ pub(crate) struct Target {
 
 impl Core {
     pub(crate) fn pull_session(&self, project: &str, url: &str) -> Arc<Mutex<Session>> {
-        self.pr_helpers.lock().unwrap().entry((project.into(), url.into())).or_default().clone()
+        let mut sessions = self.pr_helpers.lock().unwrap();
+        let key = (project.to_string(), url.to_string());
+        if let Some(existing) = sessions.live.get(&key) {
+            return existing.clone();
+        }
+        if !sessions.saved.contains_key(project) {
+            let loaded = load_project_findings(&self.store, project);
+            sessions.saved.insert(project.to_string(), loaded);
+        }
+        let mut session = Session::default();
+        if let Some(history) = sessions.saved.get(project).and_then(|p| p.pulls.iter().find(|h| h.url == url))
+            && let Some(answer) = answer_from_history(&history.reviews)
+        {
+            session.answers.push(Arc::new(answer));
+        }
+        let arc = Arc::new(Mutex::new(session));
+        sessions.live.insert(key, arc.clone());
+        arc
+    }
+
+    pub(crate) fn forget_pr_findings(&self, project: &str) {
+        let mut sessions = self.pr_helpers.lock().unwrap();
+        sessions.saved.remove(project);
+        sessions.live.retain(|(p, _), _| p != project);
+        self.store.remove_pr_findings(project);
+    }
+
+    pub(crate) fn record_review(&self, project: &str, url: &str, answer: &mut Answer) {
+        let mut sessions = self.pr_helpers.lock().unwrap();
+        if !sessions.saved.contains_key(project) {
+            let loaded = load_project_findings(&self.store, project);
+            sessions.saved.insert(project.to_string(), loaded);
+        }
+        let findings = sessions.saved.entry(project.to_string()).or_default();
+        let mut pull_history = match findings.pulls.iter().position(|h| h.url == url) {
+            Some(idx) => findings.pulls.remove(idx),
+            None => PullHistory { url: url.to_string(), reviews: Vec::new() },
+        };
+        let prior: Vec<Vec<MatchItem>> = pull_history
+            .reviews
+            .iter()
+            .map(|rev| rev.issues.iter().map(match_item_from_saved).collect())
+            .collect();
+        let current: Vec<MatchItem> = answer.issues.iter().map(match_item_from_issue).collect();
+        let outcome = match_findings(&prior, &current);
+        apply_outcome(&mut answer.issues, &outcome);
+        answer.repeat = outcome.repeat;
+        answer.fixed = outcome.fixed;
+        for older in &mut pull_history.reviews {
+            for issue in &mut older.issues {
+                issue.lines.clear();
+            }
+        }
+        pull_history.reviews.push(SavedReview {
+            head: answer.head.clone(),
+            by: answer.by,
+            cut: answer.cut,
+            skipped: answer.skipped,
+            issues: answer.issues.iter().take(MAX_ISSUES_PER_REVIEW).map(saved_issue_from_issue).collect(),
+        });
+        if pull_history.reviews.len() > MAX_REVIEWS_PER_PULL {
+            let drop_n = pull_history.reviews.len() - MAX_REVIEWS_PER_PULL;
+            pull_history.reviews.drain(..drop_n);
+        }
+        findings.pulls.push(pull_history);
+        if findings.pulls.len() > MAX_PULLS_PER_PROJECT {
+            let drop_n = findings.pulls.len() - MAX_PULLS_PER_PROJECT;
+            findings.pulls.drain(..drop_n);
+        }
+        if let Ok(bytes) = serde_json::to_vec(findings) {
+            self.store.save_pr_findings(project, bytes);
+        }
     }
 
     pub(crate) fn answer_pull(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, action: Action, question: String, signed: [bool; 3]) {
@@ -244,19 +604,29 @@ impl Core {
                 let (mut findings, mut skipped) = (vec![], 0);
                 if action == Action::Review {
                     (findings, skipped) = issues(&text, &diff)?;
-                    text = findings
-                        .iter()
-                        .enumerate()
-                        .map(|(n, i)| format!("{}. {}:{} {}", n + 1, i.file, i.line, i.comment))
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    text = format_review_text(&findings);
                 } else if action == Action::Describe {
                     let title = crate::draft::title(&text).ok_or("Missing draft title.")?;
                     let body =
                         text.split_once('\n').map(|(_, s)| s.trim()).filter(|s| !s.is_empty()).ok_or("Missing draft description.")?;
                     text = format!("{title}\n\n{body}");
                 }
-                Ok(Answer { action, by, head: pull.pr.head.clone(), cut, question: question.clone(), text: truncate(&text, 32_000), issues: findings, skipped })
+                let mut ans = Answer {
+                    action,
+                    by,
+                    head: pull.pr.head.clone(),
+                    cut,
+                    question: question.clone(),
+                    text: truncate(&text, 32_000),
+                    issues: findings,
+                    skipped,
+                    repeat: false,
+                    fixed: vec![],
+                };
+                if action == Action::Review {
+                    core.record_review(&target.project, &pull.pr.url, &mut ans);
+                }
+                Ok(ans)
             };
             let result = run();
             let mut s = session.lock().unwrap();
@@ -474,6 +844,8 @@ mod tests {
             text: "Change the title\n\nThanks @org/team and @user<!-- secret -->".into(),
             issues: vec![],
             skipped: 0,
+            repeat: false,
+            fixed: vec![],
         }
     }
 
@@ -608,5 +980,199 @@ mod tests {
         assert!(comment_request(&pr, &current, "Yes", Some(8)).is_err() && comment_request(&pr, &current, "Yes", Some(9)).is_err());
         current.pr.number = 99;
         assert!(comment_request(&pr, &current, "Looks good", None).is_err());
+    }
+
+    fn item(file: &str, line: usize, code_line: &str, comment: &str) -> MatchItem {
+        MatchItem {
+            file: file.into(),
+            line,
+            code_line: code_line.into(),
+            severity: Severity::Bug,
+            comment: comment.into(),
+            deleted: false,
+        }
+    }
+
+    #[test]
+    fn first_review_marks_all_findings_new() {
+        let cur = vec![item("a.rs", 10, "let x = 1;", "bad")];
+        let out = match_findings(&[], &cur);
+        assert!(!out.repeat);
+        assert_eq!(out.marks, [(Delta::New, None)]);
+        assert!(out.fixed.is_empty());
+    }
+
+    #[test]
+    fn line_shifted_marks_moved_and_comment_reworded_stays_plain() {
+        let r1 = vec![
+            item("a.rs", 10, "let a = 1;", "first phrasing"),
+            item("b.rs", 20, "let b = 2;", "old wording"),
+        ];
+        let r2 = vec![
+            item("a.rs", 10, "let a = 1;", "completely reworded comment"),
+            item("b.rs", 34, "let b = 2;", "different wording after shift"),
+        ];
+        let out = match_findings(&[r1], &r2);
+        assert!(out.repeat);
+        assert_eq!(out.marks, [(Delta::Plain, None), (Delta::Moved, Some(20))]);
+        assert!(out.fixed.is_empty());
+    }
+
+    #[test]
+    fn fixed_then_back_marks_back() {
+        let r1 = vec![item("upload.rs", 18, "let delay = base;", "backoff resets")];
+        let r2 = vec![];
+        let r3 = vec![item("upload.rs", 18, "let delay = base;", "backoff lost on 429")];
+        let fixed_out = match_findings(&[r1.clone()], &r2);
+        assert!(fixed_out.repeat);
+        assert_eq!(fixed_out.fixed.len(), 1);
+        assert_eq!(fixed_out.fixed[0].line, 18);
+
+        let back_out = match_findings(&[r1, r2], &r3);
+        assert!(back_out.repeat);
+        assert_eq!(back_out.marks, [(Delta::Back, None)]);
+        assert!(back_out.fixed.is_empty());
+
+        let r4 = vec![item("upload.rs", 22, "let delay = base;", "same line moved")];
+        let moved_after_back = match_findings(&[vec![item("upload.rs", 18, "let delay = base;", "a")], vec![], r3.clone()], &r4);
+        assert_eq!(moved_after_back.marks, [(Delta::Moved, Some(18))]);
+
+        let r5_extra = vec![
+            item("upload.rs", 18, "let delay = base;", "kept"),
+            item("upload.rs", 40, "let delay = base;", "brand new copy"),
+        ];
+        let extra_out = match_findings(&[vec![item("upload.rs", 18, "let delay = base;", "a")], vec![], r3], &r5_extra);
+        assert_eq!(extra_out.marks, [(Delta::Plain, None), (Delta::New, None)]);
+    }
+
+    #[test]
+    fn two_identical_lines_in_one_file() {
+        let r1 = vec![
+            item("a.rs", 10, "retry();", "first"),
+            item("a.rs", 25, "retry();", "second"),
+        ];
+        let r2_both_shifted = vec![
+            item("a.rs", 14, "retry();", "shifted first"),
+            item("a.rs", 30, "retry();", "shifted second"),
+        ];
+        let shifted = match_findings(&[r1.clone()], &r2_both_shifted);
+        assert_eq!(shifted.marks, [(Delta::Moved, Some(10)), (Delta::Moved, Some(25))]);
+        assert!(shifted.fixed.is_empty());
+
+        let r2_one_fixed = vec![item("a.rs", 25, "retry();", "only second remains")];
+        let one_fixed = match_findings(&[r1.clone()], &r2_one_fixed);
+        assert_eq!(one_fixed.marks, [(Delta::Plain, None)]);
+        assert_eq!(one_fixed.fixed.len(), 1);
+        assert_eq!(one_fixed.fixed[0].line, 10);
+
+        let r3_back = vec![
+            item("a.rs", 10, "retry();", "first returned"),
+            item("a.rs", 25, "retry();", "second still here"),
+        ];
+        let returned = match_findings(&[r1, r2_one_fixed], &r3_back);
+        assert_eq!(returned.marks, [(Delta::Back, None), (Delta::Plain, None)]);
+        assert!(returned.fixed.is_empty());
+    }
+
+    #[test]
+    fn blank_code_line_only_matches_same_line_number() {
+        let r1 = vec![item("a.rs", 10, "   ", "blank ten")];
+        let r2 = vec![item("a.rs", 20, "", "blank twenty")];
+        let out = match_findings(&[r1.clone()], &r2);
+        assert_eq!(out.marks, [(Delta::New, None)]);
+        assert_eq!(out.fixed.len(), 1);
+        let back = match_findings(&[r1, r2], &[item("a.rs", 10, "", "blank ten again")]);
+        assert_eq!(back.marks, [(Delta::New, None)]);
+    }
+
+    #[test]
+    fn review_findings_persist_across_restart_and_stay_bounded() {
+        let dir = crate::core::tests::TestDir::new();
+        let url = "https://github.com/team/repo/pull/42";
+        let project = {
+            let core = dir.core();
+            let project = core.open_project(dir.0.to_str().unwrap());
+            let mut r1 = answer(Action::Review);
+            r1.head = "h1".into();
+            r1.issues = vec![Issue {
+                severity: Severity::Bug,
+                file: "upload.rs".into(),
+                line: 18,
+                comment: "Old wording".into(),
+                deleted: false,
+                lines: vec![(18, "+let delay = base;".into())],
+                code_line: code_line_from_diff("+let delay = base;"),
+                delta: Delta::Plain,
+                moved_from: None,
+            }];
+            core.record_review(&project, url, &mut r1);
+            assert!(!r1.repeat && r1.issues[0].delta == Delta::New);
+
+            let mut r2 = answer(Action::Review);
+            r2.head = "h2".into();
+            r2.issues = vec![
+                Issue {
+                    severity: Severity::Bug,
+                    file: "upload.rs".into(),
+                    line: 22,
+                    comment: "Moved wording".into(),
+                    deleted: false,
+                    lines: vec![(22, "+let delay = base;".into())],
+                    code_line: code_line_from_diff("+let delay = base;"),
+                    delta: Delta::Plain,
+                    moved_from: None,
+                },
+                Issue {
+                    severity: Severity::Risk,
+                    file: "upload.rs".into(),
+                    line: 42,
+                    comment: "New problem".into(),
+                    deleted: false,
+                    lines: vec![(42, "+send(req);".into())],
+                    code_line: code_line_from_diff("+send(req);"),
+                    delta: Delta::Plain,
+                    moved_from: None,
+                },
+            ];
+            core.record_review(&project, url, &mut r2);
+            assert!(r2.repeat);
+            assert_eq!(r2.issues[0].delta, Delta::Moved);
+            assert_eq!(r2.issues[0].moved_from, Some(18));
+            assert_eq!(r2.issues[1].delta, Delta::New);
+            core.store.flush();
+            project
+        };
+
+        let restarted = dir.core();
+        let restored = restarted.pull_session(&project, url);
+        let answers = restored.lock().unwrap().answers.clone();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].head, "h2");
+        assert!(answers[0].repeat);
+        assert_eq!(answers[0].issues.len(), 2);
+        assert_eq!(answers[0].issues[0].delta, Delta::Moved);
+        assert_eq!(answers[0].issues[0].moved_from, Some(18));
+        assert_eq!(answers[0].issues[0].lines, vec![(22, "+let delay = base;".into())]);
+        assert_eq!(answers[0].issues[1].delta, Delta::New);
+
+        for n in 0..(MAX_REVIEWS_PER_PULL + 5) {
+            let mut r = answer(Action::Review);
+            r.head = format!("h-extra-{n}");
+            restarted.record_review(&project, url, &mut r);
+        }
+        restarted.store.flush();
+        let after_reviews: ProjectFindings = serde_json::from_slice(&restarted.store.read_pr_findings(&project).unwrap()).unwrap();
+        let latest = after_reviews.pulls.iter().find(|p| p.url == url).unwrap();
+        assert_eq!(latest.reviews.len(), MAX_REVIEWS_PER_PULL);
+
+        for n in 0..(MAX_PULLS_PER_PROJECT + 5) {
+            let mut r = answer(Action::Review);
+            r.head = format!("hp-{n}");
+            restarted.record_review(&project, &format!("https://github.com/team/repo/pull/{}", 100 + n), &mut r);
+        }
+        restarted.store.flush();
+        let saved: ProjectFindings = serde_json::from_slice(&restarted.store.read_pr_findings(&project).unwrap()).unwrap();
+        assert_eq!(saved.pulls.len(), MAX_PULLS_PER_PROJECT);
+        assert!(saved.pulls.iter().all(|p| p.reviews.len() <= MAX_REVIEWS_PER_PULL));
     }
 }
