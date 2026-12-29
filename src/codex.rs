@@ -1132,7 +1132,7 @@ fn rate_window(window: &Value) -> Option<Limits> {
 
 #[derive(Debug, PartialEq)]
 pub enum ApprovalKind {
-    Command { cwd: Option<String>, actions: Vec<String>, typed: bool },
+    Command { cwd: Option<String>, actions: Vec<String>, typed: bool, escalates: bool },
     FileChange { item: String, root: bool },
 }
 
@@ -1335,6 +1335,7 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 cwd: p["cwd"].as_str().map(str::to_string),
                 actions: command_actions(p).map(str::to_string).collect(),
                 typed: p["kind"].as_str().is_some_and(|kind| kind != "command"),
+                escalates: !p["networkApprovalContext"].is_null() || !p["additionalPermissions"].is_null(),
             },
             detail: p["command"].as_str().unwrap_or_default().into(),
         }],
@@ -1540,7 +1541,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             let mut asked = Vec::new();
             let mut shell = None;
             let (title, detail, verdict, auto_rule) = match kind {
-                ApprovalKind::Command { cwd, actions, typed } => {
+                ApprovalKind::Command { cwd, actions, typed, escalates } => {
                     let cwd = cwd.as_deref().filter(|cwd| !cwd.is_empty());
                     let base = Path::new(&project).join(cwd.unwrap_or(""));
                     // Codex asks only to leave its sandbox, so git here would run the repo's hooks unsandboxed.
@@ -1559,7 +1560,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     if let Some(t) = &fixing {
                         contained = crate::gate::fix_guard(t, "Bash", &json!({"dangerouslyDisableSandbox": true}), &project);
                     }
-                    if !typed && !detail.trim().is_empty() {
+                    if !typed && !escalates && !detail.trim().is_empty() {
                         shell = Some(crate::state::ShellCommand {
                             provider: Provider::Codex, command: detail.clone(), cwd: base.to_string_lossy().into_owned(), outside_sandbox: true,
                         });
@@ -2351,6 +2352,12 @@ mod tests {
         let last = || core.lock().thread(&id).unwrap().items.last().unwrap().id.clone();
         assert!(core.allow_here(&id, &last()));
         dispatch(&core, &srv, &request(2, "command", "git reset --hard"));
+        for (n, extra) in [(5, "networkApprovalContext"), (6, "additionalPermissions")] {
+            let mut wider = request(n, "command", "git reset --hard");
+            wider["params"][extra] = json!({"host": "example.com"});
+            dispatch(&core, &srv, &wider);
+            assert!(!core.allow_here(&id, &last()), "{extra}");
+        }
         dispatch(&core, &srv, &request(3, "command", "rm -rf /"));
         dispatch(&core, &srv, &request(4, "writeStdin", ""));
         assert_eq!(core.lock().thread(&id).unwrap().status, Status::WaitingApproval);

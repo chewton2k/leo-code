@@ -580,9 +580,11 @@ impl App {
                         });
                         if let Some((state, color)) = state_info {
                             if wide {
-                                Frame::new().fill(color.gamma_multiply(0.12)).corner_radius(7).inner_margin(Margin::symmetric(8, 3)).show(ui, |ui| {
-                                    ui.label(RichText::new(state).font(medium(12.0)).color(color));
-                                });
+                                let text = ui.painter().layout_no_wrap(state.to_owned(), medium(12.0), color);
+                                let (pill, response) = ui.allocate_exact_size(text.size() + egui::vec2(16.0, 6.0), Sense::hover());
+                                ui.painter().rect_filled(pill, 7, color.gamma_multiply(0.12));
+                                ui.painter().galley(pill.center() - text.size() / 2.0, text, color);
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, state));
                             } else {
                                 dot(ui, color).on_hover_text(state);
                             }
@@ -1132,7 +1134,9 @@ impl App {
                         ui.add(egui::Label::new(RichText::new(&item.text).font(voice(14.0)).color(ink)).wrap());
                     });
                 }
-                Kind::Approval { answer, .. } => self.approval(ui, t, item, *answer),
+                Kind::Approval { answer, .. } => {
+                    self.approval(ui, t, item, *answer);
+                }
                 Kind::Notice if item.text.starts_with("Note:") => {
                     let ink = arrive(ui, item, p().muted, old);
                     ui.horizontal_top(|ui| {
@@ -1899,21 +1903,23 @@ impl App {
             });
     }
 
-    pub(super) fn approval(&mut self, ui: &mut Ui, t: &Thread, item: &Item, answer: Option<bool>) {
+    pub(super) fn approval(&mut self, ui: &mut Ui, t: &Thread, item: &Item, answer: Option<bool>) -> bool {
         if item.text == QUESTION {
-            return self.question_card(ui, item, answer);
+            self.question_card(ui, item, answer);
+            return false;
         }
         let waiting = answer.is_none();
         let frame = card(if waiting { p().raised } else { p().tint });
         let frame = if waiting { frame.stroke(Stroke::new(1.0, p().agent)).shadow(lift()) } else { frame };
         let max_height = (ui.available_height() * 0.28).clamp(52.0, 166.0);
+        let mut whole = true;
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
             let (reason, command) = split_reason(&item.detail);
             ui.horizontal_wrapped(|ui| {
                 ui.label(ico(if waiting { icon::WARNING } else { icon::SHIELD_CHECK }).color(if waiting { p().agent } else { p().muted }));
-                let title = if waiting { format!("{}?", item.text) } else { item.text.clone() };
+                let title = if waiting && !item.text.ends_with('?') { format!("{}?", item.text) } else { item.text.clone() };
                 ui.add(egui::Label::new(RichText::new(title).font(medium(14.0)).color(p().text)).wrap());
                 if waiting {
                     let secs = t.touched.map_or(0, |at| at.elapsed().as_secs());
@@ -1938,7 +1944,11 @@ impl App {
                 }
             };
             if waiting {
-                egui::ScrollArea::vertical().id_salt(&item.id).max_height(max_height).min_scrolled_height(0.0).show(ui, body);
+                let shown = egui::ScrollArea::vertical().id_salt(&item.id).max_height(max_height).min_scrolled_height(0.0).show(ui, body);
+                whole = shown.state.offset.y + shown.inner_rect.height() >= shown.content_size.y - 1.0;
+                if !whole {
+                    ui.label(tag("Scroll to read it all"));
+                }
             } else {
                 body(ui);
             }
@@ -1950,7 +1960,7 @@ impl App {
                             && !composer::has_images(self.draft_key())
                             && !composer::menu_open(ui.ctx())
                             && !egui::Popup::is_any_open(ui.ctx());
-                        let allow = ui.add(primary_button(if keys { "Allow   ⌘↵" } else { "Allow" }));
+                        let allow = ui.add(primary_button(if keys && whole { "Allow   ⌘↵" } else { "Allow" }));
                         self.hot.entry("allow").or_insert(allow.rect);
                         if allow.clicked() {
                             self.core.answer(&t.id, &item.id, true);
@@ -1976,6 +1986,7 @@ impl App {
                 }
             }
         });
+        whole
     }
 
     pub(super) fn child_card(&mut self, ui: &mut Ui, item: &Item, child: &str) {

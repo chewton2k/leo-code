@@ -1233,13 +1233,14 @@ impl App {
             || self.terminal_focused() || self.opening.is_some() || self.editor.expanded && self.show_changes
             || self.escape_text_edit.is_some_and(|id| id != edit) || ctx.memory(|m| m.focused().is_some_and(|id| id != edit))
             || egui::Popup::is_any_open(ctx) || menu_open(ctx) || self.sidebar_wants_escape(ctx)
+            || ctx.memory(|m| m.top_modal_layer().is_some()) || self.show_changes && ctx.viewport_rect().width() < changes::OVERLAY_BELOW
             || ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new("lineage-open-id")).and_then(|id| d.get_temp::<bool>(id)).unwrap_or(false))
             || ui.input(|i| !i.raw.dropped_files.is_empty() || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::Text(_))))
         {
             return false;
         }
-        let Some((frame, id)) = ui.data(|d| d.get_temp::<(u64, String)>(edit.with("approval"))) else { return false };
-        if frame + 1 != ctx.cumulative_frame_nr() || !ui.input_mut(|i| i.consume_key(modifiers, key)) {
+        let Some((frame, id, whole)) = ui.data(|d| d.get_temp::<(u64, String, bool)>(edit.with("approval"))) else { return false };
+        if frame + 1 != ctx.cumulative_frame_nr() || key == Key::Enter && !whole || !ui.input_mut(|i| i.consume_key(modifiers, key)) {
             return false;
         }
         self.core.answer(thread, &id, key == Key::Enter);
@@ -1266,9 +1267,9 @@ impl App {
             self.continue_chip(ui, t);
             self.plan_row(ui, t);
             if let Some(item) = pending_approval(t) {
-                self.approval(ui, t, item, None);
+                let whole = self.approval(ui, t, item, None);
                 let frame = ui.ctx().cumulative_frame_nr();
-                ui.data_mut(|d| d.insert_temp(draft_id().with(&t.id).with("approval"), (frame, item.id.clone())));
+                ui.data_mut(|d| d.insert_temp(draft_id().with(&t.id).with("approval"), (frame, item.id.clone(), whole)));
                 ui.add_space(4.0);
             }
         }
@@ -2638,6 +2639,18 @@ mod tests {
         d.frame(vec![]);
         tap(&mut d, Key::Escape, egui::Modifiers::NONE);
         wait_answered(&core, &id, &req2_id, false);
+
+        let mut long = Item::new(Kind::Approval { request: "r3".into(), answer: None }, "Run a command");
+        long.detail = "echo step\n".repeat(40) + "rm -rf build";
+        let long_id = long.id.clone();
+        core.edit(&id, |t| {
+            t.status = Status::WaitingApproval;
+            t.items.push(long);
+        });
+        d.frame(vec![]);
+        d.frame(vec![]);
+        tap(&mut d, Key::Enter, egui::Modifiers::COMMAND);
+        assert!(matches!(core.lock().thread(&id).unwrap().items.iter().find(|i| i.id == long_id).unwrap().kind, Kind::Approval { answer: None, .. }));
     }
 
     #[test]
