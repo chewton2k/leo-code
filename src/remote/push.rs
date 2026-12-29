@@ -381,6 +381,14 @@ impl PushHub {
         pending.extend(alerts.into_iter().take(room));
     }
 
+    /// A phone may have switched a Mac off after its alert was raised.
+    pub(super) fn drop_muted_remote(&self, muted: &[(String, HashSet<String>)]) {
+        self.pending_remote.lock().unwrap().retain(|(owner, alert)| {
+            let Some(mac) = &alert.mac_id else { return true };
+            !muted.iter().any(|(who, macs)| who == owner && macs.contains(mac))
+        });
+    }
+
     pub(super) fn drop_remote_mac(&self, mac_id: &str) {
         self.pending_remote.lock().unwrap().retain(|(_, alert)| alert.mac_id.as_deref() != Some(mac_id));
         self.outbox.lock().unwrap().retain(|line| {

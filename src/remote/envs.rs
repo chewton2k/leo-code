@@ -30,6 +30,7 @@ const RECHECK_AFTER: Duration = Duration::from_secs(20);
 const WATCH_EVERY: Duration = Duration::from_secs(30);
 const WATCH_TICK: Duration = Duration::from_secs(5);
 const DESKTOP_ALERTS_CAP: usize = 64;
+const TRACKED_CAP: usize = 4096;
 const HOST_CAP: usize = 253;
 const SEG_CAP: usize = 128;
 const TARGET_LEVEL_REFUSED: &str = "That Mac does not allow this Mac to do that. Change it on that Mac in Settings → Environments.";
@@ -110,7 +111,8 @@ fn parse_remote_status(raw: &Value) -> Option<Status> {
 }
 
 fn safe_remote_text(raw: Option<&str>, key: &str, fallback: &str) -> String {
-    let clipped = push::clip(raw.unwrap_or(""));
+    let printable: String = raw.unwrap_or("").chars().filter(|c| !c.is_control() || c.is_whitespace()).collect();
+    let clipped = push::clip(&printable);
     if clipped.is_empty() || echoes(&clipped, key) {
         fallback.into()
     } else {
@@ -124,7 +126,7 @@ impl MacTracker {
         let mut seen = HashSet::new();
         let mut alerts = Vec::new();
         for t in threads {
-            let Some(tid) = t["id"].as_str().filter(|id| valid_seg(id)) else { continue };
+            let Some(tid) = t["id"].as_str().filter(|id| valid_seg(id) && !echoes(id, &mac.key)) else { continue };
             let Some(status) = parse_remote_status(&t["status"]) else { continue };
             let status = if t["held"].as_bool() == Some(true) { Status::Running } else { status };
             let turn = t["turn"].as_u64().unwrap_or(0);
@@ -163,7 +165,9 @@ impl MacTracker {
                 kind,
             });
         }
-        self.last.retain(|tid, _| seen.contains(tid));
+        if self.last.len() > TRACKED_CAP {
+            self.last.retain(|tid, _| seen.contains(tid));
+        }
         self.seeded = true;
         alerts
     }
@@ -1378,13 +1382,18 @@ impl Remote {
     }
 
     pub(super) fn poll_watched_macs(&self, core: &Arc<Core>) {
-        if !self.desktop_ready() {
-            return;
-        }
         let (global_notify, remote_enabled) = {
             let st = core.lock();
             (st.settings.notify, st.settings.remote)
         };
+        if !self.desktop_ready() {
+            if !remote_enabled {
+                let mut envs = self.envs.lock().unwrap();
+                envs.desktop_trackers.clear();
+                envs.phone_trackers.clear();
+            }
+            return;
+        }
         let sub_owners = if remote_enabled { self.push.active_sub_owners() } else { HashSet::new() };
         let active_phones = if remote_enabled && !sub_owners.is_empty() {
             self.phone_notify_targets()
@@ -1806,12 +1815,13 @@ impl Remote {
     }
 
     fn save_linked_mac(&self, core: &Core, mac: LinkedMac) -> Result<LinkedMac, PairError> {
+        let mut replaced = Vec::new();
         {
             let mut envs = self.envs.lock().unwrap();
-            let (replaced, mut next): (Vec<_>, Vec<_>) = envs.list.clone().into_iter().partition(|m| m.host == mac.host);
+            let (old_macs, mut next): (Vec<_>, Vec<_>) = envs.list.clone().into_iter().partition(|m| m.host == mac.host);
             next.push(mac.clone());
             save_macs(&core.store, &next).map_err(PairError::Save)?;
-            for old in replaced {
+            for old in &old_macs {
                 envs.statuses.remove(&old.id);
                 envs.caches.remove(&old.id);
                 envs.revoked.remove(&old.id);
@@ -1820,9 +1830,14 @@ impl Remote {
                 envs.phone_trackers.retain(|(m, _), _| m != &old.id);
                 envs.pending_desktop_alerts.retain(|a| a.mac_id != old.id);
             }
+            replaced.extend(old_macs.into_iter().map(|old| old.id).filter(|id| *id != mac.id));
             envs.revoked.remove(&mac.id);
             envs.statuses.insert(mac.id.clone(), MacState::Online);
             envs.list = next;
+        }
+        for id in replaced {
+            self.push.drop_remote_mac(&id);
+            self.prune_muted_mac(&core.store, &id);
         }
         core.update(|_| {});
         Ok(mac)
@@ -2623,6 +2638,13 @@ pub(super) mod tests {
             {"id": "t9", "title": "Already there", "who": "Seal", "status": "Idle"},
         ]), true, true, std::slice::from_ref(&phone));
         assert_eq!((d.len(), d[0].kind), (1, AlertKind::Finished));
+
+        let look = |threads: Value| observe(threads, true, true, std::slice::from_ref(&phone)).0;
+        let asking = json!({"id": "t10", "title": "De\u{1b}ploy\u{7}", "who": "Lynx", "status": "WaitingApproval"});
+        let d = look(json!([asking.clone(), {"id": &key[..32], "title": "x", "who": "y", "status": "WaitingApproval"}]));
+        assert_eq!((d.len(), d[0].title.as_str()), (1, "Deploy"), "no control characters, no key as an id");
+        assert!(look(json!([])).is_empty());
+        assert!(look(json!([asking])).is_empty(), "left the list and came back");
 
         remote.envs.lock().unwrap().pending_desktop_alerts.push_back(RemoteDesktopAlert {
             mac_id: mac_id.clone(),

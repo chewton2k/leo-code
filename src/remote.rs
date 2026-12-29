@@ -273,6 +273,7 @@ fn supervise(core: &Weak<Core>) {
             changed |= remote.set_https_host(helper.https_host());
             remote.set_dial_endpoint(helper.dial_endpoint());
             remote.push.ensure_vapid();
+            remote.push.drop_muted_remote(&remote.phone_notify_targets());
             remote.push.dispatch();
             for cmd in remote.push.drain_commands() {
                 if !helper.send_line(&cmd) {
@@ -6508,6 +6509,11 @@ mod tests {
         assert_eq!(payload["mac"], mac_id);
         assert_eq!(payload["thread"], "t-remote");
         assert_eq!(payload["body"], "Build needs your approval on Mac Studio");
+
+        remote.push.enqueue_remote_alerts(vec![(fingerprint(&phone_b), alert_for(push::AlertKind::Finished))]);
+        remote.push.drop_muted_remote(&[(fingerprint(&phone_b), [mac_id.clone()].into())]);
+        remote.push.dispatch();
+        assert!(remote.push.drain_commands().is_empty(), "switched off after it was raised");
 
         assert_eq!(home.request("PATCH", "/api/envs/missing/notify", &home.token, r#"{"notify":false}"#).0, 404);
         assert_eq!(home.request("PATCH", &format!("/api/envs/{mac_id}/notify"), &home.token, r#"{"notify":"yes"}"#).0, 400);

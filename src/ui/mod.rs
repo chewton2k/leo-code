@@ -1937,13 +1937,18 @@ impl App {
             let on_screen = self.thread_view_visible()
                 && self.remote_ui.selected_thread() == Some((alert.mac_id.as_str(), alert.thread_id.as_str()));
             if focused {
-                if alert.kind == crate::remote::RemoteAlertKind::Approval && !on_screen {
+                if !on_screen {
+                    let (what, tone) = match alert.kind {
+                        crate::remote::RemoteAlertKind::Approval => ("needs you", Tone::Ask),
+                        crate::remote::RemoteAlertKind::Finished => ("finished", Tone::Good),
+                        crate::remote::RemoteAlertKind::Failed => ("stopped with an error", Tone::Bad),
+                    };
                     self.toast_with_action(
-                        format!("“{}” needs you — on {}", alert.title, alert.mac_name),
+                        format!("“{}” {what} — on {}", alert.title, alert.mac_name),
                         "Open",
                         ToastAction::OpenRemoteThread { mac_id: alert.mac_id, thread_id: alert.thread_id },
                     )
-                    .tone = Tone::Ask;
+                    .tone = tone;
                 }
                 continue;
             }
