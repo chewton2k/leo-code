@@ -4,6 +4,22 @@ use egui::AtomExt as _;
 /// A pending undo: the file count being computed, and when it arrived (the confirm expires from then).
 type UndoAsk = (Job<Result<usize, String>>, Option<f64>);
 
+pub(super) enum RuleState {
+    Offer,
+    Secret,
+    Saved { project: String, previous: Option<crate::memory::Entry> },
+    Conflict { existing: String },
+    Dismissed,
+}
+
+pub(super) struct RuleOffer {
+    pub(super) state: RuleState,
+    pub(super) editing: bool,
+    pub(super) namespace: String,
+    pub(super) key: String,
+    pub(super) rule: String,
+}
+
 #[derive(Default)]
 pub(super) struct ChildLine {
     line: String,
@@ -285,6 +301,7 @@ impl App {
             ui.set_max_height(available.height());
             column_beside(ui, covered, |ui| {
                 written = ui.max_rect().x_range();
+                self.rule_offer_card(ui, thread);
                 self.composer(ui, thread, stop_shortcut);
             });
         });
@@ -703,6 +720,215 @@ impl App {
                     });
                 });
         });
+    }
+
+    fn rule_offer_card(&mut self, ui: &mut Ui, thread: Option<&Thread>) {
+        let Some(t) = thread else { return };
+        if t.is_worker() || t.walled || t.fixing() || t.project.is_empty() {
+            return;
+        }
+        let thread_id = t.id.clone();
+        let Some(mut offer) = self.rule_offers.remove(&thread_id) else { return };
+        let mut try_save: Option<bool> = None;
+        let mut undo = false;
+        let mut dismiss = false;
+        let mut reopen = false;
+        let ghost = |ui: &mut Ui, label: &str| {
+            ui.add(egui::Button::new(RichText::new(label).font(medium(12.5)).color(p().muted)).frame(false)).clicked()
+        };
+        let pair = |ui: &mut Ui, left_label: &str, right_label: &str, right_enabled: bool| -> (bool, bool) {
+            let gap = 8.0;
+            let col = ((ui.available_width() - gap) / 2.0).max(80.0);
+            let mut left = false;
+            let mut right = false;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                left = ui.add(secondary_button(left_label).min_size(egui::vec2(col, 34.0))).clicked();
+                right = ui.add_enabled(right_enabled, primary_button(right_label).min_size(egui::vec2(col, 34.0))).clicked();
+            });
+            (left, right)
+        };
+        let field = |ui: &mut Ui, text: &mut String, font: egui::FontId, bad: bool| {
+            ui.scope(|ui| {
+                let stroke = if bad { Stroke::new(1.0, p().bad) } else { Stroke::new(1.0, p().line) };
+                ui.visuals_mut().widgets.inactive.bg_stroke = stroke;
+                ui.visuals_mut().widgets.hovered.bg_stroke = stroke;
+                ui.visuals_mut().widgets.active.bg_stroke = if bad { Stroke::new(1.5, p().bad) } else { Stroke::new(1.0, p().link) };
+                ui.add(
+                    egui::TextEdit::singleline(text)
+                        .font(font)
+                        .margin(egui::Margin::symmetric(10, 7))
+                        .background_color(p().page)
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        };
+        let valid_fields = !offer.rule.trim().is_empty() && !offer.key.trim().is_empty();
+        let has_secret = crate::memory::looks_secret(&offer.rule) || crate::memory::looks_secret(&offer.key);
+
+        match &offer.state {
+            RuleState::Dismissed => {
+                egui::Frame::new()
+                    .fill(p().page)
+                    .stroke(Stroke::new(1.0, p().line))
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Nothing saved.").font(writing(12.5)).color(p().faint));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                reopen = ghost(ui, "Show again");
+                            });
+                        });
+                    });
+            }
+            RuleState::Saved { .. } => {
+                egui::Frame::new()
+                    .fill(p().raised)
+                    .stroke(Stroke::new(1.0, p().good))
+                    .corner_radius(14)
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(icon::CHECK_CIRCLE).font(icon_font(15.0)).color(p().good));
+                            ui.label(RichText::new("Rule saved").font(medium(13.5)).color(p().text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                undo = ghost(ui, "Undo");
+                            });
+                        });
+                    });
+            }
+            RuleState::Secret => {
+                egui::Frame::new()
+                    .fill(p().raised)
+                    .stroke(Stroke::new(1.0, p().bad))
+                    .corner_radius(14)
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(icon::SHIELD_WARNING).font(icon_font(15.0)).color(p().bad));
+                            ui.label(RichText::new("Looks like a secret").font(medium(13.5)).color(p().text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                chip(ui, "Blocked", p().bad, p().danger_wash());
+                            });
+                        });
+                        ui.add(egui::Label::new(RichText::new("Remove the token before saving this rule.").font(writing(12.5)).color(p().muted)).wrap());
+                        field(ui, &mut offer.rule, mono(12.0), has_secret);
+                        let (left, right) = pair(ui, "Not now", "Save rule", valid_fields && !has_secret);
+                        dismiss = left;
+                        if right {
+                            try_save = Some(false);
+                        }
+                    });
+            }
+            RuleState::Conflict { existing } => {
+                let existing_text = existing.clone();
+                egui::Frame::new()
+                    .fill(p().raised)
+                    .stroke(Stroke::new(1.0, p().warn))
+                    .corner_radius(14)
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(icon::WARNING).font(icon_font(15.0)).color(p().warn));
+                            ui.label(RichText::new("Replaces an existing rule").font(medium(13.5)).color(p().text));
+                        });
+                        ui.add(egui::Label::new(RichText::new(format!("Saved: \u{201c}{existing_text}\u{201d}")).font(writing(12.5)).color(p().muted)).wrap());
+                        let (left, right) = pair(ui, "Keep existing", "Replace", valid_fields && !has_secret);
+                        dismiss = left;
+                        if right {
+                            try_save = Some(true);
+                        }
+                    });
+            }
+            RuleState::Offer => {
+                egui::Frame::new()
+                    .fill(p().raised)
+                    .stroke(Stroke::new(1.0, p().line))
+                    .corner_radius(14)
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(icon::BOOKMARK_SIMPLE).font(icon_font(15.0)).color(p().muted));
+                            ui.label(RichText::new("Remember this?").font(medium(13.5)).color(p().text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ghost(ui, if offer.editing { "Done" } else { "Edit" }) {
+                                    offer.editing = !offer.editing;
+                                }
+                            });
+                        });
+                        if offer.editing {
+                            field(ui, &mut offer.rule, writing(13.0), false);
+                            let line_r = ui.cursor();
+                            ui.painter().hline(line_r.x_range(), line_r.min.y, Stroke::new(1.0, p().line));
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.add_sized([76.0, 28.0], egui::Label::new(RichText::new("Group").font(medium(12.0)).color(p().faint)).halign(Align::LEFT));
+                                let mut ns = match offer.namespace.as_str() {
+                                    "decisions" => 1usize,
+                                    "failures" => 2usize,
+                                    _ => 0usize,
+                                };
+                                let opts = [(0usize, "patterns"), (1usize, "decisions"), (2usize, "failures")];
+                                if choice(ui, &mut ns, &opts) {
+                                    offer.namespace = crate::memory::RULE_NAMESPACES[ns].to_string();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([76.0, 28.0], egui::Label::new(RichText::new("Key").font(medium(12.0)).color(p().faint)).halign(Align::LEFT));
+                                field(ui, &mut offer.key, mono(12.0), false);
+                            });
+                        } else {
+                            ui.add(egui::Label::new(RichText::new(&offer.rule).font(writing(13.5)).color(p().text)).wrap());
+                        }
+                        let (left, right) = pair(ui, "Not now", "Save rule", valid_fields);
+                        dismiss = left;
+                        if right {
+                            try_save = Some(false);
+                        }
+                    });
+            }
+        }
+        ui.add_space(10.0);
+
+        if dismiss {
+            offer.state = RuleState::Dismissed;
+            offer.editing = false;
+        } else if reopen {
+            offer.state = if crate::memory::looks_secret(&offer.rule) || crate::memory::looks_secret(&offer.key) {
+                RuleState::Secret
+            } else {
+                RuleState::Offer
+            };
+        } else if undo {
+            if let RuleState::Saved { project, previous } = std::mem::replace(&mut offer.state, RuleState::Offer) {
+                self.core.undo_rule(&project, &offer.namespace, &offer.key, previous);
+            }
+        } else if let Some(replace) = try_save {
+            match self.core.save_rule(&thread_id, &offer.namespace, &offer.key, &offer.rule, replace) {
+                Ok((project, previous)) => {
+                    offer.rule = offer.rule.trim().to_string();
+                    offer.key = offer.key.trim().to_string();
+                    offer.editing = false;
+                    offer.state = RuleState::Saved { project, previous };
+                }
+                Err(crate::memory::RuleError::Secret) => {
+                    offer.editing = false;
+                    offer.state = RuleState::Secret;
+                }
+                Err(crate::memory::RuleError::Conflict { existing }) => {
+                    offer.editing = false;
+                    offer.state = RuleState::Conflict { existing };
+                }
+                Err(crate::memory::RuleError::Invalid(msg)) => {
+                    self.toast_as(Tone::Warn, msg);
+                }
+            }
+        }
+        self.rule_offers.insert(thread_id, offer);
     }
 
     pub(super) fn header(&mut self, ui: &mut Ui, t: Option<&Thread>) {

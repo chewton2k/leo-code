@@ -277,6 +277,7 @@ pub struct App {
     environments: environments::Panel,
     remote_ui: remote_view::RemoteUi,
     rebind_refused: Option<String>,
+    rule_offers: HashMap<String, thread::RuleOffer>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -381,6 +382,7 @@ impl App {
             environments: Default::default(),
             remote_ui: Default::default(),
             rebind_refused: None,
+            rule_offers: HashMap::new(),
             core,
             _lock: lock,
             draft_owner: thread.clone().or_else(|| project.clone()),
@@ -851,6 +853,7 @@ impl App {
             return;
         }
         let picked = self.project.as_ref().filter(|_| self.thread.is_none()).and_then(|p| self.picked.remove(p));
+        let raw_text = text.clone();
         let text = picked.as_ref().map_or_else(|| text.clone(), |p| format!("{}\n\n{text}", p.block));
         let id = match &self.thread {
             Some(t) => t.clone(),
@@ -870,8 +873,36 @@ impl App {
             }
         };
         self.core.send_with(&id, &text, images);
+        self.record_rule_offer(&id, &raw_text);
         self.clear_draft();
         self.focus_composer = true;
+    }
+
+    fn record_rule_offer(&mut self, thread: &str, text: &str) {
+        self.rule_offers.remove(thread);
+        if crate::github::has_data(text) || crate::github::is_fix(text) {
+            return;
+        }
+        if self.core.rule_eligible(thread).is_none() {
+            return;
+        }
+        if let Some(draft) = crate::memory::detect_correction(text) {
+            let state = if crate::memory::looks_secret(&draft.rule) {
+                thread::RuleState::Secret
+            } else {
+                thread::RuleState::Offer
+            };
+            self.rule_offers.insert(
+                thread.to_string(),
+                thread::RuleOffer {
+                    state,
+                    editing: false,
+                    namespace: draft.namespace,
+                    key: draft.key,
+                    rule: draft.rule,
+                },
+            );
+        }
     }
 
     fn leo_command(&mut self, id: &str, name: &str, arg: &str) {
@@ -911,6 +942,7 @@ impl App {
         }
         match self.core.steer(&id, &text) {
             Ok(()) => {
+                self.record_rule_offer(&id, &text);
                 self.clear_draft();
                 self.focus_composer = true;
             }

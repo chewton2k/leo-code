@@ -8,9 +8,12 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const NAMESPACES: [&str; 5] = ["patterns", "decisions", "failures", "tasks", "swarm"];
+pub const RULE_NAMESPACES: [&str; 3] = ["patterns", "decisions", "failures"];
 pub const DEFAULT_NAMESPACE: &str = "patterns";
 const MAX_ENTRIES: usize = 500;
 const MAX_TRAJECTORIES: usize = 300;
+const MAX_RULE_CHARS: usize = 240;
+const MAX_RULE_LINES: usize = 4;
 const MAX_KEY_LEN: usize = 120;
 const MAX_VALUE_CHARS: usize = 2_000;
 const MAX_TAGS: usize = 8;
@@ -234,6 +237,142 @@ impl Journal {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleDraft {
+    pub namespace: String,
+    pub key: String,
+    pub rule: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuleError {
+    Secret,
+    Invalid(String),
+    Conflict { existing: String },
+}
+
+pub fn detect_correction(text: &str) -> Option<RuleDraft> {
+    let raw = text.trim();
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.contains("<!--")
+        || raw.ends_with('?')
+        || raw.chars().count() > MAX_RULE_CHARS
+        || raw.lines().count() > MAX_RULE_LINES
+    {
+        return None;
+    }
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.ends_with('?') {
+        return None;
+    }
+    let lower = normalized.to_lowercase();
+    const QUESTION_OPENERS: &[&str] = &[
+        "can you ", "could you ", "would you ", "will you ", "should we ", "should i ",
+        "do you ", "is there ", "are there ", "what ", "why ", "how ", "when ", "where ",
+        "maybe ", "i think ",
+    ];
+    if QUESTION_OPENERS.iter().any(|p| lower.starts_with(p)) {
+        return None;
+    }
+    let (body, stripped_no) = strip_opener(&normalized);
+    let body_lower = body.to_lowercase();
+    let replaces = stripped_no
+        && (body_lower.starts_with("use ") || [", not ", " never ", " rather than "].iter().any(|p| body_lower.contains(p)));
+    let matched = if let Some(rest) = strip_any_prefix(&body_lower, &["don't ", "dont ", "do not "]) {
+        const SOFT: &[&str] = &["worry", "mind", "bother", "forget"];
+        let trimmed_end = rest.trim_end_matches(['.', '!']);
+        !trimmed_end.is_empty() && rest.split_whitespace().count() >= 2 && !SOFT.iter().any(|s| trimmed_end == *s || trimmed_end == format!("{s} about it"))
+    } else if body_lower.starts_with("never ") || body_lower.starts_with("always ") {
+        body.split_whitespace().count() >= 3
+    } else if let Some(rest) = body_lower.strip_prefix("not ") {
+        const NOT_PLAIN: &[&str] = &[
+            "sure", "yet", "really", "now", "quite", "working", "showing", "compiling",
+            "passing", "failing", "loading", "bad", "good", "great", "needed", "necessary",
+            "possible", "able", "ready", "found", "there", "here", "that", "this", "what",
+            "why", "how",
+        ];
+        let first = rest.split_whitespace().next().unwrap_or("").trim_end_matches([',', '.', '!']);
+        let has_contrast = body_lower.contains(',') || body_lower.contains(" instead");
+        let words = rest.split_whitespace().count();
+        words >= 2 && !NOT_PLAIN.contains(&first) && (has_contrast || (!rest.starts_with("a ") && !rest.starts_with("an ") && !rest.starts_with("the ")))
+    } else {
+        replaces || has_instead_directive(&body_lower)
+    };
+    if !matched {
+        return None;
+    }
+    let rule = format_rule(body)?;
+    if rule.chars().count() < 8 {
+        return None;
+    }
+    let key = slugify_rule_key(&rule);
+    Some(RuleDraft { namespace: DEFAULT_NAMESPACE.into(), key, rule })
+}
+
+fn strip_any_prefix<'a>(s: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    prefixes.iter().find_map(|p| s.strip_prefix(p))
+}
+
+fn strip_opener(s: &str) -> (&str, bool) {
+    let mut cur = s.trim_start_matches(['"', '\'']).trim();
+    let lower = cur.to_lowercase();
+    for p in ["actually, ", "actually ", "wait, ", "hey, ", "sorry, ", "sorry ", "please ", "from now on, ", "from now on ", "in this repo, ", "in this project, "] {
+        if let Some(rest) = lower.starts_with(p).then(|| cur.get(p.len()..)).flatten() {
+            cur = rest.trim();
+            break;
+        }
+    }
+    let lower = cur.to_lowercase();
+    for p in ["no, ", "no — ", "no - ", "no. ", "no! "] {
+        if let Some(rest) = lower.starts_with(p).then(|| cur.get(p.len()..)).flatten() {
+            return (rest.trim(), true);
+        }
+    }
+    (cur, false)
+}
+
+fn has_instead_directive(lower: &str) -> bool {
+    let Some(idx) = lower.find(" instead") else { return false };
+    let after = &lower[idx + " instead".len()..];
+    let boundary = after.is_empty() || after.starts_with(['.', '!', ',', ';', ' ']);
+    boundary && idx >= 3
+}
+
+fn format_rule(body: &str) -> Option<String> {
+    let mut rule = body.trim().trim_end_matches(['"', '\'']).trim().to_string();
+    if rule.is_empty() {
+        return None;
+    }
+    if let Some(first) = rule.chars().next() {
+        let up: String = first.to_uppercase().collect();
+        rule = format!("{up}{}", &rule[first.len_utf8()..]);
+    }
+    if !rule.ends_with(['.', '!', ')', '`']) {
+        rule.push('.');
+    }
+    Some(clip_chars(&rule, MAX_VALUE_CHARS))
+}
+
+fn slugify_rule_key(rule: &str) -> String {
+    const EXTRA_STOP: &[&str] = &["dont", "never", "always", "instead", "bare", "only", "must", "keep", "put", "call", "pass"];
+    let mut parts: Vec<String> = Vec::new();
+    for tok in tokenize(rule) {
+        if EXTRA_STOP.contains(&tok.as_str()) || parts.contains(&tok) {
+            continue;
+        }
+        parts.push(tok);
+        if parts.len() == 4 {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        return "project-rule".into();
+    }
+    let slug = parts.join("-");
+    clip_chars(&slug, 40)
+}
+
 #[derive(Default)]
 struct MemoryState {
     projects: HashMap<String, ProjectMemory>,
@@ -416,6 +555,46 @@ fn tier_index(tier: &str) -> Option<usize> {
 
 const TIER_NAMES: [&str; 3] = ["small", "medium", "large"];
 
+fn write_entry(
+    mem: &mut ProjectMemory,
+    ns: &str,
+    key: &str,
+    value: String,
+    tags: Vec<String>,
+    scope: String,
+    pin: bool,
+    now: i64,
+    replace_pin: bool,
+) -> Result<Entry, String> {
+    if let Some(existing) = mem.entries.iter_mut().find(|e| e.namespace == ns && e.key == key && e.scope == scope) {
+        if existing.pin && !replace_pin {
+            return Err("cannot overwrite a pinned memory entry; unpin it in Settings first".to_string());
+        }
+        existing.value = value;
+        existing.tags = tags;
+        existing.pin = pin;
+        existing.updated_at = now;
+        Ok(existing.clone())
+    } else {
+        if mem.entries.iter().filter(|e| e.pin).count() >= MAX_ENTRIES {
+            return Err(format!("memory is full: all {MAX_ENTRIES} entries are pinned; unpin some in Settings first"));
+        }
+        let e = Entry {
+            namespace: ns.to_string(),
+            key: key.to_string(),
+            value,
+            tags,
+            scope,
+            pin,
+            hits: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        mem.entries.push(e.clone());
+        Ok(e)
+    }
+}
+
 impl Memory {
     fn with_project<R>(&self, store: &Store, project: &str, f: impl FnOnce(&mut ProjectMemory) -> R) -> R {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -540,36 +719,88 @@ impl Memory {
         let scope = if ns == "swarm" { scope.to_string() } else { String::new() };
         let now = now_secs();
         self.with_project(store, project, |mem| {
-            let entry = if let Some(existing) = mem.entries.iter_mut().find(|e| e.namespace == ns && e.key == key && e.scope == scope) {
-                if existing.pin {
-                    return Err("cannot overwrite a pinned memory entry; unpin it in Settings first".to_string());
-                }
-                existing.value = value;
-                existing.tags = tags;
-                existing.pin = pin;
-                existing.updated_at = now;
-                existing.clone()
-            } else {
-                if mem.entries.iter().filter(|e| e.pin).count() >= MAX_ENTRIES {
-                    return Err(format!("memory is full: all {MAX_ENTRIES} entries are pinned; unpin some in Settings first"));
-                }
-                let e = Entry {
-                    namespace: ns.to_string(),
-                    key: key.to_string(),
-                    value,
-                    tags,
-                    scope,
-                    pin,
-                    hits: 0,
-                    created_at: now,
-                    updated_at: now,
-                };
-                mem.entries.push(e.clone());
-                e
-            };
+            let entry = write_entry(mem, ns, key, value, tags, scope, pin, now, false)?;
             prune_entries(mem, now);
             persist(store, project, mem);
             Ok(entry)
+        })
+    }
+
+    pub fn save_rule(
+        &self,
+        store: &Store,
+        project: &str,
+        namespace: &str,
+        key: &str,
+        rule: &str,
+        replace: bool,
+    ) -> Result<Option<Entry>, RuleError> {
+        let ns = namespace.trim().to_lowercase();
+        let Some(ns) = RULE_NAMESPACES.iter().copied().find(|n| *n == ns) else {
+            return Err(RuleError::Invalid(format!("group must be one of: {}", RULE_NAMESPACES.join(", "))));
+        };
+        let key = key.trim();
+        let rule = rule.trim();
+        if key.is_empty() || key.chars().count() > MAX_KEY_LEN {
+            return Err(RuleError::Invalid(format!("key must be 1 to {MAX_KEY_LEN} characters")));
+        }
+        if rule.is_empty() || rule.chars().count() > MAX_VALUE_CHARS {
+            return Err(RuleError::Invalid(format!("rule must be 1 to {MAX_VALUE_CHARS} characters")));
+        }
+        if looks_secret(rule) || looks_secret(key) {
+            return Err(RuleError::Secret);
+        }
+        let now = now_secs();
+        self.with_project(store, project, |mem| {
+            let previous = mem.entries.iter().find(|e| e.namespace == ns && e.key == key && e.scope.is_empty()).cloned();
+            if let Some(existing) = &previous
+                && !replace
+                && existing.value != rule
+            {
+                return Err(RuleError::Conflict { existing: existing.value.clone() });
+            }
+            let tags = previous.as_ref().map(|e| e.tags.clone()).unwrap_or_default();
+            write_entry(mem, ns, key, rule.to_string(), tags, String::new(), true, now, true)
+                .map_err(RuleError::Invalid)?;
+            prune_entries(mem, now);
+            persist(store, project, mem);
+            Ok(previous)
+        })
+    }
+
+    pub fn undo_rule(
+        &self,
+        store: &Store,
+        project: &str,
+        namespace: &str,
+        key: &str,
+        previous: Option<Entry>,
+    ) -> Result<(), String> {
+        let ns = RULE_NAMESPACES
+            .iter()
+            .copied()
+            .find(|n| *n == namespace)
+            .ok_or_else(|| format!("unknown rule group {namespace:?}"))?;
+        let key = key.trim();
+        self.with_project(store, project, |mem| {
+            match previous {
+                Some(prev) => {
+                    if let Some(existing) = mem.entries.iter_mut().find(|e| e.namespace == ns && e.key == key && e.scope.is_empty()) {
+                        *existing = prev;
+                    } else {
+                        mem.entries.push(prev);
+                    }
+                    persist(store, project, mem);
+                }
+                None => {
+                    let before = mem.entries.len();
+                    mem.entries.retain(|e| !(e.namespace == ns && e.key == key && e.scope.is_empty()));
+                    if mem.entries.len() < before {
+                        persist(store, project, mem);
+                    }
+                }
+            }
+            Ok(())
         })
     }
 
@@ -954,33 +1185,65 @@ impl Memory {
         })
     }
 
-    /// Compact project memory snippet for worker context packs, bounded to `budget_chars`.
+    /// Compact project memory snippet for prompts, bounded to `budget_chars`.
     pub fn context_hints(&self, store: &Store, project: &str, task: &str, scope: &str, budget_chars: usize) -> String {
-        if project.is_empty() || task.trim().is_empty() || budget_chars == 0 {
+        if project.is_empty() || budget_chars == 0 {
             return String::new();
         }
         let mut out = String::new();
-        let lasting = self.search_raw(store, project, task, &["patterns", "decisions", "failures"], scope, 3);
-        let shared = self.search_raw(store, project, task, &["swarm"], scope, 2);
-        for (_, e) in lasting.iter().chain(&shared) {
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let pinned: Vec<Entry> = self.with_project(store, project, |mem| {
+            prune_entries(mem, now_secs());
+            let mut rows: Vec<Entry> = mem
+                .entries
+                .iter()
+                .filter(|e| {
+                    e.pin
+                        && e.scope.is_empty()
+                        && RULE_NAMESPACES.contains(&e.namespace.as_str())
+                        && !looks_secret(&e.key)
+                        && !looks_secret(&e.value)
+                })
+                .cloned()
+                .collect();
+            rows.sort_by_key(|e| std::cmp::Reverse(e.updated_at));
+            rows
+        });
+        for e in &pinned {
             let line = format!("- [{}] {}: {}\n", e.namespace, e.key, clip_chars(&e.value.replace('\n', " "), 180));
             if out.len() + line.len() > budget_chars {
-                break;
+                continue;
             }
+            seen.insert((e.namespace.clone(), e.key.clone()));
             out.push_str(&line);
         }
-        let q_toks = tokenize(task);
-        let warning = self.with_project(store, project, |mem| {
-            mem.trajectories
-                .iter()
-                .rev()
-                .find(|t| t.failed() && !t.failure.is_empty() && overlap_ratio(&q_toks, &tokenize(&t.task)) >= 0.55)
-                .map(|t| format!("- [past {}] {}\n", if t.spiked { "spike" } else { "failure" }, clip_chars(&t.failure.replace('\n', " "), 180)))
-        });
-        if let Some(w) = warning
-            && out.len() + w.len() <= budget_chars
-        {
-            out.push_str(&w);
+        if !task.trim().is_empty() {
+            let lasting = self.search_raw(store, project, task, &RULE_NAMESPACES, scope, 3);
+            let shared = self.search_raw(store, project, task, &["swarm"], scope, 2);
+            for (_, e) in lasting.iter().chain(&shared) {
+                if seen.contains(&(e.namespace.clone(), e.key.clone())) {
+                    continue;
+                }
+                let line = format!("- [{}] {}: {}\n", e.namespace, e.key, clip_chars(&e.value.replace('\n', " "), 180));
+                if out.len() + line.len() > budget_chars {
+                    break;
+                }
+                seen.insert((e.namespace.clone(), e.key.clone()));
+                out.push_str(&line);
+            }
+            let q_toks = tokenize(task);
+            let warning = self.with_project(store, project, |mem| {
+                mem.trajectories
+                    .iter()
+                    .rev()
+                    .find(|t| t.failed() && !t.failure.is_empty() && overlap_ratio(&q_toks, &tokenize(&t.task)) >= 0.55)
+                    .map(|t| format!("- [past {}] {}\n", if t.spiked { "spike" } else { "failure" }, clip_chars(&t.failure.replace('\n', " "), 180)))
+            });
+            if let Some(w) = warning
+                && out.len() + w.len() <= budget_chars
+            {
+                out.push_str(&w);
+            }
         }
         out.trim_end().to_string()
     }
@@ -1286,5 +1549,85 @@ mod tests {
         mem.clear(&s, "p");
         // Immediately reading before flush must still see empty memory.
         assert_eq!(mem.stats(&s, "p").entries, 0);
+    }
+
+    #[test]
+    fn detect_correction_catches_rules_and_skips_ordinary_messages() {
+        let hit = detect_correction("No, run cargo test -- --test-threads=2, never bare cargo test.").unwrap();
+        assert_eq!(hit.namespace, "patterns");
+        assert_eq!(hit.rule, "Run cargo test -- --test-threads=2, never bare cargo test.");
+        assert!(!hit.key.is_empty());
+
+        for yes in [
+            "don't use unwrap in production code",
+            "Do not call git push --force",
+            "Never commit .env files",
+            "Always run cargo check before replying",
+            "Use pnpm instead of npm",
+            "Not bare cargo test, use --test-threads=2",
+            "Actually, always format imports alphabetically",
+            "Always pass ghp_1234567890abcdefghijklmnopqrstuv for the staging GitHub API.",
+        ] {
+            assert!(detect_correction(yes).is_some(), "expected match for {yes:?}");
+        }
+        let secret = detect_correction("Always pass ghp_1234567890abcdefghijklmnopqrstuv for staging.").unwrap();
+        assert!(looks_secret(&secret.rule));
+
+        let long_task = format!(
+            "Please refactor the upload handler so retries use exponential backoff, add unit tests for transient 503 errors, update the metrics counter, and make sure we don't drop the request body when replaying a POST request. {}",
+            "Keep the existing public API unchanged."
+        );
+        for no in [
+            "",
+            "no problem",
+            "No, that's wrong, revert it",
+            "no, I meant the other file",
+            "No, thanks",
+            "no, worries!",
+            "can you fix the bug",
+            "Can you fix the bug in sidebar.rs?",
+            "Don't we need a test for this?",
+            "not sure",
+            "Not yet, still checking",
+            "/leo:review",
+            "Please fix this\nline 2\nline 3\nline 4\nline 5\ndon't forget",
+            long_task.as_str(),
+        ] {
+            assert!(detect_correction(no).is_none(), "unexpected match for {no:?}");
+        }
+    }
+
+    #[test]
+    fn save_rule_handles_secrets_conflicts_replace_undo_and_unrelated_hints() {
+        let dir = TestDir::new();
+        let s = store(&dir);
+        let mem = Memory::default();
+        assert_eq!(
+            mem.save_rule(&s, "p", "patterns", "token", "Always pass ghp_1234567890abcdefghijklmnopqrstuv", false),
+            Err(RuleError::Secret)
+        );
+        assert!(matches!(mem.save_rule(&s, "p", "swarm", "k", "nope", false), Err(RuleError::Invalid(_))));
+        assert!(matches!(mem.save_rule(&s, "p", "tasks", "k", "nope", false), Err(RuleError::Invalid(_))));
+
+        let prev = mem.save_rule(&s, "p", "patterns", "test-command", "Run cargo test -- --test-threads=2.", false).unwrap();
+        assert!(prev.is_none());
+        let conflict = mem.save_rule(&s, "p", "patterns", "test-command", "Run nextest instead.", false);
+        assert_eq!(conflict, Err(RuleError::Conflict { existing: "Run cargo test -- --test-threads=2.".into() }));
+
+        let hints = mem.context_hints(&s, "p", "add retry button to settings", "", 700);
+        assert!(hints.contains("test-command: Run cargo test -- --test-threads=2."), "{hints}");
+
+        let old = mem.save_rule(&s, "p", "patterns", "test-command", "Run nextest instead.", true).unwrap();
+        assert_eq!(old.as_ref().map(|e| e.value.as_str()), Some("Run cargo test -- --test-threads=2."));
+        assert_eq!(mem.get(&s, "p", Some("patterns"), "test-command", "").unwrap().unwrap().value, "Run nextest instead.");
+
+        mem.undo_rule(&s, "p", "patterns", "test-command", old).unwrap();
+        let restored = mem.get(&s, "p", Some("patterns"), "test-command", "").unwrap().unwrap();
+        assert_eq!(restored.value, "Run cargo test -- --test-threads=2.");
+        assert!(restored.pin);
+
+        mem.save_rule(&s, "p", "decisions", "pkg-mgr", "Use pnpm.", false).unwrap();
+        mem.undo_rule(&s, "p", "decisions", "pkg-mgr", None).unwrap();
+        assert!(mem.get(&s, "p", Some("decisions"), "pkg-mgr", "").unwrap().is_none());
     }
 }

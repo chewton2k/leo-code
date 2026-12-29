@@ -1133,7 +1133,12 @@ fn delegate(
     route(&asked, provider, "default")?;
     let key = key.map(|key| (parent.to_string(), key.to_string()));
     let found = if pack && !repo.is_empty() { graph::relevant(&tree, task, 8) } else { vec![] };
-    let mem_hints = if pack && !project_id.is_empty() { core.memory.context_hints(&core.store, &project_id, task, parent, 700) } else { String::new() };
+    let parent_allows_memory = core.lock().thread(parent).is_some_and(|p| !p.walled && !p.fixing());
+    let mem_hints = if pack && parent_allows_memory && !project_id.is_empty() {
+        core.memory.context_hints(&core.store, &project_id, task, parent, 700)
+    } else {
+        String::new()
+    };
     let stat = if found.is_empty() || isolate { String::new() } else { diff_stat(&tree, &[]) };
     let hints = if found.is_empty() && mem_hints.is_empty() { String::new() } else { context_pack(&tree, task, &found, &stat, &mem_hints) };
     let named = if isolate || found.is_empty() { vec![] } else { graph::named_files(&tree, task) };
