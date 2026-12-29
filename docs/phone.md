@@ -125,5 +125,5 @@ A thread's **Run** button can show a dev server, such as `localhost:3000`, in th
 - One port at a time, and only a program running from the thread's project folder. A server inside Docker is refused, and so is one in a walled job's folder, or above it while that job is working. Starting a pull request fix stops sharing.
 - An app keeps its port, so what it stores on the phone is still there next time. After 32 different apps, the one opened longest ago gives up its port. Apps cannot install service workers.
 - **Only open apps you trust.** The browser treats ports on one computer as one site, so an app's code is not fully walled off from another previewed app: cookies can pass between them, over HTTP it can send requests to the other app (over HTTPS it can only open it), and a Leo tab loaded before this feature can still leave the phone's key where an app can read it until you reload that tab.
-- **Stop sharing**, signing out, turning phone access off, quitting Leo or 12 hours closes it at once.
+- **Stop sharing**, signing out, turning phone access off, quitting Leo or 12 hours closes it at once. A phone that cannot reach your Mac while signing out says so.
 - The app is reached over your tailnet, never the public internet. If it calls a second local port, those calls do not work from the phone.

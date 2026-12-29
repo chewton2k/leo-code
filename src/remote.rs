@@ -1048,7 +1048,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
                     ["history"] => past(&core.lock(), &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
                     ["push", "status"] => remote.push.status(&body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
                     ["preview", "stop"] => {
-                        remote.preview.leave(&request.token);
+                        remote.preview.leave(&fingerprint(&request.token));
                         Ok((200, json!({})))
                     }
                     ["push", "subscribe"] => remote.push.subscribe(&core.store, &body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
@@ -5453,6 +5453,9 @@ mod tests {
 
         let silent = serve("");
         let get = share();
+        let preview = &r.core.remote.get().unwrap().preview;
+        preview.leave("another phone");
+        assert!(preview.port_for(&r.id).is_some(), "another phone leaving keeps this one open");
         let (took, stopped) = std::thread::scope(|scope| {
             let waiting = scope.spawn(|| ask(get));
             std::thread::sleep(Duration::from_millis(500));

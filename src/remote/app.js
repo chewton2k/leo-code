@@ -4732,7 +4732,10 @@ function renderProvidersScreen() {
 async function signOutPhone() {
   let pushFailed = false;
   let endpoint = pushState.endpoint;
-  await api("/api/preview/stop", {}).catch(() => {});
+  let shareMayStay = false;
+  await api("/api/preview/stop", {}).catch((error) => {
+    shareMayStay = error !== 401;
+  });
   try {
     const registration = await navigator.serviceWorker?.getRegistration();
     const subscription = await registration?.pushManager?.getSubscription();
@@ -4751,7 +4754,9 @@ async function signOutPhone() {
     }
   }
   signedOut("manual");
-  if (pushFailed) {
+  if (shareMayStay) {
+    note("Signed out, but could not reach your Mac. Remove this phone on your Mac to stop a shared app.", "error");
+  } else if (pushFailed) {
     note("Signed out, but could not turn off push notifications. Remove this device on your Mac to clear them.", "error");
   }
 }

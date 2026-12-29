@@ -235,10 +235,10 @@ impl Preview {
         }
     }
 
-    pub(super) fn leave(&self, device: &str) {
+    pub(super) fn leave(&self, phone: &str) {
         let mut share = self.share.lock().unwrap();
-        self.closes.fetch_add(1, Ordering::Release);
-        if share.take_if(|share| same(share.device.as_bytes(), device.as_bytes())).is_some() {
+        if share.take_if(|share| fingerprint(&share.device) == phone).is_some() {
+            self.closes.fetch_add(1, Ordering::Release);
             self.cut();
         }
     }

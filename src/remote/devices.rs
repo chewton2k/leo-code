@@ -440,9 +440,10 @@ impl Remote {
         let mut next = devices.list.clone();
         next[at].level = level;
         write_devices(&core.store, &next)?;
+        let phone = next[at].hash.clone();
         devices.list = next;
         devices.saved = unix_now();
-        self.preview.close();
+        self.preview.leave(&phone);
         Ok(())
     }
 
@@ -518,7 +519,7 @@ impl Remote {
         devices.list = next;
         devices.saved = unix_now();
         self.push.revoke(&core.store, &device.hash);
-        self.preview.close();
+        self.preview.leave(&device.hash);
         Ok(())
     }
 
@@ -535,7 +536,7 @@ impl Remote {
             devices.list = next;
             devices.saved = unix_now();
             self.push.revoke(&core.store, &device.hash);
-            self.preview.close();
+            self.preview.leave(&device.hash);
             true
         };
         if removed {
