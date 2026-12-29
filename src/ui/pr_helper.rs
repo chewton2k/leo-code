@@ -557,7 +557,7 @@ impl Detail {
                         };
                         let ink = if active { p().page } else { color };
                         job.append(&format!(" {count}"), 0.0, fmt(ink, font.clone()));
-                        job.append(glyph, 0.0, fmt(ink, icon_font(11.0)));
+                        job.append(glyph, 2.0, fmt(ink, icon_font(11.0)));
                     }
                 }
             }
