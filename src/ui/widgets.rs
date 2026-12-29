@@ -324,7 +324,7 @@ pub(super) fn row_of(ui: &mut Ui, height: f32, label: &str, selected: bool, inde
     resp
 }
 
-/// An on/off switch: a small track and knob, ink when on.
+/// An on/off switch: green when on, so it reads as state at a glance.
 pub(super) fn switch(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(36.0, 22.0), Sense::click());
     if resp.clicked() {
@@ -332,16 +332,18 @@ pub(super) fn switch(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, resp.enabled(), *on, label));
     let t = if ui.style().animation_time == 0.0 { u8::from(*on) as f32 } else { ui.ctx().animate_bool(resp.id, *on) };
-    ui.painter().rect_filled(rect, 11, p().tint.lerp_to_gamma(p().text, t));
+    let hover = if resp.hovered() { 1.12 } else { 1.0 };
+    let track = p().faint.gamma_multiply(0.55).lerp_to_gamma(p().good, t).gamma_multiply(hover);
+    ui.painter().rect_filled(rect, 11, track);
     let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
-    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 9.0, p().muted.lerp_to_gamma(p().page, t));
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 8.0, p().knob());
     if resp.has_focus() {
         ui.painter().rect_stroke(rect.expand(2.0), 13, Stroke::new(2.0, p().text), egui::StrokeKind::Outside);
     }
     resp.clicked()
 }
 
-/// A segmented control: a `tint` track with a lighter pill that slides to the chosen option; true when the value changed.
+/// A segmented control as wide as its labels, with a pill that slides to the chosen option; true when the value changed.
 pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     segmented(ui, value, options, None)
 }
@@ -356,13 +358,14 @@ pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, option
     let mut widths: Vec<f32> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), medium(13.0), p().muted).size().x + padding).collect();
     let mut total = widths.iter().sum::<f32>() + 6.0;
     let mut columns = options.len();
-    if !compact {
-        total = ui.available_width();
+    let available = if ui.layout().main_wrap() { ui.max_rect().width() } else { ui.available_width() };
+    if !compact && total > available {
         let widest = widths.iter().copied().fold(1.0, f32::max);
-        let fit = (((total - 6.0) / widest) as usize).clamp(1, options.len());
+        let fit = (((available - 6.0) / widest) as usize).clamp(1, options.len());
         columns = options.len().div_ceil(options.len().div_ceil(fit));
+        total = available;
         widths.fill((total - 6.0).max(1.0) / columns as f32);
-    } else if total > ui.available_width() {
+    } else if compact && total > ui.available_width() {
         let mut changed = false;
         egui::ComboBox::from_id_salt(ui.next_auto_id())
             .selected_text(options.iter().find(|(v, _)| v == value).map_or("Choose", |(_, label)| *label))
@@ -404,11 +407,11 @@ pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, option
             px = ui.ctx().animate_value_with_time(resp.id, px, duration);
             pw = ui.ctx().animate_value_with_time(resp.id.with("w"), pw, duration);
         }
-        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, line)), 8, p().pill());
+        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, line)), 8, p().link);
     }
     for (i, (v, label)) in options.iter().enumerate() {
         hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled(), *v == *value, *label));
-        let color = if *v == *value || hits[i].hovered() { p().text } else { p().muted };
+        let color = if *v == *value { p().page } else if hits[i].hovered() { p().text } else { p().muted };
         ui.painter().text(segs[i].center(), egui::Align2::CENTER_CENTER, *label, medium(13.0), color);
         if hits[i].has_focus() {
             ui.painter().rect_stroke(segs[i], 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
@@ -493,11 +496,18 @@ pub(super) fn label_with_note(ui: &mut Ui, label: &str, note: &str) {
         ui.add(egui::Label::new(RichText::new(label).color(p().text)).wrap());
         return;
     }
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         ui.add(egui::Label::new(RichText::new(label).color(p().text)).wrap());
-        ui.add(egui::Label::new(RichText::new(note).size(12.0).color(p().faint)).wrap());
+        info(ui, note);
     });
+}
+
+/// A quiet ⓘ that holds the explanation until it is wanted.
+pub(super) fn info(ui: &mut Ui, note: &str) {
+    let resp = ui.add(egui::Label::new(ico(icon::INFO).size(14.0).color(p().faint)).sense(Sense::hover()));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, note));
+    resp.on_hover_text(note);
 }
 
 /// A label, its note and a switch on one row.
