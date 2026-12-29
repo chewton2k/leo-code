@@ -169,6 +169,24 @@ impl Canvas {
         }
     }
 
+    fn put(&mut self, x: i64, y: i64, alpha: f64) {
+        if x >= 0 && y >= 0 && (x as usize) < self.width && (y as usize) < self.height {
+            self.alpha[y as usize * self.width + x as usize] = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
+        }
+    }
+
+    fn fill(&mut self, left: i64, top: i64, right: i64, bottom: i64, alpha: f64) {
+        for y in top.max(0)..bottom.min(self.height as i64) {
+            for x in left.max(0)..right.min(self.width as i64) {
+                self.put(x, y, alpha);
+            }
+        }
+    }
+
+    fn span(&mut self, centre: i64, half: i64, top: i64, bottom: i64, alpha: f64) {
+        self.fill(centre - half, top, centre + half + 1, bottom, alpha);
+    }
+
     fn dot(&mut self, x: f64, y: f64, alpha: f64) {
         self.set((x * SCALE).round() as i64, (y * SCALE).round() as i64, alpha);
     }
@@ -221,7 +239,7 @@ pub(crate) fn render(scene: &str, [width, height]: [usize; 2]) -> ColorImage {
         "galaxy" => galaxy(&mut canvas, w, h),
         "moonrise" => moonrise(&mut canvas, w, h),
         "bamboo" => bamboo(&mut canvas, w, h),
-        "temple" => temple(&mut canvas, w, h),
+        "temple" => temple(&mut canvas),
         "none" => {}
         _ => constellation(&mut canvas, w, h),
     }
@@ -392,109 +410,99 @@ fn bamboo(canvas: &mut Canvas, w: f64, h: f64) {
     canvas.stars(w, h * 0.9, 11, |x, _| x > w * 0.3 && x < w * 0.7);
 }
 
-fn temple(canvas: &mut Canvas, w: f64, h: f64) {
-    let ground = h * 0.86;
-    let cx = w * 0.8;
-    let unit = (w * 0.0042).min(h * 0.0058);
-    if unit <= 0.0 {
-        return;
-    }
-    let step = 1.0 / SCALE;
-    let ridge = |x: f64, base: f64, amp: f64, seed: f64| base - fbm(x / 34.0 + seed, seed) * amp;
-    canvas.dither(|x, y| {
-        let far = ridge(x, h * 0.82, h * 0.3, 3.0);
-        let near = ridge(x, h * 0.93, h * 0.16, 9.0);
-        if y > near {
-            0.2 + 0.12 * ((y - near) / 20.0).clamp(0.0, 1.0)
-        } else if y > far {
-            0.12
-        } else {
-            0.0
-        }
-    });
-    let mut x = 0.0;
-    while x < w {
-        canvas.dot(x, ridge(x, h * 0.82, h * 0.3, 3.0), 0.3);
-        canvas.dot(x, ridge(x, h * 0.93, h * 0.16, 9.0), 0.42);
-        x += step;
-    }
-    let draw_box = |canvas: &mut Canvas, x0: f64, y0: f64, x1: f64, y1: f64, v: f64| {
-        let mut y = y0;
-        while y < y1 {
-            let mut x = x0;
-            while x < x1 {
-                canvas.dot(x, y, v);
-                x += step;
+fn temple(canvas: &mut Canvas) {
+    let (width, height) = (canvas.width as f64, canvas.height as f64);
+    let (columns, rows) = (canvas.width as i64, canvas.height as i64);
+    let scale = (width / 590.0).min(height / 450.0).max(0.42);
+    let cells = |length: f64| (length * scale).round() as i64;
+    let ground = rows - cells(30.0);
+
+    let (moon_x, moon_y, radius) = ((width * 0.6) as i64, (height * 0.2) as i64, cells(22.0).max(5));
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            if dx * dx + dy * dy <= radius * radius + radius * 4 / 5 {
+                canvas.put(moon_x + dx, moon_y + dy, 0.62);
             }
-            y += step;
         }
-    };
-    let roof = |canvas: &mut Canvas, y: f64, half: f64, rise: f64| {
-        if half <= 0.0 {
-            return;
+    }
+    for i in 0..columns * rows / 3400 {
+        let (x, y) = ((hash(i, 1) * width) as i64, (hash(i, 2) * height * 0.55) as i64);
+        if ((x - moon_x) as f64).hypot((y - moon_y) as f64) <= radius as f64 * 2.2 {
+            continue;
         }
-        let mut x = -half;
-        while x <= half {
-            let t = x.abs() / half;
-            let lip = y - t.powi(4) * rise * 0.8;
-            let topy = y - rise * (1.0 - t.powf(0.55)) - t.powi(4) * rise * 0.8;
-            let mut q = topy;
-            while q <= lip {
-                canvas.dot(cx + x, q, 0.5);
-                q += step;
+        canvas.put(x, y, 0.4 + 0.3 * hash(i, 3));
+        if i % 17 == 0 {
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                canvas.put(x + dx, y + dy, 0.3);
             }
-            canvas.dot(cx + x, lip, 0.95);
-            canvas.dot(cx + x, topy, 0.75);
-            x += step;
+            canvas.put(x, y, 0.95);
         }
-    };
-    let mut y = ground;
-    draw_box(canvas, cx - 30.0 * unit, y - 5.0 * unit, cx + 30.0 * unit, y, 0.42);
-    y -= 5.0 * unit;
-    for (i, (half, eave, tall)) in [(19.0, 34.0, 19.0), (15.0, 28.0, 15.0), (12.0, 23.0, 13.0), (9.0, 18.0, 11.0)].into_iter().enumerate() {
-        draw_box(canvas, cx - half * unit, y - tall * unit, cx + half * unit, y, 0.3);
-        for s in [-0.55, 0.0, 0.55] {
-            let ink = if i == 0 && s == 0.0 { 1.0 } else { 0.82 };
-            draw_box(canvas, cx + s * half * unit - 1.3 * unit, y - tall * unit * 0.62, cx + s * half * unit + 1.3 * unit, y - tall * unit * 0.2, ink);
+    }
+
+    for x in 0..columns {
+        let from_peak = x as f64 - width * 0.34;
+        let slope = from_peak.abs() / (250.0 * scale);
+        if slope < 1.0 {
+            let high = 150.0 * scale;
+            let top = ground - (high * (1.0 - slope).powf(1.5) * 1.12).min(high * 0.9).round() as i64;
+            canvas.fill(x, top, x + 1, ground, 0.13);
+            let tooth = ((from_peak / (21.0 * scale)).rem_euclid(2.0) - 1.0).abs();
+            canvas.fill(x, top, x + 1, ground - (high * (0.6 + 0.08 * tooth)).round() as i64, 0.3);
         }
-        y -= tall * unit;
-        roof(canvas, y, eave * unit, 8.0 * unit);
-        y -= 7.0 * unit;
+        let turn = x as f64 / width * std::f64::consts::TAU;
+        let hill = 30.0 + 16.0 * (turn * 1.6 + 0.6).cos() + 7.0 * (turn * 3.7).cos();
+        canvas.fill(x, ground - cells(hill), x + 1, ground, 0.22);
     }
-    draw_box(canvas, cx - 0.6, y - 20.0 * unit, cx + 0.6, y, 0.85);
-    for k in 0..4 {
-        let kf = k as f64;
-        draw_box(canvas, cx - (4.0 - kf) * unit, y - (4.0 + kf * 4.0) * unit, cx + (4.0 - kf) * unit, y - (3.0 + kf * 4.0) * unit, 0.8);
-    }
-    let gx = w * 0.17;
-    let g = unit * 1.15;
-    draw_box(canvas, gx - 13.0 * g, ground - 30.0 * g, gx - 10.0 * g, ground, 0.55);
-    draw_box(canvas, gx + 10.0 * g, ground - 30.0 * g, gx + 13.0 * g, ground, 0.55);
-    draw_box(canvas, gx - 16.0 * g, ground - 24.0 * g, gx + 16.0 * g, ground - 21.5 * g, 0.55);
-    let mut x = -20.0 * g;
-    while x <= 20.0 * g {
-        let lift = (x.abs() / (20.0 * g)).powi(3) * 4.0 * g;
-        let mut q = 0.0;
-        while q < 3.0 * g {
-            canvas.dot(gx + x, ground - 33.0 * g - lift + q, if q < 1.0 { 0.95 } else { 0.55 });
-            q += step;
-        }
-        x += step;
-    }
-    let mx = w * 0.55;
-    let my = h * 0.22;
-    let radius = (w * 0.045).min(h * 0.075);
-    canvas.dither(|x, y| {
-        let d = (x - mx).hypot(y - my);
-        if d < radius {
-            (0.95 - (x - mx + radius * 0.4).hypot(y - my + radius * 0.4) / (radius * 4.0)).clamp(0.0, 1.0)
-        } else if d < radius * 3.0 {
-            0.3 * (-(d - radius) / 6.0).exp()
+    canvas.fill(0, ground, columns, rows, 0.26);
+    canvas.fill(0, ground, columns, ground + 1, 0.55);
+
+    let pagoda = (width * 0.82).round() as i64;
+    let mut y = ground - cells(9.0);
+    canvas.span(pagoda, cells(46.0), y, ground, 0.5);
+    canvas.span(pagoda, cells(46.0), y, y + 1, 0.85);
+    for (tier, (half, tall, eave)) in [(27.0, 30.0, 54.0), (22.0, 21.0, 45.0), (17.0, 18.0, 36.0), (13.0, 16.0, 28.0)].into_iter().enumerate() {
+        let top = y - cells(tall);
+        canvas.span(pagoda, cells(half), top, y, 0.4);
+        if tier == 0 {
+            canvas.span(pagoda, cells(6.0), y - cells(19.0), y, 1.0);
+            for side in [-1, 1] {
+                canvas.span(pagoda + side * cells(17.0), cells(3.0), y - cells(19.0), y - cells(10.0), 0.78);
+            }
         } else {
-            0.0
+            canvas.span(pagoda, cells(3.0), top + cells(tall * 0.42), y - cells(tall * 0.12), 0.92);
         }
-    });
-    canvas.stars(w, h * 0.6, 5, |x, y| (x - mx).hypot(y - my) > radius + 5.0 && (x - cx).abs() > 36.0 * unit);
+        let reach = cells(eave);
+        for dx in -reach..=reach {
+            let out = dx.abs() as f64 / reach as f64;
+            let crest = top - cells(13.0 * (1.0 - out).powi(2) + 3.0 + 7.0 * out.powi(3));
+            canvas.fill(pagoda + dx, crest, pagoda + dx + 1, top - cells(7.0 * out.powi(3)) + 1, 0.64);
+            canvas.put(pagoda + dx, crest, 0.95);
+        }
+        y = top - cells(9.0);
+    }
+    let tip = y - cells(34.0);
+    canvas.span(pagoda, cells(0.8), tip, y + cells(3.0), 0.8);
+    for ring in 0..4 {
+        let at = y - cells(4.0 + 7.0 * f64::from(ring));
+        canvas.span(pagoda, cells(7.0 - f64::from(ring)), at, at + cells(2.0).max(1), 0.85);
+    }
+    canvas.span(pagoda, cells(2.0), tip - cells(4.0), tip, 0.95);
+
+    let gate = (width * 0.15).round() as i64;
+    let tall = cells(84.0);
+    for side in [-1, 1] {
+        let post = gate + side * cells(30.0);
+        canvas.span(post, cells(3.2), ground - tall, ground, 0.62);
+        canvas.span(post, cells(5.5), ground - cells(6.0), ground, 0.8);
+    }
+    canvas.span(gate, cells(42.0), ground - cells(66.0), ground - cells(60.0), 0.62);
+    canvas.span(gate, cells(3.5), ground - tall, ground - cells(66.0), 0.62);
+    let reach = cells(50.0);
+    for dx in -reach..=reach {
+        let under = ground - tall - cells(7.0 * (dx.abs() as f64 / reach as f64).powi(3));
+        canvas.fill(gate + dx, under - cells(9.0), gate + dx + 1, under + 1, 0.62);
+        canvas.fill(gate + dx, under - cells(9.0), gate + dx + 1, under - cells(5.0), 0.9);
+    }
 }
 
 #[cfg(test)]
