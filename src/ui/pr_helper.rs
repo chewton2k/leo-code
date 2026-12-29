@@ -80,19 +80,19 @@ fn meta(ui: &mut Ui, pull: &PullInfo) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(RichText::new(format!("−{}", pull.removed)).font(mono(11.5)).color(p().bad));
             ui.label(RichText::new(format!("+{}", pull.added)).font(mono(11.5)).color(p().good));
+            chip(ui, color, state);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(egui::Label::new(RichText::new(&pull.author).size(12.0).color(p().muted)).truncate());
             });
         });
     });
-    chip(ui, color, state);
 }
 
 fn pull_row(ui: &mut Ui, pull: &PullInfo) -> bool {
     let (icon, color, state) = status(&pull.pr);
     let title = github::one_line(&pull.pr.title, 256);
     let label = format!("#{} {title} by {}, {state}", pull.pr.number, pull.author);
-    row_of(ui, 78.0, &label, false, 0.0, |ui| {
+    row_of(ui, 58.0, &label, false, 0.0, |ui| {
         ui.style_mut().interaction.selectable_labels = false;
         ui.label(ico(icon).color(color));
         ui.vertical(|ui| {
@@ -316,7 +316,7 @@ impl Detail {
         let busy = state.running.is_some() || state.posting;
         let mut start = self.command.take();
         let mut focus = false;
-        let height = (ui.available_height() - 58.0).max(50.0);
+        let height = (ui.available_height() - 76.0).max(50.0);
         let mut scroll = egui::ScrollArea::vertical().id_salt(("pull-detail", &pull.pr.url)).max_height(height).auto_shrink([false, false]);
         if std::mem::take(&mut self.to_top) || start.is_some() {
             scroll = scroll.vertical_scroll_offset(0.0);
@@ -335,11 +335,6 @@ impl Detail {
             let mut options = vec![(None, "Auto")];
             options.extend(allowed.iter().map(|&by| (Some(by), by.short_label())));
             let mut selected = settings.pr_provider.filter(|p| allowed.contains(p));
-            if choice(ui, &mut selected, &options) {
-                settings.pr_provider = selected;
-                app.core.save_settings(settings);
-            }
-            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 for (action, glyph) in
@@ -357,6 +352,25 @@ impl Detail {
                     if response.clicked() && !response.double_clicked() {
                         start = Some((action, String::new()));
                     }
+                }
+                let chosen = options.iter().find(|(by, _)| *by == selected).map_or("Auto", |(_, label)| *label);
+                let mut changed = false;
+                if ui.available_size_before_wrap().x < 92.0 {
+                    ui.end_row();
+                }
+                egui::ComboBox::from_id_salt("pr-provider")
+                    .width(72.0)
+                    .selected_text(RichText::new(chosen).size(12.5).color(p().muted))
+                    .show_ui(ui, |ui| {
+                        for &(by, label) in &options {
+                            changed |= ui.selectable_value(&mut selected, by, label).changed();
+                        }
+                    })
+                    .response
+                    .on_hover_text("Which agent answers");
+                if changed {
+                    settings.pr_provider = selected;
+                    app.core.save_settings(settings.clone());
                 }
             });
             if let Some(action) = state.running {
@@ -393,6 +407,7 @@ impl Detail {
                 egui::TextEdit::singleline(&mut self.question)
                     .id_salt(("pr-ask", &pull.pr.url))
                     .hint_text("Ask about this PR…")
+                    .margin(Margin::symmetric(10, 8))
                     .desired_width((ui.available_width() - 62.0).max(20.0)),
             );
             if self.question.is_empty() {
@@ -409,6 +424,7 @@ impl Detail {
                 self.to_top = true;
             }
         });
+        ui.add_space(8.0);
         if let Some((action, question)) = start {
             app.core.answer_pull(target.clone(), pull, action, question, signed);
         }
@@ -446,7 +462,7 @@ impl Detail {
             ui.colored_label(p().warn, "Large diff cut short. This answer covers only the first part.");
         }
         if answer.skipped > 0 {
-            ui.colored_label(p().warn, format!("Findings left out because they pointed outside the diff: {}", answer.skipped));
+            ui.label(RichText::new(format!("Left out, outside the diff: {}", answer.skipped)).size(12.0).color(p().muted));
         }
         if !answer.question.is_empty() {
             ui.add(egui::Label::new(RichText::new(&answer.question).font(medium(13.0))).wrap());
@@ -468,8 +484,10 @@ impl Detail {
                 ui.add_space(4.0);
                 let frame = Frame::new().fill(p().page).inner_margin(10).corner_radius(8).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(RichText::new(format!("{}. {word}", n + 1)).font(medium(12.0)).color(color));
-                    ui.add(egui::Label::new(RichText::new(format!("{}:{}", issue.file, issue.line)).font(mono(12.0))).wrap());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(word).font(medium(12.0)).color(color));
+                        ui.add(egui::Label::new(RichText::new(format!("{}:{}", issue.file, issue.line)).font(mono(12.0)).color(p().muted)).wrap());
+                    });
                     ui.add(egui::Label::new(&issue.comment).wrap());
                     let id = ui.id().with(("lines", n));
                     let mut show = ui.data(|d| d.get_temp::<bool>(id).unwrap_or_default());
@@ -548,12 +566,12 @@ fn confirm(ctx: &egui::Context, preview: &mut Preview, answer: &Answer, cleaned:
                 ui.add(egui::Label::new(&pr.title).wrap());
                 ui.add(egui::Label::new(&preview.pull.body).wrap());
                 heading(ui, "New title and description");
-                ui.add(egui::TextEdit::singleline(title).desired_width(f32::INFINITY));
+                ui.add(egui::TextEdit::singleline(title).margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY));
             }
-            ui.add(egui::TextEdit::multiline(&mut preview.body).desired_width(f32::INFINITY).desired_rows(3));
+            ui.add(egui::TextEdit::multiline(&mut preview.body).margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY).desired_rows(3));
             for (issue, (include, text)) in answer.issues.iter().zip(&mut preview.comments) {
                 ui.checkbox(include, format!("{}:{} ({})", issue.file, issue.line, if issue.deleted { "old" } else { "new" }));
-                ui.add_enabled(*include, egui::TextEdit::multiline(text).desired_width(f32::INFINITY).desired_rows(2));
+                ui.add_enabled(*include, egui::TextEdit::multiline(text).margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY).desired_rows(2));
             }
         });
         if *cleaned {
@@ -661,6 +679,7 @@ mod tests {
         let mut browser = Browser::default();
         browser.sync(project.clone(), None);
         browser.list = Some(Ok(vec![pull(), closed]));
+        browser.stale = false;
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let draw = |app: &mut App, browser: &mut Browser, width: f32| {
