@@ -187,7 +187,7 @@ pub(super) struct RemoteUi {
 }
 
 impl RemoteUi {
-    fn selected_thread(&self) -> Option<(&str, &str)> {
+    pub(super) fn selected_thread(&self) -> Option<(&str, &str)> {
         match &self.selected {
             Some(RemoteTarget::Thread { mac_id, thread_id }) => Some((mac_id.as_str(), thread_id.as_str())),
             _ => None,
@@ -816,7 +816,9 @@ impl App {
             let due = self.remote_ui.last_listing_poll.get(&snap.mac.id).is_none_or(|at| at.elapsed() >= LISTING_POLL_EVERY);
             if due && !snap.listing_loading {
                 self.remote_ui.last_listing_poll.insert(snap.mac.id.clone(), Instant::now());
-                remote.desktop_poll_listing(&core, &snap.mac.id);
+                if remote.listing_poll_due(&snap.mac.id, LISTING_POLL_EVERY) {
+                    remote.desktop_poll_listing(&core, &snap.mac.id);
+                }
             } else if let Some(at) = self.remote_ui.last_listing_poll.get(&snap.mac.id) {
                 next_wake = next_wake.min(LISTING_POLL_EVERY.saturating_sub(at.elapsed()));
             }

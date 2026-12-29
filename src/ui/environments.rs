@@ -249,6 +249,7 @@ impl App {
                     MacState::Offline(why) => (p().faint, format!("Offline · {why}")),
                 };
                 identity(ui, rect, icon::LAPTOP, &mac.name, &line, Some(dot_color), level.left() - 12.0);
+                self.hot.entry("env-mac").or_insert(rect);
                 if response.clicked() {
                     self.environments.open_mac = (!open).then(|| mac.id.clone());
                 }
@@ -262,6 +263,15 @@ impl App {
                                 let (_, seen) = last_seen(mac.seen, now);
                                 quiet(ui, &format!("Tailscale name: {} · Version: {version}", mac.host), p().muted);
                                 quiet(ui, &format!("Access on {}: {} · {seen}", mac.name, mac.level.label()), p().faint);
+                                ui.add_space(10.0);
+                                let mut mac_notify = mac.notify;
+                                switch_row(ui, "Notify me about it", "Approvals, finished and failed runs", &mut mac_notify);
+                                if mac_notify != mac.notify
+                                    && let Some(remote) = remote
+                                    && let Err(why) = remote.set_mac_notify(&core, &mac.id, mac_notify)
+                                {
+                                    self.toast_as(Tone::Bad, format!("Could not save the change: {why}"));
+                                }
                                 ui.add_space(10.0);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;

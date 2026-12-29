@@ -4980,6 +4980,25 @@ function renderEnvironmentsScreen() {
   return blocks;
 }
 
+async function toggleMacNotify(macId, on) {
+  const m = macInfo(macId);
+  if (!m) return;
+  const before = m.notify !== false;
+  m.notify = on;
+  shown = "";
+  paintSettings();
+  try {
+    const res = await api(`/api/envs/${encodeURIComponent(macId)}/notify`, { notify: on }, "PATCH");
+    m.notify = Boolean(res.notify);
+  } catch (error) {
+    m.notify = before;
+    if (error === 401) return signedOut();
+    note("Could not save that. Try again.");
+  }
+  shown = "";
+  paintSettings();
+}
+
 function renderMacScreen(macId) {
   const m = macInfo(macId);
   if (!m) {
@@ -5023,6 +5042,9 @@ function renderMacScreen(macId) {
     phoneCard.append(sToggleRow("Show its threads", "", isMacShown(m.id), (on) => {
       setEnvPrefs({ show: { [m.id]: on } });
       if (on) fetchEnvsAndListings(false);
+    }));
+    phoneCard.append(sToggleRow("Notify me about it", "Approvals, finished and failed runs", m.notify !== false, (on) => {
+      toggleMacNotify(m.id, on);
     }));
     phoneBlock.append(phoneCard);
     blocks.push(phoneBlock);
@@ -7638,7 +7660,8 @@ if ("serviceWorker" in navigator) {
   navigator.serviceWorker.addEventListener("message", (event) => {
     if (event.data?.type === "open-thread") {
       const target = typeof event.data.thread === "string" ? event.data.thread : "";
-      if (target && token) go("t=" + encodeURIComponent(target));
+      const mac = typeof event.data.mac === "string" ? event.data.mac : "";
+      if (target && token) go(threadHash(target, mac));
       else if (token) replace("");
     }
   });

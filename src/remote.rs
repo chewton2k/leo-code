@@ -12,6 +12,7 @@ pub(crate) use envs::DesktopActionError;
 pub(crate) use envs::tests::{add_mac_for_test as envs_add_mac_for_test, set_status_for_test as envs_set_status_for_test};
 
 pub use envs::{DesktopAction, DesktopActionKind, DesktopActionResult, LinkedMac, MacSnapshot, MacState, PairError, display_mac_name as envs_display_name};
+pub use push::AlertKind as RemoteAlertKind;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -244,6 +245,7 @@ pub fn start(core: &Arc<Core>) {
     if core.remote.set(Remote::load(core)).is_ok() {
         let weak = Arc::downgrade(core);
         std::thread::spawn(move || supervise(&weak));
+        Remote::start_watcher(core);
     }
 }
 
@@ -271,6 +273,7 @@ fn supervise(core: &Weak<Core>) {
             changed |= remote.set_https_host(helper.https_host());
             remote.set_dial_endpoint(helper.dial_endpoint());
             remote.push.ensure_vapid();
+            remote.push.drop_muted_remote(&remote.phone_notify_targets());
             remote.push.dispatch();
             for cmd in remote.push.drain_commands() {
                 if !helper.send_line(&cmd) {
@@ -838,11 +841,13 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
         })),
         ("GET", ["api", "envs"]) => {
             remote.recheck_mac_statuses(core);
-            answer(200, envs::envs_json(core, remote, level))
+            let muted = remote.device_muted_macs(&fingerprint(&request.token));
+            answer(200, envs::envs_json(core, remote, level, &muted))
         }
         ("POST", ["api", "envs", "refresh"]) => {
             remote.refresh_mac_statuses(core);
-            answer(200, envs::envs_json(core, remote, level))
+            let muted = remote.device_muted_macs(&fingerprint(&request.token));
+            answer(200, envs::envs_json(core, remote, level, &muted))
         }
         ("GET", ["api", "envs", "peers"]) => {
             remote.refresh_peers(core);
@@ -864,6 +869,21 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
                 }
                 Ok(None) => answer(404, json!({"error": "That Mac is not linked."})),
                 Err(why) => answer(500, json!({"error": why})),
+            }
+        }
+        ("PATCH", ["api", "envs", mac_id, "notify"]) => {
+            if !remote.has_linked_mac(mac_id) {
+                return answer(404, json!({"error": "That Mac is not linked."}));
+            }
+            let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
+                return answer(400, json!({"error": "Invalid JSON request body."}));
+            };
+            let Some(notify) = body["notify"].as_bool() else {
+                return answer(400, json!({"error": "Invalid notify value."}));
+            };
+            match remote.set_device_mac_notify(core, &fingerprint(&request.token), mac_id, notify) {
+                Ok(_) => answer(200, json!({"notify": notify})),
+                Err(code) => answer(code, json!({})),
             }
         }
         (method, ["api", "envs", mac_id, rest @ ..]) => {
@@ -1641,7 +1661,16 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, t: &Thread) -> Value
 }
 
 fn listing(state: &State) -> Value {
-    let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(|t| summary(state, t)).collect();
+    let held = crate::core::still_working(state);
+    // Whether to alert is this Mac's call; a linked Mac watching this list cannot work these out.
+    let row = |t: &Thread| {
+        let mut row = summary(state, t);
+        row["muted"] = json!(state.muted(t));
+        row["stopped"] = json!(push::ended_by_person(t));
+        row["held"] = json!(held.contains(t.id.as_str()));
+        row
+    };
+    let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(row).collect();
     let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": p.name})).collect();
     json!({
         "api": 1,
@@ -6159,6 +6188,7 @@ mod tests {
         );
         assert_eq!(code, 403, "walled captain on target must still refuse Antigravity");
 
+        let _pipe = target.claude();
         let (code, _) = home.send(
             &format!("/api/envs/{mac_id}/threads/{}/messages", target.id),
             json!({"text": "run check", "id": "dup-id-1", "walled": false, "walls": []}),
@@ -6178,7 +6208,6 @@ mod tests {
         assert_eq!(user_count, 1, "repeated message id must be used once");
         assert!(still_walled, "caller cannot clear walls on target");
 
-        let _pipe = target.claude();
         let mut approval = Item::new(Kind::Approval { request: "0".into(), answer: None }, "Run command?");
         approval.detail = "echo hi".into();
         let item_id = target.ask(approval);
@@ -6409,5 +6438,87 @@ mod tests {
         huge_stop.store(true, Ordering::Relaxed);
         let _ = slow_thread.join();
         let _ = huge_thread.join();
+    }
+
+    #[test]
+    fn the_listing_tells_a_watching_mac_what_not_to_alert_about() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = Core::new(crate::store::Store::open(dir.0.clone()), || {});
+        let project = core.open_project(&dir.0.to_string_lossy());
+        let id = core.new_thread(&project, Provider::Codex, "default", None);
+        let flags = || {
+            let out = listing(&core.lock());
+            let row = &out["threads"][0];
+            (row["muted"].clone(), row["stopped"].clone(), row["held"].clone())
+        };
+        assert_eq!(flags(), (json!(false), json!(false), json!(false)));
+        core.edit(&id, |t| (t.muted, t.last_turn_stopped) = (true, true));
+        assert_eq!(flags(), (json!(true), json!(true), json!(false)));
+    }
+
+    #[test]
+    fn phone_notify_setting_is_per_device_and_push_targets_only_unmuted_subscribers() {
+        let home = Running::new();
+        let remote = home.core.remote.get().unwrap();
+        let (phone_b, _) = remote.add_device(&home.core, Level::Look);
+        let mac_id = envs::tests::add_mac_for_test(remote, &home.core, "leo-studio", "Mac Studio", Level::Look, "k-studio");
+        remote.push.handle_helper_line(r#"{"vapid":{"public":"PUB","private":"PRIV"}}"#, &home.core.store);
+
+        let sub_a = json!({"endpoint": "https://web.push.apple.com/phone-a", "keys": {"p256dh": "p1", "auth": "a1"}, "prefs": {"finished": false}});
+        let sub_b = json!({"endpoint": "https://web.push.apple.com/phone-b", "keys": {"p256dh": "p2", "auth": "a2"}, "prefs": {"finished": false}});
+        remote.push.subscribe(&home.core.store, &sub_a, &fingerprint(&home.token)).unwrap();
+        remote.push.subscribe(&home.core.store, &sub_b, &fingerprint(&phone_b)).unwrap();
+
+        let (code, body) = home.request("PATCH", &format!("/api/envs/{mac_id}/notify"), &home.token, r#"{"notify":false}"#);
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["notify"], false);
+
+        let (_, envs_a) = home.get("/api/envs");
+        assert_eq!(envs_a["macs"][0]["notify"], false);
+        let (code_b, envs_b_raw) = home.request("GET", "/api/envs", &phone_b, "");
+        assert_eq!(code_b, 200);
+        let envs_b: Value = serde_json::from_str(&envs_b_raw).unwrap();
+        assert_eq!(envs_b["macs"][0]["notify"], true);
+        assert!(remote.linked_macs()[0].0.notify);
+
+        let reloaded = Remote::load(&home.core);
+        assert!(reloaded.device_muted_macs(&fingerprint(&home.token)).contains(&mac_id));
+        assert!(!reloaded.device_muted_macs(&fingerprint(&phone_b)).contains(&mac_id));
+
+        let alert_for = |kind| push::AlertEvent {
+            kind,
+            thread_id: "t-remote".into(),
+            mac_id: Some(mac_id.clone()),
+            mac_name: Some("Mac Studio".into()),
+            title: "Build".into(),
+            detail: String::new(),
+            walled: false,
+            question: false,
+            command: false,
+        };
+        remote.push.enqueue_remote_alerts(vec![
+            (fingerprint(&phone_b), alert_for(push::AlertKind::Finished)),
+            (fingerprint(&phone_b), alert_for(push::AlertKind::Approval)),
+        ]);
+        remote.push.dispatch();
+        let sent = remote.push.drain_commands();
+        assert_eq!(sent.len(), 1);
+        let cmd: Value = serde_json::from_str(&sent[0]).unwrap();
+        assert_eq!(cmd["push"]["endpoint"], "https://web.push.apple.com/phone-b");
+        let payload: Value = serde_json::from_str(cmd["push"]["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["mac"], mac_id);
+        assert_eq!(payload["thread"], "t-remote");
+        assert_eq!(payload["body"], "Build needs your approval on Mac Studio");
+
+        remote.push.enqueue_remote_alerts(vec![(fingerprint(&phone_b), alert_for(push::AlertKind::Finished))]);
+        remote.push.drop_muted_remote(&[(fingerprint(&phone_b), [mac_id.clone()].into())]);
+        remote.push.dispatch();
+        assert!(remote.push.drain_commands().is_empty(), "switched off after it was raised");
+
+        assert_eq!(home.request("PATCH", "/api/envs/missing/notify", &home.token, r#"{"notify":false}"#).0, 404);
+        assert_eq!(home.request("PATCH", &format!("/api/envs/{mac_id}/notify"), &home.token, r#"{"notify":"yes"}"#).0, 400);
+
+        remote.remove_linked_mac(&home.core, &mac_id).unwrap();
+        assert!(!remote.device_muted_macs(&fingerprint(&home.token)).contains(&mac_id));
     }
 }

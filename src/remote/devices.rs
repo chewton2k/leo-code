@@ -2,6 +2,7 @@ use super::{Reach, Remote, fingerprint, same};
 use crate::core::{Core, unix_now};
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 const DEVICES_FILE: &str = "phone-devices";
@@ -52,6 +53,7 @@ pub(super) fn needs(method: &str, parts: &[&str]) -> Level {
         ("POST", ["api", "history"] | ["api", "push", "status" | "subscribe" | "unsubscribe"]) => Look,
         ("POST", ["api", "env", "unlink"] | ["api", "envs", "refresh"]) => Look,
         ("POST", ["api", "envs", "pair"] | ["api", "envs", _, "remove"]) => Approve,
+        ("PATCH", ["api", "envs", _, "notify"]) => Look,
         (m, ["api", "envs", _, rest @ ..]) => super::envs::forward_needs(m, rest).unwrap_or(Approve),
         ("PATCH", ["api", "push", "prefs"]) => Look,
         ("POST", ["api", "attachments" | "keep-working"] | ["api", "projects", _, "threads"]) => Send,
@@ -73,6 +75,8 @@ pub struct Device {
     pub seen: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub muted_macs: Vec<String>,
     hash: String,
 }
 
@@ -117,7 +121,7 @@ impl Devices {
             }
             Ok(None) => {
                 if let Some(hash) = store.read_secret(OLD_TOKEN_FILE).filter(|hash| valid(hash)) {
-                    devices.list = vec![Device { id: new_id(), name: "Phone".into(), level: Level::Approve, seen: 0, machine_id: None, hash }];
+                    devices.list = vec![Device { id: new_id(), name: "Phone".into(), level: Level::Approve, seen: 0, machine_id: None, muted_macs: Vec::new(), hash }];
                     let _ = devices.save(store);
                 }
             }
@@ -314,6 +318,7 @@ impl Remote {
                 level,
                 seen: now,
                 machine_id: Some(machine_id.to_string()),
+                muted_macs: Vec::new(),
                 hash: key_hash.clone(),
             };
             let mut next = devices.list.clone();
@@ -354,7 +359,7 @@ impl Remote {
 
     fn offer(&self, core: &Core, level: Level) -> Result<(String, String), String> {
         let token = format!("{}{}", new_id(), new_id());
-        let device = Device { id: new_id(), name: String::new(), level, seen: 0, machine_id: None, hash: fingerprint(&token) };
+        let device = Device { id: new_id(), name: String::new(), level, seen: 0, machine_id: None, muted_macs: Vec::new(), hash: fingerprint(&token) };
         let id = device.id.clone();
         let mut devices = self.devices.lock().unwrap();
         devices.save(&core.store)?;
@@ -438,6 +443,69 @@ impl Remote {
         devices.list = next;
         devices.saved = unix_now();
         Ok(())
+    }
+
+    pub(super) fn device_muted_macs(&self, token_hash: &str) -> HashSet<String> {
+        let devices = self.devices.lock().unwrap();
+        devices
+            .list
+            .iter()
+            .find(|d| matches(d, token_hash))
+            .map(|d| d.muted_macs.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn phone_notify_targets(&self) -> Vec<(String, HashSet<String>)> {
+        let devices = self.devices.lock().unwrap();
+        devices
+            .list
+            .iter()
+            .filter(|d| !d.is_mac())
+            .map(|d| (d.hash.clone(), d.muted_macs.iter().cloned().collect()))
+            .collect()
+    }
+
+    pub(super) fn set_device_mac_notify(&self, core: &Core, token_hash: &str, mac_id: &str, notify: bool) -> Result<bool, u16> {
+        let changed = {
+            let mut devices = self.devices.lock().unwrap();
+            let Some(at) = devices.list.iter().position(|d| matches(d, token_hash) && !d.is_mac()) else {
+                return Err(401);
+            };
+            let currently_muted = devices.list[at].muted_macs.iter().any(|m| m == mac_id);
+            let want_muted = !notify;
+            if currently_muted == want_muted {
+                return Ok(false);
+            }
+            let mut next = devices.list.clone();
+            if want_muted {
+                next[at].muted_macs.push(mac_id.to_string());
+            } else {
+                next[at].muted_macs.retain(|m| m != mac_id);
+            }
+            write_devices(&core.store, &next).map_err(|_| 500u16)?;
+            devices.list = next;
+            devices.saved = unix_now();
+            true
+        };
+        if changed {
+            self.clear_phone_mac_tracker(mac_id, token_hash);
+        }
+        Ok(changed)
+    }
+
+    pub(super) fn prune_muted_mac(&self, store: &Store, mac_id: &str) {
+        let mut devices = self.devices.lock().unwrap();
+        if !devices.list.iter().any(|d| d.muted_macs.iter().any(|m| m == mac_id)) {
+            return;
+        }
+        let mut next = devices.list.clone();
+        for d in &mut next {
+            d.muted_macs.retain(|m| m != mac_id);
+        }
+        if write_devices(store, &next).is_ok() {
+            devices.list = next;
+            devices.saved = unix_now();
+        }
     }
 
     pub fn remove_device(&self, core: &Core, id: &str) -> Result<(), String> {
