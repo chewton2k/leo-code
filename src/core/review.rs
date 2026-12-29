@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 pub(crate) const REVIEW_TITLE: &str = "Review the changes";
 const REVIEW_LIMIT: Duration = Duration::from_secs(600);
 const DIFF_CAP: usize = 150_000;
-const STORED_DIFF_CAP: usize = 64_000;
+pub(super) const STORED_DIFF_CAP: usize = 64_000;
 const REPLY_CAP: u64 = 4_000_000;
 const FINDINGS: usize = 30;
 const HOME_SECRETS: [&str; 12] = [
@@ -15,7 +15,7 @@ const HOME_SECRETS: [&str; 12] = [
     ".claude/settings.json", ".codex/config.toml",
 ];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Bug,
@@ -333,15 +333,20 @@ pub(super) fn json_list<T: serde::de::DeserializeOwned>(reply: &str) -> Option<V
     found.or_else(|| empty.then(Vec::new))
 }
 
-fn parse_severity(raw: Option<&str>) -> Severity {
+pub(super) fn strict_severity(raw: Option<&str>) -> Option<Severity> {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("bug") => Severity::Bug,
-        Some("note") => Severity::Note,
-        _ => Severity::Risk,
+        Some("bug") => Some(Severity::Bug),
+        Some("risk") => Some(Severity::Risk),
+        Some("note") => Some(Severity::Note),
+        _ => None,
     }
 }
 
-fn keep_hunks(file: &FileChange, comments: &[&Finding], budget: &mut usize) -> (Vec<String>, Vec<(usize, usize)>) {
+fn parse_severity(raw: Option<&str>) -> Severity {
+    strict_severity(raw).unwrap_or(Severity::Risk)
+}
+
+pub(super) fn keep_hunks(file: &FileChange, comments: &[&Finding], budget: &mut usize) -> (Vec<String>, Vec<(usize, usize)>) {
     if *budget == 0 || comments.is_empty() {
         return (Vec::new(), Vec::new());
     }
@@ -392,25 +397,29 @@ fn path_matches(raw: &str, path: &str) -> bool {
     named == path || named.ends_with(&format!("/{path}"))
 }
 
-fn review_data(reply: &str, files: &[FileChange]) -> Option<ReviewData> {
-    #[derive(Deserialize)]
-    struct RawFinding {
-        file: String,
-        line: usize,
-        comment: String,
-        #[serde(default)]
-        severity: Option<String>,
-        #[serde(default)]
-        title: Option<String>,
-        #[serde(default)]
-        suggestion: Option<String>,
-    }
-    #[derive(Deserialize)]
-    struct RawFile {
-        file: String,
-        #[serde(default)]
-        summary: String,
-    }
+#[derive(Deserialize)]
+pub(super) struct RawFinding {
+    pub(super) file: String,
+    pub(super) line: usize,
+    pub(super) comment: String,
+    #[serde(default)]
+    pub(super) deleted: bool,
+    #[serde(default)]
+    pub(super) severity: Option<String>,
+    #[serde(default)]
+    pub(super) title: Option<String>,
+    #[serde(default)]
+    pub(super) suggestion: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RawFile {
+    pub(super) file: String,
+    #[serde(default)]
+    pub(super) summary: String,
+}
+
+pub(super) fn parse_review_reply(reply: &str) -> Option<(String, Vec<RawFile>, Vec<RawFinding>)> {
     #[derive(Deserialize)]
     struct RawObject {
         #[serde(default)]
@@ -426,12 +435,12 @@ fn review_data(reply: &str, files: &[FileChange]) -> Option<ReviewData> {
         (parsed.comments.is_some() || (parsed.summary.is_some() && parsed.files.is_some())).then_some(parsed)
     });
 
-    let (summary, raw_files, raw_comments) = match obj {
-        Some(obj) => (
-            obj.summary.map(|s| truncate(s.trim(), 400)).unwrap_or_default(),
+    match obj {
+        Some(obj) => Some((
+            obj.summary.unwrap_or_default(),
             obj.files.unwrap_or_default(),
             obj.comments.unwrap_or_default(),
-        ),
+        )),
         None => {
             let cut_object = reply.match_indices('{').any(|(at, _)| {
                 let after = reply[at + 1..].trim_start();
@@ -440,9 +449,14 @@ fn review_data(reply: &str, files: &[FileChange]) -> Option<ReviewData> {
             if cut_object {
                 return None;
             }
-            (String::new(), Vec::new(), json_list::<RawFinding>(reply)?)
+            Some((String::new(), Vec::new(), json_list::<RawFinding>(reply)?))
         }
-    };
+    }
+}
+
+fn review_data(reply: &str, files: &[FileChange]) -> Option<ReviewData> {
+    let (raw_summary, raw_files, raw_comments) = parse_review_reply(reply)?;
+    let summary = truncate(raw_summary.trim(), 400);
 
     let anchor = |file: &FileChange, idx: usize, note: String, severity: Severity, title: String, suggestion: Option<String>| {
         let (old, new) = file.nums[idx];

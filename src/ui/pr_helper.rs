@@ -1,12 +1,13 @@
 use super::*;
 use crate::core::pr_helper::{self as helper, Action, Answer, Delta, Preview, Session, Severity, Target};
+use crate::core::{Finding, ReviewFile};
 use crate::git::{CheckState, FileChange, Pr};
 use crate::github::{self, CheckLog, PullInfo};
 use activity::heading;
 use details::take;
 use sprites::{Pose, sprite};
 use std::collections::{HashMap, HashSet};
-use views::{IssueView, Sub, check_mark, fix_button, fix_retry};
+use views::{IssueView, Sub, check_mark, fix_button, fix_retry, matching};
 
 mod views;
 
@@ -16,14 +17,6 @@ enum DetailTab {
     Overview,
     Changes,
     Checks,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum FindingsFilter {
-    #[default]
-    All,
-    Open,
-    Fixed,
 }
 
 #[derive(Default)]
@@ -50,7 +43,10 @@ struct Detail {
     checked: Option<Instant>,
     error: Option<String>,
     tab: DetailTab,
-    findings_filter: FindingsFilter,
+    open_files: HashMap<String, bool>,
+    open_notes: HashMap<String, bool>,
+    fixed_open: bool,
+    review_scroll_to: Option<String>,
     question: String,
     finding: Option<(usize, usize)>,
     to_top: bool,
@@ -532,7 +528,7 @@ impl Detail {
             ui.add_space(8.0);
             match self.tab {
                 DetailTab::Overview => {
-                    focus |= self.overview_tab(ui, app, &target, &pull, &state, signed, busy, &mut start);
+                    focus |= self.overview_tab(ui, app, &target, &pull, &session, &state, signed, busy, &mut start);
                 }
                 DetailTab::Changes => {
                     focus |= self.changes_tab(ui, &target, &pull, &state);
@@ -699,6 +695,7 @@ impl Detail {
         app: &mut App,
         target: &Target,
         pull: &Arc<PullInfo>,
+        session: &Arc<Mutex<Session>>,
         state: &Session,
         signed: [bool; 3],
         busy: bool,
@@ -904,7 +901,7 @@ impl Detail {
             ui.add_space(8.0);
             ui.push_id(index, |ui| {
                 if answer.action == Action::Review {
-                    focus |= self.review_answer(ui, pull, state, index, busy, start);
+                    focus |= self.review_answer(ui, ReviewCall { app, target, pull, session, state, index, busy, start });
                 } else {
                     card(p().raised).inner_margin(12).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -916,8 +913,7 @@ impl Detail {
         focus
     }
 
-    fn changes_tab(&mut self, ui: &mut Ui, target: &Target, pull: &Arc<PullInfo>, state: &Session) -> bool {
-        let mut focus = false;
+    fn ensure_diff(&mut self, ui: &Ui, target: &Target, pull: &PullInfo) {
         if self.diff_head.as_deref() != Some(&pull.pr.head) {
             self.diff_head = Some(pull.pr.head.clone());
             self.diff = None;
@@ -934,6 +930,11 @@ impl Detail {
             let (cwd, pr, head) = (target.cwd.clone(), pull.pr.clone(), pull.pr.head.clone());
             self.diff_job = Some((head, spawn_job(ui.ctx(), move || github::pull_diff(&cwd, &pr))));
         }
+    }
+
+    fn changes_tab(&mut self, ui: &mut Ui, target: &Target, pull: &Arc<PullInfo>, state: &Session) -> bool {
+        let mut focus = false;
+        self.ensure_diff(ui, target, pull);
         let Some(diff) = self.diff.clone() else {
             ui.add_space(6.0);
             skeleton_lines(ui, ui.id().with("pr-diff-loading"), &[0.80, 0.55, 0.68, 0.45]);
@@ -985,7 +986,7 @@ impl Detail {
                 });
                 if let Some((answer_idx, answer)) = review {
                     for (issue_idx, issue) in answer.issues.iter().enumerate().filter(|(_, i)| i.file == file.path) {
-                        let (word, color) = severity_style(issue.severity);
+                        let (word, _, color, _) = review::severity_style(issue.severity);
                         ui.add_space(4.0);
                         Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
@@ -1086,17 +1087,10 @@ impl Detail {
         }
     }
 
-    fn review_answer(
-        &mut self,
-        ui: &mut Ui,
-        pull: &Arc<PullInfo>,
-        state: &Session,
-        index: usize,
-        busy: bool,
-        start: &mut Option<(Action, String)>,
-    ) -> bool {
-        let answer = &state.answers[index];
-        let stale = answer.head != pull.pr.head;
+    fn review_answer(&mut self, ui: &mut Ui, call: ReviewCall<'_>) -> bool {
+        let index = call.index;
+        let answer = &call.state.answers[index];
+        let stale = answer.head != call.pull.pr.head;
         if stale {
             card(p().raised)
                 .fill(p().warn.gamma_multiply(0.08))
@@ -1123,13 +1117,14 @@ impl Detail {
                         .fill(p().accent)
                         .corner_radius(7)
                         .min_size(egui::vec2(0.0, 28.0));
-                        if ui.add_enabled(!busy, btn).clicked() {
-                            *start = Some((Action::Review, String::new()));
+                        if ui.add_enabled(!call.busy, btn).clicked() {
+                            *call.start = Some((Action::Review, String::new()));
                         }
                     }));
                 });
             return false;
         }
+        self.ensure_diff(ui, call.target, call.pull);
         if answer.cut {
             ui.colored_label(p().warn, "Large diff cut short. This answer covers only the first part.");
             ui.add_space(4.0);
@@ -1138,175 +1133,176 @@ impl Detail {
             ui.label(RichText::new(format!("Left out, outside the diff: {}", answer.skipped)).size(12.0).color(p().muted));
             ui.add_space(4.0);
         }
-        let open_count = answer.issues.len();
+        let extra = call.state.review_extras.get(&index).map(Arc::as_ref);
+        let dismissed = call.state.dismissed.get(&index);
+        let sent_fixes = call.state.sent_fixes.get(&index);
+        let loaded_diff = self.diff.as_ref().and_then(|r| r.as_ref().ok()).map(|(files, _)| files.as_slice());
+        let files = merge_review_files(extra, &answer.issues, loaded_diff);
+        let visible_entries: Vec<(usize, Finding, Option<(&'static str, Color32, Option<String>)>)> = answer
+            .issues
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| dismissed.is_none_or(|d| !d.contains(i)))
+            .map(|(i, issue)| {
+                let extra_issue = extra.and_then(|e| e.issues.get(i));
+                let title = extra_issue.map(|e| e.title.clone()).unwrap_or_default();
+                let suggestion = extra_issue.and_then(|e| e.suggestion.clone()).filter(|s| !s.is_empty());
+                let status = delta_style(issue.delta).map(|(label, color)| {
+                    let tip = issue.moved_from.filter(|_| issue.delta == Delta::Moved).map(|from| format!("Moved from line {from}"));
+                    (label, color, tip)
+                });
+                let finding = Finding {
+                    path: issue.file.clone(),
+                    line: issue.line,
+                    new_side: !issue.deleted,
+                    text: issue.code_line.clone(),
+                    note: github::clean_text(&issue.comment, 2000),
+                    severity: issue.severity,
+                    title,
+                    suggestion,
+                };
+                (i, finding, status)
+            })
+            .collect();
+        let summary_comments: Vec<Finding> = visible_entries.iter().map(|(_, f, _)| f.clone()).collect();
+        let open_count = visible_entries.len();
         let fixed_count = answer.fixed.len();
-        if open_count == 0 && fixed_count == 0 {
-            card(p().raised).inner_margin(12).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(provider_logo(answer.by, 14.0));
-                    ui.label(RichText::new("Review").font(medium(14.0)).color(p().text));
-                    ui.label(RichText::new(answer.by.short_label()).size(12.0).color(p().muted));
-                });
-                ui.add_space(4.0);
-                ui.label(RichText::new("No findings in the reviewed lines.").color(p().muted));
-            });
-            return false;
-        }
-        if open_count == 0 {
-            card(p().raised)
-                .fill(p().good.gamma_multiply(0.08))
-                .stroke(Stroke::new(1.0, p().good.gamma_multiply(0.36)))
-                .inner_margin(Margin::symmetric(14, 12))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(ico(icon::CHECK_CIRCLE).size(14.0).color(p().good));
-                        ui.add(egui::Label::new(RichText::new("All findings fixed").font(medium(13.5)).color(p().text)).truncate());
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            chip(ui, p().good, "0 open");
-                        });
-                    });
-                });
-            ui.add_space(8.0);
-            findings_list(ui, |ui| {
-                for (n, fixed) in answer.fixed.iter().enumerate() {
-                    if n > 0 {
-                        finding_divider(ui);
-                    }
-                    fixed_row(ui, fixed);
-                }
-            });
-            return false;
-        }
-        let mut focus = false;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.add(provider_logo(answer.by, 14.0));
-            ui.label(RichText::new("Findings").font(medium(13.5)).color(p().text));
-            let summary = if answer.repeat {
-                format!("{open_count} open · {fixed_count} fixed")
-            } else {
-                format!("{open_count} found")
-            };
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(summary).size(12.0).color(p().faint)).truncate());
-            });
-        });
-        ui.add_space(6.0);
-        let filter = if answer.repeat {
-            findings_filter_bar(ui, &mut self.findings_filter, open_count, fixed_count);
-            ui.add_space(6.0);
-            self.findings_filter
+        let summary_state = if open_count == 0 && fixed_count == 0 {
+            Reviewed::Found(0)
         } else {
-            FindingsFilter::All
+            Reviewed::Found(answer.issues.len().max(1))
         };
-        let show_open = filter != FindingsFilter::Fixed;
-        let show_fixed = answer.repeat && filter != FindingsFilter::Open && fixed_count > 0;
-        if show_open {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                for severity in [Severity::Bug, Severity::Risk, Severity::Note] {
-                    let (word, color) = severity_style(severity);
-                    let n = answer.issues.iter().filter(|i| i.severity == severity).count();
-                    chip(ui, color, &format!("{word} · {n}"));
+        let verdict = if open_count == 0 && fixed_count > 0 {
+            Some((p().good.gamma_multiply(0.14), p().good, icon::CHECK_CIRCLE, "All findings fixed"))
+        } else {
+            None
+        };
+        let summary_text = extra.map(|e| e.summary.as_str()).unwrap_or_default();
+        let fix_target = matching(call.app, call.pull);
+        let (fix_enabled, fix_tip) = match &fix_target {
+            None => (false, "Open this pull request's branch thread to fix it."),
+            Some(t) if !t.provider.can_fix() => (false, "Antigravity cannot run a fix. Switch this thread to Claude or Codex."),
+            Some(t) if call.app.core.lock().working(&t.id) => (false, "Waiting for the agent to finish"),
+            Some(t) if t.uncommitted() => (false, "Commit or discard changes before fixing."),
+            Some(_) if call.pull.pr.fork => (true, "Send this finding to the branch's thread. This PR is from a fork, so you review, commit and push the fix"),
+            Some(_) => (true, "Send this finding to the branch's thread. leo commits the fix and you push it"),
+        };
+
+        let mut focus = false;
+        let mut jump = None;
+        let mut actions = Vec::new();
+        let scroll_to = self.review_scroll_to.take();
+        let has_any_primary = summary_comments.iter().any(|c| c.severity != Severity::Note);
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+            review::summary_card(
+                ui,
+                &review::SummaryView {
+                    by: answer.by,
+                    state: summary_state,
+                    running: false,
+                    verdict,
+                    detail: "",
+                    summary: summary_text,
+                    files: &files,
+                    comments: &summary_comments,
+                },
+                &mut jump,
+            );
+            for (file_idx, file) in files.iter().enumerate() {
+                let items: Vec<review::CommentItem<'_>> = visible_entries
+                    .iter()
+                    .filter(|(_, f, _)| f.path == file.path)
+                    .map(|(cid, finding, status)| review::CommentItem {
+                        id: *cid,
+                        finding,
+                        status: status.clone(),
+                        fix_enabled,
+                        fix_tip,
+                        sent: sent_fixes.is_some_and(|s| s.contains(cid)),
+                    })
+                    .collect();
+                if file.lines.is_empty() && items.is_empty() {
+                    continue;
                 }
-            });
-            ui.add_space(6.0);
-        }
-        findings_list(ui, |ui| {
-            let mut drawn = 0;
-            if show_open {
-                for (n, issue) in answer.issues.iter().enumerate() {
-                    if drawn > 0 {
-                        finding_divider(ui);
-                    }
-                    drawn += 1;
-                    let (sev_word, sev_color) = severity_style(issue.severity);
-                    let dot_color = delta_style(issue.delta).map_or(sev_color, |(_, c)| c);
-                    Frame::new().inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 18.0), Sense::hover());
-                            ui.painter().circle_filled(egui::pos2(dot_rect.center().x, dot_rect.top() + 8.0), 4.0, dot_color);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 4.0;
-                                ui.set_max_width(ui.available_width());
-                                ui.add(egui::Label::new(RichText::new(&issue.comment).size(12.5).color(p().text)).wrap());
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 2.0);
-                                    ui.add(egui::Label::new(RichText::new(format!("{}:{}", issue.file, issue.line)).font(mono(11.0)).color(p().faint)).wrap());
-                                    ui.label(RichText::new(sev_word).font(medium(11.0)).color(sev_color));
-                                    if let Some((delta_word, delta_color)) = delta_style(issue.delta) {
-                                        let resp = ui.label(RichText::new(delta_word).font(medium(11.5)).color(delta_color));
-                                        if issue.delta == Delta::Moved
-                                            && let Some(from) = issue.moved_from
-                                        {
-                                            resp.on_hover_text(format!("Moved from line {from}"));
-                                        }
+                let file_findings: Vec<&Finding> = items.iter().map(|c| c.finding).collect();
+                let default_open = review::file_open_default(file, &file_findings, file_idx == 0, has_any_primary);
+                let open = self.open_files.get(&file.path).copied().unwrap_or(default_open);
+                let notes_open = self.open_notes.get(&file.path).copied().unwrap_or(false);
+                let card_id = ui.make_persistent_id(("pr-review-file", &call.pull.pr.url, index, &file.path));
+                if scroll_to.as_deref() == Some(file.path.as_str()) {
+                    ui.scroll_to_rect(egui::Rect::from_min_size(ui.cursor().min, egui::vec2(0.0, 0.0)), Some(Align::TOP));
+                }
+                let mut card_state = review::FileCardState { open, notes_open };
+                review::file_diff_card(ui, card_id, answer.by, file, &items, &mut card_state, &mut actions);
+                if card_state.open != open {
+                    self.open_files.insert(file.path.clone(), card_state.open);
+                }
+                if card_state.notes_open != notes_open {
+                    self.open_notes.insert(file.path.clone(), card_state.notes_open);
+                }
+            }
+            if !answer.fixed.is_empty() {
+                let fixed_id = ui.make_persistent_id(("pr-review-fixed", &call.pull.pr.url, index));
+                fixed_findings_card(ui, fixed_id, &answer.fixed, &mut self.fixed_open);
+            }
+            if !answer.issues.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(url) = call.state.posted.get(&index) {
+                            ui.hyperlink_to("Posted on GitHub", url);
+                        } else if !call.state.posting && ui.add(primary_button("Post to GitHub")).clicked() {
+                            let mut preview = Preview::new(call.pull.clone(), index, answer);
+                            if let Some(dismissed) = dismissed {
+                                for &d in dismissed {
+                                    if let Some(slot) = preview.comments.get_mut(d) {
+                                        slot.0 = false;
                                     }
-                                });
-                                let id = ui.id().with(("lines", n));
-                                let mut show = ui.data(|d| d.get_temp::<bool>(id).unwrap_or_default());
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                                    if !issue.lines.is_empty() && ui.small_button(if show { "Hide lines" } else { "Show lines" }).clicked() {
-                                        show = !show;
-                                        ui.data_mut(|d| d.insert_temp(id, show));
-                                    }
-                                    if ui.small_button("Ask about it").clicked() {
-                                        self.finding = Some((index, n));
-                                        self.question = format!("How would I fix finding {} on line {}?", n + 1, issue.line);
-                                        focus = true;
-                                    }
-                                });
-                                if show && !issue.lines.is_empty() {
-                                    ui.add_space(2.0);
-                                    Frame::new().fill(p().code_bg).corner_radius(6).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        for (line, text) in &issue.lines {
-                                            let ink = match text.as_bytes().first() {
-                                                Some(b'+') => p().good,
-                                                Some(b'-') => p().bad,
-                                                _ => p().muted,
-                                            };
-                                            ui.add(egui::Label::new(RichText::new(format!("{line:>4} {text}")).font(mono(11.0)).color(ink)).wrap());
-                                        }
-                                    });
                                 }
-                            });
-                        });
+                            }
+                            self.preview = Some(preview);
+                        }
                     });
-                }
-            }
-            if show_fixed {
-                for fixed in &answer.fixed {
-                    if drawn > 0 {
-                        finding_divider(ui);
-                    }
-                    drawn += 1;
-                    fixed_row(ui, fixed);
-                }
-            }
-            if drawn == 0 {
-                Frame::new().inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(RichText::new("No fixed findings yet.").size(12.5).color(p().faint));
                 });
             }
         });
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(url) = state.posted.get(&index) {
-                    ui.hyperlink_to("Posted on GitHub", url);
-                } else if !state.posting && ui.add(primary_button("Preview post…")).clicked() {
-                    self.preview = Some(Preview::new(pull.clone(), index, answer));
+
+        if let Some(path) = jump {
+            actions.push(review::CardAction::JumpFile(path));
+        }
+        for action in actions {
+            match action {
+                review::CardAction::Fix(idx) => {
+                    if fix_enabled
+                        && let Some(t) = &fix_target
+                        && let Some(issue) = answer.issues.get(idx)
+                    {
+                        let extra_issue = extra.and_then(|e| e.issues.get(idx));
+                        call.session.lock().unwrap().sent_fixes.entry(index).or_default().insert(idx);
+                        call.app.core.fix_pull_finding(&t.id, &call.target.cwd, &call.pull.pr, &pr_fix_text(issue, extra_issue));
+                    }
                 }
-            });
-        });
+                review::CardAction::Ask(idx) => {
+                    if let Some(issue) = answer.issues.get(idx) {
+                        self.finding = Some((index, idx));
+                        self.question = format!("How would I fix finding {} on line {}?", idx + 1, issue.line);
+                        focus = true;
+                    }
+                }
+                review::CardAction::Dismiss(idx) => {
+                    call.session.lock().unwrap().dismissed.entry(index).or_default().insert(idx);
+                }
+                review::CardAction::Copy(text) => {
+                    ui.ctx().copy_text(text);
+                    call.app.toast_as(Tone::Good, "Copied suggestion");
+                }
+                review::CardAction::JumpFile(path) => {
+                    self.open_files.insert(path.clone(), true);
+                    self.review_scroll_to = Some(path);
+                }
+            }
+        }
         focus
     }
 
@@ -1350,98 +1346,157 @@ impl Detail {
     }
 }
 
-fn findings_list(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+struct ReviewCall<'a> {
+    app: &'a mut App,
+    target: &'a Target,
+    pull: &'a Arc<PullInfo>,
+    session: &'a Arc<Mutex<Session>>,
+    state: &'a Session,
+    index: usize,
+    busy: bool,
+    start: &'a mut Option<(Action, String)>,
+}
+
+fn pr_fix_text(issue: &helper::Issue, extra: Option<&helper::IssueExtra>) -> String {
+    let mut msg = format!("{}:{}", issue.file, issue.line);
+    if issue.deleted {
+        msg.push_str(" (removed line)");
+    }
+    if let Some(title) = extra.map(|e| e.title.as_str()).filter(|s| !s.is_empty()) {
+        msg.push_str(&format!(" — {title}"));
+    }
+    if !issue.code_line.is_empty() {
+        msg.push_str(&format!("\n```\n{}\n```", issue.code_line));
+    }
+    msg.push_str(&format!("\n{}", issue.comment));
+    if let Some(suggestion) = extra.and_then(|e| e.suggestion.as_deref()).filter(|s| !s.is_empty()) {
+        msg.push_str(&format!("\nSuggested change:\n```\n{suggestion}\n```"));
+    }
+    msg
+}
+
+fn diff_line_pair(n: usize, text: &str) -> (usize, usize) {
+    if text.starts_with("@@") {
+        (0, 0)
+    } else {
+        match text.as_bytes().first() {
+            Some(b'-') => (n, 0),
+            Some(b'+') => (0, n),
+            _ => (n, n),
+        }
+    }
+}
+
+fn merge_review_files(extra: Option<&helper::ReviewExtra>, issues: &[helper::Issue], loaded_diff: Option<&[FileChange]>) -> Vec<ReviewFile> {
+    let mut files: Vec<ReviewFile> = extra.map(|e| e.files.clone()).unwrap_or_default();
+    if let Some(diff_files) = loaded_diff {
+        for df in diff_files {
+            if let Some(existing) = files.iter_mut().find(|f| f.path == df.path) {
+                existing.added = df.added;
+                existing.removed = df.removed;
+                if !df.lines.is_empty() {
+                    existing.lines.clone_from(&df.lines);
+                    existing.nums.clone_from(&df.nums);
+                }
+            } else {
+                files.push(ReviewFile {
+                    path: df.path.clone(),
+                    summary: String::new(),
+                    added: df.added,
+                    removed: df.removed,
+                    lines: df.lines.clone(),
+                    nums: df.nums.clone(),
+                });
+            }
+        }
+    }
+    let full_paths: HashSet<String> = files.iter().filter(|f| !f.lines.is_empty()).map(|f| f.path.clone()).collect();
+    for issue in issues {
+        let entry = match files.iter().position(|f| f.path == issue.file) {
+            Some(at) => &mut files[at],
+            None => {
+                files.push(ReviewFile { path: issue.file.clone(), ..Default::default() });
+                files.last_mut().unwrap()
+            }
+        };
+        if full_paths.contains(&entry.path) {
+            continue;
+        }
+        for (n, text) in &issue.lines {
+            let pair = diff_line_pair(*n, text);
+            if pair != (0, 0) && entry.nums.contains(&pair) {
+                continue;
+            }
+            entry.lines.push(text.clone());
+            entry.nums.push(pair);
+        }
+    }
+    files
+}
+
+fn fixed_findings_card(ui: &mut Ui, id: egui::Id, fixed: &[helper::FixedIssue], open: &mut bool) {
+    let openness = disclosure_openness(ui.ctx(), id, *open);
     Frame::new()
-        .fill(p().page)
-        .stroke(Stroke::new(1.0, p().line))
-        .corner_radius(10)
+        .fill(p().raised)
+        .stroke(Stroke::new(1.0, p().line.gamma_multiply(0.8)))
+        .corner_radius(14)
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
-            body(ui);
-        });
-}
-
-fn finding_divider(ui: &mut Ui) {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 1.0), Sense::hover());
-    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p().line));
-}
-
-fn fixed_row(ui: &mut Ui, fixed: &helper::FixedIssue) {
-    Frame::new().inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 18.0), Sense::hover());
-            ui.painter().circle_filled(egui::pos2(dot_rect.center().x, dot_rect.top() + 8.0), 4.0, p().good);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-                ui.set_max_width(ui.available_width());
-                ui.add(egui::Label::new(RichText::new(&fixed.comment).size(12.5).color(p().faint)).wrap());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 2.0);
-                    ui.add(egui::Label::new(RichText::new(format!("{}:{}", fixed.file, fixed.line)).font(mono(11.0)).color(p().faint)).wrap());
-                    ui.label(RichText::new("Fixed").font(medium(11.5)).color(p().good)).on_hover_text("The latest review did not raise this again");
+            let (row_rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), Sense::click());
+            let label = format!("Fixed finding{}", review::plural(fixed.len()));
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, *open, &label));
+            if resp.hovered() || resp.has_focus() {
+                ui.painter().rect_filled(
+                    row_rect,
+                    CornerRadius { nw: 14, ne: 14, sw: if *open { 0 } else { 14 }, se: if *open { 0 } else { 14 } },
+                    p().wash,
+                );
+            }
+            let inner = row_rect.shrink2(egui::vec2(14.0, 0.0));
+            let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
+            rui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(if *open { "Hide" } else { "Show" }).size(11.5).color(p().faint));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    let (caret_r, _) = ui.allocate_exact_size(egui::vec2(14.0, 16.0), Sense::hover());
+                    disclosure_caret(ui, caret_r, openness, p().faint, 12.0);
+                    super::chip(ui, &fixed.len().to_string(), p().good, p().good.gamma_multiply(0.12));
+                    ui.add(egui::Label::new(RichText::new(&label).size(12.5).color(p().muted)).truncate().selectable(false));
                 });
             });
-        });
-    });
-}
-
-fn findings_filter_bar(ui: &mut Ui, filter: &mut FindingsFilter, open: usize, fixed: usize) {
-    let options = [
-        (FindingsFilter::All, format!("All ({})", open + fixed)),
-        (FindingsFilter::Open, format!("Open ({open})")),
-        (FindingsFilter::Fixed, format!("Fixed ({fixed})")),
-    ];
-    let font = medium(11.5);
-    let inner_w = (ui.available_width() - 6.0).max(1.0);
-    let widest = options
-        .iter()
-        .map(|(_, label)| ui.painter().layout_no_wrap(label.clone(), font.clone(), p().muted).size().x + 12.0)
-        .fold(0.0_f32, f32::max);
-    let col_w = ((inner_w - 4.0) / 3.0).max(1.0);
-    Frame::new().fill(p().tint).corner_radius(9).inner_margin(3).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        if col_w >= widest {
-            let (track, _) = ui.allocate_exact_size(egui::vec2(inner_w, 26.0), Sense::hover());
-            for (idx, (value, label)) in options.iter().enumerate() {
-                let active = *filter == *value;
-                let left = track.left() + idx as f32 * (col_w + 2.0);
-                let rect = egui::Rect::from_min_size(egui::pos2(left, track.top()), egui::vec2(col_w, 26.0));
-                let resp = ui.interact(rect, ui.id().with(("findings-filter", idx)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                if active {
-                    ui.painter().rect_filled(rect, 7, p().raised);
-                    ui.painter().rect_stroke(rect, 7, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, 7, p().wash);
-                }
-                let galley = ui.painter().layout_no_wrap(label.clone(), font.clone(), if active { p().text } else { p().muted });
-                let pos = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0);
-                ui.painter().galley(pos, galley, if active { p().text } else { p().muted });
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, active, label.clone()));
-                if resp.clicked() {
-                    *filter = *value;
-                }
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                *open = !*open;
             }
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
-                for (value, label) in options {
-                    let active = *filter == value;
-                    let btn = egui::Button::new(RichText::new(label).font(font.clone()).color(if active { p().text } else { p().muted }))
-                        .fill(if active { p().raised } else { Color32::TRANSPARENT })
-                        .stroke(if active { Stroke::new(1.0, p().line) } else { Stroke::NONE })
-                        .corner_radius(7)
-                        .min_size(egui::vec2(0.0, 24.0));
-                    if ui.add(btn).clicked() {
-                        *filter = value;
-                    }
-                }
+            disclosure_body(ui, id, *open, |ui| {
+                ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().min.y, Stroke::new(1.0, p().line));
+                Frame::new()
+                    .fill(p().page)
+                    .corner_radius(CornerRadius { nw: 0, ne: 0, sw: 13, se: 13 })
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        for item in fixed {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 18.0), Sense::hover());
+                                ui.painter().circle_filled(egui::pos2(dot_rect.center().x, dot_rect.top() + 8.0), 3.5, p().good);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.set_max_width(ui.available_width());
+                                    ui.add(egui::Label::new(RichText::new(github::clean_text(&item.comment, 2000)).size(12.5).color(p().muted)).wrap());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 2.0);
+                                        ui.add(egui::Label::new(RichText::new(format!("{}:{}", item.file, item.line)).font(mono(11.0)).color(p().faint)).wrap());
+                                        ui.label(RichText::new("Fixed").font(medium(11.0)).color(p().good));
+                                    });
+                                });
+                            });
+                        }
+                    });
             });
-        }
-    });
+        });
 }
 
 fn delta_style(delta: Delta) -> Option<(&'static str, Color32)> {
@@ -1450,14 +1505,6 @@ fn delta_style(delta: Delta) -> Option<(&'static str, Color32)> {
         Delta::New => Some(("New", p().bad)),
         Delta::Back => Some(("Back", p().orange)),
         Delta::Moved => Some(("Moved", p().faint)),
-    }
-}
-
-fn severity_style(severity: Severity) -> (&'static str, Color32) {
-    match severity {
-        Severity::Bug => ("Bug", p().bad),
-        Severity::Risk => ("Risk", p().warn),
-        Severity::Note => ("Note", p().link),
     }
 }
 
@@ -1659,6 +1706,7 @@ mod tests {
         browser.stale = false;
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
         let draw = |app: &mut App, browser: &mut Browser, width: f32| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1200.0))),
@@ -1730,8 +1778,38 @@ mod tests {
                 fixed: vec![],
             });
             session.lock().unwrap().answers = vec![review.clone()];
+            session.lock().unwrap().review_extras.insert(
+                0,
+                Arc::new(helper::ReviewExtra {
+                    summary: "One bug to fix before merging.".into(),
+                    files: vec![ReviewFile {
+                        path: "src/ui/an_unusually_long_path_that_needs_to_wrap_on_a_narrow_panel.rs".into(),
+                        summary: "Starts background job".into(),
+                        added: 1,
+                        removed: 0,
+                        lines: vec!["@@ -87,1 +87,1 @@".into(), "+start();".into()],
+                        nums: vec![(0, 0), (0, 87)],
+                    }],
+                    issues: vec![helper::IssueExtra {
+                        title: "Empty selection runs".into(),
+                        suggestion: Some("if !selected.is_empty() { start(); }".into()),
+                    }],
+                }),
+            );
             let finding = draw(&mut app, &mut browser, width);
-            assert!(finding.contains("Bug") && finding.contains("Ask about it") && finding.contains("Show lines"), "{finding}");
+            assert!(
+                finding.contains("1 Bug")
+                    && finding.contains("read only")
+                    && finding.contains("Starts background job")
+                    && finding.contains("Empty selection runs")
+                    && finding.contains("Suggested change")
+                    && finding.contains("Copy")
+                    && finding.contains("Fix")
+                    && finding.contains("Ask")
+                    && finding.contains("Dismiss")
+                    && finding.contains("Post to GitHub"),
+                "{finding}"
+            );
             browser.detail.as_mut().unwrap().preview = Some(Preview::new(info.clone(), 0, &review));
             draw(&mut app, &mut browser, width);
             let modal = draw(&mut app, &mut browser, width);
@@ -1806,6 +1884,7 @@ mod tests {
         };
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
         let draw = |app: &mut App, browser: &mut Browser, width: f32| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1200.0))),
@@ -1895,6 +1974,7 @@ mod tests {
         });
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
         let draw = |app: &mut App, browser: &mut Browser, width: f32| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1200.0))),
@@ -1914,8 +1994,8 @@ mod tests {
                 .join("\n")
         };
 
-        let make_issue = |line, delta, moved_from, comment: &str| helper::Issue {
-            severity: Severity::Bug,
+        let make_issue = |line, severity, delta, moved_from, comment: &str| helper::Issue {
+            severity,
             file: "upload.rs".into(),
             line,
             comment: comment.into(),
@@ -1933,56 +2013,134 @@ mod tests {
             deleted: false,
         };
 
-        session.lock().unwrap().answers = vec![Arc::new(Answer {
-            action: Action::Review,
-            by: Provider::Codex,
-            head: "abc".into(),
-            cut: false,
-            question: String::new(),
-            text: String::new(),
-            issues: vec![
-                make_issue(42, Delta::New, None, "New problem"),
-                make_issue(18, Delta::Back, None, "Returned problem"),
-                make_issue(94, Delta::Moved, Some(80), "Moved problem"),
-                make_issue(10, Delta::Plain, None, "Unchanged problem"),
-            ],
-            skipped: 0,
-            repeat: true,
-            fixed: vec![fixed_issue.clone()],
-        })];
+        {
+            let mut s = session.lock().unwrap();
+            s.answers = vec![Arc::new(Answer {
+                action: Action::Review,
+                by: Provider::Codex,
+                head: "abc".into(),
+                cut: false,
+                question: String::new(),
+                text: String::new(),
+                issues: vec![
+                    make_issue(42, Severity::Bug, Delta::New, None, "New problem"),
+                    make_issue(18, Severity::Bug, Delta::Back, None, "Returned problem"),
+                    make_issue(94, Severity::Risk, Delta::Moved, Some(80), "Moved problem"),
+                    make_issue(10, Severity::Note, Delta::Plain, None, "Minor note"),
+                ],
+                skipped: 0,
+                repeat: true,
+                fixed: vec![fixed_issue.clone()],
+            })];
+            s.review_extras.clear();
+        }
         let repeat = draw(&mut app, &mut browser, 320.0);
-        for expected in ["Findings", "4 open · 1 fixed", "All (5)", "Open (4)", "Fixed (1)", "New", "Back", "Moved", "Fixed", "Timing test"] {
+        for expected in ["Needs attention", "2 Bugs", "1 Risk", "1 Note", "New", "Back", "Moved", "Low-priority note", "Fixed finding", "Post to GitHub"] {
             assert!(repeat.contains(expected), "missing {expected} in {repeat}");
         }
+        assert!(!repeat.contains("Timing test"), "fixed findings should start collapsed");
+        assert!(!repeat.contains("Minor note"), "low-priority notes should start collapsed");
 
-        session.lock().unwrap().answers = vec![Arc::new(Answer {
-            action: Action::Review,
-            by: Provider::Codex,
-            head: "abc".into(),
-            cut: false,
-            question: String::new(),
-            text: String::new(),
-            issues: vec![],
-            skipped: 0,
-            repeat: true,
-            fixed: vec![fixed_issue],
-        })];
+        browser.detail.as_mut().unwrap().fixed_open = true;
+        browser.detail.as_mut().unwrap().open_notes.insert("upload.rs".into(), true);
+        let _ = draw(&mut app, &mut browser, 320.0);
+        let expanded = draw(&mut app, &mut browser, 320.0);
+        assert!(expanded.contains("Timing test") && expanded.contains("Minor note"), "{expanded}");
+
+        {
+            let mut s = session.lock().unwrap();
+            s.answers = vec![Arc::new(Answer {
+                action: Action::Review,
+                by: Provider::Codex,
+                head: "abc".into(),
+                cut: false,
+                question: String::new(),
+                text: String::new(),
+                issues: vec![],
+                skipped: 0,
+                repeat: true,
+                fixed: vec![fixed_issue],
+            })];
+            s.review_extras.clear();
+        }
+        browser.detail.as_mut().unwrap().fixed_open = false;
         let clean = draw(&mut app, &mut browser, 320.0);
-        assert!(clean.contains("All findings fixed") && clean.contains("0 open") && clean.contains("Fixed"), "{clean}");
+        assert!(clean.contains("All findings fixed") && clean.contains("Fixed finding"), "{clean}");
 
-        session.lock().unwrap().answers = vec![Arc::new(Answer {
-            action: Action::Review,
-            by: Provider::Codex,
-            head: "older".into(),
-            cut: false,
-            question: String::new(),
-            text: String::new(),
-            issues: vec![make_issue(1, Delta::New, None, "Old finding")],
-            skipped: 0,
-            repeat: false,
-            fixed: vec![],
-        })];
+        {
+            let mut s = session.lock().unwrap();
+            s.answers = vec![Arc::new(Answer {
+                action: Action::Review,
+                by: Provider::Codex,
+                head: "older".into(),
+                cut: false,
+                question: String::new(),
+                text: String::new(),
+                issues: vec![make_issue(1, Severity::Bug, Delta::New, None, "Old finding")],
+                skipped: 0,
+                repeat: false,
+                fixed: vec![],
+            })];
+            s.review_extras.clear();
+        }
         let stale = draw(&mut app, &mut browser, 320.0);
         assert!(stale.contains("New commits pushed") && stale.contains("Outdated") && stale.contains("Re-review"), "{stale}");
+    }
+
+    #[test]
+    fn merge_review_files_combines_summary_diff_and_legacy_lines() {
+        let extra = helper::ReviewExtra {
+            summary: "Summary".into(),
+            files: vec![ReviewFile {
+                path: "a.rs".into(),
+                summary: "Updates retries".into(),
+                added: 1,
+                removed: 1,
+                lines: vec![],
+                nums: vec![],
+            }],
+            issues: vec![],
+        };
+        let loaded = vec![FileChange {
+            path: "a.rs".into(),
+            added: 2,
+            removed: 1,
+            lines: vec!["@@ -1,1 +1,2 @@".into(), "+retry();".into()],
+            nums: vec![(0, 0), (0, 1)],
+            ..Default::default()
+        }];
+        let merged = merge_review_files(Some(&extra), &[], Some(&loaded));
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].summary, "Updates retries");
+        assert_eq!((merged[0].added, merged[0].removed), (2, 1));
+        assert_eq!(merged[0].nums, vec![(0, 0), (0, 1)]);
+
+        let legacy_issues = vec![
+            helper::Issue {
+                severity: Severity::Bug,
+                file: "b.rs".into(),
+                line: 5,
+                comment: "One".into(),
+                deleted: false,
+                lines: vec![(4, " keep".into()), (5, "+one".into())],
+                code_line: "one".into(),
+                delta: Delta::Plain,
+                moved_from: None,
+            },
+            helper::Issue {
+                severity: Severity::Risk,
+                file: "b.rs".into(),
+                line: 12,
+                comment: "Two".into(),
+                deleted: true,
+                lines: vec![(12, "-two".into())],
+                code_line: "two".into(),
+                delta: Delta::Plain,
+                moved_from: None,
+            },
+        ];
+        let legacy_merged = merge_review_files(None, &legacy_issues, None);
+        assert_eq!(legacy_merged.len(), 1);
+        assert_eq!(legacy_merged[0].nums, vec![(4, 4), (0, 5), (12, 0)]);
     }
 }

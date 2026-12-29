@@ -19,6 +19,9 @@ pub(crate) struct Session {
     pub running: Option<Action>,
     pub error: Option<String>,
     pub answers: Vec<Arc<Answer>>,
+    pub review_extras: HashMap<usize, Arc<ReviewExtra>>,
+    pub dismissed: HashMap<usize, HashSet<usize>>,
+    pub sent_fixes: HashMap<usize, HashSet<usize>>,
     pub posting: bool,
     pub posted: HashMap<usize, String>,
     pub failed_post: Option<(Preview, String)>,
@@ -72,12 +75,19 @@ impl Action {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Severity {
-    Bug,
-    Risk,
-    Note,
+pub(crate) use super::review::Severity;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IssueExtra {
+    pub title: String,
+    pub suggestion: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ReviewExtra {
+    pub summary: String,
+    pub files: Vec<ReviewFile>,
+    pub issues: Vec<IssueExtra>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -150,6 +160,10 @@ struct SavedReview {
     cut: bool,
     #[serde(default)]
     skipped: usize,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    files: Vec<ReviewFile>,
     issues: Vec<SavedIssue>,
 }
 
@@ -164,6 +178,10 @@ struct SavedIssue {
     code_line: String,
     #[serde(default)]
     lines: Vec<(usize, String)>,
+    #[serde(default)]
+    title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    suggestion: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,7 +324,7 @@ fn match_item_from_saved(issue: &SavedIssue) -> MatchItem {
     }
 }
 
-fn saved_issue_from_issue(issue: &Issue) -> SavedIssue {
+fn saved_issue_from_issue(issue: &Issue, extra: Option<&IssueExtra>) -> SavedIssue {
     SavedIssue {
         severity: issue.severity,
         file: issue.file.clone(),
@@ -315,7 +333,39 @@ fn saved_issue_from_issue(issue: &Issue) -> SavedIssue {
         comment: truncate(&issue.comment, MAX_COMMENT_TEXT),
         code_line: truncate(&issue.code_line, MAX_LINE_TEXT),
         lines: issue.lines.clone(),
+        title: extra.map(|e| truncate(&e.title, 120)).unwrap_or_default(),
+        suggestion: extra.and_then(|e| e.suggestion.as_deref()).filter(|s| !s.is_empty()).map(|s| truncate(s, 600)),
     }
+}
+
+fn legacy_files(issues: &[Issue]) -> Vec<ReviewFile> {
+    let mut files: Vec<ReviewFile> = Vec::new();
+    for issue in issues {
+        let entry = match files.iter().position(|f| f.path == issue.file) {
+            Some(at) => &mut files[at],
+            None => {
+                files.push(ReviewFile { path: issue.file.clone(), ..Default::default() });
+                files.last_mut().unwrap()
+            }
+        };
+        for (n, text) in &issue.lines {
+            let pair = if text.starts_with("@@") {
+                (0, 0)
+            } else {
+                match text.as_bytes().first() {
+                    Some(b'-') => (*n, 0),
+                    Some(b'+') => (0, *n),
+                    _ => (*n, *n),
+                }
+            };
+            if pair != (0, 0) && entry.nums.contains(&pair) {
+                continue;
+            }
+            entry.lines.push(text.clone());
+            entry.nums.push(pair);
+        }
+    }
+    files
 }
 
 fn format_review_text(issues: &[Issue]) -> String {
@@ -341,7 +391,7 @@ fn load_project_findings(store: &Store, project: &str) -> ProjectFindings {
         .unwrap_or_default()
 }
 
-fn answer_from_history(reviews: &[SavedReview]) -> Option<Answer> {
+fn answer_from_history(reviews: &[SavedReview]) -> Option<(Answer, ReviewExtra)> {
     let last = reviews.last()?;
     let prior: Vec<Vec<MatchItem>> = reviews[..reviews.len() - 1]
         .iter()
@@ -365,9 +415,19 @@ fn answer_from_history(reviews: &[SavedReview]) -> Option<Answer> {
             moved_from: None,
         })
         .collect();
+    let issue_extras: Vec<IssueExtra> = last
+        .issues
+        .iter()
+        .take(MAX_ISSUES_PER_REVIEW)
+        .map(|i| IssueExtra {
+            title: i.title.clone(),
+            suggestion: i.suggestion.clone().filter(|s| !s.is_empty()),
+        })
+        .collect();
     apply_outcome(&mut issues, &outcome);
+    let files = if last.files.is_empty() { legacy_files(&issues) } else { last.files.clone() };
     let text = truncate(&format_review_text(&issues), 32_000);
-    Some(Answer {
+    let answer = Answer {
         action: Action::Review,
         by: last.by,
         head: last.head.clone(),
@@ -378,37 +438,97 @@ fn answer_from_history(reviews: &[SavedReview]) -> Option<Answer> {
         skipped: last.skipped,
         repeat: outcome.repeat,
         fixed: if last.cut { vec![] } else { outcome.fixed },
-    })
+    };
+    let extra = ReviewExtra { summary: last.summary.clone(), files, issues: issue_extras };
+    Some((answer, extra))
 }
 
-fn issues(reply: &str, diff: &str) -> Result<(Vec<Issue>, usize), String> {
-    let mut issues = reply
-        .match_indices('[')
-        .filter_map(|(at, _)| serde_json::Deserializer::from_str(&reply[at..]).into_iter::<Vec<Issue>>().next()?.ok())
-        .max_by_key(Vec::len)
-        .ok_or("The reviewer did not return a list of findings.")?;
+fn parse_review(reply: &str, diff: &str) -> Result<(Vec<Issue>, ReviewExtra, usize), String> {
+    let (raw_summary, raw_files, raw_comments) =
+        review::parse_review_reply(reply).ok_or("The reviewer did not return a list of findings.")?;
     let files = crate::git::parse_diff(diff);
-    issues.sort_by_key(|i| i.severity);
-    let total = issues.len();
-    issues.retain_mut(|i| {
-        let Some(file) = files.iter().find(|f| f.path == i.file) else { return false };
-        let on_line = |&(old, new): &(usize, usize)| i.line > 0 && if i.deleted { old == i.line && new == 0 } else { new == i.line };
-        let Some(at) = file.nums.iter().position(on_line) else { return false };
-        i.comment = github::post_text(&i.comment, 2000);
-        i.code_line = code_line_from_diff(&file.lines[at]);
+    let total = raw_comments.len();
+    let mut paired = Vec::with_capacity(total);
+    for r in raw_comments {
+        let severity = review::strict_severity(r.severity.as_deref())
+            .ok_or("The reviewer did not return a list of findings.")?;
+        let Some(file) = files.iter().find(|f| f.path == r.file) else { continue };
+        let on_line = |&(old, new): &(usize, usize)| {
+            r.line > 0 && if r.deleted { old == r.line && new == 0 } else { new == r.line }
+        };
+        let Some(at) = file.nums.iter().position(on_line) else { continue };
+        let comment = github::post_text(&r.comment, 2000);
+        if comment.is_empty() {
+            continue;
+        }
+        let code_line = code_line_from_diff(&file.lines[at]);
+        let mut lines = Vec::new();
         for n in at.saturating_sub(3)..(at + 4).min(file.lines.len()) {
             let (old, new) = file.nums[n];
             let text = &file.lines[n];
-            i.lines.push((if new > 0 { new } else { old }, truncate(text, 400)));
+            lines.push((if new > 0 { new } else { old }, truncate(text, 400)));
         }
-        !i.comment.is_empty()
-    });
-    if issues.is_empty() && total > 0 {
+        let title = r.title.as_deref().map(|t| github::one_line(t, 120)).unwrap_or_default();
+        let suggestion = r.suggestion.as_deref().map(|s| github::clean_text(s, 600)).filter(|s| !s.is_empty());
+        paired.push((
+            Issue {
+                severity,
+                file: r.file,
+                line: r.line,
+                comment,
+                deleted: r.deleted,
+                lines,
+                code_line,
+                delta: Delta::Plain,
+                moved_from: None,
+            },
+            IssueExtra { title, suggestion },
+        ));
+    }
+    paired.sort_by_key(|(i, _)| i.severity);
+    if paired.is_empty() && total > 0 {
         return Err("No finding matched a line in this diff. Try reviewing again.".into());
     }
-    let skipped = total - issues.len();
-    issues.truncate(MAX_ISSUES_PER_REVIEW);
-    Ok((issues, skipped))
+    let skipped = total - paired.len();
+    paired.truncate(MAX_ISSUES_PER_REVIEW);
+    let (issues, issue_extras): (Vec<Issue>, Vec<IssueExtra>) = paired.into_iter().unzip();
+    let find_models: Vec<Finding> = issues
+        .iter()
+        .map(|i| Finding {
+            path: i.file.clone(),
+            line: i.line,
+            new_side: !i.deleted,
+            ..Default::default()
+        })
+        .collect();
+    let mut budget = review::STORED_DIFF_CAP;
+    let stored_files = files
+        .iter()
+        .map(|f| {
+            let file_summary = raw_files
+                .iter()
+                .find(|rf| rf.file == f.path)
+                .map(|rf| github::one_line(&rf.summary, 160))
+                .unwrap_or_default();
+            let hits: Vec<&Finding> = find_models.iter().filter(|c| c.path == f.path).collect();
+            let (lines, nums) = review::keep_hunks(f, &hits, &mut budget);
+            ReviewFile {
+                path: f.path.clone(),
+                summary: file_summary,
+                added: f.added,
+                removed: f.removed,
+                lines,
+                nums,
+            }
+        })
+        .collect();
+    let summary = github::clean_text(&raw_summary, 400);
+    Ok((issues, ReviewExtra { summary, files: stored_files, issues: issue_extras }, skipped))
+}
+
+#[cfg(test)]
+fn issues(reply: &str, diff: &str) -> Result<(Vec<Issue>, usize), String> {
+    parse_review(reply, diff).map(|(list, _, skipped)| (list, skipped))
 }
 
 fn prompt(action: Action, pull: &PullInfo, diff: &str, cut: bool, history: &[Arc<Answer>], question: &str) -> String {
@@ -421,7 +541,7 @@ fn prompt(action: Action, pull: &PullInfo, diff: &str, cut: bool, history: &[Arc
             "Draft a pull request. First line: a title of at most 72 characters. Then a blank line and one to three short paragraphs on what changed and why. Never invent test results or attribution. Reply with that text only."
         }
         Action::Review => {
-            r#"Review concrete problems introduced in this diff. Reply only with a JSON array, [] if none, up to 30 objects like {"severity":"bug","file":"src/main.rs","line":12,"deleted":false,"comment":"Explain the problem and its consequence."}. Use bug, risk or note. Use exact paths and new file line numbers from the diff. For a removed line set deleted to true and use its old number."#
+            r#"Review concrete problems introduced in this diff. Reply only with a JSON object: {"summary":"one or two sentences","files":[{"file":"src/main.rs","summary":"one short line"}],"comments":[{"severity":"bug","file":"src/main.rs","line":12,"deleted":false,"title":"short title","comment":"Explain the problem and its consequence.","suggestion":"optional replacement line"}]}. Use severity bug, risk or note. Omit suggestion when there is no replacement line. Use comments: [] if none, up to 30 comments. Use exact paths and new file line numbers from the diff. For a removed line set deleted to true and use its old number."#
         }
     };
     let mut out = format!(
@@ -483,8 +603,9 @@ impl Core {
         }
         let mut session = Session::default();
         if let Some(history) = sessions.saved.get(project).and_then(|p| p.pulls.iter().find(|h| h.url == url))
-            && let Some(answer) = answer_from_history(&history.reviews)
+            && let Some((answer, extra)) = answer_from_history(&history.reviews)
         {
+            session.review_extras.insert(session.answers.len(), Arc::new(extra));
             session.answers.push(Arc::new(answer));
         }
         let arc = Arc::new(Mutex::new(session));
@@ -499,7 +620,7 @@ impl Core {
         self.store.remove_pr_findings(project);
     }
 
-    pub(crate) fn record_review(&self, project: &str, url: &str, answer: &mut Answer) {
+    pub(crate) fn record_review(&self, project: &str, url: &str, answer: &mut Answer, extra: Option<&ReviewExtra>) {
         let mut sessions = self.pr_helpers.lock().unwrap();
         if !sessions.saved.contains_key(project) {
             let loaded = load_project_findings(&self.store, project);
@@ -524,13 +645,26 @@ impl Core {
             for issue in &mut older.issues {
                 issue.lines.clear();
             }
+            for file in &mut older.files {
+                file.lines.clear();
+                file.nums.clear();
+            }
         }
+        let saved_issues = answer
+            .issues
+            .iter()
+            .take(MAX_ISSUES_PER_REVIEW)
+            .enumerate()
+            .map(|(idx, issue)| saved_issue_from_issue(issue, extra.and_then(|e| e.issues.get(idx))))
+            .collect();
         pull_history.reviews.push(SavedReview {
             head: answer.head.clone(),
             by: answer.by,
             cut: answer.cut,
             skipped: answer.skipped,
-            issues: answer.issues.iter().take(MAX_ISSUES_PER_REVIEW).map(saved_issue_from_issue).collect(),
+            summary: extra.map(|e| e.summary.clone()).unwrap_or_default(),
+            files: extra.map(|e| e.files.clone()).unwrap_or_default(),
+            issues: saved_issues,
         });
         if pull_history.reviews.len() > MAX_REVIEWS_PER_PULL {
             let drop_n = pull_history.reviews.len() - MAX_REVIEWS_PER_PULL;
@@ -563,7 +697,7 @@ impl Core {
         };
         let core = self.clone();
         std::thread::spawn(move || {
-            let run = || -> Result<Answer, String> {
+            let run = || -> Result<(Answer, Option<ReviewExtra>), String> {
                 if question.len() > 8000 || question.contains('\0') {
                     return Err("Use a shorter plain-text question (up to 8 KB).".into());
                 }
@@ -602,8 +736,11 @@ impl Core {
                     return Err("The provider returned an empty answer.".into());
                 }
                 let (mut findings, mut skipped) = (vec![], 0);
+                let mut extra = None;
                 if action == Action::Review {
-                    (findings, skipped) = issues(&text, &diff)?;
+                    let parsed = parse_review(&text, &diff)?;
+                    (findings, skipped) = (parsed.0, parsed.2);
+                    extra = Some(parsed.1);
                     text = format_review_text(&findings);
                 } else if action == Action::Describe {
                     let title = crate::draft::title(&text).ok_or("Missing draft title.")?;
@@ -624,15 +761,21 @@ impl Core {
                     fixed: vec![],
                 };
                 if action == Action::Review {
-                    core.record_review(&target.project, &pull.pr.url, &mut ans);
+                    core.record_review(&target.project, &pull.pr.url, &mut ans, extra.as_ref());
                 }
-                Ok(ans)
+                Ok((ans, extra))
             };
             let result = run();
             let mut s = session.lock().unwrap();
             s.running = None;
             match result {
-                Ok(answer) => s.answers.push(Arc::new(answer)),
+                Ok((answer, extra)) => {
+                    let idx = s.answers.len();
+                    s.answers.push(Arc::new(answer));
+                    if let Some(extra) = extra {
+                        s.review_extras.insert(idx, Arc::new(extra));
+                    }
+                }
                 Err(e) => {
                     s.error = Some(e);
                     s.unsent = (!question.is_empty()).then_some(question);
@@ -1105,7 +1248,7 @@ mod tests {
                 delta: Delta::Plain,
                 moved_from: None,
             }];
-            core.record_review(&project, url, &mut r1);
+            core.record_review(&project, url, &mut r1, None);
             assert!(!r1.repeat && r1.issues[0].delta == Delta::New);
 
             let mut r2 = answer(Action::Review);
@@ -1134,7 +1277,22 @@ mod tests {
                     moved_from: None,
                 },
             ];
-            core.record_review(&project, url, &mut r2);
+            let extra2 = ReviewExtra {
+                summary: "One moved bug and one risk.".into(),
+                files: vec![ReviewFile {
+                    path: "upload.rs".into(),
+                    summary: "Retry backoff tweaks".into(),
+                    added: 2,
+                    removed: 0,
+                    lines: vec!["@@ -1,1 +22,1 @@".into(), "+let delay = base;".into()],
+                    nums: vec![(0, 0), (0, 22)],
+                }],
+                issues: vec![
+                    IssueExtra { title: "Backoff reset".into(), suggestion: Some("let delay = base * 2;".into()) },
+                    IssueExtra { title: "Unchecked send".into(), suggestion: None },
+                ],
+            };
+            core.record_review(&project, url, &mut r2, Some(&extra2));
             assert!(r2.repeat);
             assert_eq!(r2.issues[0].delta, Delta::Moved);
             assert_eq!(r2.issues[0].moved_from, Some(18));
@@ -1144,8 +1302,8 @@ mod tests {
             let other = "https://github.com/team/repo/pull/43";
             let mut seen = answer(Action::Review);
             seen.issues = vec![Issue { severity: Severity::Bug, file: "a.rs".into(), line: 1, comment: "x".into(), deleted: false, lines: vec![], code_line: "x".into(), delta: Delta::Plain, moved_from: None }];
-            core.record_review(&project, other, &mut seen);
-            core.record_review(&project, other, &mut cut);
+            core.record_review(&project, other, &mut seen, None);
+            core.record_review(&project, other, &mut cut, None);
             assert!(cut.repeat && cut.fixed.is_empty());
             core.store.flush();
             project
@@ -1153,7 +1311,10 @@ mod tests {
 
         let restarted = dir.core();
         let restored = restarted.pull_session(&project, url);
-        let answers = restored.lock().unwrap().answers.clone();
+        let (answers, extras) = {
+            let s = restored.lock().unwrap();
+            (s.answers.clone(), s.review_extras.clone())
+        };
         assert_eq!(answers.len(), 1);
         assert_eq!(answers[0].head, "h2");
         assert!(answers[0].repeat);
@@ -1162,11 +1323,19 @@ mod tests {
         assert_eq!(answers[0].issues[0].moved_from, Some(18));
         assert_eq!(answers[0].issues[0].lines, vec![(22, "+let delay = base;".into())]);
         assert_eq!(answers[0].issues[1].delta, Delta::New);
+        let extra = extras.get(&0).unwrap();
+        assert_eq!(extra.summary, "One moved bug and one risk.");
+        assert_eq!(extra.files.len(), 1);
+        assert_eq!(extra.files[0].summary, "Retry backoff tweaks");
+        assert_eq!(extra.issues[0].title, "Backoff reset");
+        assert_eq!(extra.issues[0].suggestion.as_deref(), Some("let delay = base * 2;"));
+        assert_eq!(extra.issues[1].title, "Unchecked send");
+        assert_eq!(extra.issues[1].suggestion, None);
 
         for n in 0..(MAX_REVIEWS_PER_PULL + 5) {
             let mut r = answer(Action::Review);
             r.head = format!("h-extra-{n}");
-            restarted.record_review(&project, url, &mut r);
+            restarted.record_review(&project, url, &mut r, None);
         }
         restarted.store.flush();
         let after_reviews: ProjectFindings = serde_json::from_slice(&restarted.store.read_pr_findings(&project).unwrap()).unwrap();
@@ -1176,11 +1345,44 @@ mod tests {
         for n in 0..(MAX_PULLS_PER_PROJECT + 5) {
             let mut r = answer(Action::Review);
             r.head = format!("hp-{n}");
-            restarted.record_review(&project, &format!("https://github.com/team/repo/pull/{}", 100 + n), &mut r);
+            restarted.record_review(&project, &format!("https://github.com/team/repo/pull/{}", 100 + n), &mut r, None);
         }
         restarted.store.flush();
         let saved: ProjectFindings = serde_json::from_slice(&restarted.store.read_pr_findings(&project).unwrap()).unwrap();
         assert_eq!(saved.pulls.len(), MAX_PULLS_PER_PROJECT);
         assert!(saved.pulls.iter().all(|p| p.reviews.len() <= MAX_REVIEWS_PER_PULL));
+    }
+
+    #[test]
+    fn structured_pr_reviews_sanitize_keep_hunks_and_load_legacy_history() {
+        let reply = r#"```json
+{"summary":"One bug.\u001b[31m<!--hide-->","files":[{"file":"a.rs","summary":"Swaps old value\u200b"}],"comments":[{"severity":"bug","file":"a.rs","line":8,"deleted":false,"title":"Bad value<!--x-->","comment":"Check @org/team.","suggestion":"let x = 2;\u001b[0m"}]}
+```"#;
+        let (parsed, extra, skipped) = parse_review(reply, DIFF).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].severity, Severity::Bug);
+        assert_eq!(parsed[0].comment, "Check ＠org/team.");
+        assert_eq!(extra.summary, "One bug.");
+        assert_eq!(extra.files.len(), 1);
+        assert_eq!(extra.files[0].summary, "Swaps old value");
+        assert_eq!((extra.files[0].added, extra.files[0].removed), (1, 1));
+        assert!(!extra.files[0].lines.is_empty());
+        assert_eq!(extra.files[0].lines.len(), extra.files[0].nums.len());
+        assert_eq!(extra.issues[0].title, "Bad value");
+        assert_eq!(extra.issues[0].suggestion.as_deref(), Some("let x = 2;"));
+
+        let cut = r#"{"summary":"ok","files":[],"comments":[{"severity":"bug","file":"a.rs","line":8,"comment":"cut"}"#;
+        assert!(parse_review(cut, DIFF).is_err());
+
+        let legacy_json = r#"{"pulls":[{"url":"https://github.com/team/repo/pull/42","reviews":[{"head":"abc","by":"codex","issues":[{"severity":"bug","file":"a.rs","line":8,"comment":"Old finding","code_line":"new","lines":[[7," keep"],[8,"-old"],[8,"+new"]]}]}]}]}"#;
+        let loaded: ProjectFindings = serde_json::from_str(legacy_json).unwrap();
+        let (ans, extra) = answer_from_history(&loaded.pulls[0].reviews).unwrap();
+        assert_eq!(ans.issues.len(), 1);
+        assert_eq!(extra.summary, "");
+        assert_eq!(extra.issues[0].title, "");
+        assert_eq!(extra.issues[0].suggestion, None);
+        assert_eq!(extra.files.len(), 1);
+        assert_eq!(extra.files[0].nums, vec![(7, 7), (8, 0), (0, 8)]);
     }
 }
