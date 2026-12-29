@@ -12,6 +12,8 @@ pub(crate) struct Session {
     pub posting: bool,
     pub posted: HashMap<usize, String>,
     pub failed_post: Option<(Preview, String)>,
+    pub comment_posted: Option<String>,
+    pub comment_error: Option<(String, String)>,
     pub unsent: Option<String>,
 }
 
@@ -367,6 +369,14 @@ impl Session {
     }
 }
 
+fn comment_request(pr: &crate::git::Pr, current: &PullInfo, body: &str) -> Result<(&'static str, String, Value), String> {
+    let (_, owner, repo) = github::repo_of(&pr.url).ok_or("Invalid pull request link.")?;
+    if current.pr.number != pr.number || current.pr.url != pr.url || body.is_empty() || body != github::post_text(body, 32_000) {
+        return Err("Check the pull request and comment text before posting.".into());
+    }
+    Ok(("POST", format!("repos/{owner}/{repo}/issues/{}/comments", pr.number), json!({"body": body})))
+}
+
 impl Core {
     pub(crate) fn post_pull(self: &Arc<Self>, target: Target, preview: Preview) {
         let session = self.pull_session(&target.project, &preview.pull.pr.url);
@@ -387,6 +397,36 @@ impl Core {
                     s.posted.insert(preview.index, url);
                 }
                 Err(error) => s.failed_post = Some((preview, error)),
+            }
+            drop(s);
+            (core.repaint)();
+        });
+    }
+
+    pub(crate) fn post_pull_comment(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, body: String) {
+        let session = self.pull_session(&target.project, &pull.pr.url);
+        {
+            let mut s = session.lock().unwrap();
+            if s.posting {
+                return;
+            }
+            s.posting = true;
+            s.comment_error = None;
+        }
+        let core = self.clone();
+        std::thread::spawn(move || {
+            let pr = &pull.pr;
+            let result = github::pull_view(&target.cwd, Some(pr.number)).and_then(|current| {
+                let (method, path, data) = comment_request(pr, &current, &body)?;
+                let host = github::repo_of(&pr.url).ok_or("Invalid pull request link.")?.0;
+                let url = github::submit(&target.cwd, host, method, &path, &data)?;
+                Ok(if url.starts_with(&format!("{}#", pr.url)) { url } else { pr.url.clone() })
+            });
+            let mut s = session.lock().unwrap();
+            s.posting = false;
+            match result {
+                Ok(url) => s.comment_posted = Some(url),
+                Err(error) => s.comment_error = Some((body, error)),
             }
             drop(s);
             (core.repaint)();
@@ -537,5 +577,20 @@ mod tests {
         current.mine = true;
         current.body = "Another edit".into();
         assert!(draft.request(&a, &current).is_err());
+    }
+
+    #[test]
+    fn direct_comments_require_clean_text_and_matching_pr() {
+        let mut current = pull();
+        let pr = current.pr.clone();
+        assert_eq!(
+            comment_request(&pr, &current, "Looks good"),
+            Ok(("POST", "repos/team/repo/issues/42/comments".into(), json!({"body": "Looks good"})))
+        );
+        assert!(comment_request(&pr, &current, "").is_err());
+        assert!(comment_request(&pr, &current, "ping @team").is_err());
+        assert!(comment_request(&pr, &current, "ok<!-- x -->").is_err());
+        current.pr.number = 99;
+        assert!(comment_request(&pr, &current, "Looks good").is_err());
     }
 }

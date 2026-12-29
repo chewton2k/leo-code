@@ -21,6 +21,9 @@ type GitRead = (Result<Option<Pr>, String>, Option<(usize, usize)>);
 pub(super) struct Side {
     pub(super) dir: Option<String>,
     git_job: Option<Job<GitRead>>,
+    repo_job: Option<Job<Option<String>>>,
+    repo_url: Option<String>,
+    repo_loaded: bool,
     git: GitInfo,
     git_at: Option<Instant>,
     load: Option<Load>,
@@ -130,25 +133,28 @@ impl App {
         self.side.dir.is_some() && !self.side.git.loaded
     }
 
+    pub(super) fn home_repo(&self) -> Option<String> {
+        self.side.repo_url.clone()
+    }
+
     pub(super) fn refresh_side(&mut self) {
         self.side.git_at = None;
     }
 
-    /// The thread on screen, when its agent may be asked to work on this folder's pull request.
-    fn pull_thread(&self) -> Option<Thread> {
+    pub(super) fn pull_thread(&self) -> Option<Thread> {
         let st = self.core.lock();
         let t = st.thread(self.thread.as_ref()?).filter(|t| crate::core::pulls::may_watch(t))?;
         (Some(thread_dir(&st, t)) == self.side.dir).then(|| t.list_entry())
     }
 
-    pub(super) fn poll_side(&mut self, ctx: &egui::Context) {
+    pub(super) fn poll_repo_url(&mut self, ctx: &egui::Context) {
         let dir = self.git_dir();
         if self.side.dir != dir {
             if let Some(dir) = &dir {
                 crate::machine::watch(dir);
             }
             self.side = Side {
-                dir,
+                dir: dir.clone(),
                 editors: self.side.editors.take(),
                 chart: self.side.chart,
                 load: self.side.load.take(),
@@ -156,6 +162,20 @@ impl App {
                 ..Side::default()
             };
         }
+        if let Some(url) = self.side.repo_job.as_ref().and_then(take) {
+            self.side.repo_url = url;
+            self.side.repo_loaded = true;
+            self.side.repo_job = None;
+        }
+        if !self.side.repo_loaded && self.side.repo_job.is_none()
+            && let Some(cwd) = self.side.dir.clone()
+        {
+            self.side.repo_job = Some(spawn_job(ctx, move || crate::git::repo_url(&cwd)));
+        }
+    }
+
+    pub(super) fn poll_side(&mut self, ctx: &egui::Context) {
+        self.poll_repo_url(ctx);
         if let Some((pr, totals)) = self.side.git_job.as_ref().and_then(take) {
             // A read that failed keeps what was last known.
             let pr = pr.unwrap_or_else(|_| self.side.git.pr.take());
@@ -384,6 +404,7 @@ impl App {
         let title = if panel { "Open on GitHub".into() } else { format!("#{} {}", pr.number, pr.title) };
         let merging = self.side.merge_job.is_some() || run.merging;
         let mut fix = None;
+        let mut open_in_leo = false;
         with_trailing(
             ui,
             |ui| {
@@ -422,11 +443,19 @@ impl App {
                 let open = line(ui, &title, glyph, color, |ui| {
                     ui.add(egui::Label::new(RichText::new(&title).color(color)).truncate());
                 });
-                if open.on_hover_text(format!("{title} (open on GitHub)")).clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(&pr.url));
+                let tip = if panel { format!("{title} (open on GitHub)") } else { format!("{title} (open in Leo)") };
+                if open.on_hover_text(tip).clicked() {
+                    if panel {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(&pr.url));
+                    } else {
+                        open_in_leo = true;
+                    }
                 }
             },
         );
+        if open_in_leo {
+            self.open_pull(pr.url.clone());
+        }
         if self.side.confirm_merge.as_ref().is_some_and(|(n, head)| *n == pr.number && *head == pr.head) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("Merge #{} into {}?", pr.number, pr.base)).size(SMALL).color(p().warn));

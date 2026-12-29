@@ -26,7 +26,7 @@ fn clip(text: &str, cap: usize) -> String {
 }
 
 /// Drops what a person reading the page would not see: control, zero-width, direction and tag characters, and escape codes.
-fn visible(text: &str) -> String {
+fn strip_invisible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -46,7 +46,16 @@ fn visible(text: &str) -> String {
             c => out.push(c),
         }
     }
-    out.replace(TAG, "github data")
+    out
+}
+
+fn visible(text: &str) -> String {
+    strip_invisible(text).replace(TAG, "github data")
+}
+
+pub fn clean_text(text: &str, cap: usize) -> String {
+    let cleaned = strip_invisible(&without_html_comments(text));
+    clip(cleaned.trim(), cap)
 }
 
 fn skip_sequence(chars: &mut std::iter::Peekable<std::str::Chars>) {
@@ -355,7 +364,14 @@ fn read_json(cwd: &str, args: &[&str]) -> Result<Value, String> {
 }
 
 pub const PULL_DIFF_CAP: usize = 90_000;
-const PULL_FIELDS: &str = "number,title,url,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,state,headRefOid,author,additions,deletions,closedAt";
+const PULL_FIELDS: &str = "number,title,url,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,state,headRefOid,headRefName,baseRefName,author,additions,deletions,closedAt";
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PullComment {
+    pub author: String,
+    pub body: String,
+    pub created_at: Option<i64>,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct PullInfo {
@@ -365,7 +381,29 @@ pub struct PullInfo {
     pub removed: u64,
     pub body: String,
     pub discussion: String,
+    pub comments: Vec<PullComment>,
     pub mine: bool,
+}
+
+fn parse_iso_utc(raw: &str) -> Option<i64> {
+    let bytes = raw.trim().as_bytes();
+    if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' || bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let num = |a: usize, b: usize| std::str::from_utf8(bytes.get(a..b)?).ok()?.parse::<i64>().ok();
+    let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (hour, min, sec) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec)
 }
 
 fn pull_info(v: &Value) -> Result<PullInfo, String> {
@@ -374,8 +412,15 @@ fn pull_info(v: &Value) -> Result<PullInfo, String> {
     if pr.url != format!("https://{host}/{owner}/{repo}/pull/{}", pr.number) || pr.head.is_empty() {
         return Err("Missing pull request link or head commit.".into());
     }
-    let discussion = v["comments"].as_array().into_iter().flatten().rev().take(MAX_COMMENTS)
+    let raw_comments = v["comments"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let discussion = raw_comments.iter().rev().take(MAX_COMMENTS)
         .filter_map(|c| c["body"].as_str()).map(|s| clip(&without_html_comments(s), COMMENT_CAP)).collect::<Vec<_>>().join("\n");
+    let skip = raw_comments.len().saturating_sub(MAX_COMMENTS);
+    let comments = raw_comments[skip..].iter().map(|c| PullComment {
+        author: one_line(c["author"]["login"].as_str().unwrap_or("ghost"), 80),
+        body: clean_text(c["body"].as_str().unwrap_or_default(), COMMENT_CAP),
+        created_at: c["createdAt"].as_str().and_then(parse_iso_utc),
+    }).collect();
     Ok(PullInfo {
         pr,
         author: v["author"]["login"].as_str().unwrap_or("ghost").into(),
@@ -383,6 +428,7 @@ fn pull_info(v: &Value) -> Result<PullInfo, String> {
         removed: v["deletions"].as_u64().unwrap_or_default(),
         body: v["body"].as_str().unwrap_or_default().into(),
         discussion,
+        comments,
         mine: false,
     })
 }
@@ -414,6 +460,7 @@ pub fn pull_view(cwd: &str, number: Option<u64>) -> Result<PullInfo, String> {
     let host = repo_of(&pull.pr.url).unwrap().0;
     pull.mine = v["author"]["login"].is_string() && !v["author"]["is_bot"].as_bool().unwrap_or(false)
         && read(cwd, &["api", "--hostname", host, "user", "--jq", ".login"]).is_ok_and(|login| login.trim().eq_ignore_ascii_case(&pull.author));
+    pull.pr.comments = comments(cwd, &pull.pr).unwrap_or_default();
     Ok(pull)
 }
 
@@ -658,5 +705,24 @@ mod tests {
         assert_eq!((got.from.name.as_str(), got.from.pull, got.from.fork), ("fix/uploads", Some(42), false));
         assert_eq!(picked(r#"{"title":"Retry","headRefName":"main","isCrossRepository":true}"#, &pull).unwrap().from.name, "leo/pr-42");
         assert_eq!(plainly("gh: No such file or directory (os error 2)".into()), "The GitHub command line tool (gh) is not installed on this Mac.");
+    }
+
+    #[test]
+    fn clean_text_and_pull_comments_strip_hidden_content_and_parse_times() {
+        assert_eq!(clean_text("hi\u{1b}[31m<!-- bad -->\u{200b} there", 100), "hi there");
+        assert!(clean_text(&"x".repeat(50), 20).ends_with("[cut short]"));
+        assert_eq!(parse_iso_utc("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso_utc("2026-12-25T10:00:00Z"), Some(1_798_192_800));
+        assert_eq!(parse_iso_utc("invalid"), None);
+        let raw = serde_json::json!({
+            "number": 7, "url": "https://github.com/o/r/pull/7", "headRefOid": "abc",
+            "headRefName": "feat/x", "baseRefName": "main", "title": "T", "state": "OPEN",
+            "author": {"login": "mira"}, "additions": 3, "deletions": 1,
+            "comments": [{"author": {"login": "sam"}, "body": "ok<!-- x -->", "createdAt": "1970-01-01T00:00:00Z"}]
+        });
+        let p = pull_info(&raw).unwrap();
+        assert_eq!((p.pr.branch.as_str(), p.pr.base.as_str()), ("feat/x", "main"));
+        assert_eq!(p.comments, [PullComment { author: "sam".into(), body: "ok".into(), created_at: Some(0) }]);
+        assert!(PULL_FIELDS.contains("headRefName") && PULL_FIELDS.contains("baseRefName"));
     }
 }

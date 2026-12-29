@@ -1,10 +1,19 @@
 use super::*;
 use crate::core::pr_helper::{self as helper, Action, Answer, Preview, Session, Severity, Target};
-use crate::git::{CheckState, Pr};
-use crate::github::{self, PullInfo};
+use crate::git::{CheckState, FileChange, Pr};
+use crate::github::{self, CheckLog, PullInfo};
 use activity::heading;
 use details::take;
 use sprites::{Pose, sprite};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DetailTab {
+    #[default]
+    Overview,
+    Changes,
+    Checks,
+}
 
 #[derive(Default)]
 pub(super) struct Browser {
@@ -16,6 +25,9 @@ pub(super) struct Browser {
     detail: Option<Detail>,
 }
 
+type MergeJob = (u64, String, Job<Result<(), String>>);
+type DiffJob = (String, Job<Result<(String, bool), String>>);
+
 #[derive(Default)]
 struct Detail {
     number: Option<u64>,
@@ -25,11 +37,24 @@ struct Detail {
     loading: Option<Job<Result<PullInfo, String>>>,
     checked: Option<Instant>,
     error: Option<String>,
+    tab: DetailTab,
     question: String,
     finding: Option<(usize, usize)>,
     to_top: bool,
     preview: Option<Preview>,
     cleaned: bool,
+    comment_draft: Option<(String, bool, bool)>,
+    confirm_merge: Option<(u64, String)>,
+    merge_job: Option<MergeJob>,
+    merge_error: Option<String>,
+    diff_head: Option<String>,
+    diff_job: Option<DiffJob>,
+    diff: Option<Result<(Vec<FileChange>, bool), String>>,
+    toggled_files: HashSet<String>,
+    open_check: Option<String>,
+    check_logs_head: Option<String>,
+    check_logs: HashMap<String, Result<CheckLog, String>>,
+    check_log_jobs: HashMap<String, Job<Result<CheckLog, String>>>,
 }
 
 impl App {
@@ -47,6 +72,32 @@ impl App {
         self.editor.tab = changes::RightTab::Pulls;
         self.set_panel(true);
         true
+    }
+
+    pub(super) fn open_pull(&mut self, url: String) {
+        let Some(project) = self.project.clone() else { return };
+        let Some(Ok(entry)) = github::pasted(&url, &url) else { return };
+        if !entry.pull {
+            return;
+        }
+        self.pull_browser.sync(project, self.thread.clone());
+        self.pull_browser.detail = Some(Detail { number: Some(entry.number), url: Some(entry.url), ..Default::default() });
+        self.editor.tab = changes::RightTab::Pulls;
+        self.set_panel(true);
+    }
+}
+
+fn short_status(pr: &Pr) -> (&'static str, Color32, &'static str) {
+    match pr.state.as_str() {
+        "MERGED" => (icon::GIT_MERGE, p().merged, "Merged"),
+        "CLOSED" => (icon::X_CIRCLE, p().bad, "Closed"),
+        _ if pr.count(CheckState::Failed) > 0 => (icon::X_CIRCLE, p().bad, "Failed"),
+        _ if pr.conflicting => (icon::WARNING, p().warn, "Conflicts"),
+        _ if pr.changes_requested => (icon::WARNING_CIRCLE, p().warn, "Changes"),
+        _ if pr.draft => (icon::GIT_PULL_REQUEST, p().faint, "Draft"),
+        _ if pr.can_merge() => (icon::CHECK_CIRCLE, p().good, "Ready"),
+        _ if pr.count(CheckState::Pending) > 0 => (icon::CLOCK, p().warn, "Running"),
+        _ => (icon::GIT_PULL_REQUEST, p().good, "Open"),
     }
 }
 
@@ -211,7 +262,7 @@ impl Browser {
             if !links.is_empty() || loading {
                 heading(ui, "In this thread");
             }
-            let home = pulls.first().map(|p| &p.pr.url).or_else(|| branch.map(|pr| &pr.url));
+            let home = app.home_repo().or_else(|| pulls.first().map(|p| p.pr.url.clone())).or_else(|| branch.map(|pr| pr.url.clone()));
             for link in links {
                 if let Some(info) = pulls.iter().find(|p| p.pr.url == *link) {
                     if pull_row(ui, info) {
@@ -220,7 +271,7 @@ impl Browser {
                     continue;
                 }
                 let short = link.trim_start_matches("https://github.com/").replace("/pull/", " #");
-                let same = home.is_some_and(|url| matches!(github::pasted(link, url), Some(Ok(_))));
+                let same = home.as_deref().is_some_and(|url| matches!(github::pasted(link, url), Some(Ok(_))));
                 if home.is_none() && self.listing.is_some() {
                     ui.add(egui::Label::new(RichText::new(&short).color(p().muted)).truncate());
                     continue;
@@ -256,26 +307,69 @@ impl Detail {
     fn show(&mut self, ui: &mut Ui, app: &mut App, target: Target) -> bool {
         let mut back = false;
         ui.horizontal(|ui| {
-            back = ui.button((ico(icon::ARROW_LEFT), "Back")).clicked();
+            let back_btn = egui::Button::new((ico(icon::ARROW_LEFT).size(14.0).color(p().muted), RichText::new("Back").size(12.5).color(p().muted)))
+                .frame(false)
+                .min_size(egui::vec2(0.0, 28.0));
+            back = ui.add(back_btn).clicked();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(url) = &self.url
-                    && ui.button((ico(icon::GITHUB_LOGO), "GitHub")).clicked()
+                    && icon_button(ui, icon::ARROW_UP_RIGHT, "Open on GitHub", false, true)
+                        .on_hover_text("Open on GitHub")
+                        .clicked()
                 {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                 }
-                if icon_button(ui, icon::ARROWS_CLOCKWISE, "Refresh pull request", false, self.loading.is_none()).clicked() {
+                if icon_button(ui, icon::ARROWS_CLOCKWISE, "Refresh pull request", false, self.loading.is_none())
+                    .on_hover_text("Refresh")
+                    .clicked()
+                {
                     self.checked = None;
+                    self.diff_head = None;
+                    self.diff = None;
+                    self.diff_job = None;
+                    self.check_logs.clear();
+                    self.check_log_jobs.clear();
+                    self.check_logs_head = None;
                 }
             });
         });
         if back {
             return true;
         }
+        if let Some((number, head, result)) = self.merge_job.as_ref().and_then(|(n, h, j)| take(j).map(|r| (*n, h.clone(), r))) {
+            self.merge_job = None;
+            self.checked = None;
+            app.refresh_side();
+            match result {
+                Ok(()) => {
+                    self.merge_error = None;
+                    app.toast_as(Tone::Good, format!("Merged #{number}"));
+                }
+                Err(e) => {
+                    let msg = if self.pull.as_ref().is_some_and(|p| p.pr.head != head) {
+                        format!("Could not merge #{number}: head commit moved.")
+                    } else {
+                        format!("Could not merge #{number}: {}", github::one_line(&e, 200))
+                    };
+                    self.merge_error = Some(msg.clone());
+                    app.toast_as(Tone::Bad, msg);
+                }
+            }
+        }
         if let Some(result) = self.loading.as_ref().and_then(take) {
             self.loading = None;
             self.checked = Some(Instant::now());
             match result {
                 Ok(info) if self.url.as_ref().is_none_or(|url| url.eq_ignore_ascii_case(&info.pr.url)) => {
+                    if self.check_logs_head.as_deref() != Some(&info.pr.head) {
+                        self.check_logs.clear();
+                        self.check_log_jobs.clear();
+                        self.check_logs_head = Some(info.pr.head.clone());
+                    }
+                    if self.confirm_merge.as_ref().is_some_and(|(_, head)| *head != info.pr.head) {
+                        self.confirm_merge = None;
+                        self.merge_error = Some("This pull request moved to a new commit. Confirm again for the latest commit.".into());
+                    }
                     self.number = Some(info.pr.number);
                     self.url = Some(info.pr.url.clone());
                     self.pull = Some(Arc::new(info));
@@ -286,6 +380,7 @@ impl Detail {
             }
         }
         if self.preview.is_none()
+            && self.comment_draft.is_none()
             && self.loading.is_none()
             && self.checked.is_none_or(|at| self.error.is_none() && at.elapsed() > Duration::from_secs(60))
         {
@@ -293,10 +388,15 @@ impl Detail {
             self.loading = Some(spawn_job(ui.ctx(), move || github::pull_view(&cwd, number)));
         }
         if let Some(error) = &self.error {
-            ui.colored_label(p().bad, error);
-            if ui.button("Try again").clicked() {
-                self.checked = None;
-            }
+            ui.add_space(6.0);
+            card(p().raised).stroke(Stroke::new(1.0, p().bad.gamma_multiply(0.35))).inner_margin(10).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.colored_label(p().bad, error);
+                ui.add_space(4.0);
+                if ui.button("Try again").clicked() {
+                    self.checked = None;
+                }
+            });
             if self.pull.is_none() {
                 return false;
             }
@@ -307,139 +407,683 @@ impl Detail {
         };
         let signed = app.signed_in();
         let session = app.core.pull_session(&target.project, &pull.pr.url);
-        if let Some(question) = session.lock().unwrap().unsent.take()
+        let (posted_comment, unsent) = {
+            let mut s = session.lock().unwrap();
+            (s.comment_posted.take(), s.unsent.take())
+        };
+        if let Some(question) = unsent
             && self.question.is_empty()
         {
             self.question = question;
         }
+        if posted_comment.is_some() {
+            app.toast_as(Tone::Good, "Comment posted");
+            self.checked = None;
+        }
         let state = session.lock().unwrap().clone();
         let busy = state.running.is_some() || state.posting;
         let mut start = self.command.take();
+        if start.is_some() {
+            self.tab = DetailTab::Overview;
+        }
         let mut focus = false;
-        let height = (ui.available_height() - 76.0).max(50.0);
+        let footer = if self.tab == DetailTab::Overview { 76.0 } else { 12.0 };
+        let height = (ui.available_height() - footer).max(50.0);
         let mut scroll = egui::ScrollArea::vertical().id_salt(("pull-detail", &pull.pr.url)).max_height(height).auto_shrink([false, false]);
         if std::mem::take(&mut self.to_top) || start.is_some() {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
         scroll.show(ui, |ui| {
-            ui.add_space(8.0);
-            ui.add(egui::Label::new(RichText::new(&pull.pr.title).font(medium(17.0)).color(p().text)).wrap());
-            meta(ui, &pull);
             ui.add_space(6.0);
-            let (mut settings, walled) = {
-                let st = app.core.lock();
-                let walled = target.thread.as_deref().and_then(|id| st.thread(id)).is_some_and(|t| t.walled || t.fixing());
-                (st.settings.clone(), walled)
-            };
-            let allowed = helper::available(&settings, signed, walled);
-            let mut options = vec![(None, "Auto")];
-            options.extend(allowed.iter().map(|&by| (Some(by), by.short_label())));
-            let mut selected = settings.pr_provider.filter(|p| allowed.contains(p));
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                for (action, glyph) in
-                    [(Action::Explain, icon::BOOK_OPEN), (Action::Review, icon::MAGNIFYING_GLASS), (Action::Describe, icon::PENCIL_SIMPLE)]
+            let title = github::clean_text(&pull.pr.title, 256);
+            ui.add(egui::Label::new(RichText::new(&title).font(medium(16.0)).color(p().text)).wrap());
+            ui.add_space(4.0);
+            self.detail_meta(ui, &pull);
+            ui.add_space(10.0);
+            self.detail_tabs(ui, &pull);
+            ui.add_space(8.0);
+            match self.tab {
+                DetailTab::Overview => {
+                    focus |= self.overview_tab(ui, app, &target, &pull, &state, signed, busy, &mut start);
+                }
+                DetailTab::Changes => {
+                    focus |= self.changes_tab(ui, &target, &pull, &state);
+                }
+                DetailTab::Checks => {
+                    self.checks_tab(ui, app, &target, &pull);
+                }
+            }
+            ui.add_space(8.0);
+        });
+        if self.tab == DetailTab::Overview {
+            ui.add_space(5.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.question)
+                        .id_salt(("pr-ask", &pull.pr.url))
+                        .hint_text("Ask about this PR…")
+                        .margin(Margin::symmetric(10, 8))
+                        .desired_width((ui.available_width() - 62.0).max(20.0)),
+                );
+                if self.question.is_empty() {
+                    self.finding = None;
+                }
+                if focus {
+                    edit.request_focus();
+                }
+                let enabled = !busy && !self.question.trim().is_empty();
+                if ui.add_enabled(enabled, primary_button("Ask")).clicked()
+                    || enabled && edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
                 {
-                    let primary = action == Action::Explain;
-                    let color = if primary { p().on_accent } else { p().text };
-                    let button =
-                        egui::Button::new((ico(glyph).size(14.0).color(color), RichText::new(action.label()).size(12.5).color(color)))
-                            .fill(if primary { p().accent } else { p().tint })
-                            .corner_radius(8)
-                            .min_size(egui::vec2(0.0, 30.0));
-                    let response = ui.add_enabled(!busy, button);
-                    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !busy, action.label()));
-                    if response.clicked() && !response.double_clicked() {
-                        start = Some((action, String::new()));
-                    }
-                }
-                let chosen = options.iter().find(|(by, _)| *by == selected).map_or("Auto", |(_, label)| *label);
-                let mut changed = false;
-                if ui.available_size_before_wrap().x < 92.0 {
-                    ui.end_row();
-                }
-                egui::ComboBox::from_id_salt("pr-provider")
-                    .width(72.0)
-                    .selected_text(RichText::new(chosen).size(12.5).color(p().muted))
-                    .show_ui(ui, |ui| {
-                        for &(by, label) in &options {
-                            changed |= ui.selectable_value(&mut selected, by, label).changed();
-                        }
-                    })
-                    .response
-                    .on_hover_text("Which agent answers");
-                if changed {
-                    settings.pr_provider = selected;
-                    app.core.save_settings(settings.clone());
+                    start = Some((Action::Ask(self.finding.take()), std::mem::take(&mut self.question)));
+                    self.to_top = true;
                 }
             });
-            if let Some(action) = state.running {
-                guide(ui, true, &format!("{} · Reading the diff…", action.label()));
-            } else if state.answers.is_empty() && state.error.is_none() {
-                guide(ui, false, "Start with Explain for a reading order, or ask about a specific change below.");
-            }
-            if let Some(error) = &state.error {
-                ui.colored_label(p().bad, error);
-            }
-            if state.posting {
-                guide(ui, true, "Sending to GitHub…");
-            }
-            if let Some((preview, error)) = &state.failed_post {
-                ui.colored_label(p().bad, error);
-                if ui.button("Reopen preview").clicked() {
-                    self.preview = Some(preview.clone());
-                }
-            }
-            for (index, answer) in state.answers.iter().enumerate().rev() {
-                ui.add_space(8.0);
-                ui.push_id(index, |ui| {
-                    card(p().raised).inner_margin(12).show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        focus |= self.answer(ui, &pull, &state, index, answer);
-                    });
-                });
-            }
-        });
-        ui.add_space(5.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.question)
-                    .id_salt(("pr-ask", &pull.pr.url))
-                    .hint_text("Ask about this PR…")
-                    .margin(Margin::symmetric(10, 8))
-                    .desired_width((ui.available_width() - 62.0).max(20.0)),
-            );
-            if self.question.is_empty() {
-                self.finding = None;
-            }
-            if focus {
-                edit.request_focus();
-            }
-            let enabled = !busy && !self.question.trim().is_empty();
-            if ui.add_enabled(enabled, primary_button("Ask")).clicked()
-                || enabled && edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
-            {
-                start = Some((Action::Ask(self.finding.take()), std::mem::take(&mut self.question)));
-                self.to_top = true;
-            }
-        });
-        ui.add_space(8.0);
+            ui.add_space(8.0);
+        }
         if let Some((action, question)) = start {
-            app.core.answer_pull(target.clone(), pull, action, question, signed);
+            self.tab = DetailTab::Overview;
+            app.core.answer_pull(target.clone(), pull.clone(), action, question, signed);
         }
         if let Some(preview) = &mut self.preview {
             let (close, send) = confirm(ui.ctx(), preview, &state.answers[preview.index], &mut self.cleaned);
             if send {
                 self.to_top = true;
-                app.core.post_pull(target, preview.clone());
+                app.core.post_pull(target.clone(), preview.clone());
             }
             if close || send {
                 self.preview = None;
                 self.cleaned = false;
             }
         }
+        if let Some((mut text, mut previewing, mut cleaned)) = self.comment_draft.take() {
+            let (close, send) = comment_dialog(ui.ctx(), &pull, &mut text, &mut previewing, &mut cleaned);
+            if send {
+                self.to_top = true;
+                app.core.post_pull_comment(target, pull, text);
+            } else if !close {
+                self.comment_draft = Some((text, previewing, cleaned));
+            }
+        }
         false
+    }
+
+    fn detail_meta(&self, ui: &mut Ui, pull: &PullInfo) {
+        let (_, color, state) = short_status(&pull.pr);
+        let mut line = format!("#{} {}", pull.pr.number, github::one_line(&pull.author, 40));
+        if !pull.pr.branch.is_empty() && !pull.pr.base.is_empty() {
+            line.push_str(&format!(" · {} → {}", github::one_line(&pull.pr.branch, 40), github::one_line(&pull.pr.base, 32)));
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            ui.add(egui::Label::new(RichText::new(&line).size(12.0).color(p().muted)).wrap());
+            chip(ui, color, state);
+        });
+    }
+
+    fn detail_tabs(&mut self, ui: &mut Ui, pull: &PullInfo) {
+        let width = ui.available_width();
+        let compact = width < 270.0;
+        let (failed, pending, passed) = (
+            pull.pr.count(CheckState::Failed),
+            pull.pr.count(CheckState::Pending),
+            pull.pr.count(CheckState::Passed),
+        );
+        let font = medium(if compact { 11.5 } else { 12.5 });
+        let tabs = [DetailTab::Overview, DetailTab::Changes, DetailTab::Checks];
+        let job_for = |tab: DetailTab, active: bool| -> egui::text::LayoutJob {
+            let mut job = egui::text::LayoutJob::default();
+            let base = if active { p().page } else { p().muted };
+            let fmt = |color: Color32, f: egui::FontId| egui::text::TextFormat::simple(f, color);
+            match tab {
+                DetailTab::Overview => job.append("Overview", 0.0, fmt(base, font.clone())),
+                DetailTab::Changes => {
+                    job.append("Changes", 0.0, fmt(base, font.clone()));
+                    if !compact {
+                        job.append(&format!(" +{}", pull.added), 0.0, fmt(if active { p().page } else { p().good }, mono(11.0)));
+                        job.append(&format!(" −{}", pull.removed), 0.0, fmt(if active { p().page } else { p().bad }, mono(11.0)));
+                    }
+                }
+                DetailTab::Checks => {
+                    job.append("Checks", 0.0, fmt(base, font.clone()));
+                    if !compact && (failed > 0 || pending > 0 || passed > 0) {
+                        let (count, glyph, color) = if failed > 0 {
+                            (failed, icon::X, p().bad)
+                        } else if pending > 0 {
+                            (pending, icon::CLOCK, p().warn)
+                        } else {
+                            (passed, icon::CHECK, p().good)
+                        };
+                        let ink = if active { p().page } else { color };
+                        job.append(&format!(" {count}"), 0.0, fmt(ink, font.clone()));
+                        job.append(glyph, 2.0, fmt(ink, icon_font(11.0)));
+                    }
+                }
+            }
+            job
+        };
+        Frame::new().fill(p().tint).corner_radius(9).inner_margin(3).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+                for tab in tabs {
+                    let active = self.tab == tab;
+                    let galley = ui.painter().layout_job(job_for(tab, active));
+                    let pad = if compact { egui::vec2(7.0, 4.0) } else { egui::vec2(10.0, 4.0) };
+                    let (rect, resp) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if active {
+                        ui.painter().rect_filled(rect, 7, p().link);
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(rect, 7, p().wash);
+                    }
+                    let pos = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0);
+                    ui.painter().galley(pos, galley, if active { p().page } else { p().muted });
+                    let name = match tab {
+                        DetailTab::Overview => "Overview",
+                        DetailTab::Changes => "Changes",
+                        DetailTab::Checks => "Checks",
+                    };
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, active, name));
+                    if resp.clicked() {
+                        self.tab = tab;
+                    }
+                }
+            });
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn overview_tab(
+        &mut self,
+        ui: &mut Ui,
+        app: &mut App,
+        target: &Target,
+        pull: &Arc<PullInfo>,
+        state: &Session,
+        signed: [bool; 3],
+        busy: bool,
+        start: &mut Option<(Action, String)>,
+    ) -> bool {
+        let mut focus = false;
+        let body = github::clean_text(&pull.body, 16_000);
+        Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if body.is_empty() {
+                ui.label(RichText::new("No description.").color(p().muted));
+            } else {
+                ui.add(egui::Label::new(RichText::new(&body).color(p().text)).wrap());
+            }
+        });
+        let now = crate::core::unix_now();
+        for c in &pull.comments {
+            ui.add_space(6.0);
+            Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new(github::one_line(&c.author, 80)).font(medium(12.5)).color(p().text));
+                    let age = c.created_at.map(|ts| history::age(now, ts)).filter(|s| !s.is_empty());
+                    let sub = match age {
+                        Some(age) => format!("commented · {age}"),
+                        None => "commented".into(),
+                    };
+                    ui.label(RichText::new(sub).size(12.0).color(p().muted));
+                });
+                let clean = github::clean_text(&c.body, 4096);
+                if !clean.is_empty() {
+                    ui.add_space(3.0);
+                    ui.add(egui::Label::new(RichText::new(clean).color(p().text)).wrap());
+                }
+            });
+        }
+        for c in &pull.pr.comments {
+            let Some((who, _, _)) = c.said.first() else { continue };
+            ui.add_space(6.0);
+            Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new(github::one_line(who, 80)).font(medium(12.5)).color(p().text));
+                    ui.label(RichText::new(c.place()).font(mono(11.5)).color(p().muted));
+                    if c.answered {
+                        chip(ui, p().faint, "Resolved");
+                    }
+                });
+                for (_, _, text) in &c.said {
+                    let clean = github::clean_text(text, 1536);
+                    if !clean.is_empty() {
+                        ui.add_space(3.0);
+                        ui.add(egui::Label::new(RichText::new(clean).color(p().text)).wrap());
+                    }
+                }
+            });
+        }
+        ui.add_space(10.0);
+        let merging = self.merge_job.is_some();
+        let (mut settings, walled) = {
+            let st = app.core.lock();
+            let walled = target.thread.as_deref().and_then(|id| st.thread(id)).is_some_and(|t| t.walled || t.fixing());
+            (st.settings.clone(), walled)
+        };
+        let allowed = helper::available(&settings, signed, walled);
+        let mut options = vec![(None, "Auto")];
+        options.extend(allowed.iter().map(|&by| (Some(by), by.short_label())));
+        let mut selected = settings.pr_provider.filter(|p| allowed.contains(p));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            for (action, glyph) in [(Action::Explain, icon::BOOK_OPEN), (Action::Review, icon::MAGNIFYING_GLASS)] {
+                let primary = action == Action::Explain;
+                let color = if primary { p().on_accent } else { p().text };
+                let button = egui::Button::new((ico(glyph).size(14.0).color(color), RichText::new(action.label()).size(12.5).color(color)))
+                    .fill(if primary { p().accent } else { p().tint })
+                    .corner_radius(8)
+                    .min_size(egui::vec2(0.0, 30.0));
+                let response = ui.add_enabled(!busy, button);
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !busy, action.label()));
+                if response.clicked() && !response.double_clicked() {
+                    *start = Some((action, String::new()));
+                }
+            }
+            let comment_btn = egui::Button::new((ico(icon::CHAT_CIRCLE_TEXT).size(14.0).color(p().text), RichText::new("Comment").size(12.5).color(p().text)))
+                .fill(p().tint)
+                .corner_radius(8)
+                .min_size(egui::vec2(0.0, 30.0));
+            if ui.add_enabled(!busy, comment_btn).clicked() {
+                self.comment_draft = Some((String::new(), false, false));
+            }
+            if merging {
+                ui.label(RichText::new("Merging…").size(12.5).color(p().muted));
+            } else if pull.pr.can_merge() {
+                let merge_btn = egui::Button::new((ico(icon::GIT_MERGE).size(14.0).color(p().good), RichText::new("Merge").size(12.5).color(p().good)))
+                    .fill(p().tint)
+                    .corner_radius(8)
+                    .min_size(egui::vec2(0.0, 30.0));
+                if ui.add(merge_btn).clicked() {
+                    self.merge_error = None;
+                    self.confirm_merge = Some((pull.pr.number, pull.pr.head.clone()));
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            let describe_btn = egui::Button::new((ico(icon::PENCIL_SIMPLE).size(13.0).color(p().muted), RichText::new("Describe").size(12.0).color(p().muted)))
+                .fill(p().raised)
+                .stroke(Stroke::new(1.0, p().line))
+                .corner_radius(7)
+                .min_size(egui::vec2(0.0, 26.0));
+            if ui.add_enabled(!busy, describe_btn).clicked() {
+                *start = Some((Action::Describe, String::new()));
+            }
+            let chosen = options.iter().find(|(by, _)| *by == selected).map_or("Auto", |(_, label)| *label);
+            let mut changed = false;
+            egui::ComboBox::from_id_salt("pr-provider")
+                .width(72.0)
+                .selected_text(RichText::new(chosen).size(12.0).color(p().muted))
+                .show_ui(ui, |ui| {
+                    for &(by, label) in &options {
+                        changed |= ui.selectable_value(&mut selected, by, label).changed();
+                    }
+                })
+                .response
+                .on_hover_text("Which agent answers");
+            if changed {
+                settings.pr_provider = selected;
+                app.core.save_settings(settings);
+            }
+        });
+        if let Some((number, head)) = self.confirm_merge.clone().filter(|(n, _)| *n == pull.pr.number) {
+            ui.add_space(6.0);
+            Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().warn.gamma_multiply(0.45))).corner_radius(10).inner_margin(10).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let short = &head[..head.len().min(7)];
+                let moved = head != pull.pr.head;
+                if moved {
+                    ui.colored_label(p().warn, "This pull request moved to a new commit. Confirm again for the latest commit.");
+                } else {
+                    ui.add(egui::Label::new(RichText::new(format!("Merge #{number} into {} at {short}?", github::one_line(&pull.pr.base, 40))).color(p().warn)).wrap());
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if !moved {
+                        let go = egui::Button::new(RichText::new("Confirm merge").color(p().page)).fill(p().good).corner_radius(7);
+                        if ui.add(go).clicked() {
+                            self.confirm_merge = None;
+                            if pull.pr.head != head {
+                                self.merge_error = Some("This pull request moved to a new commit. Refresh and try again.".into());
+                            } else {
+                                let cwd = target.cwd.clone();
+                                let job_head = head.clone();
+                                self.merge_job = Some((number, head, spawn_job(ui.ctx(), move || crate::git::merge_pr(&cwd, number, &job_head))));
+                            }
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_merge = None;
+                    }
+                });
+            });
+        }
+        if let Some(error) = self.merge_error.clone() {
+            ui.add_space(6.0);
+            card(p().raised).stroke(Stroke::new(1.0, p().bad.gamma_multiply(0.35))).inner_margin(10).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.colored_label(p().bad, error);
+                if ui.button("Refresh").clicked() {
+                    self.merge_error = None;
+                    self.checked = None;
+                }
+            });
+        }
+        if let Some(action) = state.running {
+            guide(ui, true, &format!("{} · Reading the diff…", action.label()));
+        }
+        if let Some(error) = &state.error {
+            ui.add_space(6.0);
+            ui.colored_label(p().bad, error);
+        }
+        if state.posting {
+            guide(ui, true, "Sending to GitHub…");
+        }
+        if let Some((preview, error)) = &state.failed_post {
+            ui.add_space(6.0);
+            ui.colored_label(p().bad, error);
+            if ui.button("Reopen preview").clicked() {
+                self.preview = Some(preview.clone());
+            }
+        }
+        if let Some((body, error)) = &state.comment_error {
+            ui.add_space(6.0);
+            ui.colored_label(p().bad, error);
+            if ui.button("Reopen comment").clicked() {
+                self.comment_draft = Some((body.clone(), true, false));
+            }
+        }
+        for (index, answer) in state.answers.iter().enumerate().rev() {
+            ui.add_space(8.0);
+            ui.push_id(index, |ui| {
+                card(p().raised).inner_margin(12).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    focus |= self.answer(ui, pull, state, index, answer);
+                });
+            });
+        }
+        focus
+    }
+
+    fn changes_tab(&mut self, ui: &mut Ui, target: &Target, pull: &Arc<PullInfo>, state: &Session) -> bool {
+        let mut focus = false;
+        if self.diff_head.as_deref() != Some(&pull.pr.head) {
+            self.diff_head = Some(pull.pr.head.clone());
+            self.diff = None;
+            self.diff_job = None;
+            self.toggled_files.clear();
+        }
+        if let Some((head, result)) = self.diff_job.as_ref().and_then(|(h, j)| take(j).map(|r| (h.clone(), r))) {
+            self.diff_job = None;
+            if head == pull.pr.head {
+                self.diff = Some(result.map(|(raw, cut)| (crate::git::parse_diff(&raw), cut)));
+            }
+        }
+        if self.diff.is_none() && self.diff_job.is_none() {
+            let (cwd, pr, head) = (target.cwd.clone(), pull.pr.clone(), pull.pr.head.clone());
+            self.diff_job = Some((head, spawn_job(ui.ctx(), move || github::pull_diff(&cwd, &pr))));
+        }
+        let Some(diff) = self.diff.clone() else {
+            guide(ui, true, "Reading changes…");
+            return false;
+        };
+        let (files, cut) = match diff {
+            Ok(data) => data,
+            Err(error) => {
+                card(p().raised).stroke(Stroke::new(1.0, p().bad.gamma_multiply(0.35))).inner_margin(10).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.colored_label(p().bad, error);
+                    ui.add_space(4.0);
+                    if ui.button("Try again").clicked() {
+                        self.diff = None;
+                        self.diff_job = None;
+                    }
+                });
+                return false;
+            }
+        };
+        if files.is_empty() {
+            ui.add_space(12.0);
+            ui.label(RichText::new("No changed files.").color(p().muted));
+            return false;
+        }
+        if cut {
+            ui.colored_label(p().warn, "Large diff cut short. Showing the first part.");
+            ui.add_space(4.0);
+        }
+        let store = egui::Id::new(("pr-diff", &pull.pr.url, &pull.pr.head));
+        let default_open = files.len() <= 8;
+        let review = state.answers.iter().enumerate().rev().find(|(_, a)| a.action == Action::Review && a.head == pull.pr.head);
+        for (idx, file) in files.iter().enumerate() {
+            let open = (default_open || idx == 0) ^ self.toggled_files.contains(&file.path);
+            let display = github::one_line(&file.path, 200);
+            let row_resp = row_of(ui, 30.0, &display, false, 0.0, |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
+                ui.label(ico(if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }).color(p().faint));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("−{}", file.removed)).font(mono(11.5)).color(p().bad));
+                    ui.label(RichText::new(format!("+{}", file.added)).font(mono(11.5)).color(p().good));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&display).font(mono(12.0)).color(p().text)).truncate());
+                    });
+                });
+            })
+            .on_hover_text(&display);
+            if row_resp.clicked() && !self.toggled_files.remove(&file.path) {
+                self.toggled_files.insert(file.path.clone());
+            }
+            if open {
+                ui.push_id(("pr-file", idx), |ui| {
+                    diff::file_diff(ui, file, store, false);
+                });
+                if let Some((answer_idx, answer)) = review {
+                    for (issue_idx, issue) in answer.issues.iter().enumerate().filter(|(_, i)| i.file == file.path) {
+                        let (word, color) = severity_style(issue.severity);
+                        ui.add_space(4.0);
+                        Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(RichText::new(word).font(medium(12.0)).color(color));
+                                ui.label(RichText::new(format!("line {} · from review", issue.line)).size(12.0).color(p().muted));
+                            });
+                            ui.add(egui::Label::new(RichText::new(github::clean_text(&issue.comment, 2000)).color(p().text)).wrap());
+                            if ui.small_button("Ask about it").clicked() {
+                                self.finding = Some((answer_idx, issue_idx));
+                                self.question = format!("How would I fix finding {} on line {}?", issue_idx + 1, issue.line);
+                                self.tab = DetailTab::Overview;
+                                focus = true;
+                            }
+                        });
+                    }
+                }
+                for c in pull.pr.comments.iter().filter(|c| c.path == file.path) {
+                    let Some((who, _, _)) = c.said.first() else { continue };
+                    ui.add_space(4.0);
+                    Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new(github::one_line(who, 80)).font(medium(12.0)).color(p().text));
+                            ui.label(RichText::new(c.place()).font(mono(11.5)).color(p().muted));
+                            if c.answered {
+                                chip(ui, p().faint, "Resolved");
+                            }
+                        });
+                        for (_, _, text) in &c.said {
+                            let clean = github::clean_text(text, 1536);
+                            if !clean.is_empty() {
+                                ui.add(egui::Label::new(RichText::new(clean).color(p().text)).wrap());
+                            }
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+            }
+        }
+        focus
+    }
+
+    fn checks_tab(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>) {
+        if self.check_logs_head.as_deref() != Some(&pull.pr.head) {
+            self.check_logs.clear();
+            self.check_log_jobs.clear();
+            self.check_logs_head = Some(pull.pr.head.clone());
+        }
+        let finished: Vec<(String, Result<CheckLog, String>)> = self
+            .check_log_jobs
+            .iter()
+            .filter_map(|(name, job)| take(job).map(|r| (name.clone(), r)))
+            .collect();
+        for (name, res) in finished {
+            self.check_log_jobs.remove(&name);
+            self.check_logs.insert(name, res);
+        }
+        if pull.pr.checks.is_empty() {
+            ui.add_space(12.0);
+            ui.label(RichText::new("No checks reported.").color(p().muted));
+            return;
+        }
+        for check in &pull.pr.checks {
+            let (glyph, color) = match check.state {
+                CheckState::Passed => (icon::CHECK_CIRCLE, p().good),
+                CheckState::Failed => (icon::X_CIRCLE, p().bad),
+                CheckState::Pending => (icon::CLOCK, p().warn),
+            };
+            let failed = check.state == CheckState::Failed;
+            let open = failed && self.open_check.as_deref() == Some(&check.name);
+            let name = github::one_line(&check.name, 80);
+            let resp = row_of(ui, 32.0, &name, open, 0.0, |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
+                ui.label(ico(glyph).color(color));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if failed {
+                        ui.label(ico(if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }).color(p().faint));
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&name).color(p().text)).truncate());
+                    });
+                });
+            })
+            .on_hover_text(if failed { format!("{name} (click for log)") } else { name.clone() });
+            if failed && resp.clicked() {
+                self.open_check = if open { None } else { Some(check.name.clone()) };
+            }
+            if open {
+                if !self.check_logs.contains_key(&check.name) && !self.check_log_jobs.contains_key(&check.name) {
+                    let (cwd, pr, check_name) = (target.cwd.clone(), pull.pr.clone(), check.name.clone());
+                    self.check_log_jobs.insert(check.name.clone(), spawn_job(ui.ctx(), move || github::check_log(&cwd, &pr, &check_name)));
+                }
+                ui.add_space(4.0);
+                let mut retry_log = false;
+                match self.check_logs.get(&check.name) {
+                    None => {
+                        Frame::new().fill(p().code_bg).stroke(Stroke::new(1.0, p().line)).corner_radius(10).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(RichText::new("Reading log…").size(12.0).color(p().muted));
+                        });
+                    }
+                    Some(Err(err)) => {
+                        Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().bad.gamma_multiply(0.35))).corner_radius(10).inner_margin(10).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.colored_label(p().bad, err);
+                            ui.add_space(4.0);
+                            if ui.button("Try again").clicked() {
+                                retry_log = true;
+                            }
+                        });
+                    }
+                    Some(Ok(log)) => {
+                        Frame::new().fill(p().code_bg).stroke(Stroke::new(1.0, p().line)).corner_radius(10).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if log.cut {
+                                ui.label(RichText::new("Earlier lines cut short.").size(11.5).color(p().muted));
+                                ui.add_space(4.0);
+                            }
+                            egui::ScrollArea::horizontal().id_salt(("check-log", &pull.pr.url, &check.name)).auto_shrink([false, true]).show(ui, |ui| {
+                                let clean = github::clean_text(&log.log, 16_000);
+                                let text = if clean.is_empty() { "No log output." } else { &clean };
+                                ui.add(egui::Label::new(RichText::new(text).font(code_mono(11.5)).color(p().text)).extend());
+                            });
+                            if log.outside && check.link.starts_with("https://") {
+                                ui.add_space(6.0);
+                                if ui.button((ico(icon::ARROW_UP_RIGHT).size(13.0), "Open check")).clicked() {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(&check.link));
+                                }
+                            }
+                        });
+                    }
+                }
+                if retry_log {
+                    self.check_logs.remove(&check.name);
+                }
+                ui.add_space(6.0);
+            }
+        }
+        let open_pr = pull.pr.state == "OPEN";
+        let broken = open_pr && (pull.pr.count(CheckState::Failed) > 0 || pull.pr.changes_requested && !pull.pr.open_comments(false).is_empty());
+        if !broken {
+            return;
+        }
+        ui.add_space(10.0);
+        let thread = app.pull_thread();
+        let branch_matches = app.branch_pr().is_some_and(|b| b.url.eq_ignore_ascii_case(&pull.pr.url));
+        let matching = thread.filter(|_| branch_matches);
+        let run = matching.as_ref().map(|t| app.core.pull_run(&t.id)).unwrap_or_default();
+        let busy = matching.as_ref().is_some_and(|t| app.core.lock().working(&t.id));
+        let committing = matching.as_ref().is_some_and(Thread::uncommitted);
+        let watch = matching.as_ref().map(|t| t.harness.pull.of(pull.pr.number)).unwrap_or_default();
+        let fixing = run.preparing || committing || busy && watch.fixing.is_some();
+        let mut fix = None;
+        if fixing {
+            ui.label(RichText::new(if committing && !busy { "Committing…" } else { "Fixing…" }).color(p().agent));
+        } else if let Some(t) = &matching {
+            let can_fix = !busy && t.provider != Provider::Agy;
+            let tip = if t.provider == Provider::Agy {
+                "Antigravity cannot run a fix. Switch this thread to Claude or Codex."
+            } else if busy {
+                "Waiting for the agent to finish"
+            } else if pull.pr.fork {
+                "Send the failing logs and open comments to this thread. This PR is from a fork, so you review, commit and push the fix"
+            } else {
+                "Send the failing logs and open comments to this thread. leo commits the fix and you push it"
+            };
+            let btn = egui::Button::new((ico(icon::ROBOT).size(14.0).color(p().text), RichText::new("Fix with an agent").size(12.5).color(p().text)))
+                .fill(p().tint)
+                .corner_radius(8)
+                .min_size(egui::vec2(0.0, 30.0));
+            if ui.add_enabled(can_fix, btn).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+                fix = Some(true);
+            }
+            if let Some(check) = &run.no_log {
+                ui.add_space(6.0);
+                error_card(ui, &format!("Could not read the {check} log. GitHub did not answer."), |ui| {
+                    if ui.add_enabled(!busy, egui::Button::new("Try again")).clicked() {
+                        fix = Some(true);
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Send without the log")).clicked() {
+                        fix = Some(false);
+                    }
+                });
+            }
+        } else {
+            let btn = egui::Button::new((ico(icon::ROBOT).size(14.0).color(p().muted), RichText::new("Fix with an agent").size(12.5).color(p().muted)))
+                .fill(p().tint)
+                .corner_radius(8)
+                .min_size(egui::vec2(0.0, 30.0));
+            ui.add_enabled(false, btn).on_disabled_hover_text("Open this pull request's branch thread to fix it.");
+        }
+        if let (Some(logs), Some(t)) = (fix, matching) {
+            app.core.fix_pull(&t.id, &target.cwd, &pull.pr, logs);
+        }
     }
 
     fn answer(&mut self, ui: &mut Ui, pull: &Arc<PullInfo>, state: &Session, index: usize, answer: &Answer) -> bool {
@@ -540,6 +1184,64 @@ fn severity_style(severity: Severity) -> (&'static str, Color32) {
         Severity::Risk => ("Risk", p().warn),
         Severity::Note => ("Note", p().link),
     }
+}
+
+fn comment_dialog(ctx: &egui::Context, pull: &PullInfo, text: &mut String, previewing: &mut bool, cleaned: &mut bool) -> (bool, bool) {
+    let (mut cancel, mut send) = (false, false);
+    let pr = &pull.pr;
+    let (_, owner, repo) = github::repo_of(&pr.url).unwrap();
+    let modal = dialog(ctx, egui::Id::new(("comment-pull", &pr.url))).show(ctx, |ui| {
+        ui.set_width((ctx.content_rect().width() - 80.0).clamp(240.0, 500.0));
+        ui.label(RichText::new(format!("{owner}/{repo} #{}", pr.number)).font(medium(16.0)));
+        if *previewing {
+            ui.label("Confirm this comment before posting it as your GitHub account.");
+            egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.4).show(ui, |ui| {
+                Frame::new().fill(p().page).stroke(Stroke::new(1.0, p().line)).corner_radius(8).inner_margin(10).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(text.as_str()).color(p().text)).wrap());
+                });
+            });
+            if *cleaned {
+                ui.colored_label(p().warn, "Text adjusted for mentions, hidden comments or length. Check the updated preview.");
+            }
+            ui.horizontal_wrapped(|ui| {
+                cancel = ui.button("Cancel").clicked();
+                if ui.button("Edit").clicked() {
+                    *previewing = false;
+                    *cleaned = false;
+                }
+                let post = ui.add_enabled(!text.trim().is_empty(), primary_button("Post comment"));
+                if post.clicked() && !post.double_clicked() {
+                    let safe = github::post_text(text, 32_000);
+                    *cleaned = safe != *text;
+                    *text = safe;
+                    send = !*cleaned && !text.is_empty();
+                }
+            });
+        } else {
+            ui.label("Write a comment to preview before posting.");
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .hint_text("Write your comment…")
+                    .margin(Margin::symmetric(10, 8))
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(4),
+            );
+            ui.horizontal_wrapped(|ui| {
+                cancel = ui.button("Cancel").clicked();
+                if ui.add_enabled(!text.trim().is_empty(), primary_button("Preview…")).clicked() {
+                    let safe = github::post_text(text, 32_000);
+                    *cleaned = safe != *text;
+                    *text = safe;
+                    if !text.is_empty() {
+                        *previewing = true;
+                    }
+                }
+            });
+        }
+    });
+    let close = cancel || modal.should_close();
+    (close, send && !close)
 }
 
 fn confirm(ctx: &egui::Context, preview: &mut Preview, answer: &Answer, cleaned: &mut bool) -> (bool, bool) {
@@ -684,7 +1386,7 @@ mod tests {
         crate::theme::install(&ctx);
         let draw = |app: &mut App, browser: &mut Browser, width: f32| {
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0))),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1200.0))),
                 ..Default::default()
             };
             let out = ctx.run_ui(input, |ui| {
@@ -755,5 +1457,100 @@ mod tests {
             assert!(core.pull_session(&project, "other").lock().unwrap().answers.is_empty());
             assert!(core.pull_session("other", &info.pr.url).lock().unwrap().answers.is_empty());
         }
+    }
+
+    #[test]
+    fn detail_tabs_render_cleanly_at_narrow_width_and_keep_content_inert() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let project = core.open_project(dir.0.to_str().unwrap());
+        let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
+        app.project = Some(project.clone());
+        app.signed_in = [true; 3];
+        let mut info = pull();
+        info.pr.branch = "feature/retry".into();
+        info.pr.base = "main".into();
+        info.pr.clear = true;
+        info.body = "Uploads retry.\u{1b}[31m![img](https://evil.example/x)".into();
+        info.comments = vec![github::PullComment { author: "sam".into(), body: "Should cancel retry?<!-- hide -->".into(), created_at: Some(crate::core::unix_now() - 7200) }];
+        info.pr.checks = vec![
+            crate::git::Check { name: "test".into(), state: CheckState::Failed, link: String::new() },
+            crate::git::Check { name: "clippy".into(), state: CheckState::Passed, link: String::new() },
+        ];
+        info.pr.comments = vec![github::Comment {
+            id: 1,
+            path: "src/upload.rs".into(),
+            line: Some(4),
+            answered: false,
+            said: vec![("mira".into(), true, "Check cancelled state.".into())],
+        }];
+        let info = Arc::new(info);
+        let diff_raw = "diff --git a/src/upload.rs b/src/upload.rs\n--- a/src/upload.rs\n+++ b/src/upload.rs\n@@ -1,3 +1,4 @@\n fn send() {\n-    post();\n+    retry();\n+    ok();\n }\n";
+        let mut browser = Browser::default();
+        browser.sync(project.clone(), None);
+        let mut detail = Detail {
+            number: Some(42),
+            url: Some(info.pr.url.clone()),
+            pull: Some(info.clone()),
+            checked: Some(Instant::now()),
+            diff_head: Some(info.pr.head.clone()),
+            diff: Some(Ok((crate::git::parse_diff(diff_raw), false))),
+            open_check: Some("test".into()),
+            check_logs_head: Some(info.pr.head.clone()),
+            check_logs: HashMap::from([("test".into(), Ok(CheckLog { log: "assertion failed: retries == 3".into(), cut: false, outside: false }))]),
+            confirm_merge: Some((42, "abc".into())),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let draw = |app: &mut App, browser: &mut Browser, width: f32| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1200.0))),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                Frame::new().inner_margin(Margin::symmetric(12, 0)).show(ui, |ui| browser.show(ui, app, None, &[], false));
+                assert!(ui.min_rect().right() <= width + 1.0, "{:?}", ui.min_rect());
+            });
+            assert!(out.platform_output.commands.is_empty());
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for width in [200.0, 320.0] {
+            detail.tab = DetailTab::Overview;
+            browser.detail = Some(detail);
+            let overview = draw(&mut app, &mut browser, width);
+            assert!(overview.contains("feature/retry") && overview.contains("Uploads retry.") && !overview.contains('\u{1b}') && !overview.contains("<!--"), "{overview}");
+            assert!(overview.contains("sam") && overview.contains("Comment") && overview.contains("Confirm merge"), "{overview}");
+            detail = browser.detail.take().unwrap();
+
+            detail.tab = DetailTab::Changes;
+            browser.detail = Some(detail);
+            let changes = draw(&mut app, &mut browser, width);
+            assert!(changes.contains("src/upload.rs") && changes.contains("retry()") && changes.contains("Check cancelled state."), "{changes}");
+            detail = browser.detail.take().unwrap();
+
+            detail.tab = DetailTab::Checks;
+            browser.detail = Some(detail);
+            let checks = draw(&mut app, &mut browser, width);
+            assert!(checks.contains("test") && checks.contains("clippy") && checks.contains("assertion failed: retries == 3") && checks.contains("Fix with an agent"), "{checks}");
+            detail = browser.detail.take().unwrap();
+        }
+        detail.tab = DetailTab::Overview;
+        detail.comment_draft = Some(("hello @team <!--no-->".into(), true, true));
+        browser.detail = Some(detail);
+        draw(&mut app, &mut browser, 320.0);
+        let modal = draw(&mut app, &mut browser, 320.0);
+        assert!(modal.contains("Post comment") && modal.contains("Edit") && modal.contains("adjusted"), "{modal}");
+
+        app.open_pull("https://github.com/team/repo/pull/99".into());
+        assert!(app.editor.tab == changes::RightTab::Pulls && app.show_changes);
+        assert_eq!(app.pull_browser.detail.unwrap().number, Some(99));
     }
 }
