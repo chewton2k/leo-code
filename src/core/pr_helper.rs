@@ -334,7 +334,7 @@ fn saved_issue_from_issue(issue: &Issue, extra: Option<&IssueExtra>) -> SavedIss
         code_line: truncate(&issue.code_line, MAX_LINE_TEXT),
         lines: issue.lines.clone(),
         title: extra.map(|e| truncate(&e.title, 120)).unwrap_or_default(),
-        suggestion: extra.and_then(|e| e.suggestion.as_deref()).filter(|s| !s.is_empty()).map(|s| truncate(s, 600)),
+        suggestion: extra.and_then(|e| e.suggestion.as_deref()).filter(|s| !s.is_empty()).map(String::from),
     }
 }
 
@@ -525,7 +525,7 @@ fn parse_review(reply: &str, diff: &str) -> Result<(Vec<Issue>, ReviewExtra, usi
         .map(|f| {
             let file_summary = raw_files
                 .iter()
-                .find(|rf| rf.file == f.path)
+                .find(|rf| rf.file.trim_start_matches("./") == f.path)
                 .map(|rf| github::one_line(&github::clean_text(&rf.summary, 400), 160))
                 .unwrap_or_default();
             let hits: Vec<&Finding> = find_models.iter().filter(|c| c.path == f.path).collect();
@@ -1008,6 +1008,24 @@ mod tests {
             repeat: false,
             fixed: vec![],
         }
+    }
+
+    #[test]
+    fn a_suggestion_that_fit_is_saved_whole() {
+        let suggestion = "é".repeat(600);
+        let issue = Issue {
+            severity: Severity::Bug,
+            file: "upload.rs".into(),
+            line: 1,
+            comment: String::new(),
+            deleted: false,
+            lines: vec![],
+            code_line: String::new(),
+            delta: Delta::Plain,
+            moved_from: None,
+        };
+        let extra = IssueExtra { title: String::new(), suggestion: Some(suggestion.clone()) };
+        assert_eq!(saved_issue_from_issue(&issue, Some(&extra)).suggestion, Some(suggestion));
     }
 
     #[test]

@@ -43,10 +43,10 @@ struct Detail {
     checked: Option<Instant>,
     error: Option<String>,
     tab: DetailTab,
-    open_files: HashMap<String, bool>,
-    open_notes: HashMap<String, bool>,
+    open_files: HashMap<(usize, String), bool>,
+    open_notes: HashMap<(usize, String), bool>,
     fixed_open: bool,
-    review_scroll_to: Option<String>,
+    review_scroll_to: Option<(usize, String)>,
     question: String,
     finding: Option<(usize, usize)>,
     to_top: bool,
@@ -1193,7 +1193,8 @@ impl Detail {
             _ if call.pull.pr.state != "OPEN" => (false, "This pull request is no longer open."),
             Some(t) if !crate::core::pulls::may_watch(t) => (false, "leo does not run fixes in this kind of thread."),
             Some(t) if !t.provider.can_fix() => (false, "Antigravity cannot run a fix. Switch this thread to Claude or Codex."),
-            Some(t) if call.app.core.lock().working(&t.id) => (false, "Waiting for the agent to finish"),
+            Some(t) if !call.app.core.lock().settings.prefs(t.provider).enabled => (false, "This provider is turned off in Settings."),
+            Some(t) if !t.queue.is_empty() || t.resume_at.is_some() || call.app.core.lock().working(&t.id) => (false, "Waiting for the agent to finish"),
             Some(t) if t.uncommitted() => (false, "Commit or discard changes before fixing."),
             Some(_) if call.pull.pr.fork => (true, "Send this finding to the branch's thread. This PR is from a fork, so you review, commit and push the fix"),
             Some(_) => (true, "Send this finding to the branch's thread. leo commits the fix and you push it"),
@@ -1202,7 +1203,7 @@ impl Detail {
         let mut focus = false;
         let mut jump = None;
         let mut actions = Vec::new();
-        let scroll_to = self.review_scroll_to.take();
+        let scroll_to = self.review_scroll_to.take_if(|(at, _)| *at == index).map(|(_, path)| path);
         let has_any_primary = summary_comments.iter().any(|c| c.severity != Severity::Note);
 
         ui.vertical(|ui| {
@@ -1239,8 +1240,9 @@ impl Detail {
                 }
                 let file_findings: Vec<&Finding> = items.iter().map(|c| c.finding).collect();
                 let default_open = review::file_open_default(file, &file_findings, file_idx == 0, has_any_primary);
-                let open = self.open_files.get(&file.path).copied().unwrap_or(default_open);
-                let notes_open = self.open_notes.get(&file.path).copied().unwrap_or(false);
+                let key = (index, file.path.clone());
+                let open = self.open_files.get(&key).copied().unwrap_or(default_open);
+                let notes_open = self.open_notes.get(&key).copied().unwrap_or(false);
                 let card_id = ui.make_persistent_id(("pr-review-file", &call.pull.pr.url, index, &file.path));
                 if scroll_to.as_deref() == Some(file.path.as_str()) {
                     ui.scroll_to_rect(egui::Rect::from_min_size(ui.cursor().min, egui::vec2(0.0, 0.0)), Some(Align::TOP));
@@ -1248,10 +1250,10 @@ impl Detail {
                 let mut card_state = review::FileCardState { open, notes_open };
                 review::file_diff_card(ui, card_id, answer.by, file, &items, &mut card_state, &mut actions);
                 if card_state.open != open {
-                    self.open_files.insert(file.path.clone(), card_state.open);
+                    self.open_files.insert(key.clone(), card_state.open);
                 }
                 if card_state.notes_open != notes_open {
-                    self.open_notes.insert(file.path.clone(), card_state.notes_open);
+                    self.open_notes.insert(key, card_state.notes_open);
                 }
             }
             if !answer.fixed.is_empty() {
@@ -1312,8 +1314,8 @@ impl Detail {
                     call.app.toast_as(Tone::Good, "Copied suggestion");
                 }
                 review::CardAction::JumpFile(path) => {
-                    self.open_files.insert(path.clone(), true);
-                    self.review_scroll_to = Some(path);
+                    self.open_files.insert((index, path.clone()), true);
+                    self.review_scroll_to = Some((index, path));
                 }
             }
         }
@@ -2040,7 +2042,7 @@ mod tests {
         assert!(!repeat.contains("Minor note"), "low-priority notes should start collapsed");
 
         browser.detail.as_mut().unwrap().fixed_open = true;
-        browser.detail.as_mut().unwrap().open_notes.insert("upload.rs".into(), true);
+        browser.detail.as_mut().unwrap().open_notes.insert((0, "upload.rs".into()), true);
         let _ = draw(&mut app, &mut browser, 320.0);
         let expanded = draw(&mut app, &mut browser, 320.0);
         assert!(expanded.contains("Timing test") && expanded.contains("Minor note"), "{expanded}");
