@@ -51,6 +51,8 @@ const commitMessage = byId("commit-message");
 const undoBtn = byId("undo-btn");
 const runBtn = byId("run-btn");
 const runStop = byId("run-stop");
+const termMoreBtn = byId("term-more-btn");
+const headingEl = byId("heading");
 const fileBar = byId("file-bar");
 const fileAskBtn = byId("file-ask-btn");
 const actionSheet = byId("action-sheet");
@@ -216,6 +218,18 @@ const PATHS = {
   book: ["M4 5.5A2.5 2.5 0 0 1 6.5 3H12v17H6.5A2.5 2.5 0 0 0 4 21z", "M20 5.5A2.5 2.5 0 0 0 17.5 3H12v17h5.5a2.5 2.5 0 0 1 2.5 1z"],
   search: ["M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z", "M20 20l-4-4"],
   pencil: ["M12 20h9", "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"],
+  term: ["M5 7l5 5-5 5", "M13 17h6"],
+  x: ["M6 6l12 12", "M18 6L6 18"],
+  compose: ["M11 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-5", "M17.5 3.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4z"],
+  esc: ["M9 4.5a8 8 0 1 1-4.5 4.5", "M11 11L4 4", "M4 9V4h5"],
+  ctrl: ["M6 14l6-6 6 6"],
+  alt: ["M3 7h5l7 10h6", "M15 7h6"],
+  shift: ["M12 4l8 8h-4v7H8v-7H4z"],
+  tab: ["M3 12h14", "M12 7l5 5-5 5", "M21 6v12"],
+  del: ["M9 6h11v12H9l-6-6z", "M12 9.5l5 5", "M17 9.5l-5 5"],
+  paste: ["M5 16V5a2 2 0 0 1 2-2h8"],
+  pad: ["M10 7l2-2 2 2", "M10 17l2 2 2-2", "M7 10l-2 2 2 2", "M17 10l2 2-2 2"],
+  hideKb: ["M7 8h.01", "M11 8h.01", "M15 8h.01", "M8 11.5h8", "M9 19l3 2 3-2"],
 };
 const MAX_FILES = 4;
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
@@ -1113,6 +1127,7 @@ function viewKey(v) {
   if (v.name === "pulls") return "pulls:" + v.arg;
   if (v.name === "pr") return "pr:" + v.arg + ":" + (v.number || "");
   if (v.name === "run") return "run:" + v.arg;
+  if (v.name === "terminal") return "terminal:" + v.arg;
   if (v.name === "setting") return "setting:" + v.arg;
   return v.name;
 }
@@ -1155,6 +1170,12 @@ function icon(name, cls) {
   const svg = shape("svg", { class: cls || "glyph", viewBox: "0 0 24 24", "aria-hidden": "true" });
   if (name === "xcircle" || name === "stopcircle" || name === "checkcircle" || name === "circle") {
     svg.append(shape("circle", { cx: 12, cy: 12, r: 9 }));
+  } else if (name === "paste") {
+    svg.append(shape("rect", { x: 8, y: 7, width: 11, height: 14, rx: 2 }));
+  } else if (name === "pad") {
+    svg.append(shape("circle", { cx: 12, cy: 12, r: 9.5 }), shape("circle", { cx: 12, cy: 12, r: 2.8, fill: "currentColor" }));
+  } else if (name === "hideKb") {
+    svg.append(shape("rect", { x: 3, y: 4, width: 18, height: 11, rx: 2 }));
   }
   for (const d of PATHS[name] || []) svg.append(shape("path", { d }));
   return svg;
@@ -1925,6 +1946,7 @@ function closeProjectSheet(returnFocus = true) {
 }
 
 function openActionSheet(title, nodes) {
+  if (view.name === "terminal" && termEls.input && document.activeElement === termEls.input) termEls.input.blur();
   if (!actionSheetOpen) lastFocusedBeforeSheet = document.activeElement;
   actionSheetToken += 1;
   const mine = actionSheetToken;
@@ -2798,6 +2820,7 @@ async function api(path, body, method, timeoutMs) {
   const data = response.status === 202 ? null : await response.json();
   if (path === "/api/threads") {
     setLevel(data.level);
+    setTerminalAllowed(data.terminal);
     observeAlerts(data);
   }
   return data;
@@ -6207,52 +6230,84 @@ async function stopPreview(thread) {
 async function openRunSheet() {
   const thread = current;
   const loading = openActionSheet("Run on your Mac", [loadingSkeleton()]);
-  let data;
-  try {
-    data = await apiAction(`/api/threads/${thread}/run`);
-  } catch (error) {
-    if (error?.status === 401) return signedOut();
-    if (actionSheetOpen && actionSheetToken === loading) closeActionSheet(true);
-    return note(error?.message || "Could not load the scripts.", "error");
-  }
+  const showTerm = terminalAllowed;
+  const [runRes, termRes] = await Promise.allSettled([
+    apiAction(`/api/threads/${thread}/run`),
+    showTerm ? apiAction("/api/terminals") : Promise.resolve(null),
+  ]);
+  if (runRes.status === "rejected" && runRes.reason?.status === 401) return signedOut();
+  if (termRes.status === "rejected" && termRes.reason?.status === 401) return signedOut();
   if (!actionSheetOpen || actionSheetToken !== loading) return;
-  if (data.run?.running) {
+  const data = runRes.status === "fulfilled" ? runRes.value : null;
+  const termList = termRes.status === "fulfilled" && Array.isArray(termRes.value?.terminals) ? termRes.value.terminals : null;
+  const termAllowedNow = showTerm && !(termRes.status === "rejected" && termRes.reason?.status === 403);
+  if (!data && !termAllowedNow) {
+    closeActionSheet(true);
+    return note(runRes.reason?.message || "Could not load the scripts.", "error");
+  }
+  if (data?.run?.running && !termAllowedNow) {
     closeActionSheet(false);
     return go("run=" + thread);
   }
   const card = el("div", "group flat");
-  for (const script of data.scripts) {
-    const row = button("", "row", () => {
-      closeActionSheet(true);
-      startScript(script);
-    });
-    row.disabled = Boolean(data.blocked);
-    const label = el("span", "label");
-    label.append(el("span", "name script-name", script), el("span", "meta", "Saved script"));
-    row.append(icon("play", "glyph"), label);
-    card.append(row);
-  }
-  if (data.run) {
+  if (termAllowedNow) {
+    const count = termList ? termList.length : 0;
     const row = button("", "row", () => {
       closeActionSheet(false);
-      go("run=" + thread);
+      go("terminal=" + thread);
     });
     const label = el("span", "label");
-    label.append(el("span", "name", "Last output"), el("span", "meta meta-clip", `${data.run.script} \u00b7 ${runState(data.run)}`));
-    row.append(icon("file", "glyph"), label, icon("chevron", "row-chevron"));
+    label.append(el("span", "name", "Terminal"), el("span", "meta", count ? `${count} open` : "Open a shell"));
+    row.append(icon("term", "glyph term-run-ico"), label, icon("chevron", "row-chevron"));
     card.append(row);
   }
-  if (data.sharing) {
-    const row = button("", "row", () => stopPreview(thread));
-    const label = el("span", "label");
-    label.append(el("span", "name", `Stop sharing port ${data.sharing}`), el("span", "meta", "Your app is open to this phone"));
-    row.append(icon("stop", "glyph"), label);
-    card.append(row);
+  if (data) {
+    if (data.run?.running) {
+      const row = button("", "row", () => {
+        closeActionSheet(false);
+        go("run=" + thread);
+      });
+      const label = el("span", "label");
+      label.append(el("span", "name", "Running script"), el("span", "meta meta-clip", `${data.run.script} \u00b7 ${runState(data.run)}`));
+      row.append(icon("play", "glyph"), label, icon("chevron", "row-chevron"));
+      card.append(row);
+    }
+    for (const script of data.scripts) {
+      if (data.run?.running && data.run.script === script) continue;
+      const row = button("", "row", () => {
+        closeActionSheet(true);
+        startScript(script);
+      });
+      row.disabled = Boolean(data.blocked);
+      const label = el("span", "label");
+      label.append(el("span", "name script-name", script), el("span", "meta", "Saved script"));
+      row.append(icon("play", "glyph"), label);
+      card.append(row);
+    }
+    if (data.run && !data.run.running) {
+      const row = button("", "row", () => {
+        closeActionSheet(false);
+        go("run=" + thread);
+      });
+      const label = el("span", "label");
+      label.append(el("span", "name", "Last output"), el("span", "meta meta-clip", `${data.run.script} \u00b7 ${runState(data.run)}`));
+      row.append(icon("file", "glyph"), label, icon("chevron", "row-chevron"));
+      card.append(row);
+    }
+    if (data.sharing) {
+      const row = button("", "row", () => stopPreview(thread));
+      const label = el("span", "label");
+      label.append(el("span", "name", `Stop sharing port ${data.sharing}`), el("span", "meta", "Your app is open to this phone"));
+      row.append(icon("stop", "glyph"), label);
+      card.append(row);
+    }
   }
-  const nodes = data.blocked ? [el("p", "sheet-warn", data.blocked)] : [];
+  const nodes = data?.blocked ? [el("p", "sheet-warn", data.blocked)] : [];
   if (card.childElementCount) nodes.push(card);
-  nodes.push(el("p", "setting-footer", data.scripts.length ? "Add or change scripts on your Mac." : "No saved scripts yet. Add them on your Mac."));
-  if (!data.blocked) nodes.push(el("h3", "port-title", "Open a running app"), portRow());
+  if (data) {
+    nodes.push(el("p", "setting-footer", data.scripts.length ? "Add or change scripts on your Mac." : "No saved scripts yet. Add them on your Mac."));
+    if (!data.blocked) nodes.push(el("h3", "port-title", "Open a running app"), portRow());
+  }
   openActionSheet("Run on your Mac", nodes);
 }
 
@@ -6315,6 +6370,1179 @@ function showRun(data) {
   changesBarBtn.disabled = false;
   changesBarBtn.onclick = !run.running ? () => startScript(run.script) : port ? () => openPreview(port) : openPortSheet;
   showChangesBar();
+}
+
+const TERM_SENTINEL = "\u200b";
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const PORT_MATCH_RE = /(?:localhost|127\.0\.0\.1):(\d{2,5})\b/g;
+const utf8Encoder = new TextEncoder();
+
+let terminalAllowed = false;
+const termState = {
+  epoch: 0,
+  id: 0,
+  thread: "",
+  list: [],
+  rev: "",
+  lines: [],
+  cursor: null,
+  appCursor: false,
+  bracketed: false,
+  cols: 46,
+  rows: 24,
+  port: 0,
+  pinned: true,
+  timer: 0,
+  fetching: false,
+  starting: false,
+  disabled: false,
+  kbWanted: false,
+  kbOpen: false,
+  mods: { ctrl: false, alt: false, shift: false },
+  inputQueue: "",
+  inputSending: false,
+  composing: false,
+  composed: "",
+  skipInputUntil: 0,
+  skipKind: "",
+  emptied: false,
+  creating: false,
+  failed: 0,
+  stale: false,
+  resizeObserver: null,
+  vvBound: false,
+  padOrigin: null,
+  padPointerId: null,
+  padWay: null,
+  padPull: 0,
+  padTimer: 0,
+};
+const termEls = {
+  screen: null,
+  lines: null,
+  probe: null,
+  input: null,
+  slot: null,
+  openBtn: null,
+  openPort: null,
+  tools: null,
+  scroll: null,
+  kbBtn: null,
+  modBtns: {},
+};
+
+function setTerminalAllowed(value) {
+  if (typeof value !== "boolean" || value === terminalAllowed) return;
+  terminalAllowed = value;
+  if (view.name === "thread" && activeThread && !isRemoteMac(activeMac())) {
+    const locked = Boolean(activeThread.archived || activeThread.closed);
+    const showRunBtn = !locked && ((mayOn("approve", activeMac()) && Boolean(activeThread.canRun)) || terminalAllowed);
+    runBtn.hidden = !showRunBtn;
+    const showNewBtn = !chatNewBtn.hidden;
+    const hasLeft = !filesBtn.hidden || showRunBtn || !changesBtn.hidden || !stopBtn.hidden;
+    pillDivider.hidden = !(hasLeft && showNewBtn);
+    headerActions.hidden = !hasLeft && !showNewBtn;
+  }
+}
+
+function sliceUtf8(text, maxBytes) {
+  let bytes = 0;
+  let out = "";
+  for (const ch of text) {
+    const len = utf8Encoder.encode(ch).length;
+    if (bytes + len > maxBytes) break;
+    out += ch;
+    bytes += len;
+  }
+  return out || text.slice(0, 1);
+}
+
+function threadTerminal(list) {
+  return list.find((t) => t.here) || null;
+}
+
+function fetchTerminals() {
+  return apiAction("/api/terminals?thread=" + current);
+}
+
+function termHeaderFromInfo(info) {
+  if (view.name !== "terminal") return;
+  const titleEl = byId("title");
+  const subEl = byId("subtitle");
+  if (!info) {
+    titleEl.textContent = "Terminal";
+    subEl.textContent = "";
+    return;
+  }
+  const parts = [el("span", "term-shell-name", info.shell || "Terminal")];
+  if (info.path) parts.push(document.createTextNode(" "), el("span", "term-path", info.path));
+  titleEl.replaceChildren(...parts);
+  if (info.folder) {
+    subEl.replaceChildren(el("span", "term-folder", info.folder), icon("chevronDown", "term-sub-chevron"));
+  } else {
+    subEl.textContent = "";
+  }
+}
+
+function renderTermLoading() {
+  const wrap = el("div", "term-empty-wrap");
+  wrap.append(loadingSkeleton());
+  content.replaceChildren(wrap);
+  termEls.screen = null;
+  termEls.lines = null;
+  termEls.probe = null;
+  termEls.input = null;
+  termEls.slot = null;
+  termEls.openBtn = null;
+  termEls.openPort = null;
+  termEls.tools = null;
+  termEls.scroll = null;
+  termEls.kbBtn = null;
+  termEls.modBtns = {};
+}
+
+function showTermOff() {
+  stopTermTimers();
+  termState.disabled = true;
+  termState.id = 0;
+  termState.rev = "";
+  termState.lines = [];
+  termMoreBtn.hidden = true;
+  headerActions.hidden = true;
+  termHeaderFromInfo(null);
+  const wrap = el("div", "term-empty-wrap");
+  wrap.append(stateCard("Terminal is off for this phone", "Turn it on at your Mac, in Settings, Environments.", stateIcon("term")));
+  content.replaceChildren(wrap);
+  termEls.screen = null;
+  termEls.lines = null;
+  termEls.input = null;
+}
+
+function showTermEmpty() {
+  stopTermTimers();
+  termState.emptied = true;
+  termState.id = 0;
+  termState.rev = "";
+  termState.lines = [];
+  termState.cursor = null;
+  termState.port = 0;
+  termMoreBtn.hidden = false;
+  headerActions.hidden = false;
+  termHeaderFromInfo(null);
+  const wrap = el("div", "term-empty-wrap");
+  const createBtn = button("New terminal", "sheet-btn primary term-empty-btn", () => createTerminalForThread());
+  wrap.append(stateCard("No terminal open", "Start a shell in this thread\u2019s folder.", stateIcon("term"), createBtn));
+  content.replaceChildren(wrap);
+  termEls.screen = null;
+  termEls.lines = null;
+  termEls.input = null;
+}
+
+function stopTermPad() {
+  clearTimeout(termState.padTimer);
+  termState.padTimer = 0;
+  termState.padOrigin = null;
+  termState.padPointerId = null;
+  termState.padWay = null;
+  termState.padPull = 0;
+}
+
+function stopTermTimers() {
+  clearTimeout(termState.timer);
+  termState.timer = 0;
+  termState.fetching = false;
+  stopTermPad();
+}
+
+function bindTermViewport() {
+  if (termState.vvBound || !window.visualViewport) return;
+  termState.vvBound = true;
+  window.visualViewport.addEventListener("resize", applyTermViewport);
+  window.visualViewport.addEventListener("scroll", applyTermViewport);
+}
+
+function unbindTermViewport() {
+  if (!termState.vvBound || !window.visualViewport) return;
+  termState.vvBound = false;
+  window.visualViewport.removeEventListener("resize", applyTermViewport);
+  window.visualViewport.removeEventListener("scroll", applyTermViewport);
+}
+
+function stopTermView() {
+  termState.epoch += 1;
+  termState.starting = false;
+  termState.disabled = false;
+  termState.emptied = false;
+  termState.id = 0;
+  termState.thread = "";
+  termState.rev = "";
+  termState.lines = [];
+  termState.cursor = null;
+  termState.port = 0;
+  termState.inputQueue = "";
+  termState.inputSending = false;
+  termState.mods = { ctrl: false, alt: false, shift: false };
+  termState.kbWanted = false;
+  stopTermTimers();
+  if (termState.resizeObserver) {
+    termState.resizeObserver.disconnect();
+    termState.resizeObserver = null;
+  }
+  unbindTermViewport();
+  headerEl.style.transform = "";
+  content.classList.remove("is-kb");
+  document.documentElement.style.removeProperty("--vv-top");
+  document.documentElement.style.removeProperty("--vv-h");
+  termEls.screen = null;
+  termEls.lines = null;
+  termEls.probe = null;
+  termEls.input = null;
+  termEls.slot = null;
+  termEls.openBtn = null;
+  termEls.openPort = null;
+  termEls.tools = null;
+  termEls.scroll = null;
+  termEls.kbBtn = null;
+  termEls.modBtns = {};
+}
+
+function applyTermViewport() {
+  if (view.name !== "terminal") return;
+  const vv = window.visualViewport;
+  const top = vv ? Math.max(0, Math.round(vv.offsetTop)) : 0;
+  const height = vv ? Math.round(vv.height) : window.innerHeight;
+  const kbOpen = height < window.innerHeight - 100;
+  termState.kbOpen = kbOpen;
+  document.documentElement.style.setProperty("--vv-top", `${top}px`);
+  document.documentElement.style.setProperty("--vv-h", `${height}px`);
+  headerEl.style.transform = top ? `translateY(${top}px)` : "";
+  content.classList.toggle("is-kb", kbOpen);
+  if (termEls.kbBtn) {
+    termEls.kbBtn.setAttribute("aria-label", kbOpen ? "Hide keyboard" : "Show keyboard");
+    termEls.kbBtn.classList.toggle("is-on", kbOpen);
+  }
+  measureTermGrid();
+  if (termState.pinned && termEls.screen) {
+    termEls.screen.scrollTop = termEls.screen.scrollHeight;
+  }
+}
+
+function measureTermGrid(skipSchedule) {
+  const screen = termEls.screen;
+  const probe = termEls.probe;
+  if (!screen || !probe) return false;
+  const style = getComputedStyle(screen);
+  const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+  const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+  const rect = probe.getBoundingClientRect();
+  const charW = rect.width > 0 ? rect.width / 10 : 7.22;
+  const lineH = parseFloat(style.lineHeight) || (rect.height > 0 ? rect.height : 20.4);
+  const availW = Math.max(0, screen.clientWidth - padX);
+  const availH = Math.max(0, screen.clientHeight - padY);
+  const cols = Math.max(20, Math.min(200, Math.floor(availW / charW)));
+  const rows = Math.max(6, Math.min(100, Math.floor(availH / lineH)));
+  const changed = cols !== termState.cols || rows !== termState.rows;
+  termState.cols = cols;
+  termState.rows = rows;
+  if (changed && !skipSchedule && termState.id && !termState.disabled) {
+    scheduleTermPoll(60);
+  }
+  return changed;
+}
+
+function syncTermModBtns() {
+  for (const mod of ["ctrl", "alt", "shift"]) {
+    const btn = termEls.modBtns[mod];
+    if (!btn) continue;
+    const on = Boolean(termState.mods[mod]);
+    btn.classList.toggle("is-on", on);
+    btn.setAttribute("aria-pressed", String(on));
+  }
+}
+
+function clearTermMods() {
+  if (!termState.mods.ctrl && !termState.mods.alt && !termState.mods.shift) return;
+  termState.mods.ctrl = false;
+  termState.mods.alt = false;
+  termState.mods.shift = false;
+  syncTermModBtns();
+}
+
+function toCtrlChar(ch) {
+  const code = ch.toUpperCase().charCodeAt(0);
+  if (code >= 64 && code <= 95) return String.fromCharCode(code - 64);
+  if (ch === " ") return "\x00";
+  if (ch === "/") return "\x1f";
+  return ch;
+}
+
+function applyTermMods(data, clearAfter = true) {
+  const { ctrl, alt, shift } = termState.mods;
+  if (!ctrl && !alt && !shift) return data;
+  let out = data;
+  if (shift && out.length === 1) out = out.toUpperCase();
+  if (ctrl && out.length === 1) out = toCtrlChar(out);
+  if (alt && out.length > 0) out = "\x1b" + out;
+  if (clearAfter) clearTermMods();
+  return out;
+}
+
+function sendComposed(text) {
+  const sent = termState.composed;
+  let same = 0;
+  while (same < sent.length && sent[same] === text[same]) same += 1;
+  const erase = "\x7f".repeat(Array.from(sent.slice(same)).length);
+  const added = text.slice(same);
+  termState.composed = text;
+  if (erase || added) queueTermInput(erase + (added ? applyTermMods(added) : ""));
+}
+
+function resetTermInputField() {
+  const ta = termEls.input;
+  if (!ta) return;
+  ta.value = TERM_SENTINEL;
+  try {
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+  } catch {}
+}
+
+function focusTermInput() {
+  const ta = termEls.input;
+  if (!ta) return;
+  termState.kbWanted = true;
+  resetTermInputField();
+  ta.focus({ preventScroll: true });
+}
+
+function blurTermInput() {
+  const ta = termEls.input;
+  if (!ta) return;
+  termState.kbWanted = false;
+  ta.blur();
+}
+
+function updateTermScrollMask() {
+  const scroll = termEls.scroll;
+  if (!scroll) return;
+  const max = scroll.scrollWidth - scroll.clientWidth;
+  if (max <= 2) {
+    scroll.classList.add("is-fit");
+    scroll.classList.remove("is-mid", "is-end");
+  } else if (scroll.scrollLeft >= max - 4) {
+    scroll.classList.add("is-end");
+    scroll.classList.remove("is-fit", "is-mid");
+  } else if (scroll.scrollLeft > 4) {
+    scroll.classList.add("is-mid");
+    scroll.classList.remove("is-fit", "is-end");
+  } else {
+    scroll.classList.remove("is-fit", "is-mid", "is-end");
+  }
+}
+
+function syncTermOpenPill() {
+  if (!termEls.slot || !termEls.openBtn || !termEls.openPort) return;
+  const here = termState.list.some((t) => t.id === termState.id && t.here);
+  if (termState.port > 0 && here) {
+    termEls.openPort.textContent = String(termState.port);
+    termEls.openBtn.hidden = false;
+    termEls.slot.classList.add("has-open");
+  } else {
+    termEls.openBtn.hidden = true;
+    termEls.slot.classList.remove("has-open");
+  }
+}
+
+function makeTermKey(label, contentNode, onPress, extraCls) {
+  const btn = el("button", "term-key" + (extraCls ? " " + extraCls : ""));
+  btn.type = "button";
+  btn.setAttribute("aria-label", label);
+  if (typeof contentNode === "string") btn.textContent = contentNode;
+  else btn.append(contentNode);
+  btn.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+  });
+  if (onPress) btn.addEventListener("click", onPress);
+  return btn;
+}
+
+function sendTermArrow(way) {
+  const { ctrl, alt, shift } = termState.mods;
+  const held = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+  const prefix = held > 1 ? `\x1b[1;${held}` : termState.appCursor ? "\x1bO" : "\x1b[";
+  queueTermInput(prefix + way);
+  clearTermMods();
+}
+
+function skipEcho(kind) {
+  termState.skipKind = kind;
+  termState.skipInputUntil = performance.now() + 25;
+}
+
+function isEcho(kind) {
+  return termState.skipKind === kind && performance.now() < termState.skipInputUntil;
+}
+
+function repeatTermPad() {
+  if (!termState.padWay || view.name !== "terminal" || document.visibilityState !== "visible") return;
+  sendTermArrow(termState.padWay);
+  const slow = termState.padWay === "A" || termState.padWay === "B" ? 2.5 : 1;
+  const delay = Math.max(45, 220 - termState.padPull * 4) * slow;
+  termState.padTimer = setTimeout(repeatTermPad, delay);
+}
+
+function aimTermPad(next) {
+  if (next === termState.padWay) return;
+  termState.padWay = next;
+  clearTimeout(termState.padTimer);
+  termState.padTimer = 0;
+  if (next) repeatTermPad();
+}
+
+function ensureTermShell() {
+  if (termEls.screen && termEls.screen.isConnected) return;
+  const screen = el("div", "term-screen");
+  const probe = el("span", "term-probe", "0000000000");
+  probe.setAttribute("aria-hidden", "true");
+  const lines = el("div", "term-lines");
+  screen.append(probe, lines);
+
+  termState.composing = false;
+  termState.rev = "";
+  const input = el("textarea", "term-input");
+  input.setAttribute("autocapitalize", "none");
+  input.setAttribute("autocorrect", "off");
+  input.setAttribute("autocomplete", "off");
+  input.setAttribute("spellcheck", "false");
+  input.setAttribute("enterkeyhint", "send");
+  input.setAttribute("aria-label", "Terminal input");
+  input.value = TERM_SENTINEL;
+
+  let tapStart = null;
+  screen.addEventListener("pointerdown", (event) => {
+    tapStart = [event.clientX, event.clientY];
+  });
+  screen.addEventListener("pointerup", (event) => {
+    if (!tapStart) return;
+    const dist = Math.hypot(event.clientX - tapStart[0], event.clientY - tapStart[1]);
+    tapStart = null;
+    if (dist > 10) return;
+    const sel = window.getSelection?.();
+    if (sel && String(sel).length > 0) return;
+    focusTermInput();
+  });
+  screen.addEventListener("scroll", () => {
+    termState.pinned = screen.scrollHeight - screen.scrollTop - screen.clientHeight < 48;
+  }, { passive: true });
+
+  input.addEventListener("compositionstart", () => {
+    termState.composing = true;
+    termState.composed = "";
+  });
+  input.addEventListener("compositionend", () => {
+    termState.composing = false;
+    sendComposed(input.value.replace(/\u200b/g, ""));
+    resetTermInputField();
+  });
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing || termState.composing) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      skipEcho("enter");
+      resetTermInputField();
+      queueTermInput(termState.mods.alt ? "\x1b\r" : "\r");
+      clearTermMods();
+      return;
+    }
+    if (event.key === "Backspace") {
+      event.preventDefault();
+      skipEcho("delete");
+      resetTermInputField();
+      queueTermInput(termState.mods.alt ? "\x1b\x7f" : "\x7f");
+      clearTermMods();
+      return;
+    }
+    if (event.key === "Tab") {
+      event.preventDefault();
+      const seq = event.shiftKey || termState.mods.shift ? "\x1b[Z" : "\t";
+      queueTermInput(termState.mods.alt ? "\x1b" + seq : seq);
+      clearTermMods();
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      queueTermInput("\x1b");
+      clearTermMods();
+      return;
+    }
+    const arrows = { ArrowUp: "A", ArrowDown: "B", ArrowRight: "C", ArrowLeft: "D" };
+    if (arrows[event.key]) {
+      event.preventDefault();
+      sendTermArrow(arrows[event.key]);
+      return;
+    }
+    if (event.key === "Home") {
+      event.preventDefault();
+      queueTermInput("\x1b[H");
+      return;
+    }
+    if (event.key === "End") {
+      event.preventDefault();
+      queueTermInput("\x1b[F");
+      return;
+    }
+    if (event.key === "Delete") {
+      event.preventDefault();
+      queueTermInput("\x1b[3~");
+      return;
+    }
+    if (event.metaKey) return;
+    if (event.ctrlKey && event.key.length === 1) {
+      event.preventDefault();
+      skipEcho("text");
+      const ch = toCtrlChar(event.key);
+      queueTermInput(event.altKey || termState.mods.alt ? "\x1b" + ch : ch);
+      clearTermMods();
+      return;
+    }
+    if (event.altKey && event.key.length === 1 && !/[@|{}\[\]\\~`#]/.test(event.key)) {
+      event.preventDefault();
+      skipEcho("text");
+      queueTermInput("\x1b" + event.key);
+      clearTermMods();
+    }
+  });
+  input.addEventListener("beforeinput", (event) => {
+    if (event.isComposing || termState.composing || !event.cancelable) return;
+    if (event.inputType === "deleteContentBackward") {
+      event.preventDefault();
+      if (isEcho("delete")) return;
+      skipEcho("delete");
+      resetTermInputField();
+      queueTermInput(termState.mods.alt ? "\x1b\x7f" : "\x7f");
+      clearTermMods();
+      return;
+    }
+    if (event.inputType === "insertLineBreak" || event.inputType === "insertParagraph") {
+      event.preventDefault();
+      if (isEcho("enter")) return;
+      skipEcho("enter");
+      resetTermInputField();
+      queueTermInput(termState.mods.alt ? "\x1b\r" : "\r");
+      clearTermMods();
+      return;
+    }
+    if ((event.inputType === "insertText" || event.inputType === "insertFromPaste") && event.data) {
+      event.preventDefault();
+      if (isEcho("text")) return;
+      resetTermInputField();
+      queueTermInput(applyTermMods(event.data));
+    }
+  });
+  input.addEventListener("input", (event) => {
+    const raw = input.value;
+    if (termState.composing) {
+      const typed = raw.replace(/\u200b/g, "");
+      if (/^[\x20-\x7e]*$/.test(typed)) sendComposed(typed);
+      return;
+    }
+    const stripped = raw.replace(/\u200b/g, "");
+    resetTermInputField();
+    const erased = event.inputType === "deleteContentBackward" || raw.length === 0;
+    if (isEcho(erased ? "delete" : /^insert(LineBreak|Paragraph)$/.test(event.inputType) ? "enter" : "text")) return;
+    if (erased) {
+      queueTermInput(termState.mods.alt ? "\x1b\x7f" : "\x7f");
+      clearTermMods();
+      return;
+    }
+    if (stripped) {
+      queueTermInput(applyTermMods(stripped));
+    }
+  });
+  input.addEventListener("paste", (event) => {
+    const text = event.clipboardData?.getData("text");
+    if (!text) return;
+    event.preventDefault();
+    skipEcho("text");
+    resetTermInputField();
+    queueTermInput(asPaste(text));
+  });
+  input.addEventListener("focus", () => {
+    termState.kbWanted = true;
+    applyTermViewport();
+  });
+  input.addEventListener("blur", () => {
+    applyTermViewport();
+  });
+
+  const slot = el("div", "term-slot");
+  const plusBtn = el("button", "term-plus");
+  plusBtn.type = "button";
+  plusBtn.setAttribute("aria-label", "New terminal");
+  plusBtn.append(icon("plus", ""));
+  plusBtn.addEventListener("pointerdown", (event) => event.preventDefault());
+  plusBtn.addEventListener("click", () => createTerminalForThread());
+  const openBtn = el("button", "term-open");
+  openBtn.type = "button";
+  openBtn.hidden = true;
+  const openPort = el("em", "", "");
+  openBtn.append(document.createTextNode("Open app "), openPort);
+  openBtn.addEventListener("pointerdown", (event) => event.preventDefault());
+  openBtn.addEventListener("click", () => {
+    if (termState.port > 0) openPreview(termState.port);
+  });
+  slot.append(plusBtn, openBtn);
+
+  const tools = el("div", "term-tools");
+  const leftPill = el("div", "term-pill");
+  leftPill.append(
+    makeTermKey("Compose", icon("compose", ""), () => openTermComposeSheet(false)),
+  );
+
+  const scrollPill = el("div", "term-pill term-scroll");
+  scrollPill.addEventListener("scroll", updateTermScrollMask, { passive: true });
+  const ctrlBtn = makeTermKey("Control", icon("ctrl", ""), () => {
+    termState.mods.ctrl = !termState.mods.ctrl;
+    syncTermModBtns();
+  });
+  const altBtn = makeTermKey("Alt", icon("alt", ""), () => {
+    termState.mods.alt = !termState.mods.alt;
+    syncTermModBtns();
+  });
+  const shiftBtn = makeTermKey("Shift", icon("shift", ""), () => {
+    termState.mods.shift = !termState.mods.shift;
+    syncTermModBtns();
+  });
+  termEls.modBtns = { ctrl: ctrlBtn, alt: altBtn, shift: shiftBtn };
+  scrollPill.append(
+    makeTermKey("Escape", icon("esc", ""), () => {
+      queueTermInput("\x1b");
+      clearTermMods();
+    }),
+    ctrlBtn,
+    altBtn,
+    shiftBtn,
+    makeTermKey("Tab", icon("tab", ""), () => {
+      const seq = termState.mods.shift ? "\x1b[Z" : "\t";
+      queueTermInput(termState.mods.alt ? "\x1b" + seq : seq);
+      clearTermMods();
+    }),
+    makeTermKey("Pipe", "|", () => queueTermInput(applyTermMods("|"))),
+    makeTermKey("Slash", "/", () => queueTermInput(applyTermMods("/"))),
+    makeTermKey("Dash", "-", () => queueTermInput(applyTermMods("-"))),
+    makeTermKey("Tilde", "~", () => queueTermInput(applyTermMods("~"))),
+    makeTermKey("Backspace", icon("del", ""), () => {
+      queueTermInput(termState.mods.alt ? "\x1b\x7f" : "\x7f");
+      clearTermMods();
+    }),
+    makeTermKey("Paste", icon("paste", ""), () => pasteToTerminal()),
+  );
+
+  const padBtn = makeTermKey("Arrow pad", icon("pad", ""), null, "term-pad");
+  padBtn.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    try {
+      padBtn.setPointerCapture(event.pointerId);
+    } catch {}
+    termState.padPointerId = event.pointerId;
+    termState.padOrigin = [event.clientX, event.clientY];
+    termState.padPull = 0;
+    termState.padWay = null;
+  });
+  padBtn.addEventListener("pointermove", (event) => {
+    if (!termState.padOrigin || event.pointerId !== termState.padPointerId) return;
+    const dx = event.clientX - termState.padOrigin[0];
+    const dy = event.clientY - termState.padOrigin[1];
+    const far = Math.hypot(dx, dy);
+    termState.padPull = Math.min(45, far);
+    const next = far < 14 ? null : Math.abs(dx) > Math.abs(dy) ? (dx < 0 ? "D" : "C") : (dy < 0 ? "A" : "B");
+    aimTermPad(next);
+  });
+  for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    padBtn.addEventListener(name, (event) => {
+      if (termState.padPointerId !== null && event.pointerId !== undefined && event.pointerId !== termState.padPointerId) return;
+      stopTermPad();
+    });
+  }
+
+  const kbBtn = makeTermKey("Show keyboard", icon("hideKb", ""), () => {
+    if (document.activeElement === termEls.input || termState.kbOpen) blurTermInput();
+    else focusTermInput();
+  });
+  const rightPill = el("div", "term-pill");
+  rightPill.append(padBtn, kbBtn);
+
+  tools.append(leftPill, scrollPill, rightPill);
+  content.replaceChildren(screen, slot, tools, input);
+
+  termEls.screen = screen;
+  termEls.lines = lines;
+  termEls.probe = probe;
+  termEls.input = input;
+  termEls.slot = slot;
+  termEls.openBtn = openBtn;
+  termEls.openPort = openPort;
+  termEls.tools = tools;
+  termEls.scroll = scrollPill;
+  termEls.kbBtn = kbBtn;
+
+  syncTermModBtns();
+  syncTermOpenPill();
+  bindTermViewport();
+  if (termState.resizeObserver) termState.resizeObserver.disconnect();
+  if (window.ResizeObserver) {
+    termState.resizeObserver = new ResizeObserver(() => {
+      measureTermGrid();
+      updateTermScrollMask();
+    });
+    termState.resizeObserver.observe(screen);
+    termState.resizeObserver.observe(scrollPill);
+  }
+  applyTermViewport();
+  updateTermScrollMask();
+}
+
+function applyRunColor(style, prop, color) {
+  if (color === null || color === undefined) return;
+  if (typeof color === "number" && Number.isInteger(color) && color >= 0 && color <= 15) {
+    style[prop] = `var(--ansi-${color})`;
+  } else if (color === "fg" || color === "bg") {
+    style[prop] = color === "fg" ? "var(--text)" : "var(--page)";
+  } else if (typeof color === "string" && HEX_COLOR_RE.test(color)) {
+    style[prop] = color;
+  }
+}
+
+function appendTermRun(parent, text, fg, bg, bold, isCursor) {
+  if (!text) return;
+  if (!isCursor && fg == null && bg == null && !bold) {
+    parent.append(document.createTextNode(text));
+    return;
+  }
+  const span = document.createElement("span");
+  if (isCursor) {
+    span.className = bold ? "term-cur term-b" : "term-cur";
+  } else {
+    if (bold) span.className = "term-b";
+    applyRunColor(span.style, "color", fg);
+    applyRunColor(span.style, "backgroundColor", bg);
+  }
+  span.textContent = text;
+  parent.append(span);
+}
+
+function detectTermPort(lines, rows) {
+  if (!Array.isArray(lines) || !lines.length) return 0;
+  const slice = rows > 0 ? lines.slice(-rows) : lines;
+  let found = 0;
+  for (const row of slice) {
+    if (!Array.isArray(row)) continue;
+    let text = "";
+    for (const run of row) text += run?.[0] || "";
+    PORT_MATCH_RE.lastIndex = 0;
+    let match;
+    while ((match = PORT_MATCH_RE.exec(text)) !== null) {
+      const p = Number(match[1]);
+      if (p >= 1 && p <= 65535) found = p;
+    }
+  }
+  return found;
+}
+
+function renderTermLines(lines, cursor) {
+  const host = termEls.lines;
+  const screen = termEls.screen;
+  if (!host || !screen) return;
+  const selection = window.getSelection();
+  termState.stale = Boolean(selection && !selection.isCollapsed && host.contains(selection.anchorNode));
+  if (termState.stale) return;
+  const frag = document.createDocumentFragment();
+  const curRow = Array.isArray(cursor) ? cursor[0] : -1;
+  const curCol = Array.isArray(cursor) ? cursor[1] : -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineDiv = document.createElement("div");
+    lineDiv.className = "term-line";
+    const runs = Array.isArray(lines[i]) ? lines[i] : [];
+    if (i !== curRow || curCol < 0) {
+      for (const run of runs) {
+        appendTermRun(lineDiv, String(run?.[0] || ""), run?.[1], run?.[2], run?.[3] === 1, false);
+      }
+    } else {
+      let col = 0;
+      let drewCursor = false;
+      for (const run of runs) {
+        const text = String(run?.[0] || "");
+        const fg = run?.[1];
+        const bg = run?.[2];
+        const bold = run?.[3] === 1;
+        const chars = Array.from(text);
+        if (!drewCursor && curCol >= col && curCol < col + chars.length) {
+          const offset = curCol - col;
+          if (offset > 0) appendTermRun(lineDiv, chars.slice(0, offset).join(""), fg, bg, bold, false);
+          appendTermRun(lineDiv, chars[offset], fg, bg, bold, true);
+          if (offset + 1 < chars.length) appendTermRun(lineDiv, chars.slice(offset + 1).join(""), fg, bg, bold, false);
+          drewCursor = true;
+        } else {
+          appendTermRun(lineDiv, text, fg, bg, bold, false);
+        }
+        col += chars.length;
+      }
+      if (!drewCursor) {
+        if (curCol > col) appendTermRun(lineDiv, " ".repeat(curCol - col), null, null, false, false);
+        appendTermRun(lineDiv, " ", null, null, false, true);
+      }
+    }
+    frag.append(lineDiv);
+  }
+  host.replaceChildren(frag);
+  if (termState.pinned) screen.scrollTop = screen.scrollHeight;
+}
+
+function scheduleTermPoll(delay) {
+  clearTimeout(termState.timer);
+  termState.timer = 0;
+  if (view.name !== "terminal" || document.visibilityState !== "visible" || !termState.id || termState.disabled) return;
+  termState.timer = setTimeout(fetchTermScreen, Math.max(0, delay));
+}
+
+async function fetchTermScreen() {
+  if (view.name !== "terminal" || document.visibilityState !== "visible" || !termState.id || termState.disabled || termState.fetching) return;
+  const epoch = termState.epoch;
+  const id = termState.id;
+  termState.fetching = true;
+  measureTermGrid(true);
+  try {
+    const data = await apiAction(`/api/terminals/${id}/screen`, {
+      cols: termState.cols,
+      rows: termState.rows,
+      rev: termState.rev,
+    }, 10000);
+    if (epoch !== termState.epoch || view.name !== "terminal" || termState.id !== id) return;
+    termState.appCursor = Boolean(data.appCursor);
+    termState.bracketed = Boolean(data.bracketedPaste);
+    const prevCursor = termState.cursor;
+    termState.cursor = data.cursor || null;
+    if (typeof data.rev === "string") termState.rev = data.rev;
+    if (termState.failed) note("");
+    termState.failed = 0;
+    if (Array.isArray(data.lines)) {
+      termState.lines = data.lines;
+      renderTermLines(termState.lines, termState.cursor);
+      termState.port = detectTermPort(termState.lines, termState.rows);
+      syncTermOpenPill();
+    } else if (termState.stale || JSON.stringify(prevCursor) !== JSON.stringify(termState.cursor)) {
+      renderTermLines(termState.lines, termState.cursor);
+    }
+  } catch (error) {
+    if (epoch !== termState.epoch || view.name !== "terminal" || termState.id !== id) return;
+    if (error?.status === 401) return signedOut();
+    if (error?.status === 403) return showTermOff();
+    if (error?.status === 404) {
+      termState.fetching = false;
+      await handleTermGone();
+      return;
+    }
+    termState.failed += 1;
+    note(error?.message || "Cannot reach your Mac. Retrying\u2026", "error");
+  } finally {
+    if (epoch === termState.epoch) termState.fetching = false;
+  }
+  if (epoch === termState.epoch && view.name === "terminal" && document.visibilityState === "visible" && termState.id && !termState.disabled) {
+    scheduleTermPoll(Math.min(500 * 2 ** termState.failed, 5000));
+  }
+}
+
+async function queueTermInput(data) {
+  if (!data || !termState.id || termState.disabled) return;
+  termState.inputQueue += data;
+  flushTermInput();
+}
+
+async function flushTermInput() {
+  if (termState.inputSending || !termState.inputQueue || !termState.id || termState.disabled) return;
+  const epoch = termState.epoch;
+  const id = termState.id;
+  const chunk = sliceUtf8(termState.inputQueue, 8000);
+  termState.inputQueue = termState.inputQueue.slice(chunk.length);
+  termState.inputSending = true;
+  try {
+    await apiAction(`/api/terminals/${id}/input`, { data: chunk }, 10000);
+    if (epoch !== termState.epoch || termState.id !== id) return;
+    termState.inputSending = false;
+    if (view.name === "terminal") {
+      if (termState.inputQueue) flushTermInput();
+      else scheduleTermPoll(60);
+    }
+  } catch (error) {
+    if (epoch !== termState.epoch || termState.id !== id) return;
+    termState.inputSending = false;
+    termState.inputQueue = "";
+    if (error?.status === 401) return signedOut();
+    if (error?.status === 403) return showTermOff();
+    if (error?.status === 404) {
+      await handleTermGone();
+      return;
+    }
+    note(error?.message || "Not sent. Check the terminal before typing again.", "error");
+  }
+}
+
+function selectTerminal(id, list) {
+  if (Array.isArray(list)) termState.list = list;
+  const info = termState.list.find((t) => t.id === id) || null;
+  stopTermTimers();
+  termState.disabled = false;
+  termState.emptied = false;
+  termState.failed = 0;
+  termState.stale = false;
+  termState.id = id;
+  termState.rev = "";
+  termState.lines = [];
+  termState.cursor = null;
+  termState.appCursor = false;
+  termState.bracketed = false;
+  termState.port = 0;
+  termState.pinned = true;
+  termState.inputQueue = "";
+  termState.inputSending = false;
+  termMoreBtn.hidden = false;
+  headerActions.hidden = false;
+  termHeaderFromInfo(info);
+  ensureTermShell();
+  if (termEls.lines) termEls.lines.replaceChildren();
+  syncTermOpenPill();
+  scheduleTermPoll(0);
+}
+
+async function handleTermGone() {
+  const epoch = termState.epoch;
+  try {
+    const data = await fetchTerminals();
+    if (epoch !== termState.epoch || view.name !== "terminal") return;
+    termState.list = Array.isArray(data?.terminals) ? data.terminals : [];
+    showTermEmpty();
+  } catch (error) {
+    if (epoch !== termState.epoch || view.name !== "terminal") return;
+    if (error?.status === 401) return signedOut();
+    if (error?.status === 403) return showTermOff();
+    showTermEmpty();
+  }
+}
+
+async function createTerminalForThread(existingList) {
+  if (termState.creating) return;
+  termState.creating = true;
+  const epoch = termState.epoch;
+  const shown = termState.id;
+  const threadId = decodeURIComponent(current);
+  try {
+    const created = await apiAction("/api/terminals", { thread: threadId });
+    if (epoch !== termState.epoch || view.name !== "terminal") return;
+    const id = created?.id;
+    let list = Array.isArray(existingList) ? existingList : termState.list;
+    try {
+      const refreshed = await fetchTerminals();
+      if (epoch !== termState.epoch || view.name !== "terminal") return;
+      if (Array.isArray(refreshed?.terminals)) list = refreshed.terminals;
+    } catch {}
+    if (termState.id !== shown) return;
+    if (id) selectTerminal(id, list);
+    else showTermEmpty();
+  } catch (error) {
+    if (epoch !== termState.epoch || view.name !== "terminal") return;
+    if (error?.status === 401) return signedOut();
+    if (error?.status === 403) return showTermOff();
+    if (error?.status === 409) {
+      note(error?.message || "Too many terminals open.", "error");
+      const fallback = threadTerminal(existingList || termState.list);
+      if (fallback && !termState.id) selectTerminal(fallback.id, existingList || termState.list);
+      else if (!termState.id) showTermEmpty();
+      return;
+    }
+    note(error?.message || "Could not start a terminal.", "error");
+    if (!termState.id) showTermEmpty();
+  } finally {
+    termState.creating = false;
+  }
+}
+
+async function startTermView() {
+  if (view.name !== "terminal" || termState.starting) return;
+  if (termState.emptied && termState.thread === current) return;
+  if (termState.id && termState.thread === current && !termState.disabled) {
+    ensureTermShell();
+    scheduleTermPoll(0);
+    return;
+  }
+  const epoch = termState.epoch;
+  termState.starting = true;
+  termState.thread = current;
+  termState.disabled = false;
+  try {
+    const data = await fetchTerminals();
+    if (epoch !== termState.epoch || view.name !== "terminal") return;
+    const list = Array.isArray(data?.terminals) ? data.terminals : [];
+    termState.list = list;
+    const match = threadTerminal(list);
+    if (match) {
+      selectTerminal(match.id, list);
+    } else {
+      await createTerminalForThread(list);
+    }
+  } catch (error) {
+    if (epoch !== termState.epoch || view.name !== "terminal") return;
+    if (error?.status === 401) return signedOut();
+    if (error?.status === 403) return showTermOff();
+    note(error?.message || "Could not load terminals.", "error");
+    showTermEmpty();
+    termState.emptied = false;
+  } finally {
+    if (epoch === termState.epoch) termState.starting = false;
+  }
+}
+
+async function closeTerminalById(id) {
+  const epoch = termState.epoch;
+  try {
+    await apiAction(`/api/terminals/${id}/close`, {});
+  } catch (error) {
+    if (error?.status === 401) return signedOut();
+    if (error?.status === 403) return showTermOff();
+    if (error?.status !== 404) {
+      note(error?.message || "Could not close terminal.", "error");
+      return;
+    }
+  }
+  if (epoch !== termState.epoch || view.name !== "terminal") return;
+  termState.list = termState.list.filter((t) => t.id !== id);
+  if (termState.id === id) {
+    const next = threadTerminal(termState.list);
+    if (next) selectTerminal(next.id, termState.list);
+    else showTermEmpty();
+  }
+}
+
+async function openTerminalsSheet() {
+  const loading = openActionSheet("Terminals", [loadingSkeleton()]);
+  let list = termState.list;
+  try {
+    const data = await fetchTerminals();
+    if (!actionSheetOpen || actionSheetToken !== loading) return;
+    if (Array.isArray(data?.terminals)) {
+      list = data.terminals;
+      termState.list = list;
+      const active = list.find((t) => t.id === termState.id);
+      if (active) termHeaderFromInfo(active);
+    }
+  } catch (error) {
+    if (error?.status === 401) return signedOut();
+    if (error?.status === 403) {
+      closeActionSheet(false);
+      return showTermOff();
+    }
+    if (!actionSheetOpen || actionSheetToken !== loading) return;
+    closeActionSheet(true);
+    return note(error?.message || "Could not load terminals.", "error");
+  }
+  const nodes = [];
+  const groups = new Map();
+  for (const term of list) {
+    const folder = term.folder || "Other";
+    if (!groups.has(folder)) groups.set(folder, []);
+    groups.get(folder).push(term);
+  }
+  for (const [folder, terms] of groups.entries()) {
+    nodes.push(sHeading(folder));
+    const card = el("div", "group flat");
+    for (const [index, term] of terms.entries()) {
+      const label = terms.length > 1 ? `${term.shell || "Terminal"} ${index + 1}` : term.shell || "Terminal";
+      const row = el("div", "term-sheet-row" + (term.id === termState.id ? " is-selected" : ""));
+      const pick = el("button", "term-sheet-pick");
+      pick.type = "button";
+      const meta = el("span", "term-sheet-meta");
+      meta.append(el("span", "name", label), el("span", "meta", term.path || folder));
+      pick.append(icon("term", "term-sheet-ico"), meta);
+      pick.addEventListener("click", () => {
+        closeActionSheet(false);
+        selectTerminal(term.id, list);
+      });
+      const closeBtn = el("button", "term-row-close");
+      closeBtn.type = "button";
+      closeBtn.setAttribute("aria-label", `Close ${label}`);
+      closeBtn.append(icon("x", ""));
+      closeBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        confirmSheet(
+          "Close terminal?",
+          `${label} in ${term.path || folder} will close.`,
+          "Close",
+          "Keep open",
+          () => closeTerminalById(term.id),
+        );
+      });
+      row.append(pick, closeBtn);
+      card.append(row);
+    }
+    nodes.push(card);
+  }
+  const actionsCard = el("div", "group flat");
+  const newRow = button("", "row chooser-row", () => {
+    closeActionSheet(false);
+    createTerminalForThread(list);
+  });
+  newRow.append(icon("plus", "glyph"), el("span", "name", "New terminal"));
+  actionsCard.append(newRow);
+  nodes.push(actionsCard);
+  openActionSheet("Terminals", nodes);
+}
+
+function asPaste(text) {
+  const plain = text.replace(/\r?\n/g, "\r");
+  return termState.bracketed ? `\x1b[200~${plain.replaceAll("\x1b", "")}\x1b[201~` : plain;
+}
+
+function sendToTerminal(id, data) {
+  if (termState.id === id) queueTermInput(data);
+  else note("That terminal closed. Nothing was sent.", "error");
+}
+
+function openTermComposeSheet(forPaste, id = termState.id) {
+  const restoreKb = termState.kbWanted;
+  const wrap = el("label", "sheet-field");
+  wrap.append(el("span", "", forPaste ? "Paste your text below" : "Command or text"));
+  const field = el("textarea", "term-compose-input");
+  field.setAttribute("autocapitalize", "none");
+  field.setAttribute("autocorrect", "off");
+  field.setAttribute("autocomplete", "off");
+  field.setAttribute("spellcheck", "false");
+  field.placeholder = forPaste ? "Paste text here" : "Type a command or paste text";
+  wrap.append(field);
+  const actions = el("div", "sheet-actions");
+  const cancel = button("Cancel", "sheet-btn", () => {
+    closeActionSheet(false);
+    if (restoreKb) focusTermInput();
+  });
+  const send = button(forPaste ? "Paste" : "Send", "sheet-btn primary", () => {
+    const text = field.value;
+    closeActionSheet(false);
+    if (text) sendToTerminal(id, forPaste ? asPaste(text) : asPaste(text) + "\r");
+    if (restoreKb) focusTermInput();
+  });
+  actions.append(cancel, send);
+  openActionSheet(forPaste ? "Paste" : "Compose", [wrap, actions]);
+  setTimeout(() => field.focus(), 60);
+}
+
+async function pasteToTerminal() {
+  const id = termState.id;
+  if (navigator.clipboard && typeof navigator.clipboard.readText === "function" && window.isSecureContext) {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) sendToTerminal(id, asPaste(text));
+      return;
+    } catch {}
+  }
+  openTermComposeSheet(true, id);
 }
 
 function checkVisual(state) {
@@ -6982,7 +8210,7 @@ function showThread(data) {
   filesBtn.hidden = !showFilesBtn;
   if (remote) changesBtn.hidden = true;
   else renderChangesPill(thread);
-  const showRunBtn = !remote && canApproveHere && !locked && Boolean(thread.canRun);
+  const showRunBtn = !remote && !locked && ((canApproveHere && Boolean(thread.canRun)) || terminalAllowed);
   runBtn.hidden = !showRunBtn;
   runBtn.classList.toggle("is-running", Boolean(thread.scriptRunning));
   runBtn.setAttribute("aria-label", thread.scriptRunning ? "Running script" : "Run");
@@ -7093,6 +8321,7 @@ const screens = {
   pulls: showPulls,
   pr: showPrDetail,
   run: showRun,
+  terminal: startTermView,
   new: showNew,
   add: showAdd,
   settings: showSettings,
@@ -7642,8 +8871,29 @@ function fetched(at) {
   return api("/api/threads");
 }
 
+function watchAlerts() {
+  if (view.name !== "terminal") return;
+  clearTimeout(timer);
+  timer = setTimeout(async () => {
+    if (document.visibilityState === "visible") {
+      try {
+        const list = await api("/api/threads");
+        syncAgentsDot(list.threads || []);
+        if (termState.disabled && list.terminal) startTermView();
+      } catch {}
+    }
+    watchAlerts();
+  }, 3000);
+}
+
 async function poll() {
   clearTimeout(timer);
+  if (view.name === "terminal") {
+    round += 1;
+    startTermView();
+    watchAlerts();
+    return;
+  }
   const mine = ++round;
   const at = view;
   try {
@@ -7808,6 +9058,8 @@ function signedOut(reason) {
   prLastActive = false;
   filesSearchEl = null;
   filesResultsEl = null;
+  terminalAllowed = false;
+  stopTermView();
   setTabbarVisible(false);
   headerActions.hidden = true;
   settingsData = null;
@@ -7822,6 +9074,7 @@ function parse(hash) {
   const mac = hash.get("m") || "";
   if (hash.get("changes")) return { name: "changes", arg: encodeURIComponent(hash.get("changes")), mac: "" };
   if (hash.get("run")) return { name: "run", arg: encodeURIComponent(hash.get("run")), mac: "" };
+  if (hash.get("terminal")) return { name: "terminal", arg: encodeURIComponent(hash.get("terminal")), mac: "" };
   if (hash.get("files")) return { name: "files", arg: encodeURIComponent(hash.get("files")), dir: hash.get("dir") || "", mac: "" };
   if (hash.get("file")) return { name: "file", arg: encodeURIComponent(hash.get("file")), path: hash.get("path") || "", mac: "" };
   if (hash.get("pulls")) return { name: "pulls", arg: encodeURIComponent(hash.get("pulls")), mac: "" };
@@ -7883,7 +9136,8 @@ function route() {
   if (shown && view.name !== "thread") scrolled.set(view.name + view.arg, content.scrollTop);
   const prevView = view;
   view = parse(new URLSearchParams(location.hash.slice(1)));
-  current = (view.name === "thread" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "pulls" || view.name === "pr" || view.name === "run") ? view.arg : "";
+  if (prevView.name === "terminal" && (view.name !== "terminal" || prevView.arg !== view.arg)) stopTermView();
+  current = (view.name === "thread" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "pulls" || view.name === "pr" || view.name === "run" || view.name === "terminal") ? view.arg : "";
   if (view.name === "pulls" && pullsThread !== current) {
     pullsThread = current;
     pullsData = null;
@@ -7940,14 +9194,26 @@ function route() {
   failures = 0;
   const tabView = isTabView(view.name);
   const chatView = view.name === "thread" || view.name === "new";
-  headerEl.dataset.mode = tabView ? "tab" : chatView ? "chat" : "sub";
+  const termView = view.name === "terminal";
+  headerEl.dataset.mode = tabView ? "tab" : chatView ? "chat" : termView ? "terminal" : "sub";
   headerEl.classList.remove("is-scrolled");
+  if (!termView) {
+    headerEl.style.transform = "";
+    headingEl.removeAttribute("role");
+    headingEl.removeAttribute("tabindex");
+    headingEl.removeAttribute("aria-label");
+  } else {
+    headingEl.setAttribute("role", "button");
+    headingEl.tabIndex = 0;
+    headingEl.setAttribute("aria-label", "Switch terminal");
+  }
   content.classList.toggle("chat", chatView);
+  content.classList.toggle("terminal", termView);
   content.classList.toggle("sub", view.name === "add" || view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "pulls" || view.name === "pr" || view.name === "run");
   content.classList.toggle("barred", view.name === "changes" || view.name === "file" || view.name === "run");
   if (view.name !== "changes") syncChangesBar(null);
   if (view.name !== "file") syncFileBar(null);
-  applyNavAnimation(navDir);
+  applyNavAnimation(termView ? "" : navDir);
   navDir = "";
 
   const key = draftKey();
@@ -7965,10 +9231,11 @@ function route() {
   runBtn.hidden = true;
   runStop.hidden = true;
   runStop.disabled = false;
+  termMoreBtn.hidden = !termView;
   stopBtn.hidden = true;
   pillDivider.hidden = true;
   chatNewBtn.hidden = true;
-  headerActions.hidden = !((view.name === "home" || (view.name === "setting" && view.arg === "environments")) && token && may("approve"));
+  headerActions.hidden = !((view.name === "home" || (view.name === "setting" && view.arg === "environments")) && token && may("approve")) && !(termView && token);
   byId("title").textContent = {
     home: "Threads",
     agents: "Agents",
@@ -7982,6 +9249,7 @@ function route() {
     pulls: "Pull requests",
     pr: view.number ? `#${view.number}` : "Pull request",
     run: "Run",
+    terminal: "Terminal",
     file: (view.path || "").split("/").pop() || "File",
     new: "New thread",
     add: "Add project",
@@ -8013,6 +9281,11 @@ function route() {
   } else if (view.name === "changes") {
     const preview = rowPreview.get(decodeURIComponent(current)) || viewCache.get("thread:" + current)?.thread;
     if (preview) subtitle(preview.captain?.name || preview.title || "");
+  } else if (view.name === "terminal") {
+    const tile = el("span", "term-tile");
+    tile.append(icon("term", ""));
+    byId("agent").replaceChildren(tile);
+    byId("agent").hidden = false;
   } else if (view.name === "run") {
     const preview = rowPreview.get(decodeURIComponent(current)) || viewCache.get("thread:" + current)?.thread;
     subtitle(preview?.captain?.name || preview?.title || "");
@@ -8030,6 +9303,8 @@ function route() {
     const cachedData = viewCache.get(view.name === "setting" ? "settings" : viewKey(view));
     if (view.name === "usage" && (cachedData || usageCache)) {
       showUsage(cachedData || usageCache);
+    } else if (view.name === "terminal") {
+      renderTermLoading();
     } else if (cachedData && screens[view.name]) {
       screens[view.name](cachedData);
     } else if (view.name === "changes") {
@@ -8299,7 +9574,7 @@ window.addEventListener("keydown", (event) => {
     else if (infoSheetOpen) closeInfoSheet(true);
     else if (pickerOpen) closePicker(true);
     else if (projectSheetOpen) closeProjectSheet(true);
-    else if (view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "pulls" || view.name === "pr" || view.name === "run") byId("back").click();
+    else if (view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "pulls" || view.name === "pr" || view.name === "run" || view.name === "terminal") byId("back").click();
     else if (view.name === "settings" && searching) toggleSearch();
   }
 });
@@ -8340,7 +9615,7 @@ byId("back").addEventListener("click", () => {
   navDir = "back";
   if (history.state?.depth > 0) history.back();
   else if (view.name === "setting") replace("tab=settings", "back");
-  else if (view.name === "changes" || view.name === "run" || view.name === "pulls") replace("t=" + decodeURIComponent(current), "back");
+  else if (view.name === "changes" || view.name === "run" || view.name === "pulls" || view.name === "terminal") replace("t=" + decodeURIComponent(current), "back");
   else if (view.name === "pr") replace(pullsHash(current), "back");
   else if (view.name === "file") {
     const slash = (view.path || "").lastIndexOf("/");
@@ -8426,8 +9701,20 @@ if (mediaViewerStage) {
   }, { passive: true });
 }
 runBtn.addEventListener("click", () => {
-  if (activeThread?.scriptRunning) go("run=" + current);
+  if (activeThread?.scriptRunning && !terminalAllowed) go("run=" + current);
   else openRunSheet();
+});
+termMoreBtn.addEventListener("click", () => {
+  if (view.name === "terminal" && !termState.disabled) openTerminalsSheet();
+});
+headingEl.addEventListener("click", () => {
+  if (view.name === "terminal" && !termState.disabled) openTerminalsSheet();
+});
+headingEl.addEventListener("keydown", (event) => {
+  if (view.name === "terminal" && !termState.disabled && (event.key === "Enter" || event.key === " ")) {
+    event.preventDefault();
+    openTerminalsSheet();
+  }
 });
 filesBtn.addEventListener("click", () => {
   if (current) go(filesHash(current, ""));
@@ -8646,7 +9933,16 @@ window.addEventListener("popstate", () => {
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && token && !pairing) {
     failures = 0;
-    poll();
+    if (view.name === "terminal") {
+      if (termState.id && !termState.disabled) scheduleTermPoll(0);
+      else if (!termState.disabled && !termState.starting) startTermView();
+    } else {
+      poll();
+    }
+  } else if (document.visibilityState !== "visible" && view.name === "terminal") {
+    clearTimeout(termState.timer);
+    termState.timer = 0;
+    stopTermPad();
   }
 });
 applyLook();

@@ -92,11 +92,22 @@ pub(super) struct Shells {
 }
 
 impl Shells {
-    fn start(&mut self, ctx: &egui::Context, path: &str) -> u64 {
+    fn start(&mut self, ctx: &egui::Context, path: &str, shared: &std::sync::Arc<crate::terminal::Shared>) -> u64 {
         self.last_id += 1;
-        let (id, at, cwd) = (self.last_id, ctx.clone(), path.to_string());
-        self.starting.insert(id, spawn_job(ctx, move || Terminal::new(&at, &cwd, id)));
+        let (id, at, cwd, shared) = (self.last_id, ctx.clone(), path.to_string(), shared.clone());
+        self.starting.insert(id, spawn_job(ctx, move || shared.add(Terminal::new(&at, &cwd, id))));
         id
+    }
+
+    fn adopt(&mut self, terminal: Terminal) {
+        self.last_id += 1;
+        let folder = self.folders.entry(terminal.cwd.clone()).or_default();
+        if folder.groups.is_empty() {
+            folder.add(self.last_id);
+        } else {
+            folder.groups.push(Split::One(self.last_id));
+        }
+        self.live.insert(self.last_id, terminal);
     }
 
     fn follow(&mut self, owner: (Option<String>, String), keyboard: Option<egui::Id>) -> bool {
@@ -211,6 +222,11 @@ impl App {
     }
 
     pub(super) fn reap_shells(&mut self) {
+        if self.core.terminals.has_opened() {
+            for terminal in self.core.terminals.take_opened() {
+                self.shells.adopt(terminal);
+            }
+        }
         if self.shells.folders.is_empty() {
             return;
         }
@@ -252,7 +268,7 @@ impl App {
             self.terminal_wants_focus = false;
         }
         if !self.shells.folders.contains_key(&path) {
-            let id = self.shells.start(&ctx, &path);
+            let id = self.shells.start(&ctx, &path, &self.core.terminals);
             self.shells.folders.entry(path.clone()).or_default().add(id);
         }
         let (groups, group, active) = self.shells.folders.get(&path).map(|f| (f.groups.clone(), f.group, f.active)).unwrap_or_default();
@@ -310,12 +326,12 @@ impl App {
         }
         if add {
             self.shells.grab = true;
-            let id = self.shells.start(&ctx, &path);
+            let id = self.shells.start(&ctx, &path, &self.core.terminals);
             self.shells.folders.entry(path.clone()).or_default().add(id);
         }
         if let Some(beside) = divide {
             self.shells.grab = true;
-            let id = self.shells.start(&ctx, &path);
+            let id = self.shells.start(&ctx, &path, &self.core.terminals);
             self.shells.folders.entry(path.clone()).or_default().divide(id, beside);
         }
         if let Some(at) = show
@@ -333,6 +349,17 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shell_opened_from_a_phone_joins_its_folder_without_taking_over() {
+        let ctx = egui::Context::default();
+        let mut shells = Shells::default();
+        shells.adopt(crate::terminal::scripted(&ctx, "exec cat"));
+        assert_eq!((shells.folders["/"].group, shells.folders["/"].active), (0, 1));
+        shells.adopt(crate::terminal::scripted(&ctx, "exec cat"));
+        let folder = &shells.folders["/"];
+        assert_eq!((folder.groups.len(), folder.group, folder.active, shells.live.len()), (2, 0, 1, 2));
+    }
 
     #[test]
     fn side_terminals_give_up_the_keyboard_on_a_thread_switch_or_another_field() {

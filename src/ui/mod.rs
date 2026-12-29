@@ -1447,6 +1447,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.check_quit_shortcut(ctx);
+        self.core.terminals.attach(ctx);
         self.reap_terminal();
         if std::mem::take(&mut self.recheck_providers_due) {
             self.recheck_providers(ctx);

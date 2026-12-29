@@ -9,6 +9,7 @@ pub(super) struct Panel {
     open_mac: Option<String>,
     removing_device: Option<String>,
     removing_mac: Option<String>,
+    allowing_terminal: Option<String>,
     unlink_rx: Vec<mpsc::Receiver<(String, Result<(), String>)>>,
     last_refresh: Option<Instant>,
 }
@@ -356,6 +357,20 @@ impl App {
                                     ui.add_space(8.0);
                                     quiet(ui, device.level.note(), p().faint);
                                     ui.add_space(12.0);
+                                    if !device.is_mac() && device.level == Level::Approve {
+                                        let mut terminal = device.terminal;
+                                        let row = switch_row(ui, "Terminal", "Run any command on this Mac, as you", &mut terminal);
+                                        self.hot.insert("device-terminal", row.rect);
+                                        if terminal && !device.terminal {
+                                            self.environments.allowing_terminal = Some(device.id.clone());
+                                        } else if !terminal && device.terminal
+                                            && let Some(remote) = remote
+                                            && let Err(why) = remote.set_terminal(&core, &device.id, false)
+                                        {
+                                            self.toast_as(Tone::Bad, format!("Could not save the change: {why}"));
+                                        }
+                                        ui.add_space(12.0);
+                                    }
                                     let remove = ui.add(action_button(icon::TRASH, "Remove", p().danger));
                                     if remove.clicked() {
                                         self.environments.removing_device = Some(device.id.clone());
@@ -426,6 +441,7 @@ impl App {
         self.environments.add_mac = None;
         self.environments.removing_device = None;
         self.environments.removing_mac = None;
+        self.environments.allowing_terminal = None;
     }
 
     pub(super) fn environment_windows(&mut self, ctx: &egui::Context) {
@@ -434,6 +450,39 @@ impl App {
         self.add_mac_window(ctx);
         self.removal_window(ctx);
         self.mac_removal_window(ctx);
+        self.terminal_window(ctx);
+    }
+
+    fn terminal_window(&mut self, ctx: &egui::Context) {
+        let core = self.core.clone();
+        let Some(remote) = core.remote.get() else { return };
+        let Some(id) = &self.environments.allowing_terminal else { return };
+        let Some(device) = remote.devices().into_iter().find(|d| &d.id == id && d.level == Level::Approve) else {
+            self.environments.allowing_terminal = None;
+            return;
+        };
+        let (mut cancel, mut allow) = (false, false);
+        let modal = dialog(ctx, egui::Id::new("allow-terminal")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.add(egui::Label::new(RichText::new(format!("Let {} use terminals?", device.name)).font(medium(16.0)).color(p().text)).wrap());
+            quiet(ui, "Anyone holding this phone could see every open terminal and run anything here, with no approval step.", p().muted);
+            ui.add_space(10.0);
+            ui.columns(2, |halves| {
+                let size = egui::vec2(halves[0].available_width(), 36.0);
+                cancel = halves[0].add_sized(size, egui::Button::new("Cancel").corner_radius(8)).clicked();
+                let verb = RichText::new("Turn on").font(medium(14.0)).color(p().page);
+                allow = halves[1].add_sized(size, egui::Button::new(verb).fill(p().danger).stroke(Stroke::NONE).corner_radius(8)).clicked();
+            });
+        });
+        if allow {
+            if let Err(why) = remote.set_terminal(&core, &device.id, true) {
+                self.toast_as(Tone::Bad, format!("Could not save the change: {why}"));
+            }
+            self.environments.allowing_terminal = None;
+        } else if cancel || modal.should_close() {
+            self.environments.allowing_terminal = None;
+        }
     }
 
     fn pairing_window(&mut self, ctx: &egui::Context) {
