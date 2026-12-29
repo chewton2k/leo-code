@@ -7294,6 +7294,7 @@ pub(crate) mod tests {
         core.save_rule(&seed, "patterns", "test-command", "Run cargo test -- --test-threads=2.", false).unwrap();
 
         for provider in Provider::ALL {
+            core.update(|st| st.settings.prefs_mut(provider).enabled = true);
             let later = core.new_thread(&project, provider, "default", None);
             let (_, _, prompt, _) = core.prepare_send(&later, "add retry button to settings", vec![]).unwrap();
             assert!(prompt.contains("test-command: Run cargo test -- --test-threads=2."), "{provider:?}: {prompt}");

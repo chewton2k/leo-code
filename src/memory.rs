@@ -555,43 +555,19 @@ fn tier_index(tier: &str) -> Option<usize> {
 
 const TIER_NAMES: [&str; 3] = ["small", "medium", "large"];
 
-fn write_entry(
-    mem: &mut ProjectMemory,
-    ns: &str,
-    key: &str,
-    value: String,
-    tags: Vec<String>,
-    scope: String,
-    pin: bool,
-    now: i64,
-    replace_pin: bool,
-) -> Result<Entry, String> {
-    if let Some(existing) = mem.entries.iter_mut().find(|e| e.namespace == ns && e.key == key && e.scope == scope) {
+fn write_entry(mem: &mut ProjectMemory, new: Entry, replace_pin: bool) -> Result<Entry, String> {
+    if let Some(existing) = mem.entries.iter_mut().find(|e| e.namespace == new.namespace && e.key == new.key && e.scope == new.scope) {
         if existing.pin && !replace_pin {
             return Err("cannot overwrite a pinned memory entry; unpin it in Settings first".to_string());
         }
-        existing.value = value;
-        existing.tags = tags;
-        existing.pin = pin;
-        existing.updated_at = now;
+        *existing = Entry { hits: existing.hits, created_at: existing.created_at, ..new };
         Ok(existing.clone())
     } else {
         if mem.entries.iter().filter(|e| e.pin).count() >= MAX_ENTRIES {
             return Err(format!("memory is full: all {MAX_ENTRIES} entries are pinned; unpin some in Settings first"));
         }
-        let e = Entry {
-            namespace: ns.to_string(),
-            key: key.to_string(),
-            value,
-            tags,
-            scope,
-            pin,
-            hits: 0,
-            created_at: now,
-            updated_at: now,
-        };
-        mem.entries.push(e.clone());
-        Ok(e)
+        mem.entries.push(new.clone());
+        Ok(new)
     }
 }
 
@@ -719,7 +695,8 @@ impl Memory {
         let scope = if ns == "swarm" { scope.to_string() } else { String::new() };
         let now = now_secs();
         self.with_project(store, project, |mem| {
-            let entry = write_entry(mem, ns, key, value, tags, scope, pin, now, false)?;
+            let new = Entry { namespace: ns.to_string(), key: key.to_string(), value, tags, scope, pin, hits: 0, created_at: now, updated_at: now };
+            let entry = write_entry(mem, new, false)?;
             prune_entries(mem, now);
             persist(store, project, mem);
             Ok(entry)
@@ -760,8 +737,8 @@ impl Memory {
                 return Err(RuleError::Conflict { existing: existing.value.clone() });
             }
             let tags = previous.as_ref().map(|e| e.tags.clone()).unwrap_or_default();
-            write_entry(mem, ns, key, rule.to_string(), tags, String::new(), true, now, true)
-                .map_err(RuleError::Invalid)?;
+            let new = Entry { namespace: ns.to_string(), key: key.to_string(), value: rule.to_string(), tags, scope: String::new(), pin: true, hits: 0, created_at: now, updated_at: now };
+            write_entry(mem, new, true).map_err(RuleError::Invalid)?;
             prune_entries(mem, now);
             persist(store, project, mem);
             Ok(previous)

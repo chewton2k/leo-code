@@ -733,6 +733,12 @@ impl App {
         let mut undo = false;
         let mut dismiss = false;
         let mut reopen = false;
+        let label = |ui: &mut Ui, text: &str| {
+            ui.allocate_ui_with_layout(egui::vec2(52.0, 32.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_min_width(52.0);
+                ui.label(RichText::new(text).font(medium(12.0)).color(p().faint));
+            });
+        };
         let ghost = |ui: &mut Ui, label: &str| {
             ui.add(egui::Button::new(RichText::new(label).font(medium(12.5)).color(p().muted)).frame(false)).clicked()
         };
@@ -866,7 +872,7 @@ impl App {
                             ui.painter().hline(line_r.x_range(), line_r.min.y, Stroke::new(1.0, p().line));
                             ui.add_space(2.0);
                             ui.horizontal(|ui| {
-                                ui.add_sized([76.0, 28.0], egui::Label::new(RichText::new("Group").font(medium(12.0)).color(p().faint)).halign(Align::LEFT));
+                                label(ui, "Group");
                                 let mut ns = match offer.namespace.as_str() {
                                     "decisions" => 1usize,
                                     "failures" => 2usize,
@@ -878,7 +884,7 @@ impl App {
                                 }
                             });
                             ui.horizontal(|ui| {
-                                ui.add_sized([76.0, 28.0], egui::Label::new(RichText::new("Key").font(medium(12.0)).color(p().faint)).halign(Align::LEFT));
+                                label(ui, "Key");
                                 field(ui, &mut offer.key, mono(12.0), false);
                             });
                         } else {

@@ -6721,6 +6721,7 @@ main.terminal.is-kb .term-tools {
 }
 
 .rule-ghost {
+  margin: -10px -8px -10px 0;
   border: 0;
   background: transparent;
   color: var(--muted);
@@ -6776,32 +6777,6 @@ main.terminal.is-kb .term-tools {
 
 .rule-input.is-bad {
   border-color: var(--bad);
-}
-
-.rule-seg {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 2px;
-  padding: 2px;
-  border-radius: 8px;
-  background: var(--tint);
-}
-
-.rule-seg-btn {
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 500;
-  padding: 6px 8px;
-  border-radius: 6px;
-  cursor: pointer;
-}
-
-.rule-seg-btn[aria-pressed="true"] {
-  background: var(--raised);
-  color: var(--text);
-  box-shadow: 0 1px 2px var(--shadow);
 }
 
 .rule-error {

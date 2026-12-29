@@ -8563,9 +8563,9 @@ function renderRuleCard(threadId, offer, st) {
     const fields = el("div", "rule-edit-fields");
     const groupRow = el("div", "rule-field-row");
     groupRow.append(el("span", "rule-field-label", "Group"));
-    const seg = el("div", "rule-seg");
+    const seg = el("div", "segments");
     for (const ns of RULE_GROUPS) {
-      const b = button(ns, "rule-seg-btn", () => {
+      const b = button(ns, "segment", () => {
         st.ns = ns;
         redrawRuleOffer();
       });
