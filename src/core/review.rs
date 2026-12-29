@@ -54,14 +54,18 @@ impl Core {
         let Some((cwd, walls, settings)) = started else { return };
         let (core, thread) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            let hidden = off_limits(home.as_deref(), Path::new(&cwd), Some(&core.store.dir().join("mcp")));
-            let outcome = command(by, &settings, &walls, &hidden, prompt(&files))
-                .and_then(|(program, args)| core.run_reviewer(program, &args, &cwd))
-                .and_then(|(out, err)| reply(by, &out, &err))
+            let outcome = core.read_only_reply(by, &settings, &walls, &cwd, prompt(&files))
                 .and_then(|reply| findings(&reply, &files).ok_or_else(|| "it did not answer with a list of comments".into()));
             core.finish_review(&thread, &id, by, outcome);
         });
+    }
+
+    pub(super) fn read_only_reply(self: &Arc<Self>, by: Provider, settings: &Settings, walls: &[PathBuf], cwd: &str, prompt: String) -> Result<String, String> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let hidden = off_limits(home.as_deref(), Path::new(cwd), Some(&self.store.dir().join("mcp")));
+        let (program, args) = command(by, settings, walls, &hidden, prompt)?;
+        let (out, err) = self.run_reviewer(program, &args, cwd)?;
+        reply(by, &out, &err)
     }
 
     pub fn reviewing(&self, item: &str) -> bool {

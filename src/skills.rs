@@ -242,6 +242,10 @@ pub const LEO_COMMANDS: &[(&str, &str)] = &[
     ("leo:until", "Keep working until a time: HH:MM [mission], or off"),
     ("leo:review", "Review uncommitted changes, the last turn (last), or the whole branch (branch)"),
     ("leo:btw", "Ask a side question in a new read-only thread"),
+    ("leo:pr-explain", "Explain a pull request [#number] or this branch’s PR"),
+    ("leo:pr-review", "Review a pull request [#number] or this branch’s PR"),
+    ("leo:pr-describe", "Draft a title and description for a pull request [#number]"),
+    ("leo:pr-ask", "Ask about a pull request [#number] <question>"),
 ];
 
 fn built_in(name: &str, description: &str) -> Skill {
@@ -439,7 +443,8 @@ mod tests {
         assert_eq!(
             names(&v),
             [("compact", "built-in"), ("clear", "built-in"), ("review", "project"), ("ship", "project"), ("pdf", "user"), ("fancy:plan", "plugin"),
-             ("leo:goal", "leo"), ("leo:until", "leo"), ("leo:review", "leo"), ("leo:btw", "leo")]
+             ("leo:goal", "leo"), ("leo:until", "leo"), ("leo:review", "leo"), ("leo:btw", "leo"),
+             ("leo:pr-explain", "leo"), ("leo:pr-review", "leo"), ("leo:pr-describe", "leo"), ("leo:pr-ask", "leo")]
         );
         assert_eq!(v[2].description, "Review a diff");
         assert_eq!(v[4].description, "Read PDFs");
@@ -454,7 +459,8 @@ mod tests {
         let v = load(&proj.0, Some(&home.0), Provider::Codex, None);
         assert_eq!(
             names(&v),
-            [("compact", "built-in"), ("statusline", "codex"), ("humanizer", "codex"), ("leo:goal", "leo"), ("leo:until", "leo"), ("leo:review", "leo"), ("leo:btw", "leo")]
+            [("compact", "built-in"), ("statusline", "codex"), ("humanizer", "codex"), ("leo:goal", "leo"), ("leo:until", "leo"), ("leo:review", "leo"), ("leo:btw", "leo"),
+             ("leo:pr-explain", "leo"), ("leo:pr-review", "leo"), ("leo:pr-describe", "leo"), ("leo:pr-ask", "leo")]
         );
         assert_eq!(load(Path::new("/nonexistent-leo"), None, Provider::Claude, None).len(), 2 + LEO_COMMANDS.len());
     }

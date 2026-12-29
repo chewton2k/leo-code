@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod plan;
 mod provider;
 pub(crate) mod pulls;
+pub(crate) mod pr_helper;
 mod review;
 mod run;
 pub(crate) mod schedule;
@@ -652,6 +653,7 @@ pub struct Core {
     /// Async steer failures waiting for the UI to toast on the matching open thread. Not persisted.
     steer_notes: Mutex<Vec<(String, String)>>,
     reviews: Mutex<HashSet<String>>,
+    pr_helpers: Mutex<pr_helper::Sessions>,
     plan_ran: Mutex<HashSet<(Provider, String)>>,
     plan_fetching: Mutex<HashMap<Provider, bool>>,
     plan_updated: Mutex<Option<i64>>,
@@ -780,6 +782,7 @@ impl Core {
             settled_pulls: Mutex::default(),
             steer_notes: Mutex::default(),
             reviews: Mutex::default(),
+            pr_helpers: Mutex::default(),
             plan_ran: Mutex::default(),
             plan_fetching: Mutex::default(),
             plan_updated: Mutex::default(),

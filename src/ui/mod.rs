@@ -34,6 +34,7 @@ pub(crate) use media::{PAGE_CAP as MEDIA_PAGE_CAP, file_refs as media_file_refs,
 mod palette;
 mod picker;
 mod preview;
+mod pr_helper;
 mod remote_view;
 mod shells;
 mod activity;
@@ -245,6 +246,7 @@ pub struct App {
     terminal_job: Option<(String, Job<crate::terminal::Terminal>)>,
     shells: shells::Shells,
     pulls: activity::Pulls,
+    pull_browser: pr_helper::Browser,
     git_history: git_history::GitHistory,
     quitting: bool,
     quit_shortcut: QuitShortcut,
@@ -493,6 +495,7 @@ impl App {
             terminal_job: None,
             shells: Default::default(),
             pulls: Default::default(),
+            pull_browser: Default::default(),
             git_history: Default::default(),
             quitting: false,
             quit_shortcut: QuitShortcut::default(),
@@ -807,18 +810,24 @@ impl App {
         // leo's own commands run here and never reach the agent.
         let command = text.strip_prefix('/').map(|t| t.split_once(char::is_whitespace).unwrap_or((t, "")));
         if let Some((name, arg)) = command.filter(|(name, _)| crate::skills::LEO_COMMANDS.iter().any(|(n, _)| n == name)) {
-            let Some(id) = self.thread.clone() else {
-                self.toast_as(Tone::Warn, format!("Start a thread first, then use /{name}"));
-                return;
-            };
-            if self.core.lock().thread(&id).is_some_and(|t| t.worktree_pending) {
+            if self.thread.as_deref().is_some_and(|id| self.core.lock().thread(id).is_some_and(|t| t.worktree_pending)) {
                 self.toast_as(Tone::Warn, "The worktree must be ready before running this command.");
                 return;
             }
-            if matches!(name, "leo:review" | "leo:btw") && !self.provider_enabled() {
-                return;
+            if name.starts_with("leo:pr-") {
+                if !self.pull_command(name, arg.trim()) {
+                    return;
+                }
+            } else {
+                let Some(id) = self.thread.clone() else {
+                    self.toast_as(Tone::Warn, format!("Start a thread first, then use /{name}"));
+                    return;
+                };
+                if matches!(name, "leo:review" | "leo:btw") && !self.provider_enabled() {
+                    return;
+                }
+                self.leo_command(&id, name, arg.trim());
             }
-            self.leo_command(&id, name, arg.trim());
             self.clear_draft();
             return;
         }
