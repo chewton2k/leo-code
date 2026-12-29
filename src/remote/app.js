@@ -9597,7 +9597,7 @@ async function runPrFindingAction(data, ans, findingIdx, actionName, control) {
   try {
     await apiAction(path, body, 15000);
     if (actionName === "fix") {
-      note("Sent fix to thread", "good");
+      note("Starting the fix", "good");
       poll();
       setTimeout(poll, 400);
     } else {
@@ -9825,7 +9825,7 @@ function showPrDetail(data) {
         if (ans.cut || ans.skipped > 0) {
           const notes = el("div", "pr-review-notes");
           if (ans.cut) notes.append(el("p", "pr-warn-text", "Large diff cut short. This answer covers only the first part."));
-          if (ans.skipped > 0) notes.append(el("p", "meta", `Left out, outside the diff: ${ans.skipped}`));
+          if (ans.skipped > 0) notes.append(el("p", "meta", `Findings left out: ${ans.skipped}`));
           sec.append(notes);
         }
         const by = String(ans.by || "codex").toLowerCase();
@@ -9853,8 +9853,9 @@ function showPrDetail(data) {
           });
         }
         const files = effectiveReviewFiles({ files: ans.files, comments });
-        const verdictOverride = comments.length === 0 && fixed.length > 0
-          ? { icon: "okCircle", cls: "is-good", text: "All findings fixed" }
+        const verdictOverride = comments.length > 0 ? null
+          : rawIssues.length > 0 ? { icon: "x", cls: "is-quiet", text: "All findings dismissed" }
+          : fixed.length > 0 ? { icon: "okCircle", cls: "is-good", text: "All findings fixed" }
           : null;
         sec.append(reviewSummaryCard({
           by,
@@ -9863,7 +9864,7 @@ function showPrDetail(data) {
           isStopped: false,
           isFailed: false,
           isFound: true,
-          foundCount: comments.length === 0 && fixed.length === 0 ? 0 : Math.max(rawIssues.length, 1),
+          foundCount: rawIssues.length === 0 && fixed.length === 0 ? 0 : Math.max(rawIssues.length, 1),
           verdictOverride,
           summaryText: ans.summary || "",
           files,
@@ -9903,7 +9904,7 @@ function showPrDetail(data) {
               },
               renderFinding: (c) => reviewFindingCard(by, c, {
                 isSent: sentSet.has(c.id),
-                canFix: canAct,
+                canFix: canAct && may("approve"),
                 fixDisabled: !data.canFix,
                 fixTitle: data.fixTip || "",
                 canAsk: canSend && !busy && allowed.length > 0,
@@ -9958,7 +9959,7 @@ function showPrDetail(data) {
       card.append(head);
       if (ans.stale) card.append(el("p", "pr-warn-text", "New commits since this answer."));
       if (ans.cut) card.append(el("p", "pr-warn-text", "Large diff cut short. Covers only the first part."));
-      if (ans.skipped > 0) card.append(el("p", "meta", `Left out, outside diff: ${ans.skipped}`));
+      if (ans.skipped > 0) card.append(el("p", "meta", `Findings left out: ${ans.skipped}`));
       if (ans.question) card.append(el("p", "pr-question-text", ans.question));
       card.append(el("p", "pr-plain-text", ans.text || ""));
       const foot = el("div", "pr-answer-foot");
@@ -10014,6 +10015,7 @@ async function openPrPreviewSheet(number, index) {
     note(error?.message || "Could not build preview.", "error");
     return;
   }
+  if (thread !== current || view.name !== "pr" || number !== prNumber) return;
   renderPrPreviewSheet(thread, number, index, preview);
 }
 
@@ -10546,7 +10548,7 @@ function route() {
   content.classList.toggle("barred", view.name === "changes" || view.name === "file" || view.name === "run");
   if (view.name !== "changes") syncChangesBar(null);
   if (view.name !== "file") syncFileBar(null);
-  if (view.name !== "pr") syncPrBar(null);
+  syncPrBar(null);
   applyNavAnimation(termView ? "" : navDir);
   navDir = "";
 

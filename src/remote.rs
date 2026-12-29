@@ -3764,8 +3764,6 @@ fn pr_fix_eligibility(core: &Core, id: &str, cwd: &str, pull: &crate::github::Pu
         let t = visible(&st, id).ok_or((404, "Thread not found."))?;
         if t.walled {
             Err((403, "Pull request actions are not allowed on walled threads from your phone."))
-        } else if t.fixing() {
-            Err((403, "Wait for the current fix to finish."))
         } else if !crate::core::pulls::may_watch(t) {
             Err((403, "leo does not run fixes in this kind of thread."))
         } else if !t.provider.can_fix() {
@@ -3779,6 +3777,9 @@ fn pr_fix_eligibility(core: &Core, id: &str, cwd: &str, pull: &crate::github::Pu
         }
     };
     check?;
+    if pull.pr.state != "OPEN" {
+        return Err((409, "This pull request is no longer open."));
+    }
     if !pr_on_branch(cwd, pull) {
         return Err((409, "Open this pull request's branch thread to fix it."));
     }
@@ -3797,10 +3798,10 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
         _ => None,
     };
     let use_cache = query_param(query, "cached").as_deref() == Some("1");
-    let (project, walled, settings) = {
+    let (project, walled, guarded, fixing, settings) = {
         let st = core.lock();
         let t = visible(&st, id).ok_or((404, "Thread not found.".into()))?;
-        (t.project.clone(), t.walled || t.fixing(), st.settings.clone())
+        (t.project.clone(), t.walled, t.walled || t.fixing(), t.uncommitted() || st.working(&t.id), st.settings.clone())
     };
     let pull = cached_pull_view(remote, &project, &cwd, number, use_cache).map_err(|e| (502, e))?;
     let (can_fix, fix_tip) = match pr_fix_eligibility(core, id, &cwd, &pull) {
@@ -3808,7 +3809,7 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
         Err((_, why)) => (false, why),
     };
     let signed = pr_signed_in(core, remote);
-    let allowed = crate::core::pr_helper::available(&settings, signed, walled);
+    let allowed = crate::core::pr_helper::available(&settings, signed, guarded);
     let providers: Vec<Value> = allowed.iter().map(|&p| json!({"id": p.name(), "label": p.short_label()})).collect();
     let selected = settings.pr_provider.filter(|p| allowed.contains(p)).map(Provider::name);
     let repo = crate::github::repo_of(&pull.pr.url).map(|(_, owner, name)| format!("{owner}/{name}"));
@@ -3879,6 +3880,7 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                     .unwrap_or_else(|| crate::core::pr_helper::legacy_files(&answer.issues));
                 let files: Vec<Value> = raw_files
                     .iter()
+                    .filter(|_| answer.head == pull.pr.head)
                     .map(|f| {
                         json!({
                             "path": f.path,
@@ -3894,6 +3896,7 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                 dismissed.sort_unstable();
                 let mut sent_fixes: Vec<usize> = s.sent_fixes.get(&index).map(|set| set.iter().copied().collect()).unwrap_or_default();
                 sent_fixes.sort_unstable();
+                sent_fixes.retain(|_| fixing);
                 out["summary"] = json!(extra.map(|e| e.summary.as_str()).unwrap_or(""));
                 out["files"] = json!(files);
                 out["dismissed"] = json!(dismissed);
@@ -4197,9 +4200,6 @@ fn pr_dismiss(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: 
         if t.walled {
             return Err(err(403, "Pull request actions are not allowed on walled threads from your phone."));
         }
-        if t.fixing() {
-            return Err(err(403, "Pull request actions are not allowed while a fix is running."));
-        }
         let cwd = crate::state::thread_dir(&st, t);
         if !has_git(&cwd) {
             return Err(err(409, "This thread is not in a git repository."));
@@ -4253,9 +4253,6 @@ fn pr_fix_finding(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, tok
         if t.walled {
             return Err(err(403, "Pull request actions are not allowed on walled threads from your phone."));
         }
-        if t.fixing() {
-            return Err(err(403, "Wait for the current fix to finish."));
-        }
         if !crate::core::pulls::may_watch(t) {
             return Err(err(403, "leo does not run fixes in this kind of thread."));
         }
@@ -4265,8 +4262,8 @@ fn pr_fix_finding(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, tok
         }
         (cwd, t.project.clone())
     };
-    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Send)?;
-    let pull = cached_pull_view(remote, &project, &cwd, Some(number), true).map_err(|e| err(502, &e))?;
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
+    let pull = cached_pull_view(remote, &project, &cwd, Some(number), false).map_err(|e| err(502, &e))?;
     let session = core.pull_session(&project, &pull.pr.url);
     let fix_text = {
         let s = session.lock().unwrap();
@@ -4278,9 +4275,6 @@ fn pr_fix_finding(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, tok
             return Err(err(409, "This PR has new commits. Review it again before fixing."));
         }
         let issue = answer.issues.get(finding).ok_or_else(|| err(404, "Finding not found."))?;
-        if s.sent_fixes.get(&index).is_some_and(|set| set.contains(&finding)) {
-            return Err(err(409, "A fix for this finding was already sent."));
-        }
         let extra_issue = s.review_extras.get(&index).and_then(|e| e.issues.get(finding));
         crate::core::pr_helper::pr_fix_text(issue, extra_issue)
     };
@@ -4288,7 +4282,7 @@ fn pr_fix_finding(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, tok
     if !pr_is_this_branch(remote, &cwd, &pull) {
         return Err(err(409, "Open this pull request's branch thread to fix it."));
     }
-    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Send)?;
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
     let session_cb = session.clone();
     let core_cb = core.clone();
     core.fix_pull_finding(id, &cwd, &pull.pr, &fix_text, move || {
@@ -8716,7 +8710,7 @@ mod tests {
         let approve = remote.add_device(&r.core, Level::Approve).0;
 
         assert_eq!(devices::needs("POST", &["api", "threads", "t1", "pr", "dismiss"]), Level::Send);
-        assert_eq!(devices::needs("POST", &["api", "threads", "t1", "pr", "fix-finding"]), Level::Send);
+        assert_eq!(devices::needs("POST", &["api", "threads", "t1", "pr", "fix-finding"]), Level::Approve);
 
         let dismiss_path = format!("/api/threads/{}/pr/dismiss", r.id);
         let fix_path = format!("/api/threads/{}/pr/fix-finding", r.id);
@@ -8728,9 +8722,11 @@ mod tests {
         let (code, body) = r.request("POST", &dismiss_path, &look, &valid_body);
         assert_eq!(code, 403, "{body}");
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["needs"], json!("send"));
-        let (code, body) = r.request("POST", &fix_path, &look, &valid_body);
-        assert_eq!(code, 403, "{body}");
-        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["needs"], json!("send"));
+        for level in [&look, &send] {
+            let (code, body) = r.request("POST", &fix_path, level, &valid_body);
+            assert_eq!(code, 403, "{body}");
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["needs"], json!("approve"));
+        }
 
         let (code, detail_raw) = r.request("GET", &format!("/api/threads/{}/pr/detail?number=42", r.id), &look, "");
         assert_eq!(code, 200, "{detail_raw}");
@@ -8749,7 +8745,7 @@ mod tests {
         assert_eq!(rev["issues"][0]["codeLine"], json!("two-changed"));
         assert_eq!(rev["issues"][1]["suggestion"], Value::Null);
         assert_eq!(rev["dismissed"], json!([]));
-        assert_eq!(rev["sentFixes"], json!([1]));
+        assert_eq!(rev["sentFixes"], json!([]), "a fix that is no longer running offers Fix again");
         let legacy = &detail["session"]["answers"][2];
         assert_eq!(legacy["summary"], json!(""));
         assert_eq!(legacy["files"][0]["path"], json!("app.txt"));
@@ -8761,9 +8757,9 @@ mod tests {
         assert_eq!(r.request("POST", &dismiss_path, &send, &json!({"number": 42, "index": 0, "finding": 0}).to_string()).0, 400);
         assert_eq!(r.request("POST", &dismiss_path, &send, &json!({"number": 42, "index": 9, "finding": 0}).to_string()).0, 404);
         assert_eq!(r.request("POST", &dismiss_path, &send, &json!({"number": 42, "index": 1, "finding": 9}).to_string()).0, 404);
-        assert_eq!(r.request("POST", &fix_path, &send, &json!({"number": 42, "index": 0, "finding": 0}).to_string()).0, 400);
-        assert_eq!(r.request("POST", &fix_path, &send, &json!({"number": 42, "index": 9, "finding": 0}).to_string()).0, 404);
-        assert_eq!(r.request("POST", &fix_path, &send, &json!({"number": 42, "index": 1, "finding": 9}).to_string()).0, 404);
+        assert_eq!(r.request("POST", &fix_path, &approve, &json!({"number": 42, "index": 0, "finding": 0}).to_string()).0, 400);
+        assert_eq!(r.request("POST", &fix_path, &approve, &json!({"number": 42, "index": 9, "finding": 0}).to_string()).0, 404);
+        assert_eq!(r.request("POST", &fix_path, &approve, &json!({"number": 42, "index": 1, "finding": 9}).to_string()).0, 404);
 
         let (code, ok) = r.request("POST", &dismiss_path, &send, &valid_body);
         assert_eq!(code, 200, "{ok}");
@@ -8780,26 +8776,30 @@ mod tests {
         assert_eq!(prev["comments"][0]["include"], json!(false));
         assert_eq!(prev["comments"][1]["include"], json!(true));
 
-        assert_eq!(r.request("POST", &fix_path, &send, &json!({"number": 42, "index": 1, "finding": 1}).to_string()).0, 409);
+        let mut closed = info.clone();
+        closed.pr.state = "CLOSED".into();
+        *remote.pull_view_mock.lock().unwrap() = Some(Arc::new(move |_, _| Ok(closed.clone())));
+        assert_eq!(r.request("POST", &fix_path, &approve, &valid_body).0, 409);
+        let open = info.clone();
+        *remote.pull_view_mock.lock().unwrap() = Some(Arc::new(move |_, _| Ok(open.clone())));
 
         git_in(&repo, &["checkout", "main"]);
-        assert_eq!(r.request("POST", &fix_path, &send, &valid_body).0, 409);
+        assert_eq!(r.request("POST", &fix_path, &approve, &valid_body).0, 409);
         git_in(&repo, &["checkout", "fix"]);
 
         r.core.edit(&r.id, |t| t.provider = Provider::Agy);
-        assert_eq!(r.request("POST", &fix_path, &send, &valid_body).0, 409);
+        assert_eq!(r.request("POST", &fix_path, &approve, &valid_body).0, 409);
         r.core.edit(&r.id, |t| t.provider = Provider::Claude);
 
         r.core.edit(&r.id, |t| t.walled = true);
         assert_eq!(r.request("POST", &dismiss_path, &send, &valid_body).0, 403);
-        assert_eq!(r.request("POST", &fix_path, &send, &valid_body).0, 403);
+        assert_eq!(r.request("POST", &fix_path, &approve, &valid_body).0, 403);
 
         r.core.edit(&r.id, |t| {
             t.walled = false;
             t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None });
         });
-        assert_eq!(r.request("POST", &dismiss_path, &send, &valid_body).0, 403);
-        assert_eq!(r.request("POST", &fix_path, &send, &valid_body).0, 403);
+        assert_eq!(r.request("POST", &dismiss_path, &send, &valid_body).0, 200, "a finished fix leaves findings usable");
     }
 
     #[test]
