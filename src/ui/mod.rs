@@ -946,7 +946,7 @@ impl App {
         if self.keys.consume(ctx, Action::Sidebar) {
             self.sidebar_hidden = !self.sidebar_hidden;
         }
-        if !self.show_settings && !self.page_open() && self.remote_open() && self.keys.consume(ctx, Action::Find) {
+        if !self.show_settings && !self.page_open() && matches!(self.remote_ui.selected, Some(remote_view::RemoteTarget::Thread { .. })) && self.keys.consume(ctx, Action::Find) {
             self.remote_ui.find.get_or_insert_with(Default::default).focused = false;
         }
         if !self.show_settings && !self.page_open() && self.thread.is_some() && self.keys.consume(ctx, Action::Find) {

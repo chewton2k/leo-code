@@ -169,7 +169,7 @@ fn interpret_desktop_reply(
             let tid = parsed["thread"]
                 .as_str()
                 .map(str::trim)
-                .filter(|s| valid_seg(s))
+                .filter(|s| valid_seg(s) && !echoes(s, mac_key))
                 .map(str::to_string);
             return Ok(tid);
         }
@@ -1430,13 +1430,14 @@ impl Remote {
                         if !paired {
                         } else if status == 401 {
                             envs.revoke(&mac.id);
-                        } else if status == 200 || status == 202 {
+                        } else if (status == 200 || status == 202) && outcome.is_ok() {
                             envs.statuses.insert(mac.id.clone(), MacState::Online);
                             envs.caches.entry(mac.id.clone()).or_default().latency_ms = Some(latency);
                             if let Some(m) = envs.list.iter_mut().find(|m| m.id == mac.id) {
                                 m.seen = now;
                             }
                         } else if status == 403 {
+                            envs.checked = None;
                             recheck = true;
                         }
                         outcome
@@ -2178,5 +2179,9 @@ pub(super) mod tests {
 
         let err = interpret_desktop_reply("Mac Studio", "secret-key-0123456789abcdef", &DesktopActionKind::Stop, 500, "leaked secret-key-0123456789abcdef").unwrap_err();
         assert_eq!(err.status, 502);
+
+        let new_thread = DesktopActionKind::NewThread { project_id: "p1".into() };
+        let part = interpret_desktop_reply("Mac Studio", "secret-key-0123456789abcdef", &new_thread, 200, r#"{"thread":"0123456789abcdef"}"#);
+        assert_eq!(part.unwrap(), None);
     }
 }

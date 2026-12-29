@@ -899,8 +899,20 @@ impl App {
         }
     }
 
+    fn poll_after_action(&mut self, mac_id: &str, thread_id: &str) {
+        let core = self.core.clone();
+        let Some(remote) = core.remote.get() else { return };
+        if self.remote_ui.selected_thread() == Some((mac_id, thread_id)) {
+            self.remote_ui.last_transcript_poll = Some((mac_id.into(), thread_id.into(), Instant::now()));
+        }
+        remote.desktop_poll_transcript(&core, mac_id, thread_id, true);
+    }
+
     fn apply_remote_action_result(&mut self, res: DesktopActionResult) {
         let core = self.core.clone();
+        if core.remote.get().is_some_and(|r| !r.linked_macs().iter().any(|(m, _)| m.id == res.mac_id)) {
+            return;
+        }
         match res.kind {
             DesktopActionKind::SendMessage => {
                 let Some(tid) = res.thread_id else { return };
@@ -915,10 +927,7 @@ impl App {
                             entry.last_steer = false;
                         }
                         entry.error = None;
-                        if let Some(remote) = core.remote.get() {
-                            self.remote_ui.last_transcript_poll = Some((res.mac_id.clone(), tid.clone(), Instant::now()));
-                            remote.desktop_poll_transcript(&core, &res.mac_id, &tid, true);
-                        }
+                        self.poll_after_action(&res.mac_id, &tid);
                     }
                     Err(err) => {
                         entry.error = Some(err.message);
@@ -932,10 +941,7 @@ impl App {
                 match res.outcome {
                     Ok(_) => {
                         entry.error = None;
-                        if let Some(remote) = core.remote.get() {
-                            self.remote_ui.last_transcript_poll = Some((res.mac_id.clone(), tid.clone(), Instant::now()));
-                            remote.desktop_poll_transcript(&core, &res.mac_id, &tid, true);
-                        }
+                        self.poll_after_action(&res.mac_id, &tid);
                     }
                     Err(err) => {
                         entry.error = Some(err.message);
@@ -958,10 +964,7 @@ impl App {
                             a.sending = false;
                             a.error = None;
                         }
-                        if let Some(remote) = core.remote.get() {
-                            self.remote_ui.last_transcript_poll = Some((res.mac_id.clone(), tid.clone(), Instant::now()));
-                            remote.desktop_poll_transcript(&core, &res.mac_id, &tid, true);
-                        }
+                        self.poll_after_action(&res.mac_id, &tid);
                     }
                     Err(err) => {
                         let refresh = matches!(err.status, 404 | 409);
@@ -976,9 +979,8 @@ impl App {
                             a.decided = None;
                             a.error = Some(err.message);
                         }
-                        if refresh && let Some(remote) = core.remote.get() {
-                            self.remote_ui.last_transcript_poll = Some((res.mac_id.clone(), tid.clone(), Instant::now()));
-                            remote.desktop_poll_transcript(&core, &res.mac_id, &tid, true);
+                        if refresh {
+                            self.poll_after_action(&res.mac_id, &tid);
                         }
                     }
                 }
@@ -3256,5 +3258,17 @@ mod tests {
         app.remote_ui.approvals.insert((appr_id.clone(), "t1".into(), "req-1".into()), RemoteApprovalState { sending: false, error: None, decided: Some(true) });
         app.submit_remote_approval(&appr_id, "t1", "req-1", false);
         assert_eq!(app.remote_ui.in_flight.len(), 1);
+
+        let core = app.core.clone();
+        core.remote.get().unwrap().remove_linked_mac(&core, &appr_id).unwrap();
+        app.on_remote_mac_removed(&appr_id);
+        app.apply_remote_action_result(DesktopActionResult {
+            mac_id: appr_id.clone(),
+            thread_id: Some("t1".into()),
+            msg_id: None,
+            kind: DesktopActionKind::Stop,
+            outcome: Ok(None),
+        });
+        assert!(app.remote_ui.stops.is_empty());
     }
 }

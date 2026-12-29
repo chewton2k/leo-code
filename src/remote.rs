@@ -205,6 +205,13 @@ impl Remote {
         key.is_some_and(|key| !self.first_time(format!("{scope} {key}")))
     }
 
+    fn forget(&self, scope: &str, body: &Value) {
+        if let Some(key) = body["id"].as_str() {
+            let sent = format!("{scope} {key}");
+            self.sent.lock().unwrap().retain(|k| *k != sent);
+        }
+    }
+
     fn set_reach(&self, reach: Reach) -> bool {
         let mut current = self.reach.lock().unwrap();
         let changed = *current != reach;
@@ -3172,7 +3179,10 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             }
             mark_uploads_sent(remote, body);
             if steer && images.is_empty() && !(busy && !provider.supports_steer()) {
-                core.steer(id, &text).map_err(|_| 409u16)?;
+                core.steer(id, &text).map_err(|_| {
+                    remote.forget(id, body);
+                    409u16
+                })?;
             } else {
                 core.send_with(id, &text, images);
             }
