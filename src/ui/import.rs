@@ -17,15 +17,14 @@ enum Step {
     Start,
     Name,
     Address,
-    GitHub,
     Chats,
     Folder(Then),
 }
 
 #[derive(Clone)]
 enum Choice {
-    Go(Step),
     Paste(Source, String),
+    PastePath(PathBuf),
     Project(String),
     Enter(String),
     Chat(usize),
@@ -37,6 +36,10 @@ pub(super) struct Import {
     sel: usize,
     error: Option<String>,
     listing: Option<(PathBuf, Job<Listed>)>,
+    path_check: Option<(PathBuf, Job<bool>)>,
+    branches: Option<Job<HashMap<String, Option<String>>>>,
+    branch_map: HashMap<String, Option<String>>,
+    branches_loaded: bool,
     cursor_to_end: bool,
     chats: Chats,
 }
@@ -131,22 +134,64 @@ impl Cloning {
 type Listed = Result<Vec<String>, String>;
 
 const FIELD: &str = "import-query";
-const SOURCES: [(&str, &str, &str); 5] = [
-    (icon::TERMINAL_WINDOW, "Terminal chats", "Claude Code and Codex, from this Mac"),
-    (icon::GIT_BRANCH, "New project", "Start a new Git repository from a name"),
-    (icon::FOLDER_PLUS, "Local folder", "Browse a folder on disk"),
-    (icon::LINK, "Git URL", "Clone from a remote address"),
-    (icon::GITHUB_LOGO, "GitHub repository", "Clone owner/name"),
-];
 const SHORTCUT_KEYS: [Key; 5] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
+
+fn way_in_buttons() -> [(&'static str, &'static str, &'static str, &'static str, Step); 4] {
+    [
+        (icon::FOLDER_SIMPLE, "Folder", "Open a local folder", "import-folder", Step::Folder(Then::Add)),
+        (icon::FOLDER_PLUS, "New", "Create a new project", "import-new", Step::Name),
+        (icon::GITHUB_LOGO, "Clone", "Clone a Git repository", "import-clone", Step::Address),
+        (icon::TERMINAL_WINDOW, "Terminal chats", "Import terminal chats", "import-chats", Step::Chats),
+    ]
+}
 
 impl Import {
     pub(super) fn new() -> Self {
-        Self { step: Step::Start, query: String::new(), sel: 0, error: None, listing: None, cursor_to_end: false, chats: Chats::default() }
+        Self {
+            step: Step::Start,
+            query: String::new(),
+            sel: 0,
+            error: None,
+            listing: None,
+            path_check: None,
+            branches: None,
+            branch_map: HashMap::new(),
+            branches_loaded: false,
+            cursor_to_end: false,
+            chats: Chats::default(),
+        }
     }
 
     fn show(&mut self, step: Step, query: String) {
         (self.step, self.query, self.sel, self.error, self.cursor_to_end) = (step, query, 0, None, true);
+    }
+
+    fn check_path(&mut self, ctx: &egui::Context, path: &Path) -> Option<bool> {
+        if self.path_check.as_ref().is_none_or(|(at, _)| at != path) {
+            let target = path.to_path_buf();
+            self.path_check = Some((path.to_path_buf(), spawn_job(ctx, move || target.is_dir())));
+        }
+        let (_, job) = self.path_check.as_ref()?;
+        let done = job.lock().unwrap_or_else(|e| e.into_inner());
+        *done
+    }
+
+    fn poll_branches(&mut self, ctx: &egui::Context, projects: &[(Project, i64)]) {
+        let found = self.branches.as_ref().and_then(|job| job.lock().unwrap_or_else(|e| e.into_inner()).take());
+        if let Some(found) = found {
+            self.branch_map = found;
+            self.branches = None;
+            self.branches_loaded = true;
+        }
+        if !self.branches_loaded && self.branches.is_none() && !projects.is_empty() {
+            let paths: Vec<String> = projects.iter().map(|(p, _)| p.path.clone()).collect();
+            self.branches = Some(spawn_job(ctx, move || {
+                paths.into_iter().map(|path| {
+                    let branch = git::current_branch(&path);
+                    (path, branch)
+                }).collect()
+            }));
+        }
     }
 
     fn folders(&mut self, ctx: &egui::Context, home: &str) -> Option<Result<Vec<String>, String>> {
@@ -194,6 +239,47 @@ fn expand(path: &str, home: &str) -> PathBuf {
         Some(rest) if !home.is_empty() => PathBuf::from(format!("{}{rest}", home.trim_end_matches('/'))),
         _ => PathBuf::from(path),
     }
+}
+
+fn pasted_path(input: &str, home: &str) -> Option<PathBuf> {
+    let text = input.trim();
+    let text = text
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| text.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(text)
+        .trim();
+    if text != "~" && !text.starts_with("~/") && !text.starts_with('/') {
+        return None;
+    }
+    let path = expand(text, home);
+    path.is_absolute().then_some(path)
+}
+
+fn clone_source(input: &str) -> Result<(Source, String), String> {
+    match git::pasted_source(input) {
+        Some(result) => result,
+        None => git::github_source(input).map_err(|_| "Enter owner/name, an https:// or ssh:// address, or user@host:path".into()),
+    }
+}
+
+fn recent_projects(projects: &[Project], threads: &[Thread]) -> Vec<(Project, i64)> {
+    let mut active: HashMap<&str, i64> = HashMap::new();
+    for t in threads {
+        if !t.archived && !t.is_side_chat() && t.last_active > 0 {
+            let entry = active.entry(t.project.as_str()).or_default();
+            if t.last_active > *entry {
+                *entry = t.last_active;
+            }
+        }
+    }
+    let mut rows: Vec<(usize, Project, i64)> = projects
+        .iter()
+        .enumerate()
+        .map(|(i, pr)| (i, pr.clone(), active.get(pr.id.as_str()).copied().unwrap_or(0)))
+        .collect();
+    rows.sort_by_key(|(i, pr, at)| (pr.archived, std::cmp::Reverse(*at), *i));
+    rows.into_iter().map(|(_, pr, at)| (pr, at)).collect()
 }
 
 fn already_there(folder: &Path, name: &str) -> Option<String> {
@@ -498,28 +584,45 @@ impl App {
     pub(super) fn import_ui(&mut self, ctx: &egui::Context) {
         let Some(mut import) = self.import.take() else { return };
         let home = std::env::var("HOME").unwrap_or_default();
-        let (projects, current): (Vec<Project>, Option<String>) = {
+        let now = crate::core::unix_now();
+        let (recent, current): (Vec<(Project, i64)>, Option<String>) = {
             let st = self.core.lock();
-            let mut stored = st.projects.clone();
-            stored.sort_by_key(|p| p.archived);
-            (stored, self.project.clone())
+            (recent_projects(&st.projects, &st.threads), self.project.clone())
         };
+        let projects: Vec<Project> = recent.iter().map(|(pr, _)| pr.clone()).collect();
         let needle = import.query.trim().to_lowercase();
         let mut choices: Vec<Choice> = Vec::new();
-        let mut hint = "Search projects or paste a Git URL";
+        let mut hint = "Search, or paste a path or Git URL";
         let mut note: Option<String> = None;
         let mut enter_step: Option<Step> = None;
         let mut action = "";
+        let mut go_step: Option<Step> = None;
         match &import.step {
             Step::Start => {
-                let steps = [Step::Chats, Step::Name, Step::Folder(Then::Add), Step::Address, Step::GitHub];
+                import.poll_branches(ctx, &recent);
                 match git::pasted_source(&import.query) {
                     Some(Ok((source, name))) => choices.push(Choice::Paste(source, name)),
                     Some(Err(e)) => note = Some(e),
-                    None => {}
+                    None => {
+                        if let Some(path) = pasted_path(&import.query, &home) {
+                            match import.check_path(ctx, &path) {
+                                Some(true) => choices.push(Choice::PastePath(path)),
+                                Some(false) => note = Some("That folder does not exist".into()),
+                                None => note = Some("Checking folder…".into()),
+                            }
+                        }
+                    }
                 }
-                choices.extend(SOURCES.iter().zip(steps).filter(|((_, name, _), _)| name.to_lowercase().contains(&needle)).map(|(_, step)| Choice::Go(step)));
-                choices.extend(projects.iter().filter(|p| p.name.to_lowercase().contains(&needle)).map(|p| Choice::Project(p.id.clone())));
+                choices.extend(
+                    recent
+                        .iter()
+                        .filter(|(p, _)| {
+                            needle.is_empty()
+                                || p.name.to_lowercase().contains(&needle)
+                                || tilde(&p.path, &home).to_lowercase().contains(&needle)
+                        })
+                        .map(|(p, _)| Choice::Project(p.id.clone())),
+                );
             }
             Step::Name => {
                 hint = "Project name";
@@ -529,11 +632,9 @@ impl App {
                     Err(_) => note = Some("Choose a folder next".into()),
                 }
             }
-            Step::Address | Step::GitHub => {
-                let github = import.step == Step::GitHub;
-                hint = if github { "owner/name" } else { "https://… or git@host:path" };
-                let parsed = if github { git::github_source(&import.query) } else { git::url_source(&import.query) };
-                match parsed {
+            Step::Address => {
+                hint = "owner/name, https://… or git@host:path";
+                match clone_source(&import.query) {
                     Ok((source, name)) => enter_step = Some(Step::Folder(Then::Clone(source, name))),
                     Err(e) if !needle.is_empty() => note = Some(e),
                     Err(_) => note = Some("Choose a clone location next".into()),
@@ -603,7 +704,7 @@ impl App {
         let mut picked = None;
         let mut leave = false;
         let mut browse = false;
-        let width = (ctx.content_rect().width() - 80.0).clamp(280.0, 600.0);
+        let width = (ctx.content_rect().width() - 80.0).clamp(280.0, 500.0);
         let height = (ctx.content_rect().height() - 320.0).clamp(120.0, 400.0);
         let frame = Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).corner_radius(16).shadow(pop());
         let id = egui::Id::new("import-project");
@@ -639,6 +740,18 @@ impl App {
             let line = ui.cursor();
             ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
             if import.step == Step::Start {
+                Frame::new().inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 2 }).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                        for (glyph, label, accessible, hot_key, step) in way_in_buttons() {
+                            let resp = icon_pill_button(ui, glyph, label, accessible);
+                            self.hot.insert(hot_key, resp.rect);
+                            if resp.clicked() {
+                                go_step = Some(step);
+                            }
+                        }
+                    });
+                });
                 self.cloning_status(ui);
             }
             let message = import.error.clone().map(|e| (e, p().bad))
@@ -650,7 +763,7 @@ impl App {
                 });
             }
             Frame::new().inner_margin(8).show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt(("import-rows", std::mem::discriminant(&import.step))).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(("import-rows", std::mem::discriminant(&import.step))).max_height(height).min_scrolled_height(height).auto_shrink([false, true]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     if import.step == Step::Chats {
                         picked = self.chat_rows(ui, &mut import, &choices, &projects, down || up);
@@ -659,8 +772,8 @@ impl App {
                     let mut heading = "";
                     for (i, choice) in choices.iter().enumerate() {
                         let title = match choice {
-                            Choice::Go(_) | Choice::Paste(..) => "",
-                            Choice::Project(_) => "Projects",
+                            Choice::Paste(..) | Choice::PastePath(_) => "",
+                            Choice::Project(_) => "Recent",
                             Choice::Enter(_) => "Folders",
                             Choice::Chat(_) => continue,
                         };
@@ -669,41 +782,54 @@ impl App {
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 ui.add_space(8.0);
-                                ui.label(RichText::new(title).size(12.0).color(p().faint));
+                                ui.label(RichText::new(title).font(medium(11.5)).color(p().faint));
                             });
                             ui.add_space(4.0);
                         }
                         let selected = i == import.sel;
                         let response = match choice {
-                            Choice::Go(step) => {
-                                let at = [Step::Chats, Step::Name, Step::Folder(Then::Add), Step::Address, Step::GitHub].iter().position(|s| s == step).unwrap_or(0);
-                                let (glyph, name, about) = SOURCES[at];
-                                let response = row_of(ui, 34.0, name, selected, 0.0, |ui| {
-                                    ui.add_sized([20.0, 18.0], egui::Label::new(ico(glyph).color(p().muted)));
-                                    ui.add(egui::Label::new(RichText::new(name).color(p().text)).truncate());
-                                    if ui.available_width() > 150.0 {
-                                        ui.add(egui::Label::new(RichText::new(about).size(12.0).color(p().muted)).truncate());
-                                    }
-                                });
-                                self.hot.insert(["import-chats", "import-new", "import-folder", "import-url", "import-github"][at], response.rect);
-                                response.on_hover_text(about)
-                            }
                             Choice::Project(id) => {
-                                let Some(project) = projects.iter().find(|p| p.id == *id) else { continue };
-                                let here = if current.as_ref() == Some(id) { "Current · " } else if project.archived { "Closed · " } else { "" };
-                                let path = format!("{here}{}", tilde(&project.path, &home));
-                                row_of(ui, 36.0, &project.name, selected, 0.0, |ui| {
-                                    self.project_icon(ui, project, 18.0);
-                                    let mut line = egui::text::LayoutJob::default();
-                                    line.append(&project.name, 0.0, egui::TextFormat::simple(medium(13.0), p().text));
-                                    line.append(&path, 10.0, egui::TextFormat::simple(medium(12.0), p().muted));
-                                    ui.add(egui::Label::new(line).truncate());
-                                }).on_hover_text(path)
+                                let Some((project, last_active)) = recent.iter().find(|(p, _)| p.id == *id) else { continue };
+                                let short = tilde(&project.path, &home);
+                                let detail = match import.branch_map.get(&project.path).and_then(|b| b.as_deref()) {
+                                    Some(branch) => format!("{short} · {branch}"),
+                                    None => short.clone(),
+                                };
+                                let age = compact_age(now, *last_active);
+                                let is_current = current.as_ref() == Some(id);
+                                row_of(ui, 44.0, &project.name, selected, 0.0, |ui| {
+                                    self.project_icon(ui, project, 24.0);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if is_current {
+                                            chip(ui, "current", p().muted, p().raised);
+                                        } else if project.archived {
+                                            chip(ui, "closed", p().faint, p().tint);
+                                        } else if !age.is_empty() {
+                                            ui.label(RichText::new(age).size(12.0).color(p().faint));
+                                        }
+                                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.add_space(5.0);
+                                            ui.add(egui::Label::new(RichText::new(&project.name).color(p().text)).truncate());
+                                            ui.add(egui::Label::new(RichText::new(&detail).size(12.0).color(p().faint)).truncate());
+                                        });
+                                    });
+                                }).on_hover_text(detail)
                             }
                             Choice::Paste(_, name) => {
                                 let label = format!("Clone {name}");
-                                let response = row_of(ui, 34.0, &label, selected, 0.0, |ui| {
+                                let response = row_of(ui, 36.0, &label, selected, 0.0, |ui| {
                                     ui.add_sized([20.0, 18.0], egui::Label::new(ico(icon::LINK).color(p().muted)));
+                                    ui.add(egui::Label::new(RichText::new(&label).color(p().text)).truncate());
+                                });
+                                self.hot.insert("import-paste", response.rect);
+                                response
+                            }
+                            Choice::PastePath(path) => {
+                                let short = tilde(&path.to_string_lossy(), &home);
+                                let label = format!("Open {short}");
+                                let response = row_of(ui, 36.0, &label, selected, 0.0, |ui| {
+                                    ui.add_sized([20.0, 18.0], egui::Label::new(ico(icon::FOLDER_SIMPLE).color(p().muted)));
                                     ui.add(egui::Label::new(RichText::new(&label).color(p().text)).truncate());
                                 });
                                 self.hot.insert("import-paste", response.rect);
@@ -815,16 +941,15 @@ impl App {
                 Ok(()) => return,
                 Err(e) => import.error = Some(e),
             }
+        } else if let Some(step) = go_step {
+            let query = if matches!(step, Step::Folder(_)) { self.start_folder(&home) } else { String::new() };
+            if step == Step::Chats {
+                let data = self.core.store.dir().to_path_buf();
+                import.chats = Chats { looking: Some(spawn_job(ctx, move || find_chats(data))), ..Default::default() };
+            }
+            import.show(step, query);
         } else if let Some(choice) = picked.and_then(|i| choices.get(i).cloned()) {
             match choice {
-                Choice::Go(step) => {
-                    let query = if matches!(step, Step::Folder(_)) { self.start_folder(&home) } else { String::new() };
-                    if step == Step::Chats {
-                        let data = self.core.store.dir().to_path_buf();
-                        import.chats = Chats { looking: Some(spawn_job(ctx, move || find_chats(data))), ..Default::default() };
-                    }
-                    import.show(step, query);
-                }
                 Choice::Project(id) => {
                     self.core.set_project_archived(&id, false);
                     self.select_project(id);
@@ -833,6 +958,10 @@ impl App {
                 Choice::Paste(source, name) => {
                     let query = self.start_folder(&home);
                     import.show(Step::Folder(Then::Clone(source, name)), query);
+                }
+                Choice::PastePath(path) => {
+                    self.add_project(&path);
+                    return;
                 }
                 Choice::Enter(name) => {
                     let query = format!("{}{name}/", split_path(&import.query).0);
@@ -1005,5 +1134,86 @@ mod tests {
         app.core.set_project_archived(&project, true);
         app.add_chats(read());
         assert!(app.core.lock().projects[0].archived);
+    }
+
+    #[test]
+    fn pasted_path_recognizes_local_and_home_paths() {
+        assert_eq!(pasted_path("~/code/demo", "/Users/bob"), Some(PathBuf::from("/Users/bob/code/demo")));
+        assert_eq!(pasted_path("\"~/code/demo\"", "/Users/bob"), Some(PathBuf::from("/Users/bob/code/demo")));
+        assert_eq!(pasted_path("'/tmp/proj'", "/Users/bob"), Some(PathBuf::from("/tmp/proj")));
+        assert_eq!(pasted_path("~", "/Users/bob"), Some(PathBuf::from("/Users/bob")));
+        assert_eq!(pasted_path("~", ""), None);
+        assert_eq!(pasted_path("demo", "/Users/bob"), None);
+        assert_eq!(pasted_path("owner/repo", "/Users/bob"), None);
+    }
+
+    #[test]
+    fn clone_source_accepts_urls_and_github_shorthand() {
+        assert_eq!(clone_source("owner/repo"), Ok((Source::GitHub("owner/repo".into()), "repo".into())));
+        assert_eq!(clone_source("https://github.com/owner/repo"), Ok((Source::GitHub("owner/repo".into()), "repo".into())));
+        assert_eq!(clone_source("git@github.com:owner/repo.git"), Ok((Source::Url("git@github.com:owner/repo.git".into()), "repo".into())));
+        assert_eq!(clone_source("git clone https://example.com/a/b.git"), Ok((Source::Url("https://example.com/a/b.git".into()), "b".into())));
+        assert!(clone_source("not valid").is_err());
+    }
+
+    #[test]
+    fn recent_projects_orders_active_by_last_thread_activity() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.join("data"));
+        let core = Core::new(store, || {});
+        let a = core.open_project("/tmp/leo-recent-a");
+        let b = core.open_project("/tmp/leo-recent-b");
+        let c = core.open_project("/tmp/leo-recent-c");
+        let d = core.open_project("/tmp/leo-recent-d");
+        core.set_project_archived(&b, true);
+        let t1 = core.new_thread(&a, Provider::Claude, "default", None);
+        let t2 = core.new_thread(&c, Provider::Claude, "default", None);
+        let t3 = core.new_thread(&d, Provider::Claude, "default", None);
+        let t4 = core.new_thread(&d, Provider::Claude, "default", None);
+        core.edit(&t1, |t| t.last_active = 100);
+        core.edit(&t2, |t| t.last_active = 500);
+        core.edit(&t3, |t| { t.last_active = 900; t.archived = true; });
+        core.edit(&t4, |t| { t.last_active = 800; t.side_of = Some(t1.clone()); });
+        let st = core.lock();
+        let ordered = recent_projects(&st.projects, &st.threads);
+        assert_eq!(ordered.iter().map(|(p, at)| (p.id.as_str(), *at)).collect::<Vec<_>>(), [
+            (c.as_str(), 500),
+            (a.as_str(), 100),
+            (d.as_str(), 0),
+            (b.as_str(), 0),
+        ]);
+    }
+
+    #[test]
+    fn import_ui_shows_four_ways_in_and_recognizes_pasted_path() {
+        let dir = crate::core::tests::TestDir::new();
+        let target = dir.0.join("demo");
+        std::fs::create_dir_all(&target).unwrap();
+        let mut app = app(&dir);
+        app.open_project();
+        if let Some(import) = &mut app.import {
+            import.branches_loaded = true;
+            import.query = target.to_string_lossy().into_owned();
+            import.path_check = Some((target.clone(), Arc::new(Mutex::new(Some(true)))));
+        }
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(940.0, 640.0));
+        let run = |app: &mut App, events| {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |_ui| {
+                app.import_ui(&ctx);
+            })
+        };
+        run(&mut app, vec![]);
+        for key in ["import-folder", "import-new", "import-clone", "import-chats", "import-paste"] {
+            assert!(screen.contains_rect(app.hot[key]), "missing or clipped {key}");
+        }
+        let paste = app.hot["import-paste"].center();
+        let ev = |pressed| egui::Event::PointerButton { pos: paste, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        run(&mut app, vec![egui::Event::PointerMoved(paste)]);
+        run(&mut app, vec![ev(true)]);
+        run(&mut app, vec![ev(false)]);
+        assert!(app.import.is_none());
+        assert_eq!(app.core.lock().projects.len(), 1);
     }
 }

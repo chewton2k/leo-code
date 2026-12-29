@@ -2993,6 +2993,9 @@ impl App {
             }
             self.show_terminal = false;
             self.focus_composer = true;
+            if std::mem::take(&mut self.recheck_on_terminal_exit) {
+                self.recheck_providers_due = true;
+            }
         }
         close
     }

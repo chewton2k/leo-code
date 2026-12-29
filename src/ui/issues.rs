@@ -45,7 +45,7 @@ impl App {
         }
     }
 
-    fn open_issues(&mut self, ctx: &egui::Context, project: String, dir: String) {
+    pub(super) fn open_issues(&mut self, ctx: &egui::Context, project: String, dir: String) {
         let cwd = dir.clone();
         let job = Some(spawn_job(ctx, move || github::list(&cwd)));
         self.issues = Some(Issues { project, dir, query: String::new(), sel: 0, job, list: None, picking: None, failed: None });

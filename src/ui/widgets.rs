@@ -348,6 +348,27 @@ pub(crate) fn tilde(path: &str, home: &str) -> String {
         .map_or_else(|| path.to_owned(), |rest| format!("~{rest}"))
 }
 
+pub(super) fn compact_age(now: i64, then: i64) -> String {
+    if then <= 0 {
+        return String::new();
+    }
+    let seconds = (now - then).max(0);
+    match seconds {
+        0..60 => "now".into(),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86_400 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86_400),
+    }
+}
+
+pub(super) fn chip(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), medium(11.5), fg);
+    let (rect, response) = ui.allocate_exact_size(galley.size() + egui::vec2(14.0, 6.0), Sense::hover());
+    ui.painter().rect_filled(rect, 6, bg);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, fg);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+}
+
 /// Local clock time of a unix timestamp, e.g. "3:10 pm", with a weekday when it is over 18 hours away.
 pub(super) fn clock(secs: i64) -> String {
     let (t, mut tm) = (secs as libc::time_t, unsafe { std::mem::zeroed::<libc::tm>() });
@@ -788,6 +809,30 @@ pub(super) fn primary_button(text: &str) -> egui::Button<'static> {
         .min_size(egui::vec2(0.0, 28.0))
 }
 
+pub(super) fn secondary_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.to_string()).color(p().text))
+        .fill(p().tint)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(8))
+        .min_size(egui::vec2(0.0, 28.0))
+}
+
+pub(super) fn icon_pill_button(ui: &mut Ui, glyph: &str, label: &str, accessible: &str) -> egui::Response {
+    let icon_atom = egui::Atom::from(ico(glyph).color(p().muted));
+    let text_atom = egui::Atom::from(RichText::new(label).color(p().text));
+    let layout = egui::Button::new((icon_atom, text_atom))
+        .fill(p().tint)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(8))
+        .min_size(egui::vec2(0.0, 30.0))
+        .atom_ui(ui);
+    layout.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, layout.response.enabled(), accessible));
+    if layout.response.has_focus() {
+        ui.painter().rect_stroke(layout.response.rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+    }
+    layout.response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, badge: impl Into<egui::WidgetText>, on: bool) -> egui::Response {
     toggle(ui, ico(glyph).color(p().muted).into(), text, badge.into(), on).response
 }
@@ -898,6 +943,17 @@ mod tests {
         assert_eq!(tilde("/Users/bob/src", "/Users/bob/"), "~/src");
         assert_eq!(tilde("/Users/bob2/src", "/Users/bob"), "/Users/bob2/src");
         assert_eq!(tilde("/Users/bob/src", ""), "/Users/bob/src");
+    }
+
+    #[test]
+    fn compact_age_formats_elapsed_units() {
+        let now = 1_000_000;
+        assert_eq!(compact_age(now, 0), "");
+        assert_eq!(compact_age(now, now), "now");
+        assert_eq!(compact_age(now, now + 50), "now");
+        assert_eq!(compact_age(now, now - 40 * 60), "40m");
+        assert_eq!(compact_age(now, now - 3 * 3600), "3h");
+        assert_eq!(compact_age(now, now - 2 * 86_400), "2d");
     }
 
     #[test]

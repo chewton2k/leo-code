@@ -211,16 +211,7 @@ impl App {
             return;
         }
         let Some(_) = &self.project else {
-            ui.centered_and_justified(|ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(ui.available_height() / 2.0 - 40.0);
-                    ui.label(RichText::new("Open a project folder to start").color(p().muted));
-                    ui.add_space(12.0);
-                    if ui.add(primary_button("Open project")).clicked() {
-                        self.open_project();
-                    }
-                });
-            });
+            self.first_run(ui);
             return;
         };
         if self.thread.is_some() {
@@ -294,13 +285,14 @@ impl App {
         let thread_id = thread.map(|t| t.id.as_str());
         let jump_id = jump_to_latest_id(thread_id);
         let jump = ui.data(|d| d.get_temp::<bool>(jump_id)).unwrap_or(false);
+        let mut start_action = None;
         let (scroll, resized) = transcript_area(ui, ("transcript", thread_id), |ui| {
             column_beside(ui, covered, |ui| {
                 ui.add_space(24.0);
                 match thread {
                     Some(t) if !t.loaded => loading_line(ui),
                     Some(t) if !t.items.is_empty() || t.busy() => self.transcript(ui, t),
-                    _ => self.empty_state(ui),
+                    _ => start_action = self.empty_state(ui),
                 }
                 ui.add_space(16.0);
                 if jump {
@@ -379,6 +371,16 @@ impl App {
         if self.focused.is_none() {
             self.focused = focused;
         }
+        match start_action {
+            Some(StartAction::Thread(project, id)) => self.open_thread(project, id),
+            Some(StartAction::Issues(project, dir)) => self.open_issues(ui.ctx(), project, dir),
+            Some(StartAction::Changes) => {
+                self.editor.tab = super::changes::RightTab::Changes;
+                self.set_panel(true);
+            }
+            Some(StartAction::Schedules) => self.open_schedules(),
+            None => {}
+        }
     }
 
     /// The ⇧⌘F bar under the header: the match count, and Enter or ↓ / ↑ to step. A step asks `transcript` to scroll there.
@@ -443,43 +445,217 @@ impl App {
         self.core.lock().thread(id)?.captain.clone()
     }
 
-    fn empty_state(&self, ui: &mut Ui) {
-        let home_line = (self.thread.is_none() && !self.composing).then(|| {
-            let st = self.core.lock();
-            let busy = st.threads.iter().filter(|t| !t.archived && !t.is_side_chat() && t.busy());
-            let (running, needs) = busy.fold((0, 0), |(r, n), t| (r + 1, n + usize::from(t.status == Status::WaitingApproval)));
-            home_summary(running, needs)
+    fn first_run(&mut self, ui: &mut Ui) {
+        let info = self.providers.as_ref().and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let steps = first_run_steps(info.as_ref());
+        let mut clicked = None;
+        egui::ScrollArea::vertical().id_salt("first-run").auto_shrink([false, true]).show(ui, |ui| {
+            let width = (ui.available_width() - 40.0).clamp(240.0, 430.0);
+            ui.add_space((ui.available_height() * 0.14).max(24.0));
+            ui.vertical_centered(|ui| {
+                sprites::sprite(ui, "leo", 48.0, sprites::Pose::Still);
+                ui.add_space(10.0);
+                ui.label(RichText::new("Welcome to Leo").font(medium(18.0)).color(p().text));
+                ui.add_space(16.0);
+                ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    for step in &steps {
+                        let resp_rect = Frame::new()
+                            .fill(p().raised)
+                            .stroke(Stroke::new(1.0, p().line))
+                            .corner_radius(12)
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    ui.allocate_ui_with_layout(egui::vec2(24.0, 24.0), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                                        if step.ready {
+                                            ui.label(ico(icon::CHECK).color(p().good));
+                                        } else {
+                                            chip(ui, step.number, p().faint, p().tint);
+                                        }
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let hot_rect = match &step.action {
+                                            StepAction::Ready => {
+                                                chip(ui, "ready", p().good, p().good.gamma_multiply(0.14));
+                                                None
+                                            }
+                                            StepAction::Checking => {
+                                                ui.label(RichText::new("Checking…").size(12.0).color(p().faint));
+                                                None
+                                            }
+                                            StepAction::Button { label, accessible, primary, effect } => {
+                                                let button = if *primary { primary_button(label) } else { secondary_button(label) };
+                                                let resp = ui.add(button);
+                                                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, accessible));
+                                                if resp.has_focus() {
+                                                    ui.painter().rect_stroke(resp.rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                                                }
+                                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                                if resp.clicked() {
+                                                    clicked = Some(*effect);
+                                                }
+                                                Some(resp.rect)
+                                            }
+                                        };
+                                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.add(egui::Label::new(RichText::new(step.title).font(medium(13.0)).color(p().text)).truncate());
+                                            ui.add(egui::Label::new(RichText::new(step.detail).size(12.0).color(p().muted)).wrap());
+                                        });
+                                        hot_rect
+                                    }).inner
+                                }).inner
+                            }).inner;
+                        if let Some(rect) = resp_rect {
+                            self.hot.insert(step.hot_key, rect);
+                        }
+                    }
+                });
+                ui.add_space(24.0);
+            });
         });
-        let (project_name, full_path) = self
-            .project
-            .as_ref()
-            .and_then(|id| self.core.lock().project(id).map(|pr| (pr.name.clone(), pr.path.clone())))
-            .unwrap_or_default();
-        let shown = tilde(&full_path, &std::env::var("HOME").unwrap_or_default());
-        ui.add_space((ui.available_height() * 0.22).max(24.0));
+        match clicked {
+            Some(FirstRunEffect::SignIn(provider)) => {
+                let (binary, path) = info
+                    .as_ref()
+                    .map(|all| {
+                        let idx = usize::from(provider == Provider::Codex);
+                        (all[idx].binary.as_deref(), all[idx].path.as_str())
+                    })
+                    .unwrap_or((None, ""));
+                self.start_provider_sign_in(provider, binary, path);
+            }
+            Some(FirstRunEffect::Settings) => self.open_providers(),
+            Some(FirstRunEffect::OpenProject) => self.open_project(),
+            None => {}
+        }
+    }
+
+    fn empty_state(&mut self, ui: &mut Ui) -> Option<StartAction> {
+        let (project_id, project_name, full_path, attention, running_line) = match &self.project {
+            Some(id) => {
+                let now = crate::core::unix_now();
+                let st = self.core.lock();
+                let (name, path) = st.project(id).map(|pr| (pr.name.clone(), pr.path.clone())).unwrap_or_default();
+                let attention = if self.thread.is_none() { attention_threads(&st, id, now) } else { Vec::new() };
+                let running_line = (self.thread.is_none() && !self.composing).then(|| {
+                    let busy = st.threads.iter().filter(|t| !t.archived && !t.is_side_chat() && t.busy());
+                    let (running, needs) = busy.fold((0, 0), |(r, n), t| (r + 1, n + usize::from(t.status == Status::WaitingApproval)));
+                    (running > 0).then(|| home_summary(running, needs))
+                }).flatten();
+                (Some(id.clone()), name, path, attention, running_line)
+            }
+            None => (None, String::new(), String::new(), Vec::new(), None),
+        };
+        let home = std::env::var("HOME").unwrap_or_default();
+        let shown = tilde(&full_path, &home);
+        let captain = self.focused_captain();
+        let is_new_thread = self.thread.is_none();
+        let uncommitted = if is_new_thread && !full_path.is_empty() {
+            self.uncommitted.count(ui.ctx(), &full_path).filter(|&n| n > 0)
+        } else {
+            None
+        };
+        let mut action = None;
+        ui.add_space((ui.available_height() * if is_new_thread { 0.14 } else { 0.22 }).max(24.0));
         ui.vertical_centered(|ui| {
-            let captain = self.focused_captain();
             match &captain {
                 Some(c) => {
                     sprites::sprite(ui, &c.sprite, 64.0, sprites::Pose::Still);
                 }
                 None => {
-                    blot(ui, 44.0, p().text);
+                    sprites::sprite(ui, "leo", 48.0, sprites::Pose::Still);
                 }
             }
             ui.add_space(12.0);
-            // ⌘N (or an empty open thread) asks the question; plain "nothing selected" is home and shows the swarm.
-            let headline = home_line.unwrap_or_else(|| captain.map_or_else(|| "What should we build?".into(), |c| format!("What should {} do?", c.name)));
-            ui.label(RichText::new(headline).font(medium(22.0)).color(p().text));
-            if !project_name.is_empty() {
-                ui.add_space(4.0);
-                ui.add(egui::Label::new(RichText::new(&project_name).color(p().muted)).truncate())
-                    .on_hover_text(shown);
-            } else if !shown.is_empty() {
-                ui.add_space(4.0);
-                ui.add(egui::Label::new(RichText::new(shown).color(p().muted)).truncate());
+            if let Some(c) = &captain {
+                ui.label(RichText::new(format!("What should {} do?", c.name)).font(medium(22.0)).color(p().text));
+                if !project_name.is_empty() {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(&project_name).color(p().muted)).truncate())
+                        .on_hover_text(&shown);
+                }
+                return;
             }
+            if is_new_thread && !project_name.is_empty() {
+                let mut job = egui::text::LayoutJob::default();
+                job.append("What should we build in ", 0.0, egui::TextFormat::simple(medium(22.0), p().text));
+                job.append(&project_name, 0.0, egui::TextFormat::simple(medium(22.0), p().link));
+                job.append("?", 0.0, egui::TextFormat::simple(medium(22.0), p().text));
+                ui.add(egui::Label::new(job).wrap()).on_hover_text(&shown);
+                if let Some(line) = &running_line {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(line).size(12.0).color(p().faint));
+                }
+            } else {
+                ui.label(RichText::new("What should we build?").font(medium(22.0)).color(p().text));
+                if !project_name.is_empty() {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(&project_name).color(p().muted)).truncate())
+                        .on_hover_text(&shown);
+                } else if !shown.is_empty() {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(&shown).color(p().muted)).truncate());
+                }
+            }
+            if !is_new_thread {
+                return;
+            }
+            let width = ui.available_width().min(600.0);
+            ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(width);
+                if !attention.is_empty() {
+                    ui.add_space(22.0);
+                    ui.label(RichText::new("Pick up where you left off").font(medium(11.5)).color(p().faint));
+                    ui.add_space(8.0);
+                    let columns = if width >= 460.0 { 2 } else { 1 };
+                    let gap = 8.0;
+                    let card_w = ((width - gap * (columns - 1) as f32) / columns as f32).max(160.0);
+                    for row in attention.chunks(columns) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for item in row {
+                                if attention_card(ui, card_w, item).clicked() {
+                                    action = Some(StartAction::Thread(item.project.clone(), item.id.clone()));
+                                }
+                            }
+                        });
+                        ui.add_space(gap);
+                    }
+                }
+                ui.add_space(if attention.is_empty() { 22.0 } else { 10.0 });
+                ui.label(RichText::new("Or start from").font(medium(11.5)).color(p().faint));
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    if let Some(id) = &project_id && !full_path.is_empty() {
+                        let resp = icon_pill_button(ui, icon::GITHUB_LOGO, "An issue or PR", "Start from a GitHub issue or pull request");
+                        self.hot.insert("start-issues", resp.rect);
+                        if resp.clicked() {
+                            action = Some(StartAction::Issues(id.clone(), full_path.clone()));
+                        }
+                    }
+                    if let Some(count) = uncommitted {
+                        let label = format!("Review {count} uncommitted file{}", if count == 1 { "" } else { "s" });
+                        let resp = icon_pill_button(ui, icon::GIT_DIFF, &label, &label);
+                        self.hot.insert("start-review", resp.rect);
+                        if resp.clicked() {
+                            action = Some(StartAction::Changes);
+                        }
+                    }
+                    let resp = icon_pill_button(ui, icon::CLOCK, "A scheduled task", "Open scheduled tasks");
+                    self.hot.insert("start-schedules", resp.rect);
+                    if resp.clicked() {
+                        action = Some(StartAction::Schedules);
+                    }
+                });
+            });
         });
+        action
     }
 
     /// Drawn at the window's top right by whichever bar is there, so they never move when toggled.
@@ -2437,6 +2613,207 @@ fn tool_path(text: &str) -> Option<String> {
     (matches!(tool, "Read" | "NotebookRead" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit") && path.contains('/')).then(|| path.to_string())
 }
 
+fn attention_card(ui: &mut Ui, width: f32, item: &AttentionThread) -> egui::Response {
+    let id = ui.make_persistent_id(("attention-card", &item.id));
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 54.0), Sense::click());
+    let accessible = format!("{}: {}", item.title, item.subtitle);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &accessible));
+    let bg = if resp.is_pointer_button_down_on() || resp.hovered() { p().tint } else { p().raised };
+    let stroke = if resp.has_focus() { Stroke::new(2.0, p().text) } else { Stroke::new(1.0, p().line) };
+    ui.painter().rect_filled(rect, 12, bg);
+    ui.painter().rect_stroke(rect, 12, stroke, egui::StrokeKind::Inside);
+    let inner = rect.shrink2(egui::vec2(12.0, 8.0));
+    let (glyph, color) = if item.waiting { (icon::WARNING, p().agent) } else { (icon::X_CIRCLE, p().bad) };
+    let mut row_ui = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(inner).layout(Layout::left_to_right(Align::Center)));
+    row_ui.spacing_mut().item_spacing.x = 10.0;
+    row_ui.label(ico(glyph).color(color));
+    row_ui.with_layout(Layout::top_down(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.add(egui::Label::new(RichText::new(&item.title).color(p().text)).truncate().selectable(false));
+        ui.add(egui::Label::new(RichText::new(&item.subtitle).size(12.0).color(p().faint)).truncate().selectable(false));
+    });
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FirstRunEffect {
+    SignIn(Provider),
+    Settings,
+    OpenProject,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum StepAction {
+    Ready,
+    Checking,
+    Button {
+        label: &'static str,
+        accessible: &'static str,
+        primary: bool,
+        effect: FirstRunEffect,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct FirstRunStep {
+    number: &'static str,
+    title: &'static str,
+    detail: &'static str,
+    ready: bool,
+    hot_key: &'static str,
+    action: StepAction,
+}
+
+fn first_run_steps(info: Option<&[ProviderInfo; 3]>) -> [FirstRunStep; 3] {
+    let claude = info.map(|all| &all[0]);
+    let codex = info.map(|all| &all[1]);
+    let claude_ready = claude.is_some_and(|i| i.installed && i.signed_in);
+    let claude_needs_action = claude.is_some_and(|i| !i.installed || !i.signed_in);
+    let step1 = match claude {
+        None => FirstRunStep {
+            number: "1",
+            title: "Claude Code",
+            detail: "Checking CLI…",
+            ready: false,
+            hot_key: "first-run-claude",
+            action: StepAction::Checking,
+        },
+        Some(i) if i.installed && i.signed_in => FirstRunStep {
+            number: "1",
+            title: "Claude Code",
+            detail: "Signed in",
+            ready: true,
+            hot_key: "first-run-claude",
+            action: StepAction::Ready,
+        },
+        Some(i) if i.installed => FirstRunStep {
+            number: "1",
+            title: "Claude Code",
+            detail: "Not signed in",
+            ready: false,
+            hot_key: "first-run-claude",
+            action: StepAction::Button {
+                label: "Sign in",
+                accessible: "Sign in to Claude Code",
+                primary: true,
+                effect: FirstRunEffect::SignIn(Provider::Claude),
+            },
+        },
+        Some(_) => FirstRunStep {
+            number: "1",
+            title: "Claude Code",
+            detail: "Not installed. Set up in Settings",
+            ready: false,
+            hot_key: "first-run-claude",
+            action: StepAction::Button {
+                label: "Settings",
+                accessible: "Set up Claude Code in Settings",
+                primary: true,
+                effect: FirstRunEffect::Settings,
+            },
+        },
+    };
+    let step2 = match codex {
+        None => FirstRunStep {
+            number: "2",
+            title: "Codex",
+            detail: "Optional. Adds a second reviewer",
+            ready: false,
+            hot_key: "first-run-codex",
+            action: StepAction::Checking,
+        },
+        Some(i) if i.installed && i.signed_in => FirstRunStep {
+            number: "2",
+            title: "Codex",
+            detail: "Signed in",
+            ready: true,
+            hot_key: "first-run-codex",
+            action: StepAction::Ready,
+        },
+        Some(i) if i.installed => FirstRunStep {
+            number: "2",
+            title: "Codex",
+            detail: "Optional. Adds a second reviewer",
+            ready: false,
+            hot_key: "first-run-codex",
+            action: StepAction::Button {
+                label: "Sign in",
+                accessible: "Sign in to Codex",
+                primary: false,
+                effect: FirstRunEffect::SignIn(Provider::Codex),
+            },
+        },
+        Some(_) => FirstRunStep {
+            number: "2",
+            title: "Codex",
+            detail: "Optional. Install Codex for a second reviewer",
+            ready: false,
+            hot_key: "first-run-codex",
+            action: StepAction::Button {
+                label: "Settings",
+                accessible: "Set up Codex in Settings",
+                primary: false,
+                effect: FirstRunEffect::Settings,
+            },
+        },
+    };
+    let step3 = FirstRunStep {
+        number: "3",
+        title: "Open a project",
+        detail: "A folder, a Git URL or a past terminal chat",
+        ready: false,
+        hot_key: "first-run-open",
+        action: StepAction::Button {
+            label: "Open",
+            accessible: "Open a project",
+            primary: claude_ready || !claude_needs_action,
+            effect: FirstRunEffect::OpenProject,
+        },
+    };
+    [step1, step2, step3]
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct AttentionThread {
+    id: String,
+    project: String,
+    title: String,
+    waiting: bool,
+    subtitle: String,
+}
+
+enum StartAction {
+    Thread(String, String),
+    Issues(String, String),
+    Changes,
+    Schedules,
+}
+
+fn attention_threads(st: &State, project: &str, now: i64) -> Vec<AttentionThread> {
+    let mut rows: Vec<&Thread> = st
+        .threads
+        .iter()
+        .filter(|t| !t.archived && !t.is_side_chat() && t.project == project && matches!(t.status, Status::WaitingApproval | Status::Failed))
+        .collect();
+    rows.sort_by_key(|t| (t.status != Status::WaitingApproval, std::cmp::Reverse(t.last_active)));
+    rows.truncate(4);
+    rows.into_iter()
+        .map(|t| {
+            let waiting = t.status == Status::WaitingApproval;
+            let subtitle = if waiting {
+                "needs your approval".into()
+            } else {
+                match compact_age(now, t.last_active).as_str() {
+                    "" => "failed".into(),
+                    "now" => "failed just now".into(),
+                    age => format!("failed {age} ago"),
+                }
+            };
+            AttentionThread { id: t.id.clone(), project: t.project.clone(), title: t.title.clone(), waiting, subtitle }
+        })
+        .collect()
+}
+
 fn home_summary(running: usize, needs: usize) -> String {
     let word = |n: usize| match n {
         0..=9 => ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"][n].to_string(),
@@ -3860,5 +4237,159 @@ mod tests {
         run(vec![click(false)]);
         let jumped = ctx.data(|d| d.get_temp::<(String, u8)>(egui::Id::new(FIND_JUMP)));
         assert_eq!(jumped.map(|(id, _)| id), Some(first_id));
+    }
+
+    fn provider_info(installed: bool, signed_in: bool, binary: Option<&str>, path: &str) -> ProviderInfo {
+        let mut info = ProviderInfo::default();
+        info.installed = installed;
+        info.signed_in = signed_in;
+        info.binary = binary.map(std::path::PathBuf::from);
+        info.path = path.into();
+        info
+    }
+
+    #[test]
+    fn first_run_steps_reflect_real_provider_states() {
+        let checking = first_run_steps(None);
+        assert!(matches!(checking[0].action, StepAction::Checking));
+        assert!(matches!(checking[1].action, StepAction::Checking));
+        assert!(matches!(checking[2].action, StepAction::Button { primary: true, effect: FirstRunEffect::OpenProject, .. }));
+
+        let ready = provider_info(true, true, None, "");
+        let signed_out = provider_info(true, false, None, "");
+        let missing = provider_info(false, false, None, "");
+
+        let s1 = first_run_steps(Some(&[ready.clone(), signed_out.clone(), missing.clone()]));
+        assert!(s1[0].ready && matches!(s1[0].action, StepAction::Ready));
+        assert_eq!(s1[0].detail, "Signed in");
+        assert!(!s1[1].ready && matches!(s1[1].action, StepAction::Button { label: "Sign in", primary: false, effect: FirstRunEffect::SignIn(Provider::Codex), .. }));
+        assert!(matches!(s1[2].action, StepAction::Button { label: "Open", primary: true, effect: FirstRunEffect::OpenProject, .. }));
+
+        let need_claude = first_run_steps(Some(&[signed_out, ready.clone(), missing.clone()]));
+        assert!(matches!(need_claude[0].action, StepAction::Button { label: "Sign in", primary: true, effect: FirstRunEffect::SignIn(Provider::Claude), .. }));
+        assert!(need_claude[1].ready && matches!(need_claude[1].action, StepAction::Ready));
+        assert!(matches!(need_claude[2].action, StepAction::Button { label: "Open", primary: false, effect: FirstRunEffect::OpenProject, .. }));
+
+        let no_claude = first_run_steps(Some(&[missing.clone(), missing.clone(), missing]));
+        assert!(matches!(no_claude[0].action, StepAction::Button { label: "Settings", primary: true, effect: FirstRunEffect::Settings, .. }));
+        assert!(matches!(no_claude[1].action, StepAction::Button { label: "Settings", primary: false, effect: FirstRunEffect::Settings, .. }));
+    }
+
+    #[test]
+    fn attention_threads_filter_order_and_format_age() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let core = Core::new(store, || {});
+        let project = core.open_project(&dir.0.to_string_lossy());
+        let other = core.open_project("/tmp/other");
+        let now = 10_000;
+        let wait_id = core.new_thread(&project, Provider::Claude, "default", None);
+        let fail_old = core.new_thread(&project, Provider::Claude, "default", None);
+        let fail_new = core.new_thread(&project, Provider::Claude, "default", None);
+        let fail_zero = core.new_thread(&project, Provider::Claude, "default", None);
+        let idle_id = core.new_thread(&project, Provider::Claude, "default", None);
+        let arch_id = core.new_thread(&project, Provider::Claude, "default", None);
+        let side_id = core.new_thread(&project, Provider::Claude, "default", None);
+        let other_id = core.new_thread(&other, Provider::Claude, "default", None);
+        core.edit(&wait_id, |t| { t.status = Status::WaitingApproval; t.title = "Wait".into(); t.last_active = now - 100; });
+        core.edit(&fail_old, |t| { t.status = Status::Failed; t.title = "Old".into(); t.last_active = now - 40 * 60; });
+        core.edit(&fail_new, |t| { t.status = Status::Failed; t.title = "New".into(); t.last_active = now - 30; });
+        core.edit(&fail_zero, |t| { t.status = Status::Failed; t.title = "Zero".into(); t.last_active = 0; });
+        core.edit(&idle_id, |t| { t.status = Status::Idle; t.title = "Idle".into(); });
+        core.edit(&arch_id, |t| { t.status = Status::Failed; t.archived = true; });
+        core.edit(&side_id, |t| { t.status = Status::Failed; t.side_of = Some(wait_id.clone()); });
+        core.edit(&other_id, |t| { t.status = Status::WaitingApproval; });
+
+        let rows = attention_threads(&core.lock(), &project, now);
+        assert_eq!(rows.iter().map(|r| (r.title.as_str(), r.waiting, r.subtitle.as_str())).collect::<Vec<_>>(), [
+            ("Wait", true, "needs your approval"),
+            ("New", false, "failed just now"),
+            ("Old", false, "failed 40m ago"),
+            ("Zero", false, "failed"),
+        ]);
+    }
+
+    #[test]
+    fn first_run_wires_sign_in_and_open_at_940x640() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.project = None;
+        app.providers = Some(Arc::new(Mutex::new(Some([
+            provider_info(true, true, Some("/bin/claude"), ""),
+            provider_info(true, false, Some("/bin/codex"), "/bin/codex"),
+            provider_info(false, false, None, ""),
+        ]))));
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(940.0, 640.0));
+        let run = |app: &mut App, events| {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.main(ui, false));
+            })
+        };
+        run(&mut app, vec![]);
+        assert!(!app.hot.contains_key("first-run-claude"));
+        let codex = app.hot["first-run-codex"];
+        let open = app.hot["first-run-open"];
+        assert!(screen.contains_rect(codex) && screen.contains_rect(open));
+
+        let click_at = |app: &mut App, pos| {
+            let ev = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            run(app, vec![egui::Event::PointerMoved(pos)]);
+            run(app, vec![ev(true)]);
+            run(app, vec![ev(false)]);
+        };
+        click_at(&mut app, codex.center());
+        assert_eq!(app.terminal_cmd.as_deref(), Some("'/bin/codex' login"));
+        assert!(app.show_terminal && app.recheck_on_terminal_exit);
+
+        click_at(&mut app, open.center());
+        assert!(app.import.is_some());
+    }
+
+    #[test]
+    fn new_thread_screen_hides_empty_rows_and_wires_actions() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let path = dir.0.to_string_lossy().into_owned();
+        let project = app.core.open_project(&path);
+        app.project = Some(project.clone());
+        app.thread = None;
+        app.uncommitted.seed(&path, Ok(0));
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(940.0, 640.0));
+        let run = |app: &mut App, events| {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.main(ui, false));
+            })
+        };
+        run(&mut app, vec![]);
+        assert!(app.hot.contains_key("start-issues"));
+        assert!(app.hot.contains_key("start-schedules"));
+        assert!(!app.hot.contains_key("start-review"));
+
+        app.uncommitted.seed(&path, Ok(2));
+        run(&mut app, vec![]);
+        let review = app.hot["start-review"];
+        let schedules = app.hot["start-schedules"];
+        assert!(screen.contains_rect(review) && screen.contains_rect(schedules));
+
+        let click_at = |app: &mut App, pos| {
+            let ev = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            run(app, vec![egui::Event::PointerMoved(pos)]);
+            run(app, vec![ev(true)]);
+            run(app, vec![ev(false)]);
+        };
+        click_at(&mut app, review.center());
+        assert!(app.show_changes && app.editor.tab == super::changes::RightTab::Changes);
+
+        click_at(&mut app, schedules.center());
+        assert!(app.show_settings && app.settings_tab == SCHEDULES_TAB);
     }
 }
