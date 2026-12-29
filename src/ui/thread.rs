@@ -2224,19 +2224,13 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         match state {
                             Reviewed::Running if running => {
-                                Frame::new()
-                                    .fill(p().agent.gamma_multiply(0.14))
-                                    .corner_radius(6)
-                                    .inner_margin(Margin::symmetric(8, 3))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 5.0;
-                                            let a = breathe(ui.ctx());
-                                            let (dot, _) = ui.allocate_exact_size(egui::vec2(7.0, 12.0), Sense::hover());
-                                            ui.painter().circle_filled(dot.center(), 3.2, p().agent.gamma_multiply(a));
-                                            ui.label(RichText::new("running").font(medium(11.5)).color(p().agent));
-                                        });
-                                    });
+                                let a = breathe(ui.ctx());
+                                let galley = ui.painter().layout_no_wrap("running".to_owned(), medium(11.5), p().agent);
+                                let (rect, response) = ui.allocate_exact_size(galley.size() + egui::vec2(26.0, 6.0), Sense::hover());
+                                ui.painter().rect_filled(rect, 6, p().agent.gamma_multiply(0.14));
+                                ui.painter().circle_filled(egui::pos2(rect.left() + 10.0, rect.center().y), 3.2, p().agent.gamma_multiply(a));
+                                ui.painter().galley(egui::pos2(rect.left() + 19.0, rect.center().y - galley.size().y / 2.0), galley, p().agent);
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "running"));
                             }
                             Reviewed::Running => chip(ui, "stopped", p().muted, p().tint),
                             Reviewed::Failed => chip(ui, "failed", p().bad, p().bad.gamma_multiply(0.12)),

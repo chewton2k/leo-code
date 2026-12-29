@@ -76,10 +76,10 @@ pub(super) fn verdict<'a>(by: Provider, state: Reviewed, running: bool, note: &'
         Reviewed::Running => (Tone::Quiet, "Stopped".into()),
         Reviewed::Found(0) => (Tone::Good, "No issues".into()),
         Reviewed::Found(n) => {
-            let label = data.and_then(|d| {
+            let label = data.map(|d| {
                 let (bugs, risks, notes) = d.counts();
                 if bugs + risks + notes == 0 {
-                    return Some("No issues".into());
+                    return "No issues".into();
                 }
                 let parts: Vec<String> = [
                     (bugs, "bug", "bugs"),
@@ -87,9 +87,10 @@ pub(super) fn verdict<'a>(by: Provider, state: Reviewed, running: bool, note: &'
                     (notes, "note", "notes"),
                 ]
                 .into_iter()
-                .filter_map(|(count, one, many)| (count > 0).then(|| format!("{count} {}", if count == 1 { one } else { many })))
+                .filter(|&(count, ..)| count > 0)
+                .map(|(count, one, many)| format!("{count} {}", if count == 1 { one } else { many }))
                 .collect();
-                Some(parts.join(" · "))
+                parts.join(" · ")
             }).unwrap_or_else(|| if n == 1 { "1 comment".into() } else { format!("{n} comments") });
             let tone = if label == "No issues" { Tone::Good } else { Tone::Warn };
             (tone, label)

@@ -50,12 +50,6 @@ pub(super) fn severity_count_chip(ui: &mut Ui, severity: Severity, count: usize)
     chip(ui, &text, fg, bg);
 }
 
-pub(super) fn muted_count_chip(ui: &mut Ui, severity: Severity, count: usize) {
-    let (one, many, ..) = severity_style(severity);
-    let text = format!("{count} {}", if count == 1 { one } else { many });
-    chip(ui, &text, p().muted, p().tint);
-}
-
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
@@ -161,20 +155,6 @@ fn action_pill(ui: &mut Ui, glyph: &str, label: &str, fg: Color32, bg: Color32, 
     }
 }
 
-fn reviewer_pill(ui: &mut Ui, by: Provider) {
-    Frame::new()
-        .fill(p().tint)
-        .corner_radius(6)
-        .inner_margin(Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.add(provider_logo(by, 13.0));
-                ui.label(RichText::new(by.short_label()).size(12.0).color(p().muted));
-            });
-        });
-}
-
 fn verdict_badge(ui: &mut Ui, bg: Color32, draw: impl FnOnce(&mut Ui)) {
     let (rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
     ui.painter().rect_filled(rect, 8, bg);
@@ -182,6 +162,7 @@ fn verdict_badge(ui: &mut Ui, bg: Color32, draw: impl FnOnce(&mut Ui)) {
     draw(&mut child);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn summary_card(
     ui: &mut Ui,
     by: Provider,
@@ -195,6 +176,7 @@ fn summary_card(
     let (bugs, risks, notes) = data.counts();
     let total_open = bugs + risks + notes;
     let file_count = files.len();
+    let (_, added, removed) = data.totals();
     let edge = if state == Reviewed::Failed {
         Stroke::new(1.0, p().bad.gamma_multiply(0.32))
     } else {
@@ -209,69 +191,70 @@ fn summary_card(
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 14.0;
 
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    reviewer_pill(ui, by);
-                    ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 5.0;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
-                                match state {
-                                    Reviewed::Running if running => {
-                                        verdict_badge(ui, p().agent.gamma_multiply(0.14), |ui| {
-                                            let a = breathe(ui.ctx());
-                                            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                                            ui.painter().circle_filled(dot.center(), 4.5, p().agent.gamma_multiply(a));
-                                        });
-                                        ui.add(egui::Label::new(RichText::new("Reviewing changes…").font(medium(15.5)).color(p().text)).wrap());
-                                    }
-                                    Reviewed::Running => {
-                                        verdict_badge(ui, p().tint, |ui| {
-                                            ui.label(ico(icon::MINUS_CIRCLE).size(15.0).color(p().muted));
-                                        });
-                                        ui.add(egui::Label::new(RichText::new("Review stopped").font(medium(15.5)).color(p().text)).wrap());
-                                    }
-                                    Reviewed::Failed => {
-                                        verdict_badge(ui, p().bad.gamma_multiply(0.14), |ui| {
-                                            ui.label(ico(icon::WARNING_CIRCLE).size(15.0).color(p().bad));
-                                        });
-                                        ui.add(egui::Label::new(RichText::new("Couldn’t finish review").font(medium(15.5)).color(p().text)).wrap());
-                                    }
-                                    Reviewed::Found(0) => {
-                                        verdict_badge(ui, p().good.gamma_multiply(0.14), |ui| {
-                                            ui.label(ico(icon::CHECK_CIRCLE).size(15.0).color(p().good));
-                                        });
-                                        ui.add(egui::Label::new(RichText::new("No issues found").font(medium(15.5)).color(p().text)).wrap());
-                                    }
-                                    Reviewed::Found(_) => {
-                                        let (bg, fg, mark, title) = if bugs > 0 {
-                                            (p().bad.gamma_multiply(0.14), p().bad, icon::WARNING_CIRCLE, "Needs attention")
-                                        } else if risks > 0 {
-                                            (p().warn.gamma_multiply(0.14), p().warn, icon::WARNING, "Worth a look")
-                                        } else {
-                                            (p().good.gamma_multiply(0.14), p().good, icon::CHECK_CIRCLE, "Looks good")
-                                        };
-                                        verdict_badge(ui, bg, |ui| {
-                                            ui.label(ico(mark).size(15.0).color(fg));
-                                        });
-                                        ui.add(egui::Label::new(RichText::new(title).font(medium(15.5)).color(p().text)).wrap());
-                                    }
-                                }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    match state {
+                        Reviewed::Running if running => {
+                            verdict_badge(ui, p().agent.gamma_multiply(0.14), |ui| {
+                                let a = breathe(ui.ctx());
+                                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 4.5, p().agent.gamma_multiply(a));
                             });
-                            let sub = match state {
-                                Reviewed::Running if running && file_count > 0 => {
-                                    format!("{} is reading {file_count} file{} · read only", by.short_label(), plural(file_count))
-                                }
-                                Reviewed::Running if running => format!("{} is reading the changes · read only", by.short_label()),
-                                Reviewed::Running => "Stopped before finishing · read only".into(),
-                                Reviewed::Failed => "Nothing was reviewed · diff unchanged".into(),
-                                Reviewed::Found(_) if file_count > 0 => format!("{file_count} file{} · read only", plural(file_count)),
-                                Reviewed::Found(_) => "read only".into(),
+                            ui.add(egui::Label::new(RichText::new("Reviewing changes…").font(medium(15.5)).color(p().text)).wrap());
+                        }
+                        Reviewed::Running => {
+                            verdict_badge(ui, p().tint, |ui| {
+                                ui.label(ico(icon::MINUS_CIRCLE).size(15.0).color(p().muted));
+                            });
+                            ui.add(egui::Label::new(RichText::new("Review stopped").font(medium(15.5)).color(p().text)).wrap());
+                        }
+                        Reviewed::Failed => {
+                            verdict_badge(ui, p().bad.gamma_multiply(0.14), |ui| {
+                                ui.label(ico(icon::WARNING_CIRCLE).size(15.0).color(p().bad));
+                            });
+                            ui.add(egui::Label::new(RichText::new("Couldn’t finish review").font(medium(15.5)).color(p().text)).wrap());
+                        }
+                        Reviewed::Found(0) => {
+                            verdict_badge(ui, p().good.gamma_multiply(0.14), |ui| {
+                                ui.label(ico(icon::CHECK_CIRCLE).size(15.0).color(p().good));
+                            });
+                            ui.add(egui::Label::new(RichText::new("No issues found").font(medium(15.5)).color(p().text)).wrap());
+                        }
+                        Reviewed::Found(_) => {
+                            let (bg, fg, mark, title) = if bugs > 0 {
+                                (p().bad.gamma_multiply(0.14), p().bad, icon::WARNING_CIRCLE, "Needs attention")
+                            } else if risks > 0 {
+                                (p().warn.gamma_multiply(0.14), p().warn, icon::WARNING, "Worth a look")
+                            } else {
+                                (p().good.gamma_multiply(0.14), p().good, icon::CHECK_CIRCLE, "Looks good")
                             };
-                            ui.add(egui::Label::new(RichText::new(sub).size(12.5).color(p().muted)).wrap());
-                        });
+                            verdict_badge(ui, bg, |ui| {
+                                ui.label(ico(mark).size(15.0).color(fg));
+                            });
+                            ui.add(egui::Label::new(RichText::new(title).font(medium(15.5)).color(p().text)).wrap());
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if matches!(state, Reviewed::Found(_)) {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for (severity, count) in [(Severity::Note, notes), (Severity::Risk, risks), (Severity::Bug, bugs)] {
+                            if count > 0 {
+                                severity_count_chip(ui, severity, count);
+                            }
+                        }
+                    }
                     });
+                });
+                let mut sub = format!("{} · read only", by.short_label());
+                if matches!(state, Reviewed::Found(_)) && file_count > 0 {
+                    sub.push_str(&format!(" · {file_count} file{} · +{added} −{removed}", plural(file_count)));
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add(provider_logo(by, 13.0));
+                    ui.add(egui::Label::new(RichText::new(sub).size(12.5).color(p().muted)).wrap());
                 });
             });
 
@@ -282,52 +265,24 @@ fn summary_card(
                     }
                 }
                 Reviewed::Running if running => {
-                    ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().min.y - 7.0, Stroke::new(1.0, p().line));
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
-                        if files.is_empty() {
-                            ui.label(RichText::new("Waiting for reviewer to read the diff…").size(12.5).color(p().muted));
-                        } else {
-                            for file in files {
-                                ui.horizontal(|ui| {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(RichText::new("reading").size(12.0).color(p().agent));
-                                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                            let a = breathe(ui.ctx());
-                                            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 12.0), Sense::hover());
-                                            ui.painter().circle_filled(dot.center(), 3.0, p().agent.gamma_multiply(a));
-                                            ui.add(egui::Label::new(RichText::new(&file.path).font(code_mono(12.0)).color(p().text)).truncate());
-                                        });
-                                    });
-                                });
-                            }
+                        for file in files {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let a = breathe(ui.ctx());
+                                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 12.0), Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 3.0, p().agent.gamma_multiply(a));
+                                ui.add(egui::Label::new(RichText::new(&file.path).font(code_mono(12.0)).color(p().text)).truncate());
+                            });
                         }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(ico(icon::LOCK).size(12.0).color(p().faint));
-                        ui.label(RichText::new("No writes, hooks, or network").size(11.5).color(p().faint));
                     });
                 }
                 Reviewed::Running => {}
-                Reviewed::Found(0) => {
-                    let body = if !data.summary.is_empty() {
-                        data.summary.as_str()
-                    } else {
-                        "No issues were found in the reviewed lines."
-                    };
-                    ui.add(egui::Label::new(RichText::new(body).size(13.5).color(p().text)).wrap());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                        chip(ui, "0 Bugs", p().good, p().good.gamma_multiply(0.12));
-                        muted_count_chip(ui, Severity::Risk, 0);
-                        muted_count_chip(ui, Severity::Note, 0);
-                    });
-                }
                 Reviewed::Found(_) => {
                     let body = if !data.summary.is_empty() {
                         data.summary.as_str()
-                    } else if total_open == 0 {
+                    } else if total_open == 0 && state != Reviewed::Found(0) {
                         "All flagged findings are dismissed."
                     } else {
                         ""
@@ -335,32 +290,24 @@ fn summary_card(
                     if !body.is_empty() {
                         ui.add(egui::Label::new(RichText::new(body).size(13.5).color(p().text)).wrap());
                     }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                        if bugs > 0 { severity_count_chip(ui, Severity::Bug, bugs); } else { muted_count_chip(ui, Severity::Bug, 0); }
-                        if risks > 0 { severity_count_chip(ui, Severity::Risk, risks); } else { muted_count_chip(ui, Severity::Risk, 0); }
-                        if notes > 0 { severity_count_chip(ui, Severity::Note, notes); } else { muted_count_chip(ui, Severity::Note, 0); }
-                    });
                 }
             }
 
             if matches!(state, Reviewed::Found(_)) && !files.is_empty() {
-                ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().min.y - 7.0, Stroke::new(1.0, p().line));
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(RichText::new("WHAT CHANGED").font(medium(11.0)).color(p().faint));
-                    ui.add_space(2.0);
                     let row_w = ui.available_width();
                     let show_desc = row_w >= 460.0;
                     for file in files {
                         let file_comments: Vec<&Finding> = data.comments.iter().filter(|c| c.path == file.path).collect();
-                        let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 30.0), Sense::click());
+                        let has_card = !file.lines.is_empty() || !file_comments.is_empty();
+                        let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 30.0), if has_card { Sense::click() } else { Sense::hover() });
                         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &file.path));
                         let bg = row_fill(ui, &resp, false);
                         if bg != Color32::TRANSPARENT {
-                            ui.painter().rect_filled(rect, 8, bg);
+                            ui.painter().rect_filled(rect.expand2(vec2(8.0, 0.0)), 8, bg);
                         }
-                        let inner = rect.shrink2(vec2(8.0, 0.0));
+                        let inner = rect;
                         let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
                         rui.spacing_mut().item_spacing.x = 12.0;
                         rui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -393,7 +340,7 @@ fn summary_card(
                                 }
                             });
                         });
-                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        if has_card && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             actions.push(Action::JumpFile(file.path.clone()));
                         }
                     }
@@ -425,6 +372,7 @@ fn suggestion_box(ui: &mut Ui, id: egui::Id, before: &str, after: &str, actions:
             egui::ScrollArea::horizontal().id_salt(id).auto_shrink([false, true]).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
+                ui.spacing_mut().interact_size.y = 0.0;
                 if !before.is_empty() {
                     for line in before.lines() {
                         Frame::new().fill(p().bad.gamma_multiply(0.10)).inner_margin(Margin::symmetric(10, 2)).show(ui, |ui| {
@@ -474,7 +422,7 @@ fn finding_card(
 
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(format!("{} · L{}", by.short_label(), finding.line)).font(mono(11.5)).color(p().faint));
+                ui.label(RichText::new(format!("L{}", finding.line)).font(mono(11.5)).color(p().faint));
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.add(provider_logo(by, 14.0));
@@ -526,6 +474,7 @@ fn finding_card(
     ui.painter().rect_filled(bar, 2.0, stripe_color);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn file_diff_card(
     ui: &mut Ui,
     id: egui::Id,
@@ -583,7 +532,8 @@ fn file_diff_card(
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().min.y, Stroke::new(1.0, p().line));
 
-            Frame::new().fill(p().page).show(ui, |ui| {
+            let foot = CornerRadius { nw: 0, ne: 0, sw: 13, se: 13 };
+            Frame::new().fill(p().page).corner_radius(foot).inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 8 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let mut matched = vec![false; primary.len()];
@@ -703,11 +653,6 @@ fn file_diff_card(
                             }
                         });
                     });
-                } else if file.lines.is_empty() && primary.is_empty() {
-                    Frame::new().fill(p().page).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
-                        let text = if file.summary.is_empty() { "No diff saved for this file." } else { &file.summary };
-                        ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p().muted)).wrap());
-                    });
                 }
             });
         });
@@ -744,7 +689,6 @@ impl App {
             self.review_page = None;
             return;
         };
-        let branch = self.poll_branch(ui.ctx()).unwrap_or_default().to_string();
         let running = state == Reviewed::Running && self.core.reviewing(&item_id);
         let files = effective_files(&data);
 
@@ -753,32 +697,19 @@ impl App {
             .fill(p().page)
             .inner_margin(Margin::symmetric(20, 12))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.set_min_height(26.0);
                 ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !branch.is_empty() && ui.available_width() > 260.0 {
-                            Frame::new()
-                                .fill(p().tint)
-                                .corner_radius(6)
-                                .inner_margin(Margin::symmetric(8, 3))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        ui.label(ico(icon::GIT_BRANCH).size(12.0).color(p().muted));
-                                        ui.add(egui::Label::new(RichText::new(&branch).size(12.0).color(p().muted)).truncate());
-                                    });
-                                });
-                        }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let btn = action_pill(ui, icon::CARET_LEFT, "Thread", p().muted, Color32::TRANSPARENT, Color32::TRANSPARENT);
-                            if btn.on_hover_text("Back to thread (Esc)").clicked() {
-                                back = true;
-                            }
-                            ui.label(RichText::new("/").color(p().line));
-                            ui.add(egui::Label::new(RichText::new(&thread_title).font(medium(14.0)).color(p().text)).truncate());
-                        });
-                    });
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if self.sidebar_hidden {
+                        ui.add_space((super::sidebar::toggle_x(ui) - ui.cursor().left()).max(0.0));
+                        self.sidebar_toggle(ui);
+                    }
+                    if icon_button(ui, icon::CARET_LEFT, "Back to thread", false, true).on_hover_text("Back to thread (Esc)").clicked() {
+                        back = true;
+                    }
+                    ui.label(RichText::new("Review").font(medium(14.0)).color(p().text));
+                    ui.add(egui::Label::new(RichText::new(&thread_title).size(13.0).color(p().muted)).truncate());
                 });
             });
         ui.painter().hline(header.response.rect.x_range(), header.response.rect.bottom(), Stroke::new(1.0, p().line));
@@ -811,14 +742,11 @@ impl App {
                         summary_card(ui, by, state, running, &detail, &data, &files, &mut actions);
 
                         if state != Reviewed::Failed && !files.is_empty() {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.label(RichText::new("Changed files").font(medium(12.0)).color(p().muted));
-                                ui.label(RichText::new(files.len().to_string()).size(12.0).color(p().faint));
-                            });
-
                             for (idx, file) in files.iter().enumerate() {
                                 let file_comments: Vec<&Finding> = data.comments.iter().filter(|c| c.path == file.path).collect();
+                                if file.lines.is_empty() && file_comments.is_empty() {
+                                    continue;
+                                }
                                 let default_open = file_open_default(file, &file_comments, idx == 0, has_any_primary);
                                 let (open, notes_open, sent_snapshot) = {
                                     let Some(page) = self.review_page.as_ref() else { break };
@@ -829,9 +757,8 @@ impl App {
                                     )
                                 };
                                 let card_id = ui.make_persistent_id(("review-file", &item_id, &file.path));
-                                let top_resp = ui.allocate_exact_size(vec2(0.0, 0.0), Sense::hover()).1;
                                 if scroll_to.as_deref() == Some(file.path.as_str()) {
-                                    top_resp.scroll_to_me(Some(Align::TOP));
+                                    ui.scroll_to_rect(egui::Rect::from_min_size(ui.cursor().min, vec2(0.0, 0.0)), Some(Align::TOP));
                                 }
                                 let (next_open, next_notes) = file_diff_card(
                                     ui,

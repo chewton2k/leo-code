@@ -468,10 +468,11 @@ fn review_data(reply: &str, files: &[FileChange]) -> Option<ReviewData> {
                 .filter(|f| path_matches(named, &f.path))
                 .flat_map(|f| numbered(f).into_iter().map(move |i| (f, i)))
                 .min_by_key(|&(f, i)| if f.nums[i].1 > 0 { (0, f.nums[i].1.abs_diff(r.line)) } else { (1, f.nums[i].0.abs_diff(r.line)) });
-            match near {
-                Some((f, i)) => Some(anchor(f, i, note, severity, title, suggestion)),
-                None => files.iter().find_map(|f| numbered(f).first().map(|&i| anchor(f, i, format!("{named}:{} {note}", r.line), severity, title, suggestion))),
-            }
+            let (f, i, note) = match near {
+                Some((f, i)) => (f, i, note),
+                None => files.iter().find_map(|f| numbered(f).first().map(|&i| (f, i, format!("{named}:{} {note}", r.line))))?,
+            };
+            Some(anchor(f, i, note, severity, title, suggestion))
         })
         .take(FINDINGS)
         .collect();
