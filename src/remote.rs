@@ -1070,6 +1070,10 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             Ok(out) => answer(200, out),
             Err((code, msg)) => answer(code, json!({"error": msg})),
         },
+        ("GET", ["api", "threads", id, "review", item_id]) => match review_json(core, id, item_id) {
+            Ok(out) => answer(200, out),
+            Err(code) => answer(code, json!({})),
+        },
         ("GET", ["api", "threads", id, "media", item_id, idx]) => match serve_media(core, id, item_id, idx) {
             Ok((kind, bytes)) => (200, kind, bytes),
             Err(code) => answer(code, json!({})),
@@ -2041,8 +2045,38 @@ fn item(provider: Provider, i: &Item) -> Value {
             "act": false,
         })
     });
+    let review = match &i.kind {
+        Kind::Review { by, state } => {
+            let data = i.review();
+            let (file_count, added, removed) = data.totals();
+            let (bugs, risks, notes) = data.counts();
+            let first = data.comments.first();
+            let error = if *state == Reviewed::Failed {
+                truncate(i.detail.lines().next().unwrap_or_default().trim(), 400)
+            } else {
+                String::new()
+            };
+            Some(json!({
+                "by": by.name(),
+                "byLabel": by.short_label(),
+                "running": false,
+                "summary": data.summary,
+                "files": file_count,
+                "added": added,
+                "removed": removed,
+                "bugs": bugs,
+                "risks": risks,
+                "notes": notes,
+                "comments": data.comments.len(),
+                "firstTitle": first.map_or("", |f| f.title.as_str()),
+                "firstNote": first.map_or("", |f| f.note.as_str()),
+                "error": error,
+            }))
+        }
+        _ => None,
+    };
     let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
-    let detail = if questions.is_some() || opinion.is_some() { String::new() } else { detail };
+    let detail = if questions.is_some() || opinion.is_some() || review.is_some() { String::new() } else { detail };
     json!({
         "id": i.id,
         "kind": i.role(),
@@ -2056,6 +2090,7 @@ fn item(provider: Provider, i: &Item) -> Value {
         "thread": child,
         "reviewBy": review_by,
         "reviewState": review_state,
+        "review": review,
         "opinion": opinion,
         "check": match i.kind {
             Kind::Check { state, ms, .. } => json!({"state": state, "ms": ms}),
@@ -2224,11 +2259,12 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) 
         }
     }
     core.ensure_loaded(id);
-    let (thread, background, rev, mut rendered, ran, opinions) = {
+    let (thread, background, rev, mut rendered, ran, opinions, reviews) = {
         let state = core.lock();
         let t = readable(&state, id)?;
         let provider = t.provider;
         let mut opinions = Vec::new();
+        let mut reviews = Vec::new();
         let rendered: Vec<Value> = recent(&t.items)
             .into_iter()
             .enumerate()
@@ -2240,6 +2276,9 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) 
                 if matches!(i.kind, Kind::Opinion { .. }) {
                     val["opinion"]["act"] = json!(crate::core::opinion::plan_card(t, &i.id));
                     opinions.push((at, i.id.clone()));
+                }
+                if matches!(i.kind, Kind::Review { state: Reviewed::Running, .. }) {
+                    reviews.push((at, i.id.clone()));
                 }
                 let refs = media_refs(&state, t, &i);
                 if !refs.is_empty() {
@@ -2255,10 +2294,14 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) 
             rendered,
             crate::core::checks::shown_ran_checks(t).into_iter().map(|r| json!({"command": r.command, "output": truncate(r.output, DETAIL_CAP), "failed": r.failed, "stale": r.stale})).collect::<Vec<_>>(),
             opinions,
+            reviews,
         )
     };
     for (at, item_id) in opinions {
         rendered[at]["opinion"]["running"] = json!(core.reviewing(&item_id));
+    }
+    for (at, item_id) in reviews {
+        rendered[at]["review"]["running"] = json!(core.reviewing(&item_id));
     }
     Some(json!({
         "thread": thread,
@@ -4096,6 +4139,61 @@ fn pr_post(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &st
     Ok(json!({"posting": true}))
 }
 
+fn review_fix_message(f: &crate::core::Finding) -> String {
+    let mut msg = format!("Fix this review finding in `{}:{}`", f.path, f.line);
+    if !f.title.is_empty() {
+        msg.push_str(&format!(" — {}", f.title));
+    }
+    msg.push_str(":\n\n");
+    if !f.text.is_empty() {
+        msg.push_str(&format!("```\n{}\n```\n\n", f.text));
+    }
+    msg.push_str(&f.note);
+    if let Some(suggestion) = f.suggestion.as_deref().filter(|s| !s.is_empty()) {
+        msg.push_str(&format!("\n\nSuggested change:\n```\n{suggestion}\n```"));
+    }
+    msg
+}
+
+fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> {
+    core.ensure_loaded(id);
+    let (mut out, is_running_state) = {
+        let state = core.lock();
+        let t = readable(&state, id).ok_or(404u16)?;
+        let item = t.items.iter().find(|i| i.id == item_id).ok_or(404u16)?;
+        let Kind::Review { by, state: rev_state } = item.kind else {
+            return Err(404);
+        };
+        let data = item.review();
+        let closed = state.place(t).is_some_and(|(_, closed)| closed);
+        let title = if t.title.is_empty() { "Thread".to_string() } else { t.title.clone() };
+        let detail = if rev_state == Reviewed::Failed { truncate(item.detail.trim(), DETAIL_CAP) } else { String::new() };
+        let out = json!({
+            "id": item.id,
+            "thread": t.id,
+            "threadTitle": title,
+            "provider": t.provider.name(),
+            "providerLabel": t.provider.short_label(),
+            "busy": t.busy(),
+            "archived": t.archived,
+            "closed": closed,
+            "walled": t.walled,
+            "title": item.text,
+            "by": by.name(),
+            "byLabel": by.short_label(),
+            "state": rev_state,
+            "running": false,
+            "detail": detail,
+            "data": data,
+        });
+        (out, rev_state == Reviewed::Running)
+    };
+    if is_running_state {
+        out["running"] = json!(core.reviewing(item_id));
+    }
+    Ok(out)
+}
+
 fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Value, peer: IpAddr) -> Result<(), u16> {
     if action == ["unarchive"] {
         readable(&core.lock(), id).filter(|t| t.archived && t.parent.is_none()).ok_or(404u16)?;
@@ -4281,6 +4379,60 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                 _ => return Err(400),
             }
             "check"
+        }
+        ["review", item] => {
+            if walled {
+                return Err(403);
+            }
+            let action_kind = body["action"].as_str().ok_or(400u16)?;
+            let path = body["path"].as_str().ok_or(400u16)?;
+            let line = body["line"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(400u16)?;
+            let note = body["note"].as_str().ok_or(400u16)?;
+            core.ensure_loaded(id);
+            match action_kind {
+                "fix" => {
+                    if !provider_on || busy {
+                        return Err(409);
+                    }
+                    let message = {
+                        let state = core.lock();
+                        let t = visible(&state, id).ok_or(404u16)?;
+                        let found = t
+                            .items
+                            .iter()
+                            .find(|i| i.id == *item && matches!(i.kind, Kind::Review { .. }))
+                            .and_then(|i| {
+                                i.review()
+                                    .comments
+                                    .into_iter()
+                                    .find(|f| (f.path.as_str(), f.line, f.note.as_str()) == (path, line, note))
+                            });
+                        found.map(|f| review_fix_message(&f))
+                    };
+                    core.send(id, &message.ok_or(409u16)?);
+                }
+                "dismiss" => {
+                    let exists = {
+                        let state = core.lock();
+                        let t = visible(&state, id).ok_or(404u16)?;
+                        t.items
+                            .iter()
+                            .find(|i| i.id == *item && matches!(i.kind, Kind::Review { .. }))
+                            .is_some_and(|i| {
+                                i.review()
+                                    .comments
+                                    .iter()
+                                    .any(|f| (f.path.as_str(), f.line, f.note.as_str()) == (path, line, note))
+                            })
+                    };
+                    if !exists {
+                        return Err(409);
+                    }
+                    core.drop_findings(id, item, Some((path, line, note)));
+                }
+                _ => return Err(400),
+            }
+            "review"
         }
         ["approvals", item] => {
             decide(core, id, item, body)?;
@@ -7026,6 +7178,105 @@ mod tests {
                 let t = st.thread(&r.id).unwrap();
                 assert_eq!((t.items.len(), t.queue.len()), (items_before, queue_before), "{action} revoke={revoke}");
             }
+        }
+    }
+
+    #[test]
+    fn review_route_serves_data_and_handles_fix_dismiss_and_refusals() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = Running::new();
+        let fake = r._dir.0.join("fake-codex");
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        r.core.update(|st| st.settings.codex.path = fake.to_string_lossy().into_owned());
+        let remote = r.core.remote.get().unwrap();
+        let look = remote.add_device(&r.core, Level::Look).0;
+
+        let data = crate::core::ReviewData {
+            summary: "Found one bug.".into(),
+            files: vec![crate::core::ReviewFile {
+                path: "src/app.rs".into(),
+                summary: "Handles upload".into(),
+                added: 1,
+                removed: 1,
+                lines: ["@@ -1,3 +1,3 @@", " let a = 1;", "-if !ok { return; }", "+if ok { return; }"].map(String::from).into(),
+                nums: vec![(0, 0), (1, 1), (2, 0), (0, 2)],
+            }],
+            comments: vec![crate::core::Finding {
+                path: "src/app.rs".into(),
+                line: 2,
+                new_side: true,
+                text: "if ok { return; }".into(),
+                note: "Condition is inverted.".into(),
+                severity: crate::core::Severity::Bug,
+                title: "Inverted check".into(),
+                suggestion: Some("if !ok { return; }".into()),
+            }],
+        };
+        let mut item = Item::new(Kind::Review { by: Provider::Codex, state: Reviewed::Found(1) }, "Review the changes");
+        item.detail = serde_json::to_string(&data).unwrap();
+        let item_id = item.id.clone();
+        let expected_fix = review_fix_message(&data.comments[0]);
+        r.core.edit(&r.id, |t| t.items.push(item));
+
+        assert_eq!(devices::needs("GET", &["api", "threads", "t1", "review", "r1"]), Level::Look);
+        assert_eq!(devices::needs("POST", &["api", "threads", "t1", "review", "r1"]), Level::Send);
+
+        let route_path = format!("/api/threads/{}/review/{item_id}", r.id);
+        let (code, body) = r.request("GET", &route_path, &look, "");
+        assert_eq!(code, 200, "{body}");
+        let got: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(got["by"], json!("codex"));
+        assert_eq!(got["byLabel"], json!("Codex"));
+        assert_eq!(got["data"]["summary"], json!("Found one bug."));
+        assert_eq!(got["data"]["files"][0]["lines"].as_array().unwrap().len(), 4);
+        assert_eq!(got["data"]["comments"][0]["severity"], json!("bug"));
+        assert_eq!(got["data"]["comments"][0]["suggestion"], json!("if !ok { return; }"));
+
+        let transcript = r.read();
+        let card = transcript["items"].as_array().unwrap().iter().find(|i| i["id"] == item_id).unwrap();
+        assert_eq!(card["detail"], json!(""));
+        assert_eq!(card["review"]["files"], json!(1));
+        assert_eq!(card["review"]["added"], json!(1));
+        assert_eq!(card["review"]["removed"], json!(1));
+        assert_eq!(card["review"]["bugs"], json!(1));
+        assert_eq!(card["review"]["risks"], json!(0));
+        assert_eq!(card["review"]["notes"], json!(0));
+
+        assert_eq!(r.request("GET", &format!("/api/threads/{}/review/missing", r.id), &look, "").0, 404);
+
+        let dismiss_body = json!({"action": "dismiss", "path": "src/app.rs", "line": 2, "note": "Condition is inverted."});
+        let (code, body) = r.request("POST", &route_path, &look, &dismiss_body.to_string());
+        assert_eq!(code, 403, "{body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["needs"], json!("send"));
+
+        r.core.edit(&r.id, |t| t.walled = true);
+        assert_eq!(r.post(&format!("review/{item_id}"), dismiss_body.clone()), 403);
+        assert_eq!(r.post(&format!("review/{item_id}"), json!({"action": "fix", "path": "src/app.rs", "line": 2, "note": "Condition is inverted."})), 403);
+        r.core.edit(&r.id, |t| t.walled = false);
+
+        assert_eq!(r.post(&format!("review/{item_id}"), json!({"action": "bogus", "path": "src/app.rs", "line": 2, "note": "x"})), 400);
+        assert_eq!(r.post(&format!("review/{item_id}"), json!({"action": "dismiss"})), 400);
+        assert_eq!(r.post(&format!("review/{item_id}"), json!({"action": "dismiss", "path": "src/app.rs", "line": 99, "note": "nope"})), 409);
+
+        r.core.update(|st| st.settings.codex.enabled = false);
+        assert_eq!(r.post(&format!("review/{item_id}"), json!({"action": "fix", "path": "src/app.rs", "line": 2, "note": "Condition is inverted."})), 409);
+        r.core.update(|st| st.settings.codex.enabled = true);
+
+        assert_eq!(r.post(&format!("review/{item_id}"), json!({"action": "fix", "path": "src/app.rs", "line": 2, "note": "Condition is inverted."})), 202);
+        assert!(r.core.lock().thread(&r.id).unwrap().items.iter().any(|i| i.kind == Kind::User && i.text == expected_fix));
+
+        assert_eq!(r.post(&format!("review/{item_id}"), dismiss_body.clone()), 202);
+        assert_eq!(r.post(&format!("review/{item_id}"), dismiss_body), 409);
+        let (_, after) = r.request("GET", &route_path, &look, "");
+        let after: Value = serde_json::from_str(&after).unwrap();
+        assert!(after["data"]["comments"].as_array().is_none_or(Vec::is_empty));
+
+        for _ in 0..100 {
+            if !r.core.lock().thread(&r.id).unwrap().busy() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
