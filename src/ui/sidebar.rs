@@ -1021,6 +1021,34 @@ mod tests {
     }
 
     #[test]
+    fn filter_shortcut_opens_a_focused_field_and_escape_restores_the_list() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        let frame = |app: &mut App, events| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                ui.set_width(184.0);
+                app.shortcuts(ui);
+                app.sidebar_body(ui, 450.0);
+            });
+            ctx.data(|d| d.get_temp::<String>(egui::Id::new(FILTER)))
+        };
+        assert_eq!(frame(&mut app, vec![]), None);
+        assert!(app.hot["sidebar-view"].right() <= 184.0);
+        let captain = app.hot["new-captain"];
+        assert_eq!(frame(&mut app, vec![key(Key::F, egui::Modifiers::COMMAND)]).as_deref(), Some(""));
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new(FILTER_EDIT))));
+        assert_eq!(frame(&mut app, vec![egui::Event::Text("test".into())]).as_deref(), Some("test"));
+        assert_eq!(frame(&mut app, vec![key(Key::Escape, egui::Modifiers::NONE)]), None);
+        assert_eq!(app.hot["new-captain"], captain);
+    }
+
+    #[test]
     fn sidebar_draws_only_rows_in_view_and_keeps_their_place() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());

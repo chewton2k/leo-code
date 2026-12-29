@@ -3760,6 +3760,28 @@ END
     }
 
     #[test]
+    fn the_launcher_and_new_tab_button_fit_a_narrow_panel() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 550.0));
+        let frame = |app: &mut App| {
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| app.changes_content(ui));
+        };
+        frame(&mut app);
+        for tab in RightTab::SURFACES {
+            assert!(screen.contains_rect(app.hot[tab.describe().2]), "{tab:?}");
+        }
+        assert_eq!(app.hot["tab-side-chat"].top(), app.hot["tab-code"].top());
+        app.editor.opened = RightTab::SURFACES.to_vec();
+        frame(&mut app);
+        assert!(screen.contains_rect(app.hot["tab-new"]), "{:?}", app.hot["tab-new"]);
+    }
+
+    #[test]
     fn only_selected_and_hovered_panel_tabs_show_close_without_shifting() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
