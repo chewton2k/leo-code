@@ -1551,6 +1551,9 @@ impl App {
     }
 
     pub(super) fn update_git(&mut self, ctx: &egui::Context) {
+        if self.remote_open() {
+            return;
+        }
         self.note_activity(ctx);
         let path = self.git_dir();
         if path != self.git_project || self.thread != self.git_thread {
@@ -2862,6 +2865,9 @@ impl App {
     }
 
     pub(super) fn toggle_terminal(&mut self) {
+        if self.remote_open() {
+            return;
+        }
         let was_hidden = self.page_open() && !self.show_settings;
         self.show_agents = false;
         (self.compare, self.captain_form) = (None, None);

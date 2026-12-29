@@ -536,8 +536,10 @@ impl App {
         let visible = matching_threads(&scope, projects, &filter);
         let query = filter.to_lowercase();
         if filtering {
-            let hit = !visible.is_empty() || shown_projects.iter().any(|proj| proj.name.to_lowercase().contains(&query));
-            let text = match visible.len() {
+            let remote_hits = if self.has_linked_macs() { self.remote_palette_threads(&filter).len() } else { 0 };
+            let total = visible.len() + remote_hits;
+            let hit = total > 0 || shown_projects.iter().any(|proj| proj.name.to_lowercase().contains(&query));
+            let text = match total {
                 _ if !hit => "No matches".to_string(),
                 1 => "1 match".to_string(),
                 n => format!("{n} matches"),
@@ -551,23 +553,30 @@ impl App {
                 p().faint,
             );
         }
-        ui.data_mut(|data| data.insert_temp(filter_id, filter));
+        ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
         {
             let st = self.core.lock();
             self.row_fields = (st.settings.row_status, st.settings.row_plan, st.settings.row_branch);
         }
         let collapsed_id = egui::Id::new(COLLAPSED);
         let mut collapsed = ui.data(|data| data.get_temp::<HashSet<String>>(collapsed_id)).unwrap_or_default();
+        let has_remote_macs = self.has_linked_macs();
         let list = |ui: &mut Ui| {
-            if !filtering {
-                self.captain_rows(ui, &captains, threads);
-            }
-            for proj in shown_projects {
-                if !filtering || proj.name.to_lowercase().contains(&query)
-                    || scope.iter().any(|t| t.project == proj.id && visible.contains(t.id.as_str()))
-                {
-                    self.project_section(ui, proj, &scope, &listed, &visible, filtering, &mut collapsed);
+            let show_local = if has_remote_macs { self.this_mac_header(ui) } else { true };
+            if show_local {
+                if !filtering {
+                    self.captain_rows(ui, &captains, threads);
                 }
+                for proj in shown_projects {
+                    if !filtering || proj.name.to_lowercase().contains(&query)
+                        || scope.iter().any(|t| t.project == proj.id && visible.contains(t.id.as_str()))
+                    {
+                        self.project_section(ui, proj, &scope, &listed, &visible, filtering, &mut collapsed);
+                    }
+                }
+            }
+            if has_remote_macs {
+                self.remote_mac_sections(ui, &filter);
             }
         };
         match end {

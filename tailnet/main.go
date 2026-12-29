@@ -76,6 +76,9 @@ type peerEntry struct {
 	Online bool   `json:"online"`
 }
 
+// Each previewed app gets its own port, so the phone's browser keeps the apps apart. Matches SLOTS in Leo.
+const previewPorts = 32
+
 func main() {
 	if len(os.Args) != 6 {
 		fmt.Fprintln(os.Stderr, "usage: leo-tailnet STATE_DIR HOSTNAME PORT LEO_ADDRESS PREVIEW_ADDRESS")
@@ -118,8 +121,10 @@ func main() {
 	number, err := strconv.Atoi(port)
 	check(err)
 	// Without this port there is no app preview; the rest of phone access still works.
-	if shown, err := server.Listen("tcp", ":"+strconv.Itoa(number+1)); err == nil {
-		go func() { _ = serve(shown, preview, secret, whois, previewSlots, 0) }()
+	for i := range previewPorts {
+		if shown, err := server.Listen("tcp", ":"+strconv.Itoa(number+1+i)); err == nil {
+			go func() { _ = serve(shown, preview, secret, whois, previewSlots, 0) }()
+		}
 	}
 	secured := false
 	secure := func() bool {
@@ -130,8 +135,10 @@ func main() {
 			}
 			secured = true
 			go func() { _ = serve(encrypted, leo, secret, whois, slots, time.Minute) }()
-			if shown, err := server.ListenTLS("tcp", ":8443"); err == nil {
-				go func() { _ = serve(shown, preview, secret, whois, previewSlots, 0) }()
+			for i := range previewPorts {
+				if shown, err := server.ListenTLS("tcp", ":"+strconv.Itoa(8443+i)); err == nil {
+					go func() { _ = serve(shown, preview, secret, whois, previewSlots, 0) }()
+				}
 			}
 		}
 		return true

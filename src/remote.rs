@@ -7,7 +7,13 @@ mod settings;
 use crate::core::Core;
 use crate::state::*;
 pub use devices::Level;
-pub use envs::{LinkedMac, MacState, PairError, display_mac_name as envs_display_name};
+#[cfg(test)]
+pub(crate) use envs::DesktopActionError;
+#[cfg(test)]
+pub(crate) use envs::tests::{add_mac_for_test as envs_add_mac_for_test, set_status_for_test as envs_set_status_for_test};
+
+pub use envs::{DesktopAction, DesktopActionKind, DesktopActionResult, LinkedMac, MacSnapshot, MacState, PairError, display_mac_name as envs_display_name};
+pub use push::AlertKind as RemoteAlertKind;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -169,6 +175,11 @@ impl Remote {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn load_for_test(core: &Core) -> Remote {
+        Self::load(core)
+    }
+
     pub fn reach(&self) -> Reach {
         self.reach.lock().unwrap().clone()
     }
@@ -196,6 +207,13 @@ impl Remote {
     fn repeated(&self, scope: &str, body: &Value) -> bool {
         let key = body["id"].as_str().filter(|k| !k.is_empty() && k.len() <= 64);
         key.is_some_and(|key| !self.first_time(format!("{scope} {key}")))
+    }
+
+    fn forget(&self, scope: &str, body: &Value) {
+        if let Some(key) = body["id"].as_str() {
+            let sent = format!("{scope} {key}");
+            self.sent.lock().unwrap().retain(|k| *k != sent);
+        }
     }
 
     fn set_reach(&self, reach: Reach) -> bool {
@@ -230,6 +248,7 @@ pub fn start(core: &Arc<Core>) {
     if core.remote.set(Remote::load(core)).is_ok() {
         let weak = Arc::downgrade(core);
         std::thread::spawn(move || supervise(&weak));
+        Remote::start_watcher(core);
     }
 }
 
@@ -259,6 +278,7 @@ fn supervise(core: &Weak<Core>) {
             changed |= remote.set_https_host(helper.https_host());
             remote.set_dial_endpoint(helper.dial_endpoint());
             remote.push.ensure_vapid();
+            remote.push.drop_muted_remote(&remote.phone_notify_targets());
             remote.push.dispatch();
             for cmd in remote.push.drain_commands() {
                 if !helper.send_line(&cmd) {
@@ -875,11 +895,13 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
         })),
         ("GET", ["api", "envs"]) => {
             remote.recheck_mac_statuses(core);
-            answer(200, envs::envs_json(core, remote, level))
+            let muted = remote.device_muted_macs(&fingerprint(&request.token));
+            answer(200, envs::envs_json(core, remote, level, &muted))
         }
         ("POST", ["api", "envs", "refresh"]) => {
             remote.refresh_mac_statuses(core);
-            answer(200, envs::envs_json(core, remote, level))
+            let muted = remote.device_muted_macs(&fingerprint(&request.token));
+            answer(200, envs::envs_json(core, remote, level, &muted))
         }
         ("GET", ["api", "envs", "peers"]) => {
             remote.refresh_peers(core);
@@ -901,6 +923,21 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
                 }
                 Ok(None) => answer(404, json!({"error": "That Mac is not linked."})),
                 Err(why) => answer(500, json!({"error": why})),
+            }
+        }
+        ("PATCH", ["api", "envs", mac_id, "notify"]) => {
+            if !remote.has_linked_mac(mac_id) {
+                return answer(404, json!({"error": "That Mac is not linked."}));
+            }
+            let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
+                return answer(400, json!({"error": "Invalid JSON request body."}));
+            };
+            let Some(notify) = body["notify"].as_bool() else {
+                return answer(400, json!({"error": "Invalid notify value."}));
+            };
+            match remote.set_device_mac_notify(core, &fingerprint(&request.token), mac_id, notify) {
+                Ok(_) => answer(200, json!({"notify": notify})),
+                Err(code) => answer(code, json!({})),
             }
         }
         (method, ["api", "envs", mac_id, rest @ ..]) => {
@@ -1320,6 +1357,7 @@ fn summary(state: &State, t: &Thread) -> Value {
         "project": t.project,
         "title": if t.title.is_empty() { &t.name } else { &t.title },
         "provider": t.provider.short_label(),
+        "providerId": t.provider.name(),
         "engine": t.provider.name(),
         "model": t.model,
         "modelLabel": model_label(state, &t.model),
@@ -1343,6 +1381,8 @@ fn summary(state: &State, t: &Thread) -> Value {
         "art": art.split(' ').next(),
         "who": who,
         "captain": captain.filter(|_| State::is_captain_lead(t)).map(|c| json!({"name": c.name, "role": c.role, "chief": c.chief})),
+        "pinned": t.pinned,
+        "turn": t.turn,
         "keepWorking": keep_working_eligible(state, t).then(|| thread_keep_mode(t)).flatten(),
         "keepWorkingAt": keep_working_eligible(state, t).then(|| t.harness.until.as_ref().map(|u| u.at)).flatten(),
     })
@@ -1648,6 +1688,16 @@ fn set_cached_totals(remote: &Remote, cwd: &str, found: Option<(usize, usize)>) 
 fn opened(core: &Arc<Core>, remote: &Remote, state: &State, t: &Thread) -> Value {
     let workers = state.descendants(&t.id).iter().filter(|w| state.thread(w).is_some_and(Thread::busy)).count();
     let cwd = crate::state::thread_dir(state, t);
+    let home = std::env::var("HOME").unwrap_or_default();
+    let folder = if cwd.is_empty() {
+        String::new()
+    } else if t.project.is_empty() {
+        "Captain's folder".into()
+    } else if t.cwd.is_some() {
+        std::path::Path::new(&cwd).file_name().map_or_else(|| cwd.clone(), |n| n.to_string_lossy().into_owned())
+    } else {
+        crate::ui::tilde(&cwd, &home)
+    };
     let (has_repo, totals) = cached_totals(core, remote, &cwd);
     let mut out = summary(state, t);
     out["busy"] = json!(t.busy() || t.harness.measuring);
@@ -1656,6 +1706,9 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, t: &Thread) -> Value
     out["hasRepo"] = json!(has_repo);
     out["hasFolder"] = json!(!cwd.is_empty());
     out["canRun"] = json!(!t.walled && state.project(&t.project).is_some());
+    out["folder"] = json!(folder);
+    out["contextTokens"] = json!(t.context_tokens);
+    out["contextWindow"] = json!(t.effective_context_window());
     out["scriptRunning"] = json!(core.script_run(&t.id).is_some_and(|r| r.running()));
     out["changes"] = totals.map_or(Value::Null, |(added, removed)| json!({"added": added, "removed": removed}));
     let open = shown(state, t);
@@ -1664,7 +1717,16 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, t: &Thread) -> Value
 }
 
 fn listing(state: &State) -> Value {
-    let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(|t| summary(state, t)).collect();
+    let held = crate::core::still_working(state);
+    // Whether to alert is this Mac's call; a linked Mac watching this list cannot work these out.
+    let row = |t: &Thread| {
+        let mut row = summary(state, t);
+        row["muted"] = json!(state.muted(t));
+        row["stopped"] = json!(push::ended_by_person(t));
+        row["held"] = json!(held.contains(t.id.as_str()));
+        row
+    };
+    let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(row).collect();
     let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": p.name})).collect();
     json!({
         "api": 1,
@@ -1746,6 +1808,10 @@ fn item(provider: Provider, i: &Item) -> Value {
         Kind::Child { thread } => Some(thread),
         _ => None,
     };
+    let (review_by, review_state) = match &i.kind {
+        Kind::Review { by, state } => (Some(by.name()), Some(*state)),
+        _ => (None, None),
+    };
     let questions = if open { i.questions() } else { None };
     let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
     let detail = if questions.is_some() { String::new() } else { detail };
@@ -1756,9 +1822,12 @@ fn item(provider: Provider, i: &Item) -> Value {
         "detail": detail,
         "diff": truncate(&i.diff, DETAIL_CAP),
         "dispatch": i.dispatch,
+        "done": i.done,
         "attachments": i.attachments.len(),
         "failed": i.kind == Kind::Tool && tool_failed(provider, i),
         "thread": child,
+        "reviewBy": review_by,
+        "reviewState": review_state,
         "question": approval && i.text == QUESTION,
         "questions": questions,
         "waiting": open,
@@ -3009,10 +3078,10 @@ fn preview_open(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token
     script_thread(core, id).map_err(refused)?;
     let port = body["port"].as_u64().and_then(|port| u16::try_from(port).ok()).ok_or_else(|| refused((400, "Type a port, such as 3000.".into())))?;
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
-    let ticket = remote.preview.open(core, id, port, token, peer.machine_id.as_deref()).map_err(refused)?;
+    let (ticket, slot) = remote.preview.open(core, id, port, token, peer.machine_id.as_deref()).map_err(refused)?;
     core.notice(id, format!("Showing the app on port {port} to your phone."));
     core.log_event("remote", id, json!({"action": "preview", "port": port, "peer": peer.ip.to_string()}));
-    Ok(json!({"ticket": ticket, "port": preview::PORT, "tlsPort": preview::TLS_PORT}))
+    Ok(json!({"ticket": ticket, "port": preview::PORT + slot, "tlsPort": preview::TLS_PORT + slot}))
 }
 
 fn preview_close(core: &Arc<Core>, remote: &Remote, id: &str, token: &str, peer: &Peer) -> Result<(), Reply> {
@@ -3212,7 +3281,10 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             }
             mark_uploads_sent(remote, body);
             if steer && images.is_empty() && !(busy && !provider.supports_steer()) {
-                core.steer(id, &text).map_err(|_| 409u16)?;
+                core.steer(id, &text).map_err(|_| {
+                    remote.forget(id, body);
+                    409u16
+                })?;
             } else {
                 core.send_with(id, &text, images);
             }
@@ -5284,7 +5356,7 @@ mod tests {
             });
             App(child)
         };
-        let mut app = serve("HTTP/1.1 302 Found\r\nLocation: http://localhost:PORT/home\r\nSet-Cookie: leo_preview=stolen\r\nSet-Cookie: app=1\r\nCache-Control: max-age=600\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nhi".replace("PORT", &port.to_string()).as_str());
+        let mut app = serve("HTTP/1.1 302 Found\r\nLocation: http://localhost:PORT/home\r\nSet-Cookie: leo_preview=stolen\r\nSet-Cookie: app=1\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Credentials: true\r\nCache-Control: max-age=600\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nhi".replace("PORT", &port.to_string()).as_str());
         let deadline = Instant::now() + Duration::from_secs(20);
         let ticket = loop {
             let (code, body) = api(&open, json!({"port": port}));
@@ -5305,6 +5377,10 @@ mod tests {
         let cookie = opened.split("Set-Cookie: ").nth(1).unwrap().split(';').next().unwrap().to_string();
 
         assert!(ask_at(stranger, format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nCookie: {cookie}\r\n\r\n")).starts_with("HTTP/1.1 401"), "another machine");
+        assert!(ask(format!("GET / HTTP/1.1\r\nHost: mac:47435\r\nCookie: {cookie}\r\n\r\n")).starts_with("HTTP/1.1 401"), "another app's address");
+        for origin in ["http://mac:47435", "null"] {
+            assert!(ask(format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nOrigin: {origin}\r\nCookie: {cookie}\r\n\r\n")).starts_with("HTTP/1.1 403"), "{origin}");
+        }
         assert!(ask(format!("GET /sw.js HTTP/1.1\r\nHost: mac:47434\r\nService-Worker: script\r\nCookie: {cookie}\r\n\r\n")).starts_with("HTTP/1.1 403"));
         assert!(ask(format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nContent-Length: 1\r\nContent-Length: 2\r\nCookie: {cookie}\r\n\r\nab")).starts_with("HTTP/1.1 400"));
         let answer = ask(format!(
@@ -5321,6 +5397,7 @@ mod tests {
         assert!(!saw.contains("leo_") && !saw.contains("/leak"), "{saw}");
 
         assert!(answer.contains("Set-Cookie: leo_token=; Path=/; Max-Age=0"), "{answer}");
+        assert!(!answer.contains("Access-Control-") && answer.contains("Cross-Origin-Resource-Policy: same-origin\r\n"), "{answer}");
 
         let get = format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nCookie: {cookie}\r\n\r\n");
         let silent = serve("");
@@ -6330,6 +6407,7 @@ mod tests {
         );
         assert_eq!(code, 403, "walled captain on target must still refuse Antigravity");
 
+        let _pipe = target.claude();
         let (code, _) = home.send(
             &format!("/api/envs/{mac_id}/threads/{}/messages", target.id),
             json!({"text": "run check", "id": "dup-id-1", "walled": false, "walls": []}),
@@ -6349,7 +6427,6 @@ mod tests {
         assert_eq!(user_count, 1, "repeated message id must be used once");
         assert!(still_walled, "caller cannot clear walls on target");
 
-        let _pipe = target.claude();
         let mut approval = Item::new(Kind::Approval { request: "0".into(), answer: None }, "Run command?");
         approval.detail = "echo hi".into();
         let item_id = target.ask(approval);
@@ -6580,5 +6657,87 @@ mod tests {
         huge_stop.store(true, Ordering::Relaxed);
         let _ = slow_thread.join();
         let _ = huge_thread.join();
+    }
+
+    #[test]
+    fn the_listing_tells_a_watching_mac_what_not_to_alert_about() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = Core::new(crate::store::Store::open(dir.0.clone()), || {});
+        let project = core.open_project(&dir.0.to_string_lossy());
+        let id = core.new_thread(&project, Provider::Codex, "default", None);
+        let flags = || {
+            let out = listing(&core.lock());
+            let row = &out["threads"][0];
+            (row["muted"].clone(), row["stopped"].clone(), row["held"].clone())
+        };
+        assert_eq!(flags(), (json!(false), json!(false), json!(false)));
+        core.edit(&id, |t| (t.muted, t.last_turn_stopped) = (true, true));
+        assert_eq!(flags(), (json!(true), json!(true), json!(false)));
+    }
+
+    #[test]
+    fn phone_notify_setting_is_per_device_and_push_targets_only_unmuted_subscribers() {
+        let home = Running::new();
+        let remote = home.core.remote.get().unwrap();
+        let (phone_b, _) = remote.add_device(&home.core, Level::Look);
+        let mac_id = envs::tests::add_mac_for_test(remote, &home.core, "leo-studio", "Mac Studio", Level::Look, "k-studio");
+        remote.push.handle_helper_line(r#"{"vapid":{"public":"PUB","private":"PRIV"}}"#, &home.core.store);
+
+        let sub_a = json!({"endpoint": "https://web.push.apple.com/phone-a", "keys": {"p256dh": "p1", "auth": "a1"}, "prefs": {"finished": false}});
+        let sub_b = json!({"endpoint": "https://web.push.apple.com/phone-b", "keys": {"p256dh": "p2", "auth": "a2"}, "prefs": {"finished": false}});
+        remote.push.subscribe(&home.core.store, &sub_a, &fingerprint(&home.token)).unwrap();
+        remote.push.subscribe(&home.core.store, &sub_b, &fingerprint(&phone_b)).unwrap();
+
+        let (code, body) = home.request("PATCH", &format!("/api/envs/{mac_id}/notify"), &home.token, r#"{"notify":false}"#);
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["notify"], false);
+
+        let (_, envs_a) = home.get("/api/envs");
+        assert_eq!(envs_a["macs"][0]["notify"], false);
+        let (code_b, envs_b_raw) = home.request("GET", "/api/envs", &phone_b, "");
+        assert_eq!(code_b, 200);
+        let envs_b: Value = serde_json::from_str(&envs_b_raw).unwrap();
+        assert_eq!(envs_b["macs"][0]["notify"], true);
+        assert!(remote.linked_macs()[0].0.notify);
+
+        let reloaded = Remote::load(&home.core);
+        assert!(reloaded.device_muted_macs(&fingerprint(&home.token)).contains(&mac_id));
+        assert!(!reloaded.device_muted_macs(&fingerprint(&phone_b)).contains(&mac_id));
+
+        let alert_for = |kind| push::AlertEvent {
+            kind,
+            thread_id: "t-remote".into(),
+            mac_id: Some(mac_id.clone()),
+            mac_name: Some("Mac Studio".into()),
+            title: "Build".into(),
+            detail: String::new(),
+            walled: false,
+            question: false,
+            command: false,
+        };
+        remote.push.enqueue_remote_alerts(vec![
+            (fingerprint(&phone_b), alert_for(push::AlertKind::Finished)),
+            (fingerprint(&phone_b), alert_for(push::AlertKind::Approval)),
+        ]);
+        remote.push.dispatch();
+        let sent = remote.push.drain_commands();
+        assert_eq!(sent.len(), 1);
+        let cmd: Value = serde_json::from_str(&sent[0]).unwrap();
+        assert_eq!(cmd["push"]["endpoint"], "https://web.push.apple.com/phone-b");
+        let payload: Value = serde_json::from_str(cmd["push"]["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["mac"], mac_id);
+        assert_eq!(payload["thread"], "t-remote");
+        assert_eq!(payload["body"], "Build needs your approval on Mac Studio");
+
+        remote.push.enqueue_remote_alerts(vec![(fingerprint(&phone_b), alert_for(push::AlertKind::Finished))]);
+        remote.push.drop_muted_remote(&[(fingerprint(&phone_b), [mac_id.clone()].into())]);
+        remote.push.dispatch();
+        assert!(remote.push.drain_commands().is_empty(), "switched off after it was raised");
+
+        assert_eq!(home.request("PATCH", "/api/envs/missing/notify", &home.token, r#"{"notify":false}"#).0, 404);
+        assert_eq!(home.request("PATCH", &format!("/api/envs/{mac_id}/notify"), &home.token, r#"{"notify":"yes"}"#).0, 400);
+
+        remote.remove_linked_mac(&home.core, &mac_id).unwrap();
+        assert!(!remote.device_muted_macs(&fingerprint(&home.token)).contains(&mac_id));
     }
 }

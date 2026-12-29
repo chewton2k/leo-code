@@ -33,6 +33,7 @@ pub(crate) use media::{PAGE_CAP as MEDIA_PAGE_CAP, file_refs as media_file_refs,
 mod palette;
 mod picker;
 mod preview;
+mod remote_view;
 mod shells;
 mod activity;
 mod animals;
@@ -55,6 +56,7 @@ mod widgets;
 use keys::{Action, Bound, Keys, SHORTCUTS};
 use settings::*;
 use toast::{Toast, ToastAction, Tone};
+pub(crate) use widgets::tilde;
 pub use widgets::*;
 
 type Job<T> = Arc<Mutex<Option<T>>>;
@@ -264,6 +266,7 @@ pub struct App {
     keys: Keys,
     recording: Option<Action>,
     environments: environments::Panel,
+    remote_ui: remote_view::RemoteUi,
     rebind_refused: Option<String>,
 }
 
@@ -367,6 +370,7 @@ impl App {
             keys: Keys::new(&settings.shortcuts),
             recording: None,
             environments: Default::default(),
+            remote_ui: Default::default(),
             rebind_refused: None,
             core,
             _lock: lock,
@@ -516,6 +520,7 @@ impl App {
     }
 
     fn select_project(&mut self, id: String) {
+        self.clear_remote();
         self.editor.expanded = false;
         self.shells.wants_focus = false;
         if self.project.as_deref() != Some(&id) {
@@ -533,6 +538,7 @@ impl App {
     }
 
     fn open_thread(&mut self, project: String, thread: String) {
+        self.clear_remote();
         self.editor.expanded = false;
         self.shells.wants_focus = false;
         self.show_agents = false;
@@ -623,6 +629,17 @@ impl App {
         let Some(id) = ctx.data_mut(|d| d.remove_temp::<String>(clicked_notification())) else { return };
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if let Some(rest) = id.strip_prefix("env:")
+            && let Some((mac_id, thread_id)) = rest.split_once(':')
+        {
+            let exists = self.core.remote.get().is_some_and(|r| r.has_linked_mac(mac_id));
+            if exists && !thread_id.is_empty() {
+                self.open_remote_thread(mac_id.to_string(), thread_id.to_string());
+                self.show_shortcuts = false;
+                self.close_palette();
+            }
+            return;
+        }
         self.reveal_thread(id);
     }
 
@@ -642,6 +659,7 @@ impl App {
     }
 
     fn new_thread(&mut self) {
+        self.clear_remote();
         self.editor.expanded = false;
         self.shells.wants_focus = false;
         let st = self.core.lock();
@@ -768,6 +786,9 @@ impl App {
     }
 
     fn send(&mut self) {
+        if self.remote_open() {
+            return;
+        }
         self.sync_draft();
         if composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return;
@@ -835,6 +856,9 @@ impl App {
     }
 
     fn leo_command(&mut self, id: &str, name: &str, arg: &str) {
+        if self.remote_open() {
+            return;
+        }
         match name {
             "leo:goal" => self.core.set_goal(id, arg),
             "leo:until" => self.core.set_until(id, arg),
@@ -850,6 +874,9 @@ impl App {
 
     /// Deliver the draft into the running turn now; the draft stays if that fails.
     fn steer(&mut self) {
+        if self.remote_open() {
+            return;
+        }
         self.sync_draft();
         if composer::has_images(self.draft_key()) || composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 || composer::is_leo_command(&self.draft) {
             self.send();
@@ -900,6 +927,9 @@ impl App {
             (Action::Symbols, palette::Mode::Symbols),
         ] {
             if self.keys.consume(ctx, action) {
+                if self.remote_open() && matches!(mode, palette::Mode::Files | palette::Mode::Symbols) {
+                    return false;
+                }
                 self.show_shortcuts = false;
                 if self.palette.as_ref().is_none_or(|p| p.mode != mode) {
                     self.palette = Some(palette::Palette::new(mode));
@@ -927,11 +957,14 @@ impl App {
         if self.keys.consume(ctx, Action::Sidebar) {
             self.sidebar_hidden = !self.sidebar_hidden;
         }
+        if !self.show_settings && !self.page_open() && matches!(self.remote_ui.selected, Some(remote_view::RemoteTarget::Thread { .. })) && self.keys.consume(ctx, Action::Find) {
+            self.remote_ui.find.get_or_insert_with(Default::default).focused = false;
+        }
         if !self.show_settings && !self.page_open() && self.thread.is_some() && self.keys.consume(ctx, Action::Find) {
             self.find.get_or_insert_with(Default::default).focused = false;
         }
         if !self.show_settings && self.keys.consume(ctx, Action::Filter) {
-            if self.show_changes && !self.page_open() && self.editor.tab == changes::RightTab::Code && self.editor.open_path.is_some() {
+            if !self.remote_open() && self.show_changes && !self.page_open() && self.editor.tab == changes::RightTab::Code && self.editor.open_path.is_some() {
                 self.editor.open_find();
             } else {
                 self.sidebar_hidden = false;
@@ -939,25 +972,35 @@ impl App {
             }
         }
         if !self.show_settings && !self.page_open() {
-            let next = self.thread.as_ref().and_then(|id| {
-                let st = self.core.lock();
-                st.thread(id).and_then(|t| t.queue.first().map(|text| (id.clone(), text.clone())))
-            });
-            if let Some((id, text)) = next
-                && self.keys.consume(ctx, Action::SendQueued)
-                && let Err(Some(why)) = self.core.send_queued_now(&id, 0, &text)
-            {
-                self.toast_as(Tone::Warn, why);
+            if self.remote_open() {
+                let _ = self.keys.consume(ctx, Action::SendQueued);
+            } else {
+                let next = self.thread.as_ref().and_then(|id| {
+                    let st = self.core.lock();
+                    st.thread(id).and_then(|t| t.queue.first().map(|text| (id.clone(), text.clone())))
+                });
+                if let Some((id, text)) = next
+                    && self.keys.consume(ctx, Action::SendQueued)
+                    && let Err(Some(why)) = self.core.send_queued_now(&id, 0, &text)
+                {
+                    self.toast_as(Tone::Warn, why);
+                }
             }
             for (action, back) in [(Action::PrevPrompt, true), (Action::NextPrompt, false)] {
                 if self.keys.consume(ctx, action) {
-                    self.prompt_step = Some(back);
+                    if self.remote_open() {
+                        self.remote_ui.prompt_step = Some(back);
+                    } else {
+                        self.prompt_step = Some(back);
+                    }
                 }
             }
         }
         if ctx.input_mut(|i| i.consume_key(M::CTRL | M::SHIFT, Key::Tab)) {
-            self.cycle_thread(ui, true);
-        } else if ctx.input_mut(|i| i.consume_key(M::CTRL, Key::Tab)) {
+            if !self.remote_open() {
+                self.cycle_thread(ui, true);
+            }
+        } else if ctx.input_mut(|i| i.consume_key(M::CTRL, Key::Tab)) && !self.remote_open() {
             self.cycle_thread(ui, false);
         }
         let terminal_focused = self.terminal_focused();
@@ -970,7 +1013,7 @@ impl App {
             || self.cancel_lineage_popover(ctx)
             || composer::menu_open(ctx)
             || (!self.show_settings && !self.sidebar_hidden && self.sidebar_wants_escape(ctx))
-            || (!self.page_open() && self.find.is_some())
+            || (!self.page_open() && (self.find.is_some() || self.remote_ui.find.is_some()))
             || self.compare.as_ref().is_some_and(compare::Compare::dialog_open)
             || self.escape_text_edit.is_some();
         if !escape_taken && self.selection_bar.is_some() && ctx.input_mut(|i| i.consume_key(M::NONE, Key::Escape)) {
@@ -979,9 +1022,11 @@ impl App {
         }
         let [n, o, d, j, tick] = [Action::NewThread, Action::OpenProject, Action::Changes, Action::Waiting, Action::Terminal]
             .map(|action| self.keys.consume(ctx, action));
+        // Another Mac's composer reads its own ⌘↵.
+        let remote_open = self.remote_open();
         let (enter, esc) = ctx.input_mut(|i| {
             (
-                i.consume_shortcut(&K::new(M::COMMAND, Key::Enter)),
+                !remote_open && i.consume_shortcut(&K::new(M::COMMAND, Key::Enter)),
                 !escape_taken && (self.show_settings || !terminal_focused)
                     && i.events.iter().any(first_escape) && i.consume_key(M::NONE, Key::Escape),
             )
@@ -1005,8 +1050,9 @@ impl App {
         if !terminal_focused && self.keys.consume(ctx, Action::Details) {
             self.details = !self.details;
             self.tool_toggles.clear();
+            self.remote_ui.tool_toggles.clear();
         }
-        if enter && !self.page_open() && !self.show_settings && !terminal_focused
+        if enter && !self.remote_open() && !self.page_open() && !self.show_settings && !terminal_focused
             && ctx.memory(|m| m.focused()).is_none_or(|id| self.draft_key().is_some_and(|key| id == composer::draft_id().with(key)))
         {
             let (busy, queues) = {
@@ -1034,7 +1080,7 @@ impl App {
             self.show_changes = false;
             return false;
         }
-        esc
+        esc && !self.remote_open()
     }
 
     fn check_quit_shortcut(&mut self, ctx: &egui::Context) {
@@ -1226,6 +1272,9 @@ impl App {
     }
 
     fn toggle_changes(&mut self) {
+        if self.remote_open() {
+            return;
+        }
         let showing = self.panel_showing() && self.editor.tab == changes::RightTab::Changes;
         self.editor.tab = changes::RightTab::Changes;
         self.set_panel(!showing);
@@ -1387,6 +1436,7 @@ impl eframe::App for App {
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.diag.frame(ctx.input(|i| i.unstable_dt));
         let pending = self.watch_agents(focused);
+        self.watch_remote_alerts(focused);
         crate::mac::set_badge(if pending > 0 && !focused { Some(pending.to_string()) } else { None }.as_deref());
     }
 
@@ -1428,6 +1478,7 @@ impl eframe::App for App {
         }
         crate::theme::follow_system(&ctx, &theme, reduce_motion);
         self.hold_view(&ctx);
+        self.poll_remote(&ctx);
         if self.thread.is_some() || self.composing {
             (self.compare, self.captain_form) = (None, None);
         }
@@ -1468,9 +1519,12 @@ impl eframe::App for App {
             ctx.copy_text(text);
             self.toast_as(Tone::Good, "Diagnostics copied");
         }
-        self.update_git(&ctx);
+        if !self.remote_open() {
+            self.update_git(&ctx);
+        }
         self.tick_editor(&ctx);
-        let editor_workspace = self.editor.expanded && self.show_changes && !self.page_open();
+        let remote_on = self.remote_open() && !self.page_open();
+        let editor_workspace = !remote_on && self.editor.expanded && self.show_changes && !self.page_open();
         let overlay = ctx.viewport_rect().width() < changes::OVERLAY_BELOW;
         let was_changes = self.show_changes;
         // The full view has no slide of its own; snap the panel closed before clearing expanded.
@@ -1480,17 +1534,20 @@ impl eframe::App for App {
             self.editor.expanded = false;
         }
         let room = ui.available_width();
-        if !editor_workspace && !self.page_open() && !overlay {
+        if !remote_on && !editor_workspace && !self.page_open() && !overlay {
             self.changes_panel(ui);
         }
         let was_terminal = self.show_terminal;
-        let drawer = ctx.animate_bool_responsive(egui::Id::new("terminal").with("animation"), self.show_terminal);
-        if drawer > 0.0 && !self.page_open() {
+        let drawer = ctx.animate_bool_responsive(egui::Id::new("terminal").with("animation"), self.show_terminal && !remote_on);
+        if drawer > 0.0 && !self.page_open() && !remote_on {
             self.terminal_drawer(ui);
         }
         let changes_bottom = ui.available_rect_before_wrap().bottom();
         egui::CentralPanel::default().frame(Frame::new().fill(p().page)).show(ui, |ui| {
-            if editor_workspace {
+            if remote_on {
+                self.side.card = false;
+                self.remote_main(ui);
+            } else if editor_workspace {
                 self.side.card = false;
                 let full = ui.max_rect();
                 Frame::new().fill(p().ground).show(ui, |ui| {
@@ -1518,12 +1575,12 @@ impl eframe::App for App {
         });
         let overlay_slide = ctx.animate_bool_responsive(
             egui::Id::new("changes-overlay").with("animation"),
-            self.show_changes && overlay && !editor_workspace && !self.page_open(),
+            !remote_on && self.show_changes && overlay && !editor_workspace && !self.page_open(),
         );
-        if !editor_workspace && overlay && !self.page_open() && overlay_slide > 0.0 {
+        if !remote_on && !editor_workspace && overlay && !self.page_open() && overlay_slide > 0.0 {
             self.changes_overlay(&ctx, changes_bottom, overlay_slide);
         }
-        if !self.page_open() && self.project.is_some() {
+        if !remote_on && !self.page_open() && self.project.is_some() {
             self.window_toggles(&ctx);
         }
         self.selection_bar_ui(&ctx);
@@ -1850,6 +1907,63 @@ impl App {
         self.watch_sig = Some(sig);
         self.last_pending = pending;
         pending
+    }
+
+    fn watch_remote_alerts(&mut self, focused: bool) {
+        if self.first_frame {
+            return;
+        }
+        let Some(remote) = self.core.remote.get() else { return };
+        let alerts = remote.take_desktop_alerts();
+        if alerts.is_empty() {
+            return;
+        }
+        let settings = self.core.lock().settings.clone();
+        let macs = remote.linked_macs();
+        let mut sound = false;
+        for alert in alerts {
+            let Some((mac, _)) = macs.iter().find(|(m, _)| m.id == alert.mac_id) else { continue };
+            if !settings.notify || !mac.notify {
+                continue;
+            }
+            let status = match alert.kind {
+                crate::remote::RemoteAlertKind::Approval => Status::WaitingApproval,
+                crate::remote::RemoteAlertKind::Failed => Status::Failed,
+                crate::remote::RemoteAlertKind::Finished => Status::Idle,
+            };
+            if !alerts_on(&settings, status) {
+                continue;
+            }
+            let on_screen = self.thread_view_visible()
+                && self.remote_ui.selected_thread() == Some((alert.mac_id.as_str(), alert.thread_id.as_str()));
+            if focused {
+                if !on_screen {
+                    let (what, tone) = match alert.kind {
+                        crate::remote::RemoteAlertKind::Approval => ("needs you", Tone::Ask),
+                        crate::remote::RemoteAlertKind::Finished => ("finished", Tone::Good),
+                        crate::remote::RemoteAlertKind::Failed => ("stopped with an error", Tone::Bad),
+                    };
+                    self.toast_with_action(
+                        format!("“{}” {what} — on {}", alert.title, alert.mac_name),
+                        "Open",
+                        ToastAction::OpenRemoteThread { mac_id: alert.mac_id, thread_id: alert.thread_id },
+                    )
+                    .tone = tone;
+                }
+                continue;
+            }
+            let body = match alert.kind {
+                crate::remote::RemoteAlertKind::Approval => format!("{} needs you on {}", alert.name, alert.mac_name),
+                crate::remote::RemoteAlertKind::Finished => format!("{} finished on {}", alert.name, alert.mac_name),
+                crate::remote::RemoteAlertKind::Failed => format!("{} stopped with an error on {}", alert.name, alert.mac_name),
+            };
+            let target = format!("env:{}:{}", alert.mac_id, alert.thread_id);
+            notify(Some(&target), &alert.title, &body);
+            sound = true;
+        }
+        if sound && settings.notify_sound {
+            play_sound(&settings.sound_name);
+        }
     }
 }
 

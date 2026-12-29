@@ -256,7 +256,7 @@ pub(super) fn compact(n: u64) -> String {
     if (v * 10.0).round() >= 1000.0 { format!("{v:.0}{u}") } else { format!("{v:.1}{u}") }
 }
 
-pub(super) fn tilde(path: &str, home: &str) -> String {
+pub(crate) fn tilde(path: &str, home: &str) -> String {
     path.strip_prefix(home.trim_end_matches('/'))
         .filter(|rest| !home.is_empty() && (rest.is_empty() || rest.starts_with('/')))
         .map_or_else(|| path.to_owned(), |rest| format!("~{rest}"))

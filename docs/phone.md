@@ -85,7 +85,7 @@ The **Settings** tab splits phone preferences from Mac settings. Under **This ph
 | `GET /api/threads/{id}/run` | | `{scripts, run, blocked}`; the project's saved scripts and this thread's latest run `{script, running, seconds, ended, output, redacted}`. Needs **Send and approve** |
 | `POST /api/threads/{id}/run` | `{"script": "npm test"}` | 202; runs one saved script, exactly as written, in the thread's folder, outside every sandbox. `403` on walled threads, `409` if it is not a saved script, one is already running, or Leo is fixing a pull request there |
 | `POST /api/threads/{id}/run/stop` | | `{}`; stops it. Quitting Leo, or archiving or deleting the thread, stops it too |
-| `POST /api/threads/{id}/preview` | `{"port": 3000}` | `{ticket, port, tlsPort}`; shares one dev server with this phone. `409` if nothing running from the thread's project folder listens there |
+| `POST /api/threads/{id}/preview` | `{"port": 3000}` | `{ticket, port, tlsPort}`, the last two being this app's own ports; shares one dev server with this phone. `409` if nothing running from the thread's project folder listens there |
 | `POST /api/threads/{id}/preview/stop` | | `{}` |
 | `POST /api/handoff` | | Signs in the installed iOS app: the key goes into a cookie that scripts cannot read, for 10 minutes. `PUT` takes it, `DELETE` drops it |
 | `POST /api/threads/{id}/commit` | `{"message": "…", "version": "…"}` | `{commit}`; commits the staged files, or this thread's uncommitted files when nothing is staged. `409` if they changed since `version` was read |
@@ -119,9 +119,10 @@ The API has no terminal and no way to read arbitrary files, though a thread's it
 
 A thread's **Run** button can show a dev server, such as `localhost:3000`, in the phone's browser.
 
-- It is served on its own port (47434, or 8443 with HTTPS), so the app's code cannot read the phone's Leo key or call Leo.
+- Each app is served on a port of its own (47434 to 47465, or 8443 to 8474 with HTTPS), so the app's code cannot read the phone's Leo key, call Leo or read another app. Requests from any other address are refused.
 - Only the phone that opened it can reach it, while it stays paired at **Send and approve**. The level, the server and the folder are checked again as it is used.
 - One port at a time, and only a program running from the thread's project folder. A server inside Docker is refused.
-- Every app is shown at the same address. Opening a different one clears what the last one stored there, and apps cannot install service workers, but a tab you left open on one app can still read the next one.
+- An app keeps its port, so what it stores on the phone is still there next time. After 32 different apps, the one opened longest ago gives up its port. Apps cannot install service workers.
+- Cookies are shared between ports, as they are for `localhost` on your Mac: a tab left open on one app can read another's cookies unless they are `HttpOnly`. Opening a different app removes the cookies the last one set.
 - **Stop sharing**, turning phone access off, quitting Leo or 12 hours closes it.
 - The app is reached over your tailnet, never the public internet. If it calls a second local port, those calls do not work from the phone.

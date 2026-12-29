@@ -3,6 +3,9 @@ use std::sync::atomic::AtomicU64;
 
 pub(super) const PORT: u16 = 47434;
 pub(super) const TLS_PORT: u16 = 8443;
+/// Each app keeps a port of its own, so the browser keeps the apps apart. The helper listens on this many.
+const SLOTS: u16 = 32;
+const SLOTS_FILE: &str = "preview-apps.json";
 pub(super) const CONNECTIONS: usize = 48;
 const HEAD: usize = 32 * 1024;
 const TICKET: Duration = Duration::from_secs(300);
@@ -18,6 +21,45 @@ pub(super) struct Preview {
     closes: AtomicU64,
     checking: Mutex<()>,
     last: Mutex<Option<String>>,
+    slots: Mutex<Option<Vec<Slot>>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Slot {
+    app: String,
+    used: u64,
+    /// Another app had this address before, and the phone has not cleared what it stored yet.
+    stale: bool,
+}
+
+/// The slot this app already has, or a free one, or else the one opened longest ago.
+fn assign(slots: &mut Vec<Slot>, app: &str) -> u16 {
+    let used = slots.iter().map(|slot| slot.used).max().unwrap_or(0) + 1;
+    let at = slots.iter().position(|slot| slot.app == app).unwrap_or_else(|| {
+        let fresh = Slot { app: app.into(), used, stale: false };
+        if slots.len() < usize::from(SLOTS) {
+            slots.push(fresh);
+            return slots.len() - 1;
+        }
+        let oldest = (0..slots.len()).min_by_key(|&at| slots[at].used).unwrap_or(0);
+        slots[oldest] = Slot { stale: true, ..fresh };
+        oldest
+    });
+    slots[at].used = used;
+    at as u16
+}
+
+/// Whether `host`, as the browser sent it, is the address of this slot.
+fn at_slot(host: &str, slot: u16) -> bool {
+    host.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok()).is_some_and(|port| port == PORT + slot || port == TLS_PORT + slot)
+}
+
+/// A page on any other address, such as another app's tab, must not reach this one.
+fn own_origin(head: &str) -> bool {
+    let host = header(head, "host").unwrap_or_default();
+    headers(head).filter(|(name, _)| name.eq_ignore_ascii_case("origin")).all(|(_, origin)| {
+        origin.split_once("://").is_some_and(|(scheme, rest)| matches!(scheme, "http" | "https") && rest.eq_ignore_ascii_case(host))
+    })
 }
 
 #[derive(Clone)]
@@ -25,6 +67,7 @@ struct Share {
     thread: String,
     app: String,
     port: u16,
+    slot: u16,
     upstream: SocketAddr,
     device: String,
     machine: String,
@@ -108,11 +151,31 @@ fn showable(core: &Core, thread: &str, port: u16) -> Result<(Option<SocketAddr>,
 }
 
 impl Preview {
-    pub(super) fn open(&self, core: &Core, thread: &str, port: u16, device: &str, machine: Option<&str>) -> Result<String, (u16, String)> {
+    fn with_slots<T>(&self, core: &Core, change: impl FnOnce(&mut Vec<Slot>) -> T) -> Result<T, (u16, String)> {
+        let unsaved = || (500, "Leo could not save which address this app uses.".to_string());
+        let mut held = self.slots.lock().unwrap();
+        let slots = match &mut *held {
+            Some(slots) => slots,
+            empty => {
+                let saved = core.store.try_read_secret(SLOTS_FILE).map_err(|_| unsaved())?;
+                let mut slots: Vec<Slot> = saved.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+                slots.truncate(usize::from(SLOTS));
+                empty.insert(slots)
+            }
+        };
+        let out = change(slots);
+        let text = serde_json::to_string(slots).map_err(|_| unsaved())?;
+        core.store.save_secret(SLOTS_FILE, &text).map_err(|_| unsaved())?;
+        Ok(out)
+    }
+
+    /// The ticket that opens this app, and the slot it is served on.
+    pub(super) fn open(&self, core: &Core, thread: &str, port: u16, device: &str, machine: Option<&str>) -> Result<(String, u16), (u16, String)> {
         let machine = machine.ok_or((403, "Tailscale identity could not be verified.".to_string()))?;
         let closes = self.closes.load(Ordering::Acquire);
         let (upstream, app) = showable(core, thread, port)?;
         let upstream = upstream.ok_or_else(|| not_served(port))?;
+        let slot = self.with_slots(core, |slots| assign(slots, &app))?;
         let ticket = secret();
         let now = Instant::now();
         let mut share = self.share.lock().unwrap();
@@ -123,6 +186,7 @@ impl Preview {
             thread: thread.into(),
             app,
             port,
+            slot,
             upstream,
             device: device.into(),
             machine: machine.into(),
@@ -131,7 +195,7 @@ impl Preview {
             since: now,
             checked: now,
         });
-        Ok(ticket)
+        Ok((ticket, slot))
     }
 
     pub(super) fn close(&self) {
@@ -156,22 +220,27 @@ impl Preview {
         share.as_ref().filter(|share| share.thread == thread && share.since.elapsed() <= LIFETIME).map(|share| share.port)
     }
 
-    /// The session for a ticket, once, and whether this phone last saw a different app here.
-    fn redeem(&self, ticket: &str, machine: Option<&str>) -> Option<(String, bool)> {
-        let mut share = self.share.lock().unwrap();
-        let share = share.as_mut()?;
-        let (wanted, made) = share.ticket.as_ref()?;
-        if machine != Some(share.machine.as_str()) || made.elapsed() > TICKET || !same(wanted.as_bytes(), ticket.as_bytes()) {
-            return None;
-        }
-        share.ticket = None;
-        let changed = self.last.lock().unwrap().replace(share.app.clone()).as_ref() != Some(&share.app);
-        Some((share.session.clone(), changed))
+    /// The session for a ticket, once; whether this phone last saw a different app; and whether
+    /// this address still holds another app's storage.
+    fn redeem(&self, core: &Core, ticket: &str, machine: Option<&str>, host: &str) -> Option<(String, bool, bool)> {
+        let (session, app, slot) = {
+            let mut share = self.share.lock().unwrap();
+            let share = share.as_mut()?;
+            let (wanted, made) = share.ticket.as_ref()?;
+            if machine != Some(share.machine.as_str()) || !at_slot(host, share.slot) || made.elapsed() > TICKET || !same(wanted.as_bytes(), ticket.as_bytes()) {
+                return None;
+            }
+            share.ticket = None;
+            (share.session.clone(), share.app.clone(), share.slot)
+        };
+        let stale = self.with_slots(core, |slots| slots.get_mut(usize::from(slot)).is_some_and(|slot| std::mem::take(&mut slot.stale))).ok()?;
+        let changed = self.last.lock().unwrap().replace(app.clone()) != Some(app);
+        Some((session, changed, stale))
     }
 
     /// The open share of this session, while the phone, the thread and the server still allow it.
-    fn current(&self, core: &Core, remote: &Remote, session: &str, machine: Option<&str>) -> Option<(u16, SocketAddr)> {
-        let ours = || self.share.lock().unwrap().clone().filter(|share| same(share.session.as_bytes(), session.as_bytes()));
+    fn current(&self, core: &Core, remote: &Remote, session: &str, machine: Option<&str>, host: &str) -> Option<(u16, SocketAddr)> {
+        let ours = || self.share.lock().unwrap().clone().filter(|share| same(share.session.as_bytes(), session.as_bytes()) && at_slot(host, share.slot));
         let share = ours().filter(|share| machine == Some(share.machine.as_str()))?;
         let paired = remote.level_of(&share.device, machine).is_some_and(|level| level >= Level::Approve);
         if !paired || share.since.elapsed() > LIFETIME || !core.lock().settings.remote {
@@ -239,6 +308,9 @@ fn cookie_named<'a>(cookies: &'a str, wanted: &str) -> Option<&'a str> {
 /// Earlier versions left the phone's key in a cookie scripts can read, and cookies ignore ports.
 const FORGET_LEGACY: &str = "\r\nSet-Cookie: leo_token=; Path=/; Max-Age=0";
 
+/// Headers that would let a page on another address read this app.
+const SHARING: [&str; 4] = ["access-control-allow-origin", "access-control-allow-credentials", "cross-origin-resource-policy", "timing-allow-origin"];
+
 const HOP: [&str; 6] = ["connection", "keep-alive", "proxy-connection", "proxy-authorization", "expect", "upgrade"];
 
 fn token(name: &str) -> bool {
@@ -290,13 +362,13 @@ fn forwarded(head: &str, port: u16, upgrade: Option<&str>) -> String {
 }
 
 /// The response as the phone should see it: one per connection, no `leo_` cookie, redirects kept on the preview.
-/// Never cached, since every port is shown on the same address.
+/// Never cached, and closed to pages on any other address.
 fn answered(head: &str, port: u16, upgraded: bool) -> String {
     let own = nominated(head);
     let mut out = head.split("\r\n").next().unwrap_or_default().to_string();
     for (name, value) in headers(head) {
         let lower = name.to_ascii_lowercase();
-        if own.contains(&lower) || (HOP.contains(&lower.as_str()) && !(upgraded && lower == "upgrade")) || (lower == "set-cookie" && value.trim_start().starts_with("leo_")) {
+        if own.contains(&lower) || SHARING.contains(&lower.as_str()) || (HOP.contains(&lower.as_str()) && !(upgraded && lower == "upgrade")) || (lower == "set-cookie" && value.trim_start().starts_with("leo_")) {
             continue;
         }
         if !upgraded && (lower == "cache-control" || lower == "expires") {
@@ -313,6 +385,7 @@ fn answered(head: &str, port: u16, upgraded: bool) -> String {
         out.push_str(&format!("\r\n{name}: {value}"));
     }
     out.push_str(FORGET_LEGACY);
+    out.push_str("\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: frame-ancestors 'self'");
     out.push_str(if upgraded { "\r\nConnection: Upgrade\r\n\r\n" } else { "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n" });
     out
 }
@@ -360,9 +433,10 @@ fn say(client: &mut TcpStream, code: u16, extra: &str, message: &str) {
 
 const CLOSED: &str = "This preview is closed. Open it again from Leo on your phone.";
 
-/// Forget what a different app left on this address: its storage, its service worker and its cookies.
-fn fresh_start(cookies: &str) -> String {
-    let mut out = "Clear-Site-Data: \"cache\", \"storage\"\r\n".to_string();
+/// Cookies are shared between ports, so a different app starts without the last one's. `stale` also
+/// forgets what an earlier app stored at this address.
+fn fresh_start(cookies: &str, stale: bool) -> String {
+    let mut out = if stale { "Clear-Site-Data: \"cache\", \"storage\"\r\n".to_string() } else { String::new() };
     for (name, _) in cookies.split(';').filter_map(|part| part.trim().split_once('=')).filter(|(name, _)| !name.starts_with("leo_")) {
         out.push_str(&format!("Set-Cookie: {name}=; Path=/; Max-Age=0\r\n"));
     }
@@ -390,10 +464,11 @@ pub(super) fn converse(core: &Arc<Core>, mut client: TcpStream, peer: &Peer) {
     let cookies = header(&head, "cookie").unwrap_or_default();
     if let Some(query) = target.strip_prefix("/__leo/open?") {
         let part = |wanted: &str| query.split('&').filter_map(|p| p.split_once('=')).find(|(name, _)| *name == wanted).map(|(_, value)| value);
-        return match remote.preview.redeem(part("ticket").unwrap_or_default(), machine) {
-            Some((session, changed)) => {
+        let host = header(&head, "host").unwrap_or_default();
+        return match remote.preview.redeem(core, part("ticket").unwrap_or_default(), machine, host) {
+            Some((session, changed, stale)) => {
                 let secure = if part("secure") == Some("1") { "; Secure" } else { "" };
-                let forget = if changed { fresh_start(cookies) } else { String::new() };
+                let forget = if changed || stale { fresh_start(cookies, stale) } else { String::new() };
                 let extra = format!(
                     "{forget}Set-Cookie: {COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/{secure}{FORGET_LEGACY}\r\nLocation: /\r\n"
                 );
@@ -403,7 +478,11 @@ pub(super) fn converse(core: &Arc<Core>, mut client: TcpStream, peer: &Peer) {
         };
     }
     let session = cookie_named(cookies, COOKIE).unwrap_or_default().to_string();
-    let Some((port, upstream)) = remote.preview.current(core, remote, &session, machine) else { return say(&mut client, 401, "", CLOSED) };
+    let host = header(&head, "host").unwrap_or_default().to_string();
+    let Some((port, upstream)) = remote.preview.current(core, remote, &session, machine, &host) else { return say(&mut client, 401, "", CLOSED) };
+    if !own_origin(&head) {
+        return say(&mut client, 403, "", "Another page tried to reach this app.");
+    }
     // A service worker would outlive the share and answer for the next app at this address.
     if header(&head, "service-worker").is_some() {
         return say(&mut client, 403, "", "Previews cannot install service workers.");
@@ -426,7 +505,7 @@ pub(super) fn converse(core: &Arc<Core>, mut client: TcpStream, peer: &Peer) {
     if server.set_write_timeout(Some(Duration::from_secs(30))).is_err() {
         return;
     }
-    let open = || remote.preview.current(core, remote, &session, machine).is_some();
+    let open = || remote.preview.current(core, remote, &session, machine, &host).is_some();
     body.truncate(usize::try_from(length).unwrap_or(usize::MAX).min(body.len()));
     if server.write_all(forwarded(&head, port, upgrade.as_deref()).as_bytes()).and_then(|_| server.write_all(&body)).is_err() {
         return;
@@ -481,4 +560,28 @@ pub(super) fn converse(core: &Arc<Core>, mut client: TcpStream, peer: &Peer) {
         pump(&mut server, &mut client, sized.map_or(u64::MAX, |n| n - rest.len() as u64), QUIET, &open);
     }
     let _ = client.shutdown(Shutdown::Write);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_app_keeps_its_own_address_until_all_are_taken() {
+        let mut slots = Vec::new();
+        assert_eq!((assign(&mut slots, "a"), assign(&mut slots, "b"), assign(&mut slots, "a")), (0, 1, 0));
+        for n in 2..SLOTS {
+            assert_eq!(assign(&mut slots, &n.to_string()), n);
+        }
+        assert!(slots.iter().all(|slot| !slot.stale));
+        assert_eq!(assign(&mut slots, "new"), 1, "b was opened longest ago");
+        assert!(slots[1].stale && !slots[0].stale);
+        assert!(at_slot("mac:47435", 1) && at_slot("mac.tail.ts.net:8444", 1));
+        assert!(!at_slot("mac:47434", 1) && !at_slot("mac", 1));
+        assert!(own_origin("GET / HTTP/1.1\r\nHost: mac:47434"));
+        assert!(own_origin("GET / HTTP/1.1\r\nHost: mac:47434\r\nOrigin: http://mac:47434"));
+        for origin in ["http://mac:47435", "null", "file://mac:47434", "http://mac:47434.evil"] {
+            assert!(!own_origin(&format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nOrigin: {origin}")), "{origin}");
+        }
+    }
 }

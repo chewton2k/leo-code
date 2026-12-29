@@ -211,6 +211,7 @@ fn attempt_card(ui: &mut Ui, a: &Attempt, changes: Option<&Result<Vec<FileChange
 
 impl App {
     pub(super) fn open_compare(&mut self, project: String, pair: String) {
+        self.clear_remote();
         if self.project.as_ref() != Some(&project) {
             self.terminal = None;
         }
