@@ -71,23 +71,30 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, ver
     if outcome.is_none() {
         let working = matches!(phase, Phase::Working(..));
         let modal = dialog(ctx, id).show(ctx, |ui| {
-            ui.set_width(360.0);
+            ui.set_width((ctx.content_rect().width() - 64.0).clamp(220.0, 380.0));
             ui.spacing_mut().item_spacing.y = 10.0;
-            ui.add(egui::Label::new(RichText::new(title).font(medium(16.0)).color(p().text)).wrap());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(ico(icon::TRASH).size(16.0).color(p().bad));
+                ui.add(egui::Label::new(RichText::new(title).font(medium(16.0)).color(p().text)).wrap());
+            });
             let body = match &phase {
                 Phase::Ask => body.to_string(),
                 Phase::Working(_, anyway) => if *anyway { "Deleting…" } else { "Checking…" }.to_string(),
-                Phase::Refused(reason) => format!("{reason}. Delete anyway? This removes the worktree and its uncommitted work."),
+                Phase::Refused(reason) => format!("{reason}. Delete anyway? This removes the worktree and its uncommitted or unmerged work. The project folder stays."),
             };
             ui.add(egui::Label::new(RichText::new(body).color(p().muted)).wrap());
             if working {
                 return (false, false);
             }
-            ui.add_space(10.0);
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
+            let enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+            ui.add_space(6.0);
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 let label = if matches!(phase, Phase::Refused(_)) { "Delete anyway" } else { verb };
-                let go = ui.button(RichText::new(label).color(p().danger)).clicked();
-                (ui.button("Cancel").clicked(), go)
+                let go = dialog_button(ui, label, "↵", true).clicked() || enter;
+                let cancel = dialog_button(ui, "Cancel", "esc", false).clicked();
+                (cancel, go)
             })
             .inner
         });
@@ -135,9 +142,13 @@ impl App {
         };
         let (core, pid) = (self.core.clone(), project.clone());
         let run: Run = Arc::new(move |anyway| if anyway { core.remove_project_anyway(&pid); Ok(()) } else { core.remove_project(&pid) });
-        let history = if count == 1 { "Its thread and history".into() } else { format!("Its {count} threads and their history") };
+        let history = match count {
+            0 => "Its schedules and saved memory".into(),
+            1 => "Its thread, schedules, and saved memory".into(),
+            n => format!("Its {n} threads, schedules, and saved memory"),
+        };
         let title = format!("Remove “{name}” from leo?");
-        let body = format!("{history} will be deleted from leo. The folder on disk is not touched.");
+        let body = format!("{history} are removed from leo. The folder on disk stays.");
         if let Some(done) = guarded_modal(ctx, id, &title, &body, "Remove", run) {
             ctx.data_mut(|data| data.remove::<String>(id));
             if done {
@@ -553,10 +564,27 @@ impl App {
         ui.data_mut(|data| data.insert_temp(collapsed_id, collapsed));
         if let Some(id) = ui.data(|data| data.get_temp::<String>(delete_id)) {
             if let Some(t) = threads.iter().find(|t| t.id == id) {
+                let body = {
+                    let st = self.core.lock();
+                    let family = st.family_ids(&id);
+                    let workers = family.iter().filter(|fid| st.thread(fid).is_some_and(|x| x.id != id && !x.is_side_chat())).count();
+                    let has_worktree = family.iter().any(|fid| st.thread(fid).is_some_and(|x| x.cwd.is_some()));
+                    let is_captain = st.thread(&id).is_some_and(State::is_captain_lead);
+                    let removed = match (is_captain, workers) {
+                        (true, 0) => "Its chat and notes are removed.".into(),
+                        (true, 1) => "Its chat, notes, and 1 worker are removed.".into(),
+                        (true, n) => format!("Its chat, notes, and {n} workers are removed."),
+                        (false, 0) => "The chat is removed.".into(),
+                        (false, 1) => "The chat and its worker are removed.".into(),
+                        (false, n) => format!("The chat and its {n} workers are removed."),
+                    };
+                    let kept = if has_worktree { "The project folder and merged commits stay." } else { "The files it changed stay." };
+                    format!("{removed} {kept}")
+                };
                 let (core, tid) = (self.core.clone(), id.clone());
                 let run: Run = Arc::new(move |anyway| if anyway { core.delete_anyway(&tid); Ok(()) } else { core.delete(&tid) });
                 let title = format!("Delete “{}”?", t.title);
-                if let Some(done) = guarded_modal(ui.ctx(), delete_id, &title, "This permanently clears its history and its workers.", "Delete", run) {
+                if let Some(done) = guarded_modal(ui.ctx(), delete_id, &title, &body, "Delete", run) {
                     ui.data_mut(|data| data.remove::<String>(delete_id));
                     if done {
                         self.forget(None);
@@ -673,19 +701,31 @@ impl App {
             };
             egui::Popup::menu(more).open_memory(open).show(|ui| {
                 menu_rows(ui);
-                if ui.button("Rename").clicked() {
+                ui.set_min_width(204.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                if menu_item(ui, icon::PENCIL_SIMPLE, "Rename", "", p().text).clicked() {
                     rename = true;
                     ui.close();
                 }
-                if ui.button(if proj.muted { "Unmute notifications" } else { "Mute notifications" }).clicked() {
+                let (bell, mute_label) = if proj.muted { (icon::BELL, "Unmute notifications") } else { (icon::BELL_SLASH, "Mute notifications") };
+                if menu_item(ui, bell, mute_label, "", p().text).clicked() {
                     self.core.set_project_muted(&proj.id, !proj.muted);
                     ui.close();
                 }
-                if ui.button("Project settings…").clicked() {
+                if menu_item(ui, icon::GEAR_SIX, "Project settings…", "", p().text).clicked() {
                     self.open_project_settings(ui.ctx(), &proj.id);
                     ui.close();
                 }
-                if ui.button(if proj.archived { "Reopen project" } else { "Close project" }).clicked() {
+                if menu_item(ui, icon::FOLDER_OPEN, "Show in Finder", "", p().text).clicked() {
+                    let path = proj.path.clone();
+                    std::thread::spawn(move || {
+                        let _ = std::process::Command::new("open").arg("-R").arg(path).status();
+                    });
+                    ui.close();
+                }
+                ui.separator();
+                let (close_icon, close_label) = if proj.archived { (icon::ARROW_COUNTER_CLOCKWISE, "Reopen project") } else { (icon::X, "Close project") };
+                if menu_item(ui, close_icon, close_label, "", p().text).clicked() {
                     self.core.set_project_archived(&proj.id, !proj.archived);
                     if proj.archived {
                         self.select_project(proj.id.clone());
@@ -697,15 +737,8 @@ impl App {
                     }
                     ui.close();
                 }
-                if ui.button("Remove from leo…").clicked() {
+                if menu_item(ui, icon::TRASH, "Remove from leo…", "", p().danger).clicked() {
                     ui.data_mut(|data| data.insert_temp(egui::Id::new(REMOVE), proj.id.clone()));
-                    ui.close();
-                }
-                if ui.button("Show in Finder").clicked() {
-                    let path = proj.path.clone();
-                    std::thread::spawn(move || {
-                        let _ = std::process::Command::new("open").arg("-R").arg(path).status();
-                    });
                     ui.close();
                 }
             });
@@ -941,15 +974,17 @@ impl App {
             resp.double_clicked() && resp.interact_pointer_pos().is_some_and(|pos| title_rect.is_some_and(|rect| rect.contains(pos)));
         resp.context_menu(|ui| {
             menu_rows(ui);
-            if ui.button("Copy title").clicked() {
-                ui.ctx().copy_text(t.title.clone());
-                ui.close();
-            }
-            if ui.button("Rename").clicked() {
+            ui.set_min_width(204.0);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            if menu_item(ui, icon::PENCIL_SIMPLE, "Rename", "", p().text).clicked() {
                 rename = true;
                 ui.close();
             }
-            if ui.button(if t.pinned { "Unpin" } else { "Pin to top" }).clicked() {
+            if menu_item(ui, icon::COPY, "Copy title", "", p().text).clicked() {
+                ui.ctx().copy_text(t.title.clone());
+                ui.close();
+            }
+            if menu_item(ui, icon::PUSH_PIN, if t.pinned { "Unpin" } else { "Pin to top" }, "", p().text).clicked() {
                 self.pinned_at = Some((t.id.clone(), Instant::now()));
                 let pinned = !t.pinned;
                 for id in pair_ids(t, &list.threads) {
@@ -957,7 +992,8 @@ impl App {
                 }
                 ui.close();
             }
-            if ui.button(if unread { "Mark as read" } else { "Mark as unread" }).clicked() {
+            let (eye_icon, unread_label) = if unread { (icon::EYE_SLASH, "Mark as read") } else { (icon::EYE, "Mark as unread") };
+            if menu_item(ui, eye_icon, unread_label, "", p().text).clicked() {
                 if unread {
                     self.seen_turn.insert(t.id.clone(), t.turn);
                 } else {
@@ -966,15 +1002,17 @@ impl App {
                 self.core.set_thread(&t.id, |t| t.unread = !unread);
                 ui.close();
             }
-            if ui.button(if t.muted { "Unmute notifications" } else { "Mute notifications" }).clicked() {
+            let (bell_icon, mute_label) = if t.muted { (icon::BELL, "Unmute notifications") } else { (icon::BELL_SLASH, "Mute notifications") };
+            if menu_item(ui, bell_icon, mute_label, "", p().text).clicked() {
                 self.core.set_thread(&t.id, |t| t.muted = !t.muted);
                 ui.close();
             }
-            if ui.button(if t.archived { "Unarchive" } else { "Archive" }).clicked() {
+            ui.separator();
+            if menu_item(ui, icon::ARCHIVE, if t.archived { "Unarchive" } else { "Archive" }, "", p().text).clicked() {
                 archive = true;
                 ui.close();
             }
-            if ui.button("Delete").clicked() {
+            if menu_item(ui, icon::TRASH, "Delete", "", p().danger).clicked() {
                 ui.data_mut(|data| data.insert_temp(egui::Id::new(DELETE), t.id.clone()));
                 ui.close();
             }
@@ -1045,7 +1083,7 @@ mod tests {
         assert_eq!(s.background_strength.as_str(), "normal");
         assert_eq!(s.accent.as_str(), "default");
         assert_eq!(s.code_size.as_str(), "medium");
-        assert!(!s.compact_sidebar && !s.tools_open && s.sidebar_usage && !s.clock_24h);
+        assert!(!s.compact_sidebar && !s.tools_open && s.sidebar_usage && !s.clock_24h && !s.agents_board);
         let bad: Settings = serde_json::from_str(r#"{"background":"mars","background_strength":"max","accent":"neon","code_size":"xl"}"#).unwrap();
         assert_eq!(super::sky::scene(&bad.background), "constellation");
         assert_eq!(super::sky::strength(&bad.background_strength), "normal");
