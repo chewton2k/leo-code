@@ -13,6 +13,7 @@ const PUBLIC_KEY_HEX: &str = "fb9d8d2a5a99f5c6ea8e72302b6a3a1d16d8fe26c5db5200ec
 const ASSET: &str = "leo-aarch64-apple-darwin.app.tar.gz";
 const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
 const PREVIOUS_APP: &str = "Leo Code (previous).app";
+const STAGING_PREFIX: &str = ".leo-update-";
 const RUN_LIMIT: Duration = Duration::from_secs(150);
 
 #[derive(Debug, Deserialize)]
@@ -114,36 +115,53 @@ fn is_previous_bundle(bundle: &Path) -> bool {
     bundle.file_name().is_some_and(|name| name.eq_ignore_ascii_case(std::ffi::OsStr::new(PREVIOUS_APP)))
 }
 
-fn lock_bundle_parent(bundle: &Path) -> io::Result<fs::File> {
-    let parent = fs::File::open(bundle.parent().expect("absolute bundle path"))?;
-    if unsafe { libc::flock(parent.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+fn lock_dir(dir: &Path) -> io::Result<fs::File> {
+    let dir = fs::File::open(dir)?;
+    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(Error::last_os_error());
     }
-    Ok(parent)
+    Ok(dir)
+}
+
+fn remove_abandoned_stages(apps: &Path) -> io::Result<()> {
+    let mut result = Ok(());
+    for entry in fs::read_dir(apps)? {
+        let entry = entry?;
+        let staged = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(STAGING_PREFIX))
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+        if staged
+            && entry.file_type()?.is_dir()
+            && let Ok(_unused) = lock_dir(&entry.path())
+        {
+            result = result.and(fs::remove_dir_all(entry.path()));
+        }
+    }
+    result
 }
 
 fn remove_previous_for(bundle: &Path) -> io::Result<()> {
-    if is_previous_bundle(bundle) {
+    if is_previous_bundle(bundle) || !is_leo_bundle(bundle) {
         return Ok(());
     }
+    let apps = bundle.parent().expect("absolute bundle path");
+    let swept = remove_abandoned_stages(apps);
     let previous = bundle.with_file_name(PREVIOUS_APP);
-    let _parent = lock_bundle_parent(bundle)?;
-    if is_leo_bundle(&previous) && is_leo_bundle(bundle) && bundle_version(bundle)? == env!("CARGO_PKG_VERSION") {
+    let _parent = lock_dir(apps)?;
+    if is_leo_bundle(&previous) && bundle_version(bundle)? == env!("CARGO_PKG_VERSION") {
         fs::remove_dir_all(previous)?;
     }
-    Ok(())
+    swept
 }
 
-pub fn remove_previous() {
+pub fn remove_previous() -> io::Result<()> {
     if !enabled() {
-        return;
+        return Ok(());
     }
-    let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) else { return };
-    if let Some(bundle) = app_bundle(&exe)
-        && let Err(error) = remove_previous_for(bundle)
-    {
-        eprintln!("leo: remove previous app: {error}");
-    }
+    let exe = std::env::current_exe().and_then(fs::canonicalize)?;
+    app_bundle(&exe).map_or(Ok(()), remove_previous_for)
 }
 
 #[cfg(target_os = "macos")]
@@ -188,7 +206,7 @@ pub fn check(auto_install: impl Fn() -> bool) -> io::Result<Outcome> {
     if is_previous_bundle(bundle) {
         return Ok(Outcome::Available(manifest.version));
     }
-    let stage = bundle.with_file_name(format!(".leo-update-{}", uuid::Uuid::new_v4()));
+    let stage = bundle.with_file_name(format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
     match fs::DirBuilder::new().mode(0o700).create(&stage) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::PermissionDenied || error.raw_os_error() == Some(libc::EROFS) => {
@@ -197,6 +215,7 @@ pub fn check(auto_install: impl Fn() -> bool) -> io::Result<Outcome> {
         Err(error) => return Err(error),
     }
     let stage = Staging(stage);
+    let _in_use = lock_dir(&stage.0)?;
     let archive = stage.0.join(ASSET);
     run(curl(&manifest.url, 120, MAX_ARCHIVE).arg("-o").arg(&archive))?;
     if fs::metadata(&archive)?.len() > MAX_ARCHIVE {
@@ -220,7 +239,7 @@ pub fn check(auto_install: impl Fn() -> bool) -> io::Result<Outcome> {
     if bundle_version(&new)? != manifest.version {
         return Err(Error::other("Update bundle version mismatch"));
     }
-    let _parent = lock_bundle_parent(bundle)?;
+    let _parent = lock_dir(bundle.parent().expect("absolute bundle path"))?;
     if !is_leo_bundle(bundle) || bundle_version(bundle)? != current {
         return Err(Error::other("The installed app changed during the update"));
     }
@@ -348,6 +367,32 @@ mod previous_tests {
         remove_previous_for(&app).unwrap();
         assert_eq!(fs::read_link(&previous).unwrap(), stage);
         assert_eq!(bundle_version(&stage).unwrap(), "1.0.1");
+    }
+
+    #[test]
+    fn removes_only_the_update_folders_nothing_is_using() {
+        let root = scratch();
+        let app = root.0.join("Leo Code.app");
+        write_bundle(&app, "dev.leo.code", env!("CARGO_PKG_VERSION"));
+        let folder = |name: String| {
+            let path = root.0.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("leftover"), "x").unwrap();
+            path
+        };
+        let abandoned = folder(format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
+        let busy = folder(format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
+        let unrelated = folder(format!("{STAGING_PREFIX}notes"));
+        let linked = root.0.join(format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
+        symlink(&unrelated, &linked).unwrap();
+        let _in_use = lock_dir(&busy).unwrap();
+
+        remove_previous_for(&app).unwrap();
+
+        assert!(!abandoned.exists());
+        assert!(busy.join("leftover").exists());
+        assert!(unrelated.join("leftover").exists());
+        assert!(linked.is_symlink());
     }
 
     #[test]

@@ -1697,9 +1697,12 @@ impl eframe::App for App {
             });
             if update::enabled() {
                 // The old app stays beside this one until this one has survived its first seconds.
-                std::thread::spawn(|| {
+                let core = self.core.clone();
+                std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_secs(10));
-                    update::remove_previous();
+                    if let Err(error) = update::remove_previous() {
+                        core.log_event("update_cleanup_failed", "", serde_json::json!({ "error": error.to_string() }));
+                    }
                 });
                 ctx.request_repaint();
             }
