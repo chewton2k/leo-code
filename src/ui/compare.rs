@@ -49,23 +49,43 @@ impl Uncommitted {
         self.project != project || !matches!(self.count, Some(Ok(_)))
     }
 
+    #[cfg(test)]
+    pub(super) fn seed(&mut self, project: &str, count: Result<usize, String>) {
+        self.project = project.into();
+        self.asked_at = Some(Instant::now());
+        self.job = None;
+        self.count = Some(count);
+    }
+
+    pub(super) fn count(&mut self, ctx: &egui::Context, project: &str) -> Option<usize> {
+        match self.poll(ctx, project)? {
+            Ok(n) => Some(*n),
+            Err(_) => None,
+        }
+    }
+
     pub(super) fn warning(&mut self, ctx: &egui::Context, project: &str) -> Option<String> {
+        match self.poll(ctx, project)? {
+            Ok(0) => None,
+            Ok(n) => Some(format!("{n} uncommitted file{} won't be in either copy. Both start from your last commit.", plural(*n))),
+            Err(error) => Some(format!("Try two can't run here: {error}")),
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context, project: &str) -> Option<&Result<usize, String>> {
         if self.project != project {
             *self = Uncommitted { project: project.into(), ..Default::default() };
         }
         if let Some(count) = self.job.as_ref().and_then(finished) {
             (self.count, self.job) = (Some(count), None);
         }
-        if self.job.is_none() && self.asked_at.is_none_or(|at| at.elapsed() >= UNCOMMITTED_REFRESH) {
+        let focused = ctx.input(|i| i.viewport().focused != Some(false));
+        if self.job.is_none() && (self.asked_at.is_none() || (focused && self.asked_at.is_some_and(|at| at.elapsed() >= UNCOMMITTED_REFRESH))) {
             let path = project.to_string();
             self.asked_at = Some(Instant::now());
             self.job = Some(spawn_job(ctx, move || crate::git::uncommitted_count(&path)));
         }
-        match self.count.as_ref()? {
-            Ok(0) => None,
-            Ok(n) => Some(format!("{n} uncommitted file{} won't be in either copy. Both start from your last commit.", plural(*n))),
-            Err(error) => Some(format!("Try two can't run here: {error}")),
-        }
+        self.count.as_ref()
     }
 }
 

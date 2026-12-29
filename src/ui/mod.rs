@@ -208,6 +208,8 @@ pub struct App {
     providers: Option<ProviderChecks>,
     signed_in: [bool; 3],
     terminal_cmd: Option<String>,
+    recheck_on_terminal_exit: bool,
+    recheck_providers_due: bool,
     focus_composer: bool,
     escape_text_edit: Option<egui::Id>,
     models_requested: bool,
@@ -462,6 +464,8 @@ impl App {
             providers: Default::default(),
             signed_in: [false; 3],
             terminal_cmd: None,
+            recheck_on_terminal_exit: false,
+            recheck_providers_due: false,
             focus_composer: true,
             escape_text_edit: None,
             models_requested: false,
@@ -1442,6 +1446,9 @@ impl eframe::App for App {
         }
         self.check_quit_shortcut(ctx);
         self.reap_terminal();
+        if std::mem::take(&mut self.recheck_providers_due) {
+            self.recheck_providers(ctx);
+        }
         self.reap_shells();
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

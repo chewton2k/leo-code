@@ -22,7 +22,7 @@ const AGENTS_TAB: usize = 2;
 pub(super) const ENVIRONMENTS_TAB: usize = 7;
 pub(super) const SHORTCUTS_TAB: usize = 3;
 const PROJECTS_TAB: usize = 6;
-const SCHEDULES_TAB: usize = 8;
+pub(super) const SCHEDULES_TAB: usize = 8;
 const RENAMED: &str = "renamed-profile";
 const SELECTED_PROJECT: &str = "settings-project";
 const SETUP_DRAFT: &str = "settings-project-setup";
@@ -327,9 +327,9 @@ pub struct ProviderInfo {
     pub version: String,
     pub signed_in: bool,
     pub how: String,
-    path: String,
+    pub(super) path: String,
     path_hint: String,
-    binary: Option<PathBuf>,
+    pub(super) binary: Option<PathBuf>,
 }
 
 /// Numbers shown in About > Diagnostics; the process size is read off the UI thread.
@@ -636,6 +636,44 @@ impl App {
         self.signed_in
     }
 
+    pub(super) fn recheck_providers(&mut self, ctx: &egui::Context) {
+        let providers = self.provider_checks(ctx);
+        let paths = {
+            let st = self.core.lock();
+            [st.settings.claude.path.clone(), st.settings.codex.path.clone(), st.settings.agy.path.clone()]
+        };
+        *providers.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        check_provider_paths(&providers, ctx, paths);
+    }
+
+    pub(super) fn launch_terminal_command(&mut self, command: String) {
+        self.terminal_cmd = Some(command);
+        self.show_settings = false;
+        self.show_agents = false;
+        (self.compare, self.captain_form) = (None, None);
+        if !self.show_terminal {
+            self.toggle_terminal();
+        } else if self.terminal.as_ref().is_some_and(|t| t.failed_to_start()) {
+            self.terminal = None;
+        }
+    }
+
+    pub(super) fn start_provider_sign_in(&mut self, provider: Provider, binary: Option<&Path>, configured_path: &str) {
+        let binary = binary.filter(|_| !configured_path.is_empty()).unwrap_or_else(|| Path::new(provider.name()));
+        let args = match provider {
+            Provider::Claude => "auth login",
+            Provider::Codex | Provider::Agy => "login",
+        };
+        self.recheck_on_terminal_exit = true;
+        self.launch_terminal_command(auth_command(binary, args));
+    }
+
+    pub(super) fn open_providers(&mut self) {
+        self.settings_search.clear();
+        self.settings_tab = 1;
+        self.show_settings = true;
+    }
+
     fn provider_checks(&mut self, ctx: &egui::Context) -> ProviderChecks {
         self.providers.get_or_insert_with(|| {
             let slot = Arc::default();
@@ -794,19 +832,11 @@ impl App {
             self.core.save_settings(next);
         }
         if let Some(command) = sign {
-            self.terminal_cmd = Some(command);
-            self.show_settings = false;
-            self.show_agents = false;
-            (self.compare, self.captain_form) = (None, None);
-            if !self.show_terminal {
-                self.toggle_terminal();
-            } else if self.terminal.as_ref().is_some_and(|t| t.failed_to_start()) {
-                self.terminal = None;
-            }
+            self.recheck_on_terminal_exit = true;
+            self.launch_terminal_command(command);
         }
         if needs_refresh || check_again {
-            *providers.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            check_provider_paths(&providers, ui.ctx(), [saved.claude.path, saved.codex.path, saved.agy.path]);
+            self.recheck_providers(ui.ctx());
         }
         if (saved.codex.enabled || saved.agy.enabled) && (!self.models_requested || check_again) {
             self.models_requested = true;
