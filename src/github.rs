@@ -350,9 +350,107 @@ fn plainly(error: String) -> String {
     }
 }
 
+fn read_json(cwd: &str, args: &[&str]) -> Result<Value, String> {
+    serde_json::from_str(&read(cwd, args).map_err(plainly)?).map_err(|e| format!("gh: {e}"))
+}
+
+pub const PULL_DIFF_CAP: usize = 90_000;
+const PULL_FIELDS: &str = "number,title,url,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,state,headRefOid,author,additions,deletions,closedAt";
+
+#[derive(Clone, Debug, Default)]
+pub struct PullInfo {
+    pub pr: Pr,
+    pub author: String,
+    pub added: u64,
+    pub removed: u64,
+    pub body: String,
+    pub discussion: String,
+    pub mine: bool,
+}
+
+fn pull_info(v: &Value) -> Result<PullInfo, String> {
+    let pr = crate::git::parse_pr(&v.to_string())?;
+    let (host, owner, repo) = repo_of(&pr.url).ok_or("Unreadable pull request link.")?;
+    if pr.url != format!("https://{host}/{owner}/{repo}/pull/{}", pr.number) || pr.head.is_empty() {
+        return Err("Missing pull request link or head commit.".into());
+    }
+    let discussion = v["comments"].as_array().into_iter().flatten().rev().take(MAX_COMMENTS)
+        .filter_map(|c| c["body"].as_str()).map(|s| clip(&without_html_comments(s), COMMENT_CAP)).collect::<Vec<_>>().join("\n");
+    Ok(PullInfo {
+        pr,
+        author: v["author"]["login"].as_str().unwrap_or("ghost").into(),
+        added: v["additions"].as_u64().unwrap_or_default(),
+        removed: v["deletions"].as_u64().unwrap_or_default(),
+        body: v["body"].as_str().unwrap_or_default().into(),
+        discussion,
+        mine: false,
+    })
+}
+
+pub fn pull_list(cwd: &str, limit: usize) -> Result<Vec<PullInfo>, String> {
+    let list = |state: &str, count: usize| {
+        let mut v = read_json(cwd, &["pr", "list", "--state", state, "--limit", &count.to_string(), "--json", PULL_FIELDS])?;
+        let rows = v.as_array_mut().ok_or("Unreadable pull request list.")?;
+        rows.sort_by(|a, b| b["closedAt"].as_str().cmp(&a["closedAt"].as_str()));
+        rows.iter().map(pull_info).collect::<Result<Vec<_>, String>>()
+    };
+    let mut pulls = list("all", 100)?;
+    if pulls.len() == 100 {
+        pulls.retain(|p| p.pr.state != "OPEN");
+        if pulls.len() < 5 {
+            pulls = list("closed", 5)?;
+        }
+        pulls.extend(list("open", limit)?);
+    }
+    Ok(pulls)
+}
+
+pub fn pull_view(cwd: &str, number: Option<u64>) -> Result<PullInfo, String> {
+    let number = number.map(|n| n.to_string());
+    let fields = format!("{PULL_FIELDS},body,comments");
+    let args: Vec<_> = ["pr", "view"].into_iter().chain(number.as_deref()).chain(["--json", &fields]).collect();
+    let v = read_json(cwd, &args)?;
+    let mut pull = pull_info(&v)?;
+    let host = repo_of(&pull.pr.url).unwrap().0;
+    pull.mine = v["author"]["login"].is_string() && !v["author"]["is_bot"].as_bool().unwrap_or(false)
+        && read(cwd, &["api", "--hostname", host, "user", "--jq", ".login"]).is_ok_and(|login| login.trim().eq_ignore_ascii_case(&pull.author));
+    Ok(pull)
+}
+
+pub fn pull_diff(cwd: &str, pr: &Pr) -> Result<(String, bool), String> {
+    let mut diff = read(cwd, &["pr", "diff", &pr.url, "--color", "never"]).map_err(plainly)?;
+    let head = read(cwd, &["pr", "view", &pr.url, "--json", "headRefOid", "--jq", ".headRefOid"]).map_err(plainly)?;
+    if head.trim() != pr.head {
+        return Err("This pull request has new commits. Refresh and try again.".into());
+    }
+    let cut = diff.len() > PULL_DIFF_CAP;
+    if cut {
+        diff.truncate(diff[..diff.floor_char_boundary(PULL_DIFF_CAP)].rfind('\n').unwrap_or(0));
+    }
+    Ok((diff, cut))
+}
+
+pub fn post_text(text: &str, cap: usize) -> String {
+    let text = without_html_comments(&visible(text)).replace('@', "＠");
+    text.trim().chars().take(cap).collect::<String>().trim_end().to_string()
+}
+
+pub fn submit(cwd: &str, host: &str, method: &str, path: &str, data: &Value) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("gh");
+    cmd.current_dir(cwd).env("PATH", crate::env::login_path()).env("GH_PROMPT_DISABLED", "1")
+        .args(["api", "--hostname", host, "--method", method, path, "--input", "-", "--jq", ".html_url"]);
+    let (status, out, err) = crate::env::run_fed(&mut cmd, data.to_string().as_bytes(), READ_LIMIT, 4096)
+        .map_err(|e| plainly(format!("gh: {e}")))?;
+    if !status.success() {
+        let error = plainly(String::from_utf8_lossy(&err).into_owned());
+        return Err(if error.is_empty() { format!("GitHub did not confirm the post ({status}). Check the PR before retrying.") } else { error });
+    }
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
 /// shortcut: the newest 100 open issues and pull requests, a pasted link reaches the rest; search on GitHub when people miss more.
 pub fn list(cwd: &str) -> Result<Listing, String> {
-    let json = |args: &[&str]| -> Result<Value, String> { serde_json::from_str(&read(cwd, args).map_err(plainly)?).map_err(|e| format!("gh: {e}")) };
+    let json = |args: &[&str]| read_json(cwd, args);
     let repo = json(&["repo", "view", "--json", "nameWithOwner,url"])?;
     let (issues, pulls) = std::thread::scope(|s| {
         let issues = s.spawn(|| json(&["issue", "list", "--limit", LISTED, "--json", "number,title,url,labels"]));
@@ -450,6 +548,17 @@ fn slug(number: u64, title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pull_listing_reads_authors_totals_and_status() {
+        let raw = serde_json::json!({"number":42,"url":"https://github.com/o/r/pull/42","headRefOid":"abc","title":"Open",
+            "state":"OPEN","author":{"login":"sam"},"additions":45,"deletions":2,"statusCheckRollup":[{"conclusion":"FAILURE"}]});
+        let p = pull_info(&raw).unwrap();
+        assert_eq!((p.author.as_str(),p.added,p.removed,p.pr.count(CheckState::Failed)), ("sam",45,2,1));
+        let mut bad = raw;
+        bad["url"] = "https://github.com/o/r/pull/43".into();
+        assert!(pull_info(&bad).is_err());
+    }
 
     #[test]
     fn text_from_github_is_fenced_capped_and_cannot_close_its_own_fence() {

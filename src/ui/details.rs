@@ -381,7 +381,7 @@ impl App {
             (_, true) => (icon::GITHUB_LOGO, p().faint, "Draft"),
             _ => (icon::GITHUB_LOGO, p().link, "Open"),
         };
-        let title = format!("#{} {}", pr.number, pr.title);
+        let title = if panel { "Open on GitHub".into() } else { format!("#{} {}", pr.number, pr.title) };
         let merging = self.side.merge_job.is_some() || run.merging;
         let mut fix = None;
         with_trailing(

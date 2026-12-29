@@ -39,7 +39,7 @@ pub fn pull(core: &Core, provider: Provider, cwd: &str) -> Result<(String, Strin
     Ok((title, body))
 }
 
-fn unfenced(reply: &str) -> &str {
+pub(crate) fn unfenced(reply: &str) -> &str {
     let text = reply.trim();
     match text.strip_prefix("```").and_then(|t| t.strip_suffix("```")) {
         Some(inner) => inner.split_once('\n').map_or(inner, |(_, rest)| rest).trim(),
@@ -47,7 +47,7 @@ fn unfenced(reply: &str) -> &str {
     }
 }
 
-fn title(reply: &str) -> Option<String> {
+pub(crate) fn title(reply: &str) -> Option<String> {
     let line = unfenced(reply).lines().next()?.trim().trim_start_matches('#').trim();
     let line = line.strip_prefix("Title:").unwrap_or(line).trim().trim_matches(['"', '`', '*']).trim_end_matches('.').trim();
     (!line.is_empty()).then(|| line.chars().take(200).collect())
