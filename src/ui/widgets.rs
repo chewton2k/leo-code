@@ -362,9 +362,11 @@ pub(super) fn compact_age(now: i64, then: i64) -> String {
 }
 
 pub(super) fn chip(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
-    Frame::new().fill(bg).corner_radius(6).inner_margin(Margin::symmetric(7, 2)).show(ui, |ui| {
-        ui.label(RichText::new(text).font(medium(11.5)).color(fg));
-    });
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), medium(11.5), fg);
+    let (rect, response) = ui.allocate_exact_size(galley.size() + egui::vec2(14.0, 6.0), Sense::hover());
+    ui.painter().rect_filled(rect, 6, bg);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, fg);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
 }
 
 /// Local clock time of a unix timestamp, e.g. "3:10 pm", with a weekday when it is over 18 hours away.

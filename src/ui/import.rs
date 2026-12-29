@@ -763,7 +763,7 @@ impl App {
                 });
             }
             Frame::new().inner_margin(8).show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt(("import-rows", std::mem::discriminant(&import.step))).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(("import-rows", std::mem::discriminant(&import.step))).max_height(height).min_scrolled_height(height).auto_shrink([false, true]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     if import.step == Step::Chats {
                         picked = self.chat_rows(ui, &mut import, &choices, &projects, down || up);
