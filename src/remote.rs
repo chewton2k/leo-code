@@ -6188,6 +6188,7 @@ mod tests {
         );
         assert_eq!(code, 403, "walled captain on target must still refuse Antigravity");
 
+        let _pipe = target.claude();
         let (code, _) = home.send(
             &format!("/api/envs/{mac_id}/threads/{}/messages", target.id),
             json!({"text": "run check", "id": "dup-id-1", "walled": false, "walls": []}),
@@ -6207,7 +6208,6 @@ mod tests {
         assert_eq!(user_count, 1, "repeated message id must be used once");
         assert!(still_walled, "caller cannot clear walls on target");
 
-        let _pipe = target.claude();
         let mut approval = Item::new(Kind::Approval { request: "0".into(), answer: None }, "Run command?");
         approval.detail = "echo hi".into();
         let item_id = target.ask(approval);
