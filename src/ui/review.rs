@@ -588,6 +588,7 @@ fn finding_card(
                         action_pill(ui, icon::LIGHTNING, "Fix", p().agent, p().agent.gamma_multiply(0.14), p().agent)
                     })
                     .inner
+                    .on_hover_text(item.fix_tip)
                     .on_disabled_hover_text(item.fix_tip);
                 if fix.clicked() {
                     actions.push(CardAction::Fix(item.id));
@@ -910,7 +911,7 @@ impl App {
                                         finding,
                                         status: None,
                                         fix_enabled: idle,
-                                        fix_tip: "Wait for the agent to finish",
+                                        fix_tip: if idle { "Send this finding to the agent" } else { "Wait for the agent to finish" },
                                         sent: sent_snapshot.contains(&finding_key(finding)),
                                     })
                                     .collect();

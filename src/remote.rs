@@ -3768,7 +3768,9 @@ fn pr_fix_eligibility(core: &Core, id: &str, cwd: &str, pull: &crate::github::Pu
             Err((403, "leo does not run fixes in this kind of thread."))
         } else if !t.provider.can_fix() {
             Err((409, "Antigravity cannot run a fix. Switch this thread to Claude or Codex."))
-        } else if st.working(&t.id) {
+        } else if !st.settings.prefs(t.provider).enabled {
+            Err((409, "This provider is turned off in Settings."))
+        } else if st.working(&t.id) || !t.queue.is_empty() || t.resume_at.is_some() {
             Err((409, "Waiting for the agent to finish."))
         } else if t.uncommitted() {
             Err((409, "Commit or discard changes before fixing."))
@@ -8790,6 +8792,14 @@ mod tests {
         r.core.edit(&r.id, |t| t.provider = Provider::Agy);
         assert_eq!(r.request("POST", &fix_path, &approve, &valid_body).0, 409);
         r.core.edit(&r.id, |t| t.provider = Provider::Claude);
+
+        r.core.edit(&r.id, |t| t.queue.push("next".into()));
+        assert_eq!(r.request("POST", &fix_path, &approve, &valid_body).0, 409, "a queued message goes first");
+        r.core.edit(&r.id, |t| t.queue.clear());
+
+        r.core.update(|st| st.settings.prefs_mut(Provider::Claude).enabled = false);
+        assert_eq!(r.request("POST", &fix_path, &approve, &valid_body).0, 409, "the provider is off");
+        r.core.update(|st| st.settings.prefs_mut(Provider::Claude).enabled = true);
 
         r.core.edit(&r.id, |t| t.walled = true);
         assert_eq!(r.request("POST", &dismiss_path, &send, &valid_body).0, 403);

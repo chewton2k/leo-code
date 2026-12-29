@@ -405,7 +405,7 @@ impl Core {
             return None;
         }
         self.update(|st| {
-            let idle = st.thread(thread).is_some_and(|t| free(st, t));
+            let idle = st.thread(thread).is_some_and(|t| free(st, t) && t.provider.can_fix());
             let t = st.thread_mut(thread).filter(|_| idle)?;
             (t.harness.pokes, t.archived) = (0, false);
             self.cancel_measure(t);
