@@ -185,6 +185,7 @@ const PATHS = {
   checkcircle: ["M8.5 12.5l2.5 2.5 4.5-5"],
   stop: ["M7 7h10v10H7z"],
   play: ["M8 5l11 7-11 7z"],
+  bolt: ["M13 3L5 14h6l-1 7 8-11h-6l1-7z"],
   refresh: ["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"],
   gauge: ["M12 14l4-4", "M3.34 19a10 10 0 1 1 17.32 0"],
   lock: ["M7 11V8a5 5 0 0 1 10 0v3", "M5 11h14v10H5z"],
@@ -9044,9 +9045,9 @@ function reviewFindingCard(data, by, f, canAct, canAsk) {
   const head = el("div", "rv-finding-head");
   const left = el("div", "rv-finding-left");
   left.append(logo(by), isSent ? reviewChip("Sent to agent", "is-good") : reviewChip(sevLabel, sevCls));
-  if (f.title) left.append(el("span", "rv-finding-title", f.title));
   head.append(left, el("span", "rv-line-no", `L${Number(f.line) || 0}`));
   card.append(head);
+  if (f.title) card.append(el("h4", "rv-finding-title", f.title));
 
   if (f.note) card.append(el("p", "rv-finding-note", f.note));
   if (f.suggestion) card.append(reviewSuggestionBox(f.text || "", f.suggestion));
@@ -9062,7 +9063,7 @@ function reviewFindingCard(data, by, f, canAct, canAsk) {
         const fixBtn = button("", "rv-pill is-fix", () => runReviewAction(data, f, "fix", fixBtn));
         fixBtn.disabled = Boolean(data.busy);
         if (data.busy) fixBtn.title = "Wait for the agent to finish";
-        fixBtn.append(icon("play", "rv-btn-ico"), el("span", "", "Fix"));
+        fixBtn.append(icon("bolt", "rv-btn-ico"), el("span", "", "Fix"));
         actions.append(fixBtn);
       }
     }

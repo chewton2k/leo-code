@@ -7111,7 +7111,8 @@ main.terminal.is-kb .term-tools {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  flex: 1 1 140px;
+  max-width: 100%;
+  flex: 1 0 auto;
 }
 
 .rv-card-title .logo,
@@ -7633,6 +7634,7 @@ main.terminal.is-kb .term-tools {
 }
 
 .rv-finding-title {
+  margin: 0;
   font-size: 13px;
   font-weight: 600;
   color: var(--text);
