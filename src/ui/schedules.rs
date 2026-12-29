@@ -49,12 +49,6 @@ const TEMPLATES: [Template; 3] = [
     },
 ];
 
-const HOW: [(&str, &str, &str); 3] = [
-    (icon::ALARM, "On schedule", "The task starts at its time while Leo Code is open. A missed run starts once on next launch."),
-    (icon::GIT_BRANCH, "In its workspace", "It works in the project folder or a fresh worktree, with the model you chose."),
-    (icon::CHAT, "As a thread", "It lands in the sidebar as a thread, like any other run."),
-];
-
 #[derive(Clone, Copy, PartialEq)]
 enum When {
     Time,
@@ -308,7 +302,7 @@ fn option(ui: &mut Ui, on: bool, label: &str) -> bool {
 }
 
 fn segments(ui: &mut Ui, role: egui::WidgetType, cells: &[(&str, &str, bool)]) -> Option<usize> {
-    let (track, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), Sense::hover());
+    let (track, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::hover());
     ui.painter().rect_filled(track, 10, p().tint);
     let inner = track.shrink(3.0);
     let width = inner.width() / cells.len() as f32;
@@ -317,15 +311,27 @@ fn segments(ui: &mut Ui, role: egui::WidgetType, cells: &[(&str, &str, bool)]) -
         let rect = egui::Rect::from_min_size(inner.min + egui::vec2(width * at as f32, 0.0), egui::vec2(width, inner.height()));
         let hit = ui.interact(rect, ui.id().with((cells[0].1, at)), Sense::click());
         hit.widget_info(|| egui::WidgetInfo::selected(role, hit.enabled(), *on, *name));
-        if *on {
-            ui.painter().rect_filled(rect.shrink2(egui::vec2(1.0, 0.0)), 8, p().pill());
+        let on_t = if ui.style().animation_time == 0.0 {
+            f32::from(u8::from(*on))
+        } else {
+            ui.ctx().animate_bool_responsive(hit.id.with("on"), *on)
+        };
+        let hov_t = if ui.style().animation_time == 0.0 {
+            f32::from(u8::from(hit.hovered()))
+        } else {
+            ui.ctx().animate_bool_responsive(hit.id.with("hov"), hit.hovered())
+        };
+        if on_t > 0.0 {
+            ui.painter().rect_filled(rect.shrink2(egui::vec2(1.5, 0.0)), 7, p().link.gamma_multiply(on_t));
+        } else if hov_t > 0.0 {
+            ui.painter().rect_filled(rect.shrink2(egui::vec2(1.5, 0.0)), 7, p().pill().gamma_multiply(hov_t));
         }
-        let color = if *on || hit.hovered() { p().text } else { p().muted };
+        let color = p().muted.lerp_to_gamma(p().text, hov_t).lerp_to_gamma(p().page, on_t);
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *label, medium(13.0), color);
         if hit.has_focus() {
-            ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(rect, 7, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
         }
-        if hit.clicked() {
+        if hit.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(*name).clicked() {
             clicked = Some(at);
         }
     }
@@ -500,7 +506,9 @@ impl App {
             self.missed_banner(ui, found);
         }
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(RichText::new("Your tasks").font(medium(14.0)).color(p().text));
+            info(ui, "Tasks start at their scheduled time while Leo Code is open. Missed runs start once on next launch.");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let new = ui.add_enabled_ui(any_project, |ui| action(ui, icon::PLUS, "New task")).inner;
                 self.hot.insert("new-schedule", new.rect);
@@ -525,17 +533,6 @@ impl App {
         ui.add_space(20.0);
         ui.label(RichText::new("Start from an example").font(medium(14.0)).color(p().text));
         ui.add_enabled_ui(any_project, |ui| card_row(ui, "templates", |ui, at| self.template_card(ui, at)));
-        ui.add_space(20.0);
-        ui.label(RichText::new("How a run works").font(medium(14.0)).color(p().text));
-        card_row(ui, "how", |ui, at| {
-            let (glyph, title, text) = HOW[at];
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(ico(glyph).color(p().muted));
-                ui.label(RichText::new(title).font(medium(14.0)).color(p().text));
-            });
-            ui.add(Label::new(RichText::new(text).size(12.5).color(p().muted)).wrap());
-        });
         ui.add_space(24.0);
     }
 
@@ -638,15 +635,24 @@ impl App {
                     });
                 });
                 ui.horizontal_wrapped(|ui| {
-                    chip(ui, |ui| { ui.label(ico(icon::CLOCK).size(13.0).color(p().muted)); }, &cadence_label(s.cadence));
-                    if let Some(command) = &s.only_if {
-                        chip(ui, |ui| { ui.label(ico(icon::TERMINAL).size(13.0).color(p().muted)); }, command);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if let Some(project) = &found.project {
+                        self.project_icon(ui, project, 14.0);
+                        ui.add(Label::new(RichText::new(&project.name).size(12.0).color(p().muted)).truncate());
+                        ui.label(RichText::new("·").size(12.0).color(p().faint));
                     }
+                    ui.add(provider_logo(s.provider, 13.0));
+                    ui.add(Label::new(RichText::new(&found.model).size(12.0).color(p().muted)).truncate());
+                    ui.label(RichText::new("·").size(12.0).color(p().faint));
+                    ui.label(ico(icon::CLOCK).size(12.5).color(p().muted));
+                    ui.add(Label::new(RichText::new(cadence_label(s.cadence)).size(12.0).color(p().muted)).truncate());
                     if let Some(next) = s.next_at.filter(|_| s.enabled && !matches!(s.cadence, Cadence::Once { .. })) {
-                        ui.add(Label::new(RichText::new(format!("Next: {}", stamp(next))).size(12.0).color(p().muted)).extend());
+                        ui.label(RichText::new("·").size(12.0).color(p().faint));
+                        ui.add(Label::new(RichText::new(format!("Next {}", stamp(next))).size(12.0).color(p().faint)).truncate());
                     }
                     if let Some((when, outcome)) = &found.last {
-                        let link = ui.add(Label::new(RichText::new(format!("Last: {when} ({outcome})")).size(12.0).color(p().link)).sense(Sense::click()));
+                        ui.label(RichText::new("·").size(12.0).color(p().faint));
+                        let link = ui.add(Label::new(RichText::new(format!("Last {when} ({outcome})")).size(12.0).color(p().link)).sense(Sense::click()));
                         if link.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open thread").clicked()
                             && let Some(thread) = &s.last_thread_id
                         {
@@ -662,20 +668,19 @@ impl App {
                     let color = if s.enabled { p().muted } else { p().warn };
                     ui.add(Label::new(RichText::new(format!("{}  {}", icon::WARNING, s.note)).size(12.0).color(color)).wrap());
                 }
-                let chips = |app: &mut Self, ui: &mut Ui| {
-                    if let Some(project) = &found.project {
-                        chip(ui, |ui| { app.project_icon(ui, project, 14.0); }, &project.name);
-                    }
-                    chip(ui, |ui| { ui.add(provider_logo(s.provider, 13.0)); }, &found.model);
+                let chips = |ui: &mut Ui| {
                     chip(ui, |_| {}, if s.target.is_some() { "Same thread" } else if s.worktree { "New worktree" } else { "New thread" });
+                    if let Some(command) = &s.only_if {
+                        chip(ui, |ui| { ui.label(ico(icon::TERMINAL).size(13.0).color(p().muted)); }, command);
+                    }
                 };
                 if ui.available_width() >= WIDE {
                     ui.horizontal(|ui| {
-                        chips(self, ui);
+                        chips(ui);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.schedule_actions(ui, found));
                     });
                 } else {
-                    ui.horizontal_wrapped(|ui| chips(self, ui));
+                    ui.horizontal_wrapped(chips);
                     let line = egui::vec2(ui.available_width(), 32.0);
                     ui.allocate_ui_with_layout(line, Layout::right_to_left(Align::Center), |ui| self.schedule_actions(ui, found));
                 }
@@ -685,7 +690,7 @@ impl App {
 
     fn schedule_actions(&mut self, ui: &mut Ui, found: &Card) {
         let s = &found.s;
-        let more = icon_button(ui, icon::DOTS_THREE, &format!("More for {}", s.name), false, true);
+        let more = tip_icon_button(ui, icon::DOTS_THREE, &format!("More for {}", s.name), true);
         self.hot.entry("schedule-more").or_insert(more.rect);
         egui::Popup::menu(&more).show(|ui| {
             menu_rows(ui);
@@ -802,17 +807,15 @@ impl App {
             ui.set_width((screen.x - 64.0).min(FORM_WIDTH));
             ui.spacing_mut().item_spacing.y = 0.0;
             let top = ui.cursor().top();
-            Frame::new().inner_margin(Margin { left: 24, right: 16, top: 18, bottom: 14 }).show(ui, |ui| {
+            Frame::new().inner_margin(Margin { left: 24, right: 16, top: 18, bottom: 12 }).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(if form.id.is_some() { "Edit task" } else { "New task" }).font(medium(18.0)).color(p().text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let close = icon_button(ui, icon::X, "Close", false, true);
+                        let close = tip_icon_button(ui, icon::X, "Close", true);
                         self.hot.insert("schedule-close", close.rect);
                         cancel |= close.clicked();
                     });
                 });
-                ui.add_space(4.0);
-                ui.add(Label::new(RichText::new("Run a prompt at a fixed time, once on a set date, or on an interval.").color(p().muted)).wrap());
             });
             let key = ui.id().with("footer");
             let footer: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(66.0);
@@ -935,7 +938,15 @@ impl App {
 
         if form.worktree && !form.same_thread {
             ui.add_space(FIELD_GAP);
-            field(ui, "Base branch");
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new("Base branch").font(medium(13.0)).color(p().text));
+                if lists.branches.is_none() {
+                    loading_spinner(ui, 12.0);
+                    ui.label(RichText::new("Loading branches…").size(12.0).color(p().faint));
+                }
+            });
+            ui.add_space(6.0);
             let chosen = form.base.clone().unwrap_or_else(|| CURRENT_BRANCH.into());
             select(ui, "schedule-base", &chosen, |ui| {
                 if option(ui, form.base.is_none(), CURRENT_BRANCH) {
@@ -968,10 +979,8 @@ impl App {
         ui.add_space(FIELD_GAP);
         field(ui, "Schedule");
         let kinds = [(When::Time, "At a time"), (When::Once, "Once"), (When::Interval, "Every interval")];
-        self.hot.insert("schedule-when", egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 38.0)));
-        if let Some(at) = segments(ui, egui::WidgetType::RadioButton, &kinds.map(|(when, label)| (label, label, form.when == when))) {
-            form.when = kinds[at].0;
-        }
+        let when_resp = ui.scope(|ui| choice(ui, &mut form.when, &kinds)).response;
+        self.hot.insert("schedule-when", when_resp.rect);
         ui.add_space(12.0);
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::left_to_right(Align::Center), |ui| {
             ui.set_min_height(34.0);

@@ -167,11 +167,15 @@ impl App {
             remote.refresh_mac_statuses(&core);
         }
 
-        ui.add_space(20.0);
-        quiet(ui, "Choose which devices can use this Mac, and link other Macs.", p().muted);
+        ui.add_space(16.0);
         section(ui, "This Mac", |ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), Sense::hover());
             identity(ui, rect, icon::LAPTOP, &crate::machine::name(), &status, Some(dot), rect.right());
+            if matches!(reach, Some(Reach::Starting(_))) {
+                let pos = egui::pos2(rect.right() - 18.0, rect.center().y - 6.0);
+                let mut spin_ui = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(pos, egui::vec2(14.0, 14.0))));
+                loading_spinner(&mut spin_ui, 12.0);
+            }
             if let Some(Reach::Failed(why)) = &reach {
                 quiet(ui, why, p().bad);
                 ui.add_space(10.0);
@@ -186,21 +190,20 @@ impl App {
                 switch(ui, "Let other devices connect", &mut next.remote);
             });
             ui.add_enabled_ui(next.remote, |ui| {
-                setting(ui, true, |ui| label_with_note(ui, "Stay reachable while plugged in", "Stops this Mac sleeping so paired devices can connect. Closing the lid still sleeps it."), |ui| {
+                if !next.remote {
+                    ui.multiply_opacity(0.45);
+                }
+                setting(ui, false, |ui| label_with_note(ui, "Stay reachable while plugged in", "Stops this Mac sleeping so paired devices can connect. Closing the lid still sleeps it."), |ui| {
                     switch(ui, "Stay reachable while plugged in", &mut next.stay_reachable);
                 });
             });
         });
 
-        ui.add_space(28.0);
+        ui.add_space(24.0);
         ui.horizontal(|ui| {
-            let room = (ui.available_width() - 160.0).max(180.0);
-            ui.vertical(|ui| {
-                ui.set_width(room);
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.label(RichText::new("Other Macs").font(medium(14.0)).color(p().text));
-                quiet(ui, "Links are one way. Each Mac decides what this Mac may do there.", p().faint);
-            });
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("Other Macs").font(medium(14.0)).color(p().text));
+            info(ui, "Links are one way. Each Mac decides what this Mac may do there.");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let button = ui.add_enabled(ready, action_button(icon::PLUS, "Add a Mac", p().text)).on_disabled_hover_text("Let other devices connect first");
                 self.hot.insert("add-mac", button.rect);
@@ -212,12 +215,12 @@ impl App {
                 }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         settings_card(ui, |ui| {
             if macs.is_empty() {
-                ui.add_space(14.0);
-                quiet(ui, "No Macs linked yet. Add one to see its status and access level here.", p().muted);
-                ui.add_space(14.0);
+                ui.add_space(12.0);
+                quiet(ui, "No Macs linked yet.", p().muted);
+                ui.add_space(12.0);
             }
             let now = crate::core::unix_now();
             for (i, (mac, state)) in macs.iter().enumerate() {
@@ -293,15 +296,11 @@ impl App {
             }
         });
 
-        ui.add_space(28.0);
+        ui.add_space(24.0);
         ui.horizontal(|ui| {
-            let room = (ui.available_width() - 160.0).max(180.0);
-            ui.vertical(|ui| {
-                ui.set_width(room);
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.label(RichText::new("Devices that can use this Mac").font(medium(14.0)).color(p().text));
-                quiet(ui, "Each has its own key, so you can remove one without the others.", p().faint);
-            });
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("Paired devices").font(medium(14.0)).color(p().text));
+            info(ui, "Each device has its own key, so you can remove one without affecting the others.");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let button = ui.add_enabled(ready, action_button(icon::PLUS, "Pair a device", p().text)).on_disabled_hover_text("Let other devices connect first");
                 self.hot.insert("pair-device", button.rect);
@@ -310,12 +309,12 @@ impl App {
                 }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         settings_card(ui, |ui| {
             if devices.is_empty() {
-                ui.add_space(14.0);
-                quiet(ui, "No devices yet. Pair a Mac or phone to use this Mac.", p().muted);
-                ui.add_space(14.0);
+                ui.add_space(12.0);
+                quiet(ui, "No devices paired yet.", p().muted);
+                ui.add_space(12.0);
             }
             let now = crate::core::unix_now();
             for (i, device) in devices.iter().enumerate() {
@@ -469,18 +468,31 @@ impl App {
             let room = (ctx.content_rect().height() - 96.0).max(200.0);
             egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
-                ui.label(RichText::new("Let a device use this Mac").font(medium(18.0)).color(p().text));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Pair a device").font(medium(18.0)).color(p().text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        cancel |= tip_icon_button(ui, icon::X, "Close", true).clicked();
+                    });
+                });
                 let lead = match kind {
-                    PairKind::Mac => "Choose what it may do, then enter the code on that Mac.",
-                    PairKind::Phone => "Choose what it may do, then scan the code with your phone.",
+                    PairKind::Mac => "Enter the code on the other Mac.",
+                    PairKind::Phone => "Scan the code with your phone.",
                 };
                 quiet(ui, lead, p().muted);
-                ui.add_space(6.0);
-                ui.label(RichText::new("Device").font(medium(13.0)).color(p().text));
-                choice(ui, &mut kind, &pair_kinds());
-                ui.add_space(6.0);
-                ui.label(RichText::new("It may").font(medium(13.0)).color(p().text));
-                choice(ui, &mut level, &levels());
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Device").font(medium(13.0)).color(p().text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        choice(ui, &mut kind, &pair_kinds());
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Access").font(medium(13.0)).color(p().text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        choice(ui, &mut level, &levels());
+                    });
+                });
                 quiet(ui, level.note(), p().faint);
                 if unattended && level >= Level::Send {
                     Frame::new()
@@ -534,9 +546,7 @@ impl App {
                 });
                 if let Some(left) = left {
                     ui.horizontal(|ui| {
-                        if ui.style().animation_time > 0.0 {
-                            ui.add(egui::Spinner::new().size(12.0).color(p().muted));
-                        }
+                        loading_spinner(ui, 12.0);
                         let wait = match tries_left {
                             Some(t) if t < 5 => format!("Waiting · {t} tries left"),
                             _ => "Waiting for the device".into(),
@@ -550,7 +560,7 @@ impl App {
                     ui.ctx().request_repaint_after(Duration::from_secs(1));
                 }
                 ui.add_space(4.0);
-                cancel = ui.add_sized([ui.available_width(), 36.0], egui::Button::new("Cancel").corner_radius(8)).clicked();
+                cancel |= ui.add_sized([ui.available_width(), 36.0], egui::Button::new("Cancel").corner_radius(8)).clicked();
             });
         });
         if copied && pairing.kind == PairKind::Phone {
@@ -638,14 +648,19 @@ impl App {
             ui.spacing_mut().item_spacing.y = 10.0;
             match &mut add.step {
                 AddStep::Find => {
-                    ui.label(RichText::new("Add a Mac").font(medium(18.0)).color(p().text));
-                    quiet(ui, "On the other Mac, open Leo Code, then Settings, Environments, and choose Pair a device.", p().muted);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Add a Mac").font(medium(18.0)).color(p().text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            close |= tip_icon_button(ui, icon::X, "Close", true).clicked();
+                        });
+                    });
+                    quiet(ui, "Open Settings → Environments → Pair a device on the other Mac.", p().muted);
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("On your tailnet").font(medium(13.0)).color(p().text));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if peers_loading {
-                                ui.add(egui::Spinner::new().size(12.0).color(p().muted));
+                                loading_spinner(ui, 12.0);
                             } else if ui.add(egui::Button::new(RichText::new("Refresh").size(12.0).color(p().link)).frame(false)).clicked() {
                                 refresh_peers = true;
                             }
@@ -657,6 +672,13 @@ impl App {
                             ui.add_space(6.0);
                             quiet(ui, err, p().muted);
                             ui.add_space(6.0);
+                        } else if peers.is_empty() && peers_loading {
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), Sense::hover());
+                            let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
+                            row_ui.add_space(12.0);
+                            loading_spinner(&mut row_ui, 14.0);
+                            row_ui.add_space(8.0);
+                            row_ui.label(RichText::new("Looking for Macs on your tailnet…").size(13.0).color(p().muted));
                         }
                         for peer in &peers {
                             let label = crate::remote::envs_display_name(&peer.name);
@@ -666,8 +688,8 @@ impl App {
                             let fill = row_fill(ui, &resp, false);
                             ui.painter().rect_filled(rect, 8, fill);
                             identity(ui, rect, icon::LAPTOP, &label, status, Some(dot), rect.right() - 28.0);
-                            ui.painter().text(egui::pos2(rect.right() - 12.0, rect.center().y), egui::Align2::CENTER_CENTER, icon::CARET_RIGHT, crate::theme::icon_font(12.0), p().faint);
-                            if resp.clicked() {
+                            ui.painter().text(egui::pos2(rect.right() - 12.0, rect.center().y), egui::Align2::CENTER_CENTER, icon::CARET_RIGHT, crate::theme::icon_font(12.0), if resp.hovered() { p().text } else { p().faint });
+                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 next_step = Some(AddStep::Code {
                                     host: peer.name.clone(),
                                     name: label,
@@ -677,7 +699,7 @@ impl App {
                                 });
                             }
                         }
-                        if !peers.is_empty() {
+                        if !peers.is_empty() || peers_loading {
                             let r = ui.cursor();
                             ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
                         }
@@ -685,8 +707,8 @@ impl App {
                         let fill = row_fill(ui, &resp, false);
                         ui.painter().rect_filled(rect, 8, fill);
                         identity(ui, rect, icon::GLOBE, "Another address", "Type a Tailscale name", None, rect.right() - 28.0);
-                        ui.painter().text(egui::pos2(rect.right() - 12.0, rect.center().y), egui::Align2::CENTER_CENTER, icon::CARET_RIGHT, crate::theme::icon_font(12.0), p().faint);
-                        if resp.clicked() {
+                        ui.painter().text(egui::pos2(rect.right() - 12.0, rect.center().y), egui::Align2::CENTER_CENTER, icon::CARET_RIGHT, crate::theme::icon_font(12.0), if resp.hovered() { p().text } else { p().faint });
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             next_step = Some(AddStep::Code {
                                 host: String::new(),
                                 name: String::new(),
@@ -700,18 +722,23 @@ impl App {
                         ctx.request_repaint_after(Duration::from_millis(100));
                     }
                     ui.add_space(4.0);
-                    close = ui.add_sized([ui.available_width(), 36.0], egui::Button::new("Cancel").corner_radius(8)).clicked();
+                    close |= ui.add_sized([ui.available_width(), 36.0], egui::Button::new("Cancel").corner_radius(8)).clicked();
                 }
                 AddStep::Code { host, name, manual, input, error } => {
                     let heading = if *manual || name.is_empty() { "Connect to a Mac".into() } else { format!("Code from {name}") };
-                    ui.label(RichText::new(heading).font(medium(18.0)).color(p().text));
-                    quiet(ui, "Type the 8 characters shown on its screen. The code works once, for 10 minutes.", p().muted);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(heading).font(medium(18.0)).color(p().text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            close |= tip_icon_button(ui, icon::X, "Close", true).clicked();
+                        });
+                    });
+                    quiet(ui, "Type the 8 characters shown on its screen. Expires in 10 minutes.", p().muted);
                     if *manual {
                         ui.add_space(4.0);
                         ui.label(RichText::new("Tailscale name").font(medium(13.0)).color(p().text));
                         ui.add_sized(
                             [ui.available_width(), 36.0],
-                            egui::TextEdit::singleline(host).hint_text("leo-macbook-air").margin(Margin::symmetric(12, 8)),
+                            text_field(egui::TextEdit::singleline(host)).hint_text("leo-macbook-air"),
                         );
                     }
                     ui.add_space(6.0);
@@ -755,7 +782,7 @@ impl App {
                 AddStep::Joining { name, .. } => {
                     ui.vertical_centered(|ui| {
                         ui.add_space(16.0);
-                        ui.add(egui::Spinner::new().size(28.0).color(p().agent));
+                        loading_spinner(ui, 28.0);
                         ui.add_space(12.0);
                         ui.label(RichText::new("Connecting").font(medium(18.0)).color(p().text));
                         quiet(ui, &format!("Checking the code with {name}"), p().muted);
