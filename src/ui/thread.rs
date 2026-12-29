@@ -1841,7 +1841,7 @@ impl App {
             let button = egui::Button::new((lead(ico(caret).color(p().faint)), lead(ico(glyph).color(color)), lead(verb_text), arg_text.atom_shrink(true))).frame(false);
             ui.add(if open { button.wrap() } else { button.truncate() })
         };
-        if glyph == icon::TERMINAL {
+        if glyph == icon::TERMINAL && ui.clip_rect().contains(resp.rect.center()) {
             self.hot.entry(if open { "command-open" } else { "command-closed" }).or_insert(resp.rect);
         }
         self.toggle_tool_default(&key, default_open, resp.clicked());
