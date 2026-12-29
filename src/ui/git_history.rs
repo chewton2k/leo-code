@@ -1,4 +1,5 @@
 use super::*;
+use crate::git::FileChange;
 use crate::git::Pull;
 use crate::git_log::{self, Commit, Detail, Graph, Line, Log, PAGE, RefKind, Row, Status, Trouble, View};
 use egui::collapsing_header::CollapsingState;
@@ -14,7 +15,6 @@ const AUTHOR: f32 = 160.0;
 const WHEN: f32 = 92.0;
 const HASH: f32 = 72.0;
 const LISTED: usize = 6;
-const DIFF_OPEN_LINES: usize = 1500;
 
 type Read = (Result<Arc<Graph>, Trouble>, usize);
 type PullsJob = (String, Job<Result<Vec<Pull>, String>>);
@@ -43,6 +43,8 @@ pub(super) struct GitHistory {
     details: HashMap<String, Result<Detail, String>>,
     detail_job: Option<(String, Job<Result<Detail, String>>)>,
     diff: Option<String>,
+    /// The file whose changes the commit view shows; the first when unset.
+    diff_file: Option<String>,
     /// The row to give keyboard focus once it is drawn; the uncommitted row is an empty hash.
     focus: Option<String>,
     by_mouse: bool,
@@ -338,6 +340,25 @@ fn avatar(ui: &mut Ui, commit: &Commit, size: f32) {
 /// People get a color of their own; bots stay grey.
 fn author_ink(commit: &Commit) -> Color32 {
     if commit.is_bot() { p().faint } else { crate::theme::author_color(&commit.author) }
+}
+
+/// A changed file and its line counts, clickable. Returns whether it was picked.
+fn file_row(ui: &mut Ui, file: &FileChange, height: f32, selected: bool) -> bool {
+    row_of(ui, height, &file.path, selected, 0.0, |ui| {
+        ui.style_mut().interaction.selectable_labels = false;
+        ui.label(ico(icon::FILE).color(p().muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            match file.note.filter(|_| file.added + file.removed == 0) {
+                Some(note) => ui.label(RichText::new(note).size(12.0).color(p().faint)),
+                None => ui.label(line_counts(file.added, file.removed)),
+            };
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(&file.path).font(mono(12.0)).color(p().text)).truncate());
+            });
+        });
+    })
+    .on_hover_text(&file.path)
+    .clicked()
 }
 
 fn quiet(ui: &mut Ui, text: &str) {
@@ -830,6 +851,7 @@ impl GitHistory {
             });
         });
         ui.add_space(14.0);
+        let mut picked = None;
         match self.details.get(&commit.hash) {
             None => skeleton_lines(ui, ui.id().with(("commit-files-loading", &commit.hash)), &[0.72, 0.50, 0.64]),
             Some(Err(error)) => {
@@ -849,18 +871,12 @@ impl GitHistory {
                     }
                     more_line(ui, detail.merged_total);
                 };
-                let files = |ui: &mut Ui| {
+                let mut files = |ui: &mut Ui| {
                     section_title(ui, &format!("{} changed", plural(detail.files.len(), "file")));
                     for file in detail.files.iter().take(LISTED) {
-                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 26.0), Layout::right_to_left(Align::Center), |ui| {
-                            match file.note.filter(|_| file.added + file.removed == 0) {
-                                Some(note) => ui.label(RichText::new(note).size(12.0).color(p().faint)),
-                                None => ui.label(line_counts(file.added, file.removed)),
-                            };
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(egui::Label::new(RichText::new(&file.path).font(mono(12.0)).color(p().text)).truncate());
-                            });
-                        });
+                        if file_row(ui, file, 26.0, false) {
+                            picked = Some(file.path.clone());
+                        }
                     }
                     more_line(ui, detail.files.len());
                 };
@@ -880,6 +896,9 @@ impl GitHistory {
                 }
             }
         }
+        if picked.is_some() {
+            (self.diff, self.diff_file) = (Some(commit.hash.clone()), picked);
+        }
         ui.add_space(16.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
@@ -889,7 +908,7 @@ impl GitHistory {
             let diff = ui.add_enabled(has_files, primary_button("View diff").min_size(egui::vec2(0.0, 32.0)));
             hot.insert("git-history-diff", diff.rect);
             if diff.clicked() {
-                self.diff = Some(commit.hash.clone());
+                (self.diff, self.diff_file) = (Some(commit.hash.clone()), None);
             }
             let ask = ui.add(plain("Ask agent"));
             hot.insert("git-history-ask", ask.rect);
@@ -909,56 +928,94 @@ impl GitHistory {
         act
     }
 
-    fn diff_page(&mut self, ui: &mut Ui, graph: &Graph, hot: &mut HashMap<&'static str, egui::Rect>) {
-        let Some(hash) = self.diff.clone() else { return };
-        let commit = graph.index.get(&hash).map(|&i| &graph.commits()[i]);
-        let files = self.details.get(&hash).and_then(|d| d.as_ref().ok()).map_or(&[][..], |d| d.files.as_slice());
+    /// One commit: who and when, its files, the picked file's changes and a way to ask about it.
+    fn diff_page(&mut self, ui: &mut Ui, repo: Option<String>, graph: &Graph, hot: &mut HashMap<&'static str, egui::Rect>) -> Option<Act> {
+        let hash = self.diff.clone()?;
+        let found = graph.index.get(&hash).map(|&i| (&graph.commits()[i], &graph.infos[i]));
+        let url = repo.zip(found).filter(|(_, (_, info))| info.on_remote).map(|(repo, (commit, _))| format!("{repo}/commit/{}", commit.hash));
+        let back = sub_header(ui, "Commit", url.as_deref());
+        hot.insert("git-history-back", back.rect);
+        if back.clicked() {
+            self.diff = None;
+            return None;
+        }
+        let Some((commit, _)) = found else {
+            ui.add_space(8.0);
+            ui.label(RichText::new("This commit is no longer in the history.").color(p().muted));
+            return None;
+        };
+        let mut act = None;
+        ui.add_space(8.0);
+        ui.add(egui::Label::new(RichText::new(commit.title()).font(medium(17.0)).color(p().text)).wrap());
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            let back = ui.add(egui::Button::new((ico(icon::ARROW_LEFT).color(p().muted), RichText::new("Git history").color(p().text))).min_size(egui::vec2(0.0, 32.0)));
-            hot.insert("git-history-back", back.rect);
-            if back.clicked() {
-                self.diff = None;
-            }
+            ui.spacing_mut().item_spacing.x = 8.0;
+            avatar(ui, commit, 22.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(line_counts(files.iter().map(|f| f.added).sum(), files.iter().map(|f| f.removed).sum()));
-                ui.label(tag(&plural(files.len(), "file")));
+                if icon_button(ui, icon::COPY, "Copy the full hash", false, true).on_hover_text("Copy the full hash").clicked() {
+                    ui.ctx().copy_text(commit.hash.clone());
+                    act = Some(Act::Copied);
+                }
+                let age = history::age(crate::core::unix_now(), commit.authored);
+                ui.label(RichText::new(format!("{age} · {}", commit.short)).size(12.0).color(p().muted));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&commit.author).size(12.5).color(author_ink(commit))).truncate());
+                });
+            });
+        });
+        if let [first, _, ..] = commit.parents.as_slice() {
+            quiet(ui, &format!("Against its first parent {}", first.get(..7).unwrap_or(first)));
+        }
+        ui.add_space(10.0);
+        let files = match self.details.get(&hash) {
+            None => {
+                skeleton_lines(ui, ui.id().with(("commit-view-loading", &hash)), &[0.72, 0.50, 0.64]);
+                return act;
+            }
+            Some(Err(error)) => {
+                error_state(ui, "Could not read the files", error, None);
+                return act;
+            }
+            Some(Ok(detail)) => detail.files.as_slice(),
+        };
+        let chosen = self.diff_file.as_ref().and_then(|path| files.iter().find(|f| f.path == *path)).or(files.first());
+        let mut picked = None;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            egui::ScrollArea::vertical().id_salt(("commit-files", &hash)).max_height(150.0).auto_shrink([false, true]).show_rows(ui, 28.0, files.len(), |ui, rows| {
+                for file in &files[rows] {
+                    if file_row(ui, file, 28.0, chosen.is_some_and(|c| c.path == file.path)) {
+                        picked = Some(file.path.clone());
+                    }
+                }
             });
         });
         ui.add_space(10.0);
-        if let Some(commit) = commit {
-            ui.add(egui::Label::new(RichText::new(commit.title()).font(medium(14.0)).color(p().text)).wrap());
-            let against = match commit.parents.as_slice() {
-                [] => "The first commit".to_owned(),
-                [_] => "Against its parent".to_owned(),
-                [first, ..] => format!("Against its first parent {}", first.get(..7).unwrap_or(first)),
-            };
-            quiet(ui, &format!("{} · {against}", commit.short));
-            ui.add_space(10.0);
-        }
-        egui::ScrollArea::vertical().id_salt(("git-history-diff", &hash)).auto_shrink(false).show(ui, |ui| {
-            let mut lines = 0;
-            for file in files {
-                // Long commits start folded past this many lines, so opening one stays quick.
-                let mut state = CollapsingState::load_with_default_open(ui.ctx(), egui::Id::new(("git-history-file", &hash, &file.path)), lines < DIFF_OPEN_LINES);
-                lines += file.lines.len();
-                let head = ui.scope(|ui| changes::file_header(ui, file, Some(state.is_open()))).response.rect;
-                let resp = ui.interact(head, egui::Id::new(("git-history-file-head", &hash, &file.path)), Sense::click());
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, state.is_open(), &file.path));
-                if resp.has_focus() {
-                    ui.painter().rect_stroke(head, 10, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
-                }
-                if resp.clicked() {
-                    state.toggle(ui);
-                }
-                state.show_body_unindented(ui, |ui| {
+        let height = (ui.available_height() - 68.0).max(60.0);
+        match chosen {
+            None => quiet(ui, "No files changed."),
+            Some(file) => {
+                egui::ScrollArea::vertical().id_salt(("git-history-diff", &hash, &file.path)).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
                     if let Some(old) = &file.renamed_from {
                         quiet(ui, &format!("Renamed from {old}"));
                     }
-                    diff::file_diff(ui, file, egui::Id::new(("git-history-notes", &hash)), false);
+                    match file.note.filter(|_| file.lines.is_empty()) {
+                        Some(note) => quiet(ui, note),
+                        None => diff::file_diff(ui, file, egui::Id::new(("git-history-notes", &hash)), false),
+                    }
                 });
-                ui.add_space(6.0);
+            }
+        }
+        if picked.is_some() {
+            self.diff_file = picked;
+        }
+        ui.separator();
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            if ui.add(primary_button("Ask about it").min_size(egui::vec2(0.0, 32.0))).clicked() {
+                act = Some(Act::Ask(citation(commit)));
             }
         });
+        act
     }
 }
 
@@ -1107,8 +1164,7 @@ impl App {
         let ground = if overlay { p().raised } else { p().ground };
         let pad = Margin { left: 16, right: 16, top: 0, bottom: 0 };
         if state.diff.is_some() {
-            Frame::new().inner_margin(pad).show(ui, |ui| state.diff_page(ui, &graph, hot));
-            return None;
+            return Frame::new().inner_margin(pad).show(ui, |ui| state.diff_page(ui, self.home_repo(), &graph, hot)).inner;
         }
         if graph.commits().is_empty() {
             let body = if state.dirty > 0 { format!("{} waiting for a first commit.", plural(state.dirty, "file")) } else { "The first commit will show here.".into() };

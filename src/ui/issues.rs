@@ -51,6 +51,17 @@ impl App {
         self.issues = Some(Issues { project, dir, query: String::new(), sel: 0, job, list: None, picking: None, failed: None });
     }
 
+    /// A new thread in this project that starts from `entry`.
+    pub(super) fn start_from(&mut self, ctx: &egui::Context, entry: Entry) {
+        let (Some(project), Some(dir)) = (self.project.clone(), self.project_path()) else { return };
+        self.new_thread();
+        self.open_issues(ctx, project, dir.clone());
+        if let Some(issues) = &mut self.issues {
+            let picked = entry.clone();
+            issues.picking = Some((entry, spawn_job(ctx, move || github::pick(&dir, &picked))));
+        }
+    }
+
     /// The pick above the message, with a way to drop it.
     pub(super) fn picked_row(&mut self, ui: &mut Ui) {
         let Some((pull, block)) = self.picked().map(|p| (p.from.pull.is_some(), p.block.clone())) else { return };

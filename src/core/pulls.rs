@@ -14,7 +14,7 @@ pub struct PullRun {
     pub preparing: bool,
     pub merging: bool,
     /// The check whose log could not be read.
-    pub no_log: Option<String>,
+    pub no_log: Option<(String, Pr)>,
     checking: bool,
     failures: u32,
     not_before: Option<Instant>,
@@ -321,7 +321,7 @@ impl Core {
         };
         let worked = read.is_ok();
         self.run_pull(thread, |run| {
-            (run.preparing, run.no_log) = (false, read.err());
+            (run.preparing, run.no_log) = (false, read.err().map(|check| (check, pr.clone())));
             if worked {
                 (run.failures, run.not_before) = (0, None);
             }
@@ -437,7 +437,7 @@ mod tests {
     #[test]
     fn a_review_starts_a_fix_only_when_someone_with_write_access_asks_for_changes() {
         let on = PullWatch { number: 42, fix: true, ..Default::default() };
-        let comment = |id, trusted| Comment { id, path: "a".into(), line: None, answered: false, said: vec![("x".into(), trusted, "do".into())] };
+        let comment = |id, trusted| Comment { id, path: "a".into(), line: None, answered: false, said: vec![("x".into(), trusted, "do".into())], ..Default::default() };
         let mut asked = Pr { comments: vec![comment(1, false)], ..pr(CheckState::Passed) };
         assert_eq!(next(&asked, &on, &NOW), Next::Wait);
         asked.changes_requested = true;

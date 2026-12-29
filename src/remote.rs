@@ -6554,6 +6554,7 @@ mod tests {
                 log: format!("tail for #{} {name}", pr.number),
                 cut: true,
                 outside: false,
+                ..Default::default()
             })
         }));
 

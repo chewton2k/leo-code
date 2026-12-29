@@ -6,6 +6,9 @@ use activity::heading;
 use details::take;
 use sprites::{Pose, sprite};
 use std::collections::{HashMap, HashSet};
+use views::{IssueView, Sub, check_mark, fix_button, fix_retry};
+
+mod views;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum DetailTab {
@@ -23,6 +26,7 @@ pub(super) struct Browser {
     limit: usize,
     stale: bool,
     detail: Option<Detail>,
+    issue: Option<IssueView>,
 }
 
 type MergeJob = (u64, String, Job<Result<(), String>>);
@@ -51,7 +55,11 @@ struct Detail {
     diff_job: Option<DiffJob>,
     diff: Option<Result<(Vec<FileChange>, bool), String>>,
     toggled_files: HashSet<String>,
-    open_check: Option<String>,
+    sub: Option<Sub>,
+    scrolled: bool,
+    replies: HashMap<u64, String>,
+    reply_to: Option<u64>,
+    rerun: Option<(String, Job<Result<(), String>>)>,
     check_logs_head: Option<String>,
     check_logs: HashMap<String, Result<CheckLog, String>>,
     check_log_jobs: HashMap<String, Job<Result<CheckLog, String>>>,
@@ -68,10 +76,50 @@ impl App {
         };
         let Some(project) = self.project.clone() else { return false };
         self.pull_browser.sync(project, self.thread.clone());
-        self.pull_browser.detail = Some(Detail { number, command: Some((action, question)), ..Default::default() });
+        (self.pull_browser.detail, self.pull_browser.issue) = (Some(Detail { number, command: Some((action, question)), ..Default::default() }), None);
         self.editor.tab = changes::RightTab::Pulls;
         self.set_panel(true);
         true
+    }
+
+    /// Opens a pull request on one of its failed checks or review comments.
+    fn open_pull_at(&mut self, url: String, sub: Sub) {
+        let Some(project) = self.project.clone() else { return };
+        self.pull_browser.sync(project, self.thread.clone());
+        let kept = self.pull_browser.detail.take().filter(|d| d.url.as_deref() == Some(url.as_str()));
+        self.open_pull(url);
+        if let Some(detail) = &mut self.pull_browser.detail {
+            if let Some(kept) = kept {
+                *detail = kept;
+            }
+            (detail.sub, detail.scrolled) = (Some(sub), false);
+        }
+    }
+
+    pub(super) fn open_failed_check(&mut self, url: String, name: String, link: String) {
+        self.open_pull_at(url, Sub::Check { name, link });
+    }
+
+    /// The browser is taken out while it draws, so whatever a click inside it opened is carried back.
+    pub(super) fn with_pull_browser(&mut self, show: impl FnOnce(&mut Browser, &mut App)) {
+        let mut browser = std::mem::take(&mut self.pull_browser);
+        show(&mut browser, self);
+        let opened = std::mem::replace(&mut self.pull_browser, browser);
+        if opened.detail.is_some() || opened.issue.is_some() {
+            (self.pull_browser.detail, self.pull_browser.issue) = (opened.detail, opened.issue);
+        }
+    }
+
+    pub(super) fn open_review_comment(&mut self, url: String, id: u64) {
+        self.open_pull_at(url, Sub::Comment(id));
+    }
+
+    pub(super) fn open_issue(&mut self, url: String) {
+        let Some(project) = self.project.clone() else { return };
+        self.pull_browser.sync(project, self.thread.clone());
+        (self.pull_browser.detail, self.pull_browser.issue) = (None, Some(IssueView::new(url)));
+        self.editor.tab = changes::RightTab::Pulls;
+        self.set_panel(true);
     }
 
     pub(super) fn open_pull(&mut self, url: String) {
@@ -81,7 +129,7 @@ impl App {
             return;
         }
         self.pull_browser.sync(project, self.thread.clone());
-        self.pull_browser.detail = Some(Detail { number: Some(entry.number), url: Some(entry.url), ..Default::default() });
+        (self.pull_browser.detail, self.pull_browser.issue) = (Some(Detail { number: Some(entry.number), url: Some(entry.url), ..Default::default() }), None);
         self.editor.tab = changes::RightTab::Pulls;
         self.set_panel(true);
     }
@@ -180,6 +228,12 @@ impl Browser {
             return activity::empty(ui, "Choose a project", "Open a project with a GitHub remote to see its pull requests.");
         };
         self.sync(project.clone(), app.thread.clone());
+        if let Some(issue) = &mut self.issue {
+            if issue.show(ui, app, &cwd) {
+                self.issue = None;
+            }
+            return;
+        }
         if let Some(detail) = &mut self.detail {
             if detail.show(ui, app, Target { project, thread: app.thread.clone(), cwd }) {
                 self.detail = None;
@@ -306,35 +360,53 @@ impl Browser {
 impl Detail {
     fn show(&mut self, ui: &mut Ui, app: &mut App, target: Target) -> bool {
         let mut back = false;
-        ui.horizontal(|ui| {
-            let back_btn = egui::Button::new((ico(icon::ARROW_LEFT).size(14.0).color(p().muted), RichText::new("Back").size(12.5).color(p().muted)))
-                .frame(false)
-                .min_size(egui::vec2(0.0, 28.0));
-            back = ui.add(back_btn).clicked();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(url) = &self.url
-                    && icon_button(ui, icon::ARROW_UP_RIGHT, "Open on GitHub", false, true)
-                        .on_hover_text("Open on GitHub")
+        if let Some(sub) = self.sub.clone() {
+            if self.sub_header(ui, &sub) {
+                self.sub = None;
+                ui.ctx().request_repaint();
+                return false;
+            }
+        } else {
+            ui.horizontal(|ui| {
+                let back_btn = egui::Button::new((ico(icon::ARROW_LEFT).size(14.0).color(p().muted), RichText::new("Back").size(12.5).color(p().muted)))
+                    .frame(false)
+                    .min_size(egui::vec2(0.0, 28.0));
+                back = ui.add(back_btn).clicked();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(url) = &self.url
+                        && icon_button(ui, icon::ARROW_UP_RIGHT, "Open on GitHub", false, true)
+                            .on_hover_text("Open on GitHub")
+                            .clicked()
+                    {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    }
+                    if icon_button(ui, icon::ARROWS_CLOCKWISE, "Refresh pull request", false, self.loading.is_none())
+                        .on_hover_text("Refresh")
                         .clicked()
-                {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                }
-                if icon_button(ui, icon::ARROWS_CLOCKWISE, "Refresh pull request", false, self.loading.is_none())
-                    .on_hover_text("Refresh")
-                    .clicked()
-                {
-                    self.checked = None;
-                    self.diff_head = None;
-                    self.diff = None;
-                    self.diff_job = None;
-                    self.check_logs.clear();
-                    self.check_log_jobs.clear();
-                    self.check_logs_head = None;
-                }
+                    {
+                        self.checked = None;
+                        self.diff_head = None;
+                        self.diff = None;
+                        self.diff_job = None;
+                        self.check_logs.clear();
+                        self.check_log_jobs.clear();
+                        self.check_logs_head = None;
+                    }
+                });
             });
-        });
+        }
         if back {
             return true;
+        }
+        if let Some((name, result)) = self.rerun.as_ref().and_then(|(name, job)| take(job).map(|r| (name.clone(), r))) {
+            self.rerun = None;
+            match result {
+                Ok(()) => {
+                    app.toast_as(Tone::Good, format!("Rerunning {name}"));
+                    (self.checked, self.scrolled) = (None, false);
+                }
+                Err(e) => app.toast_as(Tone::Bad, format!("Could not rerun {name}: {}", github::one_line(&e, 200))),
+            }
         }
         if let Some((number, head, result)) = self.merge_job.as_ref().and_then(|(n, h, j)| take(j).map(|r| (*n, h.clone(), r))) {
             self.merge_job = None;
@@ -419,10 +491,16 @@ impl Detail {
         }
         if posted_comment.is_some() {
             app.toast_as(Tone::Good, "Comment posted");
+            self.reply_to = None;
             self.checked = None;
         }
         let state = session.lock().unwrap().clone();
         let busy = state.running.is_some() || state.posting;
+        if let Some(sub) = self.sub.clone() {
+            self.sub_view(ui, app, &target, &pull, &state, sub);
+            self.dialogs(ui, app, target, &pull, &state);
+            return false;
+        }
         let mut start = self.command.take();
         if start.is_some() {
             self.tab = DetailTab::Overview;
@@ -487,6 +565,11 @@ impl Detail {
             self.tab = DetailTab::Overview;
             app.core.answer_pull(target.clone(), pull.clone(), action, question, signed);
         }
+        self.dialogs(ui, app, target, &pull, &state);
+        false
+    }
+
+    fn dialogs(&mut self, ui: &mut Ui, app: &mut App, target: Target, pull: &Arc<PullInfo>, state: &Session) {
         if let Some(preview) = &mut self.preview {
             let (close, send) = confirm(ui.ctx(), preview, &state.answers[preview.index], &mut self.cleaned);
             if send {
@@ -499,15 +582,20 @@ impl Detail {
             }
         }
         if let Some((mut text, mut previewing, mut cleaned)) = self.comment_draft.take() {
-            let (close, send) = comment_dialog(ui.ctx(), &pull, &mut text, &mut previewing, &mut cleaned);
+            let (close, send) = comment_dialog(ui.ctx(), pull, &mut text, &mut previewing, &mut cleaned, self.reply_to.is_some());
             if send {
                 self.to_top = true;
-                app.core.post_pull_comment(target, pull, text);
+                if !app.core.post_pull_comment(target, pull.clone(), text.clone(), self.reply_to) {
+                    self.comment_draft = Some((text, previewing, cleaned));
+                } else if let Some(id) = self.reply_to {
+                    self.replies.remove(&id);
+                }
             } else if !close {
                 self.comment_draft = Some((text, previewing, cleaned));
+            } else if let Some(id) = self.reply_to {
+                self.replies.insert(id, text);
             }
         }
-        false
     }
 
     fn detail_meta(&self, ui: &mut Ui, pull: &PullInfo) {
@@ -642,7 +730,7 @@ impl Detail {
         for c in &pull.pr.comments {
             let Some((who, _, _)) = c.said.first() else { continue };
             ui.add_space(6.0);
-            Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+            let shown = Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -660,6 +748,7 @@ impl Detail {
                     }
                 }
             });
+            self.comment_link(ui, c, shown.response.rect);
         }
         ui.add_space(10.0);
         let merging = self.merge_job.is_some();
@@ -692,7 +781,7 @@ impl Detail {
                 .corner_radius(8)
                 .min_size(egui::vec2(0.0, 30.0));
             if ui.add_enabled(!busy, comment_btn).clicked() {
-                self.comment_draft = Some((String::new(), false, false));
+                (self.comment_draft, self.reply_to) = (Some((String::new(), false, false)), None);
             }
             if merging {
                 ui.label(RichText::new("Merging…").size(12.5).color(p().muted));
@@ -795,11 +884,11 @@ impl Detail {
                 self.preview = Some(preview.clone());
             }
         }
-        if let Some((body, error)) = &state.comment_error {
+        if let Some((body, reply_to, error)) = &state.comment_error {
             ui.add_space(6.0);
             ui.colored_label(p().bad, error);
-            if ui.button("Reopen comment").clicked() {
-                self.comment_draft = Some((body.clone(), true, false));
+            if ui.button(if reply_to.is_some() { "Reopen reply" } else { "Reopen comment" }).clicked() {
+                (self.comment_draft, self.reply_to) = (Some((body.clone(), true, false)), *reply_to);
             }
         }
         for (index, answer) in state.answers.iter().enumerate().rev() {
@@ -905,7 +994,7 @@ impl Detail {
                 for c in pull.pr.comments.iter().filter(|c| c.path == file.path) {
                     let Some((who, _, _)) = c.said.first() else { continue };
                     ui.add_space(4.0);
-                    Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                    let shown = Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -922,6 +1011,7 @@ impl Detail {
                             }
                         }
                     });
+                    self.comment_link(ui, c, shown.response.rect);
                 }
                 ui.add_space(8.0);
             }
@@ -929,41 +1019,37 @@ impl Detail {
         focus
     }
 
+    /// Makes a review comment's card open it. A review's own text has no line to open.
+    fn comment_link(&mut self, ui: &mut Ui, comment: &github::Comment, card: egui::Rect) {
+        if comment.path.is_empty() {
+            return;
+        }
+        let resp = ui.interact(card, ui.id().with(("comment", comment.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Open comment on {}", comment.place())));
+        if resp.hovered() || resp.has_focus() {
+            ui.painter().rect_stroke(card, 10, Stroke::new(1.0, p().faint), egui::StrokeKind::Inside);
+        }
+        if resp.clicked() {
+            self.sub = Some(Sub::Comment(comment.id));
+        }
+    }
+
     fn checks_tab(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>) {
-        if self.check_logs_head.as_deref() != Some(&pull.pr.head) {
-            self.check_logs.clear();
-            self.check_log_jobs.clear();
-            self.check_logs_head = Some(pull.pr.head.clone());
-        }
-        let finished: Vec<(String, Result<CheckLog, String>)> = self
-            .check_log_jobs
-            .iter()
-            .filter_map(|(name, job)| take(job).map(|r| (name.clone(), r)))
-            .collect();
-        for (name, res) in finished {
-            self.check_log_jobs.remove(&name);
-            self.check_logs.insert(name, res);
-        }
         if pull.pr.checks.is_empty() {
             ui.add_space(12.0);
             ui.label(RichText::new("No checks reported.").color(p().muted));
             return;
         }
         for check in &pull.pr.checks {
-            let (glyph, color) = match check.state {
-                CheckState::Passed => (icon::CHECK_CIRCLE, p().good),
-                CheckState::Failed => (icon::X_CIRCLE, p().bad),
-                CheckState::Pending => (icon::CLOCK, p().warn),
-            };
+            let (glyph, color) = check_mark(check.state);
             let failed = check.state == CheckState::Failed;
-            let open = failed && self.open_check.as_deref() == Some(&check.name);
             let name = github::one_line(&check.name, 80);
-            let resp = row_of(ui, 32.0, &name, open, 0.0, |ui| {
+            let resp = row_of(ui, 32.0, &name, false, 0.0, |ui| {
                 ui.style_mut().interaction.selectable_labels = false;
                 ui.label(ico(glyph).color(color));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if failed {
-                        ui.label(ico(if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }).color(p().faint));
+                        ui.label(ico(icon::CARET_RIGHT).color(p().faint));
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(egui::Label::new(RichText::new(&name).color(p().text)).truncate());
@@ -972,107 +1058,15 @@ impl Detail {
             })
             .on_hover_text(if failed { format!("{name} (click for log)") } else { name.clone() });
             if failed && resp.clicked() {
-                self.open_check = if open { None } else { Some(check.name.clone()) };
-            }
-            if open {
-                if !self.check_logs.contains_key(&check.name) && !self.check_log_jobs.contains_key(&check.name) {
-                    let (cwd, pr, check_name) = (target.cwd.clone(), pull.pr.clone(), check.name.clone());
-                    self.check_log_jobs.insert(check.name.clone(), spawn_job(ui.ctx(), move || github::check_log(&cwd, &pr, &check_name)));
-                }
-                ui.add_space(4.0);
-                let mut retry_log = false;
-                match self.check_logs.get(&check.name) {
-                    None => {
-                        Frame::new().fill(p().code_bg).stroke(Stroke::new(1.0, p().line)).corner_radius(10).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            skeleton_lines(ui, ui.id().with(("check-log-loading", &check.name)), &[0.75, 0.52, 0.66]);
-                        });
-                    }
-                    Some(Err(err)) => {
-                        retry_log = error_state(ui, "Could not read check log", err, Some("Try again"));
-                    }
-                    Some(Ok(log)) => {
-                        Frame::new().fill(p().code_bg).stroke(Stroke::new(1.0, p().line)).corner_radius(10).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            if log.cut {
-                                ui.label(RichText::new("Earlier lines cut short.").size(11.5).color(p().muted));
-                                ui.add_space(4.0);
-                            }
-                            egui::ScrollArea::horizontal().id_salt(("check-log", &pull.pr.url, &check.name)).auto_shrink([false, true]).show(ui, |ui| {
-                                let clean = github::clean_text(&log.log, 16_000);
-                                let text = if clean.is_empty() { "No log output." } else { &clean };
-                                ui.add(egui::Label::new(RichText::new(text).font(code_mono(11.5)).color(p().text)).extend());
-                            });
-                            if log.outside && check.link.starts_with("https://") {
-                                ui.add_space(6.0);
-                                if ui.button((ico(icon::ARROW_UP_RIGHT).size(13.0), "Open check")).clicked() {
-                                    ui.ctx().open_url(egui::OpenUrl::new_tab(&check.link));
-                                }
-                            }
-                        });
-                    }
-                }
-                if retry_log {
-                    self.check_logs.remove(&check.name);
-                }
-                ui.add_space(6.0);
+                (self.sub, self.scrolled) = (Some(Sub::Check { name: check.name.clone(), link: check.link.clone() }), false);
             }
         }
         let open_pr = pull.pr.state == "OPEN";
         let broken = open_pr && (pull.pr.count(CheckState::Failed) > 0 || pull.pr.changes_requested && !pull.pr.open_comments(false).is_empty());
-        if !broken {
-            return;
-        }
-        ui.add_space(10.0);
-        let thread = app.pull_thread();
-        let branch_matches = app.branch_pr().is_some_and(|b| b.url.eq_ignore_ascii_case(&pull.pr.url));
-        let matching = thread.filter(|_| branch_matches);
-        let run = matching.as_ref().map(|t| app.core.pull_run(&t.id)).unwrap_or_default();
-        let busy = matching.as_ref().is_some_and(|t| app.core.lock().working(&t.id));
-        let committing = matching.as_ref().is_some_and(Thread::uncommitted);
-        let watch = matching.as_ref().map(|t| t.harness.pull.of(pull.pr.number)).unwrap_or_default();
-        let fixing = run.preparing || committing || busy && watch.fixing.is_some();
-        let mut fix = None;
-        if fixing {
-            ui.label(RichText::new(if committing && !busy { "Committing…" } else { "Fixing…" }).color(p().agent));
-        } else if let Some(t) = &matching {
-            let can_fix = !busy && t.provider != Provider::Agy;
-            let tip = if t.provider == Provider::Agy {
-                "Antigravity cannot run a fix. Switch this thread to Claude or Codex."
-            } else if busy {
-                "Waiting for the agent to finish"
-            } else if pull.pr.fork {
-                "Send the failing logs and open comments to this thread. This PR is from a fork, so you review, commit and push the fix"
-            } else {
-                "Send the failing logs and open comments to this thread. leo commits the fix and you push it"
-            };
-            let btn = egui::Button::new((ico(icon::ROBOT).size(14.0).color(p().text), RichText::new("Fix with an agent").size(12.5).color(p().text)))
-                .fill(p().tint)
-                .corner_radius(8)
-                .min_size(egui::vec2(0.0, 30.0));
-            if ui.add_enabled(can_fix, btn).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
-                fix = Some(true);
-            }
-            if let Some(check) = &run.no_log {
-                ui.add_space(6.0);
-                error_card(ui, &format!("Could not read the {check} log. GitHub did not answer."), |ui| {
-                    if ui.add_enabled(!busy, egui::Button::new("Try again")).clicked() {
-                        fix = Some(true);
-                    }
-                    if ui.add_enabled(!busy, egui::Button::new("Send without the log")).clicked() {
-                        fix = Some(false);
-                    }
-                });
-            }
-        } else {
-            let btn = egui::Button::new((ico(icon::ROBOT).size(14.0).color(p().muted), RichText::new("Fix with an agent").size(12.5).color(p().muted)))
-                .fill(p().tint)
-                .corner_radius(8)
-                .min_size(egui::vec2(0.0, 30.0));
-            ui.add_enabled(false, btn).on_disabled_hover_text("Open this pull request's branch thread to fix it.");
-        }
-        if let (Some(logs), Some(t)) = (fix, matching) {
-            app.core.fix_pull(&t.id, &target.cwd, &pull.pr, logs);
+        if broken {
+            ui.add_space(10.0);
+            fix_button(ui, app, pull, &pull.pr, target, false);
+            fix_retry(ui, app, &pull.pr.url, target);
         }
     }
 
@@ -1176,7 +1170,7 @@ fn severity_style(severity: Severity) -> (&'static str, Color32) {
     }
 }
 
-fn comment_dialog(ctx: &egui::Context, pull: &PullInfo, text: &mut String, previewing: &mut bool, cleaned: &mut bool) -> (bool, bool) {
+fn comment_dialog(ctx: &egui::Context, pull: &PullInfo, text: &mut String, previewing: &mut bool, cleaned: &mut bool, reply: bool) -> (bool, bool) {
     let (mut cancel, mut send) = (false, false);
     let pr = &pull.pr;
     let (_, owner, repo) = github::repo_of(&pr.url).unwrap();
@@ -1184,7 +1178,7 @@ fn comment_dialog(ctx: &egui::Context, pull: &PullInfo, text: &mut String, previ
         ui.set_width((ctx.content_rect().width() - 80.0).clamp(240.0, 500.0));
         ui.label(RichText::new(format!("{owner}/{repo} #{}", pr.number)).font(medium(16.0)));
         if *previewing {
-            ui.label("Confirm this comment before posting it as your GitHub account.");
+            ui.label(format!("Confirm this {} before posting it as your GitHub account.", if reply { "reply" } else { "comment" }));
             egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.4).show(ui, |ui| {
                 Frame::new().fill(p().page).stroke(Stroke::new(1.0, p().line)).corner_radius(8).inner_margin(10).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -1200,7 +1194,7 @@ fn comment_dialog(ctx: &egui::Context, pull: &PullInfo, text: &mut String, previ
                     *previewing = false;
                     *cleaned = false;
                 }
-                let post = ui.add_enabled(!text.trim().is_empty(), primary_button("Post comment"));
+                let post = ui.add_enabled(!text.trim().is_empty(), primary_button(if reply { "Post reply" } else { "Post comment" }));
                 if post.clicked() && !post.double_clicked() {
                     let safe = github::post_text(text, 32_000);
                     *cleaned = safe != *text;
@@ -1209,7 +1203,7 @@ fn comment_dialog(ctx: &egui::Context, pull: &PullInfo, text: &mut String, previ
                 }
             });
         } else {
-            ui.label("Write a comment to preview before posting.");
+            ui.label(if reply { "Write a reply to preview before posting." } else { "Write a comment to preview before posting." });
             ui.add(
                 egui::TextEdit::multiline(text)
                     .hint_text("Write your comment…")
@@ -1450,6 +1444,26 @@ mod tests {
     }
 
     #[test]
+    fn a_view_opened_while_the_panel_draws_is_kept_and_so_is_its_reply_draft() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let project = core.open_project(dir.0.to_str().unwrap());
+        let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
+        app.project = Some(project.clone());
+        app.pull_browser.sync(project, None);
+        let url = "https://github.com/team/repo/pull/42".to_string();
+
+        app.with_pull_browser(|_, app| app.open_failed_check(url.clone(), "test".into(), String::new()));
+        let detail = app.pull_browser.detail.as_mut().expect("the click's view survives the draw");
+        assert_eq!(detail.sub, Some(Sub::Check { name: "test".into(), link: String::new() }));
+
+        detail.replies.insert(1, "half a reply".into());
+        app.open_review_comment(url, 1);
+        let detail = app.pull_browser.detail.as_ref().unwrap();
+        assert_eq!((detail.sub.clone(), detail.replies[&1].as_str()), (Some(Sub::Comment(1)), "half a reply"));
+    }
+
+    #[test]
     fn detail_tabs_render_cleanly_at_narrow_width_and_keep_content_inert() {
         let dir = crate::core::tests::TestDir::new();
         let core = dir.core();
@@ -1473,6 +1487,8 @@ mod tests {
             line: Some(4),
             answered: false,
             said: vec![("mira".into(), true, "Check cancelled state.".into())],
+            times: vec![Some(crate::core::unix_now() - 7200)],
+            hunk: "@@ -1,3 +1,4 @@\n fn send() {\n+    retry();".into(),
         }];
         let info = Arc::new(info);
         let diff_raw = "diff --git a/src/upload.rs b/src/upload.rs\n--- a/src/upload.rs\n+++ b/src/upload.rs\n@@ -1,3 +1,4 @@\n fn send() {\n-    post();\n+    retry();\n+    ok();\n }\n";
@@ -1485,9 +1501,8 @@ mod tests {
             checked: Some(Instant::now()),
             diff_head: Some(info.pr.head.clone()),
             diff: Some(Ok((crate::git::parse_diff(diff_raw), false))),
-            open_check: Some("test".into()),
             check_logs_head: Some(info.pr.head.clone()),
-            check_logs: HashMap::from([("test".into(), Ok(CheckLog { log: "assertion failed: retries == 3".into(), cut: false, outside: false }))]),
+            check_logs: HashMap::from([("test\n".into(), Ok(CheckLog { log: "running 2 tests\nassertion failed: retries == 3".into(), seconds: Some(130), failed_steps: 1, ..Default::default() }))]),
             confirm_merge: Some((42, "abc".into())),
             ..Default::default()
         };
@@ -1529,11 +1544,28 @@ mod tests {
             detail.tab = DetailTab::Checks;
             browser.detail = Some(detail);
             let checks = draw(&mut app, &mut browser, width);
-            assert!(checks.contains("test") && checks.contains("clippy") && checks.contains("assertion failed: retries == 3") && checks.contains("Fix with an agent"), "{checks}");
+            assert!(checks.contains("test") && checks.contains("clippy") && checks.contains("Fix with an agent"), "{checks}");
             detail = browser.detail.take().unwrap();
+
+            detail.sub = Some(Sub::Check { name: "test".into(), link: String::new() });
+            browser.detail = Some(detail);
+            draw(&mut app, &mut browser, width);
+            let log = draw(&mut app, &mut browser, width);
+            assert!(log.contains("Check log") && log.contains("2m 10s") && log.contains("assertion failed: retries == 3") && log.contains("Fix with an agent"), "{log}");
+            detail = browser.detail.take().unwrap();
+
+            detail.sub = Some(Sub::Comment(1));
+            detail.replies.insert(1, "Yes".into());
+            browser.detail = Some(detail);
+            draw(&mut app, &mut browser, width);
+            let comment = draw(&mut app, &mut browser, width);
+            assert!(comment.contains("#42") && comment.contains("retry();") && comment.contains("Check cancelled state.") && comment.contains("Preview reply"), "{comment}");
+            detail = browser.detail.take().unwrap();
+            detail.sub = None;
         }
         detail.tab = DetailTab::Overview;
         detail.comment_draft = Some(("hello @team <!--no-->".into(), true, true));
+        detail.reply_to = None;
         browser.detail = Some(detail);
         draw(&mut app, &mut browser, 320.0);
         let modal = draw(&mut app, &mut browser, 320.0);

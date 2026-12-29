@@ -3119,27 +3119,6 @@ fn status_color(status: char) -> Color32 {
     }
 }
 
-pub(super) fn file_header(ui: &mut Ui, file: &FileChange, open: Option<bool>) {
-    Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if file.note.is_none() || file.added + file.removed > 0 {
-                    ui.label(line_counts(file.added, file.removed));
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    if let Some(open) = open {
-                        ui.label(ico(if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }).size(12.0).color(p().faint));
-                    }
-                    ui.label(RichText::new(file.status.to_string()).font(mono(12.0)).color(status_color(file.status)));
-                    ui.add(egui::Label::new(RichText::new(&file.path).font(mono(12.5)).color(p().text)).truncate().show_tooltip_when_elided(false))
-                        .on_hover_text(&file.path);
-                });
-            });
-        });
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

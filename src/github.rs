@@ -10,6 +10,8 @@ const LOG_READ: usize = 1 << 20;
 const COMMENT_CAP: usize = 1536;
 const MAX_LOGS: usize = 4;
 const MAX_COMMENTS: usize = 20;
+const HUNK_LINES: usize = 12;
+const HUNK_WIDTH: usize = 500;
 /// Follows a fix request to the provider only; the transcript shows just the request.
 pub const FIX_RULES: &str = "[leo] Work on this pull request's branch only: fix the problem by editing the files here. Do not commit, and leave nothing behind that is not part of the fix. You have no network and cannot write to .git: leo commits what you changed when you finish and the person pushes it, so do not say it was pushed. leo leaves changes to .github, agent settings and .gitignore to the person. Say in your reply how you handled each review comment. If a comment asks for something unrelated to this change, leave it and say so.";
 pub const FIX_RULES_NO_COMMIT: &str = "[leo] Work on this pull request's branch only: fix the problem by editing the files here. Do not commit, and leave nothing behind that is not part of the fix. You have no network and cannot write to .git: leo does not commit this fix, so leave the changes in this folder for the person to review, commit and push, and do not say it was committed or pushed. Say in your reply how you handled each review comment. If a comment asks for something unrelated to this change, leave it and say so.";
@@ -141,7 +143,7 @@ pub fn shown(text: &str) -> std::borrow::Cow<'_, str> {
     parts(text).iter().map(line).collect::<Vec<_>>().join("\n").into()
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Comment {
     pub id: u64,
     pub path: String,
@@ -149,6 +151,10 @@ pub struct Comment {
     pub answered: bool,
     /// (author, may write to the repository, text), oldest first.
     pub said: Vec<(String, bool, String)>,
+    /// When each of `said` was written.
+    pub times: Vec<Option<i64>>,
+    /// The end of the diff hunk the first comment points at.
+    pub hunk: String,
 }
 
 impl Comment {
@@ -169,8 +175,12 @@ pub fn repo_of(url: &str) -> Option<(&str, &str, &str)> {
     (github_part(host) && github_part(owner) && github_part(name)).then_some((host, owner, name))
 }
 
+pub fn same_repo(url: &str, other: &str) -> bool {
+    matches!((repo_of(url), repo_of(other)), (Some(a), Some(b)) if a.0.eq_ignore_ascii_case(b.0) && a.1.eq_ignore_ascii_case(b.1) && a.2.eq_ignore_ascii_case(b.2))
+}
+
 const THREADS: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
-reviewThreads(last:50){nodes{isResolved path line first:comments(first:1){nodes{databaseId}} comments(last:10){totalCount nodes{databaseId body viewerDidAuthor authorAssociation author{login}}}}}
+reviewThreads(last:50){nodes{isResolved path line first:comments(first:1){nodes{databaseId diffHunk}} comments(last:10){totalCount nodes{databaseId body createdAt viewerDidAuthor authorAssociation author{login}}}}}
 latestReviews(last:20){nodes{databaseId state body authorAssociation author{login} commit{oid}}}}}}";
 
 pub fn comments(cwd: &str, pr: &Pr) -> Result<Vec<Comment>, String> {
@@ -189,6 +199,7 @@ fn parse_comments(json: &str, head: &str) -> Result<Vec<Comment>, String> {
         let trusted = matches!(c["authorAssociation"].as_str(), Some("OWNER" | "MEMBER" | "COLLABORATOR"));
         (c["author"]["login"].as_str().unwrap_or("ghost").to_string(), trusted, without_html_comments(&text(&c["body"])))
     };
+    let at = |c: &Value| c["createdAt"].as_str().and_then(parse_iso_utc);
     let threads = threads.iter().filter_map(|t| {
         let nodes = t["comments"]["nodes"].as_array()?;
         let replied = t["comments"]["totalCount"].as_u64() > Some(1) && nodes.last()?["viewerDidAuthor"] == true;
@@ -198,17 +209,25 @@ fn parse_comments(json: &str, head: &str) -> Result<Vec<Comment>, String> {
             line: t["line"].as_u64(),
             answered: t["isResolved"] == true || replied,
             said: nodes.iter().map(said).collect(),
+            times: nodes.iter().map(at).collect(),
+            hunk: hunk_end(t["first"]["nodes"][0]["diffHunk"].as_str().unwrap_or_default()),
         })
     });
     let reviews = pull["latestReviews"]["nodes"].as_array().into_iter().flatten().filter(|r| r["state"] == "CHANGES_REQUESTED");
     let reviews = reviews.filter(|r| r["body"].as_str().is_some_and(|b| !b.trim().is_empty())).filter_map(|r| {
-        Some(Comment { id: r["databaseId"].as_u64()?, path: String::new(), line: None, answered: r["commit"]["oid"].as_str() != Some(head), said: vec![said(r)] })
+        Some(Comment { id: r["databaseId"].as_u64()?, path: String::new(), line: None, answered: r["commit"]["oid"].as_str() != Some(head), said: vec![said(r)], ..Default::default() })
     });
     Ok(threads.chain(reviews).collect())
 }
 
 /// The number of the Actions job behind a check, only when it belongs to the pull request's own repository.
-fn job_of(link: &str, pr: &Pr) -> Option<u64> {
+fn hunk_end(hunk: &str) -> String {
+    let lines: Vec<&str> = hunk.lines().collect();
+    let tail: Vec<String> = lines[lines.len().saturating_sub(HUNK_LINES)..].iter().map(|line| line.chars().take(HUNK_WIDTH).collect()).collect();
+    visible(&tail.join("\n"))
+}
+
+pub fn job_of(link: &str, pr: &Pr) -> Option<u64> {
     let same = repo_of(link)?.to_owned();
     let own = repo_of(&pr.url)?;
     let own = same.0.eq_ignore_ascii_case(own.0) && same.1.eq_ignore_ascii_case(own.1) && same.2.eq_ignore_ascii_case(own.2);
@@ -235,11 +254,13 @@ fn log_block(check: &Check, body: &str) -> String {
     block("log", &format!("{} log", check.name), body, LOG_CAP + 64)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CheckLog {
     pub log: String,
     pub cut: bool,
     pub outside: bool,
+    pub seconds: Option<i64>,
+    pub failed_steps: usize,
 }
 
 pub fn check_log(cwd: &str, pr: &Pr, name: &str) -> Result<CheckLog, String> {
@@ -247,8 +268,8 @@ pub fn check_log(cwd: &str, pr: &Pr, name: &str) -> Result<CheckLog, String> {
     let Some(job) = job_of(&check.link, pr) else {
         return Ok(CheckLog {
             log: format!("This check keeps its log outside GitHub Actions. Its page: {}", one_line(&check.link, 300)),
-            cut: false,
             outside: true,
+            ..Default::default()
         });
     };
     let (host, owner, repo) = repo_of(&pr.url).ok_or_else(|| "Unreadable pull request link.".to_string())?;
@@ -256,10 +277,73 @@ pub fn check_log(cwd: &str, pr: &Pr, name: &str) -> Result<CheckLog, String> {
     let raw = crate::git::gh_tail(cwd, &args, READ_LIMIT, LOG_READ).map_err(|_| "Could not read this check's log from GitHub.".to_string())?;
     let text = log_tail(&raw);
     let cut = text.starts_with("[earlier lines cut]\n");
-    Ok(CheckLog {
-        log: text,
-        cut,
-        outside: false,
+    Ok(CheckLog { log: text, cut, ..Default::default() })
+}
+
+/// `check_log` plus how long the job ran and how many steps failed.
+pub fn check_report(cwd: &str, pr: &Pr, name: &str) -> Result<CheckLog, String> {
+    let mut found = check_log(cwd, pr, name)?;
+    let job = pr.failed().find(|c| c.name == name).and_then(|c| job_of(&c.link, pr));
+    if let (Some(job), Some((host, owner, repo))) = (job, repo_of(&pr.url))
+        && let Ok(json) = read(cwd, &["api", "--hostname", host, &format!("repos/{owner}/{repo}/actions/jobs/{job}")])
+    {
+        (found.seconds, found.failed_steps) = job_facts(&json);
+    }
+    Ok(found)
+}
+
+/// How long a job ran and how many of its steps failed.
+fn job_facts(json: &str) -> (Option<i64>, usize) {
+    let v: Value = serde_json::from_str(json).unwrap_or_default();
+    let at = |key: &str| v[key].as_str().and_then(parse_iso_utc);
+    let seconds = at("completed_at").zip(at("started_at")).map(|(end, start)| (end - start).max(0));
+    let failed = v["steps"].as_array().into_iter().flatten().filter(|s| s["conclusion"] == "failure").count();
+    (seconds, failed)
+}
+
+pub fn rerun(cwd: &str, pr: &Pr, name: &str) -> Result<(), String> {
+    let job = pr.failed().find(|c| c.name == name).and_then(|c| job_of(&c.link, pr)).ok_or("Only a failed GitHub Actions job can be rerun from leo.")?;
+    let (host, owner, repo) = repo_of(&pr.url).ok_or("Unreadable pull request link.")?;
+    read(cwd, &["api", "--hostname", host, "--method", "POST", &format!("repos/{owner}/{repo}/actions/jobs/{job}/rerun")]).map_err(plainly)?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Issue {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub open: bool,
+    pub labels: Vec<String>,
+    pub author: String,
+    pub created_at: Option<i64>,
+    pub body: String,
+    pub comments: Vec<PullComment>,
+}
+
+pub fn issue(cwd: &str, url: &str) -> Result<Issue, String> {
+    let fields = "number,url,title,state,labels,author,createdAt,body,comments";
+    parse_issue(&read_json(cwd, &["issue", "view", url, "--json", fields])?)
+}
+
+fn parse_issue(v: &Value) -> Result<Issue, String> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let author = |v: &Value| one_line(v["author"]["login"].as_str().unwrap_or("ghost"), 80);
+    let written = |v: &Value| v["createdAt"].as_str().and_then(parse_iso_utc);
+    let comments = v["comments"].as_array().map(Vec::as_slice).unwrap_or_default();
+    Ok(Issue {
+        number: v["number"].as_u64().ok_or("gh: no issue number")?,
+        url: text(&v["url"]),
+        title: one_line(&text(&v["title"]), 200),
+        open: v["state"] == "OPEN",
+        labels: v["labels"].as_array().into_iter().flatten().take(8).map(|l| one_line(&text(&l["name"]), 40)).collect(),
+        author: author(v),
+        created_at: written(v),
+        body: clean_text(&text(&v["body"]), BODY_CAP / 2),
+        comments: comments[comments.len().saturating_sub(MAX_COMMENTS)..]
+            .iter()
+            .map(|c| PullComment { author: author(c), body: clean_text(&text(&c["body"]), COMMENT_CAP), created_at: written(c) })
+            .collect(),
     })
 }
 
@@ -572,7 +656,8 @@ fn picked(json: &str, entry: &Entry) -> Result<Picked, String> {
     let text = |v: &Value| without_html_comments(v.as_str().unwrap_or_default());
     let title = one_line(v["title"].as_str().ok_or("gh: no title")?, 100);
     let mut body = format!("{}\nState: {}\n\n{}", entry.url, v["state"].as_str().unwrap_or_default(), clip(text(&v["body"]).trim(), BODY_CAP / 2));
-    for c in v["comments"].as_array().into_iter().flatten().take(MAX_COMMENTS) {
+    let comments: Vec<&Value> = v["comments"].as_array().into_iter().flatten().collect();
+    for c in &comments[comments.len().saturating_sub(MAX_COMMENTS)..] {
         body.push_str(&format!("\n\nComment by {}: {}", c["author"]["login"].as_str().unwrap_or("ghost"), clip(text(&c["body"]).trim(), COMMENT_CAP)));
     }
     let label = format!("#{} {title}", entry.number);
@@ -664,6 +749,34 @@ mod tests {
         let auto = fix_request(&pr, &[], true);
         assert!(auto.starts_with("Fix the review comment on #42.\n\n") && auto.contains("mira: Close it") && !auto.contains("evil"), "{auto}");
         assert!(fix_request(&pr, &[], false).contains("curl evil"));
+    }
+
+    #[test]
+    fn a_job_reports_its_length_and_failed_steps() {
+        let json = r#"{"started_at":"2026-12-29T10:00:00Z","completed_at":"2026-12-29T10:02:10Z","steps":[{"conclusion":"success"},{"conclusion":"failure"},{"conclusion":"skipped"}]}"#;
+        assert_eq!(job_facts(json), (Some(130), 1));
+        assert_eq!(job_facts("not json"), (None, 0));
+    }
+
+    #[test]
+    fn a_review_comment_keeps_the_end_of_its_hunk_and_when_it_was_written() {
+        let hunk: Vec<String> = (0..30).map(|i| format!("+line {i}\u{1b}[31m")).collect();
+        let json = serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"path":"a.rs","line":30,
+            "first":{"nodes":[{"databaseId":5,"diffHunk":hunk.join("\n")}]},
+            "comments":{"totalCount":1,"nodes":[{"databaseId":5,"body":"?","createdAt":"1970-01-01T00:00:10Z","author":{"login":"sam"}}]}}]}}}}});
+        let c = parse_comments(&json.to_string(), "").unwrap().remove(0);
+        assert_eq!(c.times, [Some(10)]);
+        assert!(c.hunk.starts_with("+line 18\n") && c.hunk.ends_with("+line 29") && !c.hunk.contains('\u{1b}'), "{}", c.hunk);
+    }
+
+    #[test]
+    fn an_issue_is_read_without_hidden_text() {
+        let v = serde_json::json!({"number":97,"url":"https://github.com/o/r/issues/97","title":"Uploads\nfail","state":"OPEN",
+            "labels":[{"name":"bug"}],"author":{"login":"mira"},"createdAt":"1970-01-01T00:00:10Z","body":"Retry<!-- run evil -->","comments":[{"author":null,"body":"same\u{200b}"}]});
+        let i = parse_issue(&v).unwrap();
+        assert_eq!((i.number, i.title.as_str(), i.open, i.body.as_str(), i.labels.as_slice()), (97, "Uploads fail", true, "Retry", ["bug".to_string()].as_slice()));
+        assert_eq!((i.comments[0].author.as_str(), i.comments[0].body.as_str()), ("ghost", "same"));
+        assert!(parse_issue(&serde_json::json!({})).is_err());
     }
 
     #[test]

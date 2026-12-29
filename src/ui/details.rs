@@ -494,22 +494,33 @@ impl App {
                 let text = c.said.first().map(|s| crate::github::one_line(&s.2, 200)).unwrap_or_default();
                 ui.horizontal(|ui| {
                     ui.add_space(22.0);
-                    ui.add(egui::Label::new(RichText::new(format!("{} · {text}", c.place())).size(SMALL).color(p().muted)).truncate()).on_hover_text(&text);
+                    let label = egui::Label::new(RichText::new(format!("{} · {text}", c.place())).size(SMALL).color(p().muted)).truncate();
+                    if c.path.is_empty() {
+                        ui.add(label).on_hover_text(&text);
+                    } else if ui.add(label.sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&text).clicked() {
+                        self.open_review_comment(pr.url.clone(), c.id);
+                    }
                 });
             }
         }
         let Some(t) = thread else { return };
-        if let Some(check) = &run.no_log {
+        if let Some((check, asked)) = run.no_log.as_ref().filter(|(_, asked)| asked.url == pr.url) {
+            let mut retry = None;
             error_card(ui, &format!("Could not read the {check} log. GitHub did not answer."), |ui| {
                 if ui.add_enabled(!busy, egui::Button::new("Try again")).clicked() {
-                    fix = Some(true);
+                    retry = Some(true);
                 }
                 let without = ui.add_enabled(!busy, egui::Button::new("Send without the log"));
                 self.hot.insert("pr-without-log", without.rect);
                 if without.clicked() {
-                    fix = Some(false);
+                    retry = Some(false);
                 }
             });
+            if let Some(logs) = retry
+                && let Some(dir) = &self.side.dir
+            {
+                self.core.fix_pull(&t.id, dir, asked, logs);
+            }
         }
         if let Some(logs) = fix
             && let Some(dir) = &self.side.dir
@@ -614,6 +625,7 @@ impl App {
         if toggle.clicked() {
             self.side.checks_open = Some(!open);
         }
+        let mut picked = None;
         if open {
             for check in &pr.checks {
                 let (glyph, color) = match check.state {
@@ -624,9 +636,17 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add_space(22.0);
                     ui.label(ico(glyph).color(color));
-                    ui.add(egui::Label::new(RichText::new(&check.name).size(SMALL).color(p().muted)).truncate());
+                    let label = egui::Label::new(RichText::new(&check.name).size(SMALL).color(p().muted)).truncate();
+                    if check.state != CheckState::Failed {
+                        ui.add(label);
+                    } else if ui.add(label.sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Read the log").clicked() {
+                        picked = Some((check.name.clone(), check.link.clone()));
+                    }
                 });
             }
+        }
+        if let Some((name, link)) = picked {
+            self.open_failed_check(pr.url.clone(), name, link);
         }
     }
 
