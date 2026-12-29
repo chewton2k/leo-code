@@ -1782,6 +1782,7 @@ dependencies = [
 name = "leo-code"
 version = "0.1.109"
 dependencies = [
+ "alacritty_terminal",
  "block2 0.5.1",
  "ed25519-compact",
  "eframe",

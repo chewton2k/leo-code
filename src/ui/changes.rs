@@ -3031,8 +3031,8 @@ impl App {
         if self.terminal.is_none() && self.show_terminal {
             if self.terminal_job.as_ref().is_none_or(|(cwd, _)| cwd != &path) {
                 let ctx = ui.ctx().clone();
-                let cwd = path.clone();
-                self.terminal_job = Some((path.clone(), spawn_job(ui.ctx(), move || crate::terminal::Terminal::new(&ctx, &cwd, 0))));
+                let (cwd, shared) = (path.clone(), self.core.terminals.clone());
+                self.terminal_job = Some((path.clone(), spawn_job(ui.ctx(), move || shared.add(crate::terminal::Terminal::new(&ctx, &cwd, 0)))));
             }
             let terminal = self.terminal_job.as_ref().and_then(|(_, slot)| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
             if let Some(terminal) = terminal {

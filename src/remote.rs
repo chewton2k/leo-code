@@ -995,8 +995,10 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             let mut out = listing(&core.lock());
             out["alerts"] = remote.push.recent();
             out["level"] = json!(level);
+            out["terminal"] = json!(remote.may_terminal(&request.token, machine));
             answer(200, out)
         }
+        (_, ["api", "terminals", rest @ ..]) => terminals(core, remote, request, peer, rest),
         ("GET", ["api", "usage"]) => {
             if request.query.split('&').any(|part| part == "refresh=1") {
                 maybe_refresh_usage(core, remote);
@@ -3119,6 +3121,91 @@ fn script_json(core: &Arc<Core>, remote: &Remote, id: &str) -> Result<Value, (u1
     Ok(json!({"scripts": scripts, "run": run, "blocked": core.script_dir(id).err(), "sharing": remote.preview.port_for(id)}))
 }
 
+const TERMINAL_INPUT_CAP: usize = 16 * 1024;
+
+fn terminals(core: &Arc<Core>, remote: &Remote, request: &Request, peer: &Peer, rest: &[&str]) -> Reply {
+    if !remote.may_terminal(&request.token, peer.machine_id.as_deref()) {
+        return answer(403, json!({"error": "Turn on Terminal for this phone on your Mac, in Settings → Environments."}));
+    }
+    let body: Value = match request.method.as_str() {
+        "POST" => match serde_json::from_slice(&request.body) {
+            Ok(body) => body,
+            Err(_) => return answer(400, json!({"error": "Invalid JSON request body."})),
+        },
+        _ => Value::Null,
+    };
+    let gone = || answer(404, json!({"error": "That terminal has closed."}));
+    let log = |action: &str, thread: &str| core.log_event("remote", thread, json!({"action": action, "peer": peer.ip.to_string()}));
+    match (request.method.as_str(), rest) {
+        ("GET", []) => {
+            let asked = request.query.strip_prefix("thread=").and_then(|id| {
+                let state = core.lock();
+                state.thread(id).filter(|t| !t.worktree_pending).map(|t| crate::state::thread_dir(&state, t))
+            });
+            let home = std::env::var("HOME").unwrap_or_default();
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+            let shell = shell.rsplit('/').next().unwrap_or("shell");
+            let listed: Vec<Value> = core.terminals.list().into_iter().map(|(id, cwd)| {
+                let folder = cwd.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+                json!({"id": id, "shell": shell, "path": crate::ui::tilde(&cwd, &home), "folder": folder, "here": asked.as_ref() == Some(&cwd)})
+            }).collect();
+            answer(200, json!({"terminals": listed}))
+        }
+        ("POST", []) => {
+            let thread = body["thread"].as_str().unwrap_or_default();
+            let cwd = {
+                let state = core.lock();
+                match state.thread(thread) {
+                    Some(t) if t.worktree_pending => return answer(409, json!({"error": "This thread has no folder yet."})),
+                    Some(t) => crate::state::thread_dir(&state, t),
+                    None => return answer(404, json!({"error": "That thread is gone."})),
+                }
+            };
+            if !Path::new(&cwd).is_dir() {
+                return answer(409, json!({"error": "This thread has no folder yet."}));
+            }
+            match core.terminals.open(&cwd) {
+                Ok(id) => {
+                    log("terminal_open", thread);
+                    answer(200, json!({"id": id}))
+                }
+                Err(why) => answer(409, json!({"error": why})),
+            }
+        }
+        ("POST", [id, action]) => {
+            let Ok(id) = id.parse::<u64>() else { return gone() };
+            match *action {
+                "screen" => {
+                    let size = |key: &str| body[key].as_u64().and_then(|n| u16::try_from(n).ok());
+                    let (Some(cols), Some(rows)) = (size("cols"), size("rows")) else {
+                        return answer(400, json!({"error": "Send cols and rows."}));
+                    };
+                    core.terminals.screen(id, cols, rows, body["rev"].as_str().unwrap_or_default()).map_or_else(gone, |screen| answer(200, screen))
+                }
+                "input" => match body["data"].as_str() {
+                    Some(data) if !data.is_empty() && data.len() <= TERMINAL_INPUT_CAP => {
+                        let Some(first) = core.terminals.input(id, data.as_bytes().to_vec(), &peer.ip.to_string()) else { return gone() };
+                        if first {
+                            log("terminal_input", "");
+                        }
+                        answer(200, json!({}))
+                    }
+                    _ => answer(400, json!({"error": "Send between 1 byte and 16 KB."})),
+                },
+                "close" => {
+                    if !core.terminals.close(id) {
+                        return gone();
+                    }
+                    log("terminal_close", "");
+                    answer(200, json!({}))
+                }
+                _ => answer(404, json!({})),
+            }
+        }
+        _ => answer(404, json!({})),
+    }
+}
+
 fn script_start(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<(), Reply> {
     script_thread(core, id).map_err(refused)?;
     let script = said(body, "script")?;
@@ -4145,6 +4232,91 @@ mod tests {
 
         fn claude(&self) -> std::io::PipeReader {
             crate::claude::tests::asking_proc(&self.core, &self.id, &["0", "1", "2"])
+        }
+    }
+
+    #[test]
+    fn terminals_need_the_switch_on_that_phone() {
+        let r = Running::new();
+        let remote = r.core.remote.get().unwrap();
+        let phone = remote.devices()[0].id.clone();
+        let ctx = eframe::egui::Context::default();
+        r.core.terminals.attach(&ctx);
+        let _shell = r.core.terminals.add(crate::terminal::scripted(&ctx, "stty -echo; printf 'ready\\n'; exec cat"));
+        let open = json!({"thread": r.id}).to_string();
+        let calls = [
+            ("GET", "/api/terminals", ""),
+            ("POST", "/api/terminals", open.as_str()),
+            ("POST", "/api/terminals/1/screen", r#"{"cols":40,"rows":10}"#),
+            ("POST", "/api/terminals/1/input", r#"{"data":"typed\r"}"#),
+            ("POST", "/api/terminals/1/close", "{}"),
+        ];
+        let refused = |token: &str| {
+            let before = r.core.terminals.list().len();
+            for (method, path, body) in calls {
+                assert_eq!(r.request(method, path, token, body).0, 403, "{method} {path}");
+            }
+            assert_eq!(r.core.terminals.list().len(), before);
+        };
+
+        refused(&r.token);
+        assert_eq!(r.get("/api/threads").1["terminal"], false);
+        assert_eq!(r.request("GET", "/api/terminals", "wrong", "").0, 401);
+
+        let (code, _) = remote.offer_code(&r.core, Level::Approve).unwrap();
+        let Ok(devices::ClaimCode::Paired { key, id: mac, .. }) = remote.claim_code(&r.core, &code, "Other Mac", "node-x") else { panic!("Mac did not pair") };
+        remote.set_terminal(&r.core, &mac, true).unwrap();
+        assert!(!remote.may_terminal(&key, Some("node-x")));
+
+        remote.set_terminal(&r.core, &phone, true).unwrap();
+        assert_eq!(r.get("/api/threads").1["terminal"], true);
+        let (code, _) = remote.offer_code(&r.core, Level::Approve).unwrap();
+        let Ok(devices::ClaimCode::Paired { key: second, .. }) = remote.claim_code(&r.core, &code, "Tablet", "node-y") else { panic!("tablet did not pair") };
+        assert!(!remote.may_terminal(&second, Some("node-y")));
+        remote.set_terminal(&r.core, &phone, false).unwrap();
+        refused(&r.token);
+        remote.set_terminal(&r.core, &phone, true).unwrap();
+        let relayed = format!("GET /api/terminals HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer {}\r\nX-Leo-Relayed: approve\r\n\r\n", r.token);
+        assert_eq!(r.raw(&relayed).0, 403);
+        let listed = r.get("/api/terminals").1;
+        assert_eq!(listed["terminals"][0]["path"], "/");
+        let shell = format!("/api/terminals/{}", listed["terminals"][0]["id"]);
+        let [screen, input, close] = ["screen", "input", "close"].map(|action| format!("{shell}/{action}"));
+        assert_eq!(r.send(&input, json!({"data": "typed\r"})).0, 200);
+        assert_eq!(r.send(&input, json!({"data": "x".repeat(TERMINAL_INPUT_CAP + 1)})).0, 400);
+        assert_eq!(r.send(&input, json!({"data": ""})).0, 400);
+        assert_eq!(r.send(&screen, json!({"cols": 70000, "rows": 10})).0, 400);
+        let until = Instant::now() + Duration::from_secs(2);
+        while !r.send(&screen, json!({"cols": 40, "rows": 10})).1.to_string().contains("typed") {
+            assert!(Instant::now() < until, "the shell never saw what the phone typed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(r.send("/api/terminals", json!({"thread": "missing"})).0, 404);
+        r.core.edit(&r.id, |t| t.worktree_pending = true);
+        assert_eq!(r.send("/api/terminals", json!({"thread": r.id})).0, 409);
+        r.core.edit(&r.id, |t| t.worktree_pending = false);
+        let ours = format!("/api/terminals?thread={}", r.id);
+        assert_eq!(r.get(&ours).1["terminals"][0]["here"], false);
+        assert_eq!(r.send("/api/terminals", json!({"thread": r.id})).0, 200);
+        assert_eq!(r.get(&ours).1["terminals"][1]["here"], true);
+        let on_screen = r.core.terminals.take_opened();
+        assert_eq!(on_screen.len(), 1);
+        r.core.edit(&r.id, |t| t.worktree_pending = true);
+        assert_eq!(r.get(&ours).1["terminals"][1]["here"], false);
+        r.core.edit(&r.id, |t| t.worktree_pending = false);
+        assert!(Remote::load_for_test(&r.core).devices().iter().any(|d| d.id == phone && d.terminal));
+
+        remote.set_level(&r.core, &phone, Level::Send).unwrap();
+        refused(&r.token);
+        remote.set_level(&r.core, &phone, Level::Approve).unwrap();
+        refused(&r.token);
+
+        remote.set_terminal(&r.core, &phone, true).unwrap();
+        assert_eq!(r.send(&close, json!({})).0, 200);
+        let until = Instant::now() + Duration::from_secs(2);
+        while r.send(&screen, json!({"cols": 40, "rows": 10})).0 != 404 {
+            assert!(Instant::now() < until, "the closed shell stayed listed");
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 

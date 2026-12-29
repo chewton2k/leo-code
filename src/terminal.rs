@@ -1,13 +1,234 @@
 use crate::theme;
+use alacritty_terminal::grid::{Dimensions, Grid};
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::vte::ansi::Color;
 use eframe::egui::{self, Event, Key, Modifiers, Ui};
 use egui_term::{BackendCommand, BackendSettings, ColorPalette, FontSettings, PtyEvent, TerminalBackend, TerminalFont, TerminalMode, TerminalTheme, TerminalView};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const PHONE_HOLD: Duration = Duration::from_secs(4);
+const PHONE_SCROLLBACK: usize = 300;
+const PHONE_MAX_OPEN: usize = 16;
+const SPACERS: Flags = Flags::WIDE_CHAR_SPACER.union(Flags::LEADING_WIDE_CHAR_SPACER);
+
+struct Pty {
+    backend: TerminalBackend,
+    cell: (u16, u16),
+    phone: Option<(Instant, u16, u16)>,
+}
+
+type Live = Arc<Mutex<Pty>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Listed {
+    id: u64,
+    cwd: String,
+    pid: i32,
+    pty: Weak<Mutex<Pty>>,
+    typed_from: HashSet<String>,
+}
+
+pub struct Shared {
+    window: OnceLock<egui::Context>,
+    listed: Mutex<Vec<Listed>>,
+    opening: Mutex<()>,
+    opened: Mutex<Vec<Terminal>>,
+    last: AtomicU64,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        let launched = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64);
+        Shared { window: OnceLock::new(), listed: Mutex::default(), opening: Mutex::default(), opened: Mutex::default(), last: AtomicU64::new(launched) }
+    }
+}
+
+impl Shared {
+    pub fn attach(&self, ctx: &egui::Context) {
+        self.window.get_or_init(|| ctx.clone());
+    }
+
+    pub fn add(&self, terminal: Terminal) -> Terminal {
+        self.register(&terminal);
+        terminal
+    }
+
+    fn register(&self, terminal: &Terminal) -> Option<u64> {
+        let pty = terminal.backend.as_ref()?;
+        let pid = lock(pty).backend.pty_id() as i32;
+        let id = self.last.fetch_add(1, Ordering::Relaxed) + 1;
+        lock(&self.listed).push(Listed { id, cwd: terminal.cwd.clone(), pid, pty: Arc::downgrade(pty), typed_from: HashSet::new() });
+        Some(id)
+    }
+
+    fn running(&self) -> Vec<(u64, String, i32, Live)> {
+        let mut listed = lock(&self.listed);
+        let mut running = Vec::new();
+        listed.retain(|entry| match entry.pty.upgrade() {
+            Some(pty) if unsafe { libc::kill(entry.pid, 0) } == 0 => {
+                running.push((entry.id, entry.cwd.clone(), entry.pid, pty));
+                true
+            }
+            _ => false,
+        });
+        running
+    }
+
+    fn find(&self, id: u64) -> Option<(i32, Live)> {
+        self.running().into_iter().find(|entry| entry.0 == id).map(|entry| (entry.2, entry.3))
+    }
+
+    pub fn list(&self) -> Vec<(u64, String)> {
+        self.running().into_iter().map(|entry| (entry.0, entry.1)).collect()
+    }
+
+    pub fn open(&self, cwd: &str) -> Result<u64, &'static str> {
+        let Some(ctx) = self.window.get() else { return Err("Leo's window is not ready yet.") };
+        let _one_at_a_time = lock(&self.opening);
+        if self.running().len() >= PHONE_MAX_OPEN {
+            return Err("Too many terminals are open. Close one first.");
+        }
+        let terminal = Terminal::new(ctx, cwd, self.last.load(Ordering::Relaxed) + 1);
+        let Some(id) = self.register(&terminal) else { return Err("Could not start a shell.") };
+        lock(&self.opened).push(terminal);
+        ctx.request_repaint();
+        Ok(id)
+    }
+
+    pub fn has_opened(&self) -> bool {
+        !lock(&self.opened).is_empty()
+    }
+
+    pub fn take_opened(&self) -> Vec<Terminal> {
+        std::mem::take(&mut *lock(&self.opened))
+    }
+
+    pub fn screen(&self, id: u64, cols: u16, rows: u16, seen: &str) -> Option<Value> {
+        let (_, live) = self.find(id)?;
+        let mut pty = lock(&live);
+        let (cols, rows) = (cols.clamp(20, 200), rows.clamp(5, 100));
+        pty.phone = Some((Instant::now(), cols, rows));
+        let (width, height) = pty.cell;
+        pty.backend.process_command(BackendCommand::Resize(
+            egui::vec2(f32::from(cols) * f32::from(width), f32::from(rows) * f32::from(height)).into(),
+            egui::vec2(f32::from(width), f32::from(height)).into(),
+        ));
+        let content = pty.backend.sync();
+        let (lines, cursor) = phone_lines(&content.grid, content.terminal_mode);
+        let app_cursor = content.terminal_mode.contains(TerminalMode::APP_CURSOR);
+        let paste = content.terminal_mode.contains(TerminalMode::BRACKETED_PASTE);
+        drop(pty);
+        let (lines, cursor) = (json!(lines), json!(cursor));
+        let mut hasher = DefaultHasher::new();
+        (lines.to_string(), cursor.to_string(), app_cursor, paste).hash(&mut hasher);
+        let rev = format!("{:x}", hasher.finish());
+        let lines = if rev == seen { Value::Null } else { lines };
+        Some(json!({"rev": rev, "lines": lines, "cursor": cursor, "appCursor": app_cursor, "bracketedPaste": paste}))
+    }
+
+    pub fn input(&self, id: u64, bytes: Vec<u8>, from: &str) -> Option<bool> {
+        let (_, live) = self.find(id)?;
+        lock(&live).backend.process_command(BackendCommand::Write(bytes));
+        Some(lock(&self.listed).iter_mut().find(|entry| entry.id == id).is_some_and(|entry| entry.typed_from.insert(from.to_string())))
+    }
+
+    pub fn close(&self, id: u64) -> bool {
+        let Some((pid, _)) = self.find(id) else { return false };
+        unsafe { libc::kill(pid, libc::SIGHUP) == 0 }
+    }
+}
+
+type Run = (String, Value, Value, u8);
+
+fn paint(color: Color) -> Value {
+    let hex = |r: u8, g: u8, b: u8| json!(format!("#{r:02x}{g:02x}{b:02x}"));
+    match color {
+        Color::Named(name) => match name as usize {
+            n @ 0..16 => json!(n),
+            n @ 259..=266 => json!(n - 259),
+            _ => Value::Null,
+        },
+        Color::Indexed(n @ 0..16) => json!(n),
+        Color::Indexed(n @ 16..232) => {
+            let step = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
+            let n = n - 16;
+            hex(step(n / 36), step(n / 6 % 6), step(n % 6))
+        }
+        Color::Indexed(n) => {
+            let grey = 8 + 10 * (n - 232);
+            hex(grey, grey, grey)
+        }
+        Color::Spec(rgb) => hex(rgb.r, rgb.g, rgb.b),
+    }
+}
+
+fn runs(grid: &Grid<Cell>, line: Line) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    for column in 0..grid.columns() {
+        let cell = &grid[line][Column(column)];
+        if cell.flags.intersects(SPACERS) {
+            continue;
+        }
+        let (mut fg, mut bg) = (paint(cell.fg), paint(cell.bg));
+        if cell.flags.contains(Flags::INVERSE) {
+            (fg, bg) = (if bg.is_null() { json!("bg") } else { bg }, if fg.is_null() { json!("fg") } else { fg });
+        }
+        let bold = u8::from(cell.flags.contains(Flags::BOLD));
+        let hidden = cell.flags.contains(Flags::HIDDEN);
+        let shown = if hidden || cell.c == '\t' { ' ' } else { cell.c };
+        match runs.last_mut() {
+            Some(run) if run.1 == fg && run.2 == bg && run.3 == bold => run.0.push(shown),
+            _ => runs.push((shown.to_string(), fg, bg, bold)),
+        }
+        if !hidden && let Some(run) = runs.last_mut() {
+            run.0.extend(cell.zerowidth().into_iter().flatten());
+        }
+    }
+    while let Some(last) = runs.last_mut().filter(|run| run.2.is_null()) {
+        let kept = last.0.trim_end_matches(' ').len();
+        last.0.truncate(kept);
+        if kept > 0 {
+            break;
+        }
+        runs.pop();
+    }
+    runs
+}
+
+fn chars_before(grid: &Grid<Cell>, line: Line, column: usize) -> usize {
+    (0..column.min(grid.columns()))
+        .map(|at| &grid[line][Column(at)])
+        .filter(|cell| !cell.flags.intersects(SPACERS))
+        .map(|cell| 1 + if cell.flags.contains(Flags::HIDDEN) { 0 } else { cell.zerowidth().map_or(0, <[char]>::len) })
+        .sum()
+}
+
+fn phone_lines(grid: &Grid<Cell>, mode: TerminalMode) -> (Vec<Vec<Run>>, Option<(usize, usize)>) {
+    let back = grid.history_size().min(PHONE_SCROLLBACK);
+    let mut lines: Vec<Vec<Run>> = (-(back as i32)..grid.screen_lines() as i32).map(|at| runs(grid, Line(at))).collect();
+    let cursor = mode.contains(TerminalMode::SHOW_CURSOR)
+        .then(|| ((back as i32 + grid.cursor.point.line.0).max(0) as usize, chars_before(grid, grid.cursor.point.line, grid.cursor.point.column.0)));
+    if !mode.contains(TerminalMode::ALT_SCREEN) {
+        let written = lines.iter().rposition(|line| !line.is_empty()).map_or(0, |at| at + 1);
+        lines.truncate(written.max(cursor.map_or(0, |(line, _)| line + 1)));
+    }
+    (lines, cursor)
+}
 
 pub struct Terminal {
     pub cwd: String,
     pub focused: bool,
-    backend: Option<TerminalBackend>,
+    backend: Option<Live>,
     events: Receiver<(u64, PtyEvent)>,
     error: Option<String>,
     started_at: Instant,
@@ -24,16 +245,20 @@ impl Terminal {
             working_directory: Some(cwd.into()),
         };
         let (backend, error) = match TerminalBackend::new(id, ctx.clone(), tx, settings) {
-            Ok(b) => (Some(b), None),
+            Ok(b) => (Some(Terminal::share(b)), None),
             Err(e) => (None, Some(format!("Could not start a shell: {e}"))),
         };
         Terminal { cwd: cwd.to_string(), focused: true, backend, events, error, started_at }
     }
 
+    fn share(backend: TerminalBackend) -> Live {
+        Arc::new(Mutex::new(Pty { backend, cell: (1, 1), phone: None }))
+    }
+
     /// Type a command into the shell, as if the user had.
     pub fn run(&mut self, command: &str) {
-        if let Some(b) = &mut self.backend {
-            b.process_command(BackendCommand::Write(format!("{command}\n").into_bytes()));
+        if let Some(pty) = &self.backend {
+            lock(pty).backend.process_command(BackendCommand::Write(format!("{command}\n").into_bytes()));
         }
     }
 
@@ -60,11 +285,11 @@ impl Terminal {
     }
 
     pub fn show(&mut self, ui: &mut Ui, allow_keyboard: bool) -> Option<egui::Id> {
-        let Some(backend) = &mut self.backend else {
+        let Some(live) = self.backend.clone() else {
             ui.label(egui::RichText::new(self.error.as_deref().unwrap_or("")).color(theme::p().faint));
             return None;
         };
-        let size = ui.available_size();
+        let mut pty = lock(&live);
         let take_focus = self.focused && allow_keyboard && !egui::Popup::is_any_open(ui.ctx())
             && ui.memory(|m| m.top_modal_layer().is_none());
         let palette = ColorPalette {
@@ -72,12 +297,32 @@ impl Terminal {
             foreground: egui::ecolor::HexColor::Hex6(theme::p().text).to_string(),
             ..Default::default()
         };
-        let view = TerminalView::new(ui, backend)
+        let font = TerminalFont::new(FontSettings { font_type: theme::code_mono(13.5) });
+        let measure = font.font_measure(ui.ctx());
+        pty.cell = (measure.width.max(1.0) as u16, measure.height.max(1.0) as u16);
+        let area = ui.available_rect_before_wrap();
+        let held = pty.phone.and_then(|(at, cols, rows)| Some((PHONE_HOLD.checked_sub(at.elapsed())?, cols, rows)));
+        let rect = held.map_or(area, |(_, cols, rows)| {
+            let size = egui::vec2(f32::from(cols) * f32::from(pty.cell.0), f32::from(rows) * f32::from(pty.cell.1));
+            egui::Rect::from_min_size(egui::pos2(area.left(), area.top().min(area.bottom() - size.y)), size)
+        });
+        let mut pane = ui.new_child(egui::UiBuilder::new().id_salt("pty").max_rect(rect));
+        pane.set_clip_rect(area.intersect(ui.clip_rect()));
+        let view = TerminalView::new(&mut pane, &mut pty.backend)
             .set_focus(take_focus)
-            .set_size(size)
+            .set_size(rect.size())
             .set_theme(TerminalTheme::new(Box::new(palette)))
-            .set_font(TerminalFont::new(FontSettings { font_type: theme::code_mono(13.5) }));
-        let response = ui.add(view);
+            .set_font(font);
+        let response = pane.add(view);
+        ui.allocate_rect(area, egui::Sense::hover());
+        if let Some((left, ..)) = held {
+            ui.ctx().request_repaint_after(left);
+            let painter = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+            let label = painter.layout_no_wrap("Sized for your phone".into(), egui::FontId::proportional(11.0), theme::p().muted);
+            let chip = egui::Align2::RIGHT_BOTTOM.anchor_size(area.right_bottom() - egui::vec2(4.0, 4.0), label.size() + egui::vec2(16.0, 8.0));
+            painter.rect(chip, 8, theme::p().terminal_bg, egui::Stroke::new(1.0, theme::p().line), egui::StrokeKind::Inside);
+            painter.galley(chip.min + egui::vec2(8.0, 4.0), label, theme::p().muted);
+        }
         if !response.has_focus() {
             return None;
         }
@@ -87,6 +332,7 @@ impl Terminal {
         // shortcut: forward common shell keys until egui_term separates keyboard focus from mouse hover.
         if !response.contains_pointer() {
             let (events, modifiers) = ui.input(|i| (i.events.clone(), i.modifiers));
+            let backend = &mut pty.backend;
             let app_cursor = backend.last_content().terminal_mode.contains(TerminalMode::APP_CURSOR);
             for event in events {
                 let input = match event {
@@ -145,8 +391,65 @@ fn key_bytes(key: Key, modifiers: Modifiers, app_cursor: bool) -> Vec<u8> {
 }
 
 #[cfg(test)]
+pub(crate) fn scripted(ctx: &egui::Context, script: &str) -> Terminal {
+    let (tx, events) = channel();
+    let settings = BackendSettings { shell: "/bin/sh".into(), args: vec!["-c".into(), script.into()], working_directory: Some("/".into()) };
+    let backend = TerminalBackend::new(0, ctx.clone(), tx, settings).unwrap();
+    Terminal { cwd: "/".into(), focused: false, backend: Some(Terminal::share(backend)), events, error: None, started_at: Instant::now() }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phone_reads_color_and_scrollback_at_its_own_width() {
+        let ctx = egui::Context::default();
+        let shared = Shared::default();
+        let _shell = shared.add(scripted(&ctx, "printf '\\033[1;32mgreen\\033[0m\\n'; seq 1 40; printf done; exec cat"));
+        let (id, cwd) = shared.list()[0].clone();
+        assert_eq!(cwd, "/");
+        let until = Instant::now() + Duration::from_secs(2);
+        let screen = loop {
+            let screen = shared.screen(id, 30, 10, "").unwrap();
+            if screen["lines"].to_string().contains("done") || Instant::now() > until {
+                break screen;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let lines = screen["lines"].as_array().unwrap();
+        assert_eq!(lines[0], json!([["green", 2, null, 1]]));
+        assert_eq!(lines[40], json!([["40", null, null, 0]]));
+        assert_eq!(screen["cursor"], json!([41, 4]));
+        let again = shared.screen(id, 30, 10, screen["rev"].as_str().unwrap()).unwrap();
+        assert_eq!(again["lines"], Value::Null);
+        assert!(shared.screen(id + 1, 30, 10, "").is_none());
+        assert_eq!(shared.input(id + 1, b"x".to_vec(), "phone"), None);
+        assert!(!shared.close(id + 1));
+    }
+
+    #[test]
+    fn a_phone_cursor_counts_characters_and_inverse_keeps_the_page_colors() {
+        let ctx = egui::Context::default();
+        let shared = Shared::default();
+        let _shell = shared.add(scripted(&ctx, "printf '\\033[7minv\\033[0m\\n\\033[38;5;196m\\346\\274\\242e\\314\\201\\033[0mz'; exec cat"));
+        let id = shared.list()[0].0;
+        assert!(id > 1_000_000_000_000 && id < 1 << 53);
+        let until = Instant::now() + Duration::from_secs(2);
+        let screen = loop {
+            let screen = shared.screen(id, 30, 10, "").unwrap();
+            if screen["lines"].to_string().contains('z') || Instant::now() > until {
+                break screen;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(screen["lines"][0], json!([["inv", "bg", "fg", 0]]));
+        assert_eq!(screen["lines"][1], json!([["\u{6f22}e\u{301}", "#ff0000", null, 0], ["z", null, null, 0]]));
+        assert_eq!(screen["cursor"], json!([1, 4]));
+        assert_eq!(shared.input(id, b"x".to_vec(), "phone"), Some(true));
+        assert_eq!(shared.input(id, b"x".to_vec(), "phone"), Some(false));
+        assert_eq!(shared.input(id, b"x".to_vec(), "tablet"), Some(true));
+    }
 
     #[test]
     fn focused_terminal_keys_send_shell_controls_without_hover() {
@@ -170,7 +473,7 @@ mod tests {
             args: vec!["-c".into(), "stty -echo -icanon && printf 'READY\\n' && exec cat -v".into()],
             working_directory: None,
         }).unwrap();
-        let mut terminal = Terminal { cwd: "/".into(), focused: true, backend: Some(backend), events, error: None, started_at: Instant::now() };
+        let mut terminal = Terminal { cwd: "/".into(), focused: true, backend: Some(Terminal::share(backend)), events, error: None, started_at: Instant::now() };
         let frame = |terminal: &mut Terminal, events| {
             let _ = ctx.run_ui(egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))), ..Default::default() }, |ui| {
                 ui.set_max_size(egui::vec2(300.0, 150.0));
@@ -180,8 +483,11 @@ mod tests {
         let wait_for = |terminal: &mut Terminal, text: &str| {
             let until = Instant::now() + Duration::from_secs(2);
             while Instant::now() < until {
-                let grid = &terminal.backend.as_mut().unwrap().sync().grid;
-                if grid.display_iter().map(|cell| cell.c).collect::<String>().contains(text) {
+                let mut pty = lock(terminal.backend.as_ref().unwrap());
+                let grid = &pty.backend.sync().grid;
+                let found = grid.display_iter().map(|cell| cell.c).collect::<String>().contains(text);
+                drop(pty);
+                if found {
                     return true;
                 }
                 std::thread::sleep(Duration::from_millis(10));

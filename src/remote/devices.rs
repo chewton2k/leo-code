@@ -77,6 +77,8 @@ pub struct Device {
     pub machine_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub muted_macs: Vec<String>,
+    #[serde(default)]
+    pub terminal: bool,
     hash: String,
 }
 
@@ -121,7 +123,7 @@ impl Devices {
             }
             Ok(None) => {
                 if let Some(hash) = store.read_secret(OLD_TOKEN_FILE).filter(|hash| valid(hash)) {
-                    devices.list = vec![Device { id: new_id(), name: "Phone".into(), level: Level::Approve, seen: 0, machine_id: None, muted_macs: Vec::new(), hash }];
+                    devices.list = vec![Device { id: new_id(), name: "Phone".into(), level: Level::Approve, seen: 0, machine_id: None, muted_macs: Vec::new(), terminal: false, hash }];
                     let _ = devices.save(store);
                 }
             }
@@ -319,6 +321,7 @@ impl Remote {
                 seen: now,
                 machine_id: Some(machine_id.to_string()),
                 muted_macs: Vec::new(),
+                terminal: false,
                 hash: key_hash.clone(),
             };
             let mut next = devices.list.clone();
@@ -359,7 +362,7 @@ impl Remote {
 
     fn offer(&self, core: &Core, level: Level) -> Result<(String, String), String> {
         let token = format!("{}{}", new_id(), new_id());
-        let device = Device { id: new_id(), name: String::new(), level, seen: 0, machine_id: None, muted_macs: Vec::new(), hash: fingerprint(&token) };
+        let device = Device { id: new_id(), name: String::new(), level, seen: 0, machine_id: None, muted_macs: Vec::new(), terminal: false, hash: fingerprint(&token) };
         let id = device.id.clone();
         let mut devices = self.devices.lock().unwrap();
         devices.save(&core.store)?;
@@ -439,12 +442,31 @@ impl Remote {
         }
         let mut next = devices.list.clone();
         next[at].level = level;
+        next[at].terminal &= level == Level::Approve;
         write_devices(&core.store, &next)?;
         let phone = next[at].hash.clone();
         devices.list = next;
         devices.saved = unix_now();
         self.preview.leave(&phone);
         Ok(())
+    }
+
+    pub fn set_terminal(&self, core: &Core, id: &str, on: bool) -> Result<(), String> {
+        let mut devices = self.devices.lock().unwrap();
+        let Some(at) = devices.list.iter().position(|d| d.id == id && !d.is_mac()) else { return Ok(()) };
+        let mut next = devices.list.clone();
+        next[at].terminal = on && next[at].level == Level::Approve;
+        write_devices(&core.store, &next)?;
+        devices.list = next;
+        devices.saved = unix_now();
+        Ok(())
+    }
+
+    pub(super) fn may_terminal(&self, token: &str, machine_id: Option<&str>) -> bool {
+        let hash = fingerprint(token);
+        self.devices.lock().unwrap().list.iter().any(|d| {
+            matches(d, &hash) && matches_machine(d, machine_id) && !d.is_mac() && d.level == Level::Approve && d.terminal
+        })
     }
 
     pub(super) fn device_muted_macs(&self, token_hash: &str) -> HashSet<String> {
