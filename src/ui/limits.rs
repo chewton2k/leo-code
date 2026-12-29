@@ -23,17 +23,6 @@ fn shown_limits(st: &State, signed_in: [bool; 3]) -> Vec<(Provider, Vec<Window>)
         .collect()
 }
 
-/// Percent that would be left now if the allowance were spent evenly until it resets.
-fn even_pace(window: &str, reset: Option<i64>, now: i64) -> Option<f64> {
-    let length = match window {
-        "5h" => 5 * 3600,
-        "7d" => 7 * 86_400,
-        _ => return None,
-    };
-    let left = reset? - now;
-    (left > 0).then(|| 100.0 * left.min(length) as f64 / length as f64)
-}
-
 fn countdown(seconds: i64) -> String {
     let (days, hours, minutes) = (seconds / 86_400, seconds % 86_400 / 3600, seconds % 3600 / 60);
     if days > 0 {
@@ -79,7 +68,7 @@ fn provider_limits(ui: &mut Ui, provider: Provider, rows: &[Window], now: i64) {
             if let Some(at) = reset.filter(|at| *at > now) {
                 tip.push_str(&format!(" · Resets in {}", countdown(at - now)));
             }
-            if let Some(pace) = even_pace(window, *reset, now) {
+            if let Some(pace) = super::even_pace_left(window, *reset, now) {
                 tip.push_str(&format!(" · Even pace: {pace:.0}% left"));
             }
             let (rect, response) = ui.allocate_exact_size(egui::vec2(width.max(0.0), 5.0), Sense::hover());
@@ -235,12 +224,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pace_is_the_share_of_the_window_still_to_come() {
-        let now = 1_000_000;
-        assert_eq!(even_pace("5h", Some(now + 3600), now), Some(20.0));
-        assert_eq!(even_pace("7d", Some(now + 30 * 86_400), now), Some(100.0));
-        assert_eq!(even_pace("5h", Some(now - 1), now), None);
-        assert_eq!(even_pace("plan", Some(now + 60), now), None);
+    fn countdowns_use_the_two_largest_units() {
         assert_eq!(countdown(6 * 86_400 + 17 * 3600), "6d 17h");
         assert_eq!(countdown(4 * 3600 + 57 * 60), "4h 57m");
         assert_eq!(countdown(20), "1m");

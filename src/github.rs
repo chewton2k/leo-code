@@ -385,7 +385,7 @@ pub struct PullInfo {
     pub mine: bool,
 }
 
-fn parse_iso_utc(raw: &str) -> Option<i64> {
+pub(crate) fn parse_iso_utc(raw: &str) -> Option<i64> {
     let bytes = raw.trim().as_bytes();
     if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' || bytes[13] != b':' || bytes[16] != b':' {
         return None;
