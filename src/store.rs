@@ -219,6 +219,7 @@ impl Store {
         let _ = fs::create_dir_all(dir.join("threads"));
         let _ = fs::create_dir_all(dir.join("logs"));
         let _ = fs::create_dir_all(dir.join("memory"));
+        let _ = fs::create_dir_all(dir.join("pr-findings"));
         prune_logs(&dir);
         prune_state_backups(&dir);
         let tx = WriteQueue::new();
@@ -671,9 +672,29 @@ impl Store {
         }
     }
 
+    pub(crate) fn read_pr_findings(&self, project: &str) -> Option<Vec<u8>> {
+        fs::read(self.project_json_path("pr-findings", project)?).ok()
+    }
+
+    pub(crate) fn save_pr_findings(&self, project: &str, bytes: Vec<u8>) {
+        if let Some(path) = self.project_json_path("pr-findings", project) {
+            self.tx.send(Job::Write(path, bytes, Durability::Full));
+        }
+    }
+
+    pub(crate) fn remove_pr_findings(&self, project: &str) {
+        if let Some(path) = self.project_json_path("pr-findings", project) {
+            self.tx.send(Job::Remove(path));
+        }
+    }
+
     fn memory_path(&self, project: &str) -> Option<PathBuf> {
+        self.project_json_path("memory", project)
+    }
+
+    fn project_json_path(&self, folder: &str, project: &str) -> Option<PathBuf> {
         let safe = !project.is_empty() && project.len() <= 128 && project.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        safe.then(|| self.dir.join("memory").join(format!("{project}.json")))
+        safe.then(|| self.dir.join(folder).join(format!("{project}.json")))
     }
 
     fn thread_path(&self, id: &str) -> PathBuf {

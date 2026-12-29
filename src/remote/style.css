@@ -24,6 +24,7 @@
   --good-bg: rgba(26, 127, 55, 0.1);
   --bad: #cf222e;
   --warn: #9a6700;
+  --orange: #bc4c00;
   --warn-bg: #fbf3df;
   --bad-bg: #fdebec;
   --link: #0969da;
@@ -89,6 +90,7 @@
     --good-bg: rgba(63, 185, 80, 0.14);
     --bad: #f85149;
     --warn: #e3b341;
+    --orange: #f0883e;
     --warn-bg: rgba(227, 179, 65, 0.12);
     --bad-bg: rgba(248, 81, 73, 0.13);
     --link: #58a6ff;
@@ -6117,6 +6119,76 @@ header[data-mode="chat"]:has(#run-btn:not([hidden])) .header-pill .pill-btn {
 
 .pr-finding.is-warn {
   border-left-color: var(--warn);
+}
+
+.pr-finding.is-fixed {
+  border-left-color: var(--good);
+}
+
+.pr-finding.is-fixed .pr-plain-text {
+  color: var(--faint);
+}
+
+.pr-finding-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+  background: var(--link);
+}
+
+.pr-finding-dot.is-bad,
+.pr-finding-dot.is-new {
+  background: var(--bad);
+}
+
+.pr-finding-dot.is-back {
+  background: var(--orange);
+}
+
+.pr-finding-dot.is-moved {
+  background: var(--faint);
+}
+
+.pr-finding-dot.is-warn {
+  background: var(--warn);
+}
+
+.pr-finding-dot.is-fixed {
+  background: var(--good);
+}
+
+.pr-finding-delta {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pr-finding-delta.is-new {
+  color: var(--bad);
+}
+
+.pr-finding-delta.is-back {
+  color: var(--orange);
+}
+
+.pr-finding-delta.is-moved {
+  color: var(--faint);
+}
+
+.pr-finding-delta.is-fixed {
+  color: var(--good);
+}
+
+.pr-stale-card {
+  border: 1px solid color-mix(in srgb, var(--warn) 42%, transparent);
+  background: var(--warn-bg);
+}
+
+.pr-all-fixed {
+  border: 1px solid color-mix(in srgb, var(--good) 36%, transparent);
+  background: var(--good-bg);
 }
 
 .pr-finding-head {

@@ -3625,6 +3625,15 @@ fn pr_severity_key(severity: crate::core::pr_helper::Severity) -> &'static str {
     }
 }
 
+fn pr_delta_key(delta: crate::core::pr_helper::Delta) -> &'static str {
+    match delta {
+        crate::core::pr_helper::Delta::Plain => "plain",
+        crate::core::pr_helper::Delta::New => "new",
+        crate::core::pr_helper::Delta::Back => "back",
+        crate::core::pr_helper::Delta::Moved => "moved",
+    }
+}
+
 fn pull_summary_json(info: &crate::github::PullInfo) -> Value {
     let mut pr = pr_json(&info.pr);
     pr["title"] = json!(crate::github::one_line(&info.pr.title, 256));
@@ -3693,6 +3702,21 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                         "deleted": issue.deleted,
                         "comment": issue.comment,
                         "lines": lines,
+                        "delta": pr_delta_key(issue.delta),
+                        "movedFrom": issue.moved_from,
+                    })
+                })
+                .collect();
+            let fixed: Vec<Value> = answer
+                .fixed
+                .iter()
+                .map(|issue| {
+                    json!({
+                        "severity": pr_severity_key(issue.severity),
+                        "file": issue.file,
+                        "line": issue.line,
+                        "deleted": issue.deleted,
+                        "comment": issue.comment,
                     })
                 })
                 .collect();
@@ -3709,6 +3733,8 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                 "skipped": answer.skipped,
                 "postedUrl": s.posted.get(&index),
                 "issues": issues,
+                "repeat": answer.repeat,
+                "fixed": fixed,
             })
         })
         .collect();
@@ -7726,6 +7752,8 @@ mod tests {
             text: "Summary text".into(),
             issues: vec![],
             skipped: 0,
+            repeat: false,
+            fixed: vec![],
         }));
 
         let look = remote.add_device(&r.core, Level::Look).0;
@@ -7817,6 +7845,8 @@ mod tests {
             text: "New title\n\nUpdated description".into(),
             issues: vec![],
             skipped: 0,
+            repeat: false,
+            fixed: vec![],
         }));
         session.lock().unwrap().answers.push(Arc::new(crate::core::pr_helper::Answer {
             action: crate::core::pr_helper::Action::Review,
@@ -7832,8 +7862,13 @@ mod tests {
                 comment: "Fix nil check".into(),
                 deleted: false,
                 lines: vec![(8, "+let x = y;".into())],
+                code_line: "let x = y;".into(),
+                delta: crate::core::pr_helper::Delta::New,
+                moved_from: None,
             }],
             skipped: 0,
+            repeat: false,
+            fixed: vec![],
         }));
 
         assert_eq!(r.send(&format!("/api/threads/{}/pr/post", r.id), json!({"confirm": true, "repo": "evil/repo", "number": 99, "body": "bypass"})).0, 400);
