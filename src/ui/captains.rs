@@ -110,7 +110,7 @@ fn status(captain: &Thread, all: &[Thread]) -> (&'static str, Color32, Pose) {
 }
 
 fn hop(time: f64) -> f32 {
-    let beat = (time % 1.2) as f32;
+    let beat = time as f32;
     if beat < 0.6 { (beat / 0.3 * std::f32::consts::PI).sin().abs() * 6.0 } else { 0.0 }
 }
 
@@ -534,9 +534,12 @@ impl App {
         let start = response.id.with("since");
         let mut jump = 0.0;
         if amount > 0.0 {
-            ui.ctx().request_repaint();
             let now = ui.input(|i| i.time);
-            jump = hop(now - ui.data_mut(|d| *d.get_temp_mut_or_insert_with(start, || now))) * amount;
+            let elapsed = now - ui.data_mut(|d| *d.get_temp_mut_or_insert_with(start, || now));
+            if elapsed < 0.6 {
+                ui.ctx().request_repaint();
+                jump = hop(elapsed) * amount;
+            }
         } else {
             ui.data_mut(|d| d.remove::<f64>(start));
         }

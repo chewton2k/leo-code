@@ -341,7 +341,9 @@ impl App {
                 self.sidebar_toggle(&mut head_ui);
                 head_ui.add_space(2.0);
                 blot(&mut head_ui, 18.0, ink);
-                head_ui.label(RichText::new("Leo Code").font(medium(15.0)).color(p().text));
+                if head_ui.available_width() >= 68.0 {
+                    head_ui.label(RichText::new("Leo Code").font(medium(15.0)).color(p().text));
+                }
                 let end = ui.cursor().top() + (ui.available_height() - 52.0).max(0.0);
                 self.sidebar_body(ui, end);
                 ui.add_space(4.0);
@@ -586,11 +588,12 @@ impl App {
                         .desired_width(f32::INFINITY),
                 ))
             } else {
-                let size = egui::vec2((ui.available_width() - 27.0).max(0.0), 24.0);
+                let tools = if proj.archived { 27.0 } else { 54.0 };
+                let size = egui::vec2((ui.available_width() - tools).max(0.0), 24.0);
                 ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                     ui.set_min_size(size);
                     let color = if selected_project || hovered { p().text } else { p().muted };
-                    let name = egui::Label::new(RichText::new(&proj.name).size(14.0).color(color)).truncate().selectable(false);
+                    let name = egui::Label::new(RichText::new(&proj.name).font(medium(12.5)).color(color)).truncate().selectable(false);
                     if proj.muted {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(ico(icon::BELL_SLASH).size(12.0).color(p().faint)).on_hover_text("Notifications muted");
@@ -603,8 +606,18 @@ impl App {
                 None
             };
             let more = draft.is_none().then(|| {
-                let button = ui.add_sized([23.0, 20.0], egui::Button::new(ico(icon::DOTS_THREE).color(p().muted)).frame(false));
+                ui.spacing_mut().button_padding = egui::vec2(3.0, 3.0);
+                let button = ui.add_sized([23.0, 24.0], egui::Button::new(ico(icon::DOTS_THREE).color(p().muted)).frame_when_inactive(false));
                 button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Project actions"));
+                if !proj.archived {
+                    let add = ui.add_sized([23.0, 24.0], egui::Button::new(ico(icon::PLUS).color(p().muted)).frame_when_inactive(false));
+                    let tip = format!("New thread in {}", proj.name);
+                    add.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &tip));
+                    if add.on_hover_text(tip).clicked() {
+                        self.select_project(proj.id.clone());
+                        self.new_thread();
+                    }
+                }
                 button.on_hover_text("Project actions")
             });
             header = Some((caret, badge, label, more));
@@ -813,36 +826,43 @@ impl App {
                 return;
             }
             let hovered = ui.rect_contains_pointer(ui.max_rect());
-            let mark = if t.busy() {
-                blot(ui, 10.0, if t.archived { p().faint } else { p().agent })
-            } else {
-                dot(ui, if t.archived { p().faint } else { status_color(t) })
-            };
-            if let Some((word, color)) = word {
-                if show_status && wide {
-                    ui.label(RichText::new(word).size(12.0).color(color));
-                } else {
-                    mark.on_hover_text(word);
-                }
-            }
+            ui.spacing_mut().item_spacing.x = 4.0;
             ui.scope(|ui| {
                 if t.archived {
                     ui.multiply_opacity(0.5);
                 }
-                agent_mark(ui, &face(t), t.provider, None);
+                let mark = agent_mark(ui, &face(t), t.provider, (hovered && word.is_some()).then(|| status_color(t)));
+                if let Some((word, _)) = word.filter(|_| !show_status || !wide) {
+                    mark.on_hover_text(word);
+                }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if hovered && draft.is_none() {
+                if draft.is_none() {
                     let label = if t.archived { "Unarchive" } else { "Archive" };
-                    // small() skips Button's interact_size.y (28pt) clamp that shifted the icon 4pt below center.
-                    let button = ui.add(
-                        egui::Button::new(ico(icon::ARCHIVE).color(p().muted))
-                            .frame(false)
-                            .small()
-                            .min_size(egui::vec2(20.0, 20.0)),
-                    );
+                    let (slot, button) = ui.allocate_exact_size(egui::vec2(26.0, 24.0), Sense::click());
                     button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+                    if hovered || button.has_focus() || button.hovered() {
+                        ui.painter().rect_filled(slot, 6, row_fill(ui, &button, false));
+                        if button.has_focus() {
+                            ui.painter().rect_stroke(slot, 6, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                        }
+                        let ink = if button.hovered() { p().text } else { p().muted };
+                        ui.painter().text(slot.center(), egui::Align2::CENTER_CENTER, icon::ARCHIVE, icon_font(15.0), ink);
+                    } else if t.busy() {
+                        blot(&mut ui.new_child(egui::UiBuilder::new().max_rect(slot.shrink2(egui::vec2(5.0, 4.0)))), 10.0, p().agent);
+                    } else if !t.archived && t.status == Status::Failed {
+                        ui.painter().circle_filled(slot.center(), 4.0, p().bad);
+                    } else if t.last_active > 0 {
+                        let days = crate::core::unix_now().saturating_sub(t.last_active) / 86_400;
+                        if days > 0 {
+                            let age = if days > 99 { format!("{}w", days / 7) } else { format!("{days}d") };
+                            ui.painter().text(slot.center(), egui::Align2::CENTER_CENTER, age, medium(11.0), p().faint);
+                        }
+                    }
                     archive = button.on_hover_text(label).clicked();
+                }
+                if let Some((word, ink)) = word.filter(|_| show_status && wide) {
+                    ui.label(RichText::new(word).size(12.0).color(ink));
                 }
                 if t.archived {
                     ui.label(RichText::new("archived").size(12.0).color(p().faint));
@@ -857,12 +877,12 @@ impl App {
                     ui.label(ico(icon::PUSH_PIN).size(12.0).color(p().faint)).on_hover_text("Pinned");
                 }
                 for (count, glyph, color, what) in [(waiting, icon::WARNING, p().agent, "need you"), (working, icon::CIRCLE_NOTCH, p().muted, "working")] {
-                    if count > 0 {
+                    if count > 0 && ui.available_width() >= 90.0 {
                         ui.label(RichText::new(count.to_string()).size(12.0).color(color)).on_hover_text(format!("Agents {what}: {count}"));
                         ui.label(ico(glyph).size(12.0).color(color));
                     }
                 }
-                if let Some((done, total)) = t.harness.progress().filter(|(done, total)| show_plan && (t.busy() || done < total)) {
+                if let Some((done, total)) = t.harness.progress().filter(|(done, total)| show_plan && ui.available_width() >= 94.0 && (t.busy() || done < total)) {
                     ui.label(RichText::new(format!("{done}/{total}")).size(12.0).color(p().faint)).on_hover_text("Plan steps done");
                 }
                 if let Some(branch) = branch.as_ref().filter(|_| ui.available_width() >= 140.0) {
@@ -904,6 +924,11 @@ impl App {
                 ui.data_mut(|data| data.insert_temp(rename_id, (t.id.clone(), title)));
             }
         }
+        let resp = if let Some((status, _)) = word {
+            resp.on_hover_text(format!("{} · {status}", t.title))
+        } else {
+            resp.on_hover_text(&t.title)
+        };
         let mut rename =
             resp.double_clicked() && resp.interact_pointer_pos().is_some_and(|pos| title_rect.is_some_and(|rect| rect.contains(pos)));
         resp.context_menu(|ui| {

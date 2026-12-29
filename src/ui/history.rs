@@ -706,6 +706,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn history_keeps_the_archive_filter_and_open_action_in_reach() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        app.core.set_archived(&id, true);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for width in [360.0, 900.0] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0));
+            app.hot.clear();
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| app.history_page(ui));
+            for key in ["history-archived", "history-first", "history-open"] {
+                assert!(screen.contains_rect(app.hot[key]), "{key} {:?}", app.hot[key]);
+            }
+            assert!(!app.hot["history-first"].intersects(app.hot["history-open"]));
+        }
+    }
+
+    #[test]
     fn history_lists_finished_leads_newest_first_and_searches_what_was_said() {
         let thread = |id: &str, status: &str, at: i64, extra: serde_json::Value| {
             let mut value = serde_json::json!({
