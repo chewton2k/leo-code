@@ -1,3 +1,4 @@
+use super::keys::Action;
 use super::*;
 use egui::Modifiers as M;
 
@@ -9,11 +10,43 @@ pub(super) enum Mode {
     Symbols,
 }
 
-type Entry = (Cmd, String, String);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Group {
+    NeedsYou,
+    Recent,
+    Actions,
+    Results,
+}
+
+impl Group {
+    fn heading(self) -> Option<&'static str> {
+        match self {
+            Self::NeedsYou => Some("Needs you"),
+            Self::Recent => Some("Recent"),
+            Self::Actions => Some("Actions"),
+            Self::Results => None,
+        }
+    }
+}
+
+struct Entry {
+    cmd: Cmd,
+    group: Group,
+    glyph: &'static str,
+    label: String,
+    detail: String,
+    shortcut: Option<Action>,
+}
+
+enum DisplayRow {
+    Heading(&'static str),
+    Item(usize),
+}
 
 const PALETTE_TOP: f32 = 96.0;
-/// Everything in the palette around its rows, and the gap kept below it.
-const PALETTE_REST: f32 = 156.0;
+const PALETTE_REST: f32 = 164.0;
+const ROW_H: f32 = 34.0;
+const HEADER_H: f32 = 24.0;
 
 pub(super) struct Palette {
     pub mode: Mode,
@@ -70,13 +103,27 @@ fn references(mode: Mode, root: &str, query: &str) -> Vec<Entry> {
         return composer::matching_files(&files, &query.to_lowercase(), 32)
             .map(|path| {
                 let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
-                (Cmd::Insert(composer::file_reference(path)), file.into(), dir.into())
+                Entry {
+                    cmd: Cmd::Insert(composer::file_reference(path)),
+                    group: Group::Results,
+                    glyph: icon::FILE,
+                    label: file.into(),
+                    detail: dir.into(),
+                    shortcut: None,
+                }
             })
             .collect();
     }
     crate::graph::symbols(root, query, 32).into_iter().map(|s| {
         let text = format!("{}({} at line {}) ", composer::file_reference(&s.path), s.name, s.line);
-        (Cmd::Insert(text), s.name, format!("{}:{}", s.path, s.line))
+        Entry {
+            cmd: Cmd::Insert(text),
+            group: Group::Results,
+            glyph: icon::CODE,
+            label: s.name,
+            detail: format!("{}:{}", s.path, s.line),
+            shortcut: None,
+        }
     }).collect()
 }
 
@@ -114,27 +161,26 @@ fn subsequence(hay: &str, needle: &str) -> bool {
 }
 
 impl App {
-    /// Actions first, then live threads (newest first, project name faint), filtered by `query`.
-    fn palette_items(&self, mode: Mode, query: &str) -> Vec<(Cmd, String, String)> {
+    fn palette_items(&self, mode: Mode, query: &str) -> Vec<Entry> {
         let remote_open = self.remote_open();
         let actions = [
-            (Cmd::Search(Mode::Threads), "Switch thread"),
-            (Cmd::NewThread, "New thread"),
-            (Cmd::Search(Mode::Files), "Add file to draft"),
-            (Cmd::Search(Mode::Symbols), "Add symbol to draft"),
-            (Cmd::Agents, "Agents overview"),
-            (Cmd::History, "Thread history"),
-            (Cmd::Schedules, "Scheduled tasks"),
-            (Cmd::Waiting, "Jump to thread that needs you"),
-            (Cmd::Changes, "Toggle Changes and checkpoints"),
-            (Cmd::CodeEditor, "Open Code editor"),
-            (Cmd::CodeWorkspace, "Open Code workspace (expanded)"),
-            (Cmd::Details, "Toggle tool details and thinking"),
-            (Cmd::Prompt(true), "Previous message of yours"),
-            (Cmd::Prompt(false), "Next message of yours"),
-            (Cmd::Terminal, "Toggle Terminal"),
-            (Cmd::OpenProject, "Open project"),
-            (Cmd::Settings, "Settings"),
+            (Cmd::Search(Mode::Threads), icon::CHAT_CIRCLE, "Switch thread", Some(Action::Threads)),
+            (Cmd::NewThread, icon::PLUS, "New thread", Some(Action::NewThread)),
+            (Cmd::Search(Mode::Files), icon::FILE, "Add file to draft", Some(Action::Files)),
+            (Cmd::Search(Mode::Symbols), icon::BRACKETS_CURLY, "Add symbol to draft", Some(Action::Symbols)),
+            (Cmd::Agents, icon::USERS_THREE, "Agents overview", Some(Action::Agents)),
+            (Cmd::History, icon::CLOCK_COUNTER_CLOCKWISE, "Thread history", None),
+            (Cmd::Schedules, icon::CALENDAR, "Scheduled tasks", None),
+            (Cmd::Waiting, icon::WARNING, "Jump to thread that needs you", Some(Action::Waiting)),
+            (Cmd::Changes, icon::GIT_DIFF, "Toggle Changes and checkpoints", Some(Action::Changes)),
+            (Cmd::CodeEditor, icon::FILE_CODE, "Open Code editor", None),
+            (Cmd::CodeWorkspace, icon::ARROWS_OUT, "Open Code workspace (expanded)", None),
+            (Cmd::Details, icon::EYE, "Toggle tool details and thinking", Some(Action::Details)),
+            (Cmd::Prompt(true), icon::ARROW_UP, "Previous message of yours", Some(Action::PrevPrompt)),
+            (Cmd::Prompt(false), icon::ARROW_DOWN, "Next message of yours", Some(Action::NextPrompt)),
+            (Cmd::Terminal, icon::TERMINAL, "Toggle Terminal", Some(Action::Terminal)),
+            (Cmd::OpenProject, icon::FOLDER_SIMPLE, "Open project", Some(Action::OpenProject)),
+            (Cmd::Settings, icon::GEAR_SIX, "Settings", Some(Action::Settings)),
         ];
         let local_only = |cmd: &Cmd| {
             matches!(
@@ -144,31 +190,66 @@ impl App {
         };
         let st = self.core.lock();
         let matches_draft = mode == Mode::Threads && subsequence("draft", query);
-        let remote_threads: Vec<(Cmd, String, String)> = self
+        let mut needs_you = Vec::new();
+        let mut recent = Vec::new();
+        for t in st.threads.iter().rev().filter(|t| !t.archived && !t.is_side_chat()) {
+            let Some((place, false)) = st.place(t) else { continue };
+            let matches = subsequence(&t.title, query) || subsequence(place, query);
+            let draft = mode == Mode::Threads && (composer::has_images(Some(&t.id)) || if self.draft_owner.as_ref() == Some(&t.id) {
+                !self.draft.trim().is_empty()
+            } else {
+                !self.drafts.is_empty() && self.drafts.get(&Some(t.id.clone())).is_some_and(|(text, _)| !text.trim().is_empty())
+            });
+            if !matches && !(matches_draft && draft) {
+                continue;
+            }
+            if t.status == Status::WaitingApproval {
+                let detail = if draft { format!("approval · Draft · {place}") } else { format!("approval · {place}") };
+                needs_you.push(Entry {
+                    cmd: Cmd::Thread(t.project.clone(), t.id.clone()),
+                    group: Group::NeedsYou,
+                    glyph: icon::WARNING,
+                    label: t.title.clone(),
+                    detail,
+                    shortcut: None,
+                });
+            } else {
+                let detail = if draft { format!("Draft · {place}") } else { place.to_string() };
+                recent.push(Entry {
+                    cmd: Cmd::Thread(t.project.clone(), t.id.clone()),
+                    group: Group::Recent,
+                    glyph: icon::CHAT_CIRCLE,
+                    label: t.title.clone(),
+                    detail,
+                    shortcut: None,
+                });
+            }
+        }
+        drop(st);
+        let remote_threads = self
             .remote_palette_threads(query)
             .into_iter()
-            .map(|(mac_id, tid, title, detail)| (Cmd::RemoteThread(mac_id, tid), title, detail))
-            .collect();
-        actions.into_iter().filter(|(cmd, label)| mode == Mode::Commands && !(remote_open && local_only(cmd)) && subsequence(label, query))
-            .map(|(cmd, label)| (cmd, label.to_string(), String::new()))
-            .chain(st.threads.iter().rev().filter(|t| !t.archived && !t.is_side_chat()).filter_map(|t| {
-                let (place, false) = st.place(t)? else { return None };
-                let matches = subsequence(&t.title, query) || subsequence(place, query);
-                if !matches && !matches_draft {
-                    return None;
-                }
-                let draft = mode == Mode::Threads && (composer::has_images(Some(&t.id)) || if self.draft_owner.as_ref() == Some(&t.id) {
-                    !self.draft.trim().is_empty()
-                } else {
-                    !self.drafts.is_empty() && self.drafts.get(&Some(t.id.clone())).is_some_and(|(text, _)| !text.trim().is_empty())
-                });
-                (matches || draft).then(|| {
-                    let detail = if draft { format!("Draft · {place}") } else { place.to_string() };
-                    (Cmd::Thread(t.project.clone(), t.id.clone()), t.title.clone(), detail)
-                })
-            }))
-            .chain(remote_threads)
-            .collect()
+            .map(|(mac_id, tid, title, detail)| Entry {
+                cmd: Cmd::RemoteThread(mac_id, tid),
+                group: Group::Recent,
+                glyph: icon::DESKTOP,
+                label: title,
+                detail,
+                shortcut: None,
+            });
+        recent.extend(remote_threads);
+        let action_entries = actions
+            .into_iter()
+            .filter(|(cmd, _, label, _)| mode == Mode::Commands && !(remote_open && local_only(cmd)) && subsequence(label, query))
+            .map(|(cmd, glyph, label, shortcut)| Entry {
+                cmd,
+                group: Group::Actions,
+                glyph,
+                label: label.to_string(),
+                detail: String::new(),
+                shortcut,
+            });
+        needs_you.into_iter().chain(recent).chain(action_entries).collect()
     }
 
     fn run_palette(&mut self, cmd: Cmd) {
@@ -260,7 +341,7 @@ impl App {
         let Some(mut palette) = self.palette.take().or_else(|| self.palette_leaving.take()) else { return };
         let hint = match palette.mode {
             Mode::Threads => "Find a thread, project or draft",
-            Mode::Commands => "Search actions, projects and threads",
+            Mode::Commands => "Search threads and actions",
             Mode::Files => "Find a file to add to your draft",
             Mode::Symbols => "Find a symbol to add to your draft",
         };
@@ -272,7 +353,6 @@ impl App {
             Mode::Symbols => "Project symbols",
         };
         let mut run = None;
-        let mut close = false;
         let backdrop = scrim(ctx, "palette-scrim", progress, open);
         let window = ctx.content_rect().height();
         let top = PALETTE_TOP.min(window * 0.12);
@@ -284,16 +364,30 @@ impl App {
             .fade_in(false)
             .show(ctx, |ui| {
                 ui.set_opacity(progress);
-                Frame::new().fill(p().raised).shadow(pop()).corner_radius(14).inner_margin(12).show(ui, |ui| {
+                Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).shadow(pop()).corner_radius(14).inner_margin(12).show(ui, |ui| {
                     ui.set_width((ctx.content_rect().width() - 56.0).clamp(180.0, 520.0));
-                    // Taken before the text field sees them: it would otherwise move its cursor or drop focus.
                     let (down, up, enter) = ui.ctx().input_mut(|i| {
                         open.then(|| (i.consume_key(M::NONE, Key::ArrowDown), i.consume_key(M::NONE, Key::ArrowUp), i.consume_key(M::NONE, Key::Enter)))
                     }).unwrap_or_default();
-                    let edit = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
-                        close = toggle_button(ui, icon::X, &format!("Close {heading}"), "", false).clicked();
-                        ui.add(text_field(egui::TextEdit::singleline(&mut palette.query)).id(input_id).hint_text(hint).desired_width(f32::INFINITY))
-                    }).inner;
+                    let edit = Frame::new()
+                        .fill(p().tint)
+                        .corner_radius(10)
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(ico(icon::MAGNIFYING_GLASS).size(14.0).color(p().faint));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut palette.query)
+                                        .id(input_id)
+                                        .frame(Frame::NONE)
+                                        .hint_text(hint)
+                                        .desired_width(f32::INFINITY),
+                                )
+                            })
+                            .inner
+                        })
+                        .inner;
                     if open {
                         ui.memory_mut(|m| m.request_focus(input_id));
                     }
@@ -319,70 +413,145 @@ impl App {
                         if up { sel = (sel + items.len() - 1) % items.len(); }
                     }
                     palette.sel = sel;
-                    ui.add_space(8.0);
+                    let mut display_rows = Vec::with_capacity(items.len() + 3);
+                    let mut last_group = None;
+                    for (i, item) in items.iter().enumerate() {
+                        if last_group != Some(item.group) {
+                            last_group = Some(item.group);
+                            if let Some(title) = item.group.heading() {
+                                display_rows.push(DisplayRow::Heading(title));
+                            }
+                        }
+                        display_rows.push(DisplayRow::Item(i));
+                    }
+                    ui.add_space(6.0);
                     if items.is_empty() {
-                        ui.add_space(8.0);
+                        ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             if palette.job.is_some() {
                                 blot(ui, 14.0, p().agent);
                             }
                             ui.add(egui::Label::new(RichText::new(empty).color(p().muted)).wrap());
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(10.0);
                     }
                     let mut pick = enter.then_some(sel);
-                    let height = (items.len() as f32 * (32.0 + ui.spacing().item_spacing.y)).min((window - top - PALETTE_REST).clamp(80.0, 360.0));
+                    let total_h = display_rows.iter().fold(0.0_f32, |acc, r| match r {
+                        DisplayRow::Heading(_) => acc + HEADER_H,
+                        DisplayRow::Item(_) => acc + ROW_H,
+                    });
+                    let height = (total_h + display_rows.len().saturating_sub(1) as f32 * 1.0).min((window - top - PALETTE_REST).clamp(80.0, 380.0));
                     let scroll = egui::ScrollArea::vertical().id_salt(heading).min_scrolled_height(height).max_height(height).auto_shrink([false, true]);
                     let scroll = if reset_scroll { scroll.vertical_scroll_offset(0.0) } else { scroll };
                     let moved = !up && !down && !enter && !edit.changed() && ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
                     let mut hovered = None;
-                    scroll.show_rows(ui, 32.0, items.len(), |ui, rows| {
-                        if !items.is_empty() && (down || up || edit.changed()) {
-                            let offset = (sel as f32 - rows.start as f32) * (32.0 + ui.spacing().item_spacing.y);
-                            let pos = ui.max_rect().min + egui::vec2(0.0, offset);
-                            ui.scroll_to_rect(egui::Rect::from_min_size(pos, egui::vec2(ui.available_width(), 32.0)), None);
-                        }
-                        for i in rows {
-                            let (_, label, project) = &items[i];
-                            let r = row(ui, label, i == sel, 0.0, |ui| {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if !project.is_empty() {
-                                        let size = egui::vec2(ui.available_width() * 0.34, 18.0);
-                                        ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-                                            ui.set_min_size(size);
-                                            ui.add(egui::Label::new(RichText::new(project).size(12.0).color(p().muted)).truncate());
-                                        });
-                                    }
-                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                        ui.add(egui::Label::new(RichText::new(label).color(p().text)).truncate());
+                    let uniform = display_rows.iter().all(|r| matches!(r, DisplayRow::Item(_)));
+                    let draw_entry = |ui: &mut Ui, i: usize, sel: usize, hovered: &mut Option<usize>, pick: &mut Option<usize>, hot: &mut HashMap<&'static str, egui::Rect>| {
+                        let entry = &items[i];
+                        let key_label = entry.shortcut.map(|a| self.keys.label(a));
+                        let r = row_of(ui, ROW_H, &entry.label, i == sel, 0.0, |ui| {
+                            let icon_color = if entry.group == Group::NeedsYou { p().warn } else { p().muted };
+                            ui.add_sized([16.0, 16.0], egui::Label::new(ico(entry.glyph).size(14.0).color(icon_color)));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if let Some(ref k) = key_label {
+                                    kbd(ui, k);
+                                }
+                                if !entry.detail.is_empty() {
+                                    let max_w = (ui.available_width() * 0.36).max(40.0);
+                                    ui.allocate_ui_with_layout(egui::vec2(max_w, 18.0), Layout::right_to_left(Align::Center), |ui| {
+                                        ui.add(egui::Label::new(RichText::new(&entry.detail).size(12.0).color(p().faint)).truncate());
                                     });
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(&entry.label).color(p().text)).truncate());
                                 });
                             });
-                            if i == 0 {
-                                self.hot.insert("palette-first", r.rect);
-                            }
-                            if moved && r.hovered() {
-                                hovered = Some(i);
-                            }
-                            if r.on_hover_text(format!("{label}  {project}").trim_end()).clicked() {
-                                pick = Some(i);
-                            }
+                        });
+                        if i == 0 {
+                            hot.insert("palette-first", r.rect);
                         }
-                    });
+                        if moved && r.hovered() {
+                            *hovered = Some(i);
+                        }
+                        let tip = match (entry.detail.is_empty(), &key_label) {
+                            (true, None) => entry.label.clone(),
+                            (false, None) => format!("{}  {}", entry.label, entry.detail),
+                            (true, Some(k)) => format!("{}  {k}", entry.label),
+                            (false, Some(k)) => format!("{}  {}  {k}", entry.label, entry.detail),
+                        };
+                        if r.on_hover_text(tip).clicked() {
+                            *pick = Some(i);
+                        }
+                    };
+                    if uniform {
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            scroll.show_rows(ui, ROW_H, items.len(), |ui, rows| {
+                                if !items.is_empty() && (down || up || edit.changed()) {
+                                    let offset = (sel as f32 - rows.start as f32) * (ROW_H + 1.0);
+                                    let pos = ui.max_rect().min + egui::vec2(0.0, offset);
+                                    ui.scroll_to_rect(egui::Rect::from_min_size(pos, egui::vec2(ui.available_width(), ROW_H)), None);
+                                }
+                                for i in rows {
+                                    draw_entry(ui, i, sel, &mut hovered, &mut pick, &mut self.hot);
+                                }
+                            });
+                        });
+                    } else {
+                        scroll.show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            let mut heading_idx = 0usize;
+                            for dr in &display_rows {
+                                match *dr {
+                                    DisplayRow::Heading(title) => {
+                                        if heading_idx > 0 {
+                                            ui.add_space(5.0);
+                                        }
+                                        heading_idx += 1;
+                                        let (hr, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover());
+                                        let pos = egui::pos2(hr.left() + 10.0, hr.center().y);
+                                        let color = if title == "Needs you" { p().warn } else { p().faint };
+                                        ui.painter().text(pos, egui::Align2::LEFT_CENTER, title, medium(11.0), color);
+                                    }
+                                    DisplayRow::Item(i) => {
+                                        let before = ui.cursor().top();
+                                        draw_entry(ui, i, sel, &mut hovered, &mut pick, &mut self.hot);
+                                        if i == sel && (down || up || edit.changed()) {
+                                            let r = egui::Rect::from_min_size(egui::pos2(ui.max_rect().left(), before), egui::vec2(ui.available_width(), ROW_H));
+                                            ui.scroll_to_rect(r, None);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
                     if let Some(i) = hovered {
                         sel = i;
                         palette.sel = i;
                     }
-                    if items.len() > 1 {
+                    ui.add_space(6.0);
+                    let (sep, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().hline(sep.x_range(), sep.center().y, Stroke::new(1.0, p().line));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        kbd(ui, "↑↓");
+                        ui.label(RichText::new("move").size(12.0).color(p().faint));
                         ui.add_space(4.0);
-                        ui.separator();
+                        kbd(ui, "↵");
+                        ui.label(RichText::new("open").size(12.0).color(p().faint));
                         ui.add_space(4.0);
-                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 20.0), Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(tag(&format!("{} of {}", sel + 1, items.len())));
-                        });
-                    }
+                        kbd(ui, "esc");
+                        ui.label(RichText::new("close").size(12.0).color(p().faint));
+                        if items.len() > 1 {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(format!("{} of {}", sel + 1, items.len())).size(12.0).color(p().faint));
+                            });
+                        }
+                    });
                     if let Some(i) = pick.filter(|i| *i < items.len()) {
-                        run = palette.results.as_ref().map(|rows| rows[i].0.clone());
+                        run = palette.results.as_ref().map(|rows| rows[i].cmd.clone());
                     }
                 });
             });
@@ -395,7 +564,7 @@ impl App {
         if let Some(cmd) = run {
             self.palette_leaving = Some(palette);
             self.run_palette(cmd);
-        } else if !outside && !close {
+        } else if !outside {
             self.palette = Some(palette);
         } else {
             self.palette_leaving = Some(palette);
@@ -407,7 +576,7 @@ impl App {
 #[cfg(test)]
 impl App {
     pub(super) fn palette_labels_for_test(&self) -> Vec<String> {
-        self.palette_items(Mode::Commands, "").into_iter().map(|(_, label, _)| label).collect()
+        self.palette_items(Mode::Commands, "").into_iter().map(|entry| entry.label).collect()
     }
 }
 
@@ -439,7 +608,7 @@ mod tests {
         app.pastes.insert(chip.into(), "private".into());
         let rows = app.palette_items(Mode::Threads, "draft");
         assert_eq!(rows.len(), 1);
-        assert!(matches!(&rows[0].0, Cmd::Thread(_, id) if id == &first));
+        assert!(matches!(&rows[0].cmd, Cmd::Thread(_, id) if id == &first));
         app.run_palette(Cmd::Thread(project.clone(), second));
         app.run_palette(Cmd::Insert("@src/main.rs".into()));
         assert_eq!(app.draft, "@src/main.rs");
@@ -452,13 +621,47 @@ mod tests {
     }
 
     #[test]
+    fn palette_puts_needs_you_first_and_shows_only_real_shortcuts() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let normal = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let waiting = app.core.new_thread(&project, Provider::Claude, "default", None);
+        app.core.edit(&normal, |t| t.title = "Normal thread".into());
+        app.core.edit(&waiting, |t| {
+            t.title = "Waiting thread".into();
+            t.status = Status::WaitingApproval;
+        });
+        let rows = app.palette_items(Mode::Commands, "");
+        assert_eq!(rows[0].label, "Waiting thread");
+        assert_eq!(rows[0].group, Group::NeedsYou);
+        assert!(rows[0].shortcut.is_none());
+        assert_eq!(rows[1].label, "Normal thread");
+        assert_eq!(rows[1].group, Group::Recent);
+        assert!(rows[1].shortcut.is_none());
+        let settings = rows.iter().find(|r| r.label == "Settings").unwrap();
+        assert_eq!(settings.shortcut, Some(Action::Settings));
+        let history = rows.iter().find(|r| r.label == "Thread history").unwrap();
+        assert!(history.shortcut.is_none());
+    }
+
+    #[test]
     fn switcher_wraps_to_the_last_thread_and_scrolls_it_into_view() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
         let lock = store.lock().unwrap();
         let mut app = App::new(Core::new(store, || {}), lock, Default::default());
         let mut palette = Palette::new(Mode::Threads);
-        palette.results = Some((0..500).map(|i| (Cmd::Thread("p".into(), i.to_string()), format!("Item {i}"), "repo".into())).collect());
+        palette.results = Some((0..500).map(|i| Entry {
+            cmd: Cmd::Thread("p".into(), i.to_string()),
+            group: Group::Results,
+            glyph: icon::CHAT_CIRCLE,
+            label: format!("Item {i}"),
+            detail: "repo".into(),
+            shortcut: None,
+        }).collect());
         app.palette = Some(palette);
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
@@ -504,7 +707,14 @@ mod tests {
     fn switching_roots_discards_old_search_results() {
         let mut search = Palette::new(Mode::Files);
         search.root = Some("old".into());
-        let rows = vec![(Cmd::Insert("@old".into()), "old".into(), String::new())];
+        let rows = vec![Entry {
+            cmd: Cmd::Insert("@old".into()),
+            group: Group::Results,
+            glyph: icon::FILE,
+            label: "old".into(),
+            detail: String::new(),
+            shortcut: None,
+        }];
         search.job = Some((search.changed - Duration::from_secs(1), Arc::new(Mutex::new(Some(rows)))));
         let ctx = egui::Context::default();
         search.search(&ctx, Some("new".into()), false);

@@ -1140,6 +1140,7 @@ pub struct Settings {
     pub favorite_models: Vec<String>,
     pub shortcuts: std::collections::BTreeMap<String, String>,
     pub diff_split: bool,
+    pub agents_board: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1245,6 +1246,7 @@ impl Default for Settings {
             favorite_models: Vec::new(),
             shortcuts: Default::default(),
             diff_split: false,
+            agents_board: false,
             profiles: vec![],
         }
     }

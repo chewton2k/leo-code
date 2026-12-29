@@ -244,6 +244,92 @@ pub(super) fn keycap(ui: &mut Ui, s: &str) {
     ui.painter().galley(pos, galley, p().faint);
 }
 
+pub(super) fn kbd(ui: &mut Ui, s: &str) {
+    kbd_styled(ui, s, p().tint, p().line, p().muted);
+}
+
+pub(super) fn kbd_styled(ui: &mut Ui, s: &str, fill: Color32, stroke: Color32, ink: Color32) {
+    let galley = ui.painter().layout_no_wrap(s.to_string(), mono(11.0), ink);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + egui::vec2(10.0, 4.0), Sense::hover());
+    ui.painter().rect_filled(rect, 5, fill);
+    ui.painter().rect_stroke(rect, 5, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+    let pos = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.mesh_bounds.center().y);
+    ui.painter().galley(pos, galley, ink);
+}
+
+pub(super) fn menu_item(ui: &mut Ui, glyph: &str, label: &str, shortcut: &str, color: Color32) -> egui::Response {
+    let width = ui.available_width().max(188.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 32.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let bg = if resp.is_pointer_button_down_on() {
+        p().soft()
+    } else if resp.hovered() || resp.has_focus() {
+        p().wash
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 8, bg);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+    }
+    let inner = rect.shrink2(egui::vec2(9.0, 0.0));
+    let icon_galley = ui.painter().layout_no_wrap(glyph.to_string(), icon_font(14.0), color);
+    let icon_pos = egui::pos2(inner.left() + 8.0 - icon_galley.size().x / 2.0, inner.center().y - icon_galley.mesh_bounds.center().y);
+    ui.painter().galley(icon_pos, icon_galley, color);
+    let mut text_right = inner.right();
+    if !shortcut.is_empty() {
+        let key_galley = ui.painter().layout_no_wrap(shortcut.to_string(), mono(11.0), p().faint);
+        let key_x = inner.right() - key_galley.size().x;
+        let key_y = inner.center().y - key_galley.mesh_bounds.center().y;
+        ui.painter().galley(egui::pos2(key_x, key_y), key_galley, p().faint);
+        text_right = key_x - 10.0;
+    }
+    let text_rect = egui::Rect::from_min_max(egui::pos2(inner.left() + 24.0, inner.top()), egui::pos2(text_right.max(inner.left() + 24.0), inner.bottom()));
+    let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::left_to_right(Align::Center)));
+    text_ui.add(egui::Label::new(RichText::new(label).color(color)).truncate().selectable(false));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub(super) fn dialog_button(ui: &mut Ui, label: &str, key: &str, danger: bool) -> egui::Response {
+    let (fill, ink, k_fill, k_stroke, k_ink) = if danger {
+        (p().bad, p().page, p().page.gamma_multiply(0.16), p().page.gamma_multiply(0.28), p().page)
+    } else {
+        (p().tint, p().text, p().raised, p().line, p().muted)
+    };
+    let text_galley = ui.painter().layout_no_wrap(label.to_string(), medium(13.0), ink);
+    let key_galley = (!key.is_empty()).then(|| ui.painter().layout_no_wrap(key.to_string(), mono(11.0), k_ink));
+    let key_w = key_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
+    let gap = if key_galley.is_some() { 8.0 } else { 0.0 };
+    let width = 12.0 + text_galley.size().x + gap + key_w + 12.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 32.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let bg = if resp.is_pointer_button_down_on() {
+        fill.gamma_multiply(0.84)
+    } else if resp.hovered() {
+        if danger { fill.gamma_multiply(0.92) } else { p().wash.lerp_to_gamma(p().tint, 0.5) }
+    } else {
+        fill
+    };
+    ui.painter().rect_filled(rect, 8, bg);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+    }
+    let text_pos = egui::pos2(rect.left() + 12.0, rect.center().y - text_galley.mesh_bounds.center().y);
+    let text_end = text_pos.x + text_galley.size().x;
+    ui.painter().galley(text_pos, text_galley, ink);
+    if let Some(key_galley) = key_galley {
+        let krect = egui::Rect::from_min_size(
+            egui::pos2(text_end + gap, rect.center().y - (key_galley.size().y + 4.0) / 2.0),
+            egui::vec2(key_w, key_galley.size().y + 4.0),
+        );
+        ui.painter().rect_filled(krect, 5, k_fill);
+        ui.painter().rect_stroke(krect, 5, Stroke::new(1.0, k_stroke), egui::StrokeKind::Inside);
+        let kpos = egui::pos2(krect.center().x - key_galley.size().x / 2.0, krect.center().y - key_galley.mesh_bounds.center().y);
+        ui.painter().galley(kpos, key_galley, k_ink);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// 12400 -> "12.4k", 310000 -> "310k", 1_500_000 -> "1.5M".
 pub(super) fn compact(n: u64) -> String {
     let (v, u) = if n < 1000 {
@@ -349,12 +435,20 @@ pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: 
 }
 
 pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], tooltip: Option<&str>) -> bool {
+    segments(ui, value, options, &[], tooltip)
+}
+
+pub(super) fn icon_segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], names: &[&str]) -> bool {
+    segments(ui, value, options, names, None)
+}
+
+fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], names: &[&str], tooltip: Option<&str>) -> bool {
     if options.is_empty() {
         return false;
     }
-    let compact = tooltip.is_some();
+    let compact = tooltip.is_some() || !names.is_empty();
     let height = if compact { ui.spacing().interact_size.y } else { 32.0 };
-    let padding = if compact { 16.0 } else { 24.0 };
+    let padding = if !names.is_empty() { 20.0 } else if compact { 16.0 } else { 24.0 };
     let mut widths: Vec<f32> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), medium(13.0), p().muted).size().x + padding).collect();
     let mut total = widths.iter().sum::<f32>() + 6.0;
     let mut columns = options.len();
@@ -410,7 +504,11 @@ pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, option
         ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, line)), 8, p().link);
     }
     for (i, (v, label)) in options.iter().enumerate() {
-        hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled(), *v == *value, *label));
+        let name = names.get(i).copied();
+        hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled(), *v == *value, name.unwrap_or(label)));
+        if let Some(name) = name {
+            hits[i].clone().on_hover_text(name);
+        }
         let color = if *v == *value { p().page } else if hits[i].hovered() { p().text } else { p().muted };
         ui.painter().text(segs[i].center(), egui::Align2::CENTER_CENTER, *label, medium(13.0), color);
         if hits[i].has_focus() {

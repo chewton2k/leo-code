@@ -2,7 +2,7 @@ use super::*;
 
 const MAX_TOASTS: usize = 3;
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tone {
     #[default]
     Info,
@@ -16,10 +16,10 @@ impl Tone {
     fn look(self) -> (&'static str, egui::Color32) {
         match self {
             Self::Info => (icon::INFO, p().link),
-            Self::Good => (icon::CHECK_CIRCLE, p().good),
-            Self::Ask => (icon::BELL_RINGING, p().agent),
+            Self::Good => (icon::CHECK, p().good),
+            Self::Ask => (icon::WARNING, p().warn),
             Self::Warn => (icon::WARNING, p().warn),
-            Self::Bad => (icon::WARNING_CIRCLE, p().bad),
+            Self::Bad => (icon::X, p().bad),
         }
     }
 }
@@ -42,8 +42,11 @@ pub(super) enum ToastAction {
 }
 
 impl Toast {
-    fn expires(&self) -> Instant {
-        self.born + Duration::from_millis(if self.action.is_some() { 10_000 } else { 3_500 })
+    fn expires(&self) -> Option<Instant> {
+        if self.tone == Tone::Bad {
+            return None;
+        }
+        Some(self.born + Duration::from_millis(if self.action.is_some() { 10_000 } else { 3_500 }))
     }
 }
 
@@ -85,10 +88,14 @@ impl App {
     }
 
     fn push_toast(&mut self, toast: Toast) -> &mut Toast {
-        if self.toasts.len() >= MAX_TOASTS
-            && let Some(oldest) = self.toasts.iter().position(|t| !matches!(t.action, Some((_, ToastAction::UndoDiscard(_)))))
-        {
-            self.toasts.remove(oldest);
+        if self.toasts.len() >= MAX_TOASTS {
+            let evict = self
+                .toasts
+                .iter()
+                .position(|t| t.tone != Tone::Bad && !matches!(t.action, Some((_, ToastAction::UndoDiscard(_)))))
+                .or_else(|| self.toasts.iter().position(|t| !matches!(t.action, Some((_, ToastAction::UndoDiscard(_))))))
+                .unwrap_or(0);
+            self.toasts.remove(evict);
         }
         self.toasts.push(toast);
         self.toasts.last_mut().expect("just pushed")
@@ -99,7 +106,7 @@ impl App {
         let side = self.side_chat_on_screen();
         let mut toasts = std::mem::take(&mut self.toasts);
         toasts.retain(|toast| {
-            toast.expires() > now
+            toast.expires().is_none_or(|at| at > now)
                 && !matches!(&toast.action, Some((_, ToastAction::OpenThread(id))) if self.on_screen(id, side.as_deref()))
                 && !matches!(
                     &toast.action,
@@ -112,55 +119,89 @@ impl App {
             return;
         }
 
-        let max_width = (ctx.content_rect().width() - 32.0).clamp(160.0, 440.0);
+        let content = ctx.content_rect();
+        let overlay = ctx.viewport_rect().width() < changes::OVERLAY_BELOW;
+        let remote_on = self.remote_open() && !self.page_open();
+        let (panel, overview, terminal) = {
+            let st = self.core.lock();
+            let local = !remote_on && !self.page_open();
+            let panel = if local && !self.editor.expanded && !overlay && self.show_changes { st.settings.changes_width.unwrap_or(360.0) } else { 0.0 };
+            let overview = if panel == 0.0 && !self.page_open() && self.side.card { details::CARD_WIDTH } else { 0.0 };
+            let terminal = if local && self.show_terminal { st.settings.terminal_height.unwrap_or(300.0) } else { 0.0 };
+            (panel, overview, terminal)
+        };
+        let composer = self.hot.get("composer").copied();
+        let (max_width, right_offset, bottom_offset) = place(content, composer, panel, overview, terminal);
         let mut clicked = None;
+        let mut dismissed = None;
         egui::Area::new(egui::Id::new("toasts"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
-            .constrain_to(ctx.content_rect().shrink(12.0))
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-right_offset, -bottom_offset])
+            .constrain_to(content)
             .fade_in(false)
             .show(ctx, |ui| {
                 ui.set_max_width(max_width);
-                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.spacing_mut().item_spacing.y = 8.0;
                 for (index, toast) in self.toasts.iter().enumerate() {
                     let progress = reveal(ctx, toast.born, 180);
-                    ctx.request_repaint_after(toast.expires() - now);
-
-                    let drop = (6.0 * progress).round() as i8;
+                    if let Some(expires) = toast.expires() {
+                        ctx.request_repaint_after(expires - now);
+                    }
+                    let lift_y = if ui.style().animation_time == 0.0 { 0 } else { ((1.0 - progress) * 8.0).round() as i8 };
                     ui.scope(|ui| {
                         ui.set_opacity(progress);
                         let (glyph, color) = toast.tone.look();
                         card(p().raised)
+                            .corner_radius(12)
                             .stroke(Stroke::new(1.0, p().line))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .outer_margin(Margin { top: drop, bottom: (6 - drop).max(0), ..Margin::ZERO })
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .outer_margin(Margin { top: lift_y, bottom: 0, ..Margin::ZERO })
                             .shadow(pop())
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    ui.spacing_mut().item_spacing.x = 8.0;
                                     badge(ui, toast.provider, glyph, color);
-                                    let button = toast.action.as_ref().map_or(0.0, |(label, _)| {
-                                        ui.painter().layout_no_wrap(label.clone(), egui::TextStyle::Button.resolve(ui.style()), p().text).size().x
-                                            + 2.0 * ui.spacing().button_padding.x + 10.0
+                                    let action_w = toast.action.as_ref().map_or(0.0, |(label, _)| {
+                                        ui.painter().layout_no_wrap(label.clone(), medium(12.0), p().text).size().x
+                                            + 2.0 * ui.spacing().button_padding.x
+                                            + 8.0
                                     });
+                                    let controls_w = action_w + 24.0 + 8.0;
                                     let (title, detail) = toast.text.split_once(" — ").unwrap_or((&toast.text, ""));
-                                    let mut line = egui::text::LayoutJob::default();
-                                    line.append(title, 0.0, egui::TextFormat::simple(medium(13.0), p().text));
-                                    if !detail.is_empty() {
-                                        line.append(detail, 8.0, egui::TextFormat::simple(medium(12.0), p().muted));
-                                    }
-                                    line.wrap.max_width = (ui.available_width() - button).max(1.0);
-                                    line.wrap.max_rows = 2;
-                                    let message = ui.fonts_mut(|fonts| fonts.layout_job(line));
-                                    ui.label(message).on_hover_text(&toast.text);
+                                    let text_max = (ui.available_width() - controls_w).max(40.0);
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width(text_max);
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.add(egui::Label::new(RichText::new(title).font(medium(13.0)).color(p().text)).truncate())
+                                            .on_hover_text(&toast.text);
+                                        if !detail.is_empty() {
+                                            ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(p().faint)).truncate())
+                                                .on_hover_text(&toast.text);
+                                        }
+                                    });
                                     if let Some((label, action)) = &toast.action {
-                                        let button = ui.button(RichText::new(label).color(p().text));
+                                        let button = ui.add(
+                                            egui::Button::new(RichText::new(label).size(12.0).color(p().text))
+                                                .fill(p().tint)
+                                                .corner_radius(CornerRadius::same(7))
+                                                .min_size(egui::vec2(0.0, 24.0)),
+                                        );
                                         if matches!(action, ToastAction::UndoDiscard(_)) {
                                             self.hot.insert("undo-discard", button.rect);
                                         }
                                         if button.clicked() {
                                             clicked = Some(index);
                                         }
+                                    }
+                                    let close = ui.add(
+                                        egui::Button::new(ico(icon::X).size(13.0).color(p().muted))
+                                            .frame_when_inactive(false)
+                                            .corner_radius(CornerRadius::same(7))
+                                            .min_size(egui::Vec2::splat(24.0)),
+                                    );
+                                    close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Dismiss"));
+                                    if close.on_hover_text("Dismiss").clicked() {
+                                        dismissed = Some(index);
                                     }
                                 });
                             });
@@ -176,7 +217,8 @@ impl App {
                     self.show_shortcuts = false;
                     self.close_palette();
                 }
-                Some((_, ToastAction::Restart(bundle))) => self.restart_into(ctx, bundle), Some((_, ToastAction::Unarchive(id))) => self.core.set_archived(&id, false),
+                Some((_, ToastAction::Restart(bundle))) => self.restart_into(ctx, bundle),
+                Some((_, ToastAction::Unarchive(id))) => self.core.set_archived(&id, false),
                 Some((_, ToastAction::OpenProject(id))) => self.select_project(id),
                 Some((_, ToastAction::ShowImport)) => self.open_project(),
                 Some((label, ToastAction::UndoDiscard(undo))) if !self.start_review(ctx, diff::Work::Undo((*undo).clone())) => {
@@ -186,6 +228,9 @@ impl App {
                 Some((_, ToastAction::UndoDiscard(_))) => {}
                 None => {}
             }
+            ctx.request_repaint();
+        } else if let Some(index) = dismissed {
+            self.toasts.remove(index);
             ctx.request_repaint();
         }
     }
@@ -203,18 +248,37 @@ fn badge(ui: &mut Ui, provider: Option<Provider>, glyph: &str, color: egui::Colo
     ui.painter().circle_filled(corner, 3.5, color);
 }
 
+/// Width and offsets from the bottom right: the empty margin beside the composer when a toast fits there, else above it.
+fn place(content: egui::Rect, composer: Option<egui::Rect>, panel: f32, card: f32, terminal: f32) -> (f32, f32, f32) {
+    let widest = (content.width() - 32.0).clamp(160.0, 340.0);
+    let highest = (content.height() - 120.0).max(16.0);
+    let edge = panel + 16.0;
+    let Some(composer) = composer else {
+        return (widest, edge, (terminal + 16.0).min(highest));
+    };
+    let margin = content.right() - edge - composer.right() - 12.0;
+    if margin >= 240.0 {
+        return (widest.min(margin), edge, (content.bottom() - composer.bottom() + 12.0).clamp(16.0, highest));
+    }
+    let beside_card = if content.width() - card >= widest + 32.0 { card } else { 0.0 };
+    (widest, edge + beside_card, (content.bottom() - composer.top() + 8.0).clamp(16.0, highest))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn action_extends_toast_lifetime() {
+    fn action_extends_toast_lifetime_and_errors_stay() {
         let born = Instant::now();
         let mut toast = Toast { tone: Tone::Info, provider: None, text: String::new(), action: None, born };
-        assert_eq!(toast.expires() - born, Duration::from_millis(3500));
+        assert_eq!(toast.expires().unwrap() - born, Duration::from_millis(3500));
 
         toast.action = Some(("Open".into(), ToastAction::OpenThread("thread".into())));
-        assert_eq!(toast.expires() - born, Duration::from_secs(10));
+        assert_eq!(toast.expires().unwrap() - born, Duration::from_secs(10));
+
+        toast.tone = Tone::Bad;
+        assert!(toast.expires().is_none());
     }
 
     #[test]
@@ -242,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn a_short_toast_is_only_as_wide_as_its_text_and_stays_off_the_composer() {
+    fn a_short_toast_sits_bottom_right_above_the_composer() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
         let lock = store.lock().unwrap();
@@ -254,6 +318,7 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 780.0));
         let mut shown = Vec::new();
         for _ in 0..3 {
+            app.hot.insert("composer", egui::Rect::from_min_max(egui::pos2(200.0, 600.0), egui::pos2(1000.0, 780.0)));
             let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| app.draw_toasts(ui.ctx()));
             fn cards(shape: &egui::Shape, found: &mut Vec<egui::Rect>) {
                 match shape {
@@ -266,7 +331,19 @@ mod tests {
             out.shapes.iter().for_each(|clipped| cards(&clipped.shape, &mut shown));
         }
         let card = shown[0];
-        assert!(card.width() < 200.0, "{card:?}");
-        assert!((card.center().x - 600.0).abs() < 20.0 && card.bottom() < 200.0, "{card:?}");
+        assert!(card.width() <= 340.0, "{card:?}");
+        assert!(card.right() > 1100.0 && card.bottom() <= 600.0 && card.bottom() > 570.0, "{card:?}");
+    }
+
+    #[test]
+    fn a_toast_uses_the_margin_beside_the_composer_and_goes_above_it_without_one() {
+        let content = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1440.0, 900.0));
+        let composer = |right| Some(egui::Rect::from_min_max(egui::pos2(300.0, 700.0), egui::pos2(right, 900.0)));
+        let (width, right, bottom) = place(content, composer(1140.0), 0.0, 260.0, 0.0);
+        assert!(content.right() - right - width >= 1140.0, "covers the composer: {width} {right}");
+        assert_eq!(bottom, 16.0);
+        let (_, _, bottom) = place(content, composer(1300.0), 0.0, 0.0, 0.0);
+        assert_eq!(bottom, 208.0);
+        assert_eq!(place(content, None, 0.0, 0.0, 300.0).2, 316.0);
     }
 }
