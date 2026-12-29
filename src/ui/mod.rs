@@ -1939,7 +1939,7 @@ impl App {
             if focused {
                 if alert.kind == crate::remote::RemoteAlertKind::Approval && !on_screen {
                     self.toast_with_action(
-                        format!("“{}” needs you on {}", alert.title, alert.mac_name),
+                        format!("“{}” needs you — on {}", alert.title, alert.mac_name),
                         "Open",
                         ToastAction::OpenRemoteThread { mac_id: alert.mac_id, thread_id: alert.thread_id },
                     )

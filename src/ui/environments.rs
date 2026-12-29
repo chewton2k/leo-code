@@ -249,6 +249,7 @@ impl App {
                     MacState::Offline(why) => (p().faint, format!("Offline · {why}")),
                 };
                 identity(ui, rect, icon::LAPTOP, &mac.name, &line, Some(dot_color), level.left() - 12.0);
+                self.hot.entry("env-mac").or_insert(rect);
                 if response.clicked() {
                     self.environments.open_mac = (!open).then(|| mac.id.clone());
                 }
