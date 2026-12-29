@@ -432,7 +432,7 @@ pub(super) fn parse_review_reply(reply: &str) -> Option<(String, Vec<RawFile>, V
 
     let obj = reply.match_indices('{').find_map(|(at, _)| {
         let parsed = serde_json::Deserializer::from_str(&reply[at..]).into_iter::<RawObject>().next()?.ok()?;
-        (parsed.comments.is_some() || (parsed.summary.is_some() && parsed.files.is_some())).then_some(parsed)
+        parsed.comments.is_some().then_some(parsed)
     });
 
     match obj {
@@ -472,11 +472,7 @@ fn review_data(reply: &str, files: &[FileChange]) -> Option<ReviewData> {
             let note = truncate(r.comment.trim(), 600);
             let severity = parse_severity(r.severity.as_deref());
             let title = r.title.map(|s| truncate(s.trim(), 120)).unwrap_or_default();
-            let suggestion = r
-                .suggestion
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .map(|s| truncate(&s, 600));
+            let suggestion = r.suggestion.as_deref().and_then(|s| crate::github::code(s, 600));
             let near = files
                 .iter()
                 .filter(|f| path_matches(named, &f.path))
@@ -674,6 +670,8 @@ mod tests {
         assert_eq!(review_data(r#"{"summary":"ok","files":[],"comments":[{"file":"src/upload.ts","line":8,"comment":"cut"#, &files), None);
         assert_eq!(review_data(r#"{"summary":"ok","files":[],"comments":[{"file":"src/upload.ts","line":8,"comment":"cut"}]"#, &files), None);
         assert_eq!(review_data(r#"{"summary": 123, "comments": "nope"}"#, &files), None);
+        assert_eq!(review_data(r#"{"summary":"ok","files":[]}"#, &files), None);
+        assert_eq!(review_data(r#"{"summary":"ok","files":[],"comments":null}"#, &files), None);
         assert_eq!(review_data("I checked {\"a\": 1}.\n{\"summary\":\"Clean.\",\"files\":[],\"comments\":[]}", &files).unwrap().comments.len(), 0);
         let dir = TestDir::new();
         let (core, id) = thread(&dir);

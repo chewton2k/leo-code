@@ -355,7 +355,7 @@ fn legacy_files(issues: &[Issue]) -> Vec<ReviewFile> {
                 match text.as_bytes().first() {
                     Some(b'-') => (*n, 0),
                     Some(b'+') => (0, *n),
-                    _ => (*n, *n),
+                    _ => (0, *n),
                 }
             };
             if pair != (0, 0) && entry.nums.contains(&pair) {
@@ -469,7 +469,7 @@ fn parse_review(reply: &str, diff: &str) -> Result<(Vec<Issue>, ReviewExtra, usi
             lines.push((if new > 0 { new } else { old }, truncate(text, 400)));
         }
         let title = r.title.as_deref().map(|t| github::one_line(&github::clean_text(t, 400), 120)).unwrap_or_default();
-        let suggestion = r.suggestion.as_deref().map(|s| github::clean_text(s, 600)).filter(|s| !s.is_empty());
+        let suggestion = r.suggestion.as_deref().and_then(|s| github::code(s, 600));
         paired.push((
             Issue {
                 severity,
@@ -489,8 +489,8 @@ fn parse_review(reply: &str, diff: &str) -> Result<(Vec<Issue>, ReviewExtra, usi
     if paired.is_empty() && total > 0 {
         return Err("No finding matched a line in this diff. Try reviewing again.".into());
     }
-    let skipped = total - paired.len();
     paired.truncate(MAX_ISSUES_PER_REVIEW);
+    let skipped = total - paired.len();
     let (issues, issue_extras): (Vec<Issue>, Vec<IssueExtra>) = paired.into_iter().unzip();
     let find_models: Vec<Finding> = issues
         .iter()
@@ -1383,6 +1383,6 @@ mod tests {
         assert_eq!(extra.issues[0].title, "");
         assert_eq!(extra.issues[0].suggestion, None);
         assert_eq!(extra.files.len(), 1);
-        assert_eq!(extra.files[0].nums, vec![(7, 7), (8, 0), (0, 8)]);
+        assert_eq!(extra.files[0].nums, vec![(0, 7), (8, 0), (0, 8)]);
     }
 }

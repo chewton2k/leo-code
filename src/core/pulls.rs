@@ -262,11 +262,18 @@ impl Core {
     }
 
     fn merge_ready(self: &Arc<Self>, thread: &str, dir: &str, pr: &Pr) {
-        // The person may have turned it off while GitHub was being asked.
-        if !self.lock().thread(thread).is_some_and(|t| t.harness.pull.merge && t.harness.pull.number == pr.number) {
+        if !self.run_pull(thread, |run| !run.preparing && !std::mem::replace(&mut run.merging, true)) {
             return;
         }
-        self.run_pull(thread, |run| run.merging = true);
+        // The person may have turned it off, or started a fix, while GitHub was being asked.
+        let still = {
+            let st = self.lock();
+            st.thread(thread).is_some_and(|t| t.harness.pull.merge && t.harness.pull.number == pr.number && free(&st, t) && !t.uncommitted())
+        };
+        if !still {
+            self.run_pull(thread, |run| run.merging = false);
+            return;
+        }
         let merged = crate::git::merge_pr(dir, pr.number, &pr.head);
         let now = if merged.is_err() { crate::git::pr_status(dir, Some(pr.number)) } else { Ok(None) };
         self.run_pull(thread, |run| run.merging = false);
@@ -299,7 +306,7 @@ impl Core {
         let request = crate::github::finding_request(pr.number, finding);
         let (core, thread, dir, pr) = (self.clone(), thread.to_string(), dir.to_string(), pr.clone());
         std::thread::spawn(move || {
-            if core.run_pull(&thread, |run| std::mem::replace(&mut run.preparing, true)) {
+            if core.run_pull(&thread, |run| run.merging || std::mem::replace(&mut run.preparing, true)) {
                 return;
             }
             let repo = {
@@ -323,7 +330,7 @@ impl Core {
     }
 
     fn fix(self: &Arc<Self>, thread: &str, dir: &str, pr: &Pr, logs: bool, auto: bool) -> bool {
-        if self.run_pull(thread, |run| std::mem::replace(&mut run.preparing, true)) {
+        if self.run_pull(thread, |run| run.merging || std::mem::replace(&mut run.preparing, true)) {
             return true;
         }
         let repo = {
@@ -592,6 +599,17 @@ mod tests {
         core.set_pull_watch(&id, 42, |w| (w.fix, w.merge) = (true, true));
         assert!(!core.lock().thread(&id).unwrap().harness.pull.merge);
         assert!(core.begin_fix(&id, &pr(CheckState::Failed), "fix".into(), false, true).is_none());
+    }
+
+    #[test]
+    fn a_merge_waits_while_a_fix_is_being_prepared() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.set_pull_watch(&id, 42, |w| w.merge = true);
+        core.run_pull(&id, |run| run.preparing = true);
+        core.merge_ready(&id, "/nowhere", &pr(CheckState::Passed));
+        assert!(core.lock().thread(&id).unwrap().harness.pull.merge);
+        assert!(!core.run_pull(&id, |run| run.merging));
     }
 
     #[test]

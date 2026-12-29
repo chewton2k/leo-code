@@ -60,6 +60,13 @@ pub fn clean_text(text: &str, cap: usize) -> String {
     clip(cleaned.trim(), cap)
 }
 
+/// Replacement code as written, without invisible characters; none when it is too long to show whole.
+pub fn code(text: &str, cap: usize) -> Option<String> {
+    let code = strip_invisible(text);
+    let code = code.trim_start_matches('\n').trim_end();
+    (!code.is_empty() && code.chars().count() <= cap).then(|| code.to_string())
+}
+
 fn skip_sequence(chars: &mut std::iter::Peekable<std::str::Chars>) {
     while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
 }
@@ -453,7 +460,7 @@ fn read_json(cwd: &str, args: &[&str]) -> Result<Value, String> {
 }
 
 pub const PULL_DIFF_CAP: usize = 90_000;
-const PULL_FIELDS: &str = "number,title,url,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,state,headRefOid,headRefName,baseRefName,author,additions,deletions,closedAt";
+const PULL_FIELDS: &str = "number,title,url,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,state,headRefOid,headRefName,baseRefName,author,additions,deletions,closedAt,isCrossRepository";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PullComment {
@@ -829,6 +836,8 @@ mod tests {
     fn clean_text_and_pull_comments_strip_hidden_content_and_parse_times() {
         assert_eq!(clean_text("hi\u{1b}[31m<!-- bad -->\u{200b} there", 100), "hi there");
         assert!(clean_text(&"x".repeat(50), 20).ends_with("[cut short]"));
+        assert_eq!(code("\n    if a <!-- b -->\u{200b} {}\n", 100).as_deref(), Some("    if a <!-- b --> {}"));
+        assert_eq!((code(&"x".repeat(21), 20), code("  \n", 20)), (None, None));
         assert_eq!(parse_iso_utc("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_iso_utc("2026-12-25T10:00:00Z"), Some(1_798_192_800));
         assert_eq!(parse_iso_utc("invalid"), None);
@@ -841,6 +850,6 @@ mod tests {
         let p = pull_info(&raw).unwrap();
         assert_eq!((p.pr.branch.as_str(), p.pr.base.as_str()), ("feat/x", "main"));
         assert_eq!(p.comments, [PullComment { author: "sam".into(), body: "ok".into(), created_at: Some(0) }]);
-        assert!(PULL_FIELDS.contains("headRefName") && PULL_FIELDS.contains("baseRefName"));
+        assert!(["headRefName", "baseRefName", "isCrossRepository"].iter().all(|field| PULL_FIELDS.contains(field)), "a missing fork flag reads as a fork");
     }
 }

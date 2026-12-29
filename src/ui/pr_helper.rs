@@ -841,6 +841,9 @@ impl Detail {
                 } else {
                     ui.add(egui::Label::new(RichText::new(format!("Merge #{number} into {} at {short}?", github::one_line(&pull.pr.base, 40))).color(p().warn)).wrap());
                 }
+                if !moved && matching(app, pull).is_some_and(|t| t.uncommitted()) {
+                    ui.add(egui::Label::new(RichText::new("A fix is not committed yet, so merging now leaves it out.").color(p().warn)).wrap());
+                }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     if !moved {
@@ -985,7 +988,8 @@ impl Detail {
                     diff::file_diff(ui, file, store, false);
                 });
                 if let Some((answer_idx, answer)) = review {
-                    for (issue_idx, issue) in answer.issues.iter().enumerate().filter(|(_, i)| i.file == file.path) {
+                    let dismissed = state.dismissed.get(&answer_idx);
+                    for (issue_idx, issue) in answer.issues.iter().enumerate().filter(|(n, i)| i.file == file.path && dismissed.is_none_or(|d| !d.contains(n))) {
                         let (word, _, color, _) = review::severity_style(issue.severity);
                         ui.add_space(4.0);
                         Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -1130,13 +1134,12 @@ impl Detail {
             ui.add_space(4.0);
         }
         if answer.skipped > 0 {
-            ui.label(RichText::new(format!("Left out, outside the diff: {}", answer.skipped)).size(12.0).color(p().muted));
+            ui.label(RichText::new(format!("Findings left out: {}", answer.skipped)).size(12.0).color(p().muted));
             ui.add_space(4.0);
         }
         let extra = call.state.review_extras.get(&index).map(Arc::as_ref);
         let dismissed = call.state.dismissed.get(&index);
-        let sent_fixes = call.state.sent_fixes.get(&index);
-        let loaded_diff = self.diff.as_ref().and_then(|r| r.as_ref().ok()).map(|(files, _)| files.as_slice());
+                let loaded_diff = self.diff.as_ref().and_then(|r| r.as_ref().ok()).map(|(files, _)| files.as_slice());
         let files = merge_review_files(extra, &answer.issues, loaded_diff);
         let visible_entries: Vec<(usize, Finding, review::FindingStatus)> = answer
             .issues
@@ -1167,20 +1170,27 @@ impl Detail {
         let summary_comments: Vec<Finding> = visible_entries.iter().map(|(_, f, _)| f.clone()).collect();
         let open_count = visible_entries.len();
         let fixed_count = answer.fixed.len();
-        let summary_state = if open_count == 0 && fixed_count == 0 {
+        let summary_state = if answer.issues.is_empty() && fixed_count == 0 {
             Reviewed::Found(0)
         } else {
             Reviewed::Found(answer.issues.len().max(1))
         };
-        let verdict = if open_count == 0 && fixed_count > 0 {
+        let verdict = if open_count > 0 {
+            None
+        } else if !answer.issues.is_empty() {
+            Some((p().tint, p().muted, icon::MINUS_CIRCLE, "All findings dismissed"))
+        } else if fixed_count > 0 {
             Some((p().good.gamma_multiply(0.14), p().good, icon::CHECK_CIRCLE, "All findings fixed"))
         } else {
             None
         };
         let summary_text = extra.map(|e| e.summary.as_str()).unwrap_or_default();
         let fix_target = matching(call.app, call.pull);
+        let fixing = fix_target.as_ref().is_some_and(|t| t.uncommitted() || call.app.core.lock().working(&t.id));
+        let sent_fixes = call.state.sent_fixes.get(&index).filter(|_| fixing);
         let (fix_enabled, fix_tip) = match &fix_target {
             None => (false, "Open this pull request's branch thread to fix it."),
+            _ if call.pull.pr.state != "OPEN" => (false, "This pull request is no longer open."),
             Some(t) if !crate::core::pulls::may_watch(t) => (false, "leo does not run fixes in this kind of thread."),
             Some(t) if !t.provider.can_fix() => (false, "Antigravity cannot run a fix. Switch this thread to Claude or Codex."),
             Some(t) if call.app.core.lock().working(&t.id) => (false, "Waiting for the agent to finish"),
@@ -1329,7 +1339,7 @@ impl Detail {
             ui.colored_label(p().warn, "Large diff cut short. This answer covers only the first part.");
         }
         if answer.skipped > 0 {
-            ui.label(RichText::new(format!("Left out, outside the diff: {}", answer.skipped)).size(12.0).color(p().muted));
+            ui.label(RichText::new(format!("Findings left out: {}", answer.skipped)).size(12.0).color(p().muted));
         }
         if !answer.question.is_empty() {
             ui.add(egui::Label::new(RichText::new(&answer.question).font(medium(13.0))).wrap());
@@ -1386,7 +1396,7 @@ fn diff_line_pair(n: usize, text: &str) -> (usize, usize) {
         match text.as_bytes().first() {
             Some(b'-') => (n, 0),
             Some(b'+') => (0, n),
-            _ => (n, n),
+            _ => (0, n),
         }
     }
 }
@@ -2147,6 +2157,6 @@ mod tests {
         ];
         let legacy_merged = merge_review_files(None, &legacy_issues, None);
         assert_eq!(legacy_merged.len(), 1);
-        assert_eq!(legacy_merged[0].nums, vec![(4, 4), (0, 5), (12, 0)]);
+        assert_eq!(legacy_merged[0].nums, vec![(0, 4), (0, 5), (12, 0)]);
     }
 }
