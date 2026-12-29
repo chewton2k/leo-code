@@ -279,10 +279,15 @@ impl App {
         let thread = focused.as_ref().map(|(_, t)| t);
         let available = ui.available_rect_before_wrap();
         let covered = right - available.right();
+        let mut written = egui::Rangef::NOTHING;
         let composer = egui::Panel::bottom("composer").frame(Frame::NONE).show_separator_line(false).show(ui, |ui| {
             ui.set_max_height(available.height());
-            column_beside(ui, covered, |ui| self.composer(ui, thread, stop_shortcut));
+            column_beside(ui, covered, |ui| {
+                written = ui.max_rect().x_range();
+                self.composer(ui, thread, stop_shortcut);
+            });
         });
+        self.hot.insert("composer", egui::Rect::from_x_y_ranges(written, composer.response.rect.y_range()));
         if (composer.response.rect.bottom() - available.bottom()).abs() > 0.5 {
             ui.ctx().request_discard("composer height changed");
         }

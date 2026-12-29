@@ -802,7 +802,7 @@ impl App {
         }
         response.context_menu(|ui| {
             menu_rows(ui);
-            ui.set_min_width(204.0);
+            ui.set_width(204.0);
             ui.spacing_mut().item_spacing.y = 1.0;
             if menu_item(ui, icon::GEAR_SIX, "Captain settings", "", p().text).clicked() {
                 self.edit_captain(thread);
@@ -841,7 +841,7 @@ impl App {
         }
         response.context_menu(|ui| {
             menu_rows(ui);
-            ui.set_min_width(180.0);
+            ui.set_width(204.0);
             if menu_item(ui, icon::X, "Dismiss", "", p().text).clicked() {
                 self.core.update(|st| st.proposals.retain(|(p, c)| !(p == project && c.name == captain.name)));
                 ui.close();

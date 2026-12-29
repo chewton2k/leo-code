@@ -120,35 +120,24 @@ impl App {
         }
 
         let content = ctx.content_rect();
-        let max_width = (content.width() - 32.0).clamp(160.0, 340.0);
         let overlay = ctx.viewport_rect().width() < changes::OVERLAY_BELOW;
         let remote_on = self.remote_open() && !self.page_open();
-        let changes_overlay = !remote_on && !self.page_open() && !self.editor.expanded && overlay && self.show_changes;
-        let (right_panel, terminal_h) = {
+        let (panel, overview, terminal) = {
             let st = self.core.lock();
-            let right = if !remote_on && !self.page_open() && !self.editor.expanded && !overlay && self.show_changes {
-                st.settings.changes_width.unwrap_or(360.0)
-            } else if !self.page_open() && self.side.card {
-                details::CARD_WIDTH
-            } else {
-                0.0
-            };
-            let term = if !remote_on && !self.page_open() && self.show_terminal {
-                st.settings.terminal_height.unwrap_or(300.0)
-            } else {
-                0.0
-            };
-            (right, term)
+            let local = !remote_on && !self.page_open();
+            let panel = if local && !self.editor.expanded && !overlay && self.show_changes { st.settings.changes_width.unwrap_or(360.0) } else { 0.0 };
+            let overview = if panel == 0.0 && !self.page_open() && self.side.card { details::CARD_WIDTH } else { 0.0 };
+            let terminal = if local && self.show_terminal { st.settings.terminal_height.unwrap_or(300.0) } else { 0.0 };
+            (panel, overview, terminal)
         };
-        let composer_gap = if self.show_settings || self.page_open() || changes_overlay { 16.0 } else { 124.0 };
-        let bottom_offset = (composer_gap + terminal_h).min((content.height() - 120.0).max(16.0));
-        let right_offset = if content.width() - right_panel >= max_width + 32.0 { right_panel + 16.0 } else { 16.0 };
+        let composer = self.hot.get("composer").copied();
+        let (max_width, right_offset, bottom_offset) = place(content, composer, panel, overview, terminal);
         let mut clicked = None;
         let mut dismissed = None;
         egui::Area::new(egui::Id::new("toasts"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::RIGHT_BOTTOM, [-right_offset, -bottom_offset])
-            .constrain_to(content.shrink(12.0))
+            .constrain_to(content)
             .fade_in(false)
             .show(ctx, |ui| {
                 ui.set_max_width(max_width);
@@ -259,6 +248,22 @@ fn badge(ui: &mut Ui, provider: Option<Provider>, glyph: &str, color: egui::Colo
     ui.painter().circle_filled(corner, 3.5, color);
 }
 
+/// Width and offsets from the bottom right: the empty margin beside the composer when a toast fits there, else above it.
+fn place(content: egui::Rect, composer: Option<egui::Rect>, panel: f32, card: f32, terminal: f32) -> (f32, f32, f32) {
+    let widest = (content.width() - 32.0).clamp(160.0, 340.0);
+    let highest = (content.height() - 120.0).max(16.0);
+    let edge = panel + 16.0;
+    let Some(composer) = composer else {
+        return (widest, edge, (terminal + 16.0).min(highest));
+    };
+    let margin = content.right() - edge - composer.right() - 12.0;
+    if margin >= 240.0 {
+        return (widest.min(margin), edge, (content.bottom() - composer.bottom() + 12.0).clamp(16.0, highest));
+    }
+    let beside_card = if content.width() - card >= widest + 32.0 { card } else { 0.0 };
+    (widest, edge + beside_card, (content.bottom() - composer.top() + 8.0).clamp(16.0, highest))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,6 +318,7 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 780.0));
         let mut shown = Vec::new();
         for _ in 0..3 {
+            app.hot.insert("composer", egui::Rect::from_min_max(egui::pos2(200.0, 600.0), egui::pos2(1000.0, 780.0)));
             let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| app.draw_toasts(ui.ctx()));
             fn cards(shape: &egui::Shape, found: &mut Vec<egui::Rect>) {
                 match shape {
@@ -326,6 +332,18 @@ mod tests {
         }
         let card = shown[0];
         assert!(card.width() <= 340.0, "{card:?}");
-        assert!(card.right() > 1100.0 && card.bottom() < 780.0 - 100.0 && card.bottom() > 500.0, "{card:?}");
+        assert!(card.right() > 1100.0 && card.bottom() <= 600.0 && card.bottom() > 570.0, "{card:?}");
+    }
+
+    #[test]
+    fn a_toast_uses_the_margin_beside_the_composer_and_goes_above_it_without_one() {
+        let content = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1440.0, 900.0));
+        let composer = |right| Some(egui::Rect::from_min_max(egui::pos2(300.0, 700.0), egui::pos2(right, 900.0)));
+        let (width, right, bottom) = place(content, composer(1140.0), 0.0, 260.0, 0.0);
+        assert!(content.right() - right - width >= 1140.0, "covers the composer: {width} {right}");
+        assert_eq!(bottom, 16.0);
+        let (_, _, bottom) = place(content, composer(1300.0), 0.0, 0.0, 0.0);
+        assert_eq!(bottom, 208.0);
+        assert_eq!(place(content, None, 0.0, 0.0, 300.0).2, 316.0);
     }
 }

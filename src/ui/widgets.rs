@@ -435,12 +435,20 @@ pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: 
 }
 
 pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], tooltip: Option<&str>) -> bool {
+    segments(ui, value, options, &[], tooltip)
+}
+
+pub(super) fn icon_segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], names: &[&str]) -> bool {
+    segments(ui, value, options, names, None)
+}
+
+fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], names: &[&str], tooltip: Option<&str>) -> bool {
     if options.is_empty() {
         return false;
     }
-    let compact = tooltip.is_some();
+    let compact = tooltip.is_some() || !names.is_empty();
     let height = if compact { ui.spacing().interact_size.y } else { 32.0 };
-    let padding = if compact { 16.0 } else { 24.0 };
+    let padding = if !names.is_empty() { 20.0 } else if compact { 16.0 } else { 24.0 };
     let mut widths: Vec<f32> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), medium(13.0), p().muted).size().x + padding).collect();
     let mut total = widths.iter().sum::<f32>() + 6.0;
     let mut columns = options.len();
@@ -496,7 +504,11 @@ pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, option
         ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, line)), 8, p().link);
     }
     for (i, (v, label)) in options.iter().enumerate() {
-        hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled(), *v == *value, *label));
+        let name = names.get(i).copied();
+        hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled(), *v == *value, name.unwrap_or(label)));
+        if let Some(name) = name {
+            hits[i].clone().on_hover_text(name);
+        }
         let color = if *v == *value { p().page } else if hits[i].hovered() { p().text } else { p().muted };
         ui.painter().text(segs[i].center(), egui::Align2::CENTER_CENTER, *label, medium(13.0), color);
         if hits[i].has_focus() {

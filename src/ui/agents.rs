@@ -98,8 +98,20 @@ pub(crate) fn classify(t: &Thread) -> (AgentGroup, &'static str) {
 
 struct PendingApproval {
     item_id: String,
-    text: String,
+    command: String,
+    reason: Option<String>,
     is_question: bool,
+}
+
+/// Allow is offered only while this galley is not elided: the person approves what they can read.
+fn command_galley(ui: &Ui, command: &str, width: f32, rows: usize) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(command.to_string(), mono(12.0), p().muted, width.max(1.0));
+    job.wrap.max_rows = rows;
+    ui.fonts_mut(|fonts| fonts.layout_job(job))
+}
+
+fn readable(command: &str, galley: &egui::Galley) -> bool {
+    !command.trim().is_empty() && !galley.elided
 }
 
 struct AgentRow {
@@ -182,10 +194,14 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
         }
         let unread = t.unread || (group == AgentGroup::Finished && t.final_text.is_some() && t.turn > seen_turn.get(&t.id).copied().unwrap_or_default());
         let approval = (t.status == Status::WaitingApproval).then(|| {
-            t.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. })).map(|i| PendingApproval {
-                item_id: i.id.clone(),
-                text: i.text.chars().take(120).take_while(|&c| !matches!(c, '\n' | '\r')).collect(),
-                is_question: i.text == crate::state::QUESTION,
+            t.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. })).map(|i| {
+                let (reason, command) = super::thread::split_reason(&i.detail);
+                PendingApproval {
+                    item_id: i.id.clone(),
+                    command: command.to_string(),
+                    reason: reason.map(str::to_string),
+                    is_question: i.text == crate::state::QUESTION,
+                }
             })
         }).flatten();
         sections[group.index()].push(AgentRow {
@@ -245,8 +261,7 @@ impl App {
                 }
                 ui.label(RichText::new("Agents").font(medium(14.0)).color(p().text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let view_resp = segmented(ui, next_board, &[(false, "List"), (true, "Board")], Some("Switch between list and board views"));
-                    let _ = view_resp;
+                    icon_segmented(ui, next_board, &[(false, icon::LIST_BULLETS), (true, icon::KANBAN)], &["List", "Board"]);
                 });
             });
         };
@@ -348,8 +363,13 @@ impl App {
                             if !ui.is_rect_visible(rect) {
                                 continue;
                             }
+                            let command = agent.approval.as_ref().filter(|a| !a.is_question).map(|a| {
+                                let galley = command_galley(ui, &a.command, rect.width() - 104.0 - 24.0 - TITLE_INSET, 1);
+                                (readable(&a.command, &galley), galley)
+                            });
+                            let review = command.as_ref().is_some_and(|(whole, _)| !whole);
                             let right_reserve = match (&agent.approval, agent.running) {
-                                (Some(a), _) if a.is_question => 76.0,
+                                (Some(a), _) if a.is_question || review => 76.0,
                                 (Some(_), _) => 104.0,
                                 (None, true) => 38.0,
                                 _ => 0.0,
@@ -384,10 +404,13 @@ impl App {
                                 ui.add_space(2.0);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let age = short_age(now, agent.last_active);
-                                    if !age.is_empty() && agent.approval.is_none() {
-                                        ui.label(RichText::new(age).size(11.5).color(p().faint));
-                                    } else if agent.label != group.heading() && agent.approval.is_none() {
-                                        ui.label(RichText::new(agent.label).font(medium(12.0)).color(color));
+                                    if agent.approval.is_none() {
+                                        if !age.is_empty() {
+                                            ui.label(RichText::new(age).size(11.5).color(p().faint));
+                                        }
+                                        if agent.label != group.heading() {
+                                            ui.label(RichText::new(agent.label).font(medium(12.0)).color(color));
+                                        }
                                     }
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                         let title = RichText::new(&agent.title)
@@ -397,24 +420,27 @@ impl App {
                                     });
                                 });
                             });
-                            let sub = agent.approval.as_ref().map(|a| a.text.as_str()).filter(|s| !s.is_empty());
-                            let mut line = egui::text::LayoutJob::default();
-                            if let Some(prompt) = sub {
-                                line.append(prompt, TITLE_INSET, egui::TextFormat::simple(small.clone(), p().muted));
+                            if let Some((_, galley)) = &command {
+                                content.horizontal(|ui| {
+                                    ui.add_space(TITLE_INSET);
+                                    ui.add(egui::Label::new(galley.clone()));
+                                });
                             } else {
+                                let mut line = egui::text::LayoutJob::default();
                                 line.append(&agent.detail, TITLE_INSET, egui::TextFormat::simple(small.clone(), p().faint));
                                 if !agent.activity.is_empty() {
                                     line.append(&format!(" · {}", agent.activity), 0.0, egui::TextFormat::simple(small.clone(), p().muted));
                                 }
+                                content.add(egui::Label::new(line).truncate());
                             }
-                            content.add(egui::Label::new(line).truncate());
                             if right_reserve > 0.0 {
                                 let act_rect = rect.with_min_x(open_rect.right()).shrink2(egui::vec2(8.0, 0.0));
                                 let mut act_ui = ui.new_child(egui::UiBuilder::new().id_salt(("agent-act", &agent.id)).max_rect(act_rect).layout(Layout::right_to_left(Align::Center)));
                                 act_ui.spacing_mut().item_spacing.x = 6.0;
                                 if let Some(approval) = &agent.approval {
-                                    if approval.is_question {
-                                        if act_ui.add(egui::Button::new(RichText::new("Answer").size(12.0).color(p().text)).fill(p().tint).corner_radius(CornerRadius::same(7)).min_size(egui::vec2(0.0, 26.0))).clicked() {
+                                    if approval.is_question || review {
+                                        let word = if review { "Review" } else { "Answer" };
+                                        if act_ui.add(egui::Button::new(RichText::new(word).size(12.0).color(p().text)).fill(p().tint).corner_radius(CornerRadius::same(7)).min_size(egui::vec2(0.0, 26.0))).clicked() {
                                             pending_action = Some(AgentAction::Open(agent.project.clone(), agent.id.clone()));
                                         }
                                     } else {
@@ -424,6 +450,10 @@ impl App {
                                             pending_action = Some(AgentAction::Deny(agent.id.clone(), approval.item_id.clone()));
                                         }
                                         let allow = act_ui.add(primary_button("Allow").min_size(egui::vec2(0.0, 26.0)));
+                                        let allow = match &approval.reason {
+                                            Some(reason) => allow.on_hover_text(reason),
+                                            None => allow,
+                                        };
                                         if allow.clicked() {
                                             pending_action = Some(AgentAction::Allow(agent.id.clone(), approval.item_id.clone()));
                                         }
@@ -480,6 +510,11 @@ impl App {
                                     .show(ui, |ui| {
                                         ui.set_width(col_w - 22.0);
                                         ui.spacing_mut().item_spacing.y = 6.0;
+                                        let command = agent.approval.as_ref().filter(|a| !a.is_question).map(|a| {
+                                            let galley = command_galley(ui, &a.command, col_w - 22.0, 4);
+                                            (readable(&a.command, &galley), galley)
+                                        });
+                                        let review = command.as_ref().is_some_and(|(whole, _)| !whole);
                                         let open_resp = ui.vertical(|ui| {
                                             ui.spacing_mut().item_spacing.y = 4.0;
                                             ui.horizontal(|ui| {
@@ -493,29 +528,34 @@ impl App {
                                             });
                                             let title_color = if group.muted_title() && !agent.unread { p().muted } else { p().text };
                                             ui.add(egui::Label::new(RichText::new(&agent.title).font(medium(13.0)).color(title_color)).truncate());
-                                            let sub = if let Some(a) = &agent.approval {
-                                                if a.text.is_empty() { agent.project_name.as_str() } else { a.text.as_str() }
-                                            } else if !agent.activity.is_empty() {
-                                                agent.activity.as_str()
-                                            } else {
-                                                agent.project_name.as_str()
-                                            };
-                                            ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(p().faint)).truncate());
+                                            if command.is_none() {
+                                                let sub = if agent.activity.is_empty() { &agent.project_name } else { &agent.activity };
+                                                ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(p().faint)).truncate());
+                                            }
                                         }).response;
                                         let click = ui.interact(open_resp.rect, ui.id().with(("board-open", &agent.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                                         self.hot.entry("agent-first").or_insert(click.rect);
                                         if click.clicked() {
                                             pending_action = Some(AgentAction::Open(agent.project.clone(), agent.id.clone()));
                                         }
+                                        if let Some((_, galley)) = command {
+                                            ui.add(egui::Label::new(galley));
+                                        }
                                         if let Some(approval) = &agent.approval {
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                                if approval.is_question {
-                                                    if ui.add(egui::Button::new(RichText::new("Answer").size(12.0).color(p().text)).fill(p().tint).corner_radius(CornerRadius::same(7)).min_size(egui::vec2(0.0, 26.0))).clicked() {
+                                                if approval.is_question || review {
+                                                    let word = if review { "Review" } else { "Answer" };
+                                                    if ui.add(egui::Button::new(RichText::new(word).size(12.0).color(p().text)).fill(p().tint).corner_radius(CornerRadius::same(7)).min_size(egui::vec2(0.0, 26.0))).clicked() {
                                                         pending_action = Some(AgentAction::Open(agent.project.clone(), agent.id.clone()));
                                                     }
                                                 } else {
-                                                    if ui.add(primary_button("Allow").min_size(egui::vec2(0.0, 26.0))).clicked() {
+                                                    let allow = ui.add(primary_button("Allow").min_size(egui::vec2(0.0, 26.0)));
+                                                    let allow = match &approval.reason {
+                                                        Some(reason) => allow.on_hover_text(reason),
+                                                        None => allow,
+                                                    };
+                                                    if allow.clicked() {
                                                         pending_action = Some(AgentAction::Allow(agent.id.clone(), approval.item_id.clone()));
                                                     }
                                                     if ui.add(egui::Button::new(RichText::new("Deny").size(12.0).color(p().text)).fill(p().tint).corner_radius(CornerRadius::same(7)).min_size(egui::vec2(0.0, 26.0))).clicked() {
@@ -653,5 +693,20 @@ mod tests {
             }, |ui| app.agents_page(ui));
             assert_eq!(app.core.lock().settings.agents_board, board);
         }
+    }
+
+    #[test]
+    fn allow_is_offered_only_when_the_whole_command_is_on_screen() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let whole = |command: &str, rows| readable(command, &command_galley(ui, command, 400.0, rows));
+            assert!(whole("cargo test --locked", 1));
+            assert!(!whole("echo ok\nrm -rf build", 1));
+            assert!(whole("echo ok\nrm -rf build", 4));
+            assert!(!whole(&"git status && ".repeat(40), 1));
+            assert!(!whole(&"git status && ".repeat(40), 4));
+            assert!(!whole("", 1));
+        });
     }
 }

@@ -70,6 +70,13 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, ver
     }
     if outcome.is_none() {
         let working = matches!(phase, Phase::Working(..));
+        let shown = id.with("shown");
+        let frame = ctx.cumulative_frame_nr();
+        let was_open = ctx.data(|data| data.get_temp::<u64>(shown)).is_some_and(|last| last + 1 == frame);
+        ctx.data_mut(|data| data.insert_temp(shown, frame));
+        if !was_open && let Some(focused) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(focused));
+        }
         let modal = dialog(ctx, id).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 64.0).clamp(220.0, 380.0));
             ui.spacing_mut().item_spacing.y = 10.0;
@@ -87,12 +94,16 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, ver
             if working {
                 return (false, false);
             }
-            let enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+            let asking = matches!(phase, Phase::Ask);
+            let enter = asking && was_open && ctx.memory(|m| m.focused()).is_none() && ctx.input_mut(|i| {
+                let fresh = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, .. }));
+                fresh && i.consume_key(egui::Modifiers::NONE, Key::Enter)
+            });
             ui.add_space(6.0);
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let label = if matches!(phase, Phase::Refused(_)) { "Delete anyway" } else { verb };
-                let go = dialog_button(ui, label, "↵", true).clicked() || enter;
+                let (label, key) = if asking { (verb, "↵") } else { ("Delete anyway", "") };
+                let go = dialog_button(ui, label, key, true).clicked() || enter;
                 let cancel = dialog_button(ui, "Cancel", "esc", false).clicked();
                 (cancel, go)
             })
@@ -701,7 +712,7 @@ impl App {
             };
             egui::Popup::menu(more).open_memory(open).show(|ui| {
                 menu_rows(ui);
-                ui.set_min_width(204.0);
+                ui.set_width(204.0);
                 ui.spacing_mut().item_spacing.y = 1.0;
                 if menu_item(ui, icon::PENCIL_SIMPLE, "Rename", "", p().text).clicked() {
                     rename = true;
@@ -974,7 +985,7 @@ impl App {
             resp.double_clicked() && resp.interact_pointer_pos().is_some_and(|pos| title_rect.is_some_and(|rect| rect.contains(pos)));
         resp.context_menu(|ui| {
             menu_rows(ui);
-            ui.set_min_width(204.0);
+            ui.set_width(204.0);
             ui.spacing_mut().item_spacing.y = 1.0;
             if menu_item(ui, icon::PENCIL_SIMPLE, "Rename", "", p().text).clicked() {
                 rename = true;
@@ -1208,4 +1219,39 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn enter_confirms_a_delete_only_after_the_dialog_is_up_and_never_forces_it() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let log = ran.clone();
+        let run: Run = Arc::new(move |anyway| {
+            log.lock().unwrap().push(anyway);
+            Err("2 uncommitted changes".into())
+        });
+        let enter = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let frame = |events: Vec<egui::Event>| {
+            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                guarded_modal(ui.ctx(), egui::Id::new("confirm"), "Delete?", "Body", "Delete", run.clone());
+            });
+        };
+        frame(vec![enter(true)]);
+        frame(vec![enter(true)]);
+        assert!(ran.lock().unwrap().is_empty(), "the Enter that opened it, or its repeat, confirmed");
+        frame(vec![enter(false)]);
+        frame(vec![enter(true)]);
+        for _ in 0..200 {
+            if !ran.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        frame(vec![enter(false)]);
+        frame(vec![]);
+        frame(vec![enter(true)]);
+        frame(vec![]);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(*ran.lock().unwrap(), [false], "Enter must not delete unsaved work");
+    }
 }
