@@ -280,14 +280,8 @@ impl App {
         }
         if sections.iter().all(Vec::is_empty) {
             Frame::new().inner_margin(Margin::symmetric(24, 8)).show(ui, |ui| {
-                ui.add_space((ui.available_height() * 0.28).max(32.0));
-                ui.vertical_centered(|ui| {
-                    blot(ui, 36.0, p().muted);
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("No agents yet").font(medium(18.0)).color(p().text));
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("Start a thread to see its activity here.").color(p().muted));
-                });
+                ui.add_space((ui.available_height() * 0.24).max(24.0));
+                empty_state(ui, icon::ROBOT, "No agents yet", "Start a thread to see its activity here.", None);
             });
             return;
         }

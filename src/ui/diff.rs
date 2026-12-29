@@ -357,10 +357,8 @@ impl Notes {
                 ui.set_width(width - 40.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let delete = ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false).min_size(vec2(24.0, 24.0)));
                         let remove_label = if c.by.is_some() { "Drop this comment" } else { "Remove comment" };
-                        delete.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, remove_label));
-                        if delete.on_hover_text(remove_label).clicked() {
+                        if close_button(ui, remove_label, true, 24.0).clicked() {
                             remove = Some(i);
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {

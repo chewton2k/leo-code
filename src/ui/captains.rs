@@ -273,11 +273,7 @@ impl App {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     ui.label(RichText::new(name).size(13.0).color(chip_color));
-                                    ui.spacing_mut().button_padding = egui::vec2(3.0, 3.0);
-                                    let x = ui.add(egui::Button::new(ico(icon::X).size(12.0).color(p().muted))
-                                        .frame_when_inactive(false).min_size(egui::Vec2::splat(22.0)));
-                                    x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Remove {name}")));
-                                    if x.on_hover_text(format!("Remove {name}")).clicked() {
+                                    if close_button(ui, &format!("Remove {name}"), true, 22.0).clicked() {
                                         remove_idx = Some(i);
                                     }
                                 });
@@ -668,26 +664,35 @@ impl App {
                                             ui.label(RichText::new("Skills").font(medium(12.5)).color(p().muted));
                                             self.skills_field(ui, &mut form);
                                         });
-                                        egui::CollapsingHeader::new(RichText::new("Notes and permissions").size(12.5).color(p().muted))
-                                            .id_salt("captain-more-options")
-                                            .default_open(false)
-                                            .show(ui, |ui| {
-                                                ui.spacing_mut().item_spacing.y = 8.0;
-                                                ui.label(RichText::new("Standing notes, one per line").font(medium(12.5)).color(p().muted));
-                                                ui.add(
-                                                    text_field(egui::TextEdit::multiline(&mut form.notes))
-                                                        .desired_rows(3)
-                                                        .desired_width(f32::INFINITY)
-                                                        .hint_text("Run only the tests for the files you changed."),
-                                                );
-                                                ui.label(RichText::new("Without asking you").font(medium(12.5)).color(p().muted));
-                                                for (label, on) in [
-                                                    ("Push and open or merge pull requests", &mut form.captain.push),
-                                                    ("Switch provider at a usage limit", &mut form.captain.switch),
-                                                    ("Resume by itself when a limit resets", &mut form.captain.resume),
-                                                ] {
-                                                    switch_row(ui, label, "", on);
-                                                }
+                                        let more_id = ui.id().with("captain-more-options");
+                                        let more_open = ui.ctx().data(|d| d.get_temp::<bool>(more_id)).unwrap_or(false);
+                                        let more_t = disclosure_openness(ui.ctx(), more_id, more_open);
+                                        let more_resp = row_of(ui, 28.0, "Notes and permissions", false, 0.0, |ui| {
+                                            let (caret_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+                                            disclosure_caret(ui, caret_rect, more_t, p().faint, 12.0);
+                                            ui.label(RichText::new("Notes and permissions").size(12.5).color(p().muted));
+                                        });
+                                        let next_more = if more_resp.clicked() { !more_open } else { more_open };
+                                        if next_more != more_open {
+                                            ui.ctx().data_mut(|d| d.insert_temp(more_id, next_more));
+                                        }
+                                        disclosure_body(ui, more_id, next_more, |ui| {
+                                            ui.spacing_mut().item_spacing.y = 8.0;
+                                            ui.label(RichText::new("Standing notes, one per line").font(medium(12.5)).color(p().muted));
+                                            ui.add(
+                                                text_field(egui::TextEdit::multiline(&mut form.notes))
+                                                    .desired_rows(3)
+                                                    .desired_width(f32::INFINITY)
+                                                    .hint_text("Run only the tests for the files you changed."),
+                                            );
+                                            ui.label(RichText::new("Without asking you").font(medium(12.5)).color(p().muted));
+                                            for (label, on) in [
+                                                ("Push and open or merge pull requests", &mut form.captain.push),
+                                                ("Switch provider at a usage limit", &mut form.captain.switch),
+                                                ("Resume by itself when a limit resets", &mut form.captain.resume),
+                                            ] {
+                                                switch_row(ui, label, "", on);
+                                            }
                                             });
                                         if cannot_lead {
                                             ui.label(RichText::new("A captain needs a Claude or Codex model.").size(12.5).color(p().warn));

@@ -1898,7 +1898,7 @@ impl App {
                     ui.label(RichText::new(format!("{failed} failed")).color(p().bad));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if toggle_button(ui, icon::X, "Dismiss", "", false).clicked() {
+                    if close_button(ui, "Dismiss", false, 24.0).clicked() {
                         ui.data_mut(|d| d.insert_temp(dismissed, t.turn));
                     }
                     if ui.add(primary_button("Continue")).clicked() {
@@ -1916,18 +1916,21 @@ impl App {
         let current = plan.iter().find(|s| s.status == StepStatus::Active).or_else(|| plan.iter().find(|s| s.status != StepStatus::Done));
         let line = format!("Plan {done}/{total}{}", current.map(|s| format!(" · {}", s.text)).unwrap_or_default());
         let key = format!("plan:{}", t.id);
+        let disc_id = ui.id().with(&key);
         let open = self.expanded.contains(&key);
+        let openness = disclosure_openness(ui.ctx(), disc_id, open);
         let mut clicked = false;
         card(p().tint).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let row = ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(ico(if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }).color(p().muted));
+                let (caret_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+                disclosure_caret(ui, caret_rect, openness, p().muted, 12.0);
                 ui.add(egui::Label::new(RichText::new(line).color(p().muted)).truncate());
             });
             // The row is the top click target, so its labels never take the click.
             clicked = row.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
-            if open {
+            disclosure_body(ui, disc_id, open, |ui| {
                 egui::ScrollArea::vertical().id_salt(("plan", &t.id)).max_height(160.0).min_scrolled_height(0.0).show(ui, |ui| {
                     for step in plan {
                         let (glyph, color) = match step.status {
@@ -1942,7 +1945,7 @@ impl App {
                         });
                     }
                 });
-            }
+            });
         });
         self.toggle_expanded(&key, clicked);
     }
@@ -1989,11 +1992,26 @@ impl App {
     }
 
     fn queued_messages(&mut self, ui: &mut Ui, t: &Thread, height: f32) {
+        let leave_scope = ui.id().with(("queued-leaving", &t.id));
+        let draw_ghost = |ui: &mut Ui, text: &String| {
+            ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                let width = (ui.available_width() - 24.0).min(460.0);
+                let bubble = Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                    ui.set_max_width(width);
+                    let mut job = egui::text::LayoutJob::simple(crate::github::shown(text).chars().take(600).collect(), writing(14.0), p().muted, width);
+                    job.wrap.max_rows = 3;
+                    ui.add(egui::Label::new(job).halign(Align::LEFT));
+                });
+                dashed_outline(ui, bubble.response.rect);
+            });
+        };
         egui::ScrollArea::vertical().id_salt(("queued", &t.id)).max_height(height).min_scrolled_height(0.0).show(ui, |ui| {
             for (index, text) in t.queue.iter().enumerate() {
-                ui.push_id((t.turn, index), |ui| {
+                draw_leaving::<String>(ui, leave_scope, index, draw_ghost);
+                let row_resp = ui.push_id((t.turn, index), |ui| {
                     let images = t.queue_images.get(index).map_or(&[][..], Vec::as_slice);
                     let blocked = self.core.queued_send_blocked(t, text, images);
+                    let mut removed = false;
                     ui.with_layout(Layout::top_down(Align::Max), |ui| {
                         let width = (ui.available_width() - 24.0).min(460.0);
                         let bubble = Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -2020,8 +2038,8 @@ impl App {
                                 response.clicked()
                             };
                             let glyph = |g: &str| egui::Button::new(ico(g).color(p().muted));
-                            if button(ui, glyph(icon::X), "Remove from the queue", None) {
-                                self.core.unqueue(&t.id, index, text, images);
+                            if close_button(ui, "Remove from the queue", true, 24.0).clicked() {
+                                removed = true;
                             }
                             if button(ui, glyph(icon::PENCIL_SIMPLE), "Edit in the composer", None)
                                 && let Some((text, images)) = self.core.unqueue(&t.id, index, text, images)
@@ -2044,8 +2062,15 @@ impl App {
                             }
                         });
                     });
+                    removed
                 });
+                if row_resp.inner {
+                    let images = t.queue_images.get(index).map_or(&[][..], Vec::as_slice);
+                    mark_leaving(ui.ctx(), leave_scope, index, text.clone(), row_resp.response.rect.height());
+                    self.core.unqueue(&t.id, index, text, images);
+                }
             }
+            draw_leaving_after::<String>(ui, leave_scope, t.queue.len(), draw_ghost);
         });
     }
 

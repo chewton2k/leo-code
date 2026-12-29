@@ -228,7 +228,7 @@ impl App {
                     ui.allocate_space(egui::vec2(ui.available_width(), shown.height));
                 }
                 Some(ImagePreview::Loading(_)) => {
-                    ui.add_sized([ui.available_width(), shown.height], egui::Spinner::new().size(20.0));
+                    skeleton_bar(ui, ui.id().with(("media-loading", path)), ui.available_width(), shown.height.max(40.0));
                 }
                 Some(ImagePreview::Ready(Some(texture))) => {
                     let image = egui::Image::from_texture(egui::load::SizedTexture::from_handle(texture))

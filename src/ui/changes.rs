@@ -1037,9 +1037,7 @@ impl App {
                                 if r_name.clicked() {
                                     switch_to = Some(path.clone());
                                 }
-                                let r_x = ui.add(egui::Button::new(ico(icon::X).size(11.0).color(if active { p().muted } else { p().faint })).frame(false))
-                                    .on_hover_text("Close tab");
-                                if r_x.clicked() {
+                                if close_button(ui, "Close tab", false, 18.0).clicked() {
                                     close_tab = Some(path.clone());
                                 }
                             });
@@ -1090,14 +1088,22 @@ impl App {
         egui::ScrollArea::vertical().id_salt("code-explorer-tree").min_scrolled_height(0.0).auto_shrink(false).content_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if rows.is_empty() {
-                let msg = if self.editor.root.is_none() {
-                    "Open a project to browse files"
-                } else if self.editor.files_job.is_some() {
-                    "Indexing files…"
+                if self.editor.files_job.is_some() {
+                    Frame::new().inner_margin(16).show(ui, |ui| {
+                        skeleton_lines(ui, ui.id().with("editor-files-loading"), &[0.75, 0.55, 0.65, 0.45]);
+                    });
                 } else {
-                    "No matching files"
-                };
-                Frame::new().inner_margin(16).show(ui, |ui| ui.label(RichText::new(msg).color(p().faint)));
+                    let msg = if self.editor.root.is_none() {
+                        "Open a project to browse files"
+                    } else if self.editor.filter.is_empty() {
+                        "No files found"
+                    } else {
+                        "No matching files"
+                    };
+                    Frame::new().inner_margin(12).show(ui, |ui| {
+                        empty_state(ui, icon::FOLDER_OPEN, msg, "", None);
+                    });
+                }
             }
             let mut recorded_first_file = false;
             for &(depth, is_dir, ref full, ref name) in rows.iter() {
@@ -1272,7 +1278,9 @@ impl App {
             });
         }
         if loading {
-            Frame::new().inner_margin(16).show(ui, |ui| ui.label(RichText::new("Loading file…").color(p().muted)));
+            Frame::new().inner_margin(16).show(ui, |ui| {
+                skeleton_lines(ui, ui.id().with("editor-file-loading"), &[0.80, 0.62, 0.72, 0.48, 0.68]);
+            });
         } else if !self.editor.load_error {
             self.editor.count_lines();
             self.editor.ensure_matches();
@@ -2205,28 +2213,17 @@ impl App {
 
     fn review_error(&mut self, ui: &mut Ui, store: egui::Id) {
         let Some((_, error)) = self.review.error.clone().filter(|(owner, _)| *owner == store) else { return };
-        Frame::new()
-            .fill(p().bad.gamma_multiply(0.12))
-            .stroke(Stroke::new(1.0, p().bad.gamma_multiply(0.45)))
-            .corner_radius(10)
-            .outer_margin(Margin::symmetric(12, 4))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical().id_salt("review-error").max_height(72.0).min_scrolled_height(0.0).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(error).size(12.5).color(p().text)).selectable(true).wrap());
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Refresh diff").clicked() {
-                        self.review.error = None;
-                        self.refresh_changes(ui.ctx());
-                    }
-                    if ui.button("Dismiss").clicked() {
-                        self.review.error = None;
-                    }
-                });
+        Frame::new().outer_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
+            error_state_with(ui, "Review failed", &error, |ui| {
+                if icon_pill_button(ui, icon::ARROWS_CLOCKWISE, "Refresh diff", "Refresh diff").clicked() {
+                    self.review.error = None;
+                    self.refresh_changes(ui.ctx());
+                }
+                if ui.add(secondary_button("Dismiss")).clicked() {
+                    self.review.error = None;
+                }
             });
+        });
     }
 
     fn changes_list(
@@ -2244,7 +2241,9 @@ impl App {
         }
         for (name, files, side) in [("Staged", &view.staged, true), ("Unstaged", &view.files, false)] {
             let key = if side { "\0staged" } else { "\0unstaged" };
+            let disc_id = store.with(("folder-disc", key));
             let open = !folded(ui, store, key);
+            let openness = disclosure_openness(ui.ctx(), disc_id, open);
             if !side {
                 ui.add_space(12.0);
             }
@@ -2253,17 +2252,21 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(tag(&files.len().to_string()));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(ico(if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }).color(p().faint));
+                        let (caret_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+                        disclosure_caret(ui, caret_rect, openness, p().faint, 12.0);
                         ui.label(RichText::new(name).font(medium(11.5)).color(p().faint));
                     });
                 });
             });
-            if resp.clicked() {
+            let next_open = if resp.clicked() {
                 ui.data_mut(|d| d.insert_temp(store.with(("folder", key)), open));
-            }
-            if open {
+                !open
+            } else {
+                open
+            };
+            disclosure_body(ui, disc_id, next_open, |ui| {
                 self.file_rows(ui, files, side, store, selected, open_editor, asked);
-            }
+            });
         }
     }
 
@@ -2574,9 +2577,7 @@ impl App {
 
     fn draft_failure(&mut self, ui: &mut Ui, owner: egui::Id) -> bool {
         let Some((_, why)) = self.draft_error.clone().filter(|(of, _)| *of == owner) else { return false };
-        let mut again = false;
-        error_card(ui, &why, |ui| again = ui.button("Try again").clicked());
-        again
+        error_state(ui, "Could not write a draft", &why, Some("Try again"))
     }
 
     fn pr_form(&mut self, ui: &mut Ui, owner: egui::Id) {

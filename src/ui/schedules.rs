@@ -302,28 +302,48 @@ fn option(ui: &mut Ui, on: bool, label: &str) -> bool {
 }
 
 fn segments(ui: &mut Ui, role: egui::WidgetType, cells: &[(&str, &str, bool)]) -> Option<usize> {
-    let (track, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::hover());
+    let (track, track_resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::hover());
     ui.painter().rect_filled(track, 10, p().tint);
     let inner = track.shrink(3.0);
-    let width = inner.width() / cells.len() as f32;
+    let width = inner.width() / cells.len().max(1) as f32;
     let mut clicked = None;
+    let sel = cells.iter().position(|(_, _, on)| *on);
+    if let Some(sel) = sel {
+        let target_x = inner.left() + width * sel as f32 + 1.5;
+        let target_w = (width - 3.0).max(4.0);
+        let (mut px, mut pw) = (target_x, target_w);
+        if ui.style().animation_time > 0.0 {
+            let now = ui.input(|i| i.time);
+            let key = track_resp.id.with("seg-pill");
+            let state: (usize, f32, f32, f32, f32, f64) = ui.ctx().data_mut(|d| {
+                let entry = d.get_temp_mut_or_insert_with(key, || (sel, target_x, target_w, target_x, target_w, now - f64::from(MOTION_SEGMENT)));
+                if entry.0 != sel {
+                    let progress = egui::emath::easing::cubic_out(((now - entry.5) as f32 / MOTION_SEGMENT).clamp(0.0, 1.0));
+                    let cur_x = egui::lerp(entry.1..=entry.3, progress);
+                    let cur_w = egui::lerp(entry.2..=entry.4, progress);
+                    *entry = (sel, cur_x, cur_w, target_x, target_w, now);
+                } else if (entry.3 - target_x).abs() > 1.0 || (entry.4 - target_w).abs() > 1.0 {
+                    *entry = (sel, target_x, target_w, target_x, target_w, now - f64::from(MOTION_SEGMENT));
+                }
+                *entry
+            });
+            let elapsed = (now - state.5) as f32;
+            if elapsed < MOTION_SEGMENT {
+                let eased = egui::emath::easing::cubic_out((elapsed / MOTION_SEGMENT).clamp(0.0, 1.0));
+                px = egui::lerp(state.1..=state.3, eased);
+                pw = egui::lerp(state.2..=state.4, eased);
+                ui.ctx().request_repaint();
+            }
+        }
+        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, inner.top()), egui::vec2(pw, inner.height())), 7, p().link);
+    }
     for (at, (label, name, on)) in cells.iter().enumerate() {
         let rect = egui::Rect::from_min_size(inner.min + egui::vec2(width * at as f32, 0.0), egui::vec2(width, inner.height()));
         let hit = ui.interact(rect, ui.id().with((cells[0].1, at)), Sense::click());
         hit.widget_info(|| egui::WidgetInfo::selected(role, hit.enabled(), *on, *name));
-        let on_t = if ui.style().animation_time == 0.0 {
-            f32::from(u8::from(*on))
-        } else {
-            ui.ctx().animate_bool_responsive(hit.id.with("on"), *on)
-        };
-        let hov_t = if ui.style().animation_time == 0.0 {
-            f32::from(u8::from(hit.hovered()))
-        } else {
-            ui.ctx().animate_bool_responsive(hit.id.with("hov"), hit.hovered())
-        };
-        if on_t > 0.0 {
-            ui.painter().rect_filled(rect.shrink2(egui::vec2(1.5, 0.0)), 7, p().link.gamma_multiply(on_t));
-        } else if hov_t > 0.0 {
+        let on_t = motion_linear(ui.ctx(), hit.id.with("on"), *on, MOTION_SEGMENT);
+        let hov_t = motion_linear(ui.ctx(), hit.id.with("hov"), hit.hovered(), MOTION_HOVER);
+        if !*on && hov_t > 0.0 {
             ui.painter().rect_filled(rect.shrink2(egui::vec2(1.5, 0.0)), 7, p().pill().gamma_multiply(hov_t));
         }
         let color = p().muted.lerp_to_gamma(p().text, hov_t).lerp_to_gamma(p().page, on_t);
@@ -517,19 +537,20 @@ impl App {
                 }
             });
         });
-        outline(Margin::ZERO).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 0.0;
-            if cards.is_empty() {
-                self.schedules_empty(ui, any_project);
-            }
-            for (at, found) in cards.iter().enumerate() {
-                if at > 0 {
-                    ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p().line));
+        if cards.is_empty() {
+            self.schedules_empty(ui, any_project);
+        } else {
+            outline(Margin::ZERO).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (at, found) in cards.iter().enumerate() {
+                    if at > 0 {
+                        ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p().line));
+                    }
+                    self.schedule_card(ui, found);
                 }
-                self.schedule_card(ui, found);
-            }
-        });
+            });
+        }
         ui.add_space(20.0);
         ui.label(RichText::new("Start from an example").font(medium(14.0)).color(p().text));
         ui.add_enabled_ui(any_project, |ui| card_row(ui, "templates", |ui, at| self.template_card(ui, at)));
@@ -562,17 +583,18 @@ impl App {
     }
 
     fn schedules_empty(&mut self, ui: &mut Ui, any_project: bool) {
-        Frame::new().inner_margin(Margin::same(16)).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            ui.label(RichText::new("No scheduled tasks").font(medium(14.0)).color(p().text));
-            ui.add(Label::new(RichText::new("Run a prompt on a schedule while Leo Code is open.").color(p().muted)).wrap());
-            if !any_project {
-                ui.add_space(4.0);
-                if action(ui, icon::FOLDER_SIMPLE, "Open a project first").clicked() {
-                    self.open_project();
-                }
+        let action_btn = if any_project {
+            Some((icon::PLUS, "New task"))
+        } else {
+            Some((icon::FOLDER_SIMPLE, "Open a project first"))
+        };
+        if empty_state(ui, icon::CLOCK, "No scheduled tasks", "Run a prompt on a schedule while Leo Code is open.", action_btn) {
+            if any_project {
+                self.new_schedule(None);
+            } else {
+                self.open_project();
             }
-        });
+        }
     }
 
     fn template_card(&mut self, ui: &mut Ui, at: usize) {
@@ -942,8 +964,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(RichText::new("Base branch").font(medium(13.0)).color(p().text));
                 if lists.branches.is_none() {
-                    loading_spinner(ui, 12.0);
-                    ui.label(RichText::new("Loading branches…").size(12.0).color(p().faint));
+                    skeleton_bar(ui, ui.id().with("schedule-branches-loading"), 96.0, 9.0);
                 }
             });
             ui.add_space(6.0);

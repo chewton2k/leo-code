@@ -30,6 +30,7 @@ pub(super) struct Toast {
     text: String,
     action: Option<(String, ToastAction)>,
     born: Instant,
+    leaving: Option<Instant>,
 }
 
 pub(super) enum ToastAction {
@@ -46,7 +47,40 @@ impl Toast {
         if self.tone == Tone::Bad {
             return None;
         }
-        Some(self.born + Duration::from_millis(if self.action.is_some() { 10_000 } else { 3_500 }))
+        Some(self.born + Duration::from_millis(if self.action.is_some() { 10_000 } else { 4_000 }))
+    }
+
+    fn done(&self, now: Instant, animate: bool) -> bool {
+        let out = if animate { Duration::from_millis(MOTION_TOAST_OUT) } else { Duration::ZERO };
+        let leave_at = self.leaving.or_else(|| self.expires());
+        leave_at.is_some_and(|at| now >= at + out)
+    }
+
+    fn alpha(&self, ctx: &egui::Context, now: Instant) -> (f32, i8) {
+        let animate = ctx.global_style().animation_time > 0.0;
+        if !animate {
+            let expired = self.leaving.or_else(|| self.expires()).is_some_and(|at| now >= at);
+            return (if expired { 0.0 } else { 1.0 }, 0);
+        }
+        let enter = reveal(ctx, self.born, MOTION_TOAST_IN);
+        let leave_at = self.leaving.or_else(|| self.expires());
+        let exit = match leave_at {
+            Some(at) if now >= at => {
+                let t = ((now - at).as_secs_f32() / (MOTION_TOAST_OUT as f32 / 1000.0)).clamp(0.0, 1.0);
+                if t < 1.0 {
+                    ctx.request_repaint();
+                }
+                1.0 - egui::emath::easing::cubic_out(t)
+            }
+            Some(at) => {
+                ctx.request_repaint_after(at - now);
+                1.0
+            }
+            None => 1.0,
+        };
+        let opacity = (enter * exit).clamp(0.0, 1.0);
+        let lift_y = ((1.0 - enter) * 14.0).round() as i8;
+        (opacity, lift_y)
     }
 }
 
@@ -56,14 +90,14 @@ impl App {
     }
 
     pub(super) fn toast_as(&mut self, tone: Tone, text: impl Into<String>) {
-        self.push_toast(Toast { tone, provider: None, text: text.into(), action: None, born: Instant::now() });
+        self.push_toast(Toast { tone, provider: None, text: text.into(), action: None, born: Instant::now(), leaving: None });
     }
 
     pub(super) fn toast_usage(&mut self, text: String) {
         let lower = text.to_lowercase();
         let provider = Provider::ALL.into_iter().find(|p| lower.starts_with(p.name()));
         let tone = if text.contains(" 0% left") { Tone::Bad } else { Tone::Warn };
-        self.push_toast(Toast { tone, provider, text, action: None, born: Instant::now() });
+        self.push_toast(Toast { tone, provider, text, action: None, born: Instant::now(), leaving: None });
     }
 
     pub(super) fn show_settled_pulls(&mut self) {
@@ -84,7 +118,7 @@ impl App {
     }
 
     pub(super) fn toast_with_action(&mut self, text: impl Into<String>, label: impl Into<String>, action: ToastAction) -> &mut Toast {
-        self.push_toast(Toast { tone: Tone::Info, provider: None, text: text.into(), action: Some((label.into(), action)), born: Instant::now() })
+        self.push_toast(Toast { tone: Tone::Info, provider: None, text: text.into(), action: Some((label.into(), action)), born: Instant::now(), leaving: None })
     }
 
     fn push_toast(&mut self, toast: Toast) -> &mut Toast {
@@ -103,10 +137,11 @@ impl App {
 
     pub(super) fn draw_toasts(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
+        let animate = ctx.global_style().animation_time > 0.0;
         let side = self.side_chat_on_screen();
         let mut toasts = std::mem::take(&mut self.toasts);
         toasts.retain(|toast| {
-            toast.expires().is_none_or(|at| at > now)
+            !toast.done(now, animate)
                 && !matches!(&toast.action, Some((_, ToastAction::OpenThread(id))) if self.on_screen(id, side.as_deref()))
                 && !matches!(
                     &toast.action,
@@ -143,11 +178,7 @@ impl App {
                 ui.set_max_width(max_width);
                 ui.spacing_mut().item_spacing.y = 8.0;
                 for (index, toast) in self.toasts.iter().enumerate() {
-                    let progress = reveal(ctx, toast.born, 180);
-                    if let Some(expires) = toast.expires() {
-                        ctx.request_repaint_after(expires - now);
-                    }
-                    let lift_y = if ui.style().animation_time == 0.0 { 0 } else { ((1.0 - progress) * 8.0).round() as i8 };
+                    let (progress, lift_y) = toast.alpha(ctx, now);
                     ui.scope(|ui| {
                         ui.set_opacity(progress);
                         let (glyph, color) = toast.tone.look();
@@ -160,6 +191,7 @@ impl App {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.set_min_height(24.0);
                                     badge(ui, toast.provider, glyph, color);
                                     let action_w = toast.action.as_ref().map_or(0.0, |(label, _)| {
                                         ui.painter().layout_no_wrap(label.clone(), medium(12.0), p().text).size().x
@@ -172,6 +204,9 @@ impl App {
                                     ui.vertical(|ui| {
                                         ui.set_max_width(text_max);
                                         ui.spacing_mut().item_spacing.y = 1.0;
+                                        if detail.is_empty() {
+                                            ui.add_space(7.0);
+                                        }
                                         ui.add(egui::Label::new(RichText::new(title).font(medium(13.0)).color(p().text)).truncate())
                                             .on_hover_text(&toast.text);
                                         if !detail.is_empty() {
@@ -180,12 +215,7 @@ impl App {
                                         }
                                     });
                                     if let Some((label, action)) = &toast.action {
-                                        let button = ui.add(
-                                            egui::Button::new(RichText::new(label).size(12.0).color(p().text))
-                                                .fill(p().tint)
-                                                .corner_radius(CornerRadius::same(7))
-                                                .min_size(egui::vec2(0.0, 24.0)),
-                                        );
+                                        let button = ui.add(secondary_button(label).min_size(egui::vec2(0.0, 24.0)));
                                         if matches!(action, ToastAction::UndoDiscard(_)) {
                                             self.hot.insert("undo-discard", button.rect);
                                         }
@@ -193,14 +223,8 @@ impl App {
                                             clicked = Some(index);
                                         }
                                     }
-                                    let close = ui.add(
-                                        egui::Button::new(ico(icon::X).size(13.0).color(p().muted))
-                                            .frame_when_inactive(false)
-                                            .corner_radius(CornerRadius::same(7))
-                                            .min_size(egui::Vec2::splat(24.0)),
-                                    );
-                                    close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Dismiss"));
-                                    if close.on_hover_text("Dismiss").clicked() {
+                                    let close = close_button(ui, "Dismiss", false, 24.0);
+                                    if close.clicked() {
                                         dismissed = Some(index);
                                     }
                                 });
@@ -230,7 +254,11 @@ impl App {
             }
             ctx.request_repaint();
         } else if let Some(index) = dismissed {
-            self.toasts.remove(index);
+            if animate {
+                self.toasts[index].leaving.get_or_insert(now);
+            } else {
+                self.toasts.remove(index);
+            }
             ctx.request_repaint();
         }
     }
@@ -271,8 +299,11 @@ mod tests {
     #[test]
     fn action_extends_toast_lifetime_and_errors_stay() {
         let born = Instant::now();
-        let mut toast = Toast { tone: Tone::Info, provider: None, text: String::new(), action: None, born };
-        assert_eq!(toast.expires().unwrap() - born, Duration::from_millis(3500));
+        let mut toast = Toast { tone: Tone::Info, provider: None, text: String::new(), action: None, born, leaving: None };
+        assert_eq!(toast.expires().unwrap() - born, Duration::from_millis(4000));
+        assert!(!toast.done(born + Duration::from_millis(4100), true));
+        assert!(toast.done(born + Duration::from_millis(4200), true));
+        assert!(toast.done(born + Duration::from_millis(4000), false));
 
         toast.action = Some(("Open".into(), ToastAction::OpenThread("thread".into())));
         assert_eq!(toast.expires().unwrap() - born, Duration::from_secs(10));

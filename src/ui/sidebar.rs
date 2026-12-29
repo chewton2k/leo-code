@@ -1,5 +1,4 @@
 use super::*;
-use egui::collapsing_header::CollapsingState;
 
 pub(super) const FILTER: &str = "sidebar-filter";
 const RENAME: &str = "sidebar-rename";
@@ -634,17 +633,12 @@ impl App {
         let here = selected_project && self.thread.is_none() && !self.page_open() && !self.show_settings;
         let mut header = None;
         let fold_id = egui::Id::new(("project-fold", &proj.id));
-        let mut fold = CollapsingState::load_with_default_open(ui.ctx(), fold_id, !folded);
-        fold.set_open(!folded);
-        let openness = fold.openness(ui.ctx());
+        let openness = disclosure_openness(ui.ctx(), fold_id, !folded);
         let row = row_of(ui, if self.compact_sidebar { 26.0 } else { 30.0 }, &proj.name, here, 0.0, |ui| {
             ui.spacing_mut().interact_size.y = 20.0;
             ui.spacing_mut().item_spacing.x = 4.0;
             let (space, caret) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), Sense::click());
-            let glyph = ui.painter().layout_no_wrap(icon::CARET_RIGHT.to_string(), crate::theme::icon_font(12.0), p().faint);
-            let turned = egui::epaint::TextShape::new(space.center() - glyph.size() / 2.0, glyph, p().faint)
-                .with_angle_and_anchor(openness * std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER);
-            ui.painter().add(turned);
+            disclosure_caret(ui, space, openness, p().faint, 12.0);
             self.hot.entry("project-fold").or_insert(space);
             caret.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, if folded { "Expand project" } else { "Collapse project" }));
             let badge = self.project_icon(ui, proj, 18.0);
@@ -758,8 +752,8 @@ impl App {
             ui.data_mut(|data| data.insert_temp(project_rename_id, (proj.id.clone(), proj.name.clone())));
             ui.memory_mut(|memory| memory.request_focus(project_edit_id));
         }
-        fold.set_open(filtering || !collapsed.contains(&proj.id));
-        fold.show_body_unindented(ui, |ui| {
+        let proj_open = filtering || !collapsed.contains(&proj.id);
+        disclosure_body(ui, fold_id, proj_open, |ui| {
             let archived_leads = list.threads.iter().filter(|t| t.project == proj.id && t.parent.is_none() && !t.is_side_chat() && t.archived).count();
             let leads = project_threads.into_iter().filter(|t| t.parent.is_none() && !t.is_side_chat() && visible.contains(t.id.as_str())).rev().collect();
             let sort = self.core.lock().settings.sidebar_sort;
@@ -797,25 +791,42 @@ impl App {
             }
             self.thread_rows(ui, &recent, list);
             if !older.is_empty() {
-                egui::CollapsingHeader::new(RichText::new(format!("Show {} older", older.len())).size(12.0).color(p().muted))
-                    .id_salt((&proj.id, "older-threads"))
-                    .icon(|ui, openness, response| {
-                        let glyph = if openness > 0.5 { icon::CARET_DOWN } else { icon::CARET_RIGHT };
-                        ui.painter().text(response.rect.center(), egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(12.0), p().faint);
-                    })
-                    .show(ui, |ui| self.thread_rows(ui, &older, list));
+                let older_id = ui.id().with((&proj.id, "older-threads"));
+                let older_open = ui.ctx().data(|d| d.get_temp::<bool>(older_id)).unwrap_or(false);
+                let older_t = disclosure_openness(ui.ctx(), older_id, older_open);
+                let older_resp = row_of(ui, 26.0, &format!("Show {} older", older.len()), false, 0.0, |ui| {
+                    let (space, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+                    disclosure_caret(ui, space, older_t, p().faint, 11.0);
+                    ui.label(RichText::new(format!("Show {} older", older.len())).size(12.0).color(p().muted));
+                });
+                let next_older = if older_resp.clicked() { !older_open } else { older_open };
+                if next_older != older_open {
+                    ui.ctx().data_mut(|d| d.insert_temp(older_id, next_older));
+                }
+                disclosure_body(ui, older_id, next_older, |ui| self.thread_rows(ui, &older, list));
             }
         });
     }
 
     fn thread_rows(&mut self, ui: &mut Ui, rows: &[&Thread], list: &SidebarList) {
+        let leave_scope = ui.id().with("thread-leaving");
         for (i, t) in rows.iter().enumerate() {
+            draw_leaving::<String>(ui, leave_scope, i, |ui, title| {
+                row_of(ui, self.thread_row_height(), title, false, 0.0, |ui| {
+                    ui.add(egui::Label::new(RichText::new(title).color(p().muted)).truncate());
+                });
+            });
             let paired = t.pair.is_some() && rows.iter().any(|x| x.id != t.id && x.pair == t.pair);
             if paired && (i == 0 || rows[i - 1].pair != t.pair) {
                 self.pair_row(ui, t);
             }
-            self.thread_row(ui, t, list, paired);
+            self.thread_row(ui, t, list, paired, leave_scope, i);
         }
+        draw_leaving_after::<String>(ui, leave_scope, rows.len(), |ui, title| {
+            row_of(ui, self.thread_row_height(), title, false, 0.0, |ui| {
+                ui.add(egui::Label::new(RichText::new(title).color(p().muted)).truncate());
+            });
+        });
     }
 
     fn thread_row_height(&self) -> f32 {
@@ -836,7 +847,7 @@ impl App {
         }
     }
 
-    fn thread_row(&mut self, ui: &mut Ui, t: &Thread, list: &SidebarList, paired: bool) {
+    fn thread_row(&mut self, ui: &mut Ui, t: &Thread, list: &SidebarList, paired: bool, leave_scope: egui::Id, row_idx: usize) {
         let rename_id = egui::Id::new(RENAME);
         let edit_id = rename_id.with(&t.id);
         let mut draft = ui.data(|data| data.get_temp::<(String, String)>(rename_id)).filter(|(id, _)| id == &t.id).map(|(_, title)| title);
@@ -909,20 +920,38 @@ impl App {
                 agent_mark(ui, &face(t), t.provider, None);
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if hovered && draft.is_none() {
+                if draft.is_none() {
+                    let age_text = if t.archived {
+                        "archived".to_string()
+                    } else {
+                        compact_age(crate::core::unix_now(), t.last_active)
+                    };
+                    let slot_w = if t.archived { 52.0 } else { 28.0 };
                     let label = if t.archived { "Unarchive" } else { "Archive" };
-                    // small() skips Button's interact_size.y (28pt) clamp that shifted the icon 4pt below center.
-                    let button = ui.add(
-                        egui::Button::new(ico(icon::ARCHIVE).color(p().muted))
-                            .frame(false)
-                            .small()
-                            .min_size(egui::vec2(20.0, 20.0)),
+                    let slot_id = ui.id().with(("thread-end", &t.id));
+                    row_end_slot(
+                        ui,
+                        slot_id,
+                        hovered,
+                        slot_w,
+                        20.0,
+                        |ui| {
+                            if !age_text.is_empty() {
+                                ui.label(RichText::new(&age_text).size(11.5).color(p().faint));
+                            }
+                        },
+                        |ui| {
+                            // small() skips Button's interact_size.y (28pt) clamp that shifted the icon 4pt below center.
+                            let button = ui.add(
+                                egui::Button::new(ico(icon::ARCHIVE).color(p().muted))
+                                    .frame(false)
+                                    .small()
+                                    .min_size(egui::vec2(20.0, 20.0)),
+                            );
+                            button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+                            archive = button.on_hover_text(label).clicked();
+                        },
                     );
-                    button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-                    archive = button.on_hover_text(label).clicked();
-                }
-                if t.archived {
-                    ui.label(RichText::new("archived").size(12.0).color(p().faint));
                 }
                 if unread {
                     dot(ui, p().agent).on_hover_text("Unread");
@@ -1029,6 +1058,9 @@ impl App {
             }
         });
         if archive {
+            if !t.archived {
+                mark_leaving(ui.ctx(), leave_scope, row_idx, t.title.clone(), height);
+            }
             self.core.set_archived(&t.id, !t.archived);
             if !t.archived {
                 self.toast_with_action(format!("Archived “{}”", t.title), "Undo", ToastAction::Unarchive(t.id.clone()));

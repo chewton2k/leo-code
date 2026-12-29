@@ -57,12 +57,8 @@ pub(super) fn heading(ui: &mut Ui, text: &str) {
 }
 
 pub(super) fn empty(ui: &mut Ui, title: &str, body: &str) {
-    ui.add_space((ui.available_height() * 0.25).max(24.0));
-    ui.vertical_centered(|ui| {
-        ui.label(RichText::new(title).font(medium(14.0)).color(p().text));
-        ui.add_space(4.0);
-        ui.add(egui::Label::new(RichText::new(body).color(p().muted)).wrap());
-    });
+    ui.add_space(16.0);
+    empty_state(ui, icon::TRAY, title, body, None);
 }
 
 fn entry(ui: &mut Ui, (face, provider, color): (&(String, String), Provider, Color32), title: &str, meta: &str, selected: bool, indent: f32) -> egui::Response {
@@ -207,7 +203,19 @@ impl App {
         let limit = thread.effective_context_window();
         let (bar, _) = super::thread::usage_row(ui, "Context", &format!("{} / {}", compact(thread.context_tokens), compact(limit)));
         usage_bar(ui, bar, 100.0 * thread.context_tokens as f64 / limit as f64);
-        egui::CollapsingHeader::new("Breakdown by agent").show(ui, |ui| {
+        let breakdown_id = ui.id().with("usage-breakdown");
+        let breakdown_open = ui.ctx().data(|d| d.get_temp::<bool>(breakdown_id)).unwrap_or(false);
+        let breakdown_t = disclosure_openness(ui.ctx(), breakdown_id, breakdown_open);
+        let breakdown_resp = row_of(ui, 28.0, "Breakdown by agent", false, 0.0, |ui| {
+            let (caret_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+            disclosure_caret(ui, caret_rect, breakdown_t, p().faint, 12.0);
+            ui.label(RichText::new("Breakdown by agent").font(medium(12.5)).color(p().muted));
+        });
+        let next_open = if breakdown_resp.clicked() { !breakdown_open } else { breakdown_open };
+        if next_open != breakdown_open {
+            ui.ctx().data_mut(|d| d.insert_temp(breakdown_id, next_open));
+        }
+        disclosure_body(ui, breakdown_id, next_open, |ui| {
             heading(ui, thread.provider.short_label());
             let fresh = usage.input.saturating_sub(usage.claude_cache_writes);
             for (name, value) in [("Input", fresh), ("Cache writes", usage.claude_cache_writes), ("Cache read", usage.cached), ("Output", usage.output)] {
@@ -261,14 +269,18 @@ impl App {
         let name = provider.short_label();
         if week.reading.is_none() {
             match self.core.plan_fetching(provider) {
-                Some(false) => note(ui, "Adding up this week…"),
+                Some(false) => {
+                    ui.add_space(6.0);
+                    skeleton_rows(ui, ui.id().with("plan-use-loading"), 3);
+                }
                 Some(true) => {
-                    note(ui, "Could not read this week’s use.");
-                    if ui.button("Try again").clicked() {
+                    if error_state(ui, "Could not read this week’s use", &format!("The {name} usage report did not load."), Some("Try again")) {
                         self.core.load_usage();
                     }
                 }
-                None => note(ui, &format!("No daily usage breakdown for {name} yet.")),
+                None => {
+                    empty_state(ui, icon::CHART_BAR, "No daily usage yet", &format!("No daily usage breakdown for {name} yet."), None);
+                }
             }
             return;
         }

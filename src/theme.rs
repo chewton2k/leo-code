@@ -324,6 +324,32 @@ impl Palette {
         let c = self.accent;
         Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), if self.dark { 33 } else { 27 })
     }
+
+    pub fn shimmer(&self) -> Color32 {
+        if self.dark {
+            self.tint.lerp_to_gamma(self.text, 0.08)
+        } else {
+            self.tint.lerp_to_gamma(self.raised, 0.65)
+        }
+    }
+
+    pub fn danger_wash(&self) -> Color32 {
+        self.bad.gamma_multiply(0.15)
+    }
+
+    pub fn brighten(&self, color: Color32, amount: f32) -> Color32 {
+        if amount <= 0.0 {
+            return color;
+        }
+        let lum = 0.2126 * f32::from(color.r()) + 0.7152 * f32::from(color.g()) + 0.0722 * f32::from(color.b());
+        if !self.dark && lum > 190.0 {
+            color.lerp_to_gamma(self.line, (amount * 0.65).clamp(0.0, 1.0))
+        } else {
+            let factor = 1.0 + 0.2 * amount.clamp(0.0, 1.0);
+            let scale = |v: u8| (f32::from(v) * factor).round().min(255.0) as u8;
+            Color32::from_rgba_unmultiplied(scale(color.r()), scale(color.g()), scale(color.b()), color.a())
+        }
+    }
 }
 
 /// Rest shadow for cards and the composer: tone and shadow instead of outlines.

@@ -216,85 +216,83 @@ impl App {
             });
         });
         ui.add_space(8.0);
-        settings_card(ui, |ui| {
-            if macs.is_empty() {
-                ui.add_space(12.0);
-                quiet(ui, "No Macs linked yet.", p().muted);
-                ui.add_space(12.0);
-            }
-            let now = crate::core::unix_now();
-            for (i, (mac, state)) in macs.iter().enumerate() {
-                if i > 0 {
-                    let r = ui.cursor();
-                    ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
-                }
-                let open = self.environments.open_mac.as_ref() == Some(&mac.id);
-                let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), egui::Id::new(("linked-mac", &mac.id)), false);
-                fold.set_open(open);
-                let openness = fold.openness(ui.ctx());
-                let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), Sense::click());
-                response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, &mac.name));
-                let fill = row_fill(ui, &response, false);
-                ui.painter().rect_filled(rect.expand2(egui::vec2(8.0, -4.0)), 8, fill);
-                if response.has_focus() {
-                    ui.painter().rect_stroke(rect.expand2(egui::vec2(8.0, -4.0)), 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
-                }
-                let caret = egui::pos2(rect.right() - 8.0, rect.center().y);
-                let glyph = ui.painter().layout_no_wrap(icon::CARET_DOWN.to_string(), crate::theme::icon_font(12.0), p().faint);
-                let turned = egui::epaint::TextShape::new(caret - glyph.size() / 2.0, glyph, p().faint)
-                    .with_angle_and_anchor(openness * std::f32::consts::PI, egui::Align2::CENTER_CENTER);
-                ui.painter().add(turned);
-                let level = ui.painter().text(caret - egui::vec2(20.0, 0.0), egui::Align2::RIGHT_CENTER, mac.level.label(), medium(13.0), p().muted);
-                let (dot_color, line) = match state {
-                    MacState::Checking => (p().warn, "Checking".to_string()),
-                    MacState::Online if !mac.version.is_empty() => (p().good, format!("Online · v{}", mac.version)),
-                    MacState::Online => (p().good, "Online".into()),
-                    MacState::Offline(why) => (p().faint, format!("Offline · {why}")),
-                };
-                identity(ui, rect, icon::LAPTOP, &mac.name, &line, Some(dot_color), level.left() - 12.0);
-                self.hot.entry("env-mac").or_insert(rect);
-                if response.clicked() {
-                    self.environments.open_mac = (!open).then(|| mac.id.clone());
-                }
-                fold.show_body_unindented(ui, |ui| {
-                    ui.push_id(&mac.id, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add_space(40.0);
-                            ui.vertical(|ui| {
-                                ui.add_space(4.0);
-                                let version = if mac.version.is_empty() { "unknown".to_string() } else { format!("v{}", mac.version) };
-                                let (_, seen) = last_seen(mac.seen, now);
-                                quiet(ui, &format!("Tailscale name: {} · Version: {version}", mac.host), p().muted);
-                                quiet(ui, &format!("Access on {}: {} · {seen}", mac.name, mac.level.label()), p().faint);
-                                ui.add_space(10.0);
-                                let mut mac_notify = mac.notify;
-                                switch_row(ui, "Notify me about it", "Approvals, finished and failed runs", &mut mac_notify);
-                                if mac_notify != mac.notify
-                                    && let Some(remote) = remote
-                                    && let Err(why) = remote.set_mac_notify(&core, &mac.id, mac_notify)
-                                {
-                                    self.toast_as(Tone::Bad, format!("Could not save the change: {why}"));
-                                }
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    if ui.add_enabled(ready, action_button(icon::ARROW_COUNTER_CLOCKWISE, "Check status", p().text)).clicked()
+        if macs.is_empty() {
+                empty_state(ui, icon::LAPTOP, "No Macs linked yet", "Link another Mac on your tailnet to view and drive its threads.", None);
+        } else {
+            settings_card(ui, |ui| {
+                let now = crate::core::unix_now();
+                for (i, (mac, state)) in macs.iter().enumerate() {
+                    if i > 0 {
+                        let r = ui.cursor();
+                        ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+                    }
+                    let open = self.environments.open_mac.as_ref() == Some(&mac.id);
+                    let fold_id = egui::Id::new(("linked-mac", &mac.id));
+                    let openness = disclosure_openness(ui.ctx(), fold_id, open);
+                    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), Sense::click());
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, &mac.name));
+                    let fill = row_fill(ui, &response, false);
+                    ui.painter().rect_filled(rect.expand2(egui::vec2(8.0, -4.0)), 8, fill);
+                    if response.has_focus() {
+                        ui.painter().rect_stroke(rect.expand2(egui::vec2(8.0, -4.0)), 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                    }
+                    let caret = egui::pos2(rect.right() - 8.0, rect.center().y);
+                    disclosure_caret(ui, egui::Rect::from_center_size(caret, egui::Vec2::splat(16.0)), openness, p().faint, 12.0);
+                    let level = ui.painter().text(caret - egui::vec2(20.0, 0.0), egui::Align2::RIGHT_CENTER, mac.level.label(), medium(13.0), p().muted);
+                    let (dot_color, line) = match state {
+                        MacState::Checking => (p().warn, "Checking".to_string()),
+                        MacState::Online if !mac.version.is_empty() => (p().good, format!("Online · v{}", mac.version)),
+                        MacState::Online => (p().good, "Online".into()),
+                        MacState::Offline(why) => (p().faint, format!("Offline · {why}")),
+                    };
+                    identity(ui, rect, icon::LAPTOP, &mac.name, &line, Some(dot_color), level.left() - 12.0);
+                    self.hot.entry("env-mac").or_insert(rect);
+                    let next_open = if response.clicked() {
+                        self.environments.open_mac = (!open).then(|| mac.id.clone());
+                        !open
+                    } else {
+                        open
+                    };
+                    disclosure_body(ui, fold_id, next_open, |ui| {
+                        ui.push_id(&mac.id, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_space(40.0);
+                                ui.vertical(|ui| {
+                                    ui.add_space(4.0);
+                                    let version = if mac.version.is_empty() { "unknown".to_string() } else { format!("v{}", mac.version) };
+                                    let (_, seen) = last_seen(mac.seen, now);
+                                    quiet(ui, &format!("Tailscale name: {} · Version: {version}", mac.host), p().muted);
+                                    quiet(ui, &format!("Access on {}: {} · {seen}", mac.name, mac.level.label()), p().faint);
+                                    ui.add_space(10.0);
+                                    let mut mac_notify = mac.notify;
+                                    switch_row(ui, "Notify me about it", "Approvals, finished and failed runs", &mut mac_notify);
+                                    if mac_notify != mac.notify
                                         && let Some(remote) = remote
+                                        && let Err(why) = remote.set_mac_notify(&core, &mac.id, mac_notify)
                                     {
-                                        self.environments.last_refresh = Some(Instant::now());
-                                        remote.refresh_mac_statuses(&core);
+                                        self.toast_as(Tone::Bad, format!("Could not save the change: {why}"));
                                     }
-                                    if ui.add(action_button(icon::TRASH, "Remove", p().danger)).clicked() {
-                                        self.environments.removing_mac = Some(mac.id.clone());
-                                    }
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if ui.add_enabled(ready, action_button(icon::ARROW_COUNTER_CLOCKWISE, "Check status", p().text)).clicked()
+                                            && let Some(remote) = remote
+                                        {
+                                            self.environments.last_refresh = Some(Instant::now());
+                                            remote.refresh_mac_statuses(&core);
+                                        }
+                                        if ui.add(action_button(icon::TRASH, "Remove", p().danger)).clicked() {
+                                            self.environments.removing_mac = Some(mac.id.clone());
+                                        }
+                                    });
+                                    ui.add_space(14.0);
                                 });
-                                ui.add_space(14.0);
                             });
                         });
                     });
-                });
-            }
-        });
+                }
+            });
+        }
 
         ui.add_space(24.0);
         ui.horizontal(|ui| {
@@ -310,68 +308,66 @@ impl App {
             });
         });
         ui.add_space(8.0);
-        settings_card(ui, |ui| {
-            if devices.is_empty() {
-                ui.add_space(12.0);
-                quiet(ui, "No devices paired yet.", p().muted);
-                ui.add_space(12.0);
-            }
-            let now = crate::core::unix_now();
-            for (i, device) in devices.iter().enumerate() {
-                if i > 0 {
-                    let r = ui.cursor();
-                    ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
-                }
-                let open = self.environments.open_device.as_ref() == Some(&device.id);
-                let mut fold = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), egui::Id::new(("device", &device.id)), false);
-                fold.set_open(open);
-                let openness = fold.openness(ui.ctx());
-                let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), Sense::click());
-                response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, &device.name));
-                let fill = row_fill(ui, &response, false);
-                ui.painter().rect_filled(rect.expand2(egui::vec2(8.0, -4.0)), 8, fill);
-                if response.has_focus() {
-                    ui.painter().rect_stroke(rect.expand2(egui::vec2(8.0, -4.0)), 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
-                }
-                let caret = egui::pos2(rect.right() - 8.0, rect.center().y);
-                let glyph = ui.painter().layout_no_wrap(icon::CARET_DOWN.to_string(), crate::theme::icon_font(12.0), p().faint);
-                let turned = egui::epaint::TextShape::new(caret - glyph.size() / 2.0, glyph, p().faint)
-                    .with_angle_and_anchor(openness * std::f32::consts::PI, egui::Align2::CENTER_CENTER);
-                ui.painter().add(turned);
-                let level = ui.painter().text(caret - egui::vec2(20.0, 0.0), egui::Align2::RIGHT_CENTER, device.level.label(), medium(13.0), p().muted);
-                let (connected, seen) = last_seen(device.seen, now);
-                let kind_label = if device.is_mac() { format!("Mac · {seen}") } else { seen };
-                identity(ui, rect, device_icon(device.is_mac(), &device.name), &device.name, &kind_label, connected.then(|| p().good), level.left() - 12.0);
-                if response.clicked() {
-                    self.environments.open_device = (!open).then(|| device.id.clone());
-                }
-                fold.show_body_unindented(ui, |ui| {
-                    ui.push_id(&device.id, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add_space(40.0);
-                            ui.vertical(|ui| {
-                                ui.add_space(4.0);
-                                let mut chosen = device.level;
-                                if choice(ui, &mut chosen, &levels())
-                                    && let Some(remote) = remote
-                                    && let Err(why) = remote.set_level(&core, &device.id, chosen)
-                                {
-                                    self.toast_as(Tone::Bad, format!("Could not save the change: {why}"));
-                                }
-                                ui.add_space(8.0);
-                                quiet(ui, device.level.note(), p().faint);
-                                ui.add_space(12.0);
-                                let remove = ui.add(action_button(icon::TRASH, "Remove", p().danger));
-                                if remove.clicked() {
-                                    self.environments.removing_device = Some(device.id.clone());
-                                }
-                                ui.add_space(14.0);
+        if devices.is_empty() {
+                empty_state(ui, icon::DEVICE_MOBILE, "No devices paired yet", "Pair a phone or another Mac to stay connected.", None);
+        } else {
+            settings_card(ui, |ui| {
+                let now = crate::core::unix_now();
+                for (i, device) in devices.iter().enumerate() {
+                    if i > 0 {
+                        let r = ui.cursor();
+                        ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+                    }
+                    let open = self.environments.open_device.as_ref() == Some(&device.id);
+                    let fold_id = egui::Id::new(("device", &device.id));
+                    let openness = disclosure_openness(ui.ctx(), fold_id, open);
+                    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), Sense::click());
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, &device.name));
+                    let fill = row_fill(ui, &response, false);
+                    ui.painter().rect_filled(rect.expand2(egui::vec2(8.0, -4.0)), 8, fill);
+                    if response.has_focus() {
+                        ui.painter().rect_stroke(rect.expand2(egui::vec2(8.0, -4.0)), 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                    }
+                    let caret = egui::pos2(rect.right() - 8.0, rect.center().y);
+                    disclosure_caret(ui, egui::Rect::from_center_size(caret, egui::Vec2::splat(16.0)), openness, p().faint, 12.0);
+                    let level = ui.painter().text(caret - egui::vec2(20.0, 0.0), egui::Align2::RIGHT_CENTER, device.level.label(), medium(13.0), p().muted);
+                    let (connected, seen) = last_seen(device.seen, now);
+                    let kind_label = if device.is_mac() { format!("Mac · {seen}") } else { seen };
+                    identity(ui, rect, device_icon(device.is_mac(), &device.name), &device.name, &kind_label, connected.then(|| p().good), level.left() - 12.0);
+                    let next_open = if response.clicked() {
+                        self.environments.open_device = (!open).then(|| device.id.clone());
+                        !open
+                    } else {
+                        open
+                    };
+                    disclosure_body(ui, fold_id, next_open, |ui| {
+                        ui.push_id(&device.id, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_space(40.0);
+                                ui.vertical(|ui| {
+                                    ui.add_space(4.0);
+                                    let mut chosen = device.level;
+                                    if choice(ui, &mut chosen, &levels())
+                                        && let Some(remote) = remote
+                                        && let Err(why) = remote.set_level(&core, &device.id, chosen)
+                                    {
+                                        self.toast_as(Tone::Bad, format!("Could not save the change: {why}"));
+                                    }
+                                    ui.add_space(8.0);
+                                    quiet(ui, device.level.note(), p().faint);
+                                    ui.add_space(12.0);
+                                    let remove = ui.add(action_button(icon::TRASH, "Remove", p().danger));
+                                    if remove.clicked() {
+                                        self.environments.removing_device = Some(device.id.clone());
+                                    }
+                                    ui.add_space(14.0);
+                                });
                             });
                         });
                     });
-                });
-            }
-        });
+                }
+            });
+        }
         if !devices.is_empty() || !macs.is_empty() {
             ui.ctx().request_repaint_after(Duration::from_secs(5));
         }
@@ -669,16 +665,13 @@ impl App {
                     Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).corner_radius(12).inner_margin(8).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         if let Some(err) = &peers_error {
-                            ui.add_space(6.0);
-                            quiet(ui, err, p().muted);
-                            ui.add_space(6.0);
+                            if error_state(ui, "Could not list Macs", err, Some("Try again")) {
+                                refresh_peers = true;
+                            }
                         } else if peers.is_empty() && peers_loading {
-                            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), Sense::hover());
-                            let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
-                            row_ui.add_space(12.0);
-                            loading_spinner(&mut row_ui, 14.0);
-                            row_ui.add_space(8.0);
-                            row_ui.label(RichText::new("Looking for Macs on your tailnet…").size(13.0).color(p().muted));
+                            Frame::new().inner_margin(Margin::symmetric(8, 8)).show(ui, |ui| {
+                                skeleton_rows(ui, ui.id().with("peers-loading"), 2);
+                            });
                         }
                         for peer in &peers {
                             let label = crate::remote::envs_display_name(&peer.name);

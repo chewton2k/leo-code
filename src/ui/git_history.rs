@@ -831,8 +831,10 @@ impl GitHistory {
         });
         ui.add_space(14.0);
         match self.details.get(&commit.hash) {
-            None => quiet(ui, "Reading files…"),
-            Some(Err(error)) => drop(ui.add(egui::Label::new(RichText::new(format!("Could not read the files. {error}")).size(12.0).color(p().danger)).wrap())),
+            None => skeleton_lines(ui, ui.id().with(("commit-files-loading", &commit.hash)), &[0.72, 0.50, 0.64]),
+            Some(Err(error)) => {
+                error_state(ui, "Could not read the files", error, None);
+            }
             Some(Ok(detail)) => {
                 let merged = |ui: &mut Ui| {
                     let one = if graph.log.refs.shallow.is_empty() { "commit" } else { "downloaded commit" };
@@ -1086,10 +1088,18 @@ impl App {
         };
         let Some(graph) = state.graph.clone() else {
             match (&state.trouble, failed) {
-                (_, Some(error)) => activity::empty(ui, "Could not read the history", &error),
+                (_, Some(error)) => {
+                    ui.add_space(16.0);
+                    error_state(ui, "Could not read the history", &error, None);
+                }
                 (Some(_), _) => activity::empty(ui, "Not a git repository", "Commits show here once this folder is one."),
                 _ if state.dir.is_none() => activity::empty(ui, "No folder yet", "Open a project or a thread to see its commits."),
-                _ => activity::empty(ui, "Reading the history…", ""),
+                _ => {
+                    ui.add_space(16.0);
+                    Frame::new().inner_margin(Margin::symmetric(16, 8)).show(ui, |ui| {
+                        skeleton_rows(ui, ui.id().with("git-history-loading"), 4);
+                    });
+                }
             }
             return None;
         };

@@ -143,30 +143,36 @@ impl App {
                 let failed = issues.failed.as_ref().map(|(_, why)| why.clone()).or_else(|| issues.list.as_ref().and_then(|l| l.as_ref().err().cloned()));
                 if let Some(why) = failed {
                     Frame::new().inner_margin(Margin { left: 4, right: 4, top: 12, bottom: 0 }).show(ui, |ui| {
-                        error_card(ui, &why, |ui| {
+                        error_state_with(ui, "Could not load issues", &why, |ui| {
                             if why == github::SIGNED_OUT {
-                                sign_in = ui.button("Sign in from the terminal").clicked();
+                                sign_in = ui.add(secondary_button("Sign in from the terminal")).clicked();
                             } else {
-                                again = ui.button("Try again").clicked();
+                                again = icon_pill_button(ui, icon::ARROWS_CLOCKWISE, "Try again", "Try again").clicked();
                             }
                         });
                     });
                 } else if let Some((entry, _)) = &issues.picking {
                     quiet(ui, &format!("Reading #{}…", entry.number));
                 } else if issues.list.is_none() {
-                    let name = self.core.lock().project(&issues.project).map(|p| p.name.clone()).unwrap_or_default();
-                    quiet(ui, &format!("Reading issues from {name}…"));
+                    Frame::new().inner_margin(Margin::symmetric(8, 12)).show(ui, |ui| {
+                        skeleton_rows(ui, ui.id().with("issues-loading"), 3);
+                    });
                 } else if let Some(why) = &refused {
                     quiet(ui, why);
                 } else if listing.entries.is_empty() && needle.is_empty() {
-                    ui.add_space(56.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(RichText::new(format!("Nothing open in {}", listing.repo)).font(medium(14.0)).color(p().text));
-                        ui.add_space(4.0);
-                        ui.label(RichText::new("Paste a link to use a closed one.").color(p().muted));
+                    Frame::new().inner_margin(Margin::symmetric(8, 16)).show(ui, |ui| {
+                        empty_state(
+                            ui,
+                            icon::CHECK_CIRCLE,
+                            &format!("Nothing open in {}", listing.repo),
+                            "Paste a link to use a closed one.",
+                            None,
+                        );
                     });
                 } else if rows.is_empty() {
-                    quiet(ui, "No matches");
+                    Frame::new().inner_margin(Margin::symmetric(8, 16)).show(ui, |ui| {
+                        empty_state(ui, icon::MAGNIFYING_GLASS, "No matches", "Try another search or paste a link.", None);
+                    });
                 } else {
                     egui::ScrollArea::vertical().id_salt("issue-rows").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
