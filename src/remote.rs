@@ -143,6 +143,18 @@ struct StoredPreview {
     created: Instant,
 }
 
+struct StoredRuleUndo {
+    thread: String,
+    project: String,
+    namespace: String,
+    key: String,
+    previous: Option<crate::memory::Entry>,
+    created: Instant,
+}
+
+const RULE_UNDO_CAP: usize = 64;
+const RULE_UNDO_TTL: Duration = Duration::from_secs(3600);
+
 type PullCache = HashMap<(String, u64), (Instant, Arc<crate::github::PullInfo>)>;
 
 pub struct Remote {
@@ -161,6 +173,7 @@ pub struct Remote {
     usage_refresh: Mutex<Option<Instant>>,
     pr_cache: Mutex<PullCache>,
     pr_previews: Mutex<HashMap<String, StoredPreview>>,
+    rule_undos: Mutex<HashMap<String, StoredRuleUndo>>,
     #[cfg(not(test))]
     pr_signed_check: Mutex<Option<Instant>>,
     push: push::PushHub,
@@ -204,6 +217,7 @@ impl Remote {
             usage_refresh: Mutex::default(),
             pr_cache: Mutex::default(),
             pr_previews: Mutex::default(),
+            rule_undos: Mutex::default(),
             #[cfg(not(test))]
             pr_signed_check: Mutex::default(),
             push,
@@ -1096,6 +1110,8 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
                     ["threads", id, "pr", "ask"] => pr_ask(core, remote, id, &body, &request.token, peer).map(|out| (202, out)),
                     ["threads", id, "pr", "preview"] => pr_preview(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "pr", "post"] => pr_post(core, remote, id, &body, &request.token, peer).map(|out| (202, out)),
+                    ["threads", id, "rules"] => save_rule_api(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
+                    ["threads", id, "rules", "undo"] => undo_rule_api(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["keep-working"] => set_keep_working(core, &body, ip).map(|out| (200, out)).map_err(reply_err),
                     ["threads", id, action @ ..] => act(core, remote, id, action, &body, ip).map(|()| (202, json!({}))).map_err(|c| answer(c, json!({}))),
                     ["projects", id, "threads"] => begin(core, remote, id, &body, ip).map(|made| (200, made)).map_err(|c| answer(c, json!({}))),
@@ -1793,7 +1809,145 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, signed: [bool; 3], t
     out["planOffer"] = plan_offer_json(state, signed, t);
     let open = shown(state, t);
     out["crew"] = state.crew(&t.id).filter(|c| if open { shown(state, c) } else { readable(state, &c.id).is_some() }).map(|c| summary(state, c)).collect();
+    out["ruleOffer"] = rule_offer_json(t);
     out
+}
+
+fn rule_offer_json(t: &Thread) -> Value {
+    if t.is_worker() || t.walled || t.fixing() || t.project.is_empty() {
+        return Value::Null;
+    }
+    let Some(item) = t.items.iter().rev().find(|i| i.kind == Kind::User) else {
+        return Value::Null;
+    };
+    if crate::github::has_data(&item.text) || crate::github::is_fix(&item.text) {
+        return Value::Null;
+    }
+    let Some(draft) = crate::memory::detect_correction(&item.text) else {
+        return Value::Null;
+    };
+    let secret = crate::memory::looks_secret(&draft.rule) || crate::memory::looks_secret(&draft.key);
+    json!({
+        "id": item.id,
+        "namespace": draft.namespace,
+        "key": draft.key,
+        "rule": draft.rule,
+        "secret": secret,
+    })
+}
+
+fn prune_rule_undos(map: &mut HashMap<String, StoredRuleUndo>) {
+    map.retain(|_, v| v.created.elapsed() < RULE_UNDO_TTL);
+    while map.len() >= RULE_UNDO_CAP {
+        let Some(oldest) = map.iter().min_by_key(|(_, v)| v.created).map(|(k, _)| k.clone()) else { break };
+        map.remove(&oldest);
+    }
+}
+
+fn save_rule_api(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<Value, Reply> {
+    let err = |code: u16, msg: &str, extra: Option<(&str, Value)>| {
+        let mut obj = json!({"error": msg});
+        if let Some((k, v)) = extra {
+            obj[k] = v;
+        }
+        answer(code, obj)
+    };
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Send)?;
+    {
+        let st = core.lock();
+        let t = visible(&st, id).ok_or_else(|| err(404, "Thread not found.", None))?;
+        if t.is_worker() || t.walled || t.fixing() || t.project.is_empty() {
+            return Err(err(403, "Rules cannot be saved from this thread.", None));
+        }
+        if st.project(&t.project).is_none_or(|p| p.archived) {
+            return Err(err(404, "Project not found.", None));
+        }
+    }
+    let Some(namespace) = body["namespace"].as_str() else {
+        return Err(err(400, "Choose a rule group.", Some(("code", json!("invalid")))));
+    };
+    let Some(key) = body["key"].as_str() else {
+        return Err(err(400, "Enter a rule key.", Some(("code", json!("invalid")))));
+    };
+    let Some(rule) = body["rule"].as_str() else {
+        return Err(err(400, "Enter rule text.", Some(("code", json!("invalid")))));
+    };
+    let replace = match body.get("replace") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        _ => return Err(err(400, "Invalid replace flag.", Some(("code", json!("invalid"))))),
+    };
+    match core.save_rule(id, namespace, key, rule, replace) {
+        Ok((project, previous)) => {
+            let undo_id = uuid::Uuid::new_v4().simple().to_string();
+            let clean_ns = namespace.trim().to_lowercase();
+            let clean_key = key.trim().to_string();
+            let clean_rule = rule.trim().to_string();
+            {
+                let mut map = remote.rule_undos.lock().unwrap();
+                prune_rule_undos(&mut map);
+                map.insert(
+                    undo_id.clone(),
+                    StoredRuleUndo {
+                        thread: id.to_string(),
+                        project,
+                        namespace: clean_ns.clone(),
+                        key: clean_key.clone(),
+                        previous,
+                        created: Instant::now(),
+                    },
+                );
+            }
+            core.log_event("remote", id, json!({"action": "rule saved", "namespace": clean_ns, "key": clean_key, "peer": peer.ip.to_string()}));
+            Ok(json!({
+                "saved": true,
+                "namespace": clean_ns,
+                "key": clean_key,
+                "rule": clean_rule,
+                "undoId": undo_id,
+            }))
+        }
+        Err(crate::memory::RuleError::Secret) => Err(answer(
+            400,
+            json!({"error": "Remove the token before saving this rule.", "code": "secret"}),
+        )),
+        Err(crate::memory::RuleError::Conflict { existing }) => {
+            let shown = if crate::memory::looks_secret(&existing) { "[redacted]".to_string() } else { existing };
+            Err(answer(
+                409,
+                json!({"error": "Replaces an existing rule.", "code": "conflict", "existing": shown}),
+            ))
+        }
+        Err(crate::memory::RuleError::Invalid(msg)) => Err(answer(400, json!({"error": msg, "code": "invalid"}))),
+    }
+}
+
+fn undo_rule_api(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<Value, Reply> {
+    let err = |code: u16, msg: &str| answer(code, json!({"error": msg}));
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Send)?;
+    let project = {
+        let st = core.lock();
+        let t = visible(&st, id).ok_or_else(|| err(404, "Thread not found."))?;
+        if t.is_worker() || t.walled || t.fixing() || t.project.is_empty() {
+            return Err(err(403, "Rules cannot be changed from this thread."));
+        }
+        t.project.clone()
+    };
+    let undo_id = body["undoId"].as_str().filter(|s| !s.is_empty() && s.len() <= 64).ok_or_else(|| err(400, "Missing undo token."))?;
+    let entry = {
+        let mut map = remote.rule_undos.lock().unwrap();
+        prune_rule_undos(&mut map);
+        match map.get(undo_id) {
+            Some(found) if found.thread == id && found.project == project => map.remove(undo_id),
+            _ => None,
+        }
+    };
+    let Some(entry) = entry else {
+        return Err(err(404, "Nothing to undo."));
+    };
+    core.undo_rule(&entry.project, &entry.namespace, &entry.key, entry.previous);
+    core.log_event("remote", id, json!({"action": "rule undone", "namespace": entry.namespace, "key": entry.key, "peer": peer.ip.to_string()}));
+    Ok(json!({"undone": true}))
 }
 
 fn listing(state: &State) -> Value {
@@ -3508,6 +3662,15 @@ fn pr_severity_key(severity: crate::core::pr_helper::Severity) -> &'static str {
     }
 }
 
+fn pr_delta_key(delta: crate::core::pr_helper::Delta) -> &'static str {
+    match delta {
+        crate::core::pr_helper::Delta::Plain => "plain",
+        crate::core::pr_helper::Delta::New => "new",
+        crate::core::pr_helper::Delta::Back => "back",
+        crate::core::pr_helper::Delta::Moved => "moved",
+    }
+}
+
 fn pull_summary_json(info: &crate::github::PullInfo) -> Value {
     let mut pr = pr_json(&info.pr);
     pr["title"] = json!(crate::github::one_line(&info.pr.title, 256));
@@ -3576,6 +3739,21 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                         "deleted": issue.deleted,
                         "comment": issue.comment,
                         "lines": lines,
+                        "delta": pr_delta_key(issue.delta),
+                        "movedFrom": issue.moved_from,
+                    })
+                })
+                .collect();
+            let fixed: Vec<Value> = answer
+                .fixed
+                .iter()
+                .map(|issue| {
+                    json!({
+                        "severity": pr_severity_key(issue.severity),
+                        "file": issue.file,
+                        "line": issue.line,
+                        "deleted": issue.deleted,
+                        "comment": issue.comment,
                     })
                 })
                 .collect();
@@ -3592,6 +3770,8 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                 "skipped": answer.skipped,
                 "postedUrl": s.posted.get(&index),
                 "issues": issues,
+                "repeat": answer.repeat,
+                "fixed": fixed,
             })
         })
         .collect();
@@ -4701,6 +4881,8 @@ mod tests {
                 ("POST", "/api/attachments".into(), json!("a file"), Send, 200),
                 ("POST", "/api/keep-working".into(), json!({"mode": "off"}), Send, 200),
                 ("POST", at("messages"), json!({"text": "hi"}), Send, 202),
+                ("POST", at("rules"), json!({}), Send, 400),
+                ("POST", at("rules/undo"), json!({}), Send, 400),
                 ("POST", at("stop"), Value::Null, Send, 202),
                 ("POST", at("model"), json!({"provider": "claude", "model": model}), Send, 202),
                 ("POST", at("archive"), Value::Null, Send, 202),
@@ -7777,6 +7959,8 @@ mod tests {
             text: "Summary text".into(),
             issues: vec![],
             skipped: 0,
+            repeat: false,
+            fixed: vec![],
         }));
 
         let look = remote.add_device(&r.core, Level::Look).0;
@@ -7869,6 +8053,8 @@ mod tests {
             text: "New title\n\nUpdated description".into(),
             issues: vec![],
             skipped: 0,
+            repeat: false,
+            fixed: vec![],
         }));
         session.lock().unwrap().answers.push(Arc::new(crate::core::pr_helper::Answer {
             action: crate::core::pr_helper::Action::Review,
@@ -7884,8 +8070,13 @@ mod tests {
                 comment: "Fix nil check".into(),
                 deleted: false,
                 lines: vec![(8, "+let x = y;".into())],
+                code_line: "let x = y;".into(),
+                delta: crate::core::pr_helper::Delta::New,
+                moved_from: None,
             }],
             skipped: 0,
+            repeat: false,
+            fixed: vec![],
         }));
 
         assert_eq!(r.send(&format!("/api/threads/{}/pr/post", r.id), json!({"confirm": true, "repo": "evil/repo", "number": 99, "body": "bypass"})).0, 400);
@@ -7932,5 +8123,47 @@ mod tests {
         r.core.edit(&r.id, |t| t.walled = true);
         assert_eq!(r.send(&format!("/api/threads/{}/pr/preview", r.id), json!({"number": 42, "index": 0})).0, 403);
         assert_eq!(r.send(&format!("/api/threads/{}/pr/post", r.id), json!({"previewId": rev_id, "confirm": true, "body": rev_body})).0, 403);
+    }
+
+    #[test]
+    fn phone_rules_recheck_secrets_conflicts_undo_level_and_guards() {
+        let r = Running::new();
+        let remote = r.core.remote.get().unwrap();
+        let look = remote.add_device(&r.core, Level::Look).0;
+        let send_tok = remote.add_device(&r.core, Level::Send).0;
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let other = r.core.new_thread(&project, Provider::Claude, "default", None);
+        let path = format!("/api/threads/{}/rules", r.id);
+        let undo_path = format!("/api/threads/{}/rules/undo", r.id);
+        let post = |tok: &str, p: &str, body: Value| {
+            let (code, raw) = r.request("POST", p, tok, &body.to_string());
+            (code, serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null))
+        };
+
+        assert_eq!(post(&look, &path, json!({"namespace": "patterns", "key": "k", "rule": "Use pnpm."})).0, 403);
+        assert_eq!(post(&send_tok, &path, json!({"namespace": "swarm", "key": "k", "rule": "Use pnpm."})).0, 400);
+        assert_eq!(post(&send_tok, &path, json!({"namespace": "patterns", "key": "k", "rule": "Always pass ghp_1234567890abcdefghijklmnopqrstuv"})).1["code"], json!("secret"));
+        assert_eq!(post(&send_tok, &path, json!({"namespace": "patterns", "key": "k", "rule": "Use pnpm."})).0, 200);
+
+        let (code, conflict) = post(&send_tok, &path, json!({"namespace": "patterns", "key": "k", "rule": "Use bun."}));
+        assert_eq!(code, 409);
+        assert_eq!(conflict["code"], json!("conflict"));
+        assert_eq!(conflict["existing"], json!("Use pnpm."));
+
+        let (code, replaced) = post(&send_tok, &path, json!({"namespace": "patterns", "key": "k", "rule": "Use bun.", "replace": true}));
+        assert_eq!(code, 200);
+        let undo_id = replaced["undoId"].as_str().unwrap().to_string();
+        assert_eq!(post(&send_tok, &format!("/api/threads/{other}/rules/undo"), json!({"undoId": undo_id})).0, 404);
+        assert_eq!(post(&send_tok, &undo_path, json!({"undoId": undo_id})).0, 200);
+        assert_eq!(post(&send_tok, &undo_path, json!({"undoId": undo_id})).0, 404);
+        assert_eq!(r.core.memory.get(&r.core.store, &project, Some("patterns"), "k", "").unwrap().unwrap().value, "Use pnpm.");
+
+        r.core.edit(&r.id, |t| t.walled = true);
+        assert_eq!(post(&send_tok, &path, json!({"namespace": "patterns", "key": "w", "rule": "No."})).0, 403);
+        r.core.edit(&r.id, |t| {
+            t.walled = false;
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None });
+        });
+        assert_eq!(post(&send_tok, &path, json!({"namespace": "patterns", "key": "f", "rule": "No."})).0, 403);
     }
 }

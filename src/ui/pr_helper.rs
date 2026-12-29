@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::pr_helper::{self as helper, Action, Answer, Preview, Session, Severity, Target};
+use crate::core::pr_helper::{self as helper, Action, Answer, Delta, Preview, Session, Severity, Target};
 use crate::git::{CheckState, FileChange, Pr};
 use crate::github::{self, CheckLog, PullInfo};
 use activity::heading;
@@ -16,6 +16,14 @@ enum DetailTab {
     Overview,
     Changes,
     Checks,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FindingsFilter {
+    #[default]
+    All,
+    Open,
+    Fixed,
 }
 
 #[derive(Default)]
@@ -42,6 +50,7 @@ struct Detail {
     checked: Option<Instant>,
     error: Option<String>,
     tab: DetailTab,
+    findings_filter: FindingsFilter,
     question: String,
     finding: Option<(usize, usize)>,
     to_top: bool,
@@ -894,10 +903,14 @@ impl Detail {
         for (index, answer) in state.answers.iter().enumerate().rev() {
             ui.add_space(8.0);
             ui.push_id(index, |ui| {
-                card(p().raised).inner_margin(12).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    focus |= self.answer(ui, pull, state, index, answer);
-                });
+                if answer.action == Action::Review {
+                    focus |= self.review_answer(ui, pull, state, index, busy, start);
+                } else {
+                    card(p().raised).inner_margin(12).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        focus |= self.answer(ui, pull, state, index, answer);
+                    });
+                }
             });
         }
         focus
@@ -980,6 +993,9 @@ impl Detail {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.label(RichText::new(word).font(medium(12.0)).color(color));
                                 ui.label(RichText::new(format!("line {} · from review", issue.line)).size(12.0).color(p().muted));
+                                if let Some((delta_word, delta_color)) = delta_style(issue.delta) {
+                                    ui.label(RichText::new(delta_word).font(medium(11.5)).color(delta_color));
+                                }
                             });
                             ui.add(egui::Label::new(RichText::new(github::clean_text(&issue.comment, 2000)).color(p().text)).wrap());
                             if ui.small_button("Ask about it").clicked() {
@@ -1070,8 +1086,231 @@ impl Detail {
         }
     }
 
-    fn answer(&mut self, ui: &mut Ui, pull: &Arc<PullInfo>, state: &Session, index: usize, answer: &Answer) -> bool {
+    fn review_answer(
+        &mut self,
+        ui: &mut Ui,
+        pull: &Arc<PullInfo>,
+        state: &Session,
+        index: usize,
+        busy: bool,
+        start: &mut Option<(Action, String)>,
+    ) -> bool {
+        let answer = &state.answers[index];
+        let stale = answer.head != pull.pr.head;
+        if stale {
+            card(p().raised)
+                .fill(p().warn.gamma_multiply(0.08))
+                .stroke(Stroke::new(1.0, p().warn.gamma_multiply(0.45)))
+                .inner_margin(Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(ico(icon::WARNING).size(14.0).color(p().warn));
+                        ui.add(egui::Label::new(RichText::new("New commits pushed").font(medium(13.5)).color(p().text)).truncate());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            chip(ui, p().warn, "Outdated");
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new("Re-review to update findings for the latest commit.").size(12.5).color(p().muted)).wrap());
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let btn = egui::Button::new((
+                            ico(icon::ARROWS_CLOCKWISE).size(13.0).color(p().on_accent),
+                            RichText::new("Re-review").font(medium(12.0)).color(p().on_accent),
+                        ))
+                        .fill(p().accent)
+                        .corner_radius(7)
+                        .min_size(egui::vec2(0.0, 28.0));
+                        if ui.add_enabled(!busy, btn).clicked() {
+                            *start = Some((Action::Review, String::new()));
+                        }
+                    }));
+                });
+            return false;
+        }
+        if answer.cut {
+            ui.colored_label(p().warn, "Large diff cut short. This answer covers only the first part.");
+            ui.add_space(4.0);
+        }
+        if answer.skipped > 0 {
+            ui.label(RichText::new(format!("Left out, outside the diff: {}", answer.skipped)).size(12.0).color(p().muted));
+            ui.add_space(4.0);
+        }
+        let open_count = answer.issues.len();
+        let fixed_count = answer.fixed.len();
+        if open_count == 0 && fixed_count == 0 {
+            card(p().raised).inner_margin(12).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(provider_logo(answer.by, 14.0));
+                    ui.label(RichText::new("Review").font(medium(14.0)).color(p().text));
+                    ui.label(RichText::new(answer.by.short_label()).size(12.0).color(p().muted));
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new("No findings in the reviewed lines.").color(p().muted));
+            });
+            return false;
+        }
+        if open_count == 0 {
+            card(p().raised)
+                .fill(p().good.gamma_multiply(0.08))
+                .stroke(Stroke::new(1.0, p().good.gamma_multiply(0.36)))
+                .inner_margin(Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(ico(icon::CHECK_CIRCLE).size(14.0).color(p().good));
+                        ui.add(egui::Label::new(RichText::new("All findings fixed").font(medium(13.5)).color(p().text)).truncate());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            chip(ui, p().good, "0 open");
+                        });
+                    });
+                });
+            ui.add_space(8.0);
+            findings_list(ui, |ui| {
+                for (n, fixed) in answer.fixed.iter().enumerate() {
+                    if n > 0 {
+                        finding_divider(ui);
+                    }
+                    fixed_row(ui, fixed);
+                }
+            });
+            return false;
+        }
         let mut focus = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add(provider_logo(answer.by, 14.0));
+            ui.label(RichText::new("Findings").font(medium(13.5)).color(p().text));
+            let summary = if answer.repeat {
+                format!("{open_count} open · {fixed_count} fixed")
+            } else {
+                format!("{open_count} found")
+            };
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(summary).size(12.0).color(p().faint)).truncate());
+            });
+        });
+        ui.add_space(6.0);
+        let filter = if answer.repeat {
+            findings_filter_bar(ui, &mut self.findings_filter, open_count, fixed_count);
+            ui.add_space(6.0);
+            self.findings_filter
+        } else {
+            FindingsFilter::All
+        };
+        let show_open = filter != FindingsFilter::Fixed;
+        let show_fixed = answer.repeat && filter != FindingsFilter::Open && fixed_count > 0;
+        if show_open {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                for severity in [Severity::Bug, Severity::Risk, Severity::Note] {
+                    let (word, color) = severity_style(severity);
+                    let n = answer.issues.iter().filter(|i| i.severity == severity).count();
+                    chip(ui, color, &format!("{word} · {n}"));
+                }
+            });
+            ui.add_space(6.0);
+        }
+        findings_list(ui, |ui| {
+            let mut drawn = 0;
+            if show_open {
+                for (n, issue) in answer.issues.iter().enumerate() {
+                    if drawn > 0 {
+                        finding_divider(ui);
+                    }
+                    drawn += 1;
+                    let (sev_word, sev_color) = severity_style(issue.severity);
+                    let dot_color = delta_style(issue.delta).map_or(sev_color, |(_, c)| c);
+                    Frame::new().inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 18.0), Sense::hover());
+                            ui.painter().circle_filled(egui::pos2(dot_rect.center().x, dot_rect.top() + 8.0), 4.0, dot_color);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.set_max_width(ui.available_width());
+                                ui.add(egui::Label::new(RichText::new(&issue.comment).size(12.5).color(p().text)).wrap());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 2.0);
+                                    ui.add(egui::Label::new(RichText::new(format!("{}:{}", issue.file, issue.line)).font(mono(11.0)).color(p().faint)).wrap());
+                                    ui.label(RichText::new(sev_word).font(medium(11.0)).color(sev_color));
+                                    if let Some((delta_word, delta_color)) = delta_style(issue.delta) {
+                                        let resp = ui.label(RichText::new(delta_word).font(medium(11.5)).color(delta_color));
+                                        if issue.delta == Delta::Moved
+                                            && let Some(from) = issue.moved_from
+                                        {
+                                            resp.on_hover_text(format!("Moved from line {from}"));
+                                        }
+                                    }
+                                });
+                                let id = ui.id().with(("lines", n));
+                                let mut show = ui.data(|d| d.get_temp::<bool>(id).unwrap_or_default());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                    if !issue.lines.is_empty() && ui.small_button(if show { "Hide lines" } else { "Show lines" }).clicked() {
+                                        show = !show;
+                                        ui.data_mut(|d| d.insert_temp(id, show));
+                                    }
+                                    if ui.small_button("Ask about it").clicked() {
+                                        self.finding = Some((index, n));
+                                        self.question = format!("How would I fix finding {} on line {}?", n + 1, issue.line);
+                                        focus = true;
+                                    }
+                                });
+                                if show && !issue.lines.is_empty() {
+                                    ui.add_space(2.0);
+                                    Frame::new().fill(p().code_bg).corner_radius(6).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        for (line, text) in &issue.lines {
+                                            let ink = match text.as_bytes().first() {
+                                                Some(b'+') => p().good,
+                                                Some(b'-') => p().bad,
+                                                _ => p().muted,
+                                            };
+                                            ui.add(egui::Label::new(RichText::new(format!("{line:>4} {text}")).font(mono(11.0)).color(ink)).wrap());
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                    });
+                }
+            }
+            if show_fixed {
+                for fixed in &answer.fixed {
+                    if drawn > 0 {
+                        finding_divider(ui);
+                    }
+                    drawn += 1;
+                    fixed_row(ui, fixed);
+                }
+            }
+            if drawn == 0 {
+                Frame::new().inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(RichText::new("No fixed findings yet.").size(12.5).color(p().faint));
+                });
+            }
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(url) = state.posted.get(&index) {
+                    ui.hyperlink_to("Posted on GitHub", url);
+                } else if !state.posting && ui.add(primary_button("Preview post…")).clicked() {
+                    self.preview = Some(Preview::new(pull.clone(), index, answer));
+                }
+            });
+        });
+        focus
+    }
+
+    fn answer(&mut self, ui: &mut Ui, pull: &Arc<PullInfo>, state: &Session, index: usize, answer: &Answer) -> bool {
         ui.horizontal_wrapped(|ui| {
             let title = match answer.action {
                 Action::Explain => "Explanation",
@@ -1095,58 +1334,7 @@ impl Detail {
         if !answer.question.is_empty() {
             ui.add(egui::Label::new(RichText::new(&answer.question).font(medium(13.0))).wrap());
         }
-        if answer.action == Action::Review {
-            if answer.issues.is_empty() {
-                ui.label("No findings in the reviewed lines.");
-                return false;
-            }
-            ui.horizontal_wrapped(|ui| {
-                for severity in [Severity::Bug, Severity::Risk, Severity::Note] {
-                    let (word, color) = severity_style(severity);
-                    let n = answer.issues.iter().filter(|i| i.severity == severity).count();
-                    chip(ui, color, &format!("{word} · {n}"));
-                }
-            });
-            for (n, issue) in answer.issues.iter().enumerate() {
-                let (word, color) = severity_style(issue.severity);
-                ui.add_space(4.0);
-                let frame = Frame::new().fill(p().page).inner_margin(10).corner_radius(8).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(word).font(medium(12.0)).color(color));
-                        ui.add(egui::Label::new(RichText::new(format!("{}:{}", issue.file, issue.line)).font(mono(12.0)).color(p().muted)).wrap());
-                    });
-                    ui.add(egui::Label::new(&issue.comment).wrap());
-                    let id = ui.id().with(("lines", n));
-                    let mut show = ui.data(|d| d.get_temp::<bool>(id).unwrap_or_default());
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.small_button(if show { "Hide lines" } else { "Show lines" }).clicked() {
-                            show = !show;
-                            ui.data_mut(|d| d.insert_temp(id, show));
-                        }
-                        if ui.small_button("Ask about it").clicked() {
-                            self.finding = Some((index, n));
-                            self.question = format!("How would I fix finding {} on line {}?", n + 1, issue.line);
-                            focus = true;
-                        }
-                    });
-                    if show {
-                        for (line, text) in &issue.lines {
-                            let ink = match text.as_bytes().first() {
-                                Some(b'+') => p().good,
-                                Some(b'-') => p().bad,
-                                _ => p().muted,
-                            };
-                            ui.add(egui::Label::new(RichText::new(format!("{line:>4} {text}")).font(mono(11.5)).color(ink)).wrap());
-                        }
-                    }
-                });
-                let rect = frame.response.rect;
-                ui.painter().vline(rect.left() + 1.5, rect.top() + 7.0..=rect.bottom() - 7.0, Stroke::new(3.0, color));
-            }
-        } else {
-            ui.add(egui::Label::new(&answer.text).wrap().selectable(true));
-        }
+        ui.add(egui::Label::new(&answer.text).wrap().selectable(true));
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if answer.action == Action::Describe && ui.button("Copy").clicked() {
@@ -1154,11 +1342,114 @@ impl Detail {
             }
             if let Some(url) = state.posted.get(&index) {
                 ui.hyperlink_to("Posted on GitHub", url);
-            } else if !(state.posting || stale && answer.action == Action::Review) && ui.button("Preview post…").clicked() {
+            } else if !state.posting && ui.button("Preview post…").clicked() {
                 self.preview = Some(Preview::new(pull.clone(), index, answer));
             }
         });
-        focus
+        false
+    }
+}
+
+fn findings_list(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(p().page)
+        .stroke(Stroke::new(1.0, p().line))
+        .corner_radius(10)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            body(ui);
+        });
+}
+
+fn finding_divider(ui: &mut Ui) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 1.0), Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p().line));
+}
+
+fn fixed_row(ui: &mut Ui, fixed: &helper::FixedIssue) {
+    Frame::new().inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 18.0), Sense::hover());
+            ui.painter().circle_filled(egui::pos2(dot_rect.center().x, dot_rect.top() + 8.0), 4.0, p().good);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.set_max_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(&fixed.comment).size(12.5).color(p().faint)).wrap());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 2.0);
+                    ui.add(egui::Label::new(RichText::new(format!("{}:{}", fixed.file, fixed.line)).font(mono(11.0)).color(p().faint)).wrap());
+                    ui.label(RichText::new("Fixed").font(medium(11.5)).color(p().good)).on_hover_text("The latest review did not raise this again");
+                });
+            });
+        });
+    });
+}
+
+fn findings_filter_bar(ui: &mut Ui, filter: &mut FindingsFilter, open: usize, fixed: usize) {
+    let options = [
+        (FindingsFilter::All, format!("All ({})", open + fixed)),
+        (FindingsFilter::Open, format!("Open ({open})")),
+        (FindingsFilter::Fixed, format!("Fixed ({fixed})")),
+    ];
+    let font = medium(11.5);
+    let inner_w = (ui.available_width() - 6.0).max(1.0);
+    let widest = options
+        .iter()
+        .map(|(_, label)| ui.painter().layout_no_wrap(label.clone(), font.clone(), p().muted).size().x + 12.0)
+        .fold(0.0_f32, f32::max);
+    let col_w = ((inner_w - 4.0) / 3.0).max(1.0);
+    Frame::new().fill(p().tint).corner_radius(9).inner_margin(3).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        if col_w >= widest {
+            let (track, _) = ui.allocate_exact_size(egui::vec2(inner_w, 26.0), Sense::hover());
+            for (idx, (value, label)) in options.iter().enumerate() {
+                let active = *filter == *value;
+                let left = track.left() + idx as f32 * (col_w + 2.0);
+                let rect = egui::Rect::from_min_size(egui::pos2(left, track.top()), egui::vec2(col_w, 26.0));
+                let resp = ui.interact(rect, ui.id().with(("findings-filter", idx)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if active {
+                    ui.painter().rect_filled(rect, 7, p().raised);
+                    ui.painter().rect_stroke(rect, 7, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, 7, p().wash);
+                }
+                let galley = ui.painter().layout_no_wrap(label.clone(), font.clone(), if active { p().text } else { p().muted });
+                let pos = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0);
+                ui.painter().galley(pos, galley, if active { p().text } else { p().muted });
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, active, label.clone()));
+                if resp.clicked() {
+                    *filter = *value;
+                }
+            }
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+                for (value, label) in options {
+                    let active = *filter == value;
+                    let btn = egui::Button::new(RichText::new(label).font(font.clone()).color(if active { p().text } else { p().muted }))
+                        .fill(if active { p().raised } else { Color32::TRANSPARENT })
+                        .stroke(if active { Stroke::new(1.0, p().line) } else { Stroke::NONE })
+                        .corner_radius(7)
+                        .min_size(egui::vec2(0.0, 24.0));
+                    if ui.add(btn).clicked() {
+                        *filter = value;
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn delta_style(delta: Delta) -> Option<(&'static str, Color32)> {
+    match delta {
+        Delta::Plain => None,
+        Delta::New => Some(("New", p().bad)),
+        Delta::Back => Some(("Back", p().orange)),
+        Delta::Moved => Some(("Moved", p().faint)),
     }
 }
 
@@ -1408,6 +1699,8 @@ mod tests {
                 text: text.into(),
                 issues: vec![],
                 skipped: 0,
+                repeat: false,
+                fixed: vec![],
             })];
             let detail = draw(&mut app, &mut browser, width);
             assert!(
@@ -1428,8 +1721,13 @@ mod tests {
                     comment: "An empty selection still starts a job.".into(),
                     deleted: false,
                     lines: vec![(87, "+start();".into())],
+                    code_line: "start();".into(),
+                    delta: Delta::New,
+                    moved_from: None,
                 }],
                 skipped: 1,
+                repeat: false,
+                fixed: vec![],
             });
             session.lock().unwrap().answers = vec![review.clone()];
             let finding = draw(&mut app, &mut browser, width);
@@ -1574,5 +1872,117 @@ mod tests {
         app.open_pull("https://github.com/team/repo/pull/99".into());
         assert!(app.editor.tab == changes::RightTab::Pulls && app.show_changes);
         assert_eq!(app.pull_browser.detail.unwrap().number, Some(99));
+    }
+
+    #[test]
+    fn findings_states_render_repeat_first_clean_and_stale() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let project = core.open_project(dir.0.to_str().unwrap());
+        let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
+        app.project = Some(project.clone());
+        app.signed_in = [true; 3];
+        let info = Arc::new(pull());
+        let session = core.pull_session(&project, &info.pr.url);
+        let mut browser = Browser::default();
+        browser.sync(project, None);
+        browser.detail = Some(Detail {
+            number: Some(42),
+            url: Some(info.pr.url.clone()),
+            pull: Some(info.clone()),
+            checked: Some(Instant::now()),
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let draw = |app: &mut App, browser: &mut Browser, width: f32| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1200.0))),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                Frame::new().inner_margin(Margin::symmetric(12, 0)).show(ui, |ui| browser.show(ui, app, None, &[], false));
+                assert!(ui.min_rect().right() <= width + 1.0, "{:?}", ui.min_rect());
+            });
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let make_issue = |line, delta, moved_from, comment: &str| helper::Issue {
+            severity: Severity::Bug,
+            file: "upload.rs".into(),
+            line,
+            comment: comment.into(),
+            deleted: false,
+            lines: vec![(line, "+send();".into())],
+            code_line: "send();".into(),
+            delta,
+            moved_from,
+        };
+        let fixed_issue = helper::FixedIssue {
+            severity: Severity::Risk,
+            file: "tests.rs".into(),
+            line: 112,
+            comment: "Timing test".into(),
+            deleted: false,
+        };
+
+        session.lock().unwrap().answers = vec![Arc::new(Answer {
+            action: Action::Review,
+            by: Provider::Codex,
+            head: "abc".into(),
+            cut: false,
+            question: String::new(),
+            text: String::new(),
+            issues: vec![
+                make_issue(42, Delta::New, None, "New problem"),
+                make_issue(18, Delta::Back, None, "Returned problem"),
+                make_issue(94, Delta::Moved, Some(80), "Moved problem"),
+                make_issue(10, Delta::Plain, None, "Unchanged problem"),
+            ],
+            skipped: 0,
+            repeat: true,
+            fixed: vec![fixed_issue.clone()],
+        })];
+        let repeat = draw(&mut app, &mut browser, 320.0);
+        for expected in ["Findings", "4 open · 1 fixed", "All (5)", "Open (4)", "Fixed (1)", "New", "Back", "Moved", "Fixed", "Timing test"] {
+            assert!(repeat.contains(expected), "missing {expected} in {repeat}");
+        }
+
+        session.lock().unwrap().answers = vec![Arc::new(Answer {
+            action: Action::Review,
+            by: Provider::Codex,
+            head: "abc".into(),
+            cut: false,
+            question: String::new(),
+            text: String::new(),
+            issues: vec![],
+            skipped: 0,
+            repeat: true,
+            fixed: vec![fixed_issue],
+        })];
+        let clean = draw(&mut app, &mut browser, 320.0);
+        assert!(clean.contains("All findings fixed") && clean.contains("0 open") && clean.contains("Fixed"), "{clean}");
+
+        session.lock().unwrap().answers = vec![Arc::new(Answer {
+            action: Action::Review,
+            by: Provider::Codex,
+            head: "older".into(),
+            cut: false,
+            question: String::new(),
+            text: String::new(),
+            issues: vec![make_issue(1, Delta::New, None, "Old finding")],
+            skipped: 0,
+            repeat: false,
+            fixed: vec![],
+        })];
+        let stale = draw(&mut app, &mut browser, 320.0);
+        assert!(stale.contains("New commits pushed") && stale.contains("Outdated") && stale.contains("Re-review"), "{stale}");
     }
 }

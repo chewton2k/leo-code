@@ -124,6 +124,7 @@ const optimisticModels = new Map();
 const viewCache = new Map();
 const rowPreview = new Map();
 const pendingOutbound = new Map();
+const ruleOfferStates = new Map();
 const usageResetEls = new Map();
 
 const STATUS_LABELS = {
@@ -8470,10 +8471,13 @@ function showThread(data) {
     ran = data.ran || [];
     rev = data.rev;
   }
+  const offer = !remote && canSendHere && !locked ? thread.ruleOffer : null;
+  const ruleState = offer ? getRuleState(macId, thread.id, offer) : null;
+  const ruleKey = ruleState ? [offer.id, ruleState.mode, ruleState.editing, ruleState.ns, ruleState.existing, ruleState.busy, ruleState.error].join("|") : "";
   const planOffer = thread.planOffer || null;
   const planBy = planReviewers.get(current) || "";
   const outbound = pendingOutbound.get(current) || [];
-  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound]);
+  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound, ruleKey]);
   if (key === shown) return;
   const isInitial = seededThread !== `${macId}:${current}`;
   const atEnd = isInitial || pinnedToBottom;
@@ -8543,6 +8547,7 @@ function showThread(data) {
   }
   for (const text of thread.queue) nodes.push(cached("queue:" + text, text, () => el("div", "user queued", "Queued: " + text), false));
   for (const out of keptOutbound) nodes.push(cached("out:" + out.id, out, () => pendingBubble(out), true));
+  if (offer && ruleState) nodes.push(cached("rule:" + offer.id, ruleKey, () => renderRuleCard(thread.id, offer, ruleState), false));
   if (thread.status === "Running") {
     if (!workingNode) {
       workingNode = el("div", "working");
@@ -8571,6 +8576,225 @@ function showThread(data) {
     hasUnseenReply = true;
     setJumpVisible(true);
   }
+}
+
+const RULE_GROUPS = ["patterns", "decisions", "failures"];
+
+function getRuleState(macId, threadId, offer) {
+  const mapKey = `${macId}:${threadId}:${offer.id}`;
+  let st = ruleOfferStates.get(mapKey);
+  if (!st) {
+    st = {
+      mode: offer.secret ? "secret" : "offer",
+      editing: false,
+      ns: RULE_GROUPS.includes(offer.namespace) ? offer.namespace : "patterns",
+      key: offer.key || "",
+      rule: offer.rule || "",
+      existing: "",
+      undoId: "",
+      busy: false,
+      error: "",
+    };
+    ruleOfferStates.set(mapKey, st);
+  }
+  return st;
+}
+
+function redrawRuleOffer() {
+  if (!activeThread || !current) return;
+  shown = "";
+  showThread({ thread: activeThread, items, rev });
+}
+
+async function savePhoneRule(threadId, st, replace) {
+  if (st.busy) return;
+  st.busy = true;
+  st.error = "";
+  redrawRuleOffer();
+  try {
+    const response = await authed(`/api/threads/${encodeURIComponent(threadId)}/rules`, {
+      method: "POST",
+      body: JSON.stringify({
+        namespace: st.ns,
+        key: st.key,
+        rule: st.rule,
+        replace: Boolean(replace),
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (response.status === 401) {
+      signedOut();
+      return;
+    }
+    const payload = await response.json().catch(() => ({}));
+    if (response.ok && payload.saved) {
+      st.mode = "saved";
+      st.editing = false;
+      st.rule = payload.rule || st.rule.trim();
+      st.key = payload.key || st.key.trim();
+      st.ns = payload.namespace || st.ns;
+      st.undoId = payload.undoId || "";
+      st.existing = "";
+    } else if (payload.code === "secret") {
+      st.mode = "secret";
+      st.editing = false;
+    } else if (response.status === 409 && payload.code === "conflict") {
+      st.mode = "conflict";
+      st.editing = false;
+      st.existing = typeof payload.existing === "string" ? payload.existing : "";
+    } else {
+      st.error = typeof payload.error === "string" && payload.error ? payload.error : "Could not save rule.";
+    }
+  } catch (_) {
+    st.error = "Could not save rule. Try again.";
+  } finally {
+    st.busy = false;
+    redrawRuleOffer();
+  }
+}
+
+async function undoPhoneRule(threadId, st) {
+  if (st.busy || !st.undoId) return;
+  st.busy = true;
+  st.error = "";
+  redrawRuleOffer();
+  try {
+    const response = await authed(`/api/threads/${encodeURIComponent(threadId)}/rules/undo`, {
+      method: "POST",
+      body: JSON.stringify({ undoId: st.undoId }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (response.status === 401) {
+      signedOut();
+      return;
+    }
+    if (response.ok) {
+      st.undoId = "";
+      st.mode = "offer";
+    } else {
+      st.error = "Could not undo.";
+    }
+  } catch (_) {
+    st.error = "Could not undo. Try again.";
+  } finally {
+    st.busy = false;
+    redrawRuleOffer();
+  }
+}
+
+function renderRuleCard(threadId, offer, st) {
+  const mode = st.mode;
+  const card = el("section", `rule-card is-${mode}`);
+  const head = el("div", "rule-card-head");
+  const titleText =
+    mode === "saved" ? "Rule saved"
+      : mode === "secret" ? "Looks like a secret"
+        : mode === "conflict" ? "Replaces a rule"
+          : mode === "dismissed" ? "Dismissed"
+            : "Remember this?";
+  head.append(el("span", "rule-card-title", titleText));
+  if (mode === "offer") {
+    const editBtn = button(st.editing ? "Done" : "Edit", "rule-ghost", () => {
+      st.editing = !st.editing;
+      redrawRuleOffer();
+    });
+    head.append(editBtn);
+  } else if (mode === "secret") {
+    head.append(el("span", "rule-chip-bad", "Blocked"));
+  }
+  card.append(head);
+
+  let primaryBtn = null;
+  const syncPrimary = () => {
+    if (!primaryBtn) return;
+    primaryBtn.disabled = st.busy || !st.rule.trim() || !st.key.trim();
+  };
+
+  if (mode === "offer" && st.editing) {
+    const ruleArea = el("textarea", "rule-input");
+    ruleArea.rows = 2;
+    ruleArea.value = st.rule;
+    ruleArea.setAttribute("aria-label", "Rule");
+    ruleArea.addEventListener("input", () => {
+      st.rule = ruleArea.value;
+      syncPrimary();
+    });
+    const fields = el("div", "rule-edit-fields");
+    const groupRow = el("div", "rule-field-row");
+    groupRow.append(el("span", "rule-field-label", "Group"));
+    const seg = el("div", "segments");
+    for (const ns of RULE_GROUPS) {
+      const b = button(ns, "segment", () => {
+        st.ns = ns;
+        redrawRuleOffer();
+      });
+      b.setAttribute("aria-pressed", String(st.ns === ns));
+      seg.append(b);
+    }
+    groupRow.append(seg);
+    const keyRow = el("div", "rule-field-row");
+    keyRow.append(el("span", "rule-field-label", "Key"));
+    const keyInput = el("input", "rule-input mono");
+    keyInput.type = "text";
+    keyInput.value = st.key;
+    keyInput.setAttribute("aria-label", "Key");
+    keyInput.addEventListener("input", () => {
+      st.key = keyInput.value;
+      syncPrimary();
+    });
+    keyRow.append(keyInput);
+    fields.append(groupRow, keyRow);
+    card.append(ruleArea, fields);
+  } else if (mode === "secret") {
+    card.append(el("div", "rule-card-sub", "Remove the token before saving."));
+    const secretInput = el("input", "rule-input mono is-bad");
+    secretInput.type = "text";
+    secretInput.value = st.rule;
+    secretInput.setAttribute("aria-label", "Rule text");
+    secretInput.addEventListener("input", () => {
+      st.rule = secretInput.value;
+      syncPrimary();
+    });
+    card.append(secretInput);
+  } else if (mode === "conflict") {
+    card.append(el("div", "rule-card-sub", st.existing ? `Saved: \u201c${st.existing}\u201d` : st.rule));
+  } else if (mode === "dismissed") {
+    card.append(el("div", "rule-card-sub", "Nothing saved."));
+  } else {
+    card.append(el("div", "rule-card-sub", st.rule));
+  }
+
+  if (st.error) {
+    card.append(el("div", "rule-error", st.error));
+  }
+
+  const actions = el("div", "rule-actions");
+  if (mode === "saved") {
+    const undoBtn = button("Undo", "rule-btn soft", () => undoPhoneRule(threadId, st));
+    undoBtn.disabled = st.busy || !st.undoId;
+    actions.append(undoBtn);
+  } else if (mode === "dismissed") {
+    const showBtn = button("Show again", "rule-btn soft", () => {
+      st.mode = offer.secret ? "secret" : "offer";
+      redrawRuleOffer();
+    });
+    actions.append(showBtn);
+  } else {
+    const leftBtn = button(mode === "conflict" ? "Keep existing" : "Not now", "rule-btn soft", () => {
+      st.mode = "dismissed";
+      st.editing = false;
+      st.error = "";
+      redrawRuleOffer();
+    });
+    leftBtn.disabled = st.busy;
+    primaryBtn = button(mode === "conflict" ? "Replace" : "Save rule", "rule-btn primary", () => {
+      savePhoneRule(threadId, st, mode === "conflict");
+    });
+    syncPrimary();
+    actions.append(leftBtn, primaryBtn);
+  }
+  card.append(actions);
+  return card;
 }
 
 const screens = {
@@ -8687,6 +8911,25 @@ function prSeverityInfo(sev) {
   if (sev === "bug") return ["Bug", "is-bad"];
   if (sev === "risk") return ["Risk", "is-warn"];
   return ["Note", "is-link"];
+}
+
+function prDeltaInfo(delta) {
+  if (delta === "new") return ["New", "is-new"];
+  if (delta === "back") return ["Back", "is-back"];
+  if (delta === "moved") return ["Moved", "is-moved"];
+  return null;
+}
+
+function prFixedRow(it) {
+  const item = el("div", "pr-finding is-fixed");
+  const fHead = el("div", "pr-finding-head");
+  fHead.append(
+    el("span", "pr-finding-dot is-fixed"),
+    el("code", "pr-file-ref", `${it.file}:${it.line}`),
+    el("span", "pr-finding-delta is-fixed", "Fixed"),
+  );
+  item.append(fHead, el("p", "pr-plain-text", it.comment || ""));
+  return item;
 }
 
 function prAnswerHeading(action) {
@@ -8852,63 +9095,93 @@ function showPrDetail(data) {
       const sec = el("section", "block");
       const card = el("div", "group pr-answer-card");
       const head = el("div", "pr-answer-head");
-      head.append(el("strong", "", prAnswerHeading(ans.action)), el("span", "meta", ans.by || ""));
+      const issues = Array.isArray(ans.issues) ? ans.issues : [];
+      const fixed = Array.isArray(ans.fixed) ? ans.fixed : [];
+      if (ans.action === "review" && ans.stale) {
+        head.append(el("strong", "", "Outdated review"), el("span", "meta", "New commits"));
+        card.classList.add("pr-stale-card");
+      } else if (ans.action === "review" && !issues.length && fixed.length) {
+        head.append(el("strong", "", "All fixed"), el("span", "meta", "0 open"));
+        card.classList.add("pr-all-fixed");
+      } else if (ans.action === "review" && issues.length) {
+        const sum = ans.repeat ? `${issues.length} open · ${fixed.length} fixed` : `${issues.length} found`;
+        head.append(el("strong", "", "Findings"), el("span", "meta", sum));
+      } else {
+        head.append(el("strong", "", prAnswerHeading(ans.action)), el("span", "meta", ans.by || ""));
+      }
       card.append(head);
-      if (ans.stale) card.append(el("p", "pr-warn-text", "New commits since this answer."));
-      if (ans.cut) card.append(el("p", "pr-warn-text", "Large diff cut short. Covers only the first part."));
-      if (ans.skipped > 0) card.append(el("p", "meta", `Left out, outside diff: ${ans.skipped}`));
+      if (ans.stale && ans.action !== "review") card.append(el("p", "pr-warn-text", "New commits since this answer."));
+      if (ans.cut && !(ans.action === "review" && ans.stale)) card.append(el("p", "pr-warn-text", "Large diff cut short. Covers only the first part."));
+      if (ans.skipped > 0 && !(ans.action === "review" && ans.stale)) card.append(el("p", "meta", `Left out, outside diff: ${ans.skipped}`));
       if (ans.question) card.append(el("p", "pr-question-text", ans.question));
       if (ans.action === "review") {
-        const issues = Array.isArray(ans.issues) ? ans.issues : [];
-        if (!issues.length) {
+        if (ans.stale) {
+          card.append(el("p", "pr-plain-text", "Re-review to check the latest commit."));
+        } else if (!issues.length && !fixed.length) {
           card.append(el("p", "pr-plain-text", "No findings in the reviewed lines."));
         } else {
-          const chips = el("div", "pr-row-meta");
-          for (const sev of ["bug", "risk", "note"]) {
-            const [word, sCls] = prSeverityInfo(sev);
-            const count = issues.filter((it) => it.severity === sev).length;
-            chips.append(prChip(`${word} · ${count}`, sCls));
-          }
-          card.append(chips);
-          for (let n = 0; n < issues.length; n += 1) {
-            const it = issues[n];
-            const [word, sCls] = prSeverityInfo(it.severity);
-            const item = el("div", "pr-finding " + sCls);
-            const fHead = el("div", "pr-finding-head");
-            fHead.append(el("span", "pr-sev " + sCls, word), el("code", "pr-file-ref", `${it.file}:${it.line}`));
-            item.append(fHead, el("p", "pr-plain-text", it.comment || ""));
-            const lineKey = `${ans.index}:${n}`;
-            const open = prOpenLines.has(lineKey);
-            const actions = el("div", "pr-finding-actions");
-            if (Array.isArray(it.lines) && it.lines.length) {
-              const toggle = button(open ? "Hide lines" : "Show lines", "pr-pill-btn", () => {
-                if (prOpenLines.has(lineKey)) prOpenLines.delete(lineKey);
-                else prOpenLines.add(lineKey);
-                shown = "";
-                showPrDetail(data);
-              });
-              actions.append(toggle);
+          if (issues.length) {
+            const chips = el("div", "pr-row-meta");
+            for (const sev of ["bug", "risk", "note"]) {
+              const [word, sCls] = prSeverityInfo(sev);
+              const count = issues.filter((it) => it.severity === sev).length;
+              chips.append(prChip(`${word} · ${count}`, sCls));
             }
-            if (may("send") && !busy && allowed.length) {
-              actions.append(button("Ask about it", "pr-pill-btn", () => {
-                prFinding = [ans.index, n];
-                prQuestion = `How would I fix finding ${n + 1} on line ${it.line}?`;
-                shown = "";
-                showPrDetail(data);
-                const input = content.querySelector(".pr-ask-input");
-                if (input) input.focus();
-              }));
-            }
-            item.append(actions);
-            if (open && Array.isArray(it.lines) && it.lines.length) {
-              const code = el("div", "diff-view pr-snippet");
-              for (const [ln, txt] of it.lines) {
-                const kind = String(txt || "").startsWith("+") ? "is-add" : String(txt || "").startsWith("-") ? "is-del" : "";
-                code.append(el("div", "diff-line " + kind, `${ln} ${txt || ""}`));
+            card.append(chips);
+            for (let n = 0; n < issues.length; n += 1) {
+              const it = issues[n];
+              const [word, sCls] = prSeverityInfo(it.severity);
+              const delta = prDeltaInfo(it.delta);
+              const dotCls = delta ? delta[1] : sCls;
+              const item = el("div", "pr-finding " + sCls);
+              const fHead = el("div", "pr-finding-head");
+              fHead.append(
+                el("span", "pr-finding-dot " + dotCls),
+                el("span", "pr-sev " + sCls, word),
+                el("code", "pr-file-ref", `${it.file}:${it.line}`),
+              );
+              if (delta) {
+                const dEl = el("span", "pr-finding-delta " + delta[1], delta[0]);
+                if (it.delta === "moved" && it.movedFrom) dEl.title = `Moved from line ${it.movedFrom}`;
+                fHead.append(dEl);
               }
-              item.append(code);
+              item.append(fHead, el("p", "pr-plain-text", it.comment || ""));
+              const lineKey = `${ans.index}:${n}`;
+              const open = prOpenLines.has(lineKey);
+              const actions = el("div", "pr-finding-actions");
+              if (Array.isArray(it.lines) && it.lines.length) {
+                const toggle = button(open ? "Hide lines" : "Show lines", "pr-pill-btn", () => {
+                  if (prOpenLines.has(lineKey)) prOpenLines.delete(lineKey);
+                  else prOpenLines.add(lineKey);
+                  shown = "";
+                  showPrDetail(data);
+                });
+                actions.append(toggle);
+              }
+              if (may("send") && !busy && allowed.length) {
+                actions.append(button("Ask about it", "pr-pill-btn", () => {
+                  prFinding = [ans.index, n];
+                  prQuestion = `How would I fix finding ${n + 1} on line ${it.line}?`;
+                  shown = "";
+                  showPrDetail(data);
+                  const input = content.querySelector(".pr-ask-input");
+                  if (input) input.focus();
+                }));
+              }
+              item.append(actions);
+              if (open && Array.isArray(it.lines) && it.lines.length) {
+                const code = el("div", "diff-view pr-snippet");
+                for (const [ln, txt] of it.lines) {
+                  const kind = String(txt || "").startsWith("+") ? "is-add" : String(txt || "").startsWith("-") ? "is-del" : "";
+                  code.append(el("div", "diff-line " + kind, `${ln} ${txt || ""}`));
+                }
+                item.append(code);
+              }
+              card.append(item);
             }
-            card.append(item);
+          }
+          if ((ans.repeat || !issues.length) && fixed.length) {
+            for (const f of fixed) card.append(prFixedRow(f));
           }
         }
       } else {
@@ -8927,7 +9200,16 @@ function showPrDetail(data) {
         link.target = "_blank";
         link.rel = "noopener noreferrer";
         foot.append(link);
-      } else if (!sess.posting && !(ans.stale && ans.action === "review") && data.canPost && may("approve")) {
+      } else if (ans.action === "review") {
+        if (data.canPost && may("approve") && (ans.stale || issues.length)) {
+          const prevBtn = button("Preview post", "pr-pill-btn", () => openPrPreviewSheet(pull.number, ans.index));
+          prevBtn.disabled = Boolean(sess.posting || ans.stale || !issues.length);
+          foot.append(prevBtn);
+        }
+        const reBtn = button("Re-review", "pr-pill-btn is-primary", () => startPrAction("review", ""));
+        reBtn.disabled = busy || !may("send") || !allowed.length;
+        foot.append(reBtn);
+      } else if (!sess.posting && data.canPost && may("approve")) {
         foot.append(button("Preview post", "pr-pill-btn is-primary", () => openPrPreviewSheet(pull.number, ans.index)));
       }
       if (foot.children.length) card.append(foot);

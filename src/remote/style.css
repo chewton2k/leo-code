@@ -24,6 +24,7 @@
   --good-bg: rgba(26, 127, 55, 0.1);
   --bad: #cf222e;
   --warn: #9a6700;
+  --orange: #bc4c00;
   --warn-bg: #fbf3df;
   --bad-bg: #fdebec;
   --link: #0969da;
@@ -89,6 +90,7 @@
     --good-bg: rgba(63, 185, 80, 0.14);
     --bad: #f85149;
     --warn: #e3b341;
+    --orange: #f0883e;
     --warn-bg: rgba(227, 179, 65, 0.12);
     --bad-bg: rgba(248, 81, 73, 0.13);
     --link: #58a6ff;
@@ -6304,6 +6306,76 @@ header[data-mode="chat"]:has(#run-btn:not([hidden])) .header-pill .pill-btn {
   border-left-color: var(--warn);
 }
 
+.pr-finding.is-fixed {
+  border-left-color: var(--good);
+}
+
+.pr-finding.is-fixed .pr-plain-text {
+  color: var(--faint);
+}
+
+.pr-finding-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+  background: var(--link);
+}
+
+.pr-finding-dot.is-bad,
+.pr-finding-dot.is-new {
+  background: var(--bad);
+}
+
+.pr-finding-dot.is-back {
+  background: var(--orange);
+}
+
+.pr-finding-dot.is-moved {
+  background: var(--faint);
+}
+
+.pr-finding-dot.is-warn {
+  background: var(--warn);
+}
+
+.pr-finding-dot.is-fixed {
+  background: var(--good);
+}
+
+.pr-finding-delta {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pr-finding-delta.is-new {
+  color: var(--bad);
+}
+
+.pr-finding-delta.is-back {
+  color: var(--orange);
+}
+
+.pr-finding-delta.is-moved {
+  color: var(--faint);
+}
+
+.pr-finding-delta.is-fixed {
+  color: var(--good);
+}
+
+.pr-stale-card {
+  border: 1px solid color-mix(in srgb, var(--warn) 42%, transparent);
+  background: var(--warn-bg);
+}
+
+.pr-all-fixed {
+  border: 1px solid color-mix(in srgb, var(--good) 36%, transparent);
+  background: var(--good-bg);
+}
+
 .pr-finding-head {
   display: flex;
   flex-wrap: wrap;
@@ -6845,4 +6917,156 @@ main.terminal.is-kb .term-tools {
 
 .term-run-ico {
   color: var(--good);
+}
+
+.rule-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  margin: 8px 0 4px;
+}
+
+.rule-card.is-bad,
+.rule-card.is-secret {
+  border-color: var(--bad);
+}
+
+.rule-card.is-saved {
+  border-color: var(--good);
+}
+
+.rule-card.is-conflict {
+  border-color: var(--warn);
+}
+
+.rule-card.is-dismissed {
+  background: var(--page);
+  border-style: dashed;
+}
+
+.rule-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rule-card-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.rule-card-sub {
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  word-break: break-word;
+}
+
+.rule-chip-bad {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--bad);
+  background: var(--bad-bg);
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.rule-ghost {
+  margin: -10px -8px -10px 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  padding: 4px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.rule-edit-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.rule-field-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rule-field-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--faint);
+}
+
+.rule-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--page);
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.4;
+  resize: none;
+  outline: none;
+}
+
+.rule-input:focus {
+  border-color: var(--link);
+}
+
+.rule-input.mono {
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+
+.rule-input.is-bad {
+  border-color: var(--bad);
+}
+
+.rule-error {
+  font-size: 12.5px;
+  color: var(--bad);
+}
+
+.rule-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.rule-btn {
+  flex: 1;
+  border: 0;
+  border-radius: 10px;
+  padding: 9px 12px;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rule-btn.soft {
+  background: var(--tint);
+  color: var(--text);
+}
+
+.rule-btn.primary {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.rule-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
