@@ -664,23 +664,9 @@ function isIOS() {
   return /iPad|iPhone|iPod/.test(navigator.userAgent || "") || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 }
 
-function readTokenCookie() {
-  const match = document.cookie.match(/(?:^|;\s*)leo_token=([^;]+)/);
-  if (!match) return "";
-  try {
-    return decodeURIComponent(match[1]);
-  } catch {
-    return "";
-  }
-}
-
-function setTokenCookie(value) {
-  const secure = location.protocol === "https:" ? "; Secure" : "";
-  if (value) {
-    document.cookie = `leo_token=${encodeURIComponent(value)}; Path=/; Max-Age=600; SameSite=Strict${secure}`;
-  } else {
-    document.cookie = `leo_token=; Path=/; Max-Age=0; SameSite=Strict${secure}`;
-  }
+function handoff(method, key) {
+  const query = location.protocol === "https:" ? "?secure=1" : "";
+  return fetch("/api/handoff" + query, { method, headers: key ? { Authorization: "Bearer " + key } : {} });
 }
 
 function stored() {
@@ -691,14 +677,6 @@ function stored() {
       return saved;
     }
   } catch {}
-  const fromCookie = readTokenCookie();
-  if (fromCookie) {
-    try {
-      localStorage.setItem("leo-token", fromCookie);
-    } catch {}
-    if (isStandalone()) setTokenCookie("");
-    return fromCookie;
-  }
   return "";
 }
 
@@ -707,12 +685,27 @@ function keep(value) {
     localStorage.setItem("leo-token", value);
   } catch {}
   if (value) handToInstalledApp(value);
-  else setTokenCookie("");
+  else handoff("DELETE").catch(() => {});
 }
 
 // iOS copies cookies, and nothing else, into the app made by Add to Home Screen.
 function handToInstalledApp(value) {
-  if (isIOS() && !isStandalone() && location.protocol === "https:") setTokenCookie(value);
+  if (isIOS() && !isStandalone() && location.protocol === "https:") handoff("POST", value).catch(() => {});
+}
+
+async function takeHandoff() {
+  pairing = true;
+  route();
+  try {
+    const response = await handoff("PUT");
+    const key = response.ok ? (await response.json()).key : "";
+    if (key && !token) {
+      token = key;
+      keep(key);
+    }
+  } catch {}
+  pairing = false;
+  route();
 }
 
 function extractToken(raw) {
@@ -2772,7 +2765,7 @@ async function authed(path, options = {}) {
   const route = path.split("?")[0];
   if (new URL(route, location.origin).pathname !== route) throw 400;
   const used = token;
-  const response = await fetch(path, { ...options, headers: { ...options.headers, Authorization: "Bearer " + used } });
+  const response = await fetch(path, { ...options, credentials: "omit", headers: { ...options.headers, Authorization: "Bearer " + used } });
   if (response.status === 401 && used !== token) throw 0;
   return response;
 }
@@ -4739,6 +4732,10 @@ function renderProvidersScreen() {
 async function signOutPhone() {
   let pushFailed = false;
   let endpoint = pushState.endpoint;
+  let shareMayStay = false;
+  await api("/api/preview/stop", {}).catch((error) => {
+    shareMayStay = error !== 401;
+  });
   try {
     const registration = await navigator.serviceWorker?.getRegistration();
     const subscription = await registration?.pushManager?.getSubscription();
@@ -4757,7 +4754,9 @@ async function signOutPhone() {
     }
   }
   signedOut("manual");
-  if (pushFailed) {
+  if (shareMayStay) {
+    note("Signed out, but could not reach your Mac. Remove this phone on your Mac to stop a shared app.", "error");
+  } else if (pushFailed) {
     note("Signed out, but could not turn off push notifications. Remove this device on your Mac to clear them.", "error");
   }
 }
@@ -5956,6 +5955,7 @@ function syncChangesBar(data) {
   if (!step && !action) return hideChangesBar();
   changesBar.classList.toggle("is-form", Boolean(step));
   changesBarText.hidden = Boolean(step);
+  changesBarBtn.hidden = false;
   commitMessage.hidden = step !== "commit";
   changesBarAlt.hidden = !(step && action?.run);
   changesBarAlt.textContent = step ? action?.label || "" : "";
@@ -6118,6 +6118,72 @@ async function startScript(script) {
   }
 }
 
+function portRow(port) {
+  const form = el("form", "port-row");
+  const input = el("input", "port-field");
+  input.type = "text";
+  input.inputMode = "numeric";
+  input.pattern = "[0-9]*";
+  input.maxLength = 5;
+  input.placeholder = "Port, such as 3000";
+  input.setAttribute("aria-label", "Port of a running app");
+  input.value = port || "";
+  const go = el("button", "sheet-btn primary", "Open");
+  go.type = "submit";
+  form.append(input, go);
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    if (input.value) openPreview(Number(input.value));
+  };
+  return form;
+}
+
+function openPortSheet() {
+  openActionSheet("Open a running app", [
+    el("p", "sheet-ask", "Type the port your app is running on."),
+    portRow(),
+  ]);
+}
+
+async function openPreview(port) {
+  const thread = current;
+  const loading = openActionSheet("Open a running app", [loadingSkeleton()]);
+  let data;
+  try {
+    data = await apiAction(`/api/threads/${thread}/preview`, { port });
+  } catch (error) {
+    if (error?.status === 401) return signedOut();
+    if (!actionSheetOpen || actionSheetToken !== loading) return;
+    openActionSheet("Open a running app", [el("p", "sheet-warn", error?.message || "Could not open the app."), portRow(port)]);
+    return;
+  }
+  if (!actionSheetOpen || actionSheetToken !== loading) return;
+  const secure = location.protocol === "https:";
+  const link = el("a", "sheet-btn primary sheet-link", "Open app");
+  link.href = `${location.protocol}//${location.hostname}:${secure ? data.tlsPort : data.port}/__leo/open?ticket=${data.ticket}${secure ? "&secure=1" : ""}`;
+  link.target = "_blank";
+  link.rel = "noopener";
+  link.onclick = () => setTimeout(() => closeActionSheet(true), 300);
+  const stop = button("Stop sharing", "sheet-btn danger", () => stopPreview(thread));
+  openActionSheet(`Port ${port} is ready`, [
+    el("p", "sheet-ask", "Opens in your browser. Only this phone can see it, until you stop sharing, 12 hours pass or Leo quits."),
+    link,
+    stop,
+  ]);
+}
+
+async function stopPreview(thread) {
+  closeActionSheet(true);
+  try {
+    await apiAction(`/api/threads/${thread}/preview/stop`, {});
+    note("Stopped sharing the app", "good");
+    if (current === thread && view.name === "run") await poll();
+  } catch (error) {
+    if (error?.status === 401) return signedOut();
+    note(error?.message || "Could not stop sharing.", "error");
+  }
+}
+
 async function openRunSheet() {
   const thread = current;
   const loading = openActionSheet("Run on your Mac", [loadingSkeleton()]);
@@ -6156,8 +6222,17 @@ async function openRunSheet() {
     row.append(icon("file", "glyph"), label, icon("chevron", "row-chevron"));
     card.append(row);
   }
-  const nodes = data.blocked ? [el("p", "sheet-warn", data.blocked), card] : [card];
-  nodes.push(el("p", "setting-footer", "Add or change scripts on your Mac."));
+  if (data.sharing) {
+    const row = button("", "row", () => stopPreview(thread));
+    const label = el("span", "label");
+    label.append(el("span", "name", `Stop sharing port ${data.sharing}`), el("span", "meta", "Your app is open to this phone"));
+    row.append(icon("stop", "glyph"), label);
+    card.append(row);
+  }
+  const nodes = data.blocked ? [el("p", "sheet-warn", data.blocked)] : [];
+  if (card.childElementCount) nodes.push(card);
+  nodes.push(el("p", "setting-footer", data.scripts.length ? "Add or change scripts on your Mac." : "No saved scripts yet. Add them on your Mac."));
+  if (!data.blocked) nodes.push(el("h3", "port-title", "Open a running app"), portRow());
   openActionSheet("Run on your Mac", nodes);
 }
 
@@ -6205,14 +6280,20 @@ function showRun(data) {
     output.textContent = text;
     if (follow) content.scrollTop = content.scrollHeight;
   }
-  if (run.running || !may("approve") || data.blocked || !data.scripts.includes(run.script)) return hideChangesBar();
-  changesBar.classList.add("is-form");
-  changesBarText.hidden = true;
+  const offered = !data.blocked && (run.running || data.scripts.includes(run.script));
+  if (!may("approve") || (!offered && !data.sharing)) return hideChangesBar();
+  const port = run.running ? Number(run.output.match(/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d{4,5})/)?.[1]) || 0 : 0;
+  changesBar.classList.toggle("is-form", !run.running || Boolean(data.sharing));
+  changesBarText.hidden = !run.running || Boolean(data.sharing);
   commitMessage.hidden = true;
-  changesBarAlt.hidden = true;
-  changesBarBtn.textContent = "Run again";
+  changesBarBtn.hidden = !offered;
+  changesBarAlt.hidden = !data.sharing;
+  changesBarAlt.textContent = `Stop sharing port ${data.sharing}`;
+  changesBarAlt.onclick = data.sharing ? () => stopPreview(thread) : null;
+  changesBarText.textContent = port ? `Running on port ${port}` : "Running an app?";
+  changesBarBtn.textContent = run.running ? (port ? "Open app" : "Open a port") : "Run again";
   changesBarBtn.disabled = false;
-  changesBarBtn.onclick = () => startScript(run.script);
+  changesBarBtn.onclick = !run.running ? () => startScript(run.script) : port ? () => openPreview(port) : openPortSheet;
   showChangesBar();
 }
 
@@ -6873,7 +6954,7 @@ function showThread(data) {
   filesBtn.hidden = !showFilesBtn;
   if (remote) changesBtn.hidden = true;
   else renderChangesPill(thread);
-  const showRunBtn = !remote && canApproveHere && !locked && Boolean(thread.hasScripts);
+  const showRunBtn = !remote && canApproveHere && !locked && Boolean(thread.canRun);
   runBtn.hidden = !showRunBtn;
   runBtn.classList.toggle("is-running", Boolean(thread.scriptRunning));
   runBtn.setAttribute("aria-label", thread.scriptRunning ? "Running script" : "Run");
@@ -7989,4 +8070,7 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 applyLook();
-route();
+// Earlier versions left the key in a cookie that scripts could read.
+document.cookie = "leo_token=; Path=/; Max-Age=0; SameSite=Strict";
+if (!token && isIOS() && isStandalone() && !location.hash.includes("token=")) takeHandoff();
+else route();

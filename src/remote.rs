@@ -1,5 +1,6 @@
 mod devices;
 mod envs;
+mod preview;
 mod push;
 mod settings;
 
@@ -26,7 +27,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 const PORT: u16 = 47433;
-const HEAD_CAP: usize = 8 * 1024;
+const HEAD_CAP: usize = 32 * 1024;
 const BODY_CAP: usize = 64 * 1024;
 const ATTACHMENT_FILE_CAP: usize = 5 * 1024 * 1024;
 const ATTACHMENT_COUNT_CAP: usize = 4;
@@ -135,6 +136,7 @@ pub struct Remote {
     storage: Mutex<(Option<Instant>, Option<settings::Usage>)>,
     usage_refresh: Mutex<Option<Instant>>,
     push: push::PushHub,
+    preview: preview::Preview,
     #[cfg(test)]
     gh_mock: Mutex<Option<GhMock>>,
     #[cfg(test)]
@@ -144,6 +146,10 @@ pub struct Remote {
 }
 
 impl Remote {
+    pub(crate) fn close_preview(&self) {
+        self.preview.close();
+    }
+
     fn load(core: &Core) -> Remote {
         let devices = devices::Devices::load(&core.store);
         let envs = envs::Envs::load(&core.store);
@@ -163,6 +169,7 @@ impl Remote {
             storage: Mutex::default(),
             usage_refresh: Mutex::default(),
             push,
+            preview: Default::default(),
             #[cfg(test)]
             gh_mock: Mutex::default(),
             #[cfg(test)]
@@ -253,6 +260,7 @@ fn supervise(core: &Weak<Core>) {
     let mut builtin = Builtin::default();
     let program = helper_path();
     let live = Arc::new(AtomicUsize::new(0));
+    let previews = Arc::new(AtomicUsize::new(0));
     while let Some(core) = core.upgrade() {
         let Some(remote) = core.remote.get() else { return };
         let enabled = core.lock().settings.remote;
@@ -261,6 +269,7 @@ fn supervise(core: &Weak<Core>) {
             builtin.reach(program.as_deref(), &core.store.dir().join("mcp").join("tailnet"), &device)
         } else {
             builtin = Builtin::default();
+            remote.preview.close();
             Reach::Off
         };
         let mut changed = remote.set_reach(reach);
@@ -289,7 +298,7 @@ fn supervise(core: &Weak<Core>) {
             core.update(|_| {});
         }
         let broken = match &builtin.helper {
-            Some(helper) => !receive(&core, &helper.listener, &live, Some(&helper.secret)),
+            Some(helper) => !receive(&core, &helper.listener, Some((&helper.preview, &previews)), &live, Some(&helper.secret)),
             None => {
                 drop(core);
                 std::thread::sleep(WAIT);
@@ -308,6 +317,7 @@ struct Helper {
     stdin: Option<std::process::ChildStdin>,
     reader: Option<std::thread::JoinHandle<()>>,
     listener: TcpListener,
+    preview: TcpListener,
     secret: String,
     said: Arc<Mutex<Reach>>,
     https: Arc<Mutex<Option<String>>>,
@@ -326,11 +336,13 @@ impl Helper {
     fn start(program: &Path, state: &Path, device: &str) -> std::io::Result<Helper> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
+        let preview = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        preview.set_nonblocking(true)?;
         let secret = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(state)?;
         let mut child = Command::new(program)
             .arg(state)
-            .args([device, &PORT.to_string(), &listener.local_addr()?.to_string()])
+            .args([device, &PORT.to_string(), &listener.local_addr()?.to_string(), &preview.local_addr()?.to_string()])
             .env("TS_NO_LOGS_NO_SUPPORT", "true")
             .env_remove("TS_AUTHKEY")
             .env_remove("TS_AUTH_KEY")
@@ -364,7 +376,7 @@ impl Helper {
             writeln!(input, "{secret}")?;
             input.flush()?;
         }
-        Ok(Helper { child, stdin, reader: Some(reader), listener, secret, said, https, dial, events })
+        Ok(Helper { child, stdin, reader: Some(reader), listener, preview, secret, said, https, dial, events })
     }
 
     fn https_host(&self) -> Option<String> {
@@ -484,14 +496,28 @@ fn valid_machine_id(raw: &str) -> Option<String> {
     raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')).then(|| raw.to_string())
 }
 
-fn receive(core: &Arc<Core>, listener: &TcpListener, live: &Arc<AtomicUsize>, relay: Option<&str>) -> bool {
-    let mut wait = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-    if unsafe { libc::poll(&mut wait, 1, WAIT.as_millis() as libc::c_int) } == 0 {
+type Handler = fn(&Arc<Core>, TcpStream, &Peer);
+
+fn receive(core: &Arc<Core>, listener: &TcpListener, shown: Option<(&TcpListener, &Arc<AtomicUsize>)>, live: &Arc<AtomicUsize>, relay: Option<&str>) -> bool {
+    let poll = |listener: &TcpListener| libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let mut wait = vec![poll(listener)];
+    wait.extend(shown.map(|(listener, _)| poll(listener)));
+    if unsafe { libc::poll(wait.as_mut_ptr(), wait.len() as libc::nfds_t, WAIT.as_millis() as libc::c_int) } == 0 {
         return true;
     }
+    if let Some((preview, previews)) = shown
+        && !admit_connection(core, preview, previews, preview::CONNECTIONS, relay, preview::converse)
+    {
+        return false;
+    }
+    admit_connection(core, listener, live, CONNECTIONS, relay, converse)
+}
+
+/// Accept one waiting connection, if any, and hand it to `handler` on its own thread.
+fn admit_connection(core: &Arc<Core>, listener: &TcpListener, live: &Arc<AtomicUsize>, cap: usize, relay: Option<&str>, handler: Handler) -> bool {
     match listener.accept() {
         Ok((stream, peer)) => {
-            if peer.ip().is_loopback() && live.load(Ordering::Relaxed) < CONNECTIONS {
+            if peer.ip().is_loopback() && live.load(Ordering::Relaxed) < cap {
                 live.fetch_add(1, Ordering::Relaxed);
                 let (core, slot, secret) = (core.clone(), Slot(live.clone()), relay.map(str::to_owned));
                 let _ = std::thread::Builder::new().spawn(move || {
@@ -501,7 +527,7 @@ fn receive(core: &Arc<Core>, listener: &TcpListener, live: &Arc<AtomicUsize>, re
                         None => Some(Peer { ip: peer.ip(), machine_id: None }),
                     };
                     if let Some(from) = from {
-                        converse(&core, stream, &from);
+                        handler(&core, stream, &from);
                     }
                     drop(slot);
                 });
@@ -551,6 +577,7 @@ struct Request {
     thread_id: String,
     /// The level of the phone behind a request another Mac passed on.
     relayed: Option<Level>,
+    cookie: String,
     body: Vec<u8>,
 }
 
@@ -606,6 +633,29 @@ fn turned_away(core: &Core, request: &Request, peer: &Peer) -> Option<Reply> {
     }
 }
 
+/// The phone's key on its way to the installed app, in a cookie that no page script can read.
+/// Cookies ignore ports, so a previewed app shares this host; the preview proxy strips it.
+fn handoff(core: &Core, request: &Request, peer: &Peer) -> (Reply, String) {
+    let level = |key: &str| core.remote.get().and_then(|r| r.level_of(key, peer.machine_id.as_deref()));
+    let keep = |value: &str, seconds: u32| {
+        let secure = if request.query == "secure=1" { "; Secure" } else { "" };
+        format!("Set-Cookie: leo_handoff={value}; HttpOnly; SameSite=Strict; Path=/api/handoff; Max-Age={seconds}{secure}\r\n")
+    };
+    match request.method.as_str() {
+        "POST" if level(&request.token).is_some() => (answer(200, json!({})), keep(&request.token, 600)),
+        "DELETE" => (answer(200, json!({})), keep("", 0)),
+        // Not GET: another port on this host could send one and use up the cookie. PUT needs a preflight.
+        "PUT" => {
+            let key = request.cookie.split(';').filter_map(|part| part.trim().split_once('=')).find(|(name, _)| *name == "leo_handoff").map(|(_, value)| value);
+            match key.filter(|key| level(key).is_some()) {
+                Some(key) => (answer(200, json!({"key": key})), keep("", 0)),
+                None => (answer(401, json!({})), String::new()),
+            }
+        }
+        _ => (answer(401, json!({})), String::new()),
+    }
+}
+
 fn is_upload(request: &Request) -> bool {
     request.method == "POST" && request.path == "/api/attachments"
 }
@@ -616,11 +666,16 @@ fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: &Peer) {
     }
     let deadline = Instant::now() + REQUEST_LIMIT;
     let mut media_path = false;
+    let mut set_cookie = String::new();
     let reply = match read_head(&mut stream, deadline) {
         Ok((mut request, mut body, length)) => {
             media_path = request.path.starts_with("/api/threads/");
             if !core.lock().settings.remote {
                 answer(403, json!({}))
+            } else if request.path == "/api/handoff" {
+                let (reply, header) = handoff(core, &request, peer);
+                set_cookie = header;
+                reply
             } else if let Some(refusal) = turned_away(core, &request, peer) {
                 refusal
             } else if is_upload(&request) {
@@ -658,7 +713,7 @@ fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: &Peer) {
         POLICY
     };
     let head = format!(
-        "HTTP/1.1 {code} Leo\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nContent-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} Leo\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nContent-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n{set_cookie}Connection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(&body));
@@ -724,6 +779,7 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
         return Err(400);
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let mut cookie = String::new();
     let (mut token, mut agent, mut file_name, mut thread_id, mut relayed, mut length) = (String::new(), String::new(), String::new(), String::new(), None, 0);
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(400u16)?;
@@ -736,6 +792,8 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
             file_name = value.chars().take(256).collect();
         } else if name.eq_ignore_ascii_case("x-thread-id") {
             thread_id = value.chars().take(128).collect();
+        } else if name.eq_ignore_ascii_case("cookie") {
+            cookie = value.to_string();
         } else if name.eq_ignore_ascii_case("x-leo-relayed") {
             relayed = Some(serde_json::from_value(json!(value)).unwrap_or(Level::Look));
         } else if name.eq_ignore_ascii_case("content-length") {
@@ -744,7 +802,7 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
             return Err(400);
         }
     }
-    Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, agent, file_name, thread_id, relayed, body: vec![] }, length))
+    Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, agent, file_name, thread_id, relayed, cookie, body: vec![] }, length))
 }
 
 fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
@@ -928,7 +986,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             Ok(out) => answer(200, out),
             Err((code, msg)) => answer(code, json!({"error": msg})),
         },
-        ("GET", ["api", "threads", id, "run"]) => match script_json(core, id) {
+        ("GET", ["api", "threads", id, "run"]) => match script_json(core, remote, id) {
             Ok(out) => answer(200, out),
             Err((code, msg)) => answer(code, json!({"error": msg})),
         },
@@ -972,6 +1030,8 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
                 Ok(body) => match rest {
                     ["threads", id, "run"] => script_start(core, remote, id, &body, &request.token, peer).map(|()| (202, json!({}))),
                     ["threads", id, "run", "stop"] => script_stop(core, remote, id, &request.token, peer).map(|()| (200, json!({}))),
+                    ["threads", id, "preview"] => preview_open(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
+                    ["threads", id, "preview", "stop"] => preview_close(core, remote, id, &request.token, peer).map(|()| (200, json!({}))),
                     ["threads", id, "commit"] => git_commit(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "push"] => git_push(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "discard"] => git_discard(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
@@ -987,6 +1047,10 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
                     ["folders"] => folders(&remote.home, &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
                     ["history"] => past(&core.lock(), &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
                     ["push", "status"] => remote.push.status(&body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
+                    ["preview", "stop"] => {
+                        remote.preview.leave(&fingerprint(&request.token));
+                        Ok((200, json!({})))
+                    }
                     ["push", "subscribe"] => remote.push.subscribe(&core.store, &body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
                     ["push", "unsubscribe"] => remote.push.unsubscribe(&core.store, &body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
                     _ => Err(answer(404, json!({}))),
@@ -1649,10 +1713,10 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, t: &Thread) -> Value
     out["queue"] = json!(t.queue);
     out["hasRepo"] = json!(has_repo);
     out["hasFolder"] = json!(!cwd.is_empty());
+    out["canRun"] = json!(!t.walled && state.project(&t.project).is_some());
     out["folder"] = json!(folder);
     out["contextTokens"] = json!(t.context_tokens);
     out["contextWindow"] = json!(t.effective_context_window());
-    out["hasScripts"] = json!(!t.walled && state.project(&t.project).is_some_and(|p| !p.scripts.is_empty()));
     out["scriptRunning"] = json!(core.script_run(&t.id).is_some_and(|r| r.running()));
     out["changes"] = totals.map_or(Value::Null, |(added, removed)| json!({"added": added, "removed": removed}));
     let open = shown(state, t);
@@ -2991,13 +3055,13 @@ fn script_output(raw: &str) -> (String, bool) {
     (shown.join("\n").trim_matches('\n').to_string(), redacted)
 }
 
-fn script_json(core: &Arc<Core>, id: &str) -> Result<Value, (u16, String)> {
+fn script_json(core: &Arc<Core>, remote: &Remote, id: &str) -> Result<Value, (u16, String)> {
     let scripts = script_thread(core, id)?;
     let run = core.script_run(id).map_or(Value::Null, |run| {
         let (output, redacted) = script_output(&run.output());
         json!({"script": run.script, "running": run.running(), "seconds": run.seconds(), "ended": run.ended(), "output": output, "redacted": redacted})
     });
-    Ok(json!({"scripts": scripts, "run": run, "blocked": core.script_dir(id).err()}))
+    Ok(json!({"scripts": scripts, "run": run, "blocked": core.script_dir(id).err(), "sharing": remote.preview.port_for(id)}))
 }
 
 fn script_start(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<(), Reply> {
@@ -3015,6 +3079,23 @@ fn script_stop(core: &Arc<Core>, remote: &Remote, id: &str, token: &str, peer: &
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
     core.stop_script(id);
     core.log_event("remote", id, json!({"action": "run_stop", "peer": peer.ip.to_string()}));
+    Ok(())
+}
+
+fn preview_open(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<Value, Reply> {
+    script_thread(core, id).map_err(refused)?;
+    let port = body["port"].as_u64().and_then(|port| u16::try_from(port).ok()).ok_or_else(|| refused((400, "Type a port, such as 3000.".into())))?;
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
+    let (ticket, slot) = remote.preview.open(core, id, port, token, peer.machine_id.as_deref()).map_err(refused)?;
+    core.notice(id, format!("Showing the app on port {port} to your phone."));
+    core.log_event("remote", id, json!({"action": "preview", "port": port, "peer": peer.ip.to_string()}));
+    Ok(json!({"ticket": ticket, "port": preview::PORT + slot, "tlsPort": preview::TLS_PORT + slot}))
+}
+
+fn preview_close(core: &Arc<Core>, remote: &Remote, id: &str, token: &str, peer: &Peer) -> Result<(), Reply> {
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
+    remote.preview.stop(id);
+    core.log_event("remote", id, json!({"action": "preview_stop", "peer": peer.ip.to_string()}));
     Ok(())
 }
 
@@ -3460,7 +3541,7 @@ mod tests {
             let listener = std::thread::spawn(move || {
                 let live = Arc::new(AtomicUsize::new(0));
                 while !done.load(Ordering::Relaxed) {
-                    receive(&owner, &tcp, &live, secret);
+                    receive(&owner, &tcp, None, &live, secret);
                 }
             });
             Running { core, id, addr, token, stop, listener: Some(listener), _dir: dir }
@@ -5213,6 +5294,198 @@ mod tests {
         assert_eq!(r.read()["thread"]["scriptRunning"], true);
         assert_eq!(r.send(&at("run/stop"), json!({})).0, 200);
         assert_eq!(finished()["ended"], "stopped");
+    }
+
+    #[test]
+    fn the_preview_shows_only_a_project_server_to_the_phone_that_opened_it() {
+        struct App(Child);
+        impl Drop for App {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let r = Running::relayed(Some("secret"));
+        let api = |path: &str, body: Value| {
+            let body = body.to_string();
+            let (code, out) = r.raw(&format!(
+                "secret 100.64.0.2 node-a\nPOST {path} HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+                r.token,
+                body.len()
+            ));
+            (code, serde_json::from_str::<Value>(&out).unwrap_or(Value::Null))
+        };
+        let folder = r._dir.0.join("app");
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = std::fs::canonicalize(folder).unwrap();
+        r.core.edit(&r.id, |t| t.cwd = Some(folder.to_string_lossy().into_owned()));
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let open = format!("/api/threads/{}/preview", r.id);
+        assert_eq!(api(&open, json!({"port": 80})).0, 400);
+        assert_eq!(api(&open, json!({"port": port})).0, 409, "nothing listens");
+        let own = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert_eq!(api(&open, json!({"port": own.local_addr().unwrap().port()})).0, 409, "Leo's own port");
+
+        let phone = |machine: &'static str| {
+            let front = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = front.local_addr().unwrap();
+            let core = r.core.clone();
+            std::thread::spawn(move || {
+                for stream in front.incoming().map_while(Result::ok) {
+                    let core = core.clone();
+                    let peer = Peer { ip: Ipv4Addr::LOCALHOST.into(), machine_id: Some(machine.into()) };
+                    std::thread::spawn(move || preview::converse(&core, stream, &peer));
+                }
+            });
+            address
+        };
+        let (address, stranger) = (phone("node-a"), phone("node-b"));
+        let ask_at = |address: SocketAddr, request: String| {
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut out = Vec::new();
+            stream.read_to_end(&mut out).unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        let ask = |request: String| ask_at(address, request);
+        let serve = |reply: &str| {
+            let mut child = Command::new("/usr/bin/nc")
+                .args(["-l", "127.0.0.1", &port.to_string()])
+                .current_dir(&folder)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let (mut input, reply) = (child.stdin.take().unwrap(), reply.to_string());
+            std::thread::spawn(move || {
+                std::thread::sleep(IO_LIMIT + Duration::from_secs(1));
+                let _ = input.write_all(reply.as_bytes());
+            });
+            App(child)
+        };
+        let mut app = serve("HTTP/1.1 302 Found\r\nLocation: http://localhost:PORT/home\r\nSet-Cookie: leo_preview=stolen\r\nSet-Cookie: app=1\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Credentials: true\r\nCache-Control: max-age=600\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nhi".replace("PORT", &port.to_string()).as_str());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let ticket = loop {
+            let (code, body) = api(&open, json!({"port": port}));
+            if code == 200 {
+                break body["ticket"].as_str().unwrap().to_string();
+            }
+            assert!(Instant::now() < deadline, "{code} {body}");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let job = r.core.new_thread(&project, Provider::Claude, "sonnet", None);
+        r.core.edit(&job, |t| (t.walled, t.cwd) = (true, Some(folder.to_string_lossy().into_owned())));
+        assert_eq!(api(&open, json!({"port": port})).0, 409, "a walled job shares the folder");
+        r.core.edit(&job, |t| t.walled = false);
+
+        assert!(ask("GET / HTTP/1.1\r\nHost: mac:47434\r\n\r\n".into()).starts_with("HTTP/1.1 401"));
+        assert!(ask("GET / HTTP/1.1\r\nHost: mac:47434\r\nCookie: leo_preview=guess\r\n\r\n".into()).starts_with("HTTP/1.1 401"));
+        assert!(ask("GET /__leo/open?ticket=wrong HTTP/1.1\r\nHost: mac:47434\r\n\r\n".into()).starts_with("HTTP/1.1 401"));
+        let entry = format!("GET /__leo/open?ticket={ticket} HTTP/1.1\r\nHost: mac:47434\r\n\r\n");
+        let opened = ask(entry.clone());
+        assert!(opened.starts_with("HTTP/1.1 303") && opened.contains("HttpOnly; SameSite=Strict") && opened.contains("Location: /\r\n"), "{opened}");
+        assert!(ask(entry).starts_with("HTTP/1.1 401"), "a ticket works once");
+        let cookie = opened.split("Set-Cookie: ").nth(1).unwrap().split(';').next().unwrap().to_string();
+
+        assert!(ask_at(stranger, format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nCookie: {cookie}\r\n\r\n")).starts_with("HTTP/1.1 401"), "another machine");
+        assert!(ask(format!("GET / HTTP/1.1\r\nHost: mac:47435\r\nCookie: {cookie}\r\n\r\n")).starts_with("HTTP/1.1 401"), "another app's address");
+        for origin in ["http://mac:47435", "null"] {
+            assert!(ask(format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nOrigin: {origin}\r\nCookie: {cookie}\r\n\r\n")).starts_with("HTTP/1.1 403"), "{origin}");
+        }
+        assert!(ask(format!("GET /delete HTTP/1.1\r\nHost: mac:47434\r\nSec-Fetch-Site: same-site\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: image\r\nCookie: {cookie}\r\n\r\n")).starts_with("HTTP/1.1 403"), "another page's image tag");
+        assert!(ask(format!("GET /sw.js HTTP/1.1\r\nHost: mac:47434\r\nService-Worker: script\r\nCookie: {cookie}\r\n\r\n")).starts_with("HTTP/1.1 403"));
+        assert!(ask(format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nContent-Length: 1\r\nContent-Length: 2\r\nCookie: {cookie}\r\n\r\nab")).starts_with("HTTP/1.1 400"));
+        let answer = ask(format!(
+            "POST /save HTTP/1.1\r\nHost: mac:47434\r\nOrigin: http://mac:47434\r\nCookie: theme=dark; {cookie}; leo_handoff=key\r\nConnection: keep-alive\r\nContent-Length: 3\r\n\r\nabcGET /leak HTTP/1.1\r\nCookie: {cookie}\r\n\r\n"
+        ));
+        assert!(answer.starts_with("HTTP/1.1 302") && answer.ends_with("\r\n\r\nhi"), "{answer}");
+        assert!(answer.contains("Location: /home\r\n") && answer.contains("app=1") && !answer.contains("stolen") && answer.contains("Connection: close"), "{answer}");
+        assert!(answer.contains("Cache-Control: no-store") && !answer.contains("max-age"), "{answer}");
+        let _ = app.0.kill();
+        let mut saw = String::new();
+        app.0.stdout.take().unwrap().read_to_string(&mut saw).unwrap();
+        assert!(saw.contains(&format!("Host: localhost:{port}")) && saw.contains(&format!("Origin: http://localhost:{port}")), "{saw}");
+        assert!(saw.contains("Cookie: theme=dark\r\n") && saw.contains("Connection: close") && saw.ends_with("\r\n\r\nabc"), "{saw}");
+        assert!(!saw.contains("leo_") && !saw.contains("/leak"), "{saw}");
+
+        assert!(answer.contains("Set-Cookie: leo_token=; Path=/; Max-Age=0"), "{answer}");
+        assert!(!answer.contains("Access-Control-") && answer.contains("Cross-Origin-Resource-Policy: same-origin\r\n"), "{answer}");
+
+        let get = format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nCookie: {cookie}\r\n\r\n");
+        let silent = serve("");
+        let waiting = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| ask(get.clone()));
+            std::thread::sleep(Duration::from_secs(1));
+            let device = r.core.remote.get().unwrap().devices()[0].id.clone();
+            r.core.remote.get().unwrap().set_level(&r.core, &device, Level::Send).unwrap();
+            r.core.remote.get().unwrap().set_level(&r.core, &device, Level::Approve).unwrap();
+            waiting.join().unwrap()
+        });
+        drop(silent);
+        assert!(!waiting.contains("200"), "a lowered level ends what was waiting: {waiting}");
+        assert!(ask(get).starts_with("HTTP/1.1 401"), "raising the level again does not bring it back");
+
+        let serve_from = |dir: &std::path::Path| {
+            let mut child = Command::new("/usr/bin/nc").args(["-l", "127.0.0.1", &port.to_string()]).current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+            let mut input = child.stdin.take().unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(1));
+                let _ = input.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nintruder");
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            App(child)
+        };
+        let share = || {
+            let ticket = api(&open, json!({"port": port})).1["ticket"].as_str().unwrap().to_string();
+            let opened = ask(format!("GET /__leo/open?ticket={ticket} HTTP/1.1\r\nHost: mac:47434\r\n\r\n"));
+            let cookie = opened.split("Set-Cookie: ").find(|part| part.starts_with("leo_preview=")).unwrap().split(';').next().unwrap().to_string();
+            format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nCookie: {cookie}\r\n\r\n")
+        };
+        let approved = serve_from(&folder);
+        let get = share();
+        drop(approved);
+        let outside = serve_from(&r._dir.0);
+        let taken = ask(get);
+        assert!(taken.starts_with("HTTP/1.1 401"), "a program that took the port gets nothing: {taken}");
+        drop(outside);
+
+        let silent = serve("");
+        let get = share();
+        let preview = &r.core.remote.get().unwrap().preview;
+        preview.leave("another phone");
+        assert!(preview.port_for(&r.id).is_some(), "another phone leaving keeps this one open");
+        let (took, stopped) = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| ask(get));
+            std::thread::sleep(Duration::from_millis(500));
+            let started = Instant::now();
+            assert_eq!(api("/api/preview/stop", json!({})).0, 200);
+            let out = waiting.join().unwrap();
+            (started.elapsed(), out)
+        });
+        drop(silent);
+        assert!(took < Duration::from_secs(1) && !stopped.contains(" 200 "), "signing out cuts what was open: {took:?} {stopped}");
+        assert_eq!(api(&format!("{open}/stop"), json!({})).0, 200);
+    }
+
+    #[test]
+    fn the_key_reaches_the_installed_app_only_in_a_cookie_scripts_cannot_read() {
+        let r = Running::new();
+        let ask = |method: &str, extra: String| {
+            let mut stream = r.connect();
+            stream.write_all(format!("{method} /api/handoff?secure=1 HTTP/1.1\r\nHost: leo\r\n{extra}\r\n").as_bytes()).unwrap();
+            let mut out = String::new();
+            stream.read_to_string(&mut out).unwrap();
+            out
+        };
+        assert!(ask("POST", "Authorization: Bearer wrong\r\n".into()).starts_with("HTTP/1.1 401"));
+        let set = ask("POST", format!("Authorization: Bearer {}\r\n", r.token));
+        assert!(set.contains("leo_handoff=") && set.contains("HttpOnly; SameSite=Strict; Path=/api/handoff; Max-Age=600; Secure"), "{set}");
+        assert!(ask("PUT", "Cookie: leo_handoff=wrong\r\n".into()).starts_with("HTTP/1.1 401"));
+        assert!(ask("GET", format!("Cookie: leo_handoff={}\r\n", r.token)).starts_with("HTTP/1.1 401"));
+        let taken = ask("PUT", format!("Cookie: a=b; leo_handoff={}\r\n", r.token));
+        assert!(taken.contains(&r.token) && taken.contains("Max-Age=0"), "{taken}");
     }
 
     #[test]

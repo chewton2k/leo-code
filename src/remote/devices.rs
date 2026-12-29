@@ -50,7 +50,7 @@ pub(super) fn needs(method: &str, parts: &[&str]) -> Level {
         ("GET", ["api", "envs", "peers"]) => Approve,
         ("GET", ["api", "threads", _] | ["api", "threads", _, "changes" | "files" | "file"] | ["api", "threads", _, "pr", "check-log"] | ["api", "threads", _, "media", _, _]) => Look,
         ("GET", ["api", "projects", _, "icon"] | ["api", "sky", _]) => Look,
-        ("POST", ["api", "history"] | ["api", "push", "status" | "subscribe" | "unsubscribe"]) => Look,
+        ("POST", ["api", "history"] | ["api", "push", "status" | "subscribe" | "unsubscribe"] | ["api", "preview", "stop"]) => Look,
         ("POST", ["api", "env", "unlink"] | ["api", "envs", "refresh"]) => Look,
         ("POST", ["api", "envs", "pair"] | ["api", "envs", _, "remove"]) => Approve,
         ("PATCH", ["api", "envs", _, "notify"]) => Look,
@@ -440,8 +440,10 @@ impl Remote {
         let mut next = devices.list.clone();
         next[at].level = level;
         write_devices(&core.store, &next)?;
+        let phone = next[at].hash.clone();
         devices.list = next;
         devices.saved = unix_now();
+        self.preview.leave(&phone);
         Ok(())
     }
 
@@ -517,6 +519,7 @@ impl Remote {
         devices.list = next;
         devices.saved = unix_now();
         self.push.revoke(&core.store, &device.hash);
+        self.preview.leave(&device.hash);
         Ok(())
     }
 
@@ -533,6 +536,7 @@ impl Remote {
             devices.list = next;
             devices.saved = unix_now();
             self.push.revoke(&core.store, &device.hash);
+            self.preview.leave(&device.hash);
             true
         };
         if removed {

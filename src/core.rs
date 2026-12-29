@@ -1733,6 +1733,9 @@ impl Core {
         if !t.fixing() && crate::github::is_fix(&text) {
             t.harness.pull.fixing = Some(crate::state::Fixing { turn: t.turn + 1, from: None });
         }
+        if let Some(remote) = self.remote.get().filter(|_| t.fixing()) {
+            remote.close_preview();
+        }
         if t.auto && !t.is_worker() {
             t.effort = None;
         }

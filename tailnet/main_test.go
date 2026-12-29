@@ -35,7 +35,7 @@ func TestRelayNamesThePeerThenPassesBytesBothWays(t *testing.T) {
 	go func() {
 		conn, err := front.Accept()
 		if err == nil {
-			relay(conn, leo.Addr().String(), "s3cret", func(context.Context, string) string { return "node-abc123" })
+			relay(conn, leo.Addr().String(), "s3cret", func(context.Context, string) string { return "node-abc123" }, time.Minute)
 		}
 	}()
 	phone, err := net.Dial("tcp", front.Addr().String())

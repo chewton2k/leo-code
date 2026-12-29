@@ -1,6 +1,6 @@
 # Phone access
 
-Leo ships with [Tailscale](https://tailscale.com) built in, so the Mac needs nothing else installed. Install the Tailscale app on your phone and sign in. In Leo, open **Settings → Environments**, turn on **Let other devices connect**, press **Sign in to Tailscale** once, then **Pair a device**, choose what it may do and scan the code with the phone's camera (**Copy link** gives the same link). Opening the address without that link shows nothing. Depending on its level (below), a device can read your agents and captains, browse and read a thread's files (**All files** under Changes) and the log of a failed check, commit, push, discard a file or undo the last turn from Changes, run the project's saved scripts and watch their output, see project icons and the desktop sky background, send messages with attached images or files, switch provider, model, and reasoning effort, stop agents, approve or deny commands, start new threads as a chat, open or create projects, and see and change some settings. Consecutive tool steps fold into a compact summary line that expands on tap. Approvals need **Command approvals** set to **Ask first**.
+Leo ships with [Tailscale](https://tailscale.com) built in, so the Mac needs nothing else installed. Install the Tailscale app on your phone and sign in. In Leo, open **Settings → Environments**, turn on **Let other devices connect**, press **Sign in to Tailscale** once, then **Pair a device**, choose what it may do and scan the code with the phone's camera (**Copy link** gives the same link). Opening the address without that link shows nothing. Depending on its level (below), a device can read your agents and captains, browse and read a thread's files (**All files** under Changes) and the log of a failed check, commit, push, discard a file or undo the last turn from Changes, run the project's saved scripts and watch their output, open the app you are building in the phone's browser, see project icons and the desktop sky background, send messages with attached images or files, switch provider, model, and reasoning effort, stop agents, approve or deny commands, start new threads as a chat, open or create projects, and see and change some settings. Consecutive tool steps fold into a compact summary line that expands on tap. Approvals need **Command approvals** set to **Ask first**.
 
 The Mac joins your tailnet as its own device named `leo-<computer name>`. Remove it in the Tailscale admin console when you no longer want it.
 
@@ -40,10 +40,10 @@ The **Settings** tab splits phone preferences from Mac settings. Under **This ph
 | --- | --- |
 | Look only | read threads, files, changes, check logs, history, usage and settings; turn its own notifications on or off |
 | Send work (default for a new device) | also send messages and attachments, start threads, stop, archive, change a thread's model, Keep working, and ask the agent to fix a pull request |
-| Send and approve | also answer approvals and questions, commit, push, discard and undo changes, run saved scripts, create and merge pull requests, add folders and projects, change favorites and settings |
+| Send and approve | also answer approvals and questions, commit, push, discard and undo changes, run saved scripts, open a running app, create and merge pull requests, add folders and projects, change favorites and settings |
 
 - **Send work** is not a sandbox. With **Command approvals** set to **Run freely**, a message is enough to run commands.
-- On iPhone and iPad, a Safari tab on the `https://` address also keeps the token in a cookie for 10 minutes, renewed when the page loads or its Settings tab opens, because iOS copies only cookies into a Home Screen app. The app removes its copy once it has the token; add Leo after the 10 minutes and it asks for the pairing link. Leo itself never reads the cookie.
+- On iPhone and iPad, iOS copies only cookies into a Home Screen app, so a Safari tab on the `https://` address also keeps the token for 10 minutes in a cookie that page scripts cannot read, renewed when the page loads or its Settings tab opens. The Home Screen app trades that cookie for the token; add Leo after the 10 minutes and it asks for the pairing link.
 - A subscription is accepted only for the push services of Apple, Google, Mozilla and Microsoft, at most 16 of them, belongs to the device that made it, and is dropped when the service says it is gone.
 - Leo keeps only a fingerprint of each key on disk. It blocks commands naming the folder that holds it when the agent has to ask Leo first. Codex runs commands inside its sandbox without asking, and the check reads command text, so it is not a sandbox of its own.
 - After **Copy link**, the link stays on the clipboard until you copy something else, where any program on the Mac can read it.
@@ -85,6 +85,10 @@ The **Settings** tab splits phone preferences from Mac settings. Under **This ph
 | `GET /api/threads/{id}/run` | | `{scripts, run, blocked}`; the project's saved scripts and this thread's latest run `{script, running, seconds, ended, output, redacted}`. Needs **Send and approve** |
 | `POST /api/threads/{id}/run` | `{"script": "npm test"}` | 202; runs one saved script, exactly as written, in the thread's folder, outside every sandbox. `403` on walled threads, `409` if it is not a saved script, one is already running, or Leo is fixing a pull request there |
 | `POST /api/threads/{id}/run/stop` | | `{}`; stops it. Quitting Leo, or archiving or deleting the thread, stops it too |
+| `POST /api/threads/{id}/preview` | `{"port": 3000}` | `{ticket, port, tlsPort}`, the last two being this app's own ports; shares one dev server with this phone. `409` if nothing running from the thread's project folder listens there |
+| `POST /api/threads/{id}/preview/stop` | | `{}` |
+| `POST /api/preview/stop` | | `{}`; closes this phone's own preview, whatever its level. Sent on sign out |
+| `POST /api/handoff` | | Signs in the installed iOS app: the key goes into a cookie that scripts cannot read, for 10 minutes. `PUT` takes it, `DELETE` drops it |
 | `POST /api/threads/{id}/commit` | `{"message": "…", "version": "…"}` | `{commit}`; commits the staged files, or this thread's uncommitted files when nothing is staged. `409` if they changed since `version` was read |
 | `POST /api/threads/{id}/push` | `{"head": "…", "branch": "…"}` | `{pushed, branch}`; pushes the current branch to `origin`, only when asked. `409` if the branch or its head moved |
 | `POST /api/threads/{id}/discard` | `{"path": "…", "seen": "…"}` | `{path}`; discards one listed file's uncommitted changes and notes in the thread how to recover it |
@@ -108,6 +112,18 @@ An item is `{id, kind, text, detail, diff, attachments, failed, thread, question
 
 A request above the device's level gets `403` with `{needs, error}` and changes nothing; a route Leo does not list counts as **Send and approve**.
 
-Errors: 400 wrong request, unsupported model/effort/file type, too many attachments, or a `/leo:` command, 401 bad or removed key, 403 turned off, level too low, refused folder, Antigravity requested on a walled thread, or non-image attachment on a walled thread, 404 no such thread, item, project, icon, scene or folder, 409 already answered, expired, thread is busy, the provider is turned off or the folder already exists, 413 body over 64 KB (over 5 MB on `POST /api/attachments`, or over 10 MB total attachments per message), 431 headers over 8 KB, 500 a new folder or attachment could not be saved.
+Errors: 400 wrong request, unsupported model/effort/file type, too many attachments, or a `/leo:` command, 401 bad or removed key, 403 turned off, level too low, refused folder, Antigravity requested on a walled thread, or non-image attachment on a walled thread, 404 no such thread, item, project, icon, scene or folder, 409 already answered, expired, thread is busy, the provider is turned off or the folder already exists, 413 body over 64 KB (over 5 MB on `POST /api/attachments`, or over 10 MB total attachments per message), 431 headers over 32 KB, 500 a new folder or attachment could not be saved.
 
 The API has no terminal and no way to read arbitrary files, though a thread's items include the diffs and tool output the agent produced. Creating captains and renaming stay on the Mac.
+
+## Opening your app on the phone
+
+A thread's **Run** button can show a dev server, such as `localhost:3000`, in the phone's browser.
+
+- Each app is served on a port of its own (47434 to 47465, or 8443 to 8474 with HTTPS), so one app's page cannot read another's. Requests that name another address are refused.
+- Only the phone that opened it can reach it, while it stays paired at **Send and approve**. The level, the server and the folder are checked again as it is used.
+- One port at a time, and only a program running from the thread's project folder. A server inside Docker is refused, and so is one in a walled job's folder, or above it while that job is working. Starting a pull request fix stops sharing.
+- An app keeps its port, so what it stores on the phone is still there next time. After 32 different apps, the one opened longest ago gives up its port. Apps cannot install service workers.
+- **Only open apps you trust.** The browser treats ports on one computer as one site, so an app's code is not fully walled off from another previewed app: cookies can pass between them, over HTTP it can send requests to the other app (over HTTPS it can only open it), and a Leo tab loaded before this feature can still leave the phone's key where an app can read it until you reload that tab.
+- **Stop sharing**, signing out, turning phone access off, quitting Leo or 12 hours closes it at once. A phone that cannot reach your Mac while signing out says so.
+- The app is reached over your tailnet, never the public internet. If it calls a second local port, those calls do not work from the phone.

@@ -5499,6 +5499,41 @@ header[data-mode="chat"]:has(#run-btn:not([hidden])) .header-pill .pill-btn {
   padding: 0 7px;
 }
 
+.port-row {
+  display: flex;
+  gap: 10px;
+}
+
+.port-field {
+  flex: 1;
+  min-width: 0;
+  min-height: 48px;
+  padding: 0 14px;
+  background: var(--code);
+  border: 1px solid var(--card-line);
+  border-radius: 14px;
+  color: var(--text);
+  font: 16px var(--mono);
+}
+
+.port-row .sheet-btn {
+  padding: 0 22px;
+}
+
+.port-title {
+  margin: 6px 0 0;
+  padding: 0 2px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.sheet-link {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
+
 .s-st {
   display: inline-flex;
   align-items: center;

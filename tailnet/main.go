@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -75,12 +76,15 @@ type peerEntry struct {
 	Online bool   `json:"online"`
 }
 
+// Each previewed app gets its own port, so the phone's browser keeps the apps apart. Matches SLOTS in Leo.
+const previewPorts = 32
+
 func main() {
-	if len(os.Args) != 5 {
-		fmt.Fprintln(os.Stderr, "usage: leo-tailnet STATE_DIR HOSTNAME PORT LEO_ADDRESS")
+	if len(os.Args) != 6 {
+		fmt.Fprintln(os.Stderr, "usage: leo-tailnet STATE_DIR HOSTNAME PORT LEO_ADDRESS PREVIEW_ADDRESS")
 		os.Exit(2)
 	}
-	state, name, port, leo := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
+	state, name, port, leo, preview := os.Args[1], os.Args[2], os.Args[3], os.Args[4], os.Args[5]
 	input := bufio.NewReader(os.Stdin)
 	line, err := input.ReadString('\n')
 	check(err)
@@ -112,6 +116,16 @@ func main() {
 		return sanitizeMachineID(string(resp.Node.StableID))
 	}
 	slots := make(chan struct{}, 32)
+	// A dev server's live reload stays open for hours; Leo ends a preview connection itself.
+	previewSlots := make(chan struct{}, 64)
+	number, err := strconv.Atoi(port)
+	check(err)
+	// Without this port there is no app preview; the rest of phone access still works.
+	for i := range previewPorts {
+		if shown, err := server.Listen("tcp", ":"+strconv.Itoa(number+1+i)); err == nil {
+			go func() { _ = serve(shown, preview, secret, whois, previewSlots, 0) }()
+		}
+	}
 	secured := false
 	secure := func() bool {
 		if !secured {
@@ -120,7 +134,12 @@ func main() {
 				return false
 			}
 			secured = true
-			go func() { _ = serve(encrypted, leo, secret, whois, slots) }()
+			go func() { _ = serve(encrypted, leo, secret, whois, slots, time.Minute) }()
+			for i := range previewPorts {
+				if shown, err := server.ListenTLS("tcp", ":"+strconv.Itoa(8443+i)); err == nil {
+					go func() { _ = serve(shown, preview, secret, whois, previewSlots, 0) }()
+				}
+			}
 		}
 		return true
 	}
@@ -129,10 +148,10 @@ func main() {
 		func() { _ = client.StartLoginInteractive(context.Background()) },
 		secure,
 	)
-	check(serve(listener, leo, secret, whois, slots))
+	check(serve(listener, leo, secret, whois, slots, time.Minute))
 }
 
-func serve(listener net.Listener, leo, secret string, whois func(context.Context, string) string, slots chan struct{}) error {
+func serve(listener net.Listener, leo, secret string, whois func(context.Context, string) string, slots chan struct{}, limit time.Duration) error {
 	for {
 		phone, err := listener.Accept()
 		if err != nil {
@@ -141,7 +160,7 @@ func serve(listener net.Listener, leo, secret string, whois func(context.Context
 		select {
 		case slots <- struct{}{}:
 			go func() {
-				relay(phone, leo, secret, whois)
+				relay(phone, leo, secret, whois, limit)
 				<-slots
 			}()
 		default:
@@ -528,11 +547,14 @@ func describe(status *ipnstate.Status) map[string]string {
 	return map[string]string{"wait": "Connecting to your tailnet"}
 }
 
-func relay(phone net.Conn, leo, secret string, whois func(context.Context, string) string) {
+func relay(phone net.Conn, leo, secret string, whois func(context.Context, string) string, limit time.Duration) {
 	defer phone.Close()
 	_ = phone.SetDeadline(time.Now().Add(time.Minute))
 	if secured, ok := phone.(*tls.Conn); ok && secured.Handshake() != nil {
 		return
+	}
+	if limit == 0 {
+		_ = phone.SetDeadline(time.Time{})
 	}
 	remoteAddr := phone.RemoteAddr().String()
 	peer, _, err := net.SplitHostPort(remoteAddr)
@@ -559,5 +581,17 @@ func relay(phone net.Conn, leo, secret string, whois func(context.Context, strin
 			_ = half.CloseWrite()
 		}
 	}()
-	_, _ = io.Copy(phone, local)
+	var out io.Writer = phone
+	if limit == 0 {
+		out = unstalled{phone}
+	}
+	_, _ = io.Copy(out, local)
+}
+
+// unstalled gives up on a phone that stops reading, so it cannot hold a preview slot for good.
+type unstalled struct{ net.Conn }
+
+func (c unstalled) Write(data []byte) (int, error) {
+	_ = c.SetWriteDeadline(time.Now().Add(2 * time.Minute))
+	return c.Conn.Write(data)
 }
