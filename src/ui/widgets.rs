@@ -391,6 +391,66 @@ pub(super) fn chip(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
 }
 
+/// The bar over a view opened inside the side panel: back, what it is, and its page on GitHub. Returns the back button.
+pub(super) fn sub_header(ui: &mut Ui, kind: &str, url: Option<&str>) -> egui::Response {
+    ui.horizontal(|ui| {
+        let back = icon_button(ui, icon::CARET_LEFT, "Back", false, true).on_hover_text("Back");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(url) = url.filter(|url| url.starts_with("https://"))
+                && icon_button(ui, icon::ARROW_UP_RIGHT, "Open on GitHub", false, true).on_hover_text("Open on GitHub").clicked()
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(kind).size(12.5).color(p().muted)).truncate());
+            });
+        });
+        back
+    })
+    .inner
+}
+
+/// Monospace lines, each with its own ink and an optional full-width wash. Returns the first washed line.
+pub(super) fn code_box(ui: &mut Ui, id: egui::Id, lines: &[(&str, Color32, Option<Color32>)]) -> Option<egui::Rect> {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    for (n, (text, ink, _)) in lines.iter().enumerate() {
+        let end = if n + 1 < lines.len() { "\n" } else { "" };
+        job.append(&format!("{text}{end}"), 0.0, egui::TextFormat::simple(code_mono(11.5), *ink));
+    }
+    let mut first = None;
+    Frame::new().fill(p().code_bg).stroke(Stroke::new(1.0, p().line)).corner_radius(10).inner_margin(Margin::symmetric(0, 10)).show(ui, |ui| {
+        let width = ui.available_width();
+        ui.set_min_width(width);
+        egui::ScrollArea::horizontal().id_salt(id).auto_shrink([false, true]).show(ui, |ui| {
+            let galley = ui.painter().layout_job(job);
+            // A scrollbar floats over the bottom edge when the lines run past the side.
+            let bar = if galley.size().x + 24.0 > width { 8.0 } else { 0.0 };
+            let (rect, _) = ui.allocate_exact_size(egui::vec2((galley.size().x + 24.0).max(width), galley.size().y + bar), Sense::hover());
+            for (row, (_, _, wash)) in galley.rows.iter().zip(lines) {
+                if let Some(wash) = wash {
+                    let at = row.rect().translate(rect.min.to_vec2());
+                    let band = egui::Rect::from_x_y_ranges(rect.x_range(), at.y_range());
+                    ui.painter().rect_filled(band, 0, *wash);
+                    first.get_or_insert(band);
+                }
+            }
+            let text = egui::Rect::from_min_size(rect.min + egui::vec2(12.0, 0.0), galley.size());
+            ui.put(text, egui::Label::new(galley).selectable(true));
+        });
+    });
+    first
+}
+
+/// A person's initial on their own color.
+pub(super) fn letter(ui: &mut Ui, name: &str, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::hover());
+    let ink = crate::theme::author_color(name);
+    ui.painter().circle_filled(rect.center(), size / 2.0, ink.gamma_multiply(0.22));
+    let initial: String = name.chars().next().map_or("?".into(), |c| c.to_uppercase().collect());
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, initial, medium(size * 0.55), ink);
+}
+
 /// Local clock time of a unix timestamp, e.g. "3:10 pm", with a weekday when it is over 18 hours away.
 pub(super) fn clock(secs: i64) -> String {
     let (t, mut tm) = (secs as libc::time_t, unsafe { std::mem::zeroed::<libc::tm>() });

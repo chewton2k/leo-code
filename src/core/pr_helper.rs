@@ -13,7 +13,8 @@ pub(crate) struct Session {
     pub posted: HashMap<usize, String>,
     pub failed_post: Option<(Preview, String)>,
     pub comment_posted: Option<String>,
-    pub comment_error: Option<(String, String)>,
+    /// The text, the review comment it answered, and why GitHub did not take it.
+    pub comment_error: Option<(String, Option<u64>, String)>,
     pub unsent: Option<String>,
 }
 
@@ -374,12 +375,17 @@ impl Session {
     }
 }
 
-fn comment_request(pr: &crate::git::Pr, current: &PullInfo, body: &str) -> Result<(&'static str, String, Value), String> {
+fn comment_request(pr: &crate::git::Pr, current: &PullInfo, body: &str, reply_to: Option<u64>) -> Result<(&'static str, String, Value), String> {
     let (_, owner, repo) = github::repo_of(&pr.url).ok_or("Invalid pull request link.")?;
     if current.pr.number != pr.number || current.pr.url != pr.url || body.is_empty() || body != github::post_text(body, 32_000) {
         return Err("Check the pull request and comment text before posting.".into());
     }
-    Ok(("POST", format!("repos/{owner}/{repo}/issues/{}/comments", pr.number), json!({"body": body})))
+    let path = match reply_to {
+        None => format!("repos/{owner}/{repo}/issues/{}/comments", pr.number),
+        Some(id) if current.pr.comments.iter().any(|c| c.id == id && !c.path.is_empty()) => format!("repos/{owner}/{repo}/pulls/{}/comments/{id}/replies", pr.number),
+        Some(_) => return Err("That review comment is no longer on this pull request.".into()),
+    };
+    Ok(("POST", path, json!({"body": body})))
 }
 
 impl Core {
@@ -409,12 +415,12 @@ impl Core {
         true
     }
 
-    pub(crate) fn post_pull_comment(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, body: String) {
+    pub(crate) fn post_pull_comment(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, body: String, reply_to: Option<u64>) -> bool {
         let session = self.pull_session(&target.project, &pull.pr.url);
         {
             let mut s = session.lock().unwrap();
             if s.posting {
-                return;
+                return false;
             }
             s.posting = true;
             s.comment_error = None;
@@ -423,7 +429,7 @@ impl Core {
         std::thread::spawn(move || {
             let pr = &pull.pr;
             let result = github::pull_view(&target.cwd, Some(pr.number)).and_then(|current| {
-                let (method, path, data) = comment_request(pr, &current, &body)?;
+                let (method, path, data) = comment_request(pr, &current, &body, reply_to)?;
                 let host = github::repo_of(&pr.url).ok_or("Invalid pull request link.")?.0;
                 let url = github::submit(&target.cwd, host, method, &path, &data)?;
                 Ok(if url.starts_with(&format!("{}#", pr.url)) { url } else { pr.url.clone() })
@@ -432,11 +438,12 @@ impl Core {
             s.posting = false;
             match result {
                 Ok(url) => s.comment_posted = Some(url),
-                Err(error) => s.comment_error = Some((body, error)),
+                Err(error) => s.comment_error = Some((body, reply_to, error)),
             }
             drop(s);
             (core.repaint)();
         });
+        true
     }
 }
 
@@ -590,13 +597,16 @@ mod tests {
         let mut current = pull();
         let pr = current.pr.clone();
         assert_eq!(
-            comment_request(&pr, &current, "Looks good"),
+            comment_request(&pr, &current, "Looks good", None),
             Ok(("POST", "repos/team/repo/issues/42/comments".into(), json!({"body": "Looks good"})))
         );
-        assert!(comment_request(&pr, &current, "").is_err());
-        assert!(comment_request(&pr, &current, "ping @team").is_err());
-        assert!(comment_request(&pr, &current, "ok<!-- x -->").is_err());
+        assert!(comment_request(&pr, &current, "", None).is_err());
+        assert!(comment_request(&pr, &current, "ping @team", None).is_err());
+        assert!(comment_request(&pr, &current, "ok<!-- x -->", None).is_err());
+        current.pr.comments = vec![crate::github::Comment { id: 7, path: "a.rs".into(), ..Default::default() }, crate::github::Comment { id: 8, ..Default::default() }];
+        assert_eq!(comment_request(&pr, &current, "Yes", Some(7)).unwrap().1, "repos/team/repo/pulls/42/comments/7/replies");
+        assert!(comment_request(&pr, &current, "Yes", Some(8)).is_err() && comment_request(&pr, &current, "Yes", Some(9)).is_err());
         current.pr.number = 99;
-        assert!(comment_request(&pr, &current, "Looks good").is_err());
+        assert!(comment_request(&pr, &current, "Looks good", None).is_err());
     }
 }

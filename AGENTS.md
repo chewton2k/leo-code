@@ -76,6 +76,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/shells.rs` | the side panel's terminals: tabs, splits, trash |
 | `src/ui/git_history.rs` | the side panel's Git history: commit graph, search, folding, commit details and diffs |
 | `src/ui/pr_helper.rs` | Pull request browser, answers, questions and GitHub preview dialog |
+| `src/ui/pr_helper/views.rs` | the failed check log, review comment and issue views inside the side panel |
 | `src/ui/activity.rs` | the side panel's Agents, Pull requests and Usage views |
 | `src/ui/settings.rs` | settings tabs, provider checks |
 | `src/ui/environments.rs` | the Environments tab in Settings: phone access, paired devices, pairing and removal |

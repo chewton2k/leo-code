@@ -184,9 +184,7 @@ impl App {
         }
         let branch = self.branch_pr();
         links.retain(|l| branch.as_ref().is_none_or(|pr| pr.url != *l));
-        let mut browser = std::mem::take(&mut self.pull_browser);
-        browser.show(ui, self, branch.as_ref(), &links, loading);
-        self.pull_browser = browser;
+        self.with_pull_browser(|browser, app| browser.show(ui, app, branch.as_ref(), &links, loading));
     }
 
     pub(super) fn thread_usage(&self, ui: &mut Ui) -> Option<Provider> {
