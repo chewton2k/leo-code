@@ -14,6 +14,7 @@ const ASSET: &str = "leo-aarch64-apple-darwin.app.tar.gz";
 const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
 const PREVIOUS_APP: &str = "Leo Code (previous).app";
 const STAGING_PREFIX: &str = ".leo-update-";
+const STAGE_MIN_AGE: Duration = Duration::from_secs(3600);
 const RUN_LIMIT: Duration = Duration::from_secs(150);
 
 #[derive(Debug, Deserialize)]
@@ -131,12 +132,15 @@ fn remove_abandoned_stages(apps: &Path) -> io::Result<()> {
             .file_name()
             .to_str()
             .and_then(|name| name.strip_prefix(STAGING_PREFIX))
-            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
-        if staged
-            && entry.file_type()?.is_dir()
-            && let Ok(_unused) = lock_dir(&entry.path())
-        {
-            result = result.and(fs::remove_dir_all(entry.path()));
+            .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok_and(|parsed| parsed.to_string() == id));
+        if !staged || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if entry.metadata()?.modified()?.elapsed().is_ok_and(|age| age >= STAGE_MIN_AGE) {
+            let removed = lock_dir(&entry.path()).and_then(|_unused| fs::remove_dir_all(entry.path()));
+            if !removed.as_ref().is_err_and(|error| matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::NotFound)) {
+                result = result.and(removed);
+            }
         }
     }
     result
@@ -147,10 +151,13 @@ fn remove_previous_for(bundle: &Path) -> io::Result<()> {
         return Ok(());
     }
     let apps = bundle.parent().expect("absolute bundle path");
+    let _parent = lock_dir(apps)?;
+    if bundle_version(bundle)? != env!("CARGO_PKG_VERSION") {
+        return Ok(());
+    }
     let swept = remove_abandoned_stages(apps);
     let previous = bundle.with_file_name(PREVIOUS_APP);
-    let _parent = lock_dir(apps)?;
-    if is_leo_bundle(&previous) && bundle_version(bundle)? == env!("CARGO_PKG_VERSION") {
+    if is_leo_bundle(&previous) {
         fs::remove_dir_all(previous)?;
     }
     swept
@@ -369,30 +376,57 @@ mod previous_tests {
         assert_eq!(bundle_version(&stage).unwrap(), "1.0.1");
     }
 
+    fn folder(root: &Path, name: String, age: Duration) -> PathBuf {
+        let path = root.join(name);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("leftover"), "x").unwrap();
+        fs::File::open(&path).unwrap().set_modified(std::time::SystemTime::now() - age).unwrap();
+        path
+    }
+
+    fn stage_name() -> String {
+        format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4())
+    }
+
     #[test]
-    fn removes_only_the_update_folders_nothing_is_using() {
+    fn removes_only_old_update_folders_nothing_is_using() {
         let root = scratch();
         let app = root.0.join("Leo Code.app");
         write_bundle(&app, "dev.leo.code", env!("CARGO_PKG_VERSION"));
-        let folder = |name: String| {
-            let path = root.0.join(name);
-            fs::create_dir(&path).unwrap();
-            fs::write(path.join("leftover"), "x").unwrap();
-            path
-        };
-        let abandoned = folder(format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
-        let busy = folder(format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
-        let unrelated = folder(format!("{STAGING_PREFIX}notes"));
-        let linked = root.0.join(format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
+        let old = STAGE_MIN_AGE * 2;
+        let abandoned = folder(&root.0, stage_name(), old);
+        let recent = folder(&root.0, stage_name(), Duration::ZERO);
+        let busy = folder(&root.0, stage_name(), old);
+        let unrelated = folder(&root.0, format!("{STAGING_PREFIX}notes"), old);
+        let unhyphenated = folder(&root.0, format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4().simple()), old);
+        let linked = root.0.join(stage_name());
         symlink(&unrelated, &linked).unwrap();
         let _in_use = lock_dir(&busy).unwrap();
 
         remove_previous_for(&app).unwrap();
 
         assert!(!abandoned.exists());
-        assert!(busy.join("leftover").exists());
-        assert!(unrelated.join("leftover").exists());
+        for kept in [&recent, &busy, &unrelated, &unhyphenated] {
+            assert!(kept.join("leftover").exists(), "{}", kept.display());
+        }
         assert!(linked.is_symlink());
+    }
+
+    #[test]
+    fn reports_an_update_folder_it_cannot_open_and_still_removes_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch();
+        let app = root.0.join("Leo Code.app");
+        write_bundle(&app, "dev.leo.code", env!("CARGO_PKG_VERSION"));
+        let closed = folder(&root.0, stage_name(), STAGE_MIN_AGE * 2);
+        let abandoned = folder(&root.0, stage_name(), STAGE_MIN_AGE * 2);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = remove_previous_for(&app);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert!(!abandoned.exists());
     }
 
     #[test]
@@ -405,8 +439,10 @@ mod previous_tests {
         assert!(previous.is_dir());
 
         write_bundle(&app, "dev.leo.code", "0.0.0");
+        let interrupted = folder(&root.0, stage_name(), STAGE_MIN_AGE * 2);
         remove_previous_for(&app).unwrap();
         assert!(previous.is_dir());
+        assert!(interrupted.is_dir());
 
         write_bundle(&app, "dev.leo.code", env!("CARGO_PKG_VERSION"));
         remove_previous_for(&app).unwrap();
