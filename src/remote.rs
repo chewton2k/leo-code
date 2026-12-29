@@ -1847,22 +1847,6 @@ fn waiting(i: &Item) -> bool {
     matches!(i.kind, Kind::Approval { answer: None, .. })
 }
 
-fn tool_failed(provider: Provider, item: &Item) -> bool {
-    if !item.done {
-        return false;
-    }
-    match provider {
-        Provider::Claude | Provider::Agy => item.detail.starts_with("[tool failed]\n"),
-        Provider::Codex => item.text.starts_with("$ ") && item
-            .detail
-            .lines()
-            .next_back()
-            .and_then(|line| line.strip_prefix("exit "))
-            .and_then(|code| code.parse::<i64>().ok())
-            .is_some_and(|code| code != 0),
-    }
-}
-
 fn item(provider: Provider, i: &Item) -> Value {
     let open = waiting(i);
     let (approval, answer) = match i.kind {
@@ -1889,10 +1873,14 @@ fn item(provider: Provider, i: &Item) -> Value {
         "dispatch": i.dispatch,
         "done": i.done,
         "attachments": i.attachments.len(),
-        "failed": i.kind == Kind::Tool && tool_failed(provider, i),
+        "failed": i.kind == Kind::Tool && i.failed(provider),
         "thread": child,
         "reviewBy": review_by,
         "reviewState": review_state,
+        "check": match i.kind {
+            Kind::Check { state, ms, .. } => json!({"state": state, "ms": ms}),
+            _ => Value::Null,
+        },
         "question": approval && i.text == QUESTION,
         "questions": questions,
         "waiting": open,
@@ -2055,7 +2043,7 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) 
         }
     }
     core.ensure_loaded(id);
-    let (thread, background, rev, rendered) = {
+    let (thread, background, rev, rendered, ran) = {
         let state = core.lock();
         let t = readable(&state, id)?;
         let provider = t.provider;
@@ -2063,6 +2051,9 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) 
             .into_iter()
             .map(|i| {
                 let mut val = item(provider, &i);
+                if matches!(i.kind, Kind::Check { state: Checked::Running, .. }) && !core.checking(&i.id) {
+                    val["check"]["state"] = json!(Checked::Stopped);
+                }
                 let refs = media_refs(&state, t, &i);
                 if !refs.is_empty() {
                     val["media"] = json!(media_json(&refs));
@@ -2075,12 +2066,14 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) 
             phone_sky(&state.settings.background),
             revision(t),
             rendered,
+            crate::core::checks::shown_ran_checks(t).into_iter().map(|r| json!({"command": r.command, "output": truncate(r.output, DETAIL_CAP), "failed": r.failed, "stale": r.stale})).collect::<Vec<_>>(),
         )
     };
     Some(json!({
         "thread": thread,
         "rev": rev,
         "items": rendered,
+        "ran": ran,
         "background": background,
     }))
 }
@@ -3962,6 +3955,34 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             core.set_archived(id, true);
             "archive"
         }
+        ["check", item] => {
+            if walled {
+                return Err(403);
+            }
+            core.ensure_loaded(id);
+            match body["action"].as_str() {
+                Some("cancel") => core.cancel_check(id),
+                Some("rerun") => core.rerun_check(id, item),
+                Some("send") if !provider_on => return Err(409),
+                Some("send") => {
+                    let message = {
+                        let state = core.lock();
+                        let t = visible(&state, id).ok_or(404u16)?;
+                        if *item == "ran" {
+                            crate::core::checks::ran_follow_up(&crate::core::checks::shown_ran_checks(t))
+                        } else {
+                            t.items.iter().find(|i| i.id == *item && matches!(i.kind, Kind::Check { state: Checked::Failed, .. })).map(|i| {
+                                let output = i.detail.split_once('\n').map_or("", |(_, out)| out);
+                                crate::core::checks::fix_request(&i.text, output)
+                            })
+                        }
+                    };
+                    core.send(id, &message.ok_or(409u16)?);
+                }
+                _ => return Err(400),
+            }
+            "check"
+        }
         ["approvals", item] => {
             decide(core, id, item, body)?;
             "approval"
@@ -5443,6 +5464,7 @@ mod tests {
                 archived: false,
                 setup: String::new(),
                 scripts: vec![],
+                checks: Default::default(),
                 muted: false,
                 overrides: Overrides::default(),
             });

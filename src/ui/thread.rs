@@ -1109,7 +1109,7 @@ impl App {
             (self.details || i.kind != Kind::Thinking) && docked != Some(i.id.as_str())
         }).collect();
         let anchor = flash.as_ref().filter(|(_, at)| now - at < FIND_FLASH).and_then(|(id, _)| shown.iter().position(|i| &i.id == id));
-        for run in shown.chunk_by(|left, right| left.kind == Kind::Tool && right.kind == Kind::Tool) {
+        for run in shown.chunk_by(|left, right| matches!((&left.kind, &right.kind), (Kind::Tool, Kind::Tool) | (Kind::Check { .. }, Kind::Review { .. }))) {
             let item = run[0];
             let first = index;
             index += run.len();
@@ -1307,7 +1307,7 @@ impl App {
                     } else {
                         let key = format!("tools:{}", item.id);
                         let disc_id = ui.id().with(&key);
-                        let any_failed = run.iter().any(|i| tool_failed(t.provider, i));
+                        let any_failed = run.iter().any(|i| i.failed(t.provider));
                         let all_done = run.iter().all(|i| i.done);
                         let default_open = self.details || self.tools_open || any_failed;
                         let is_open = self.tool_open_default(&key, default_open);
@@ -1429,6 +1429,7 @@ impl App {
                     self.child_card(ui, item, thread)
                 }
                 Kind::Review { by, state } => self.review_card(ui, item, *by, *state),
+                Kind::Check { .. } => self.check_card(ui, t, run),
             }
             let used = ui.min_rect();
             let ui = transcript;
@@ -1494,6 +1495,7 @@ impl App {
         }
         rows.known = shown.len();
         ui.data_mut(|d| d.insert_temp(cache_id, rows));
+        self.ran_card(ui, t);
         self.working_row(ui, t);
         if let Some(id) = prompt {
             ui.data_mut(|d| {
@@ -1791,7 +1793,7 @@ impl App {
 
     fn tool_row(&mut self, ui: &mut Ui, provider: Provider, item: &Item, old: bool, table_verb: Option<f32>) {
         let key = format!("tool:{}", item.id);
-        let failed = tool_failed(provider, item);
+        let failed = item.failed(provider);
         let default_open = self.details || self.tools_open || failed;
         let open = self.tool_open_default(&key, default_open);
         let ink = arrive(ui, item, p().muted, old);
@@ -2915,7 +2917,7 @@ pub(super) fn activity_summary(provider: Provider, run: &[&Item]) -> String {
             "$" | "Bash" => ran += 1,
             _ => other += 1,
         }
-        failed += usize::from(tool_failed(provider, item));
+        failed += usize::from(item.failed(provider));
     }
     let s = |n: usize| if n == 1 { "" } else { "s" };
     let parts = [
@@ -2930,27 +2932,11 @@ pub(super) fn activity_summary(provider: Provider, run: &[&Item]) -> String {
     line[..1].to_uppercase() + &line[1..]
 }
 
-pub(super) fn tool_failed(provider: Provider, item: &Item) -> bool {
-    if !item.done {
-        return false;
-    }
-    match provider {
-        Provider::Claude | Provider::Agy => item.detail.starts_with("[tool failed]\n"),
-        Provider::Codex => item.text.starts_with("$ ") && item
-            .detail
-            .lines()
-            .next_back()
-            .and_then(|line| line.strip_prefix("exit "))
-            .and_then(|code| code.parse::<i64>().ok())
-            .is_some_and(|code| code != 0),
-    }
-}
-
 fn tool_result(provider: Provider, item: &Item) -> Option<(String, Option<Color32>, bool)> {
     if !item.done {
         return Some(("running".into(), Some(p().agent), true));
     }
-    if tool_failed(provider, item) {
+    if item.failed(provider) {
         return Some(("failed".into(), Some(p().bad), true));
     }
     let tool = item.text.split(' ').next().unwrap_or("");
@@ -4062,12 +4048,12 @@ mod tests {
         let mut item = Item::new(Kind::Tool, "$ command");
         item.done = true;
         item.detail = "exit 1\nexit 0".into();
-        assert!(!tool_failed(Provider::Codex, &item));
+        assert!(!item.failed(Provider::Codex));
         item.detail = "command output\nexit 1".into();
-        assert!(tool_failed(Provider::Codex, &item));
-        assert!(!tool_failed(Provider::Claude, &item));
+        assert!(item.failed(Provider::Codex));
+        assert!(!item.failed(Provider::Claude));
         item.detail.insert_str(0, "[tool failed]\n");
-        assert!(tool_failed(Provider::Claude, &item));
+        assert!(item.failed(Provider::Claude));
     }
 
     #[test]

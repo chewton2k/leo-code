@@ -1884,6 +1884,13 @@ fn split_snap(snap: &str) -> (&str, Option<i64>) {
     snap.split_once('@').map_or((snap, None), |(tree, at)| (tree, at.parse().ok()))
 }
 
+pub fn changed_since(cwd: &str, snap: &str) -> Result<Vec<FileChange>, String> {
+    let deadline = Instant::now() + ACTION_TIMEOUT;
+    let (root, _index, now) = current(cwd, snap, deadline)?;
+    let (patch, _) = diff_bytes(&root, &[split_snap(snap).0, &now], &[], left(deadline))?;
+    Ok(parse_diff(&String::from_utf8_lossy(&patch)))
+}
+
 pub fn edited_paths(cwd: &str, before: &str, after: &str, limit: Duration) -> Result<Vec<String>, String> {
     tree_changes(cwd, before, after, false, Instant::now() + limit)
 }

@@ -2505,7 +2505,7 @@ impl App {
     fn drafter(&self) -> Option<Provider> {
         let st = self.core.lock();
         let provider = self.git_thread.as_ref().and_then(|id| st.thread(id)).map_or_else(|| st.settings.provider(), |t| t.provider);
-        (provider != Provider::Agy && st.settings.prefs(provider).enabled).then_some(provider)
+        (provider.can_review() && st.settings.prefs(provider).enabled).then_some(provider)
     }
 
     fn start_draft(&mut self, ctx: &egui::Context, owner: egui::Id, diff: Option<String>) {
@@ -2724,7 +2724,7 @@ impl App {
             }
             Reviewed::Failed => {
                 let instead = if by == reviewer.own { reviewer_for(reviewer.own) } else { reviewer.own };
-                let offered = instead != Provider::Agy && instead != by && self.unready(instead, reviewer.walled).is_none();
+                let offered = instead.can_review() && instead != by && self.unready(instead, reviewer.walled).is_none();
                 Frame::new()
                     .fill(p().bad.gamma_multiply(0.12))
                     .stroke(Stroke::new(1.0, p().bad.gamma_multiply(0.45)))

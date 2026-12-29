@@ -59,6 +59,7 @@ pub(super) fn needs(method: &str, parts: &[&str]) -> Level {
         ("POST", ["api", "attachments" | "keep-working"] | ["api", "projects", _, "threads"]) => Send,
         ("POST", ["api", "threads", _, "messages" | "stop" | "model" | "archive" | "unarchive"]) => Send,
         ("POST", ["api", "threads", _, "pr", "fix" | "ask"]) => Send,
+        ("POST", ["api", "threads", _, "check", _]) => Send,
         ("POST", ["api", "threads", _, "approvals", _]) => Approve,
         ("POST", ["api", "threads", _, "pr", "create" | "merge" | "preview" | "post"]) => Approve,
         ("POST", ["api", "favorites" | "folders" | "projects"]) => Approve,

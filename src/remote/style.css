@@ -2141,6 +2141,104 @@ pre code {
   gap: 10px;
 }
 
+.card.checks.bad {
+  border-color: var(--bad);
+}
+
+.card.checks.warn {
+  border-color: var(--warn);
+}
+
+.checks-head,
+.check-line,
+.check-review {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.checks-head {
+  justify-content: space-between;
+}
+
+.checks-head h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.checks-chip {
+  padding: 3px 10px;
+  border-radius: 8px;
+  border: 1px solid currentColor;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.check-line {
+  min-height: 44px;
+  list-style: none;
+}
+
+summary.check-line {
+  cursor: pointer;
+}
+
+.check-line code {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.check-mark {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+}
+
+.check-row .check-mark,
+.checks-chip,
+.check-row.quiet .check-mark {
+  color: var(--muted);
+}
+
+.check-row.good .check-mark,
+.checks-chip.good {
+  color: var(--good);
+}
+
+.check-row.bad .check-mark,
+.checks-chip.bad {
+  color: var(--bad);
+}
+
+.check-row.warn .check-mark,
+.checks-chip.warn {
+  color: var(--warn);
+}
+
+.check-row.agent .check-mark,
+.checks-chip.agent {
+  color: var(--agent);
+}
+
+.check-meta {
+  margin-left: auto;
+  flex: none;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.card.checks pre {
+  max-height: 220px;
+  overflow: auto;
+}
+
 .choices {
   display: flex;
   flex-direction: column;

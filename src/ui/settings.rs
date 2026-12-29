@@ -26,6 +26,7 @@ pub(super) const SCHEDULES_TAB: usize = 8;
 const RENAMED: &str = "renamed-profile";
 const SELECTED_PROJECT: &str = "settings-project";
 const SETUP_DRAFT: &str = "settings-project-setup";
+const CHECK_DRAFT: &str = "settings-project-check";
 const RESET_CONFIRM: &str = "settings-project-reset";
 const SAVED_AT: &str = "settings-project-saved";
 
@@ -1354,7 +1355,8 @@ impl App {
         let projects = self.core.lock().projects.clone();
         let asked = ui.data(|d| d.get_temp::<String>(egui::Id::new(SELECTED_PROJECT))).or_else(|| self.project.clone());
         let selected = asked.and_then(|id| projects.iter().find(|p| p.id == id)).or_else(|| projects.first());
-        if ui.data(|d| d.get_temp::<(String, String)>(egui::Id::new(SETUP_DRAFT))).is_some_and(|(of, _)| selected.is_none_or(|p| p.id != of)) {
+        let other = |draft| ui.data(|d| d.get_temp::<(String, String)>(egui::Id::new(draft))).is_some_and(|(of, _)| selected.is_none_or(|p| p.id != of));
+        if other(SETUP_DRAFT) || other(CHECK_DRAFT) {
             self.settle_setup(ui.ctx());
         }
         let Some(selected) = selected else {
@@ -1639,6 +1641,40 @@ impl App {
                     self.settle_setup(ui.ctx());
                 }
             });
+            let pending = egui::Id::new(CHECK_DRAFT);
+            let mut checks = project.checks.clone();
+            checks.command = ui.data(|d| d.get_temp::<(String, String)>(pending)).map_or(checks.command, |(_, draft)| draft);
+            stacked(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new("Check after each turn").color(p().text));
+                    info(ui, "Leo runs this when a turn changed files. It runs with your shell, without asking.");
+                });
+                ui.add_space(5.0);
+                let edit = egui::TextEdit::singleline(&mut checks.command).id_salt(("project-check", &project.id)).font(mono(12.5)).hint_text("npm test");
+                let response = ui.add(text_field(edit).desired_width(f32::INFINITY));
+                self.hot.insert("project-check", response.rect);
+                if response.changed() {
+                    ui.data_mut(|d| d.insert_temp(pending, (project.id.clone(), checks.command.clone())));
+                }
+                if response.lost_focus() {
+                    self.settle_setup(ui.ctx());
+                }
+            });
+            stacked(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new("Review after each turn").color(p().text));
+                    info(ui, "Another agent reads the changes once the check passes. It can only read.");
+                });
+                ui.add_space(5.0);
+                if choice(ui, &mut checks.review, &crate::state::ReviewBy::ALL.map(|by| (by, by.label()))) {
+                    ui.data_mut(|d| d.remove::<(String, String)>(pending));
+                    checks.command = checks.command.trim().to_string();
+                    self.core.set_project_checks(&project.id, checks.clone());
+                    ui.data_mut(|d| d.insert_temp(egui::Id::new(SAVED_AT), Instant::now()));
+                }
+            });
         });
 
         let count = next.count();
@@ -1686,11 +1722,20 @@ impl App {
     }
 
     fn settle_setup(&self, ctx: &egui::Context) {
-        let Some((project, command)) = ctx.data_mut(|d| d.remove_temp::<(String, String)>(egui::Id::new(SETUP_DRAFT))) else { return };
-        let changed = self.core.lock().project(&project).is_some_and(|p| p.setup != command.trim());
-        if changed {
+        let take = |draft| ctx.data_mut(|d| d.remove_temp::<(String, String)>(egui::Id::new(draft)));
+        if let Some((project, command)) = take(SETUP_DRAFT)
+            && self.core.lock().project(&project).is_some_and(|p| p.setup != command.trim())
+        {
             self.core.set_project_setup(&project, &command);
             ctx.data_mut(|d| d.insert_temp(egui::Id::new(SAVED_AT), Instant::now()));
+        }
+        if let Some((project, command)) = take(CHECK_DRAFT) {
+            let changed = self.core.lock().project(&project).filter(|p| p.checks.command != command.trim()).map(|p| p.checks.clone());
+            if let Some(mut checks) = changed {
+                checks.command = command.trim().to_string();
+                self.core.set_project_checks(&project, checks);
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new(SAVED_AT), Instant::now()));
+            }
         }
     }
 

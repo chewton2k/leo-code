@@ -1687,6 +1687,7 @@ impl App {
             let mut choice = shown_choice(t);
             ui.add_enabled_ui(!t.busy(), |ui| self.pick_for(ui, &mut choice, true)).response.on_disabled_hover_text("Change the model after this turn");
             self.apply_choice(t, &choice);
+            self.checks_chip(ui, t);
             if ui.available_width() >= 48.0 && let Some(cwd) = t.cwd.as_deref().filter(|c| c.contains("/.leo/worktrees/")) {
                 let branch = self.core.lock().branch_of(cwd);
                 ui.label(ico(icon::GIT_BRANCH).color(p().faint)).on_hover_text("This thread works in its own git worktree");

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod checks;
 mod plan;
 mod provider;
 pub(crate) mod pulls;
@@ -638,6 +639,7 @@ pub struct Core {
     /// Async steer failures waiting for the UI to toast on the matching open thread. Not persisted.
     steer_notes: Mutex<Vec<(String, String)>>,
     reviews: Mutex<HashSet<String>>,
+    checking: Mutex<HashMap<String, String>>,
     pr_helpers: Mutex<pr_helper::Sessions>,
     signed_in: Mutex<[bool; 3]>,
     plan_ran: Mutex<HashSet<(Provider, String)>>,
@@ -769,6 +771,7 @@ impl Core {
             settled_pulls: Mutex::default(),
             steer_notes: Mutex::default(),
             reviews: Mutex::default(),
+            checking: Mutex::default(),
             pr_helpers: Mutex::default(),
             signed_in: Mutex::new([false; 3]),
             plan_ran: Mutex::default(),
@@ -1087,7 +1090,7 @@ impl Core {
                 let claude = self.claude.lock().unwrap();
                 let mut threads = st.threads.iter().filter(|t| t.cwd.as_deref() == Some(path.as_str())).peekable();
                 if threads.peek().is_none() || threads.clone().any(|t| {
-                    t.busy() || t.harness.measuring || claude.contains_key(&t.id)
+                    t.busy() || t.harness.measuring || claude.contains_key(&t.id) || self.checking.lock().unwrap().contains_key(&t.id)
                         || t.parent.as_deref().and_then(|id| st.thread(id)).is_some_and(Thread::busy)
                         || st.descendants(&t.id).iter().any(|id| st.thread(id).is_some_and(Thread::busy))
                 }) {
@@ -1265,7 +1268,7 @@ impl Core {
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
-            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], muted: false, overrides: Default::default() });
+            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default() });
             self.store.save_meta(st);
             id
         })

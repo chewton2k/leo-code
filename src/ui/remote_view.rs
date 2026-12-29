@@ -447,6 +447,11 @@ fn parse_item(v: &Value) -> Option<RemoteItem> {
             let (by, state) = review.unwrap_or((Provider::Claude, Reviewed::Running));
             Kind::Review { by, state }
         }
+        Some("check") => Kind::Check {
+            state: serde_json::from_value(v["check"]["state"].clone()).unwrap_or(crate::state::Checked::Stopped),
+            ms: v["check"]["ms"].as_u64().unwrap_or(0),
+            then: None,
+        },
         _ => Kind::Notice,
     };
     let item = Item {
@@ -2774,6 +2779,11 @@ impl App {
                         ui.label(RichText::new(format!("{} · read only{comments}", by.short_label())).size(12.0).color(p().muted));
                     });
                 }
+                Kind::Check { state, .. } => {
+                    let running = *state == crate::state::Checked::Running;
+                    let (line, chip, _) = super::checks::check_state(item, running);
+                    super::checks::show(ui, ui.make_persistent_id(("remote-check", &item.id)), chip, &[line], None, false, &[]);
+                }
                 Kind::Notice => {
                     ui.horizontal_top(|ui| {
                         if tr.summary.status == Status::Failed {
@@ -2806,7 +2816,7 @@ impl App {
         let item = &tool.item;
         let key = format!("rtool:{}", item.id);
         let is_open = self.remote_ui.tool_toggles.get(&key).copied().unwrap_or(self.details || self.tools_open);
-        let color = if tool.failed || thread::tool_failed(provider, item) {
+        let color = if tool.failed || item.failed(provider) {
             p().bad
         } else if !item.done {
             p().agent

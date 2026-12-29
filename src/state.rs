@@ -12,6 +12,14 @@ pub enum Provider {
 impl Provider {
     pub const ALL: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Agy];
 
+    pub fn can_review(self) -> bool {
+        self != Provider::Agy
+    }
+
+    pub fn can_fix(self) -> bool {
+        self != Provider::Agy
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Provider::Claude => "claude",
@@ -131,6 +139,19 @@ pub enum Kind {
         by: Provider,
         state: Reviewed,
     },
+    Check {
+        state: Checked,
+        ms: u64,
+        then: Option<Provider>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Hash, Serialize, Deserialize)]
+pub enum Checked {
+    Running,
+    Passed,
+    Failed,
+    Stopped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Hash, Serialize, Deserialize)]
@@ -231,7 +252,22 @@ impl Item {
             Kind::Notice => "notice",
             Kind::Child { .. } => "child",
             Kind::Review { .. } => "review",
+            Kind::Check { .. } => "check",
         }
+    }
+
+    pub(crate) fn failed(&self, provider: Provider) -> bool {
+        self.done
+            && match provider {
+                Provider::Claude | Provider::Agy => self.detail.starts_with("[tool failed]\n"),
+                Provider::Codex => self.text.starts_with("$ ") && self
+                    .detail
+                    .lines()
+                    .next_back()
+                    .and_then(|line| line.strip_prefix("exit "))
+                    .and_then(|code| code.parse::<i64>().ok())
+                    .is_some_and(|code| code != 0),
+            }
     }
 
     pub(crate) fn context_text(&self) -> impl Iterator<Item = char> + '_ {
@@ -269,10 +305,48 @@ pub struct Project {
     pub setup: String,
     #[serde(default)]
     pub scripts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Checks::is_off")]
+    pub checks: Checks,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
     #[serde(default, skip_serializing_if = "Overrides::is_empty")]
     pub overrides: Overrides,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewBy {
+    #[default]
+    Off,
+    Auto,
+    Claude,
+    Codex,
+}
+
+impl ReviewBy {
+    pub const ALL: [ReviewBy; 4] = [ReviewBy::Off, ReviewBy::Auto, ReviewBy::Claude, ReviewBy::Codex];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ReviewBy::Off => "Off",
+            ReviewBy::Auto => "Auto",
+            ReviewBy::Claude => "Claude",
+            ReviewBy::Codex => "Codex",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Checks {
+    pub command: String,
+    pub review: ReviewBy,
+}
+
+impl Checks {
+    pub fn is_off(&self) -> bool {
+        self.command.trim().is_empty() && self.review == ReviewBy::Off
+    }
 }
 
 pub const BRANCH_PREFIX: &str = "leo/";
@@ -452,6 +526,10 @@ pub struct Harness {
     /// A goal metric is running; the next turn waits for it.
     #[serde(skip)]
     pub measuring: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub once: Option<Checks>,
+    #[serde(skip)]
+    pub checking: Option<Checks>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub awaiting: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1967,6 +2045,7 @@ mod tests {
             archived,
             setup: String::new(),
             scripts: vec![],
+            checks: Default::default(),
             muted: false,
             overrides: Default::default(),
         };

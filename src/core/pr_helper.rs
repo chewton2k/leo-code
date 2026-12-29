@@ -160,13 +160,13 @@ pub(crate) fn available(settings: &Settings, signed: [bool; 3], walled: bool) ->
     Provider::ALL
         .into_iter()
         .zip(signed)
-        .filter_map(|(p, ok)| (ok && p != Provider::Agy && !(walled && p == Provider::Codex) && settings.prefs(p).enabled).then_some(p))
+        .filter_map(|(p, ok)| (ok && p.can_review() && !(walled && p == Provider::Codex) && settings.prefs(p).enabled).then_some(p))
         .collect()
 }
 
 pub(crate) fn provider(action: Action, own: Provider, selected: Option<Provider>, allowed: &[Provider]) -> Result<Provider, String> {
     let other = reviewer_for(own);
-    let auto = if own == Provider::Agy || action == Action::Review && allowed.contains(&other) { other } else { own };
+    let auto = if !own.can_review() || action == Action::Review && allowed.contains(&other) { other } else { own };
     let by = selected.filter(|p| allowed.contains(p)).unwrap_or(auto);
     if !allowed.contains(&by) {
         return Err(format!("{} isn’t available here. Check sign-in or choose another provider.", by.short_label()));
