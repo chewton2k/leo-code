@@ -19,6 +19,8 @@ const COOKIE: &str = "leo_preview";
 pub(super) struct Preview {
     share: Mutex<Option<Share>>,
     closes: AtomicU64,
+    live: Mutex<Vec<(u64, TcpStream)>>,
+    connections: AtomicU64,
     checking: Mutex<()>,
     last: Mutex<Option<String>>,
     slots: Mutex<Option<Vec<Slot>>>,
@@ -82,6 +84,17 @@ struct Share {
     checked: Instant,
 }
 
+struct Held<'a> {
+    preview: &'a Preview,
+    id: u64,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.preview.live.lock().unwrap().retain(|(id, _)| *id != self.id);
+    }
+}
+
 fn secret() -> String {
     format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
@@ -142,7 +155,7 @@ fn showable(core: &Core, thread: &str, port: u16) -> Result<(Option<SocketAddr>,
         if t.walled {
             return Err((403, "Apps from a walled thread stay on your Mac.".into()));
         }
-        let fixing: Vec<String> = state.threads.iter().filter(|o| o.fixing()).map(|o| crate::state::thread_dir(&state, o)).collect();
+        let fixing: Vec<String> = state.threads.iter().filter(|o| o.fixing() || (o.walled && state.working(&o.id))).map(|o| crate::state::thread_dir(&state, o)).collect();
         let walled: Vec<String> = state.threads.iter().filter(|o| o.walled && !o.worktree_pending && !(o.archived && o.cwd.is_none())).map(|o| crate::state::thread_dir(&state, o)).collect();
         (t.project.clone(), state.project(&t.project).map(|p| p.path.clone()), fixing, walled)
     };
@@ -189,6 +202,7 @@ impl Preview {
         if self.closes.load(Ordering::Acquire) != closes {
             return Err((409, "Sharing was stopped. Try again.".into()));
         }
+        self.cut();
         *share = Some(Share {
             thread: thread.into(),
             app,
@@ -209,17 +223,48 @@ impl Preview {
         let mut share = self.share.lock().unwrap();
         self.closes.fetch_add(1, Ordering::Release);
         *share = None;
+        self.cut();
     }
 
     /// Closes this thread's share, and any share still being opened.
     pub(super) fn stop(&self, thread: &str) {
         let mut share = self.share.lock().unwrap();
         self.closes.fetch_add(1, Ordering::Release);
-        share.take_if(|share| share.thread == thread);
+        if share.take_if(|share| share.thread == thread).is_some() {
+            self.cut();
+        }
+    }
+
+    pub(super) fn leave(&self, device: &str) {
+        let mut share = self.share.lock().unwrap();
+        self.closes.fetch_add(1, Ordering::Release);
+        if share.take_if(|share| same(share.device.as_bytes(), device.as_bytes())).is_some() {
+            self.cut();
+        }
     }
 
     fn end(&self, session: &str) {
-        self.share.lock().unwrap().take_if(|share| share.session == session);
+        let mut share = self.share.lock().unwrap();
+        if share.take_if(|share| share.session == session).is_some() {
+            self.cut();
+        }
+    }
+
+    fn cut(&self) {
+        for (_, socket) in self.live.lock().unwrap().iter() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn hold(&self, session: &str, sockets: [&TcpStream; 2]) -> Option<Held<'_>> {
+        let share = self.share.lock().unwrap();
+        share.as_ref().filter(|share| share.session == session)?;
+        let held = Held { preview: self, id: self.connections.fetch_add(1, Ordering::Relaxed) };
+        for socket in sockets {
+            let socket = socket.try_clone().ok()?;
+            self.live.lock().unwrap().push((held.id, socket));
+        }
+        Some(held)
     }
 
     pub(super) fn port_for(&self, thread: &str) -> Option<u16> {
@@ -246,7 +291,8 @@ impl Preview {
     }
 
     /// The open share of this session, while the phone, the thread and the server still allow it.
-    fn current(&self, core: &Core, remote: &Remote, session: &str, machine: Option<&str>, host: &str) -> Option<(u16, SocketAddr)> {
+    fn current(&self, core: &Core, remote: &Remote, session: &str, machine: Option<&str>, host: &str, since: Option<Instant>) -> Option<(u16, SocketAddr)> {
+        let fresh = |checked: Instant| since.map_or(checked.elapsed() <= RECHECK, |since| checked >= since);
         let ours = || self.share.lock().unwrap().clone().filter(|share| same(share.session.as_bytes(), session.as_bytes()) && at_slot(host, share.slot));
         let share = ours().filter(|share| machine == Some(share.machine.as_str()))?;
         let paired = remote.level_of(&share.device, machine).is_some_and(|level| level >= Level::Approve);
@@ -254,14 +300,15 @@ impl Preview {
             self.end(&share.session);
             return None;
         }
-        if share.checked.elapsed() <= RECHECK {
+        if fresh(share.checked) {
             return Some((share.port, share.upstream));
         }
         let _one = self.checking.lock().unwrap();
         let share = ours()?;
-        if share.checked.elapsed() <= RECHECK {
+        if fresh(share.checked) {
             return Some((share.port, share.upstream));
         }
+        let started = Instant::now();
         let Ok((upstream, _)) = showable(core, &share.thread, share.port) else {
             self.end(&share.session);
             return None;
@@ -269,7 +316,7 @@ impl Preview {
         let upstream = upstream?;
         let mut open = self.share.lock().unwrap();
         let open = open.as_mut().filter(|open| open.session == share.session)?;
-        (open.checked, open.upstream) = (Instant::now(), upstream);
+        (open.checked, open.upstream) = (started, upstream);
         Some((open.port, upstream))
     }
 }
@@ -486,7 +533,7 @@ pub(super) fn converse(core: &Arc<Core>, mut client: TcpStream, peer: &Peer) {
     }
     let session = cookie_named(cookies, COOKIE).unwrap_or_default().to_string();
     let host = header(&head, "host").unwrap_or_default().to_string();
-    let Some((port, upstream)) = remote.preview.current(core, remote, &session, machine, &host) else { return say(&mut client, 401, "", CLOSED) };
+    let Some((port, upstream)) = remote.preview.current(core, remote, &session, machine, &host, None) else { return say(&mut client, 401, "", CLOSED) };
     if !own_origin(&head) || !own_page(&head) {
         return say(&mut client, 403, "", "Another page tried to reach this app.");
     }
@@ -512,7 +559,9 @@ pub(super) fn converse(core: &Arc<Core>, mut client: TcpStream, peer: &Peer) {
     if server.set_write_timeout(Some(Duration::from_secs(30))).is_err() {
         return;
     }
-    let open = || remote.preview.current(core, remote, &session, machine, &host).is_some();
+    let verified = remote.preview.current(core, remote, &session, machine, &host, Some(Instant::now())) == Some((port, upstream));
+    let Some(_held) = remote.preview.hold(&session, [&client, &server]).filter(|_| verified) else { return say(&mut client, 401, "", CLOSED) };
+    let open = || remote.preview.current(core, remote, &session, machine, &host, None).is_some();
     body.truncate(usize::try_from(length).unwrap_or(usize::MAX).min(body.len()));
     if server.write_all(forwarded(&head, port, upgrade.as_deref()).as_bytes()).and_then(|_| server.write_all(&body)).is_err() {
         return;

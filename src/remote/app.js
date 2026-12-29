@@ -4732,6 +4732,7 @@ function renderProvidersScreen() {
 async function signOutPhone() {
   let pushFailed = false;
   let endpoint = pushState.endpoint;
+  await api("/api/preview/stop", {}).catch(() => {});
   try {
     const registration = await navigator.serviceWorker?.getRegistration();
     const subscription = await registration?.pushManager?.getSubscription();

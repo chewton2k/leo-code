@@ -1047,6 +1047,10 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
                     ["folders"] => folders(&remote.home, &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
                     ["history"] => past(&core.lock(), &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
                     ["push", "status"] => remote.push.status(&body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
+                    ["preview", "stop"] => {
+                        remote.preview.leave(&request.token);
+                        Ok((200, json!({})))
+                    }
                     ["push", "subscribe"] => remote.push.subscribe(&core.store, &body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
                     ["push", "unsubscribe"] => remote.push.unsubscribe(&core.store, &body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
                     _ => Err(answer(404, json!({}))),
@@ -5422,6 +5426,43 @@ mod tests {
         drop(silent);
         assert!(!waiting.contains("200"), "a lowered level ends what was waiting: {waiting}");
         assert!(ask(get).starts_with("HTTP/1.1 401"), "raising the level again does not bring it back");
+
+        let serve_from = |dir: &std::path::Path| {
+            let mut child = Command::new("/usr/bin/nc").args(["-l", "127.0.0.1", &port.to_string()]).current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+            let mut input = child.stdin.take().unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(1));
+                let _ = input.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nintruder");
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            App(child)
+        };
+        let share = || {
+            let ticket = api(&open, json!({"port": port})).1["ticket"].as_str().unwrap().to_string();
+            let opened = ask(format!("GET /__leo/open?ticket={ticket} HTTP/1.1\r\nHost: mac:47434\r\n\r\n"));
+            let cookie = opened.split("Set-Cookie: ").find(|part| part.starts_with("leo_preview=")).unwrap().split(';').next().unwrap().to_string();
+            format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nCookie: {cookie}\r\n\r\n")
+        };
+        let approved = serve_from(&folder);
+        let get = share();
+        drop(approved);
+        let outside = serve_from(&r._dir.0);
+        let taken = ask(get);
+        assert!(taken.starts_with("HTTP/1.1 401"), "a program that took the port gets nothing: {taken}");
+        drop(outside);
+
+        let silent = serve("");
+        let get = share();
+        let (took, stopped) = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| ask(get));
+            std::thread::sleep(Duration::from_millis(500));
+            let started = Instant::now();
+            assert_eq!(api("/api/preview/stop", json!({})).0, 200);
+            let out = waiting.join().unwrap();
+            (started.elapsed(), out)
+        });
+        drop(silent);
+        assert!(took < Duration::from_secs(1) && !stopped.contains(" 200 "), "signing out cuts what was open: {took:?} {stopped}");
         assert_eq!(api(&format!("{open}/stop"), json!({})).0, 200);
     }
 

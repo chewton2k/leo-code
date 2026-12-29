@@ -87,6 +87,7 @@ The **Settings** tab splits phone preferences from Mac settings. Under **This ph
 | `POST /api/threads/{id}/run/stop` | | `{}`; stops it. Quitting Leo, or archiving or deleting the thread, stops it too |
 | `POST /api/threads/{id}/preview` | `{"port": 3000}` | `{ticket, port, tlsPort}`, the last two being this app's own ports; shares one dev server with this phone. `409` if nothing running from the thread's project folder listens there |
 | `POST /api/threads/{id}/preview/stop` | | `{}` |
+| `POST /api/preview/stop` | | `{}`; closes this phone's own preview, whatever its level. Sent on sign out |
 | `POST /api/handoff` | | Signs in the installed iOS app: the key goes into a cookie that scripts cannot read, for 10 minutes. `PUT` takes it, `DELETE` drops it |
 | `POST /api/threads/{id}/commit` | `{"message": "…", "version": "…"}` | `{commit}`; commits the staged files, or this thread's uncommitted files when nothing is staged. `409` if they changed since `version` was read |
 | `POST /api/threads/{id}/push` | `{"head": "…", "branch": "…"}` | `{pushed, branch}`; pushes the current branch to `origin`, only when asked. `409` if the branch or its head moved |
@@ -121,8 +122,8 @@ A thread's **Run** button can show a dev server, such as `localhost:3000`, in th
 
 - Each app is served on a port of its own (47434 to 47465, or 8443 to 8474 with HTTPS), so one app's page cannot read another's. Requests that name another address are refused.
 - Only the phone that opened it can reach it, while it stays paired at **Send and approve**. The level, the server and the folder are checked again as it is used.
-- One port at a time, and only a program running from the thread's project folder. A server inside Docker is refused, and so is one in a walled job's folder. Starting a pull request fix stops sharing.
+- One port at a time, and only a program running from the thread's project folder. A server inside Docker is refused, and so is one in a walled job's folder, or above it while that job is working. Starting a pull request fix stops sharing.
 - An app keeps its port, so what it stores on the phone is still there next time. After 32 different apps, the one opened longest ago gives up its port. Apps cannot install service workers.
 - **Only open apps you trust.** The browser treats ports on one computer as one site, so an app's code is not fully walled off from another previewed app: cookies can pass between them, over HTTP it can send requests to the other app (over HTTPS it can only open it), and a Leo tab loaded before this feature can still leave the phone's key where an app can read it until you reload that tab.
-- **Stop sharing**, turning phone access off, quitting Leo or 12 hours closes it.
+- **Stop sharing**, signing out, turning phone access off, quitting Leo or 12 hours closes it at once.
 - The app is reached over your tailnet, never the public internet. If it calls a second local port, those calls do not work from the phone.
