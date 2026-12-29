@@ -121,14 +121,8 @@ pub(super) fn find_step(at: usize, len: usize, back: bool) -> usize {
     }
 }
 
-/// Fades in, so a transcript that loads within a frame or two never flashes it.
 fn loading_line(ui: &mut Ui) {
-    let since = ui.data(|d| d.get_temp::<f64>(egui::Id::new("arrive-open"))).unwrap_or(0.0);
-    let shown = ((ui.input(|i| i.time) - since) as f32 / ui.style().animation_time).min(1.0);
-    if shown < 1.0 {
-        ui.ctx().request_repaint();
-    }
-    ui.label(RichText::new("Loading transcript…").color(p().muted.gamma_multiply(shown)));
+    skeleton_lines(ui, ui.id().with("transcript-loading"), &[0.80, 0.55, 0.68]);
 }
 
 fn toggles_id() -> egui::Id {
@@ -928,9 +922,7 @@ impl App {
                             ui.label(tag("Lineage"));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let close = ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false));
-                            close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close agents"));
-                            if close.on_hover_text("Close").clicked() {
+                            if close_button(ui, "Close agents", false, 24.0).clicked() {
                                 expanded = false;
                             }
                         });
@@ -1311,11 +1303,12 @@ impl App {
                         }
                     } else {
                         let key = format!("tools:{}", item.id);
+                        let disc_id = ui.id().with(&key);
                         let any_failed = run.iter().any(|i| tool_failed(t.provider, i));
                         let all_done = run.iter().all(|i| i.done);
                         let default_open = self.details || self.tools_open || any_failed;
                         let is_open = self.tool_open_default(&key, default_open);
-                        let caret = if is_open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+                        let openness = disclosure_openness(ui.ctx(), disc_id, is_open);
                         let (mark, mark_color) = if any_failed {
                             (icon::WARNING_CIRCLE, p().bad)
                         } else if all_done {
@@ -1323,17 +1316,22 @@ impl App {
                         } else {
                             (icon::CLOCK, p().agent)
                         };
-                        let button = egui::Button::new((
-                            ico(mark).color(mark_color),
-                            RichText::new(activity_summary(t.provider, run)).font(medium(13.0)).color(p().muted).atom_shrink(true),
-                            ico(caret).color(p().faint),
-                        ))
-                        .frame(false)
-                        .truncate();
-                        let response = ui.add(button);
+                        let summary = activity_summary(t.provider, run);
+                        let head = ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (caret_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 18.0), Sense::hover());
+                            disclosure_caret(ui, caret_rect, openness, p().faint, 12.0);
+                            ui.add(egui::Label::new(ico(mark).color(mark_color)).selectable(false));
+                            ui.add(egui::Label::new(RichText::new(&summary).font(medium(13.0)).color(p().muted)).truncate().selectable(false));
+                        }).response.rect;
+                        let response = ui.interact(head, disc_id.with("head"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, is_open, &summary));
+                        if response.has_focus() {
+                            ui.painter().rect_stroke(head.expand(3.0), 6, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                        }
                         self.hot.entry("tool-group-first").or_insert(response.rect);
                         let open = self.toggle_tool_default(&key, default_open, response.clicked());
-                        if open {
+                        disclosure_body(ui, disc_id, open, |ui| {
                             let verb_width = run.iter()
                                 .map(|i| {
                                     let (verb, _) = tool_label(&i.text, None);
@@ -1348,7 +1346,7 @@ impl App {
                                     self.tool_row(ui, t.provider, item, first + k < known, Some(verb_width));
                                 }
                             });
-                        }
+                        });
                     }
                 }
                 Kind::Thinking => {
@@ -1843,7 +1841,7 @@ impl App {
             let button = egui::Button::new((lead(ico(caret).color(p().faint)), lead(ico(glyph).color(color)), lead(verb_text), arg_text.atom_shrink(true))).frame(false);
             ui.add(if open { button.wrap() } else { button.truncate() })
         };
-        if glyph == icon::TERMINAL {
+        if glyph == icon::TERMINAL && ui.clip_rect().contains(resp.rect.center()) {
             self.hot.entry(if open { "command-open" } else { "command-closed" }).or_insert(resp.rect);
         }
         self.toggle_tool_default(&key, default_open, resp.clicked());
@@ -4178,11 +4176,8 @@ mod tests {
                 loading_line(ui);
             });
             out.textures_delta.clear();
-            let ink = out.shapes.iter().find_map(|s| match &s.shape {
-                egui::Shape::Text(t) => Some(t.galley.job.sections[0].format.color),
-                _ => None,
-            });
-            assert_eq!(ink, Some(p().muted), "{now} {since}");
+            let bars = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == p().tint)).count();
+            assert_eq!(bars, 3, "{now} {since}");
         }
     }
 

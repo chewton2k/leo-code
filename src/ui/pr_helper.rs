@@ -225,11 +225,11 @@ impl Browser {
             heading(ui, "Open in this project");
             match &self.list {
                 None => {
-                    guide(ui, true, "Reading pull requests…");
+                    ui.add_space(6.0);
+                    skeleton_rows(ui, ui.id().with("pr-list-loading"), 3);
                 }
                 Some(Err(e)) => {
-                    ui.colored_label(p().bad, e);
-                    refresh |= ui.button("Try again").clicked();
+                    refresh |= error_state(ui, "Could not load pull requests", e, Some("Try again"));
                 }
                 Some(Ok(_)) => {
                     let others = pulls.iter().filter(|p| branch.is_none_or(|pr| pr.url != p.pr.url));
@@ -402,7 +402,8 @@ impl Detail {
             }
         }
         let Some(pull) = self.pull.clone() else {
-            guide(ui, true, "Reading this pull request…");
+            ui.add_space(6.0);
+            skeleton_rows(ui, ui.id().with("pr-view-loading"), 3);
             return false;
         };
         let signed = app.signed_in();
@@ -832,21 +833,17 @@ impl Detail {
             self.diff_job = Some((head, spawn_job(ui.ctx(), move || github::pull_diff(&cwd, &pr))));
         }
         let Some(diff) = self.diff.clone() else {
-            guide(ui, true, "Reading changes…");
+            ui.add_space(6.0);
+            skeleton_lines(ui, ui.id().with("pr-diff-loading"), &[0.80, 0.55, 0.68, 0.45]);
             return false;
         };
         let (files, cut) = match diff {
             Ok(data) => data,
             Err(error) => {
-                card(p().raised).stroke(Stroke::new(1.0, p().bad.gamma_multiply(0.35))).inner_margin(10).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.colored_label(p().bad, error);
-                    ui.add_space(4.0);
-                    if ui.button("Try again").clicked() {
-                        self.diff = None;
-                        self.diff_job = None;
-                    }
-                });
+                if error_state(ui, "Could not read changes", &error, Some("Try again")) {
+                    self.diff = None;
+                    self.diff_job = None;
+                }
                 return false;
             }
         };
@@ -988,18 +985,11 @@ impl Detail {
                     None => {
                         Frame::new().fill(p().code_bg).stroke(Stroke::new(1.0, p().line)).corner_radius(10).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            ui.label(RichText::new("Reading log…").size(12.0).color(p().muted));
+                            skeleton_lines(ui, ui.id().with(("check-log-loading", &check.name)), &[0.75, 0.52, 0.66]);
                         });
                     }
                     Some(Err(err)) => {
-                        Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().bad.gamma_multiply(0.35))).corner_radius(10).inner_margin(10).show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.colored_label(p().bad, err);
-                            ui.add_space(4.0);
-                            if ui.button("Try again").clicked() {
-                                retry_log = true;
-                            }
-                        });
+                        retry_log = error_state(ui, "Could not read check log", err, Some("Try again"));
                     }
                     Some(Ok(log)) => {
                         Frame::new().fill(p().code_bg).stroke(Stroke::new(1.0, p().line)).corner_radius(10).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {

@@ -594,7 +594,7 @@ fn mac_dot(ui: &mut Ui, state: &MacState, offline_color: Color32) {
 fn mac_header_row(ui: &mut Ui, id: impl egui::AsIdSalt, label: &str, state: Option<&MacState>, seen: i64, collapsed: bool, now: i64) -> egui::Response {
     let fold_id = ui.make_persistent_id(id);
     let open = !collapsed;
-    let openness = ui.ctx().animate_bool_responsive(fold_id, open);
+    let openness = disclosure_openness(ui.ctx(), fold_id, open);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, label));
     if resp.hovered() {
@@ -1303,17 +1303,17 @@ impl App {
                 let listing = self.remote_ui.parsed_listings.get(&snap.mac.id).map(|(_, l)| l.clone());
                 match listing {
                     None => {
-                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), Layout::left_to_right(Align::Center), |ui| {
-                            ui.add_space(14.0);
-                            let msg = if snap.listing_loading {
-                                "Loading…"
-                            } else if offline {
-                                "No threads cached"
-                            } else {
-                                "No threads yet"
-                            };
-                            ui.label(RichText::new(msg).size(12.5).color(p().faint));
-                        });
+                        if snap.listing_loading {
+                            Frame::new().inner_margin(Margin::symmetric(14, 6)).show(ui, |ui| {
+                                skeleton_rows(ui, ui.id().with(("remote-list-loading", &snap.mac.id)), 2);
+                            });
+                        } else {
+                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), Layout::left_to_right(Align::Center), |ui| {
+                                ui.add_space(14.0);
+                                let msg = if offline { "No threads cached" } else { "No threads yet" };
+                                ui.label(RichText::new(msg).size(12.5).color(p().faint));
+                            });
+                        }
                     }
                     Some(listing) => {
                         let projects = &listing.projects;
@@ -1348,7 +1348,7 @@ impl App {
                             let pkey = (snap.mac.id.clone(), proj.id.clone());
                             let p_collapsed = !filtering && self.remote_ui.collapsed_projects.contains(&pkey);
                             let p_open = !p_collapsed;
-                            let p_openness = ui.ctx().animate_bool_responsive(ui.make_persistent_id(("rproj-fold", &snap.mac.id, &proj.id)), p_open);
+                            let p_openness = disclosure_openness(ui.ctx(), ui.make_persistent_id(("rproj-fold", &snap.mac.id, &proj.id)), p_open);
                             let can_create = snap.mac.level >= Level::Send;
                             let new_selected = self.remote_ui.selected.as_ref()
                                 == Some(&RemoteTarget::NewThread { mac_id: snap.mac.id.clone(), project_id: proj.id.clone() });
@@ -1866,18 +1866,15 @@ impl App {
                 ui.add_space(24.0);
                 match &transcript {
                     None => {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(48.0);
-                            let listed = self.remote_ui.parsed_listings.get(mac_id);
-                            let msg = if !offline && listed.is_some_and(|(_, l)| !l.threads.iter().any(|t| t.id == thread_id)) {
-                                format!("This thread is no longer on {mac_name}.")
-                            } else if offline {
-                                format!("No cached transcript from {mac_name} yet.")
-                            } else {
-                                format!("Loading transcript from {mac_name}…")
-                            };
-                            ui.label(RichText::new(msg).color(p().muted));
-                        });
+                        ui.add_space(32.0);
+                        let listed = self.remote_ui.parsed_listings.get(mac_id);
+                        if !offline && listed.is_some_and(|(_, l)| !l.threads.iter().any(|t| t.id == thread_id)) {
+                            empty_state(ui, icon::CHAT_CIRCLE_TEXT, "Thread unavailable", &format!("This thread is no longer on {mac_name}."), None);
+                        } else if offline {
+                            empty_state(ui, icon::WIFI_SLASH, "No cached transcript", &format!("No cached transcript from {mac_name} yet."), None);
+                        } else {
+                            skeleton_lines(ui, ui.id().with(("remote-transcript-loading", mac_id, thread_id)), &[0.80, 0.55, 0.68]);
+                        }
                     }
                     Some(tr) => {
                         self.remote_transcript_items(ui, snap, tr);
@@ -2412,7 +2409,7 @@ impl App {
                     (false, n) => format!("{}/{n}", find.at.min(n - 1) + 1),
                 };
                 ui.label(tag(&label));
-                if ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false)).on_hover_text("Close").clicked() {
+                if close_button(ui, "Close", false, 24.0).clicked() {
                     close = true;
                 }
             });

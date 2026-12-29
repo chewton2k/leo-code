@@ -319,56 +319,37 @@ impl App {
             let area = ui.available_rect_before_wrap();
             ui.painter().hline(area.x_range(), area.top(), Stroke::new(1.0, p().line));
             Frame::new().inner_margin(Margin::symmetric(24, 12)).show(ui, |ui| {
-                ui.add_space((ui.available_height() * 0.24).max(36.0));
+                ui.add_space((ui.available_height() * 0.22).max(24.0));
                 let searching = !query.trim().is_empty();
+                let (glyph, heading, body, action) = if searching {
+                    (
+                        icon::MAGNIFYING_GLASS,
+                        "No matching threads",
+                        format!("Nothing matched “{}”. Try a different title, request, or reply.", query.trim()),
+                        Some((icon::X, "Clear search")),
+                    )
+                } else if shelf == Shelf::Archived {
+                    (
+                        icon::ARCHIVE,
+                        "No archived threads",
+                        "Threads you archive from the sidebar will be kept here for later.".to_string(),
+                        (settled > 0).then_some((icon::STACK, "View all threads")),
+                    )
+                } else {
+                    (
+                        icon::CLOCK_COUNTER_CLOCKWISE,
+                        "No history yet",
+                        "Finished, stopped, and archived threads will appear here.".to_string(),
+                        None,
+                    )
+                };
+                let max_w = ui.available_width().min(420.0);
                 ui.vertical_centered(|ui| {
-                    let (medallion, _) = ui.allocate_exact_size(egui::Vec2::splat(56.0), Sense::hover());
-                    ui.painter().add(lift().as_shape(medallion, 16));
-                    ui.painter().rect_filled(medallion, 16, p().raised);
-                    ui.painter().rect_stroke(medallion, 16, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
-                    if searching {
-                        ui.painter().text(medallion.center(), egui::Align2::CENTER_CENTER, icon::MAGNIFYING_GLASS, icon_font(22.0), p().muted);
-                    } else if shelf == Shelf::Archived {
-                        ui.painter().text(medallion.center(), egui::Align2::CENTER_CENTER, icon::ARCHIVE, icon_font(22.0), p().muted);
-                    } else {
-                        let mut icon_ui = ui.new_child(
-                            egui::UiBuilder::new().max_rect(medallion).layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
-                        );
-                        blot(&mut icon_ui, 30.0, p().muted);
-                    }
-                    ui.add_space(16.0);
-                    let (heading, body) = if searching {
-                        ("No matching threads", format!("Nothing matched “{}”. Try a different title, request, or reply.", query.trim()))
-                    } else if shelf == Shelf::Archived {
-                        ("No archived threads", "Threads you archive from the sidebar will be kept here for later.".to_string())
-                    } else {
-                        ("No history yet", "Finished, stopped, and archived threads will appear here.".to_string())
-                    };
-                    ui.label(RichText::new(heading).font(medium(18.0)).color(p().text));
-                    ui.add_space(6.0);
-                    ui.allocate_ui(egui::vec2(ui.available_width().min(360.0), 0.0), |ui| {
-                        ui.add(egui::Label::new(RichText::new(body).color(p().muted)).wrap());
-                    });
-                    if searching {
-                        ui.add_space(14.0);
-                        let clear = ui.add(
-                            egui::Button::new((ico(icon::X).size(13.0).color(p().muted), RichText::new("Clear search").font(medium(13.0)).color(p().text)))
-                                .stroke(Stroke::new(1.0, p().line))
-                                .corner_radius(CornerRadius::same(8))
-                                .min_size(egui::vec2(0.0, 32.0)),
-                        );
-                        if clear.clicked() {
+                    ui.set_max_width(max_w);
+                    if empty_state(ui, glyph, heading, &body, action) {
+                        if searching {
                             query.clear();
-                        }
-                    } else if shelf == Shelf::Archived && settled > 0 {
-                        ui.add_space(14.0);
-                        let all = ui.add(
-                            egui::Button::new((ico(icon::STACK).size(13.0).color(p().muted), RichText::new("View all threads").font(medium(13.0)).color(p().text)))
-                                .stroke(Stroke::new(1.0, p().line))
-                                .corner_radius(CornerRadius::same(8))
-                                .min_size(egui::vec2(0.0, 32.0)),
-                        );
-                        if all.clicked() {
+                        } else if shelf == Shelf::Archived && settled > 0 {
                             shelf = Shelf::All;
                         }
                     }

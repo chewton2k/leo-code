@@ -1,5 +1,32 @@
 use super::*;
 
+pub(super) const MOTION_TOGGLE: f32 = 0.18;
+pub(super) const MOTION_SEGMENT: f32 = 0.20;
+pub(super) const MOTION_HOVER: f32 = 0.12;
+pub(super) const MOTION_DISCLOSURE: f32 = 0.22;
+pub(super) const MOTION_PRESS: f32 = 0.08;
+pub(super) const MOTION_REMOVE: f32 = 0.22;
+pub(super) const MOTION_REMOVE_FADE: f32 = 0.18;
+pub(super) const MOTION_TOAST_IN: u64 = 220;
+pub(super) const MOTION_TOAST_OUT: u64 = 200;
+const SKELETON_DELAY: f64 = 0.20;
+const SKELETON_PERIOD: f64 = 1.2;
+
+pub(super) fn motion_t(ctx: &egui::Context, id: egui::Id, target: bool, duration: f32) -> f32 {
+    if ctx.global_style().animation_time == 0.0 || duration <= 0.0 {
+        return f32::from(u8::from(target));
+    }
+    let raw = ctx.animate_bool_with_time(id, target, duration);
+    egui::emath::easing::cubic_out(raw)
+}
+
+pub(super) fn motion_linear(ctx: &egui::Context, id: egui::Id, target: bool, duration: f32) -> f32 {
+    if ctx.global_style().animation_time == 0.0 || duration <= 0.0 {
+        return f32::from(u8::from(target));
+    }
+    ctx.animate_bool_with_time(id, target, duration)
+}
+
 /// Opacity/motion progress (0..=1) for a short entrance animation; respects `reduce_motion` and stops repainting once settled.
 pub fn reveal(ctx: &egui::Context, started: Instant, duration_ms: u64) -> f32 {
     if ctx.global_style().animation_time == 0.0 || duration_ms == 0 {
@@ -303,23 +330,18 @@ pub(super) fn dialog_button(ui: &mut Ui, label: &str, key: &str, danger: bool) -
     let width = 12.0 + text_galley.size().x + gap + key_w + 12.0;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 32.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-    let bg = if resp.is_pointer_button_down_on() {
-        fill.gamma_multiply(0.84)
-    } else if resp.hovered() {
-        if danger { fill.gamma_multiply(0.92) } else { p().wash.lerp_to_gamma(p().tint, 0.5) }
-    } else {
-        fill
-    };
-    ui.painter().rect_filled(rect, 8, bg);
+    let (bg, scale) = press_fx(ui, &resp, fill);
+    let painted = egui::Rect::from_center_size(rect.center(), rect.size() * scale);
+    ui.painter().rect_filled(painted, 8, bg);
     if resp.has_focus() {
         ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
     }
-    let text_pos = egui::pos2(rect.left() + 12.0, rect.center().y - text_galley.mesh_bounds.center().y);
+    let text_pos = egui::pos2(painted.left() + 12.0 * scale, painted.center().y - text_galley.mesh_bounds.center().y);
     let text_end = text_pos.x + text_galley.size().x;
     ui.painter().galley(text_pos, text_galley, ink);
     if let Some(key_galley) = key_galley {
         let krect = egui::Rect::from_min_size(
-            egui::pos2(text_end + gap, rect.center().y - (key_galley.size().y + 4.0) / 2.0),
+            egui::pos2(text_end + gap, painted.center().y - (key_galley.size().y + 4.0) / 2.0),
             egui::vec2(key_w, key_galley.size().y + 4.0),
         );
         ui.painter().rect_filled(krect, 5, k_fill);
@@ -402,12 +424,180 @@ pub(super) fn tag(s: &str) -> RichText {
 pub(super) fn row_fill(ui: &Ui, resp: &egui::Response, selected: bool) -> Color32 {
     let active = selected || resp.is_pointer_button_down_on();
     let hover = resp.hovered() || resp.has_focus();
-    if ui.style().animation_time == 0.0 {
-        return if active { p().soft() } else if hover { p().wash } else { Color32::TRANSPARENT };
-    }
-    let wash = ui.ctx().animate_bool_responsive(resp.id.with("hover"), hover);
-    let selection = ui.ctx().animate_bool_responsive(resp.id.with("selection"), active);
+    let wash = motion_linear(ui.ctx(), resp.id.with("hover"), hover, MOTION_HOVER);
+    let selection = motion_linear(ui.ctx(), resp.id.with("selection"), active, MOTION_HOVER);
     p().wash.gamma_multiply(wash).lerp_to_gamma(p().soft(), selection)
+}
+
+pub(super) fn row_end_slot(
+    ui: &mut Ui,
+    id: egui::Id,
+    hovered: bool,
+    width: f32,
+    height: f32,
+    when: impl FnOnce(&mut Ui),
+    actions: impl FnOnce(&mut Ui),
+) {
+    let t = motion_linear(ui.ctx(), id.with("end-slot"), hovered, MOTION_HOVER);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+    if t < 0.99 {
+        let mut when_ui = ui.new_child(egui::UiBuilder::new().id_salt(id.with("when")).max_rect(rect).layout(Layout::right_to_left(Align::Center)));
+        when_ui.multiply_opacity(1.0 - t);
+        when(&mut when_ui);
+    }
+    if t > 0.01 {
+        let mut act_ui = ui.new_child(egui::UiBuilder::new().id_salt(id.with("act")).max_rect(rect).layout(Layout::right_to_left(Align::Center)));
+        act_ui.multiply_opacity(t);
+        if !hovered {
+            act_ui.disable();
+        }
+        actions(&mut act_ui);
+    }
+}
+
+pub(super) fn close_button(ui: &mut Ui, label: &str, destructive: bool, size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, resp.enabled(), label));
+    let hov = motion_linear(ui.ctx(), resp.id.with("hov"), resp.hovered() || resp.has_focus(), MOTION_HOVER);
+    let prs = motion_t(ui.ctx(), resp.id.with("prs"), resp.is_pointer_button_down_on(), MOTION_PRESS);
+    let scale = 1.0 - 0.04 * prs;
+    let painted = egui::Rect::from_center_size(rect.center(), rect.size() * scale);
+    let (bg, ink) = if destructive {
+        (p().danger_wash().gamma_multiply(hov), p().faint.lerp_to_gamma(p().bad, hov))
+    } else {
+        (p().wash.gamma_multiply(hov), p().faint.lerp_to_gamma(p().text, hov))
+    };
+    if hov > 0.0 {
+        ui.painter().rect_filled(painted, 7, bg);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, 7, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+    }
+    let glyph_size = (size * 0.5).clamp(11.0, 14.0);
+    let galley = ui.painter().layout_no_wrap(icon::X.into(), icon_font(glyph_size), ink);
+    let pos = egui::pos2(painted.center().x - galley.size().x / 2.0, painted.center().y - galley.mesh_bounds.center().y);
+    ui.painter().galley(pos, galley, ink);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label)
+}
+
+pub(super) fn disclosure_openness(ctx: &egui::Context, id: egui::Id, open: bool) -> f32 {
+    motion_t(ctx, id.with("disclosure"), open, MOTION_DISCLOSURE)
+}
+
+pub(super) fn disclosure_caret(ui: &mut Ui, rect: egui::Rect, openness: f32, color: Color32, size: f32) {
+    let glyph = ui.painter().layout_no_wrap(icon::CARET_RIGHT.to_string(), icon_font(size), color);
+    let turned = egui::epaint::TextShape::new(rect.center() - glyph.size() / 2.0, glyph, color)
+        .with_angle_and_anchor(openness * std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER);
+    ui.painter().add(turned);
+}
+
+pub(super) fn disclosure_body(ui: &mut Ui, id: egui::Id, open: bool, content: impl FnOnce(&mut Ui)) {
+    let openness = disclosure_openness(ui.ctx(), id, open);
+    if openness <= 0.0 {
+        return;
+    }
+    let h_key = id.with("disclosure-h");
+    let known: f32 = ui.ctx().data(|d| d.get_temp(h_key)).unwrap_or(0.0);
+    let mut body = ui.new_child(egui::UiBuilder::new().id_salt(id.with("disclosure-body")));
+    if openness < 1.0 {
+        let mut clip = body.clip_rect();
+        clip.max.y = clip.max.y.min(body.cursor().min.y + known * openness);
+        body.set_clip_rect(clip);
+        body.multiply_opacity((openness * 1.15).min(1.0));
+    }
+    content(&mut body);
+    let full = body.min_rect();
+    ui.ctx().data_mut(|d| d.insert_temp(h_key, full.height()));
+    ui.advance_cursor_after_rect(egui::Rect::from_min_size(full.min, egui::vec2(full.width(), full.height() * openness)));
+}
+
+#[derive(Clone)]
+struct LeavingEntry<T: Clone + Send + Sync + 'static> {
+    index: usize,
+    value: T,
+    height: f32,
+    started: f64,
+}
+
+pub(super) fn mark_leaving<T: Clone + Send + Sync + 'static>(ctx: &egui::Context, scope: egui::Id, index: usize, value: T, height: f32) {
+    if ctx.global_style().animation_time == 0.0 || height <= 0.0 {
+        return;
+    }
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| {
+        let entries = d.get_temp_mut_or_default::<Vec<LeavingEntry<T>>>(scope.with("leaving"));
+        entries.push(LeavingEntry { index, value, height, started: now });
+    });
+    ctx.request_repaint();
+}
+
+pub(super) fn draw_leaving_after<T: Clone + Send + Sync + 'static>(
+    ui: &mut Ui,
+    scope: egui::Id,
+    from_index: usize,
+    draw: impl FnMut(&mut Ui, &T),
+) {
+    draw_leaving_matching(ui, scope, |idx| idx >= from_index, draw);
+}
+
+pub(super) fn draw_leaving<T: Clone + Send + Sync + 'static>(
+    ui: &mut Ui,
+    scope: egui::Id,
+    slot: usize,
+    draw: impl FnMut(&mut Ui, &T),
+) {
+    draw_leaving_matching(ui, scope, |idx| idx == slot, draw);
+}
+
+fn draw_leaving_matching<T: Clone + Send + Sync + 'static>(
+    ui: &mut Ui,
+    scope: egui::Id,
+    mut predicate: impl FnMut(usize) -> bool,
+    mut draw: impl FnMut(&mut Ui, &T),
+) {
+    let key = scope.with("leaving");
+    let entries: Option<Vec<LeavingEntry<T>>> = ui.ctx().data(|d| d.get_temp(key));
+    let Some(entries) = entries else { return };
+    if entries.is_empty() {
+        return;
+    }
+    let now = ui.input(|i| i.time);
+    let reduce = ui.style().animation_time == 0.0;
+    let mut keep = Vec::new();
+    let mut need_repaint = false;
+    for entry in entries {
+        let elapsed = (now - entry.started).max(0.0) as f32;
+        if reduce || elapsed >= MOTION_REMOVE {
+            continue;
+        }
+        keep.push(entry.clone());
+        need_repaint = true;
+        if !predicate(entry.index) {
+            continue;
+        }
+        let h_t = egui::emath::easing::cubic_out((elapsed / MOTION_REMOVE).clamp(0.0, 1.0));
+        let o_t = (elapsed / MOTION_REMOVE_FADE).clamp(0.0, 1.0);
+        let cur_h = (entry.height * (1.0 - h_t)).max(0.0);
+        let start = ui.cursor().min;
+        let width = ui.available_width();
+        let clip = ui.clip_rect().intersect(egui::Rect::from_min_size(start, egui::vec2(width, cur_h)));
+        let mut ghost = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(start, egui::vec2(width, entry.height))));
+        ghost.set_clip_rect(clip);
+        ghost.multiply_opacity(1.0 - o_t);
+        ghost.disable();
+        draw(&mut ghost, &entry.value);
+        ui.advance_cursor_after_rect(egui::Rect::from_min_size(start, egui::vec2(width, cur_h)));
+    }
+    ui.ctx().data_mut(|d| {
+        if keep.is_empty() {
+            d.remove::<Vec<LeavingEntry<T>>>(key);
+        } else {
+            d.insert_temp(key, keep);
+        }
+    });
+    if need_repaint {
+        ui.ctx().request_repaint();
+    }
 }
 
 /// A full-width 32px row; returns the click response.
@@ -438,9 +628,10 @@ pub(super) fn switch(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
         *on = !*on;
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, resp.enabled(), *on, label));
-    let t = if ui.style().animation_time == 0.0 { u8::from(*on) as f32 } else { ui.ctx().animate_bool(resp.id, *on) };
-    let hover = if resp.hovered() { 1.12 } else { 1.0 };
-    let track = p().faint.gamma_multiply(0.55).lerp_to_gamma(p().good, t).gamma_multiply(hover);
+    let t = motion_t(ui.ctx(), resp.id, *on, MOTION_TOGGLE);
+    let hover = motion_linear(ui.ctx(), resp.id.with("hov"), resp.hovered(), MOTION_HOVER);
+    let base_track = p().faint.gamma_multiply(0.55).lerp_to_gamma(p().good, t);
+    let track = p().brighten(base_track, hover * 0.6);
     ui.painter().rect_filled(rect, 11, track);
     let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
     ui.painter().circle_filled(egui::pos2(x, rect.center().y), 8.0, p().knob());
@@ -516,21 +707,43 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
         }
     }
     if let Some(sel) = options.iter().position(|(v, _)| *v == *value) {
-        let (mut px, mut pw) = (segs[sel].left(), widths[sel]);
-        let duration = ui.style().animation_time;
-        if duration > 0.0 {
-            px = ui.ctx().animate_value_with_time(resp.id, px, duration);
-            pw = ui.ctx().animate_value_with_time(resp.id.with("w"), pw, duration);
+        let (target_x, target_w) = (segs[sel].left(), widths[sel]);
+        let (mut px, mut pw) = (target_x, target_w);
+        if ui.style().animation_time > 0.0 {
+            let now = ui.input(|i| i.time);
+            let key = resp.id.with("seg-pill");
+            let state: (usize, f32, f32, f32, f32, f64) = ui.ctx().data_mut(|d| {
+                let entry = d.get_temp_mut_or_insert_with(key, || (sel, target_x, target_w, target_x, target_w, now - f64::from(MOTION_SEGMENT)));
+                if entry.0 != sel {
+                    let progress = egui::emath::easing::cubic_out(((now - entry.5) as f32 / MOTION_SEGMENT).clamp(0.0, 1.0));
+                    let cur_x = egui::lerp(entry.1..=entry.3, progress);
+                    let cur_w = egui::lerp(entry.2..=entry.4, progress);
+                    *entry = (sel, cur_x, cur_w, target_x, target_w, now);
+                } else if (entry.3 - target_x).abs() > 1.0 || (entry.4 - target_w).abs() > 1.0 {
+                    *entry = (sel, target_x, target_w, target_x, target_w, now - f64::from(MOTION_SEGMENT));
+                }
+                *entry
+            });
+            let elapsed = (now - state.5) as f32;
+            if elapsed < MOTION_SEGMENT {
+                let eased = egui::emath::easing::cubic_out((elapsed / MOTION_SEGMENT).clamp(0.0, 1.0));
+                px = egui::lerp(state.1..=state.3, eased);
+                pw = egui::lerp(state.2..=state.4, eased);
+                ui.ctx().request_repaint();
+            }
         }
         ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, line)), 8, p().link);
     }
     for (i, (v, label)) in options.iter().enumerate() {
         let name = names.get(i).copied();
-        hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled(), *v == *value, name.unwrap_or(label)));
+        let active = *v == *value;
+        hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled(), active, name.unwrap_or(label)));
         if let Some(name) = name {
             hits[i].clone().on_hover_text(name);
         }
-        let color = if *v == *value { p().page } else if hits[i].hovered() { p().text } else { p().muted };
+        let on_t = motion_linear(ui.ctx(), hits[i].id.with("on"), active, MOTION_SEGMENT);
+        let hov_t = motion_linear(ui.ctx(), hits[i].id.with("hov"), hits[i].hovered(), MOTION_HOVER);
+        let color = p().muted.lerp_to_gamma(p().text, hov_t).lerp_to_gamma(p().page, on_t);
         ui.painter().text(segs[i].center(), egui::Align2::CENTER_CENTER, *label, medium(13.0), color);
         if hits[i].has_focus() {
             ui.painter().rect_stroke(segs[i], 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
@@ -642,15 +855,204 @@ pub(super) fn switch_row(ui: &mut Ui, label: &str, note: &str, on: &mut bool) ->
     row.inner.response
 }
 
+fn skeleton_phase(ctx: &egui::Context, id: egui::Id) -> Option<Option<f32>> {
+    if ctx.global_style().animation_time == 0.0 {
+        return Some(None);
+    }
+    let now = ctx.input(|i| i.time);
+    let pass = ctx.cumulative_pass_nr();
+    let key = id.with("skeleton-wait");
+    let first_seen = ctx.data_mut(|d| {
+        let entry = d.get_temp_mut_or_insert_with(key, || (pass, now));
+        if pass > entry.0.saturating_add(4) || now < entry.1 {
+            *entry = (pass, now);
+        } else {
+            entry.0 = pass;
+        }
+        entry.1
+    });
+    let elapsed = (now - first_seen).max(0.0);
+    if elapsed < SKELETON_DELAY {
+        ctx.request_repaint_after(Duration::from_secs_f64((SKELETON_DELAY - elapsed).max(0.016)));
+        return None;
+    }
+    ctx.request_repaint_after(Duration::from_millis(33));
+    Some(Some(((elapsed - SKELETON_DELAY) % SKELETON_PERIOD / SKELETON_PERIOD) as f32))
+}
+
+fn paint_skeleton_rect(painter: &egui::Painter, rect: egui::Rect, radius: f32, phase: Option<f32>) {
+    let base = p().tint;
+    let radius = radius.min(rect.height() * 0.5).min(rect.width() * 0.5);
+    painter.rect_filled(rect, radius, base);
+    let Some(phase) = phase else { return };
+    if rect.width() < 2.0 || rect.height() < 2.0 {
+        return;
+    }
+    let hi = p().shimmer();
+    let span = rect.width() * 2.0;
+    let offset = (1.0 - phase) * span - rect.width();
+    let band_center = rect.left() + offset;
+    let half_band = rect.width() * 0.35;
+    let left = (band_center - half_band).max(rect.left());
+    let right = (band_center + half_band).min(rect.right());
+    if right <= left {
+        return;
+    }
+    let steps = 16usize;
+    let step_w = (right - left) / steps as f32;
+    for i in 0..steps {
+        let x0 = left + i as f32 * step_w;
+        let x1 = x0 + step_w + 0.5;
+        let mid = (x0 + x1) * 0.5;
+        let d = ((mid - band_center) / half_band).abs();
+        let strength = (1.0 - d).max(0.0);
+        let strength = strength * strength * (3.0 - 2.0 * strength);
+        if strength <= 0.01 {
+            continue;
+        }
+        let color = base.lerp_to_gamma(hi, strength);
+        let inset = if radius > 0.0 {
+            let from_edge = (mid - rect.left()).min(rect.right() - mid);
+            if from_edge < radius {
+                let dx = radius - from_edge;
+                (radius - (radius * radius - dx * dx).max(0.0).sqrt()).max(0.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let slice = egui::Rect::from_min_max(
+            egui::pos2(x0, rect.top() + inset),
+            egui::pos2(x1.min(rect.right()), rect.bottom() - inset),
+        );
+        if slice.height() > 0.0 {
+            painter.rect_filled(slice, 0.0, color);
+        }
+    }
+}
+
+pub(super) fn skeleton_bar(ui: &mut Ui, id: egui::Id, width: f32, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width.max(4.0), height.max(4.0)), Sense::hover());
+    let Some(phase) = skeleton_phase(ui.ctx(), id) else { return };
+    paint_skeleton_rect(ui.painter(), rect, (height * 0.5).min(6.0), phase);
+}
+
+pub(super) fn skeleton_lines(ui: &mut Ui, id: egui::Id, widths: &[f32]) {
+    let avail = ui.available_width().max(40.0);
+    let phase = skeleton_phase(ui.ctx(), id);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        for &frac in widths {
+            let w = (avail * frac.clamp(0.1, 1.0)).max(24.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 9.0), Sense::hover());
+            if let Some(phase) = phase {
+                paint_skeleton_rect(ui.painter(), rect, 5.0, phase);
+            }
+        }
+    });
+}
+
+pub(super) fn skeleton_rows(ui: &mut Ui, id: egui::Id, count: usize) {
+    const TOP: [f32; 3] = [0.80, 0.60, 0.72];
+    const SUB: [f32; 3] = [0.40, 0.30, 0.36];
+    let phase = skeleton_phase(ui.ctx(), id);
+    let avail = ui.available_width().max(80.0);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        for i in 0..count {
+            let (row_rect, _) = ui.allocate_exact_size(egui::vec2(avail, 24.0), Sense::hover());
+            if let Some(phase) = phase {
+                let icon_rect = egui::Rect::from_min_size(row_rect.min, egui::Vec2::splat(24.0));
+                paint_skeleton_rect(ui.painter(), icon_rect, 6.0, phase);
+                let text_left = icon_rect.right() + 8.0;
+                let text_w = (row_rect.right() - text_left).max(20.0);
+                let top_rect = egui::Rect::from_min_size(
+                    egui::pos2(text_left, row_rect.top() + 3.0),
+                    egui::vec2(text_w * TOP[i % TOP.len()], 8.0),
+                );
+                let sub_rect = egui::Rect::from_min_size(
+                    egui::pos2(text_left, top_rect.bottom() + 4.0),
+                    egui::vec2(text_w * SUB[i % SUB.len()], 6.0),
+                );
+                paint_skeleton_rect(ui.painter(), top_rect, 4.0, phase);
+                paint_skeleton_rect(ui.painter(), sub_rect, 3.0, phase);
+            }
+        }
+    });
+}
+
+pub(super) fn empty_state(
+    ui: &mut Ui,
+    glyph: &str,
+    title: &str,
+    why: &str,
+    action: Option<(&str, &str)>,
+) -> bool {
+    let mut clicked = false;
+    state_card(ui, glyph, p().muted, title, why, |ui| {
+        if let Some((act_glyph, act_label)) = action {
+            clicked = icon_pill_button(ui, act_glyph, act_label, act_label).clicked();
+        }
+    });
+    clicked
+}
+
+pub(super) fn error_state(ui: &mut Ui, title: &str, why: &str, retry: Option<&str>) -> bool {
+    let mut clicked = false;
+    error_state_with(ui, title, why, |ui| {
+        if let Some(label) = retry {
+            clicked = icon_pill_button(ui, icon::ARROWS_CLOCKWISE, label, label).clicked();
+        }
+    });
+    clicked
+}
+
+pub(super) fn error_state_with(ui: &mut Ui, title: &str, why: &str, actions: impl FnOnce(&mut Ui)) {
+    state_card(ui, icon::WARNING, p().bad, title, why, actions);
+}
+
+fn state_card(ui: &mut Ui, glyph: &str, icon_color: Color32, title: &str, why: &str, actions: impl FnOnce(&mut Ui)) {
+    let width = ui.available_width();
+    Frame::new()
+        .fill(p().raised)
+        .stroke(Stroke::new(1.0, p().line))
+        .corner_radius(12)
+        .inner_margin(Margin::same(22))
+        .show(ui, |ui| {
+            ui.set_width((width - 46.0).max(0.0));
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(ico(glyph).size(20.0).color(icon_color));
+                ui.label(RichText::new(title).font(medium(14.0)).color(p().text));
+                if !why.is_empty() {
+                    egui::ScrollArea::vertical().id_salt(("state-why", title)).max_height(96.0).min_scrolled_height(0.0).show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add(egui::Label::new(RichText::new(why).size(12.0).color(p().faint)).selectable(true).wrap());
+                        });
+                    });
+                }
+                centered_row(ui, ui.id().with(("state-actions", title)), actions);
+            });
+        });
+}
+
+fn centered_row(ui: &mut Ui, id: egui::Id, content: impl FnOnce(&mut Ui)) {
+    let last: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(0.0);
+    ui.horizontal(|ui| {
+        ui.add_space(((ui.available_width() - last) * 0.5).max(0.0));
+        let width = ui.horizontal(content).response.rect.width();
+        if (width - last).abs() > 0.5 {
+            ui.ctx().data_mut(|d| d.insert_temp(id, width));
+            ui.ctx().request_discard("centering a row");
+        }
+    });
+}
+
 /// Something went wrong here, and what the person can do about it.
 pub(super) fn error_card(ui: &mut Ui, text: &str, actions: impl FnOnce(&mut Ui)) {
-    let frame = Frame::new().fill(p().bad.gamma_multiply(0.12)).stroke(Stroke::new(1.0, p().bad.gamma_multiply(0.45)));
-    frame.corner_radius(10).inner_margin(egui::Margin::symmetric(12, 11)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 10.0;
-        ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p().text)).wrap());
-        ui.horizontal_wrapped(actions);
-    });
+    let (title, why) = text.split_once(". ").map_or((text, ""), |(t, w)| (t, w));
+    error_state_with(ui, title, why, actions);
 }
 
 /// Centered page column, max 760 wide with 20px gutters.
@@ -802,35 +1204,120 @@ pub(super) fn search_bar(ui: &mut Ui, search_id: egui::Id, query: &mut String, h
     }
 }
 
-pub(super) fn primary_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).color(p().on_accent))
-        .fill(p().accent)
-        .corner_radius(CornerRadius::same(8))
-        .min_size(egui::vec2(0.0, 28.0))
+pub(super) fn press_fx(ui: &Ui, resp: &egui::Response, base_fill: Color32) -> (Color32, f32) {
+    let enabled = resp.enabled();
+    let hov = motion_linear(ui.ctx(), resp.id.with("hov"), enabled && resp.hovered(), MOTION_HOVER);
+    let prs = motion_t(ui.ctx(), resp.id.with("prs"), enabled && resp.is_pointer_button_down_on(), MOTION_PRESS);
+    let scale = if ui.style().animation_time == 0.0 { 1.0 } else { 1.0 - 0.04 * prs };
+    (p().brighten(base_fill, hov), scale)
 }
 
-pub(super) fn secondary_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).color(p().text))
-        .fill(p().tint)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(8))
-        .min_size(egui::vec2(0.0, 28.0))
+pub(super) struct PressButton {
+    text: String,
+    fill: Color32,
+    ink: Color32,
+    min_size: egui::Vec2,
+    truncate: bool,
+    medium_weight: bool,
+}
+
+impl PressButton {
+    pub(super) fn min_size(mut self, size: egui::Vec2) -> Self {
+        self.min_size = size;
+        self
+    }
+
+    pub(super) fn truncate(mut self) -> Self {
+        self.truncate = true;
+        self
+    }
+}
+
+impl egui::Widget for PressButton {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        let pad = ui.spacing().button_padding;
+        let font = if self.medium_weight { medium(13.0) } else { egui::TextStyle::Button.resolve(ui.style()) };
+        let enabled = ui.is_enabled();
+        let ink = if enabled { self.ink } else { self.ink.gamma_multiply(0.5) };
+        let fill = if enabled { self.fill } else { self.fill.gamma_multiply(0.5) };
+        let max_text_w = if self.truncate {
+            (ui.available_width() - pad.x * 2.0).max(16.0)
+        } else {
+            f32::INFINITY
+        };
+        let mut job = egui::text::LayoutJob::simple(self.text.clone(), font, ink, max_text_w);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = self.truncate;
+        let galley = ui.painter().layout_job(job);
+        let desired = (galley.size() + pad * 2.0).max(self.min_size);
+        let desired = if self.truncate {
+            egui::vec2(desired.x.min(ui.available_width().max(self.min_size.x)), desired.y)
+        } else {
+            desired
+        };
+        let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &self.text));
+        let (bg, scale) = press_fx(ui, &resp, fill);
+        let painted = egui::Rect::from_center_size(rect.center(), rect.size() * scale);
+        ui.painter().rect_filled(painted, 8, bg);
+        if resp.has_focus() {
+            ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+        }
+        let text_pos = egui::pos2(
+            painted.center().x - galley.size().x / 2.0,
+            painted.center().y - galley.mesh_bounds.center().y,
+        );
+        ui.painter().galley(text_pos, galley, ink);
+        if enabled {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            resp
+        }
+    }
+}
+
+pub(super) fn primary_button(text: &str) -> PressButton {
+    PressButton {
+        text: text.to_string(),
+        fill: p().accent,
+        ink: p().on_accent,
+        min_size: egui::vec2(0.0, 28.0),
+        truncate: false,
+        medium_weight: true,
+    }
+}
+
+pub(super) fn secondary_button(text: &str) -> PressButton {
+    PressButton {
+        text: text.to_string(),
+        fill: p().tint,
+        ink: p().text,
+        min_size: egui::vec2(0.0, 28.0),
+        truncate: false,
+        medium_weight: false,
+    }
 }
 
 pub(super) fn icon_pill_button(ui: &mut Ui, glyph: &str, label: &str, accessible: &str) -> egui::Response {
-    let icon_atom = egui::Atom::from(ico(glyph).color(p().muted));
-    let text_atom = egui::Atom::from(RichText::new(label).color(p().text));
-    let layout = egui::Button::new((icon_atom, text_atom))
-        .fill(p().tint)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(8))
-        .min_size(egui::vec2(0.0, 30.0))
-        .atom_ui(ui);
-    layout.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, layout.response.enabled(), accessible));
-    if layout.response.has_focus() {
-        ui.painter().rect_stroke(layout.response.rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+    let icon_galley = ui.painter().layout_no_wrap(glyph.to_string(), icon_font(14.0), p().muted);
+    let text_galley = ui.painter().layout_no_wrap(label.to_string(), medium(13.0), p().text);
+    let gap = 6.0;
+    let width = 12.0 + icon_galley.size().x + gap + text_galley.size().x + 12.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 30.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, resp.enabled(), accessible));
+    let (bg, scale) = press_fx(ui, &resp, p().tint);
+    let painted = egui::Rect::from_center_size(rect.center(), rect.size() * scale);
+    ui.painter().rect_filled(painted, 8, bg);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
     }
-    layout.response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let content_w = icon_galley.size().x + gap + text_galley.size().x;
+    let start_x = painted.center().x - content_w * 0.5;
+    let icon_pos = egui::pos2(start_x, painted.center().y - icon_galley.mesh_bounds.center().y);
+    let text_pos = egui::pos2(start_x + icon_galley.size().x + gap, painted.center().y - text_galley.mesh_bounds.center().y);
+    ui.painter().galley(icon_pos, icon_galley, p().muted);
+    ui.painter().galley(text_pos, text_galley, p().text);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, badge: impl Into<egui::WidgetText>, on: bool) -> egui::Response {
@@ -864,16 +1351,64 @@ fn toggle(ui: &mut Ui, icon: egui::Atom<'static>, text: &str, badge: egui::Widge
 }
 
 pub(super) fn icon_button(ui: &mut Ui, glyph: &str, label: &str, primary: bool, enabled: bool) -> egui::Response {
-    let button = egui::Button::new(ico(glyph).color(if primary { p().on_accent } else { p().muted }));
-    let button = if primary { button.fill(p().accent) } else { button };
-    let response = ui.add_enabled(enabled, button.corner_radius(CornerRadius::same(8)).min_size(egui::vec2(28.0, 28.0)));
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    response
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    let base_fill = if primary { p().accent } else { p().tint };
+    let base_ink = if primary { p().on_accent } else { p().muted };
+    let (fill, ink) = if enabled { (base_fill, base_ink) } else { (base_fill.gamma_multiply(0.5), base_ink.gamma_multiply(0.5)) };
+    let hov = motion_linear(ui.ctx(), resp.id.with("hov"), enabled && resp.hovered(), MOTION_HOVER);
+    let prs = motion_t(ui.ctx(), resp.id.with("prs"), enabled && resp.is_pointer_button_down_on(), MOTION_PRESS);
+    let scale = if ui.style().animation_time == 0.0 { 1.0 } else { 1.0 - 0.04 * prs };
+    let painted = egui::Rect::from_center_size(rect.center(), rect.size() * scale);
+    let bg = if primary || !enabled {
+        p().brighten(fill, hov)
+    } else if hov > 0.0 {
+        p().tint.gamma_multiply(hov)
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(painted, 8, bg);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+    }
+    let ink = if primary || !enabled { ink } else { ink.lerp_to_gamma(p().text, hov) };
+    let galley = ui.painter().layout_no_wrap(glyph.to_string(), icon_font(15.0), ink);
+    let pos = egui::pos2(painted.center().x - galley.size().x / 2.0, painted.center().y - galley.mesh_bounds.center().y);
+    ui.painter().galley(pos, galley, ink);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fold_mid_animation_takes_only_the_height_it_shows() {
+        let ctx = egui::Context::default();
+        let height = |time: f64, open: bool| {
+            let mut height = 0.0;
+            let input = egui::RawInput { time: Some(time), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                disclosure_body(ui, egui::Id::new("fold"), open, |ui| {
+                    ui.allocate_exact_size(egui::vec2(100.0, 200.0), Sense::hover());
+                });
+                height = ui.min_rect().height();
+            });
+            out.textures_delta.clear();
+            height
+        };
+        height(0.0, false);
+        height(0.02, true);
+        let mid = height(0.08, true);
+        assert!(mid > 0.0 && mid < 199.0, "{mid}");
+        assert!(height(1.0, true) >= 200.0);
+    }
 
     #[test]
     fn the_column_centers_in_the_whole_chat_until_the_card_is_in_the_way() {

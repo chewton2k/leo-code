@@ -145,8 +145,27 @@ impl App {
                 self.usage_limits(ui);
                 ui.separator();
                 let provider = self.thread_usage(ui);
-                egui::CollapsingHeader::new("Daily plan usage").show(ui, |ui| self.plan_use(ui, provider));
-                egui::CollapsingHeader::new("All token usage").show(ui, |ui| self.usage_tokens(ui));
+                for (salt, title) in [("usage-daily-plan", "Daily plan usage"), ("usage-all-tokens", "All token usage")] {
+                    let disc_id = ui.id().with(salt);
+                    let open = ui.ctx().data(|d| d.get_temp::<bool>(disc_id)).unwrap_or(false);
+                    let openness = disclosure_openness(ui.ctx(), disc_id, open);
+                    let resp = row_of(ui, 28.0, title, false, 0.0, |ui| {
+                        let (caret_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+                        disclosure_caret(ui, caret_rect, openness, p().faint, 12.0);
+                        ui.label(RichText::new(title).font(medium(13.0)).color(p().text));
+                    });
+                    let next_open = if resp.clicked() { !open } else { open };
+                    if next_open != open {
+                        ui.ctx().data_mut(|d| d.insert_temp(disc_id, next_open));
+                    }
+                    disclosure_body(ui, disc_id, next_open, |ui| {
+                        if salt == "usage-daily-plan" {
+                            self.plan_use(ui, provider);
+                        } else {
+                            self.usage_tokens(ui);
+                        }
+                    });
+                }
             });
         });
         if close || modal.should_close() || self.thread != shown {

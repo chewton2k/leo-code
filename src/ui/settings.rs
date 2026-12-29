@@ -42,14 +42,16 @@ pub(super) fn loading_spinner(ui: &mut Ui, size: f32) {
 }
 
 pub(super) fn tip_icon_button(ui: &mut Ui, glyph: &str, label: &str, enabled: bool) -> egui::Response {
+    if glyph == icon::X && enabled {
+        return close_button(ui, label, false, 28.0);
+    }
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), if enabled { Sense::click() } else { Sense::hover() });
     let hover = enabled && (resp.hovered() || resp.has_focus());
     let down = enabled && resp.is_pointer_button_down_on();
-    let t = if ui.style().animation_time == 0.0 {
-        f32::from(u8::from(hover))
-    } else {
-        ui.ctx().animate_bool_responsive(resp.id.with("hover"), hover)
-    };
+    let t = motion_linear(ui.ctx(), resp.id.with("hover"), hover, MOTION_HOVER);
+    let prs = motion_t(ui.ctx(), resp.id.with("prs"), down, MOTION_PRESS);
+    let scale = if ui.style().animation_time == 0.0 { 1.0 } else { 1.0 - 0.04 * prs };
+    let painted = egui::Rect::from_center_size(rect.center(), rect.size() * scale);
     let bg = if down {
         p().soft()
     } else if t > 0.0 {
@@ -57,7 +59,7 @@ pub(super) fn tip_icon_button(ui: &mut Ui, glyph: &str, label: &str, enabled: bo
     } else {
         Color32::TRANSPARENT
     };
-    ui.painter().rect_filled(rect, 8, bg);
+    ui.painter().rect_filled(painted, 8, bg);
     if resp.has_focus() {
         ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
     }
@@ -67,7 +69,7 @@ pub(super) fn tip_icon_button(ui: &mut Ui, glyph: &str, label: &str, enabled: bo
         p().muted.lerp_to_gamma(p().text, t)
     };
     let galley = ui.painter().layout_no_wrap(glyph.to_string(), crate::theme::icon_font(15.0), ink);
-    let pos = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.mesh_bounds.center().y);
+    let pos = egui::pos2(painted.center().x - galley.size().x / 2.0, painted.center().y - galley.mesh_bounds.center().y);
     ui.painter().galley(pos, galley, ink);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     if enabled {
@@ -87,27 +89,22 @@ pub(super) fn pill_toggle(ui: &mut Ui, label: &str, on: &mut bool, tooltip: &str
         *on = !*on;
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, resp.enabled(), *on, label));
-    let on_t = if ui.style().animation_time == 0.0 {
-        f32::from(u8::from(*on))
-    } else {
-        ui.ctx().animate_bool_responsive(resp.id.with("on"), *on)
-    };
-    let hov_t = if ui.style().animation_time == 0.0 {
-        f32::from(u8::from(resp.hovered()))
-    } else {
-        ui.ctx().animate_bool_responsive(resp.id.with("hov"), resp.hovered())
-    };
+    let on_t = motion_t(ui.ctx(), resp.id.with("on"), *on, MOTION_TOGGLE);
+    let hov_t = motion_linear(ui.ctx(), resp.id.with("hov"), resp.hovered(), MOTION_HOVER);
+    let prs = motion_t(ui.ctx(), resp.id.with("prs"), resp.is_pointer_button_down_on(), MOTION_PRESS);
+    let scale = if ui.style().animation_time == 0.0 { 1.0 } else { 1.0 - 0.04 * prs };
+    let painted = egui::Rect::from_center_size(rect.center(), rect.size() * scale);
     let bg = p().tint.lerp_to_gamma(p().link, on_t);
-    let bg = if hov_t > 0.0 && !*on { bg.lerp_to_gamma(p().wash, hov_t * 0.5) } else { bg };
-    ui.painter().rect_filled(rect, 8, bg);
+    let bg = p().brighten(bg, hov_t * 0.7);
+    ui.painter().rect_filled(painted, 8, bg);
     if !*on {
-        ui.painter().rect_stroke(rect, 8, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(painted, 8, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
     }
     if resp.has_focus() {
         ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
     }
     let ink = p().muted.lerp_to_gamma(p().text, hov_t).lerp_to_gamma(p().page, on_t);
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, medium(12.5), ink);
+    ui.painter().text(painted.center(), egui::Align2::CENTER_CENTER, label, medium(12.5), ink);
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if !tooltip.is_empty() {
         resp.on_hover_text(tooltip);
@@ -241,14 +238,11 @@ fn disclosure(ui: &mut Ui, title: &str, note: &str, force: bool) -> (egui::Rect,
         fold.set_open(true);
     }
     let open = fold.is_open();
-    let openness = fold.openness(ui.ctx());
+    let openness = disclosure_openness(ui.ctx(), id, open);
     ui.add_space(24.0);
     let response = row_of(ui, 34.0, title, false, 0.0, |ui| {
         let (caret_rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
-        let glyph = ui.painter().layout_no_wrap(icon::CARET_RIGHT.to_string(), crate::theme::icon_font(13.0), p().muted);
-        let turned = egui::epaint::TextShape::new(caret_rect.center() - glyph.size() / 2.0, glyph, p().muted)
-            .with_angle_and_anchor(openness * std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER);
-        ui.painter().add(turned);
+        disclosure_caret(ui, caret_rect, openness, p().muted, 13.0);
         ui.label(RichText::new(title).font(medium(14.0)).color(p().text));
         ui.add(egui::Label::new(RichText::new(note).size(12.0).color(p().faint)).truncate());
     });
