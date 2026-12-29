@@ -8,6 +8,9 @@ const COLLAPSED: &str = "sidebar-collapsed";
 const PROJECT_RENAME: &str = "sidebar-project-rename";
 pub(super) const REMOVE: &str = "sidebar-remove-project";
 pub(super) const FILTER_EDIT: &str = "sidebar-filter-edit";
+/// Below this height the menu scrolls with the threads and usage takes one line, or no thread would fit.
+const SHORT_WINDOW: f32 = 640.0;
+
 pub(super) struct SidebarList {
     revision: u64,
     projects: Vec<Project>,
@@ -247,7 +250,7 @@ impl App {
                 || data.get_temp::<String>(egui::Id::new(REMOVE)).is_some()
                 || data.get_temp::<(String, String)>(egui::Id::new(RENAME)).is_some()
                 || data.get_temp::<(String, String)>(egui::Id::new(PROJECT_RENAME)).is_some()
-                || data.get_temp::<String>(egui::Id::new(FILTER)).is_some()
+                || data.get_temp::<String>(egui::Id::new(FILTER)).is_some_and(|filter| !filter.is_empty())
         }) || ctx.memory(|memory| memory.has_focus(egui::Id::new(FILTER_EDIT)))
     }
 
@@ -287,7 +290,9 @@ impl App {
     }
 
     fn view_menu(&mut self, ui: &mut Ui) {
-        let button = toggle_button(ui, icon::SLIDERS_HORIZONTAL, "Sort and display", "", false);
+        let button = ui.add(egui::Button::new(ico(icon::SLIDERS_HORIZONTAL).color(p().muted)).frame_when_inactive(false).min_size(egui::vec2(28.0, 32.0)));
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Sort and display"));
+        let button = button.on_hover_text("Sort and display");
         self.hot.insert("sidebar-view", button.rect);
         egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             menu_rows(ui);
@@ -341,11 +346,15 @@ impl App {
                 self.sidebar_toggle(&mut head_ui);
                 head_ui.add_space(2.0);
                 blot(&mut head_ui, 18.0, ink);
-                if head_ui.available_width() >= 68.0 {
-                    head_ui.label(RichText::new("Leo Code").font(medium(15.0)).color(p().text));
+                head_ui.label(RichText::new("Leo Code").font(medium(15.0)).color(p().text));
+                let short = ui.max_rect().height() < SHORT_WINDOW;
+                let room = (ui.available_height() - 52.0).max(0.0);
+                if short {
+                    egui::ScrollArea::vertical().id_salt("sidebar-short").max_height(room).auto_shrink(false).show(ui, |ui| self.sidebar_body(ui, None));
+                } else {
+                    let end = ui.cursor().top() + room;
+                    self.sidebar_body(ui, Some(end));
                 }
-                let end = ui.cursor().top() + (ui.available_height() - 52.0).max(0.0);
-                self.sidebar_body(ui, end);
                 ui.add_space(4.0);
                 let (divider, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
                 ui.painter().hline(divider.x_range(), divider.center().y, Stroke::new(1.0, p().line));
@@ -356,79 +365,90 @@ impl App {
                     if usage {
                         self.usage_button(ui);
                     }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        if toggle_button(ui, icon::GEAR_SIX, "Settings", "", self.show_settings).clicked() {
+                    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), Layout::top_down(Align::Min), |ui| {
+                        if row(ui, "Settings", self.show_settings, 0.0, |ui| {
+                            ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::GEAR_SIX).color(p().faint)));
+                            ui.label(RichText::new("Settings").color(p().muted));
+                            schedules::badge(ui, attention);
+                        })
+                        .clicked()
+                        {
                             self.toggle_settings();
                         }
-                        schedules::badge(ui, attention);
                     });
                 });
             });
     }
 
-    fn sidebar_menu(&mut self, ui: &mut Ui, filtering: bool) -> bool {
+    fn sidebar_menu(&mut self, ui: &mut Ui) {
+        if row(ui, "New thread", false, 0.0, |ui| {
+            ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::PLUS).color(p().faint)));
+            ui.label(RichText::new("New thread").color(p().muted));
+        })
+        .clicked()
+        {
+            self.new_thread();
+        }
+        let setting_up = self.cloning.as_ref().map(|cloning| cloning.summary());
+        if row(ui, "Open project", false, 0.0, |ui| {
+            ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::FOLDER_SIMPLE).color(p().faint)));
+            match &setting_up {
+                Some((status, failed)) => {
+                    let ink = if *failed { p().bad } else { p().agent };
+                    ui.add(egui::Label::new(RichText::new(status).color(ink)).truncate().selectable(false));
+                }
+                None => {
+                    ui.label(RichText::new("Open project").color(p().muted));
+                }
+            }
+        })
+        .clicked()
+        {
+            self.open_project();
+        }
         let (live_agents, waiting_agents) = {
             let st = self.core.lock();
             st.threads.iter().filter(|t| !t.archived && !t.is_side_chat() && t.busy()).fold((0usize, 0usize), |(b, w), t| {
                 (b + 1, w + usize::from(t.status == Status::WaitingApproval))
             })
         };
-        let mut toggle_filter = false;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().button_padding = egui::vec2(4.0, 6.0);
-            ui.spacing_mut().item_spacing.x = ((ui.available_width() - 168.0) / 5.0).clamp(0.0, 6.0);
-            if toggle_button(ui, icon::PLUS, "New thread", "", false).clicked() {
-                self.new_thread();
-            }
-            let label = if live_agents == 0 { "Agents".into() } else { format!("Agents · {live_agents} active, {waiting_agents} waiting") };
-            let agents = toggle_button(ui, icon::USERS_THREE, &label, "", self.show_agents && !self.history);
-            if live_agents > 0 {
-                let at = agents.rect.right_top() + egui::vec2(-3.0, 4.0);
-                ui.painter().circle_filled(at, 4.0, p().agent);
-                if waiting_agents > 0 {
-                    ui.painter().text(at, egui::Align2::CENTER_CENTER, "!", medium(9.0), p().ground);
+        let on_agents = self.show_agents && !self.history;
+        let agents = row(ui, "Agents", on_agents, 0.0, |ui| {
+            ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::USERS_THREE).color(if live_agents > 0 { p().agent } else { p().faint })));
+            ui.label(RichText::new("Agents").color(if on_agents { p().text } else { p().muted }));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if live_agents > 0 {
+                    let badge = if waiting_agents > 0 { format!("{waiting_agents}!") } else { live_agents.to_string() };
+                    ui.label(RichText::new(badge).font(medium(11.5)).color(p().agent));
                 }
-            }
-            self.hot.insert("agents", agents.rect);
-            if agents.clicked() {
-                self.toggle_agents();
-            }
-            let history = toggle_button(ui, icon::CLOCK_COUNTER_CLOCKWISE, "History", "", self.show_agents && self.history);
-            self.hot.insert("history", history.rect);
-            if history.clicked() {
-                self.toggle_overview(true);
-            }
-            toggle_filter = toggle_button(ui, icon::MAGNIFYING_GLASS, "Filter threads", "", filtering).clicked();
-            if toggle_button(ui, icon::FOLDER_SIMPLE, "Open project", "", false).clicked() {
-                self.open_project();
-            }
-            self.view_menu(ui);
+            });
         });
-        if let Some((status, failed)) = self.cloning.as_ref().map(|cloning| cloning.summary()) {
-            let ink = if failed { p().bad } else { p().agent };
-            if row(ui, &status, false, 0.0, |ui| {
-                ui.add(egui::Label::new(RichText::new(&status).color(ink)).truncate().selectable(false));
-            }).clicked() {
-                self.open_project();
-            }
+        self.hot.insert("agents", agents.rect);
+        if agents.clicked() {
+            self.toggle_agents();
         }
-        toggle_filter
+        let on_history = self.show_agents && self.history;
+        let history = row(ui, "History", on_history, 0.0, |ui| {
+            ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::CLOCK_COUNTER_CLOCKWISE).color(p().faint)));
+            ui.label(RichText::new("History").color(if on_history { p().text } else { p().muted }));
+        });
+        self.hot.insert("history", history.rect);
+        if history.clicked() {
+            self.toggle_overview(true);
+        }
     }
 
-    fn sidebar_body(&mut self, ui: &mut Ui, end: f32) {
+    /// The menu, the filter and the list. The list scrolls by itself down to `end`; with no `end` a short window
+    /// scrolls all three together and the filter stops at the top.
+    fn sidebar_body(&mut self, ui: &mut Ui, end: Option<f32>) {
+        let whole = ui.clip_rect();
+        ui.add_space(4.0);
+        self.sidebar_menu(ui);
+        ui.add_space(4.0);
         let filter_id = egui::Id::new(FILTER);
         let rename_id = egui::Id::new(RENAME);
         let delete_id = egui::Id::new(DELETE);
-        let edit_id = egui::Id::new(FILTER_EDIT);
-        let saved = ui.data(|data| data.get_temp::<String>(filter_id));
-        let mut open = saved.is_some() || ui.memory(|m| m.has_focus(edit_id));
-        let mut filter = saved.unwrap_or_default();
-        if self.sidebar_menu(ui, open) {
-            open = !open;
-            if open {
-                ui.memory_mut(|m| m.request_focus(edit_id));
-            }
-        }
+        let mut filter = ui.data(|data| data.get_temp::<String>(filter_id)).unwrap_or_default();
         let escape = ui.input(|input| input.events.iter().any(first_escape));
         if escape && !egui::Popup::is_any_open(ui.ctx()) && self.sidebar_wants_escape(ui.ctx()) {
             ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
@@ -439,30 +459,30 @@ impl App {
                         || data.remove_temp::<(String, String)>(egui::Id::new(PROJECT_RENAME)).is_some()
                 });
             if !handled {
-                open = false;
+                filter.clear();
+                ui.memory_mut(|memory| memory.surrender_focus(egui::Id::new(FILTER_EDIT)));
             }
         }
-        let edit = if open {
-            // Leave room on the right for the match count.
-            let pad = ((32.0 - ui.text_style_height(&egui::TextStyle::Body)) / 2.0).round() as i8;
-            let margin = Margin { left: 12, right: 82, top: pad, bottom: pad };
-            let edit = ui.add(egui::TextEdit::singleline(&mut filter)
+        let edit_id = egui::Id::new(FILTER_EDIT);
+        // Leave room on the right for the match count.
+        let pad = ((32.0 - ui.text_style_height(&egui::TextStyle::Body)) / 2.0).round() as i8;
+        let margin = Margin { left: 12, right: if filter.is_empty() { 12 } else { 76 }, top: pad, bottom: pad };
+        let (place, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), Sense::hover());
+        let bar = place.translate(egui::vec2(0.0, (whole.top() - place.top()).max(0.0)));
+        let edit = {
+            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::right_to_left(Align::Center)));
+            ui.spacing_mut().item_spacing.x = 4.0;
+            self.view_menu(ui);
+            ui.add(egui::TextEdit::singleline(&mut filter)
                 .id(edit_id)
                 .hint_text("Filter threads")
                 .background_color(p().tint)
                 .margin(margin)
-                .desired_width(f32::INFINITY));
-            if edit.changed() {
-                ui.data_mut(|data| data.remove::<(String, String)>(rename_id));
-            }
-            ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
-            Some(edit)
-        } else {
-            filter.clear();
-            ui.memory_mut(|m| m.surrender_focus(edit_id));
-            ui.data_mut(|data| data.remove::<String>(filter_id));
-            None
+                .desired_width(f32::INFINITY))
         };
+        if edit.changed() {
+            ui.data_mut(|data| data.remove::<(String, String)>(rename_id));
+        }
         let listed = self.sidebar_list();
         let (projects, threads) = (&listed.projects, &listed.threads);
         let closed: HashSet<&str> = projects.iter().filter(|p| p.archived).map(|p| p.id.as_str()).collect();
@@ -475,7 +495,7 @@ impl App {
         let scope: Vec<&Thread> = scope.into_iter().filter(|t| !t.is_side_chat() && !is_captain.contains(t.id.as_str()) && !t.parent.as_deref().is_some_and(|p| is_captain.contains(p))).collect();
         let visible = matching_threads(&scope, projects, &filter);
         let query = filter.to_lowercase();
-        if let Some(edit) = edit.filter(|_| filtering) {
+        if filtering {
             let remote_hits = if self.has_linked_macs() { self.remote_palette_threads(&filter).len() } else { 0 };
             let total = visible.len() + remote_hits;
             let hit = total > 0 || shown_projects.iter().any(|proj| proj.name.to_lowercase().contains(&query));
@@ -493,6 +513,7 @@ impl App {
                 p().faint,
             );
         }
+        ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
         {
             let st = self.core.lock();
             self.row_fields = (st.settings.row_status, st.settings.row_plan, st.settings.row_branch);
@@ -503,6 +524,9 @@ impl App {
         let list = |ui: &mut Ui| {
             let show_local = if has_remote_macs { self.this_mac_header(ui) } else { true };
             if show_local {
+                if !filtering {
+                    self.captain_rows(ui, &captains, threads);
+                }
                 for proj in shown_projects {
                     if !filtering || proj.name.to_lowercase().contains(&query)
                         || scope.iter().any(|t| t.project == proj.id && visible.contains(t.id.as_str()))
@@ -510,15 +534,22 @@ impl App {
                         self.project_section(ui, proj, &scope, &listed, &visible, filtering, &mut collapsed);
                     }
                 }
-                if !filtering {
-                    self.captain_rows(ui, &captains, threads);
-                }
             }
             if has_remote_macs {
                 self.remote_mac_sections(ui, &filter);
             }
         };
-        egui::ScrollArea::vertical().id_salt("projects").max_height((end - ui.cursor().top()).max(0.0)).auto_shrink(false).show(ui, list);
+        match end {
+            Some(end) => {
+                egui::ScrollArea::vertical().id_salt("projects").max_height((end - ui.cursor().top()).max(0.0)).auto_shrink(false).show(ui, list);
+            }
+            None => {
+                ui.scope(|ui| {
+                    ui.set_clip_rect(whole.with_min_y(bar.bottom() + 4.0));
+                    list(ui);
+                });
+            }
+        }
         ui.data_mut(|data| data.insert_temp(collapsed_id, collapsed));
         if let Some(id) = ui.data(|data| data.get_temp::<String>(delete_id)) {
             if let Some(t) = threads.iter().find(|t| t.id == id) {
@@ -588,12 +619,11 @@ impl App {
                         .desired_width(f32::INFINITY),
                 ))
             } else {
-                let tools = if proj.archived { 27.0 } else { 54.0 };
-                let size = egui::vec2((ui.available_width() - tools).max(0.0), 24.0);
+                let size = egui::vec2((ui.available_width() - 27.0).max(0.0), 24.0);
                 ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                     ui.set_min_size(size);
                     let color = if selected_project || hovered { p().text } else { p().muted };
-                    let name = egui::Label::new(RichText::new(&proj.name).font(medium(12.5)).color(color)).truncate().selectable(false);
+                    let name = egui::Label::new(RichText::new(&proj.name).size(14.0).color(color)).truncate().selectable(false);
                     if proj.muted {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(ico(icon::BELL_SLASH).size(12.0).color(p().faint)).on_hover_text("Notifications muted");
@@ -606,18 +636,8 @@ impl App {
                 None
             };
             let more = draft.is_none().then(|| {
-                ui.spacing_mut().button_padding = egui::vec2(3.0, 3.0);
-                let button = ui.add_sized([23.0, 24.0], egui::Button::new(ico(icon::DOTS_THREE).color(p().muted)).frame_when_inactive(false));
+                let button = ui.add_sized([23.0, 20.0], egui::Button::new(ico(icon::DOTS_THREE).color(p().muted)).frame(false));
                 button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Project actions"));
-                if !proj.archived {
-                    let add = ui.add_sized([23.0, 24.0], egui::Button::new(ico(icon::PLUS).color(p().muted)).frame_when_inactive(false));
-                    let tip = format!("New thread in {}", proj.name);
-                    add.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &tip));
-                    if add.on_hover_text(tip).clicked() {
-                        self.select_project(proj.id.clone());
-                        self.new_thread();
-                    }
-                }
                 button.on_hover_text("Project actions")
             });
             header = Some((caret, badge, label, more));
@@ -826,43 +846,36 @@ impl App {
                 return;
             }
             let hovered = ui.rect_contains_pointer(ui.max_rect());
-            ui.spacing_mut().item_spacing.x = 4.0;
+            let mark = if t.busy() {
+                blot(ui, 10.0, if t.archived { p().faint } else { p().agent })
+            } else {
+                dot(ui, if t.archived { p().faint } else { status_color(t) })
+            };
+            if let Some((word, color)) = word {
+                if show_status && wide {
+                    ui.label(RichText::new(word).size(12.0).color(color));
+                } else {
+                    mark.on_hover_text(word);
+                }
+            }
             ui.scope(|ui| {
                 if t.archived {
                     ui.multiply_opacity(0.5);
                 }
-                let mark = agent_mark(ui, &face(t), t.provider, (hovered && word.is_some()).then(|| status_color(t)));
-                if let Some((word, _)) = word.filter(|_| !show_status || !wide) {
-                    mark.on_hover_text(word);
-                }
+                agent_mark(ui, &face(t), t.provider, None);
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if draft.is_none() {
+                if hovered && draft.is_none() {
                     let label = if t.archived { "Unarchive" } else { "Archive" };
-                    let (slot, button) = ui.allocate_exact_size(egui::vec2(26.0, 24.0), Sense::click());
+                    // small() skips Button's interact_size.y (28pt) clamp that shifted the icon 4pt below center.
+                    let button = ui.add(
+                        egui::Button::new(ico(icon::ARCHIVE).color(p().muted))
+                            .frame(false)
+                            .small()
+                            .min_size(egui::vec2(20.0, 20.0)),
+                    );
                     button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-                    if hovered || button.has_focus() || button.hovered() {
-                        ui.painter().rect_filled(slot, 6, row_fill(ui, &button, false));
-                        if button.has_focus() {
-                            ui.painter().rect_stroke(slot, 6, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
-                        }
-                        let ink = if button.hovered() { p().text } else { p().muted };
-                        ui.painter().text(slot.center(), egui::Align2::CENTER_CENTER, icon::ARCHIVE, icon_font(15.0), ink);
-                    } else if t.busy() {
-                        blot(&mut ui.new_child(egui::UiBuilder::new().max_rect(slot.shrink2(egui::vec2(5.0, 4.0)))), 10.0, p().agent);
-                    } else if !t.archived && t.status == Status::Failed {
-                        ui.painter().circle_filled(slot.center(), 4.0, p().bad);
-                    } else if t.last_active > 0 {
-                        let days = crate::core::unix_now().saturating_sub(t.last_active) / 86_400;
-                        if days > 0 {
-                            let age = if days > 99 { format!("{}w", days / 7) } else { format!("{days}d") };
-                            ui.painter().text(slot.center(), egui::Align2::CENTER_CENTER, age, medium(11.0), p().faint);
-                        }
-                    }
                     archive = button.on_hover_text(label).clicked();
-                }
-                if let Some((word, ink)) = word.filter(|_| show_status && wide) {
-                    ui.label(RichText::new(word).size(12.0).color(ink));
                 }
                 if t.archived {
                     ui.label(RichText::new("archived").size(12.0).color(p().faint));
@@ -877,12 +890,12 @@ impl App {
                     ui.label(ico(icon::PUSH_PIN).size(12.0).color(p().faint)).on_hover_text("Pinned");
                 }
                 for (count, glyph, color, what) in [(waiting, icon::WARNING, p().agent, "need you"), (working, icon::CIRCLE_NOTCH, p().muted, "working")] {
-                    if count > 0 && ui.available_width() >= 90.0 {
+                    if count > 0 {
                         ui.label(RichText::new(count.to_string()).size(12.0).color(color)).on_hover_text(format!("Agents {what}: {count}"));
                         ui.label(ico(glyph).size(12.0).color(color));
                     }
                 }
-                if let Some((done, total)) = t.harness.progress().filter(|(done, total)| show_plan && ui.available_width() >= 94.0 && (t.busy() || done < total)) {
+                if let Some((done, total)) = t.harness.progress().filter(|(done, total)| show_plan && (t.busy() || done < total)) {
                     ui.label(RichText::new(format!("{done}/{total}")).size(12.0).color(p().faint)).on_hover_text("Plan steps done");
                 }
                 if let Some(branch) = branch.as_ref().filter(|_| ui.available_width() >= 140.0) {
@@ -924,11 +937,6 @@ impl App {
                 ui.data_mut(|data| data.insert_temp(rename_id, (t.id.clone(), title)));
             }
         }
-        let resp = if let Some((status, _)) = word {
-            resp.on_hover_text(format!("{} · {status}", t.title))
-        } else {
-            resp.on_hover_text(&t.title)
-        };
         let mut rename =
             resp.double_clicked() && resp.interact_pointer_pos().is_some_and(|pos| title_rect.is_some_and(|rect| rect.contains(pos)));
         resp.context_menu(|ui| {
@@ -1043,34 +1051,6 @@ mod tests {
         assert_eq!(super::sky::strength(&bad.background_strength), "normal");
         assert_eq!(crate::theme::accent_id(&bad.accent), "default");
         assert_eq!(crate::theme::code_size_id(&bad.code_size), "medium");
-    }
-
-    #[test]
-    fn filter_shortcut_opens_a_focused_field_and_escape_restores_the_list() {
-        let dir = crate::core::tests::TestDir::new();
-        let store = crate::store::Store::open(dir.0.clone());
-        let lock = store.lock().unwrap();
-        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
-        let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
-        let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
-        let frame = |app: &mut App, events| {
-            let input = egui::RawInput { events, ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| {
-                ui.set_width(184.0);
-                app.shortcuts(ui);
-                app.sidebar_body(ui, 450.0);
-            });
-            ctx.data(|d| d.get_temp::<String>(egui::Id::new(FILTER)))
-        };
-        assert_eq!(frame(&mut app, vec![]), None);
-        assert!(app.hot["sidebar-view"].right() <= 184.0);
-        let captain = app.hot["new-captain"];
-        assert_eq!(frame(&mut app, vec![key(Key::F, egui::Modifiers::COMMAND)]).as_deref(), Some(""));
-        assert!(ctx.memory(|m| m.has_focus(egui::Id::new(FILTER_EDIT))));
-        assert_eq!(frame(&mut app, vec![egui::Event::Text("test".into())]).as_deref(), Some("test"));
-        assert_eq!(frame(&mut app, vec![key(Key::Escape, egui::Modifiers::NONE)]), None);
-        assert_eq!(app.hot["new-captain"], captain);
     }
 
     #[test]

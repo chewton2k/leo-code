@@ -1869,31 +1869,29 @@ impl App {
     }
 
     fn launcher_rows(&mut self, ui: &mut Ui) {
-        ui.add_space(8.0);
-        Frame::new().inner_margin(Margin::symmetric(12, 0)).show(ui, |ui| {
-            let columns = ((ui.available_width() + 8.0) / 144.0).floor().clamp(1.0, 5.0) as usize;
-            let width = (ui.available_width() + 8.0) / columns as f32 - 8.0;
-            for group in RightTab::SURFACES.chunks(columns) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    for &surface in group {
-                        let (name, glyph, hot) = surface.describe();
-                        let button = egui::Button::new((ico(glyph).color(p().muted), RichText::new(name).color(p().text)))
-                            .corner_radius(9).truncate();
-                        let response = ui.add_sized([width, 42.0], button).on_hover_text(name);
-                        self.hot.insert(hot, response.rect);
-                        if response.clicked() {
-                            self.editor.tab = surface;
-                            self.shells.grab = surface == RightTab::Terminal;
-                            if surface == RightTab::SideChat {
-                                self.side_opened_at = Some(Instant::now());
-                                self.side_focus_composer = true;
-                            }
-                            ui.ctx().request_repaint();
-                        }
-                    }
+        let spare = ui.available_height() - RightTab::SURFACES.len() as f32 * 40.0 - 48.0;
+        ui.add_space((ui.available_height() * 0.25).min(spare).max(8.0));
+        ui.vertical_centered(|ui| ui.label(RichText::new("Open a view").font(medium(14.0)).color(p().text)));
+        ui.add_space(12.0);
+        let width = (ui.available_width() - 32.0).min(240.0);
+        let column = egui::Rect::from_min_size(egui::pos2(ui.max_rect().center().x - width / 2.0, ui.cursor().top()), egui::vec2(width, ui.available_height()));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
+            for surface in RightTab::SURFACES {
+                let (name, glyph, hot) = surface.describe();
+                let response = row(ui, name, false, 0.0, |ui| {
+                    ui.label(ico(glyph).color(p().muted));
+                    ui.label(RichText::new(name).color(p().text));
                 });
-                ui.add_space(4.0);
+                self.hot.insert(hot, response.rect);
+                if response.clicked() {
+                    self.editor.tab = surface;
+                    self.shells.grab = surface == RightTab::Terminal;
+                    if surface == RightTab::SideChat {
+                        self.side_opened_at = Some(Instant::now());
+                        self.side_focus_composer = true;
+                    }
+                    ui.ctx().request_repaint();
+                }
             }
         });
     }
@@ -1935,7 +1933,7 @@ impl App {
                         if inline {
                             self.surface_bar(ui);
                         } else if self.editor.tab == RightTab::Launcher {
-                            ui.add(egui::Label::new(RichText::new("Open a view").font(medium(15.0)).color(p().text)).truncate());
+                            ui.add(egui::Label::new(RichText::new("New view").font(medium(15.0)).color(p().text)).truncate());
                         }
                     });
                 });
@@ -3779,7 +3777,6 @@ END
         for tab in RightTab::SURFACES {
             assert!(screen.contains_rect(app.hot[tab.describe().2]), "{tab:?}");
         }
-        assert_eq!(app.hot["tab-side-chat"].top(), app.hot["tab-code"].top());
         app.editor.opened = RightTab::SURFACES.to_vec();
         frame(&mut app);
         assert!(screen.contains_rect(app.hot["tab-new"]), "{:?}", app.hot["tab-new"]);
