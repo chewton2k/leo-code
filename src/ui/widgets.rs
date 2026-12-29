@@ -740,7 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_choices_span_full_width_and_wrap_when_narrow() {
+    fn choices_are_as_wide_as_their_labels_and_wrap_when_narrow() {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         for width in [160.0, 340.0, 540.0, 760.0] {
@@ -757,7 +757,10 @@ mod tests {
                     .response
                     .rect;
             });
-            assert!(control.is_positive() && (control.width() - width).abs() <= 1.0, "{width} {control:?}");
+            assert!(control.is_positive() && control.width() >= width.min(300.0) - 1.0, "{width} {control:?}");
+            if width >= 760.0 {
+                assert!(control.width() < width - 100.0, "should not stretch: {control:?}");
+            }
             assert!(control.right() <= width + 1.0, "{width} {control:?}");
             if width <= 200.0 {
                 assert!(control.height() > 32.0, "expected wrapping at {width}: {control:?}");
