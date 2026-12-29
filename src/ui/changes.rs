@@ -2051,7 +2051,11 @@ impl App {
             let settled = matches!(changes, Some(Ok(_))) && self.git_thread.is_some();
             if files.is_empty() && staged.is_empty() && settled {
                 let pr = self.branch_pr().filter(|pr| pr.state == "OPEN");
-                if !self.side_totals().is_some_and(|(added, removed)| added + removed > 0) {
+                let others = view.others;
+                if others > 0 {
+                    let files = if others == 1 { "file in this folder is" } else { "files in this folder are" };
+                    super::activity::empty(ui, "This thread changed nothing", &format!("{others} {files} not committed."));
+                } else if !self.side_totals().is_some_and(|(added, removed)| added + removed > 0) {
                     super::activity::empty(ui, "No changes in this thread", "Edits show here as the agent makes them.");
                 } else {
                     let next = pr.map_or("Create a pull request when you are ready.".into(), |pr| format!("Pull request #{} is open.", pr.number));

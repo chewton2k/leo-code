@@ -326,8 +326,7 @@ impl App {
                 changes = toggle_button(ui, icon::GIT_COMMIT, "Commit changes", "", false).clicked();
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if let Some((added, removed)) = totals {
-                    let width = (ui.available_width() - 94.0).max(40.0);
-                    let counts = ui.add_sized([width.min(105.0), ROW], egui::Button::new(line_counts(added, removed)).frame_when_inactive(false).truncate());
+                    let counts = ui.add(egui::Button::new(line_counts(added, removed)).frame_when_inactive(false).min_size(egui::vec2(0.0, ROW)));
                     changes |= counts.on_hover_text(format!("Changes vs main · +{added} −{removed}")).clicked();
                 } else if !loaded {
                     ui.label(small("…")).on_hover_text("Reading changes");
