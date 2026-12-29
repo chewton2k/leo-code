@@ -193,17 +193,22 @@ impl App {
         self.pull_browser = browser;
     }
 
-    pub(super) fn usage_content(&mut self, ui: &mut Ui) {
+    pub(super) fn thread_usage(&self, ui: &mut Ui) -> Option<Provider> {
         let family = self.family();
-        let thread = family.iter().find(|t| self.thread.as_ref() == Some(&t.id)).cloned();
-        egui::ScrollArea::vertical().id_salt("usage-panel").auto_shrink([false, true]).show(ui, |ui| {
-            self.plan_use(ui, thread.as_ref().map(|t| t.provider));
-            let Some(thread) = thread else { return };
-            ui.add_space(12.0);
-            heading(ui, "This agent");
-            self.provider_rows(ui, &thread);
-            heading(ui, "Tokens");
-            let usage = &thread.usage;
+        let thread = family.iter().find(|t| self.thread.as_ref() == Some(&t.id))?;
+        let usage = &thread.usage;
+        let turns = if usage.turns == 1 { "turn" } else { "turns" };
+        ui.horizontal(|ui| {
+            ui.label(tag("This thread"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(tag(&format!("{} tokens · {} {turns}", compact(total(usage)), usage.turns)));
+            });
+        });
+        let limit = thread.effective_context_window();
+        let (bar, _) = super::thread::usage_row(ui, "Context", &format!("{} / {}", compact(thread.context_tokens), compact(limit)));
+        usage_bar(ui, bar, 100.0 * thread.context_tokens as f64 / limit as f64);
+        egui::CollapsingHeader::new("Breakdown by agent").show(ui, |ui| {
+            heading(ui, thread.provider.short_label());
             let fresh = usage.input.saturating_sub(usage.claude_cache_writes);
             for (name, value) in [("Input", fresh), ("Cache writes", usage.claude_cache_writes), ("Cache read", usage.cached), ("Output", usage.output)] {
                 super::thread::usage_row(ui, name, &compact(value));
@@ -231,6 +236,7 @@ impl App {
                 super::thread::usage_row(ui, "Tokens", &compact(family.iter().map(|t| total(&t.usage)).sum()));
             }
         });
+        Some(thread.provider)
     }
 
     pub(super) fn plan_use(&mut self, ui: &mut Ui, current: Option<Provider>) {
@@ -262,7 +268,7 @@ impl App {
                         self.core.load_usage();
                     }
                 }
-                None => note(ui, &format!("{name} has not shared its plan use yet. This fills in after its next reply.")),
+                None => note(ui, &format!("No daily usage breakdown for {name} yet.")),
             }
             return;
         }

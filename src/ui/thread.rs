@@ -3515,7 +3515,7 @@ mod tests {
         assert!(app.hot.contains_key("allow"));
         assert!(app.hot.contains_key("side-chat-add"));
         assert!(app.hot.contains_key("side-chat-trash"));
-        assert!(app.hot.contains_key("side-chat-close"));
+        assert!(!app.hot.contains_key("side-chat-close"));
 
         let q = Question { id: "q1".into(), question: "Pick one?".into(), options: vec![("yes".into(), String::new())], multi: false };
         let mut q_item = Item::new(Kind::Approval { request: "req-2".into(), answer: None }, QUESTION);

@@ -38,6 +38,7 @@ pub struct ChangeView {
     pub index: String,
     pub root: String,
     pub others: usize,
+    pub all_files: usize,
 }
 
 impl ChangeView {
@@ -604,9 +605,10 @@ pub fn review_view(cwd: &str, thread: Option<ChangeView>) -> Result<ChangeView, 
     let root = git_timed(cwd, &["rev-parse", "--show-toplevel"], READ_TIMEOUT)?.trim_end_matches('\n').to_owned();
     let (staged, unstaged) = split_index(&root)?;
     let index = if staged.is_empty() { String::new() } else { staged_mark(&root)? };
+    let all_files = staged.iter().chain(&unstaged).map(|f| &f.path).collect::<HashSet<_>>().len();
     let Some(thread) = thread else {
         let committable = unstaged.iter().flat_map(|f| std::iter::once(f.path.clone()).chain(f.renamed_from.clone())).collect();
-        return Ok(ChangeView { files: unstaged, committable, staged, index, root, others: 0 });
+        return Ok(ChangeView { files: unstaged, committable, staged, index, root, others: 0, all_files });
     };
     let in_index: HashSet<_> = staged.iter().flat_map(|f| std::iter::once(&f.path).chain(&f.renamed_from)).collect();
     let mut live: HashMap<_, _> = unstaged.into_iter().map(|f| (f.path.clone(), f)).collect();
@@ -622,7 +624,7 @@ pub fn review_view(cwd: &str, thread: Option<ChangeView>) -> Result<ChangeView, 
             None => Some(saved),
         }
     }).collect();
-    Ok(ChangeView { files, committable: thread.committable, staged, index, root, others: live.len() })
+    Ok(ChangeView { files, committable: thread.committable, staged, index, root, others: live.len(), all_files })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -680,7 +682,20 @@ pub fn review(target: &Target, action: Move) -> Result<Option<Discarded>, String
         return match action {
             Move::Stage => git(root, &[&["add", "-A", "--"][..], &paths].concat()).map(|_| None),
             Move::Unstage => git(root, &[&["reset", "-q", "--"][..], &paths].concat()).map(|_| None),
-            Move::Discard => discard_new(root, path).map(Some),
+            Move::Discard if !staged && target.renamed_from.is_none() => {
+                let (patch, cut) = diff_bytes(root, &["--binary", "--no-renames"], &paths, READ_TIMEOUT)?;
+                if patch.is_empty() && !cut {
+                    return discard_new(root, path).map(Some);
+                }
+                let parts = sections(&patch);
+                if cut || !matches!(parts.as_slice(), [part] if part.path == *path)
+                    || seen(root, path, None) != target.seen
+                {
+                    return Err(stale());
+                }
+                reverse_change(root, path, patch, false, &["--reverse"]).map(Some)
+            }
+            Move::Discard => Err(stale()),
         };
     };
     let from: &[&str] = if *staged { &["--cached"] } else { &[] };
@@ -702,11 +717,18 @@ pub fn review(target: &Target, action: Move) -> Result<Option<Discarded>, String
         (Move::Discard, true) => &["--index", "--reverse"],
         _ => return Err(stale()),
     };
-    let before = (action == Move::Discard).then(|| read_saved(root, path)).transpose()?;
+    if action == Move::Discard {
+        return reverse_change(root, path, patch, *staged, flags).map(Some);
+    }
     apply_patch(root, &patch, flags).map_err(|e| format!("{path} could not be changed, so nothing was. {e}"))?;
-    let Some(before) = before else { return Ok(None) };
+    Ok(None)
+}
+
+fn reverse_change(root: &str, path: &str, patch: Vec<u8>, staged: bool, flags: &[&str]) -> Result<Discarded, String> {
+    let before = read_saved(root, path)?;
+    apply_patch(root, &patch, flags).map_err(|e| format!("{path} could not be changed, so nothing was. {e}"))?;
     let after = read_saved(root, path).unwrap_or_default();
-    Ok(Some(Discarded::Hunk { patch, staged: *staged, before, after }))
+    Ok(Discarded::Hunk { patch, staged, before, after })
 }
 
 pub fn discard_file(root: &str, file: &FileChange) -> Result<String, String> {
@@ -2830,7 +2852,9 @@ mod tests {
         undo_discard(&first.root, "new file.sh", &undo).unwrap();
         assert_eq!(std::fs::read(dir.join("new file.sh")).unwrap(), b"echo hi");
         assert_eq!(std::fs::metadata(dir.join("new file.sh")).unwrap().permissions().mode() & 0o777, 0o755);
-        assert!(review(&whole_file(&first, "b.bin", false), Move::Discard).is_err());
+        let undo = review(&whole_file(&first, "b.bin", false), Move::Discard).unwrap().unwrap();
+        assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b"\0one");
+        undo_discard(&first.root, "b.bin", &undo).unwrap();
         assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b"\0two");
 
         review(&whole_file(&view(), "new file.sh", false), Move::Stage).unwrap();
@@ -2970,6 +2994,58 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("new.txt")).unwrap(), b"agent wrote this\n");
         assert!(git(&cwd, &["diff", "--cached", "--name-only"]).unwrap().is_empty());
         review(&whole_file(&review_view(&cwd, None).unwrap(), "new.txt", false), Move::Stage).unwrap();
+    }
+
+    #[test]
+    fn whole_file_discard_stays_inside_its_file_and_undoes_cleanly() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("a.txt", b"a\n"), ("b.txt", b"b\n"), ("del.txt", b"d\n")]);
+        std::fs::write(dir.join("a.txt"), "a staged\n").unwrap();
+        git(&cwd, &["add", "a.txt"]).unwrap();
+        std::fs::write(dir.join("a.txt"), "a unstaged\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "b edited\n").unwrap();
+        std::fs::write(dir.join("only_staged.txt"), "staged\n").unwrap();
+        git(&cwd, &["add", "only_staged.txt"]).unwrap();
+        std::fs::remove_file(dir.join("del.txt")).unwrap();
+        std::fs::write(dir.join("u1.txt"), "untracked 1\n").unwrap();
+        std::fs::write(dir.join("u2.txt"), "untracked 2\n").unwrap();
+
+        let view = review_view(&cwd, None).unwrap();
+        let undo_a = review(&whole_file(&view, "a.txt", false), Move::Discard).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a staged\n");
+        assert_eq!(git(&cwd, &["show", ":a.txt"]).unwrap(), "a staged\n");
+        assert_eq!(git(&cwd, &["show", ":only_staged.txt"]).unwrap(), "staged\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "b edited\n");
+        assert_eq!(std::fs::read_to_string(dir.join("u1.txt")).unwrap(), "untracked 1\n");
+        assert_eq!(std::fs::read_to_string(dir.join("u2.txt")).unwrap(), "untracked 2\n");
+        assert!(!dir.join("del.txt").exists());
+        undo_discard(&view.root, "a.txt", &undo_a).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a unstaged\n");
+        assert_eq!(git(&cwd, &["show", ":a.txt"]).unwrap(), "a staged\n");
+
+        let view = review_view(&cwd, None).unwrap();
+        let undo_u = review(&whole_file(&view, "u1.txt", false), Move::Discard).unwrap().unwrap();
+        assert!(!dir.join("u1.txt").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("u2.txt")).unwrap(), "untracked 2\n");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a unstaged\n");
+        assert_eq!(git(&cwd, &["show", ":only_staged.txt"]).unwrap(), "staged\n");
+        undo_discard(&view.root, "u1.txt", &undo_u).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("u1.txt")).unwrap(), "untracked 1\n");
+
+        let view = review_view(&cwd, None).unwrap();
+        let undo_d = review(&whole_file(&view, "del.txt", false), Move::Discard).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("del.txt")).unwrap(), "d\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "b edited\n");
+        undo_discard(&view.root, "del.txt", &undo_d).unwrap();
+        assert!(!dir.join("del.txt").exists());
+
+        let view = review_view(&cwd, None).unwrap();
+        assert!(review(&whole_file(&view, "only_staged.txt", true), Move::Discard).is_err());
+        assert_eq!(git(&cwd, &["show", ":only_staged.txt"]).unwrap(), "staged\n");
+        assert_eq!(std::fs::read_to_string(dir.join("only_staged.txt")).unwrap(), "staged\n");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a unstaged\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "b edited\n");
     }
 
     #[test]

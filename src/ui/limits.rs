@@ -6,8 +6,6 @@ use std::time::Duration;
 pub(super) enum UsageTab {
     #[default]
     Limits,
-    Week,
-    Tokens,
 }
 
 const TOP_THREADS: usize = 10;
@@ -47,78 +45,54 @@ fn countdown(seconds: i64) -> String {
     }
 }
 
-fn hue(provider: Provider) -> egui::Color32 {
-    match provider {
-        Provider::Claude => p().orange,
-        Provider::Codex => p().muted,
-        Provider::Agy => p().merged,
+fn provider_limits(ui: &mut Ui, provider: Provider, rows: &[Window], now: i64) {
+    let low = rows.iter().any(|(_, left, _)| left.is_some_and(|left| left <= LOW_PLAN_PERCENT));
+    let known: Vec<_> = rows.iter().filter(|(_, left, _)| left.is_some()).collect();
+    let summary = known.iter().filter_map(|(window, left, _)| {
+        let left = (*left)?;
+        Some(match window.as_str() {
+            "5h" => format!("{left:.0}% left"),
+            "7d" => format!("week {left:.0}%"),
+            _ => format!("{} {left:.0}%", plan_label(window)),
+        })
+    }).collect::<Vec<_>>().join(" · ");
+    ui.horizontal(|ui| {
+        ui.add(provider_logo(provider, 16.0));
+        ui.label(RichText::new(provider.short_label()).font(medium(14.0)).color(p().text));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let text = if summary.is_empty() { "No limits reported yet" } else { &summary };
+            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(if low { p().warn } else { p().muted })).truncate())
+                .on_hover_text(text);
+        });
+    });
+    if known.is_empty() {
+        return;
     }
-}
-
-fn card(ui: &mut Ui, provider: Provider, (window, left, reset): &Window, now: i64) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 92.0), Sense::hover());
-    let name = plan_label(window);
-    let resets = reset.filter(|at| *at > now).map(|at| countdown(at - now));
-    let pace = even_pace(window, *reset, now);
-    let low = left.is_some_and(|n| n <= LOW_PLAN_PERCENT);
-    let fast = left.zip(pace).is_some_and(|(left, pace)| left + 5.0 < pace);
-    let spoken = format!(
-        "{} {name}: {}{}",
-        provider.short_label(),
-        left.map_or_else(|| "unknown".into(), |n| format!("{n:.0}% left")),
-        resets.as_ref().map_or_else(String::new, |r| format!(", resets in {r}")),
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &spoken));
-    let painter = ui.painter();
-    painter.rect_filled(rect, 12, p().ground);
-    painter.rect_stroke(rect, 12, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
-
-    let x = rect.left() + 16.0;
-    painter.text(egui::pos2(x, rect.top() + 20.0), egui::Align2::LEFT_CENTER, name, medium(13.0), p().muted);
-    let number = left.map_or_else(|| "?".to_string(), |n| format!("{n:.0}%"));
-    let ink = if low { p().bad } else { p().text };
-    let big = painter.text(egui::pos2(x, rect.top() + 48.0), egui::Align2::LEFT_CENTER, number, medium(28.0), ink);
-    painter.text(egui::pos2(big.right() + 6.0, rect.top() + 52.0), egui::Align2::LEFT_CENTER, "left", medium(12.0), p().faint);
-    let (word, color) = match (left, pace) {
-        (None, _) => ("after its next reply", p().faint),
-        (Some(_), _) if low => ("nearly used up", p().bad),
-        (Some(_), None) => ("", p().faint),
-        (Some(_), Some(_)) if fast => ("running fast", p().warn),
-        (Some(_), Some(_)) => ("on pace", p().good),
-    };
-    painter.text(egui::pos2(x, rect.top() + 74.0), egui::Align2::LEFT_CENTER, word, medium(12.0), color);
-
-    let bar = egui::Rect::from_min_max(egui::pos2(rect.left() + 148.0, rect.center().y - 14.0), egui::pos2(rect.right() - 16.0, rect.center().y + 14.0));
-    painter.rect_filled(bar, 7, p().tint);
-    let end = bar.left() + bar.width() * (left.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0) as f32;
-    if left.is_some() {
-        let spent = bar.with_min_x(end);
-        let hatch = painter.with_clip_rect(spent);
-        let mut at = spent.left() - bar.height();
-        while at < spent.right() {
-            hatch.line_segment([egui::pos2(at, bar.bottom()), egui::pos2(at + bar.height(), bar.top())], Stroke::new(1.0, p().line));
-            at += 7.0;
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let gap = ui.spacing().item_spacing.x;
+        let width = (ui.available_width() + gap) / known.len() as f32 - gap;
+        for (window, left, reset) in known {
+            let left = left.unwrap_or_default();
+            let name = plan_label(window);
+            let mut tip = format!("{name}: {left:.0}% left");
+            if let Some(at) = reset.filter(|at| *at > now) {
+                tip.push_str(&format!(" · Resets in {}", countdown(at - now)));
+            }
+            if let Some(pace) = even_pace(window, *reset, now) {
+                tip.push_str(&format!(" · Even pace: {pace:.0}% left"));
+            }
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(width.max(0.0), 5.0), Sense::hover());
+            ui.painter().rect_filled(rect, 2, p().line);
+            let used = (100.0 - left.clamp(0.0, 100.0)) / 100.0;
+            if used > 0.0 {
+                ui.painter().rect_filled(rect.with_max_x(rect.left() + rect.width() * used as f32), 2,
+                    if left <= LOW_PLAN_PERCENT { p().warn } else { p().muted });
+            }
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &tip));
+            response.on_hover_text(tip);
         }
-        if end > bar.left() {
-            let fill = if low { p().bad } else { hue(provider) };
-            painter.rect_filled(bar.with_max_x(end.max(bar.left() + 8.0)), 7, fill.gamma_multiply(0.6));
-        }
-    }
-    if let Some(pace) = pace {
-        let mark = bar.left() + (bar.width() - 2.0) * (pace / 100.0) as f32;
-        painter.rect_filled(egui::Rect::from_min_size(egui::pos2(mark, bar.top() - 3.0), egui::vec2(2.0, bar.height() + 6.0)), 1, p().text);
-    }
-    if let Some(resets) = resets {
-        let glyph = painter.layout_no_wrap(icon::ARROW_CLOCKWISE.into(), icon_font(11.0), p().muted);
-        let text = painter.layout_no_wrap(resets, mono(11.0), p().text);
-        let width = glyph.size().x + text.size().x + 20.0;
-        let chip = egui::Rect::from_min_max(egui::pos2(bar.right() - width - 4.0, bar.center().y - 10.0), egui::pos2(bar.right() - 4.0, bar.center().y + 10.0));
-        painter.rect_filled(chip, 6, p().raised);
-        let x = chip.left() + 8.0;
-        let after = x + glyph.size().x + 4.0;
-        painter.galley(egui::pos2(x, chip.center().y - glyph.size().y / 2.0), glyph, p().muted);
-        painter.galley(egui::pos2(after, chip.center().y - text.size().y / 2.0), text, p().text);
-    }
+    });
 }
 
 impl App {
@@ -142,53 +116,47 @@ impl App {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, if low { "Usage, a limit is nearly used up" } else { "Usage" }));
         self.hot.insert("usage", response.rect);
         if response.on_hover_text(tip).clicked() {
-            self.usage_window = Some(UsageTab::Limits);
-            self.core.load_usage();
+            self.open_usage();
         }
     }
 
+    pub(super) fn open_usage(&mut self) {
+        self.usage_window = Some(UsageTab::Limits);
+        self.core.load_usage();
+    }
+
     pub(super) fn usage_ui(&mut self, ctx: &egui::Context) {
-        let Some(mut tab) = self.usage_window else { return };
+        if self.usage_window.is_none() {
+            return;
+        }
         let screen = ctx.content_rect();
-        let width = (screen.width() - 96.0).clamp(320.0, 720.0);
-        let height = (screen.height() - 128.0).clamp(240.0, 640.0);
-        let frame = Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).corner_radius(16).shadow(pop()).inner_margin(20);
+        let width = (screen.width() - 32.0).clamp(260.0, 430.0);
+        let frame = Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).corner_radius(16).shadow(pop()).inner_margin(16);
         let shown = self.thread.clone();
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::new("usage-window")).frame(frame).show(ctx, |ui| {
-            ui.set_width(width - 40.0);
-            ui.set_height(height - 40.0);
+            ui.set_width(width - 32.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Usage").font(medium(18.0)).color(p().text));
+                ui.label(RichText::new("Usage").font(medium(17.0)).color(p().text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for (glyph, label) in [(icon::X, "Close"), (icon::ARROW_CLOCKWISE, "Refresh")] {
-                        let button = egui::Button::new(ico(glyph).color(p().muted)).min_size(egui::vec2(30.0, 30.0)).frame_when_inactive(false);
-                        let response = ui.add(button);
-                        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-                        if response.on_hover_text(label).clicked() {
-                            if label == "Close" {
-                                close = true;
-                            } else {
-                                self.core.load_usage();
-                            }
-                        }
+                    close = toggle_button(ui, icon::X, "Close Usage", "", false).clicked();
+                    if toggle_button(ui, icon::ARROW_CLOCKWISE, "Refresh usage", "", false).clicked() {
+                        self.core.load_usage();
                     }
                 });
             });
-            ui.add_space(12.0);
-            segmented(ui, &mut tab, &[(UsageTab::Limits, "Limits"), (UsageTab::Week, "This week"), (UsageTab::Tokens, "Tokens")], None);
-            ui.add_space(16.0);
-            egui::ScrollArea::vertical().id_salt(("usage-window", tab as u8)).auto_shrink(false).show(ui, |ui| match tab {
-                UsageTab::Limits => self.usage_limits(ui),
-                UsageTab::Week => {
-                    let current = self.thread.as_ref().and_then(|id| self.core.lock().thread(id).map(|t| t.provider));
-                    self.plan_use(ui, current);
-                }
-                UsageTab::Tokens => self.usage_tokens(ui),
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().max_height((screen.height() - 120.0).max(120.0)).auto_shrink([false, true]).show(ui, |ui| {
+                self.usage_limits(ui);
+                ui.separator();
+                let provider = self.thread_usage(ui);
+                egui::CollapsingHeader::new("Daily plan usage").show(ui, |ui| self.plan_use(ui, provider));
+                egui::CollapsingHeader::new("All token usage").show(ui, |ui| self.usage_tokens(ui));
             });
         });
-        close |= modal.should_close() || self.thread != shown;
-        self.usage_window = (!close).then_some(tab);
+        if close || modal.should_close() || self.thread != shown {
+            self.usage_window = None;
+        }
         ctx.request_repaint_after(Duration::from_secs(30));
     }
 
@@ -196,22 +164,13 @@ impl App {
         let signed_in = self.signed_in();
         let limits = shown_limits(&self.core.lock(), signed_in);
         if limits.is_empty() {
-            ui.label(RichText::new("Sign in to a provider in Settings to see its limits.").color(p().muted));
+            ui.add(egui::Label::new(RichText::new("Sign in to a provider in Settings to see its limits.").color(p().muted)).wrap());
         }
         let now = crate::core::unix_now();
         for (provider, rows) in limits {
-            ui.horizontal(|ui| {
-                ui.add(provider_logo(provider, 16.0));
-                ui.label(RichText::new(provider.label()).font(medium(14.0)).color(p().text));
-            });
-            ui.add_space(4.0);
-            for window in &rows {
-                card(ui, provider, window, now);
-                ui.add_space(4.0);
-            }
-            ui.add_space(12.0);
+            provider_limits(ui, provider, &rows, now);
+            ui.add_space(8.0);
         }
-        ui.label(RichText::new("The white line is where you would be if you spent the allowance evenly.").size(12.0).color(p().faint));
     }
 
     fn usage_tokens(&mut self, ui: &mut Ui) {

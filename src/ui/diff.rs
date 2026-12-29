@@ -2,7 +2,7 @@ use super::*;
 use crate::git::{Discarded, Move, Target};
 use egui::collapsing_header::CollapsingState;
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Rect, UiBuilder, pos2, vec2};
+use egui::{Rect, pos2, vec2};
 use std::ops::Range;
 
 const LINE_LIMIT: usize = 600;
@@ -107,6 +107,7 @@ pub(super) struct Hunks<'a> {
     pub(super) staged: bool,
     pub(super) split: bool,
     pub(super) ready: bool,
+    pub(super) navigate: bool,
     pub(super) review: &'a Review,
     pub(super) asked: Option<Ask>,
     pub(super) hot: &'a mut HashMap<&'static str, egui::Rect>,
@@ -508,37 +509,36 @@ fn small_button(text: &str, color: Color32) -> egui::Button<'static> {
         .min_size(vec2(0.0, 24.0))
 }
 
-fn hunk_header(ui: &mut Ui, text: &str, file: &FileChange, hunk: &[u8], hunks: &mut Option<&mut Hunks>) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0, p().tint);
-    let mut bar = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(10.0, 4.0))).layout(Layout::right_to_left(Align::Center)));
-    bar.spacing_mut().item_spacing.x = 6.0;
-    bar.spacing_mut().button_padding = vec2(9.0, 2.0);
-    if let Some(hunks) = hunks.as_deref_mut().filter(|_| file.live && !hunk.is_empty()) {
-        let motion = if bar.style().animation_time == 0.0 { 0.0 } else { 0.14 };
-        let hover = bar.rect_contains_pointer(rect);
-        let lift = bar.ctx().animate_bool_with_time(bar.id().with(("hunk-hover", hunk)), hover, motion);
-        bar.set_opacity(0.72 + 0.28 * lift);
-        let discard = bar.add_enabled(hunks.ready, small_button("Discard", p().bad));
-        hunks.mark("discard-hunk", &discard);
-        if discard.clicked() {
-            hunks.asked = Some(Ask::Confirm(Some(hunk.to_vec())));
-        }
-        let (label, action, name) = if hunks.staged {
-            ("Unstage hunk", Move::Unstage, "unstage-hunk")
-        } else {
-            ("Stage hunk", Move::Stage, "stage-hunk")
-        };
-        let stage = bar.add_enabled(hunks.ready, small_button(label, p().good));
-        hunks.mark(name, &stage);
-        if stage.clicked() {
-            hunks.asked = Some(Ask::Run(action, Some(hunk.to_vec())));
-        }
-    }
-    bar.with_layout(Layout::left_to_right(Align::Center), |ui| {
-        ui.add(egui::Label::new(RichText::new(text).font(code_mono(11.5)).color(p().faint)).truncate().show_tooltip_when_elided(false))
-            .on_hover_text(text);
+fn hunk_actions(ui: &mut Ui, file: &FileChange, hunk: &[u8], index: usize, count: usize, hunks: &mut Hunks) {
+    Frame::new().inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let (label, action, name) = if hunks.staged {
+                ("Unstage", Move::Unstage, "unstage-hunk")
+            } else {
+                ("Stage", Move::Stage, "stage-hunk")
+            };
+            let stage = ui.add_enabled(hunks.ready, small_button(label, p().good)).on_hover_text(format!("{label} hunk"));
+            hunks.mark(name, &stage);
+            if stage.clicked() {
+                hunks.asked = Some(Ask::Run(action, Some(hunk.to_vec())));
+            }
+            let discard = ui.add_enabled(hunks.ready, small_button("Discard", p().bad)).on_hover_text("Discard hunk");
+            hunks.mark("discard-hunk", &discard);
+            if discard.clicked() {
+                hunks.asked = Some(Ask::Confirm(Some(hunk.to_vec())));
+            }
+            let hint = format!("Hunk {index} of {count} · J K");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(egui::Label::new(tag(&hint)).truncate()).on_hover_text("J: next hunk · K: previous hunk");
+            });
+        });
     });
+    let id = ui.id().with(("confirm-hunk", index));
+    let open = hunks.confirming(&file.path, Some(hunk));
+    if open || CollapsingState::load(ui.ctx(), id).is_some() {
+        let question = format!("Discard hunk {index}? You can undo this for 10 seconds.");
+        confirm_strip(ui, id, open, &question, "Discard hunk", Some(hunk), hunks);
+    }
 }
 
 fn confirm_strip(ui: &mut Ui, id: egui::Id, open: bool, question: &str, action: &str, hunk: Option<&[u8]>, hunks: &mut Hunks) {
@@ -574,45 +574,35 @@ fn confirm_strip(ui: &mut Ui, id: egui::Id, open: bool, question: &str, action: 
     });
 }
 
-fn question(lines: &[String]) -> String {
-    let count = |sign| lines.iter().filter(|l| l.starts_with(sign)).count();
-    let parts: Vec<_> = [(count('+'), "added"), (count('-'), "removed")]
-        .into_iter()
-        .filter(|(n, _)| *n > 0)
-        .map(|(n, what)| format!("{n} {what}"))
-        .collect();
-    let lines = if parts.last().is_some_and(|part| part.starts_with("1 ")) { "line" } else { "lines" };
-    format!("Discard {} {lines}? You can undo this for 10 seconds.", parts.join(" and "))
+pub(super) fn file_actions(ui: &mut Ui, file: &FileChange, hunks: &mut Hunks) {
+    let (glyph, label, action, name) = if hunks.staged {
+        (icon::MINUS, "Unstage file", Move::Unstage, "unstage-file")
+    } else {
+        (icon::PLUS, "Stage file", Move::Stage, "stage-file")
+    };
+    if !hunks.staged {
+        let can_discard = file.renamed_from.is_none();
+        let discard = ui.add_enabled_ui(hunks.ready && can_discard, |ui| toggle_button(ui, icon::ARROW_COUNTER_CLOCKWISE, "Discard file", "", false)).inner
+            .on_disabled_hover_text(if can_discard { "Waiting for Git" } else { "Whole-file discard is unavailable for renames" });
+        hunks.mark("discard-file", &discard);
+        if discard.clicked() {
+            hunks.asked = Some(Ask::Confirm(None));
+        }
+    }
+    let stage = ui.add_enabled_ui(hunks.ready, |ui| toggle_button(ui, glyph, label, "", false)).inner;
+    hunks.mark(name, &stage);
+    if stage.clicked() {
+        hunks.asked = Some(Ask::Run(action, None));
+    }
 }
 
-fn file_actions(ui: &mut Ui, file: &FileChange, hunks: &mut Hunks) {
-    let untracked = !hunks.staged && file.untracked;
-    Frame::new().inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().button_padding = vec2(10.0, 3.0);
-            let (label, action, name) = if hunks.staged {
-                ("Unstage file", Move::Unstage, "unstage-file")
-            } else {
-                ("Stage file", Move::Stage, "stage-file")
-            };
-            let stage = ui.add_enabled(hunks.ready, small_button(label, p().good));
-            hunks.mark(name, &stage);
-            if stage.clicked() {
-                hunks.asked = Some(Ask::Run(action, None));
-            }
-            if untracked {
-                let discard = ui.add_enabled(hunks.ready, small_button("Discard file", p().bad));
-                hunks.mark("discard-file", &discard);
-                if discard.clicked() {
-                    hunks.asked = Some(Ask::Confirm(None));
-                }
-            }
-        });
-    });
-    if untracked {
-        let id = ui.id().with(("confirm-file", &file.path));
-        let open = hunks.confirming(&file.path, None);
-        confirm_strip(ui, id, open, "Delete this new file? You can undo this for 10 seconds.", "Delete file", None, hunks);
+pub(super) fn file_confirmation(ui: &mut Ui, file: &FileChange, hunks: &mut Hunks) {
+    let id = ui.id().with(("confirm-file", &file.path));
+    let open = hunks.confirming(&file.path, None);
+    if open || CollapsingState::load(ui.ctx(), id).is_some() {
+        let (verb, action) = if file.untracked { ("Delete new file", "Delete file") } else { ("Discard changes to", "Discard file") };
+        let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+        confirm_strip(ui, id, open, &format!("{verb} {name}? You can undo this for 10 seconds."), action, None, hunks);
     }
 }
 
@@ -641,17 +631,31 @@ pub(super) fn diff_body(ui: &mut Ui, file: &FileChange, store: egui::Id, comment
         if let Some(note) = file.note {
             Frame::new().inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| ui.add(egui::Label::new(tag(note)).wrap()));
         }
-        if let Some(hunks) = hunks.as_deref_mut()
-            && file.live
-            && (file.hunks.is_empty() || file.hunks.iter().any(Vec::is_empty))
+        let chunks = chunks(&file.lines);
+        let count = chunks.iter().take_while(|range| range.start < shown).filter(|range| file.lines[range.start].starts_with("@@")).count();
+        let active = all.with("active-hunk");
+        let selected = ui.data(|d| d.get_temp::<usize>(active)).unwrap_or(1).clamp(1, count.max(1));
+        let jump = if count > 1 && hunks.as_ref().is_some_and(|h| h.navigate)
+            && !ui.ctx().text_edit_focused() && !ui.ctx().any_popup_open()
+            && ui.input(|i| i.modifiers.is_none())
         {
-            file_actions(ui, file, hunks);
+            ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, Key::J) {
+                    Some((selected + 1).min(count))
+                } else if i.consume_key(egui::Modifiers::NONE, Key::K) {
+                    Some(selected.saturating_sub(1).max(1))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(jump) = jump {
+            ui.data_mut(|d| d.insert_temp(active, jump));
         }
         let mut hunk_index = 0;
-        for (at, range) in chunks(&file.lines).into_iter().enumerate() {
-            if range.start >= shown {
-                break;
-            }
+        for (at, range) in chunks.into_iter().take_while(|range| range.start < shown).enumerate() {
             let header = file.lines[range.start].starts_with("@@");
             let complete = range.end <= shown;
             let body = range.start + usize::from(header)..range.end.min(shown);
@@ -669,11 +673,18 @@ pub(super) fn diff_body(ui: &mut Ui, file: &FileChange, store: egui::Id, comment
                 ui.set_opacity(openness);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if header {
-                    hunk_header(ui, &file.lines[range.start], file, hunk, &mut hunks);
-                }
-                if let Some(hunks) = hunks.as_deref_mut().filter(|_| !hunk.is_empty()) {
-                    let open = hunks.confirming(&file.path, Some(hunk));
-                    confirm_strip(ui, id.with("confirm"), open, &question(&file.lines[body.clone()]), "Discard hunk", Some(hunk), hunks);
+                    let text = &file.lines[range.start];
+                    let color = if count > 1 && hunk_index == selected { p().text } else { p().faint };
+                    let label = Frame::new().inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(text).font(code_mono(11.5)).color(color))
+                            .truncate().sense(Sense::click())).on_hover_text(text)
+                    }).inner;
+                    if label.clicked() {
+                        ui.data_mut(|d| d.insert_temp(active, hunk_index));
+                    }
+                    if jump == Some(hunk_index) {
+                        label.scroll_to_me(Some(Align::TOP));
+                    }
                 }
                 let view = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 0.0));
                 egui::ScrollArea::horizontal().id_salt(id).auto_shrink([false, true]).show(ui, |ui| {
@@ -684,6 +695,10 @@ pub(super) fn diff_body(ui: &mut Ui, file: &FileChange, store: egui::Id, comment
                         unified(ui, file, body.clone(), gutter, &mut notes);
                     }
                 });
+                if let Some(hunks) = hunks.as_deref_mut().filter(|_| file.live && !hunk.is_empty()) {
+                    hunk_actions(ui, file, hunk, hunk_index, count, hunks);
+                }
+
             });
         }
         let total = if file.status == 'A' { file.lines.len().max(file.added) } else { file.lines.len() };
@@ -720,5 +735,53 @@ mod tests {
         assert_eq!(changed("aaa", "aaaa"), Some((3..3, 3..4)));
         assert_eq!(chunks(&lines).as_slice(), std::slice::from_ref(&(0..6)));
         assert_eq!(chunks(&["+new".to_owned()]).as_slice(), std::slice::from_ref(&(0..1)));
+    }
+
+    #[test]
+    fn hunk_keys_move_only_when_not_typing_in_a_text_field() {
+        let lines: Vec<String> = [
+            "@@ -1,2 +1,2 @@",
+            "-old1",
+            "+new1",
+            "@@ -10,2 +10,2 @@",
+            "-old2",
+            "+new2",
+        ].map(str::to_owned).into();
+        let file = FileChange {
+            path: "a.rs".into(),
+            status: 'M',
+            lines,
+            hunks: vec![b"@@ -1,2 +1,2 @@\n-old1\n+new1\n".to_vec(), b"@@ -10,2 +10,2 @@\n-old2\n+new2\n".to_vec()],
+            live: true,
+            ..Default::default()
+        };
+        let store = egui::Id::new("hunk-key-test");
+        let active = egui::Id::new(("diff-all", store, &file.path, false)).with("active-hunk");
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let input_id = egui::Id::new("typing-box");
+        let mut text = String::new();
+        let press = |key| vec![egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+        let mut frame = |events, focus_text| {
+            let mut hot = HashMap::new();
+            let review = Review::default();
+            let mut hunks = Hunks { staged: false, split: false, navigate: true, ready: true, review: &review, asked: None, hot: &mut hot };
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let edit = ui.add(egui::TextEdit::singleline(&mut text).id(input_id));
+                if focus_text {
+                    edit.request_focus();
+                }
+                diff_body(ui, &file, store, false, Some(&mut hunks));
+            });
+            out.textures_delta.clear();
+            ctx.data(|d| d.get_temp::<usize>(active)).unwrap_or(1)
+        };
+        assert_eq!(frame(vec![], false), 1);
+        assert_eq!(frame(press(Key::J), false), 2);
+        assert_eq!(frame(press(Key::K), false), 1);
+        assert_eq!(frame(vec![], true), 1);
+        assert_eq!(frame(press(Key::J), true), 1);
+        assert_eq!(frame(press(Key::K), true), 1);
     }
 }

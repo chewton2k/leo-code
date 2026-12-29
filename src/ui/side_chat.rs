@@ -214,20 +214,13 @@ impl App {
         let has_side = side_id.is_some();
         let mut add_to_chat = false;
         let mut trash = false;
-        let mut close = false;
 
         Frame::new().inner_margin(Margin { left: 16, right: 16, top: 4, bottom: 8 }).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
                 ui.set_min_height(28.0);
-                ui.label(RichText::new("Side chat").font(medium(14.0)).color(p().text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let close_btn = ui.add(egui::Button::new(ico(icon::X).size(14.0).color(p().muted)).frame_when_inactive(false).min_size(egui::vec2(26.0, 26.0))).on_hover_text("Close tab");
-                    close_btn.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close side chat"));
-                    self.hot.insert("side-chat-close", close_btn.rect);
-                    close = close_btn.clicked();
-
                     let trash_btn = ui
                         .add_enabled(has_side, egui::Button::new(ico(icon::TRASH).size(14.0).color(p().muted)).frame_when_inactive(false).min_size(egui::vec2(26.0, 26.0)))
                         .on_hover_text("Delete side chat")
@@ -239,28 +232,24 @@ impl App {
                     let add_btn = ui
                         .add_enabled(
                             last_answer.is_some(),
-                            egui::Button::new(RichText::new("Add to chat").font(medium(12.0)).color(if last_answer.is_some() { p().text } else { p().faint }))
+                            egui::Button::new(RichText::new("Add to thread").font(medium(12.0)).color(if last_answer.is_some() { p().text } else { p().faint }))
                                 .min_size(egui::vec2(0.0, 26.0)),
                         )
                         .on_hover_text("Cite the last answer in the main composer")
                         .on_disabled_hover_text("No answer yet");
-                    add_btn.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, last_answer.is_some(), "Add to chat"));
+                    add_btn.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, last_answer.is_some(), "Add to thread"));
                     self.hot.insert("side-chat-add", add_btn.rect);
                     add_to_chat = add_btn.clicked();
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let title = format!("About: {source_title}");
+                        ui.add(egui::Label::new(RichText::new(&title).size(12.0).color(p().faint)).truncate())
+                            .on_hover_text(title);
+                    });
                 });
             });
-            ui.add(
-                egui::Label::new(RichText::new(format!("Context from {source_title}")).size(12.0).color(p().faint))
-                    .truncate(),
-            )
-            .on_hover_text(format!("Context from {source_title}"));
         });
         ui.separator();
 
-        if close {
-            self.close_surface(changes::RightTab::SideChat);
-            return;
-        }
         if trash {
             self.core.trash_side_chat(&source_id);
             let owner = side_draft_key(&source_id);
@@ -320,7 +309,7 @@ impl App {
                         ui.add_space(20.0);
                         ui.add(
                             egui::Label::new(
-                                RichText::new("Ask a follow-up or make a focused edit using this thread's context.")
+                                RichText::new("Ask about this thread without adding to it.")
                                     .font(writing(14.0))
                                     .color(p().muted),
                             )
