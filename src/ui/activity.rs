@@ -233,7 +233,7 @@ impl App {
         });
     }
 
-    fn plan_use(&mut self, ui: &mut Ui, current: Option<Provider>) {
+    pub(super) fn plan_use(&mut self, ui: &mut Ui, current: Option<Provider>) {
         let provider = self.usage_provider.or(current).unwrap_or(Provider::Claude);
         let mut picked = provider;
         ui.label(RichText::new("What used your plan").size(12.0).color(p().muted));
@@ -341,7 +341,7 @@ impl App {
         note(ui, &format!("{name} only reports a total, so each thread’s share is an estimate."));
     }
 
-    fn open_shared(&mut self, thread: &str) {
+    pub(super) fn open_shared(&mut self, thread: &str) {
         let project = self.core.lock().thread(thread).map(|t| t.project.clone());
         if let Some(project) = project {
             self.open_thread(project, thread.to_string());
