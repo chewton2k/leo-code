@@ -1114,6 +1114,8 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
                     ["threads", id, "pr", "ask"] => pr_ask(core, remote, id, &body, &request.token, peer).map(|out| (202, out)),
                     ["threads", id, "pr", "preview"] => pr_preview(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "pr", "post"] => pr_post(core, remote, id, &body, &request.token, peer).map(|out| (202, out)),
+                    ["threads", id, "pr", "dismiss"] => pr_dismiss(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
+                    ["threads", id, "pr", "fix-finding"] => pr_fix_finding(core, remote, id, &body, &request.token, peer).map(|out| (202, out)),
                     ["threads", id, "rules"] => save_rule_api(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "rules", "undo"] => undo_rule_api(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["keep-working"] => set_keep_working(core, &body, ip).map(|out| (200, out)).map_err(reply_err),
@@ -3745,6 +3747,49 @@ fn pr_pulls_json(core: &Core, remote: &Remote, id: &str, query: &str) -> Result<
     }))
 }
 
+fn pr_on_branch(cwd: &str, pull: &crate::github::PullInfo) -> bool {
+    pull.pr.fork || !pull.pr.branch.is_empty() && crate::git::current_branch(cwd).as_deref() == Some(pull.pr.branch.as_str())
+}
+
+fn pr_is_this_branch(remote: &Remote, cwd: &str, pull: &crate::github::PullInfo) -> bool {
+    pr_on_branch(cwd, pull) && matches!(
+        gh_pr_status(remote, cwd),
+        Ok(Some(branch_pr)) if branch_pr.url.eq_ignore_ascii_case(&pull.pr.url)
+    )
+}
+
+fn pr_fix_eligibility(core: &Core, id: &str, cwd: &str, pull: &crate::github::PullInfo) -> Result<&'static str, (u16, &'static str)> {
+    let check = {
+        let st = core.lock();
+        let t = visible(&st, id).ok_or((404, "Thread not found."))?;
+        if t.walled {
+            Err((403, "Pull request actions are not allowed on walled threads from your phone."))
+        } else if t.fixing() {
+            Err((403, "Wait for the current fix to finish."))
+        } else if !crate::core::pulls::may_watch(t) {
+            Err((403, "leo does not run fixes in this kind of thread."))
+        } else if !t.provider.can_fix() {
+            Err((409, "Antigravity cannot run a fix. Switch this thread to Claude or Codex."))
+        } else if st.working(&t.id) {
+            Err((409, "Waiting for the agent to finish."))
+        } else if t.uncommitted() {
+            Err((409, "Commit or discard changes before fixing."))
+        } else {
+            Ok(())
+        }
+    };
+    check?;
+    if !pr_on_branch(cwd, pull) {
+        return Err((409, "Open this pull request's branch thread to fix it."));
+    }
+    let tip = if pull.pr.fork {
+        "Send this finding to the branch's thread. This PR is from a fork, so you review, commit and push the fix"
+    } else {
+        "Send this finding to the branch's thread. leo commits the fix and you push it"
+    };
+    Ok(tip)
+}
+
 fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> Result<Value, (u16, String)> {
     let (cwd, _) = pr_thread_cwd(core, id, true)?;
     let number = match query_param(query, "number") {
@@ -3758,6 +3803,10 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
         (t.project.clone(), t.walled || t.fixing(), st.settings.clone())
     };
     let pull = cached_pull_view(remote, &project, &cwd, number, use_cache).map_err(|e| (502, e))?;
+    let (can_fix, fix_tip) = match pr_fix_eligibility(core, id, &cwd, &pull) {
+        Ok(tip) => (true, tip),
+        Err((_, why)) => (false, why),
+    };
     let signed = pr_signed_in(core, remote);
     let allowed = crate::core::pr_helper::available(&settings, signed, walled);
     let providers: Vec<Value> = allowed.iter().map(|&p| json!({"id": p.name(), "label": p.short_label()})).collect();
@@ -3770,17 +3819,24 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
         .iter()
         .enumerate()
         .map(|(index, answer)| {
+            let extra = s.review_extras.get(&index).map(Arc::as_ref);
+            let is_review = answer.action == crate::core::pr_helper::Action::Review;
             let issues: Vec<Value> = answer
                 .issues
                 .iter()
-                .map(|issue| {
+                .enumerate()
+                .map(|(i, issue)| {
                     let lines: Vec<Value> = issue.lines.iter().map(|(n, text)| json!([n, text])).collect();
+                    let extra_issue = extra.and_then(|e| e.issues.get(i));
                     json!({
                         "severity": pr_severity_key(issue.severity),
                         "file": issue.file,
                         "line": issue.line,
                         "deleted": issue.deleted,
+                        "codeLine": issue.code_line,
+                        "title": extra_issue.map(|e| e.title.as_str()).unwrap_or(""),
                         "comment": issue.comment,
+                        "suggestion": extra_issue.and_then(|e| e.suggestion.as_deref()).filter(|text| !text.is_empty()),
                         "lines": lines,
                         "delta": pr_delta_key(issue.delta),
                         "movedFrom": issue.moved_from,
@@ -3800,7 +3856,7 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                     })
                 })
                 .collect();
-            json!({
+            let mut out = json!({
                 "index": index,
                 "action": pr_action_key(answer.action),
                 "actionLabel": answer.action.label(),
@@ -3815,7 +3871,35 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                 "issues": issues,
                 "repeat": answer.repeat,
                 "fixed": fixed,
-            })
+            });
+            if is_review {
+                let raw_files = extra
+                    .filter(|e| !e.files.is_empty())
+                    .map(|e| e.files.clone())
+                    .unwrap_or_else(|| crate::core::pr_helper::legacy_files(&answer.issues));
+                let files: Vec<Value> = raw_files
+                    .iter()
+                    .map(|f| {
+                        json!({
+                            "path": f.path,
+                            "summary": f.summary,
+                            "added": f.added,
+                            "removed": f.removed,
+                            "lines": f.lines,
+                            "nums": f.nums,
+                        })
+                    })
+                    .collect();
+                let mut dismissed: Vec<usize> = s.dismissed.get(&index).map(|set| set.iter().copied().collect()).unwrap_or_default();
+                dismissed.sort_unstable();
+                let mut sent_fixes: Vec<usize> = s.sent_fixes.get(&index).map(|set| set.iter().copied().collect()).unwrap_or_default();
+                sent_fixes.sort_unstable();
+                out["summary"] = json!(extra.map(|e| e.summary.as_str()).unwrap_or(""));
+                out["files"] = json!(files);
+                out["dismissed"] = json!(dismissed);
+                out["sentFixes"] = json!(sent_fixes);
+            }
+            out
         })
         .collect();
     let failed_post = s.failed_post.as_ref().map(|(preview, error)| {
@@ -3840,6 +3924,8 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
         "selectedProvider": selected,
         "walled": walled,
         "canPost": !walled && repo.is_some(),
+        "canFix": can_fix,
+        "fixTip": fix_tip,
     }))
 }
 
@@ -3970,7 +4056,7 @@ fn pr_preview(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: 
     let project = core.lock().thread(id).ok_or_else(|| err(404, "Thread not found."))?.project.clone();
     let has_edits = body.get("title").is_some() || body.get("body").is_some() || body.get("comments").is_some();
     let pull = cached_pull_view(remote, &project, &cwd, Some(number), has_edits).map_err(|e| err(502, &e))?;
-    let answer = {
+    let (answer, dismissed_set) = {
         let session = core.pull_session(&project, &pull.pr.url);
         let s = session.lock().unwrap();
         if s.posting {
@@ -3979,12 +4065,21 @@ fn pr_preview(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: 
         if s.posted.contains_key(&index) {
             return Err(err(409, "This answer was already posted."));
         }
-        s.answers.get(index).cloned().ok_or_else(|| err(404, "Answer not found."))?
+        let answer = s.answers.get(index).cloned().ok_or_else(|| err(404, "Answer not found."))?;
+        let dismissed_set = s.dismissed.get(&index).cloned();
+        (answer, dismissed_set)
     };
     if answer.action == crate::core::pr_helper::Action::Review && answer.head != pull.pr.head {
         return Err(err(409, "This PR has new commits. Review it again before posting."));
     }
     let mut preview = crate::core::pr_helper::Preview::new(pull.clone(), index, &answer);
+    if let Some(dismissed) = dismissed_set {
+        for &d in &dismissed {
+            if let Some(slot) = preview.comments.get_mut(d) {
+                slot.0 = false;
+            }
+        }
+    }
     if let Some(raw_title) = body.get("title") {
         let Some(title_slot) = preview.title.as_mut() else {
             return Err(err(400, "Title cannot be edited for this post."));
@@ -4089,6 +4184,119 @@ fn preview_matches_request(preview: &crate::core::pr_helper::Preview, body: &Val
     arr.iter().zip(&preview.comments).all(|(entry, (exp_inc, exp_body))| {
         entry["include"].as_bool() == Some(*exp_inc) && entry["body"].as_str() == Some(exp_body.as_str())
     })
+}
+
+fn pr_dismiss(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<Value, Reply> {
+    let err = |code: u16, msg: &str| answer(code, json!({"error": msg}));
+    let number = body["number"].as_u64().filter(|n| *n > 0).ok_or_else(|| err(400, "Missing pull request number."))?;
+    let index = body["index"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| err(400, "Missing answer index."))?;
+    let finding = body["finding"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| err(400, "Missing finding index."))?;
+    let (cwd, project) = {
+        let st = core.lock();
+        let t = visible(&st, id).ok_or_else(|| err(404, "Thread not found."))?;
+        if t.walled {
+            return Err(err(403, "Pull request actions are not allowed on walled threads from your phone."));
+        }
+        if t.fixing() {
+            return Err(err(403, "Pull request actions are not allowed while a fix is running."));
+        }
+        let cwd = crate::state::thread_dir(&st, t);
+        if !has_git(&cwd) {
+            return Err(err(409, "This thread is not in a git repository."));
+        }
+        (cwd, t.project.clone())
+    };
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Send)?;
+    let pull = cached_pull_view(remote, &project, &cwd, Some(number), true).map_err(|e| err(502, &e))?;
+    let session = core.pull_session(&project, &pull.pr.url);
+    {
+        let s = session.lock().unwrap();
+        let answer = s.answers.get(index).ok_or_else(|| err(404, "Answer not found."))?;
+        if answer.action != crate::core::pr_helper::Action::Review {
+            return Err(err(400, "Only review findings can be dismissed."));
+        }
+        if answer.head != pull.pr.head {
+            return Err(err(409, "This PR has new commits. Review it again before dismissing findings."));
+        }
+        if answer.issues.get(finding).is_none() {
+            return Err(err(404, "Finding not found."));
+        }
+    }
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Send)?;
+    {
+        let mut s = session.lock().unwrap();
+        let answer = s.answers.get(index).ok_or_else(|| err(404, "Answer not found."))?;
+        if answer.action != crate::core::pr_helper::Action::Review {
+            return Err(err(400, "Only review findings can be dismissed."));
+        }
+        if answer.head != pull.pr.head {
+            return Err(err(409, "This PR has new commits. Review it again before dismissing findings."));
+        }
+        if answer.issues.get(finding).is_none() {
+            return Err(err(404, "Finding not found."));
+        }
+        s.dismissed.entry(index).or_default().insert(finding);
+    }
+    core.update(|_| {});
+    core.log_event("remote", id, json!({"action": "pr dismiss", "number": number, "index": index, "finding": finding, "peer": peer.ip.to_string()}));
+    Ok(json!({"dismissed": true}))
+}
+
+fn pr_fix_finding(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<Value, Reply> {
+    let err = |code: u16, msg: &str| answer(code, json!({"error": msg}));
+    let number = body["number"].as_u64().filter(|n| *n > 0).ok_or_else(|| err(400, "Missing pull request number."))?;
+    let index = body["index"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| err(400, "Missing answer index."))?;
+    let finding = body["finding"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| err(400, "Missing finding index."))?;
+    let (cwd, project) = {
+        let st = core.lock();
+        let t = visible(&st, id).ok_or_else(|| err(404, "Thread not found."))?;
+        if t.walled {
+            return Err(err(403, "Pull request actions are not allowed on walled threads from your phone."));
+        }
+        if t.fixing() {
+            return Err(err(403, "Wait for the current fix to finish."));
+        }
+        if !crate::core::pulls::may_watch(t) {
+            return Err(err(403, "leo does not run fixes in this kind of thread."));
+        }
+        let cwd = crate::state::thread_dir(&st, t);
+        if !has_git(&cwd) {
+            return Err(err(409, "This thread is not in a git repository."));
+        }
+        (cwd, t.project.clone())
+    };
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Send)?;
+    let pull = cached_pull_view(remote, &project, &cwd, Some(number), true).map_err(|e| err(502, &e))?;
+    let session = core.pull_session(&project, &pull.pr.url);
+    let fix_text = {
+        let s = session.lock().unwrap();
+        let answer = s.answers.get(index).ok_or_else(|| err(404, "Answer not found."))?;
+        if answer.action != crate::core::pr_helper::Action::Review {
+            return Err(err(400, "Only review findings can be fixed."));
+        }
+        if answer.head != pull.pr.head {
+            return Err(err(409, "This PR has new commits. Review it again before fixing."));
+        }
+        let issue = answer.issues.get(finding).ok_or_else(|| err(404, "Finding not found."))?;
+        if s.sent_fixes.get(&index).is_some_and(|set| set.contains(&finding)) {
+            return Err(err(409, "A fix for this finding was already sent."));
+        }
+        let extra_issue = s.review_extras.get(&index).and_then(|e| e.issues.get(finding));
+        crate::core::pr_helper::pr_fix_text(issue, extra_issue)
+    };
+    pr_fix_eligibility(core, id, &cwd, &pull).map_err(|(c, m)| err(c, m))?;
+    if !pr_is_this_branch(remote, &cwd, &pull) {
+        return Err(err(409, "Open this pull request's branch thread to fix it."));
+    }
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Send)?;
+    let session_cb = session.clone();
+    let core_cb = core.clone();
+    core.fix_pull_finding(id, &cwd, &pull.pr, &fix_text, move || {
+        session_cb.lock().unwrap().sent_fixes.entry(index).or_default().insert(finding);
+        core_cb.update(|_| {});
+    });
+    core.log_event("remote", id, json!({"action": "pr fix-finding", "number": number, "index": index, "finding": finding, "peer": peer.ip.to_string()}));
+    Ok(json!({"started": true}))
 }
 
 fn pr_post(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<Value, Reply> {
@@ -8374,6 +8582,224 @@ mod tests {
         r.core.edit(&r.id, |t| t.walled = true);
         assert_eq!(r.send(&format!("/api/threads/{}/pr/preview", r.id), json!({"number": 42, "index": 0})).0, 403);
         assert_eq!(r.send(&format!("/api/threads/{}/pr/post", r.id), json!({"previewId": rev_id, "confirm": true, "body": rev_body})).0, 403);
+    }
+
+    #[test]
+    fn pr_review_detail_dismiss_and_fix_finding_enforce_guards() {
+        let r = Running::new();
+        let repo = r._dir.0.join("repo-pr-review");
+        init_git_repo(&repo);
+        git_in(&repo, &["checkout", "-b", "fix"]);
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().to_string()));
+        r.core.set_signed_in([true, true, false]);
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let info = crate::github::PullInfo {
+            pr: sample_pr("aaaa1111bbbb", "OPEN", vec![]),
+            author: "octocat".into(),
+            added: 2,
+            removed: 1,
+            body: "Review me".into(),
+            discussion: String::new(),
+            mine: true,
+            comments: vec![],
+        };
+        let remote = r.core.remote.get().unwrap();
+        let info_view = info.clone();
+        *remote.pull_view_mock.lock().unwrap() = Some(Arc::new(move |_, _| Ok(info_view.clone())));
+        let status_pr = info.pr.clone();
+        *remote.gh_mock.lock().unwrap() = Some(Arc::new(move |_, call| match call {
+            GhCall::Status => Ok(GhReply::Status(Some(status_pr.clone()))),
+            _ => Err("unexpected".into()),
+        }));
+
+        let session = r.core.pull_session(&project, &info.pr.url);
+        {
+            let mut s = session.lock().unwrap();
+            s.answers.push(Arc::new(crate::core::pr_helper::Answer {
+                action: crate::core::pr_helper::Action::Explain,
+                by: Provider::Claude,
+                head: info.pr.head.clone(),
+                cut: false,
+                question: String::new(),
+                text: "Explains the change.".into(),
+                issues: vec![],
+                skipped: 0,
+                repeat: false,
+                fixed: vec![],
+            }));
+            s.answers.push(Arc::new(crate::core::pr_helper::Answer {
+                action: crate::core::pr_helper::Action::Review,
+                by: Provider::Codex,
+                head: info.pr.head.clone(),
+                cut: false,
+                question: String::new(),
+                text: "1. app.txt:2 bug".into(),
+                issues: vec![
+                    crate::core::pr_helper::Issue {
+                        severity: crate::core::pr_helper::Severity::Bug,
+                        file: "app.txt".into(),
+                        line: 2,
+                        comment: "Check edge case".into(),
+                        deleted: false,
+                        lines: vec![(1, " one".into()), (2, "+two-changed".into())],
+                        code_line: "two-changed".into(),
+                        delta: crate::core::pr_helper::Delta::New,
+                        moved_from: None,
+                    },
+                    crate::core::pr_helper::Issue {
+                        severity: crate::core::pr_helper::Severity::Note,
+                        file: "app.txt".into(),
+                        line: 3,
+                        comment: "Minor note".into(),
+                        deleted: false,
+                        lines: vec![(3, "+three".into())],
+                        code_line: "three".into(),
+                        delta: crate::core::pr_helper::Delta::Plain,
+                        moved_from: None,
+                    },
+                ],
+                skipped: 0,
+                repeat: false,
+                fixed: vec![],
+            }));
+            s.review_extras.insert(
+                1,
+                Arc::new(crate::core::pr_helper::ReviewExtra {
+                    summary: "One bug and one note.".into(),
+                    files: vec![crate::core::ReviewFile {
+                        path: "app.txt".into(),
+                        summary: "Updates line two".into(),
+                        added: 2,
+                        removed: 1,
+                        lines: vec!["@@ -1,2 +1,3 @@".into(), " one".into(), "+two-changed".into(), "+three".into()],
+                        nums: vec![(0, 0), (1, 1), (0, 2), (0, 3)],
+                    }],
+                    issues: vec![
+                        crate::core::pr_helper::IssueExtra {
+                            title: "Edge case".into(),
+                            suggestion: Some("two-fixed".into()),
+                        },
+                        crate::core::pr_helper::IssueExtra {
+                            title: "Tidy wording".into(),
+                            suggestion: None,
+                        },
+                    ],
+                }),
+            );
+            s.answers.push(Arc::new(crate::core::pr_helper::Answer {
+                action: crate::core::pr_helper::Action::Review,
+                by: Provider::Codex,
+                head: info.pr.head.clone(),
+                cut: false,
+                question: String::new(),
+                text: "1. app.txt:2 old".into(),
+                issues: vec![crate::core::pr_helper::Issue {
+                    severity: crate::core::pr_helper::Severity::Risk,
+                    file: "app.txt".into(),
+                    line: 2,
+                    comment: "Legacy review finding".into(),
+                    deleted: false,
+                    lines: vec![(2, "+two-changed".into())],
+                    code_line: "two-changed".into(),
+                    delta: crate::core::pr_helper::Delta::New,
+                    moved_from: None,
+                }],
+                skipped: 0,
+                repeat: false,
+                fixed: vec![],
+            }));
+            s.sent_fixes.entry(1).or_default().insert(1);
+        }
+
+        let look = remote.add_device(&r.core, Level::Look).0;
+        let send = remote.add_device(&r.core, Level::Send).0;
+        let approve = remote.add_device(&r.core, Level::Approve).0;
+
+        assert_eq!(devices::needs("POST", &["api", "threads", "t1", "pr", "dismiss"]), Level::Send);
+        assert_eq!(devices::needs("POST", &["api", "threads", "t1", "pr", "fix-finding"]), Level::Send);
+
+        let dismiss_path = format!("/api/threads/{}/pr/dismiss", r.id);
+        let fix_path = format!("/api/threads/{}/pr/fix-finding", r.id);
+        let valid_body = json!({"number": 42, "index": 1, "finding": 0}).to_string();
+
+        assert_eq!(r.request("POST", &dismiss_path, "", &valid_body).0, 401);
+        assert_eq!(r.request("POST", &fix_path, "", &valid_body).0, 401);
+
+        let (code, body) = r.request("POST", &dismiss_path, &look, &valid_body);
+        assert_eq!(code, 403, "{body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["needs"], json!("send"));
+        let (code, body) = r.request("POST", &fix_path, &look, &valid_body);
+        assert_eq!(code, 403, "{body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["needs"], json!("send"));
+
+        let (code, detail_raw) = r.request("GET", &format!("/api/threads/{}/pr/detail?number=42", r.id), &look, "");
+        assert_eq!(code, 200, "{detail_raw}");
+        let detail: Value = serde_json::from_str(&detail_raw).unwrap();
+        assert_eq!(detail["canFix"], json!(true));
+        let rev = &detail["session"]["answers"][1];
+        assert_eq!(rev["summary"], json!("One bug and one note."));
+        assert_eq!(rev["files"][0]["path"], json!("app.txt"));
+        assert_eq!(rev["files"][0]["summary"], json!("Updates line two"));
+        assert_eq!(rev["files"][0]["added"], json!(2));
+        assert_eq!(rev["files"][0]["removed"], json!(1));
+        assert_eq!(rev["files"][0]["lines"].as_array().unwrap().len(), 4);
+        assert_eq!(rev["files"][0]["nums"].as_array().unwrap().len(), 4);
+        assert_eq!(rev["issues"][0]["title"], json!("Edge case"));
+        assert_eq!(rev["issues"][0]["suggestion"], json!("two-fixed"));
+        assert_eq!(rev["issues"][0]["codeLine"], json!("two-changed"));
+        assert_eq!(rev["issues"][1]["suggestion"], Value::Null);
+        assert_eq!(rev["dismissed"], json!([]));
+        assert_eq!(rev["sentFixes"], json!([1]));
+        let legacy = &detail["session"]["answers"][2];
+        assert_eq!(legacy["summary"], json!(""));
+        assert_eq!(legacy["files"][0]["path"], json!("app.txt"));
+        assert_eq!(legacy["issues"][0]["title"], json!(""));
+        assert_eq!(legacy["issues"][0]["suggestion"], Value::Null);
+        assert_eq!(legacy["dismissed"], json!([]));
+        assert_eq!(legacy["sentFixes"], json!([]));
+
+        assert_eq!(r.request("POST", &dismiss_path, &send, &json!({"number": 42, "index": 0, "finding": 0}).to_string()).0, 400);
+        assert_eq!(r.request("POST", &dismiss_path, &send, &json!({"number": 42, "index": 9, "finding": 0}).to_string()).0, 404);
+        assert_eq!(r.request("POST", &dismiss_path, &send, &json!({"number": 42, "index": 1, "finding": 9}).to_string()).0, 404);
+        assert_eq!(r.request("POST", &fix_path, &send, &json!({"number": 42, "index": 0, "finding": 0}).to_string()).0, 400);
+        assert_eq!(r.request("POST", &fix_path, &send, &json!({"number": 42, "index": 9, "finding": 0}).to_string()).0, 404);
+        assert_eq!(r.request("POST", &fix_path, &send, &json!({"number": 42, "index": 1, "finding": 9}).to_string()).0, 404);
+
+        let (code, ok) = r.request("POST", &dismiss_path, &send, &valid_body);
+        assert_eq!(code, 200, "{ok}");
+        assert!(session.lock().unwrap().dismissed.get(&1).is_some_and(|set| set.contains(&0)));
+
+        let (code, after_raw) = r.request("GET", &format!("/api/threads/{}/pr/detail?number=42", r.id), &look, "");
+        assert_eq!(code, 200);
+        let after: Value = serde_json::from_str(&after_raw).unwrap();
+        assert_eq!(after["session"]["answers"][1]["dismissed"], json!([0]));
+
+        let (code, prev_raw) = r.request("POST", &format!("/api/threads/{}/pr/preview", r.id), &approve, &json!({"number": 42, "index": 1}).to_string());
+        assert_eq!(code, 200, "{prev_raw}");
+        let prev: Value = serde_json::from_str(&prev_raw).unwrap();
+        assert_eq!(prev["comments"][0]["include"], json!(false));
+        assert_eq!(prev["comments"][1]["include"], json!(true));
+
+        assert_eq!(r.request("POST", &fix_path, &send, &json!({"number": 42, "index": 1, "finding": 1}).to_string()).0, 409);
+
+        git_in(&repo, &["checkout", "main"]);
+        assert_eq!(r.request("POST", &fix_path, &send, &valid_body).0, 409);
+        git_in(&repo, &["checkout", "fix"]);
+
+        r.core.edit(&r.id, |t| t.provider = Provider::Agy);
+        assert_eq!(r.request("POST", &fix_path, &send, &valid_body).0, 409);
+        r.core.edit(&r.id, |t| t.provider = Provider::Claude);
+
+        r.core.edit(&r.id, |t| t.walled = true);
+        assert_eq!(r.request("POST", &dismiss_path, &send, &valid_body).0, 403);
+        assert_eq!(r.request("POST", &fix_path, &send, &valid_body).0, 403);
+
+        r.core.edit(&r.id, |t| {
+            t.walled = false;
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None });
+        });
+        assert_eq!(r.request("POST", &dismiss_path, &send, &valid_body).0, 403);
+        assert_eq!(r.request("POST", &fix_path, &send, &valid_body).0, 403);
     }
 
     #[test]

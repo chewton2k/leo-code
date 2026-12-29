@@ -338,7 +338,7 @@ fn saved_issue_from_issue(issue: &Issue, extra: Option<&IssueExtra>) -> SavedIss
     }
 }
 
-fn legacy_files(issues: &[Issue]) -> Vec<ReviewFile> {
+pub(crate) fn legacy_files(issues: &[Issue]) -> Vec<ReviewFile> {
     let mut files: Vec<ReviewFile> = Vec::new();
     for issue in issues {
         let entry = match files.iter().position(|f| f.path == issue.file) {
@@ -366,6 +366,24 @@ fn legacy_files(issues: &[Issue]) -> Vec<ReviewFile> {
         }
     }
     files
+}
+
+pub(crate) fn pr_fix_text(issue: &Issue, extra: Option<&IssueExtra>) -> String {
+    let mut msg = format!("{}:{}", issue.file, issue.line);
+    if issue.deleted {
+        msg.push_str(" (removed line)");
+    }
+    if let Some(title) = extra.map(|e| e.title.as_str()).filter(|s| !s.is_empty()) {
+        msg.push_str(&format!(" — {title}"));
+    }
+    if !issue.code_line.is_empty() {
+        msg.push_str(&format!("\n```\n{}\n```", issue.code_line));
+    }
+    msg.push_str(&format!("\n{}", issue.comment));
+    if let Some(suggestion) = extra.and_then(|e| e.suggestion.as_deref()).filter(|s| !s.is_empty()) {
+        msg.push_str(&format!("\nSuggested change:\n```\n{suggestion}\n```"));
+    }
+    msg
 }
 
 fn format_review_text(issues: &[Issue]) -> String {

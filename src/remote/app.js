@@ -55,6 +55,9 @@ const termMoreBtn = byId("term-more-btn");
 const headingEl = byId("heading");
 const fileBar = byId("file-bar");
 const fileAskBtn = byId("file-ask-btn");
+const prBar = byId("pr-bar");
+const prBarBtn = byId("pr-bar-btn");
+const prBarAlt = byId("pr-bar-alt");
 const actionSheet = byId("action-sheet");
 const actionBackdrop = byId("action-backdrop");
 const actionTitle = byId("action-title");
@@ -303,7 +306,9 @@ let prNumber = 0;
 let prQuestion = "";
 let prFinding = null;
 let prProviderChoice = null;
-let prOpenLines = new Set();
+let prOpenFiles = new Map();
+let prOpenNotes = new Map();
+let prOpenFixed = new Set();
 let prLastActive = false;
 let reviewThread = "";
 let reviewItem = "";
@@ -9036,15 +9041,25 @@ async function runReviewAction(data, finding, actionName, control) {
   }
 }
 
-function reviewFindingCard(data, by, f, canAct, canAsk) {
-  const fKey = reviewFindingKey(f);
-  const isSent = reviewSent.has(fKey);
+function reviewFindingCard(by, f, opts) {
+  const isSent = Boolean(opts.isSent);
   const [sevLabel, , sevCls] = reviewSeverityMeta(f.severity);
   const card = el("div", "rv-finding " + (isSent ? "is-sent" : sevCls));
 
   const head = el("div", "rv-finding-head");
   const left = el("div", "rv-finding-left");
   left.append(logo(by), isSent ? reviewChip("Sent to agent", "is-good") : reviewChip(sevLabel, sevCls));
+  if (!isSent && f.delta) {
+    const delta = f.delta === "new" ? ["New", "is-bad"]
+      : f.delta === "back" ? ["Back", "is-warn"]
+        : f.delta === "moved" ? ["Moved", "is-quiet"]
+          : null;
+    if (delta) {
+      const chip = reviewChip(delta[0], delta[1]);
+      if (f.delta === "moved" && f.movedFrom) chip.title = `Moved from line ${f.movedFrom}`;
+      left.append(chip);
+    }
+  }
   head.append(left, el("span", "rv-line-no", `L${Number(f.line) || 0}`));
   card.append(head);
   if (f.title) card.append(el("h4", "rv-finding-title", f.title));
@@ -9052,35 +9067,29 @@ function reviewFindingCard(data, by, f, canAct, canAsk) {
   if (f.note) card.append(el("p", "rv-finding-note", f.note));
   if (f.suggestion) card.append(reviewSuggestionBox(f.text || "", f.suggestion));
 
-  if (canAct || canAsk) {
+  if (opts.canFix || opts.canAsk || opts.canDismiss) {
     const actions = el("div", "rv-actions");
-    if (canAct) {
+    if (opts.canFix) {
       if (isSent) {
         const done = el("span", "rv-pill is-good");
         done.append(icon("check", "rv-btn-ico"), el("span", "", "Fixing"));
         actions.append(done);
       } else {
-        const fixBtn = button("", "rv-pill is-fix", () => runReviewAction(data, f, "fix", fixBtn));
-        fixBtn.disabled = Boolean(data.busy);
-        if (data.busy) fixBtn.title = "Wait for the agent to finish";
+        const fixBtn = button("", "rv-pill is-fix", () => opts.onFix(fixBtn));
+        fixBtn.disabled = Boolean(opts.fixDisabled);
+        if (opts.fixTitle) fixBtn.title = opts.fixTitle;
         fixBtn.append(icon("bolt", "rv-btn-ico"), el("span", "", "Fix"));
         actions.append(fixBtn);
       }
     }
-    if (canAsk) {
-      const askBtn = button("", "rv-pill is-quiet", () => {
-        const key = encodeURIComponent(decodeURIComponent(current));
-        const existing = (unsent.get(key) || "").trimEnd();
-        const quote = reviewAskQuote(f);
-        unsent.set(key, existing ? `${existing}\n\n${quote}` : quote);
-        replace("t=" + encodeURIComponent(decodeURIComponent(current)), "back");
-        requestAnimationFrame(() => message.focus());
-      });
+    if (opts.canAsk) {
+      const askBtn = button("", "rv-pill is-quiet", () => opts.onAsk());
       askBtn.append(icon("chat", "rv-btn-ico"), el("span", "", "Ask"));
       actions.append(askBtn);
     }
-    if (canAct) {
-      const dismissBtn = button("", "rv-pill is-quiet", () => runReviewAction(data, f, "dismiss", dismissBtn));
+    if (opts.canDismiss) {
+      const dismissBtn = button("", "rv-pill is-quiet", () => opts.onDismiss(dismissBtn));
+      dismissBtn.disabled = Boolean(opts.dismissDisabled);
       dismissBtn.append(icon("x", "rv-btn-ico"), el("span", "", "Dismiss"));
       actions.append(dismissBtn);
     }
@@ -9089,16 +9098,15 @@ function reviewFindingCard(data, by, f, canAct, canAsk) {
   return card;
 }
 
-function reviewFileCard(data, by, file, fileComments, open, notesOpen, canAct, canAsk) {
+function reviewFileCard(by, file, fileComments, opts) {
   const primary = fileComments.filter((c) => c.severity !== "note");
   const notes = fileComments.filter((c) => c.severity === "note");
+  const open = Boolean(opts.open);
+  const notesOpen = Boolean(opts.notesOpen);
   const wrap = el("section", "card rv-file-card");
-  wrap.dataset.rvFile = file.path;
+  wrap.dataset.rvFile = opts.fileKey || file.path;
 
-  const head = button("", "rv-file-head", () => {
-    reviewOpenFiles.set(file.path, !open);
-    if (reviewData) showReview(reviewData);
-  });
+  const head = button("", "rv-file-head", () => opts.onToggleFile(!open));
   head.setAttribute("aria-expanded", String(open));
   const left = el("div", "rv-file-head-left");
   left.append(icon("chevronDown", "rv-caret fold-turn" + (open ? " is-open" : "")), el("span", "rv-file-path", file.path));
@@ -9136,7 +9144,7 @@ function reviewFileCard(data, by, file, fileComments, open, notesOpen, canAct, c
       for (let hi = 0; hi < primary.length; hi += 1) {
         if (reviewLineMatches(primary[hi], pair)) hits.push(hi);
       }
-      const stripe = hits.map((hi) => primary[hi]).find((c) => !reviewSent.has(reviewFindingKey(c)));
+      const stripe = hits.map((hi) => primary[hi]).find((c) => !opts.isSent(c));
       const row = el(
         "div",
         "rv-diff-line"
@@ -9154,7 +9162,7 @@ function reviewFileCard(data, by, file, fileComments, open, notesOpen, canAct, c
         const inline = el("div", "rv-inline-findings");
         for (const hi of hits) {
           matched[hi] = true;
-          inline.append(reviewFindingCard(data, by, primary[hi], canAct, canAsk));
+          inline.append(opts.renderFinding(primary[hi]));
         }
         body.append(inline);
       }
@@ -9164,15 +9172,12 @@ function reviewFileCard(data, by, file, fileComments, open, notesOpen, canAct, c
   const unmatched = primary.filter((_, i) => !matched[i]);
   if (unmatched.length > 0) {
     const box = el("div", "rv-inline-findings");
-    for (const f of unmatched) box.append(reviewFindingCard(data, by, f, canAct, canAsk));
+    for (const f of unmatched) box.append(opts.renderFinding(f));
     body.append(box);
   }
 
   if (notes.length > 0) {
-    const toggle = button("", "rv-notes-toggle", () => {
-      reviewOpenNotes.set(file.path, !notesOpen);
-      if (reviewData) showReview(reviewData);
-    });
+    const toggle = button("", "rv-notes-toggle", () => opts.onToggleNotes(!notesOpen));
     toggle.setAttribute("aria-expanded", String(notesOpen));
     const nLeft = el("div", "rv-notes-left");
     nLeft.append(
@@ -9184,12 +9189,164 @@ function reviewFileCard(data, by, file, fileComments, open, notesOpen, canAct, c
     body.append(toggle);
     if (notesOpen) {
       const box = el("div", "rv-inline-findings");
-      for (const f of notes) box.append(reviewFindingCard(data, by, f, canAct, canAsk));
+      for (const f of notes) box.append(opts.renderFinding(f));
       body.append(box);
     }
   }
 
   wrap.append(body);
+  return wrap;
+}
+
+function reviewSummaryCard(opts) {
+  const comments = opts.comments;
+  const files = opts.files;
+  let bugs = 0;
+  let risks = 0;
+  let notes = 0;
+  for (const c of comments) {
+    if (c.severity === "bug") bugs += 1;
+    else if (c.severity === "note") notes += 1;
+    else risks += 1;
+  }
+  const added = files.reduce((sum, f) => sum + f.added, 0);
+  const removed = files.reduce((sum, f) => sum + f.removed, 0);
+  const summary = el("section", "card rv-summary" + (opts.isFailed ? " is-failed" : ""));
+  const top = el("div", "rv-summary-head");
+  const verdict = el("div", "rv-verdict");
+  let badgeIcon = "okCircle";
+  let badgeCls = "is-good";
+  let verdictText = "No issues found";
+  let pulseBadge = false;
+  if (opts.isRunning) {
+    badgeCls = "is-busy";
+    verdictText = "Reviewing changes…";
+    pulseBadge = true;
+  } else if (opts.isStopped) {
+    badgeIcon = "stopcircle";
+    badgeCls = "is-quiet";
+    verdictText = "Review stopped";
+  } else if (opts.isFailed) {
+    badgeIcon = "badCircle";
+    badgeCls = "is-bad";
+    verdictText = "Couldn’t finish review";
+  } else if (opts.verdictOverride) {
+    badgeIcon = opts.verdictOverride.icon;
+    badgeCls = opts.verdictOverride.cls;
+    verdictText = opts.verdictOverride.text;
+  } else if (opts.foundCount === 0) {
+    badgeIcon = "okCircle";
+    badgeCls = "is-good";
+    verdictText = "No issues found";
+  } else if (bugs > 0) {
+    badgeIcon = "badCircle";
+    badgeCls = "is-bad";
+    verdictText = "Needs attention";
+  } else if (risks > 0) {
+    badgeIcon = "warning";
+    badgeCls = "is-warn";
+    verdictText = "Worth a look";
+  } else {
+    badgeIcon = "okCircle";
+    badgeCls = "is-good";
+    verdictText = "Looks good";
+  }
+  const badge = el("span", "rv-badge " + badgeCls);
+  badge.append(pulseBadge ? el("span", "rv-pulse") : icon(badgeIcon, "rv-badge-ico"));
+  verdict.append(badge, el("h3", "rv-verdict-title", verdictText));
+  top.append(verdict);
+  if (opts.isFound && bugs + risks + notes > 0) {
+    top.append(reviewSeverityChips(bugs, risks, notes));
+  }
+  summary.append(top);
+
+  let metaText = `${opts.byLabel} · read only`;
+  if (opts.isFound && files.length > 0) {
+    metaText += ` · ${files.length} file${reviewPlural(files.length)} · +${added} \u2212${removed}`;
+  }
+  const meta = el("div", "rv-summary-meta");
+  meta.append(logo(opts.by), el("span", "", metaText));
+  summary.append(meta);
+
+  if (opts.isFailed && opts.detail) {
+    summary.append(el("p", "rv-summary-text", String(opts.detail).trim()));
+  } else if (opts.isRunning && files.length > 0) {
+    const list = el("div", "rv-reading-list");
+    for (const f of files) {
+      const row = el("div", "rv-reading-row");
+      row.append(el("span", "rv-pulse"), el("span", "rv-file-path", f.path));
+      list.append(row);
+    }
+    summary.append(list);
+  } else if (opts.isFound) {
+    const bodyText = opts.summaryText
+      ? String(opts.summaryText)
+      : (bugs + risks + notes === 0 && opts.foundCount !== 0 ? (opts.emptySummaryText || "All flagged findings are dismissed.") : "");
+    if (bodyText) summary.append(el("p", "rv-summary-text", bodyText));
+  }
+
+  if (opts.isFound && files.length > 0) {
+    const fileList = el("div", "rv-file-list");
+    for (const f of files) {
+      const fComments = comments.filter((c) => c.path === f.path);
+      const hasCard = f.lines.length > 0 || fComments.length > 0;
+      const row = hasCard
+        ? button("", "rv-file-row", () => opts.onJumpFile(f.path))
+        : el("div", "rv-file-row is-static");
+      const main = el("div", "rv-file-row-main");
+      main.append(el("span", "rv-file-path", f.path));
+      if (f.summary) main.append(el("span", "rv-file-desc", f.summary));
+      const side = el("div", "rv-file-row-side");
+      if (f.added > 0 || f.removed > 0) {
+        const counts = el("span", "diff-counts");
+        counts.append(el("span", "add", `+${f.added}`), el("span", "del", `\u2212${f.removed}`));
+        side.append(counts);
+      }
+      const dots = el("span", "rv-dots");
+      if (fComments.length === 0) {
+        dots.append(icon("check", "rv-check-ok"));
+      } else {
+        for (const c of fComments.slice(0, 4)) {
+          dots.append(el("span", "rv-dot " + (c.severity === "bug" ? "is-bug" : c.severity === "note" ? "is-note" : "is-risk")));
+        }
+      }
+      side.append(dots);
+      row.append(main, side);
+      fileList.append(row);
+    }
+    summary.append(fileList);
+  }
+  return summary;
+}
+
+function reviewFixedCard(fixed, open, onToggle) {
+  const wrap = el("section", "card rv-file-card");
+  const toggle = button("", "rv-notes-toggle", () => onToggle(!open));
+  toggle.setAttribute("aria-expanded", String(open));
+  const left = el("div", "rv-notes-left");
+  left.append(
+    icon("chevronDown", "rv-caret fold-turn" + (open ? " is-open" : "")),
+    reviewChip(String(fixed.length), "is-good"),
+    el("span", "rv-notes-label", `Fixed finding${reviewPlural(fixed.length)}`),
+  );
+  toggle.append(left, el("span", "rv-notes-action", open ? "Hide" : "Show"));
+  wrap.append(toggle);
+  if (open) {
+    const body = el("div", "rv-file-body");
+    const box = el("div", "rv-inline-findings");
+    for (const item of fixed) {
+      const card = el("div", "rv-finding is-sent");
+      const head = el("div", "rv-finding-head");
+      const fLeft = el("div", "rv-finding-left");
+      fLeft.append(reviewChip("Fixed", "is-good"), el("span", "rv-file-path", `${item.file}:${item.line}`));
+      head.append(fLeft, el("span", "rv-line-no", `L${Number(item.line) || 0}`));
+      card.append(head);
+      if (item.comment) card.append(el("p", "rv-finding-note", item.comment));
+      box.append(card);
+    }
+    body.append(box);
+    wrap.append(body);
+  }
   return wrap;
 }
 
@@ -9212,16 +9369,6 @@ function showReview(data) {
   const revObj = data.data || {};
   const comments = Array.isArray(revObj.comments) ? revObj.comments : [];
   const files = effectiveReviewFiles(revObj);
-  let bugs = 0;
-  let risks = 0;
-  let notes = 0;
-  for (const c of comments) {
-    if (c.severity === "bug") bugs += 1;
-    else if (c.severity === "note") notes += 1;
-    else risks += 1;
-  }
-  const added = files.reduce((sum, f) => sum + f.added, 0);
-  const removed = files.reduce((sum, f) => sum + f.removed, 0);
   const locked = Boolean(data.archived || data.closed);
   const canAsk = !locked && may("send");
   const canAct = canAsk && !data.walled;
@@ -9239,116 +9386,27 @@ function showReview(data) {
 
   draw(data, () => {
     const blocks = [];
-    const summary = el("section", "card rv-summary" + (isFailed ? " is-failed" : ""));
-    const top = el("div", "rv-summary-head");
-    const verdict = el("div", "rv-verdict");
-    let badgeIcon = "okCircle";
-    let badgeCls = "is-good";
-    let verdictText = "No issues found";
-    let pulseBadge = false;
-    if (isRunning) {
-      badgeCls = "is-busy";
-      verdictText = "Reviewing changes…";
-      pulseBadge = true;
-    } else if (isStopped) {
-      badgeIcon = "stopcircle";
-      badgeCls = "is-quiet";
-      verdictText = "Review stopped";
-    } else if (isFailed) {
-      badgeIcon = "badCircle";
-      badgeCls = "is-bad";
-      verdictText = "Couldn’t finish review";
-    } else if (foundCount === 0) {
-      badgeIcon = "okCircle";
-      badgeCls = "is-good";
-      verdictText = "No issues found";
-    } else if (bugs > 0) {
-      badgeIcon = "badCircle";
-      badgeCls = "is-bad";
-      verdictText = "Needs attention";
-    } else if (risks > 0) {
-      badgeIcon = "warning";
-      badgeCls = "is-warn";
-      verdictText = "Worth a look";
-    } else {
-      badgeIcon = "okCircle";
-      badgeCls = "is-good";
-      verdictText = "Looks good";
-    }
-    const badge = el("span", "rv-badge " + badgeCls);
-    badge.append(pulseBadge ? el("span", "rv-pulse") : icon(badgeIcon, "rv-badge-ico"));
-    verdict.append(badge, el("h3", "rv-verdict-title", verdictText));
-    top.append(verdict);
-    if (isFound && bugs + risks + notes > 0) {
-      top.append(reviewSeverityChips(bugs, risks, notes));
-    }
-    summary.append(top);
-
-    let metaText = `${byLabel} · read only`;
-    if (isFound && files.length > 0) {
-      metaText += ` · ${files.length} file${reviewPlural(files.length)} · +${added} \u2212${removed}`;
-    }
-    const meta = el("div", "rv-summary-meta");
-    meta.append(logo(by), el("span", "", metaText));
-    summary.append(meta);
-
-    if (isFailed && data.detail) {
-      summary.append(el("p", "rv-summary-text", String(data.detail).trim()));
-    } else if (isRunning && files.length > 0) {
-      const list = el("div", "rv-reading-list");
-      for (const f of files) {
-        const row = el("div", "rv-reading-row");
-        row.append(el("span", "rv-pulse"), el("span", "rv-file-path", f.path));
-        list.append(row);
-      }
-      summary.append(list);
-    } else if (isFound) {
-      const bodyText = revObj.summary
-        ? String(revObj.summary)
-        : (bugs + risks + notes === 0 && foundCount !== 0 ? "All flagged findings are dismissed." : "");
-      if (bodyText) summary.append(el("p", "rv-summary-text", bodyText));
-    }
-
-    if (isFound && files.length > 0) {
-      const fileList = el("div", "rv-file-list");
-      for (const f of files) {
-        const fComments = comments.filter((c) => c.path === f.path);
-        const hasCard = f.lines.length > 0 || fComments.length > 0;
-        const row = hasCard
-          ? button("", "rv-file-row", () => {
-              reviewOpenFiles.set(f.path, true);
-              showReview(data);
-              requestAnimationFrame(() => {
-                const target = [...content.querySelectorAll(".rv-file-card")].find((node) => node.dataset.rvFile === f.path);
-                target?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" });
-              });
-            })
-          : el("div", "rv-file-row is-static");
-        const main = el("div", "rv-file-row-main");
-        main.append(el("span", "rv-file-path", f.path));
-        if (f.summary) main.append(el("span", "rv-file-desc", f.summary));
-        const side = el("div", "rv-file-row-side");
-        if (f.added > 0 || f.removed > 0) {
-          const counts = el("span", "diff-counts");
-          counts.append(el("span", "add", `+${f.added}`), el("span", "del", `\u2212${f.removed}`));
-          side.append(counts);
-        }
-        const dots = el("span", "rv-dots");
-        if (fComments.length === 0) {
-          dots.append(icon("check", "rv-check-ok"));
-        } else {
-          for (const c of fComments.slice(0, 4)) {
-            dots.append(el("span", "rv-dot " + (c.severity === "bug" ? "is-bug" : c.severity === "note" ? "is-note" : "is-risk")));
-          }
-        }
-        side.append(dots);
-        row.append(main, side);
-        fileList.append(row);
-      }
-      summary.append(fileList);
-    }
-
-    blocks.push(summary);
+    blocks.push(reviewSummaryCard({
+      by,
+      byLabel,
+      isRunning,
+      isStopped,
+      isFailed,
+      isFound,
+      foundCount,
+      detail: data.detail,
+      summaryText: revObj.summary || "",
+      files,
+      comments,
+      onJumpFile: (path) => {
+        reviewOpenFiles.set(path, true);
+        showReview(data);
+        requestAnimationFrame(() => {
+          const target = [...content.querySelectorAll(".rv-file-card")].find((node) => node.dataset.rvFile === path);
+          target?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" });
+        });
+      },
+    }));
 
     if (!isFailed && files.length > 0) {
       const hasAnyPrimary = comments.some((c) => c.severity !== "note");
@@ -9359,7 +9417,37 @@ function showReview(data) {
           ? reviewOpenFiles.get(f.path)
           : reviewFileOpenDefault(f, fComments, idx === 0, hasAnyPrimary);
         const notesOpen = Boolean(reviewOpenNotes.get(f.path));
-        blocks.push(reviewFileCard(data, by, f, fComments, open, notesOpen, canAct, canAsk));
+        blocks.push(reviewFileCard(by, f, fComments, {
+          open,
+          notesOpen,
+          isSent: (c) => reviewSent.has(reviewFindingKey(c)),
+          onToggleFile: (next) => {
+            reviewOpenFiles.set(f.path, next);
+            if (reviewData) showReview(reviewData);
+          },
+          onToggleNotes: (next) => {
+            reviewOpenNotes.set(f.path, next);
+            if (reviewData) showReview(reviewData);
+          },
+          renderFinding: (c) => reviewFindingCard(by, c, {
+            isSent: reviewSent.has(reviewFindingKey(c)),
+            canFix: canAct,
+            fixDisabled: Boolean(data.busy),
+            fixTitle: data.busy ? "Wait for the agent to finish" : "",
+            canAsk,
+            canDismiss: canAct,
+            onFix: (btn) => runReviewAction(data, c, "fix", btn),
+            onAsk: () => {
+              const key = encodeURIComponent(decodeURIComponent(current));
+              const existing = (unsent.get(key) || "").trimEnd();
+              const quote = reviewAskQuote(c);
+              unsent.set(key, existing ? `${existing}\n\n${quote}` : quote);
+              replace("t=" + encodeURIComponent(decodeURIComponent(current)), "back");
+              requestAnimationFrame(() => message.focus());
+            },
+            onDismiss: (btn) => runReviewAction(data, c, "dismiss", btn),
+          }),
+        }));
       });
     }
 
@@ -9450,36 +9538,81 @@ function showPulls(data) {
   }, drawKey);
 }
 
-function prSeverityInfo(sev) {
-  if (sev === "bug") return ["Bug", "is-bad"];
-  if (sev === "risk") return ["Risk", "is-warn"];
-  return ["Note", "is-link"];
-}
-
-function prDeltaInfo(delta) {
-  if (delta === "new") return ["New", "is-new"];
-  if (delta === "back") return ["Back", "is-back"];
-  if (delta === "moved") return ["Moved", "is-moved"];
-  return null;
-}
-
-function prFixedRow(it) {
-  const item = el("div", "pr-finding is-fixed");
-  const fHead = el("div", "pr-finding-head");
-  fHead.append(
-    el("span", "pr-finding-dot is-fixed"),
-    el("code", "pr-file-ref", `${it.file}:${it.line}`),
-    el("span", "pr-finding-delta is-fixed", "Fixed"),
-  );
-  item.append(fHead, el("p", "pr-plain-text", it.comment || ""));
-  return item;
-}
-
 function prAnswerHeading(action) {
   if (action === "explain") return "Explanation";
   if (action === "review") return "Review";
   if (action === "describe") return "Draft";
   return "Answer";
+}
+
+function syncPrBar(data, latestReview, openCount, busy, allowed) {
+  if (!data || !latestReview || view.name !== "pr") {
+    prBar.classList.remove("is-visible");
+    prBar.setAttribute("aria-hidden", "true");
+    prBar.inert = true;
+    prBarBtn.onclick = null;
+    prBarAlt.onclick = null;
+    if (view.name === "pr") content.classList.remove("barred");
+    return;
+  }
+  const sess = data.session || {};
+  const pull = data.pull;
+  const canReReview = !busy && may("send") && Array.isArray(allowed) && allowed.length > 0;
+  const postedHref = safeHref(latestReview.postedUrl);
+  const canShowPost = !postedHref && !latestReview.stale && data.canPost && may("approve");
+  if (latestReview.stale) {
+    prBarAlt.hidden = true;
+    prBarAlt.onclick = null;
+    prBarBtn.hidden = false;
+    prBarBtn.textContent = "Re-review";
+    prBarBtn.disabled = !canReReview;
+    prBarBtn.onclick = () => startPrAction("review", "");
+  } else if (canShowPost) {
+    prBarAlt.hidden = false;
+    prBarAlt.textContent = "Re-review";
+    prBarAlt.disabled = !canReReview;
+    prBarAlt.onclick = () => startPrAction("review", "");
+    prBarBtn.hidden = false;
+    prBarBtn.textContent = "Post to GitHub";
+    prBarBtn.disabled = Boolean(sess.posting || openCount === 0);
+    prBarBtn.onclick = () => openPrPreviewSheet(pull.number, latestReview.index);
+  } else {
+    prBarAlt.hidden = true;
+    prBarAlt.onclick = null;
+    prBarBtn.hidden = false;
+    prBarBtn.textContent = "Re-review";
+    prBarBtn.disabled = !canReReview;
+    prBarBtn.onclick = () => startPrAction("review", "");
+  }
+  prBar.classList.add("is-visible");
+  prBar.setAttribute("aria-hidden", "false");
+  prBar.inert = false;
+  content.classList.add("barred");
+}
+
+async function runPrFindingAction(data, ans, findingIdx, actionName, control) {
+  if (control) control.disabled = true;
+  const path = `/api/threads/${current}/pr/${actionName === "fix" ? "fix-finding" : "dismiss"}`;
+  const body = { number: prNumber, index: ans.index, finding: findingIdx };
+  try {
+    await apiAction(path, body, 15000);
+    if (actionName === "fix") {
+      note("Sent fix to thread", "good");
+      poll();
+      setTimeout(poll, 400);
+    } else {
+      if (!Array.isArray(ans.dismissed)) ans.dismissed = [];
+      if (!ans.dismissed.includes(findingIdx)) ans.dismissed.push(findingIdx);
+      note("");
+      shown = "";
+      if (prData) showPrDetail(prData);
+      poll();
+    }
+  } catch (error) {
+    if (error?.status === 401) return signedOut();
+    note(error?.message || "That did not go through. Try again.", "error");
+    if (control) control.disabled = false;
+  }
 }
 
 function showPrDetail(data) {
@@ -9493,7 +9626,36 @@ function showPrDetail(data) {
   subtitle(pull.repo || "");
   const allowed = Array.isArray(data.providers) ? data.providers : [];
   const chosenProvider = prProviderChoice !== null ? prProviderChoice : (data.selectedProvider || "");
-  const drawKey = "pr:" + JSON.stringify([current, prNumber, pull, sess, allowed, chosenProvider, data.walled, data.canPost, may("send"), may("approve")]);
+  const answers = Array.isArray(sess.answers) ? sess.answers : [];
+  let latestReview = null;
+  let latestOpenCount = 0;
+  for (let i = answers.length - 1; i >= 0; i -= 1) {
+    if (answers[i].action === "review") {
+      latestReview = answers[i];
+      const dSet = new Set(Array.isArray(latestReview.dismissed) ? latestReview.dismissed : []);
+      const rawIssues = Array.isArray(latestReview.issues) ? latestReview.issues : [];
+      latestOpenCount = rawIssues.filter((_, idx) => !dSet.has(idx)).length;
+      break;
+    }
+  }
+  syncPrBar(data, latestReview, latestOpenCount, busy, allowed);
+  const drawKey = "pr:" + JSON.stringify([
+    current,
+    prNumber,
+    pull,
+    sess,
+    allowed,
+    chosenProvider,
+    data.walled,
+    data.canPost,
+    data.canFix,
+    data.fixTip,
+    may("send"),
+    may("approve"),
+    [...prOpenFiles.entries()],
+    [...prOpenNotes.entries()],
+    [...prOpenFixed.values()],
+  ]);
   draw(data, () => {
     const blocks = [];
     const [ic, cls, stateText] = prStateVisual(pull);
@@ -9629,107 +9791,176 @@ function showPrDetail(data) {
       blocks.push(card);
     }
 
-    const answers = Array.isArray(sess.answers) ? sess.answers : [];
     if (!answers.length && !sess.running && !sess.error) {
       blocks.push(stateCard("PR helper", "Pick Explain, Review, Describe, or ask a question below.", stateIcon("book")));
     }
+    const canSend = may("send");
+    const canAct = canSend && !data.walled;
     for (let i = answers.length - 1; i >= 0; i -= 1) {
       const ans = answers[i];
-      const sec = el("section", "block");
-      const card = el("div", "group pr-answer-card");
-      const head = el("div", "pr-answer-head");
-      const issues = Array.isArray(ans.issues) ? ans.issues : [];
-      const fixed = Array.isArray(ans.fixed) ? ans.fixed : [];
-      if (ans.action === "review" && ans.stale) {
-        head.append(el("strong", "", "Outdated review"), el("span", "meta", "New commits"));
-        card.classList.add("pr-stale-card");
-      } else if (ans.action === "review" && !issues.length && fixed.length) {
-        head.append(el("strong", "", "All fixed"), el("span", "meta", "0 open"));
-        card.classList.add("pr-all-fixed");
-      } else if (ans.action === "review" && issues.length) {
-        const sum = ans.repeat ? `${issues.length} open · ${fixed.length} fixed` : `${issues.length} found`;
-        head.append(el("strong", "", "Findings"), el("span", "meta", sum));
-      } else {
-        head.append(el("strong", "", prAnswerHeading(ans.action)), el("span", "meta", ans.by || ""));
-      }
-      card.append(head);
-      if (ans.stale && ans.action !== "review") card.append(el("p", "pr-warn-text", "New commits since this answer."));
-      if (ans.cut && !(ans.action === "review" && ans.stale)) card.append(el("p", "pr-warn-text", "Large diff cut short. Covers only the first part."));
-      if (ans.skipped > 0 && !(ans.action === "review" && ans.stale)) card.append(el("p", "meta", `Left out, outside diff: ${ans.skipped}`));
-      if (ans.question) card.append(el("p", "pr-question-text", ans.question));
       if (ans.action === "review") {
+        const sec = el("section", "block pr-review-block");
         if (ans.stale) {
-          card.append(el("p", "pr-plain-text", "Re-review to check the latest commit."));
-        } else if (!issues.length && !fixed.length) {
-          card.append(el("p", "pr-plain-text", "No findings in the reviewed lines."));
-        } else {
-          if (issues.length) {
-            const chips = el("div", "pr-row-meta");
-            for (const sev of ["bug", "risk", "note"]) {
-              const [word, sCls] = prSeverityInfo(sev);
-              const count = issues.filter((it) => it.severity === sev).length;
-              chips.append(prChip(`${word} · ${count}`, sCls));
-            }
-            card.append(chips);
-            for (let n = 0; n < issues.length; n += 1) {
-              const it = issues[n];
-              const [word, sCls] = prSeverityInfo(it.severity);
-              const delta = prDeltaInfo(it.delta);
-              const dotCls = delta ? delta[1] : sCls;
-              const item = el("div", "pr-finding " + sCls);
-              const fHead = el("div", "pr-finding-head");
-              fHead.append(
-                el("span", "pr-finding-dot " + dotCls),
-                el("span", "pr-sev " + sCls, word),
-                el("code", "pr-file-ref", `${it.file}:${it.line}`),
-              );
-              if (delta) {
-                const dEl = el("span", "pr-finding-delta " + delta[1], delta[0]);
-                if (it.delta === "moved" && it.movedFrom) dEl.title = `Moved from line ${it.movedFrom}`;
-                fHead.append(dEl);
-              }
-              item.append(fHead, el("p", "pr-plain-text", it.comment || ""));
-              const lineKey = `${ans.index}:${n}`;
-              const open = prOpenLines.has(lineKey);
-              const actions = el("div", "pr-finding-actions");
-              if (Array.isArray(it.lines) && it.lines.length) {
-                const toggle = button(open ? "Hide lines" : "Show lines", "pr-pill-btn", () => {
-                  if (prOpenLines.has(lineKey)) prOpenLines.delete(lineKey);
-                  else prOpenLines.add(lineKey);
-                  shown = "";
-                  showPrDetail(data);
-                });
-                actions.append(toggle);
-              }
-              if (may("send") && !busy && allowed.length) {
-                actions.append(button("Ask about it", "pr-pill-btn", () => {
-                  prFinding = [ans.index, n];
-                  prQuestion = `How would I fix finding ${n + 1} on line ${it.line}?`;
+          const card = el("div", "card rv-summary pr-stale-card");
+          const top = el("div", "rv-summary-head");
+          const verdict = el("div", "rv-verdict");
+          const badge = el("span", "rv-badge is-warn");
+          badge.append(icon("warning", "rv-badge-ico"));
+          verdict.append(badge, el("h3", "rv-verdict-title", "New commits pushed"));
+          top.append(verdict, reviewChip("Outdated", "is-warn"));
+          card.append(top);
+          card.append(el("p", "rv-summary-text", "Re-review to update findings for the latest commit."));
+          if (ans !== latestReview) {
+            const foot = el("div", "rv-actions");
+            const reBtn = button("", "rv-pill is-fix", () => startPrAction("review", ""));
+            reBtn.disabled = busy || !canSend || !allowed.length;
+            reBtn.append(icon("refresh", "rv-btn-ico"), el("span", "", "Re-review"));
+            foot.append(reBtn);
+            card.append(foot);
+          }
+          sec.append(card);
+          blocks.push(sec);
+          continue;
+        }
+        if (ans.cut || ans.skipped > 0) {
+          const notes = el("div", "pr-review-notes");
+          if (ans.cut) notes.append(el("p", "pr-warn-text", "Large diff cut short. This answer covers only the first part."));
+          if (ans.skipped > 0) notes.append(el("p", "meta", `Left out, outside the diff: ${ans.skipped}`));
+          sec.append(notes);
+        }
+        const by = String(ans.by || "codex").toLowerCase();
+        const byLabel = ans.by || providerShort(by);
+        const rawIssues = Array.isArray(ans.issues) ? ans.issues : [];
+        const fixed = Array.isArray(ans.fixed) ? ans.fixed : [];
+        const dismissedSet = new Set(Array.isArray(ans.dismissed) ? ans.dismissed : []);
+        const sentSet = new Set(Array.isArray(ans.sentFixes) ? ans.sentFixes : []);
+        const comments = [];
+        for (let n = 0; n < rawIssues.length; n += 1) {
+          if (dismissedSet.has(n)) continue;
+          const it = rawIssues[n];
+          comments.push({
+            id: n,
+            path: String(it.file || ""),
+            line: Number(it.line) || 0,
+            new_side: !it.deleted,
+            text: String(it.codeLine || ""),
+            note: String(it.comment || ""),
+            severity: it.severity || "risk",
+            title: String(it.title || ""),
+            suggestion: it.suggestion || null,
+            delta: it.delta || "plain",
+            movedFrom: it.movedFrom ?? null,
+          });
+        }
+        const files = effectiveReviewFiles({ files: ans.files, comments });
+        const verdictOverride = comments.length === 0 && fixed.length > 0
+          ? { icon: "okCircle", cls: "is-good", text: "All findings fixed" }
+          : null;
+        sec.append(reviewSummaryCard({
+          by,
+          byLabel,
+          isRunning: false,
+          isStopped: false,
+          isFailed: false,
+          isFound: true,
+          foundCount: comments.length === 0 && fixed.length === 0 ? 0 : Math.max(rawIssues.length, 1),
+          verdictOverride,
+          summaryText: ans.summary || "",
+          files,
+          comments,
+          onJumpFile: (path) => {
+            const fKey = `${ans.index}:${path}`;
+            prOpenFiles.set(fKey, true);
+            showPrDetail(data);
+            requestAnimationFrame(() => {
+              const target = [...content.querySelectorAll(".rv-file-card")].find((node) => node.dataset.rvFile === fKey);
+              target?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" });
+            });
+          },
+        }));
+        if (files.length > 0) {
+          const hasAnyPrimary = comments.some((c) => c.severity !== "note");
+          files.forEach((f, idx) => {
+            const fComments = comments.filter((c) => c.path === f.path);
+            if (f.lines.length === 0 && fComments.length === 0) return;
+            const fKey = `${ans.index}:${f.path}`;
+            const open = prOpenFiles.has(fKey)
+              ? prOpenFiles.get(fKey)
+              : reviewFileOpenDefault(f, fComments, idx === 0, hasAnyPrimary);
+            const notesOpen = Boolean(prOpenNotes.get(fKey));
+            sec.append(reviewFileCard(by, f, fComments, {
+              fileKey: fKey,
+              open,
+              notesOpen,
+              isSent: (c) => sentSet.has(c.id),
+              onToggleFile: (next) => {
+                prOpenFiles.set(fKey, next);
+                if (prData) showPrDetail(prData);
+              },
+              onToggleNotes: (next) => {
+                prOpenNotes.set(fKey, next);
+                if (prData) showPrDetail(prData);
+              },
+              renderFinding: (c) => reviewFindingCard(by, c, {
+                isSent: sentSet.has(c.id),
+                canFix: canAct,
+                fixDisabled: !data.canFix,
+                fixTitle: data.fixTip || "",
+                canAsk: canSend && !busy && allowed.length > 0,
+                canDismiss: canAct,
+                onFix: (btn) => runPrFindingAction(data, ans, c.id, "fix", btn),
+                onAsk: () => {
+                  prFinding = [ans.index, c.id];
+                  prQuestion = `How would I fix finding ${c.id + 1} on line ${c.line}?`;
                   shown = "";
                   showPrDetail(data);
                   const input = content.querySelector(".pr-ask-input");
                   if (input) input.focus();
-                }));
-              }
-              item.append(actions);
-              if (open && Array.isArray(it.lines) && it.lines.length) {
-                const code = el("div", "diff-view pr-snippet");
-                for (const [ln, txt] of it.lines) {
-                  const kind = String(txt || "").startsWith("+") ? "is-add" : String(txt || "").startsWith("-") ? "is-del" : "";
-                  code.append(el("div", "diff-line " + kind, `${ln} ${txt || ""}`));
-                }
-                item.append(code);
-              }
-              card.append(item);
-            }
-          }
-          if ((ans.repeat || !issues.length) && fixed.length) {
-            for (const f of fixed) card.append(prFixedRow(f));
-          }
+                },
+                onDismiss: (btn) => runPrFindingAction(data, ans, c.id, "dismiss", btn),
+              }),
+            }));
+          });
         }
-      } else {
-        card.append(el("p", "pr-plain-text", ans.text || ""));
+        if (fixed.length > 0) {
+          sec.append(reviewFixedCard(fixed, prOpenFixed.has(ans.index), (next) => {
+            if (next) prOpenFixed.add(ans.index);
+            else prOpenFixed.delete(ans.index);
+            if (prData) showPrDetail(prData);
+          }));
+        }
+        const postedHref = safeHref(ans.postedUrl);
+        if (postedHref || ans !== latestReview) {
+          const foot = el("div", "pr-review-foot");
+          if (postedHref) {
+            const link = el("a", "pr-pill-btn", "Posted on GitHub");
+            link.href = postedHref;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            foot.append(link);
+          } else if (!sess.posting && data.canPost && may("approve") && comments.length > 0) {
+            foot.append(button("Post to GitHub", "pr-pill-btn is-primary", () => openPrPreviewSheet(pull.number, ans.index)));
+          }
+          if (ans !== latestReview) {
+            const reBtn = button("Re-review", "pr-pill-btn", () => startPrAction("review", ""));
+            reBtn.disabled = busy || !canSend || !allowed.length;
+            foot.append(reBtn);
+          }
+          if (foot.children.length) sec.append(foot);
+        }
+        blocks.push(sec);
+        continue;
       }
+      const sec = el("section", "block");
+      const card = el("div", "group pr-answer-card");
+      const head = el("div", "pr-answer-head");
+      head.append(el("strong", "", prAnswerHeading(ans.action)), el("span", "meta", ans.by || ""));
+      card.append(head);
+      if (ans.stale) card.append(el("p", "pr-warn-text", "New commits since this answer."));
+      if (ans.cut) card.append(el("p", "pr-warn-text", "Large diff cut short. Covers only the first part."));
+      if (ans.skipped > 0) card.append(el("p", "meta", `Left out, outside diff: ${ans.skipped}`));
+      if (ans.question) card.append(el("p", "pr-question-text", ans.question));
+      card.append(el("p", "pr-plain-text", ans.text || ""));
       const foot = el("div", "pr-answer-foot");
       if (ans.action === "describe") {
         foot.append(button("Copy", "pr-pill-btn", () => {
@@ -9743,15 +9974,6 @@ function showPrDetail(data) {
         link.target = "_blank";
         link.rel = "noopener noreferrer";
         foot.append(link);
-      } else if (ans.action === "review") {
-        if (data.canPost && may("approve") && (ans.stale || issues.length)) {
-          const prevBtn = button("Preview post", "pr-pill-btn", () => openPrPreviewSheet(pull.number, ans.index));
-          prevBtn.disabled = Boolean(sess.posting || ans.stale || !issues.length);
-          foot.append(prevBtn);
-        }
-        const reBtn = button("Re-review", "pr-pill-btn is-primary", () => startPrAction("review", ""));
-        reBtn.disabled = busy || !may("send") || !allowed.length;
-        foot.append(reBtn);
       } else if (!sess.posting && data.canPost && may("approve")) {
         foot.append(button("Preview post", "pr-pill-btn is-primary", () => openPrPreviewSheet(pull.number, ans.index)));
       }
@@ -10144,13 +10366,16 @@ function signedOut(reason) {
   syncReadonly(null);
   syncChangesBar(null);
   syncFileBar(null);
+  syncPrBar(null);
   changesOpenLogs.clear();
   changesCheckLogs.clear();
   filesData = null;
   fileData = null;
   pullsData = null;
   prData = null;
-  prOpenLines.clear();
+  prOpenFiles.clear();
+  prOpenNotes.clear();
+  prOpenFixed.clear();
   prLastActive = false;
   filesSearchEl = null;
   filesResultsEl = null;
@@ -10255,7 +10480,9 @@ function route() {
     prQuestion = "";
     prFinding = null;
     prProviderChoice = null;
-    prOpenLines.clear();
+    prOpenFiles.clear();
+    prOpenNotes.clear();
+    prOpenFixed.clear();
     prLastActive = false;
   }
   if (view.name === "changes" && changesThread !== current) {
@@ -10319,6 +10546,7 @@ function route() {
   content.classList.toggle("barred", view.name === "changes" || view.name === "file" || view.name === "run");
   if (view.name !== "changes") syncChangesBar(null);
   if (view.name !== "file") syncFileBar(null);
+  if (view.name !== "pr") syncPrBar(null);
   applyNavAnimation(termView ? "" : navDir);
   navDir = "";
 
