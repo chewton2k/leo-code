@@ -3214,6 +3214,21 @@ impl Core {
         self.wake(thread);
     }
 
+    pub(crate) fn allow_here(&self, thread: &str, item: &str) -> bool {
+        let command = self.lock().thread(thread).filter(|t| t.can_remember_command())
+            .and_then(|t| t.context.pending_commands.get(item)).cloned();
+        let Some(command) = command else { return false };
+        if !self.answer_approval(thread, item, true, None) {
+            return false;
+        }
+        self.edit(thread, |t| {
+            if t.can_remember_command() {
+                t.context.allowed_commands.insert(command);
+            }
+        });
+        true
+    }
+
     pub fn answer(self: &Arc<Self>, thread: &str, item: &str, allow: bool) {
         let (core, thread, item) = (self.clone(), thread.to_string(), item.to_string());
         std::thread::spawn(move || core.answer_approval(&thread, &item, allow, None));
@@ -3236,6 +3251,7 @@ impl Core {
                 return;
             }
             let (provider, turn) = (t.provider, t.turn);
+            t.context.pending_commands.remove(item);
             if let Some(i) = t.item_mut(item) {
                 // A question is answered or skipped, never allowed.
                 let questions = i.questions();
@@ -4261,6 +4277,7 @@ fn exited_unreaped(pid: u32) -> Option<bool> {
 /// Mark every item finished and expire approvals nobody answered, so a stale card can never
 /// send its request id to a later turn or a restarted provider.
 fn finish_thread(t: &mut Thread) {
+    t.context.pending_commands.clear();
     t.overload = Default::default();
     t.last_active = unix_now();
     t.touched = Some(Instant::now());

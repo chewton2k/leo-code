@@ -296,6 +296,12 @@ pub(super) fn fold_data(text: &str, pastes: &mut HashMap<String, String>) -> Str
 
 type Answer = (Vec<String>, String);
 
+pub(super) fn pending_approval(t: &Thread) -> Option<&Item> {
+    (t.status == Status::WaitingApproval)
+        .then(|| t.items.iter().find(|i| i.text != QUESTION && matches!(i.kind, Kind::Approval { answer: None, .. })))
+        .flatten()
+}
+
 pub(super) fn pending_question(t: &Thread) -> Option<(&Item, Vec<Question>)> {
     let open = t.items.iter().rev().filter(|i| matches!(i.kind, Kind::Approval { answer: None, .. }));
     open.filter_map(|i| i.questions().filter(|asked| !asked.is_empty()).map(|asked| (i, asked))).next()
@@ -394,10 +400,76 @@ pub(super) fn decode_preview(path: &Path, max: u32) -> Option<egui::ColorImage> 
 
 #[derive(Clone)]
 struct Hit {
+    group: Option<&'static str>,
+    glyph: &'static str,
     name: String,
     hint: String,
     tag: &'static str,
     insert: String,
+}
+
+fn slash_group(name: &str, source: &str) -> (&'static str, u8) {
+    match name {
+        "clear" | "compact" | "leo:btw" => ("Conversation", 0),
+        _ if matches!(source, "built-in" | "leo") => ("Work", 1),
+        _ => ("Your skills", 2),
+    }
+}
+
+fn slash_icon(name: &str) -> &'static str {
+    match name {
+        "clear" => icon::TRASH,
+        "compact" => icon::ARCHIVE,
+        "leo:btw" => icon::CHAT_CIRCLE,
+        "leo:review" => icon::EYE,
+        "leo:until" => icon::CLOCK,
+        "leo:goal" => icon::CHART_BAR,
+        n if n.starts_with("leo:pr-") => icon::GIT_PULL_REQUEST,
+        _ => icon::LIGHTNING,
+    }
+}
+
+fn slash_source(provider: Provider, source: &str) -> &'static str {
+    match (provider, source) {
+        (_, "built-in" | "leo") => "",
+        (Provider::Claude, "user") => "Claude",
+        (Provider::Codex, "codex") => "Codex",
+        (Provider::Agy, "agy") => "Agy",
+        (_, "project") => "Project",
+        (_, "plugin") => "Plugin",
+        _ => "",
+    }
+}
+
+pub(super) fn attachment_chip(ui: &mut Ui, glyph: &str, label: &str, tint: Color32, remove_label: &str) -> (egui::Response, bool) {
+    let max_label = (ui.available_width() - 56.0).clamp(40.0, 220.0);
+    let mut remove_clicked = false;
+    let shown = Frame::new()
+        .fill(p().tint)
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(ico(glyph).size(12.5).color(tint));
+                let shown = ui.scope(|ui| {
+                    ui.set_max_width(max_label);
+                    ui.add(egui::Label::new(RichText::new(label).font(medium(12.0)).color(if tint == p().link { p().link } else { p().muted })).truncate().selectable(false).sense(Sense::click()))
+                }).inner;
+                let (close_rect, close) = ui.allocate_exact_size(egui::Vec2::splat(16.0), Sense::click());
+                if close.hovered() || close.has_focus() {
+                    ui.painter().rect_filled(close_rect, 4, p().soft());
+                }
+                if close.has_focus() {
+                    ui.painter().rect_stroke(close_rect, 4, Stroke::new(1.5, p().text), egui::StrokeKind::Inside);
+                }
+                ui.painter().text(close_rect.center(), egui::Align2::CENTER_CENTER, icon::X, icon_font(11.0), p().muted);
+                close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, remove_label));
+                remove_clicked = close.on_hover_text(remove_label).clicked();
+                shown
+            }).inner
+        }).inner;
+    (shown, remove_clicked)
 }
 
 struct Menu {
@@ -565,12 +637,28 @@ fn ime_composing(ui: &Ui) -> bool {
     ime_composing_for(ui, egui::Id::new("composer-ime"))
 }
 
-fn skill_rows(list: &[skills::Skill], q: &str) -> Vec<Hit> {
-    let mut v: Vec<(u8, &skills::Skill)> = list.iter().filter_map(|s| Some((skills::rank(&s.name, q)?, s))).collect();
-    v.sort_by_key(|(r, s)| (*r, s.name.len()));
+fn skill_rows(list: &[skills::Skill], q: &str, provider: Provider) -> Vec<Hit> {
+    let mut v: Vec<(u8, u8, &skills::Skill)> = list
+        .iter()
+        .filter_map(|s| Some((slash_group(&s.name, s.source).1, skills::rank(&s.name, q)?, s)))
+        .collect();
+    if q.is_empty() {
+        v.sort_by_key(|(g, _, s)| (*g, s.name.as_str()));
+        v.truncate(10);
+    } else {
+        v.sort_by_key(|(_, r, s)| (*r, s.name.len()));
+        v.truncate(MENU_ROWS);
+        v.sort_by_key(|(g, r, s)| (*g, *r, s.name.len()));
+    }
     v.into_iter()
-        .take(MENU_ROWS)
-        .map(|(_, s)| Hit { name: format!("/{}", s.name), hint: s.description.clone(), tag: s.source, insert: format!("/{} ", s.name) })
+        .map(|(_, _, s)| Hit {
+            group: Some(slash_group(&s.name, s.source).0),
+            glyph: slash_icon(&s.name),
+            name: format!("/{}", s.name),
+            hint: s.description.clone(),
+            tag: slash_source(provider, s.source),
+            insert: format!("/{} ", s.name),
+        })
         .collect()
 }
 
@@ -595,7 +683,7 @@ fn file_rows(list: &[String], q: &str) -> Vec<Hit> {
     matching_files(list, q, MENU_ROWS)
         .map(|f| {
             let (dir, name) = f.rsplit_once('/').unwrap_or(("", f));
-            Hit { name: name.into(), hint: dir.into(), tag: "", insert: file_reference(f) }
+            Hit { group: None, glyph: icon::FILE, name: name.into(), hint: dir.into(), tag: "", insert: file_reference(f) }
         })
         .collect()
 }
@@ -681,7 +769,14 @@ impl App {
                         .map(|(_, _, found)| {
                             found
                                 .into_iter()
-                                .map(|s| Hit { name: format!("/{}", s.name), hint: s.description.clone(), tag: s.source, insert: format!("/{} ", s.name) })
+                                .map(|s| Hit {
+                                    group: Some(slash_group(&s.name, s.source).0),
+                                    glyph: slash_icon(&s.name),
+                                    name: format!("/{}", s.name),
+                                    hint: s.description.clone(),
+                                    tag: slash_source(provider, s.source),
+                                    insert: format!("/{} ", s.name),
+                                })
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -703,7 +798,7 @@ impl App {
         let rows = if trigger == '/' {
             let ctx = ui.ctx().clone();
             let list = skills::cached(self.core.clone(), root, provider, move || ctx.request_repaint());
-            skill_rows(&list, &q)
+            skill_rows(&list, &q, provider)
         } else {
             let dir = root.to_owned();
             let ctx = ui.ctx().clone();
@@ -847,29 +942,129 @@ impl App {
     pub(super) fn draft_images_for(&mut self, ui: &mut Ui, owner: &str, edit_id: egui::Id) {
         let paths = images().get(owner).cloned().unwrap_or_default();
         if !paths.is_empty() {
-            egui::ScrollArea::horizontal().id_salt(("draft-images", edit_id)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for path in paths {
-                        if self.image_tile(ui, &path, true) {
-                            if let Some(draft) = images().get_mut(owner) {
-                                draft.retain(|p| p != &path);
-                            }
-                            self.image_previews.remove(&path);
-                            if edit_id == draft_id().with(owner) && owner.starts_with("side:") {
-                                self.side_focus_composer = true;
-                            } else {
-                                self.focus_composer = true;
-                            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                for path in paths {
+                    if self.image_chip(ui, &path) {
+                        if let Some(draft) = images().get_mut(owner) {
+                            draft.retain(|p| p != &path);
+                        }
+                        self.image_previews.remove(&path);
+                        if edit_id == draft_id().with(owner) && owner.starts_with("side:") {
+                            self.side_focus_composer = true;
+                        } else {
+                            self.focus_composer = true;
                         }
                     }
-                });
+                }
             });
         }
     }
 
-    fn draft_images(&mut self, ui: &mut Ui) {
-        let Some(owner) = self.draft_key().map(str::to_owned) else { return };
-        self.draft_images_for(ui, &owner, draft_id().with(&owner));
+    fn draft_attachments(&mut self, ui: &mut Ui, owner: &str, edit_id: egui::Id) {
+        let paths = images().get(owner).cloned().unwrap_or_default();
+        let active_pastes: Vec<String> = chip_ranges(&self.draft, &self.pastes)
+            .into_iter()
+            .map(|(_, _, _, _, key)| key)
+            .collect();
+        let has_picked = self.picked().is_some();
+        if paths.is_empty() && active_pastes.is_empty() && !has_picked {
+            return;
+        }
+        let mut remove_image: Option<PathBuf> = None;
+        let mut remove_paste: Option<String> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            for path in &paths {
+                if self.image_chip(ui, path) {
+                    remove_image = Some(path.clone());
+                }
+            }
+            let mut seen = HashSet::new();
+            for key in &active_pastes {
+                if !seen.insert(key.as_str()) {
+                    continue;
+                }
+                let (glyph, label, tint) = if let Some(rest) = key.strip_prefix(icon::QUOTES) {
+                    let preview = rest.trim();
+                    let label = if preview.is_empty() { "Cited reply".to_string() } else { preview.to_string() };
+                    (icon::CHAT_CIRCLE, label, p().link)
+                } else {
+                    let stripped = key.trim_start_matches('[').trim_end_matches(']');
+                    let label = stripped.strip_prefix("Pasted ").map_or_else(|| stripped.to_string(), |rest| format!("Pasted, {rest}"));
+                    (icon::COPY, label, p().muted)
+                };
+                let (_, removed) = attachment_chip(ui, glyph, &label, tint, &format!("Remove {label}"));
+                if removed {
+                    remove_paste = Some(key.clone());
+                }
+            }
+            if has_picked {
+                self.picked_row(ui);
+            }
+        });
+        if let Some(path) = remove_image {
+            if let Some(draft) = images().get_mut(owner) {
+                draft.retain(|p| p != &path);
+            }
+            self.image_previews.remove(&path);
+            self.focus_composer = true;
+        }
+        if let Some(key) = remove_paste {
+            remove_cite(&mut self.draft, &mut self.pastes, &key);
+            cursor_to_end(ui.ctx(), edit_id, &self.draft);
+            self.focus_composer = true;
+        }
+    }
+
+    fn image_chip(&mut self, ui: &mut Ui, path: &Path) -> bool {
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+        let preview = self.image_previews.entry(path.to_owned()).or_insert_with(|| {
+            let path = path.to_owned();
+            ImagePreview::Loading(spawn_job(ui.ctx(), move || decode_preview(&path, 640)))
+        });
+        if let ImagePreview::Loading(job) = preview {
+            let loaded = job.lock().unwrap().take();
+            if let Some(image) = loaded {
+                *preview = ImagePreview::Ready(image.map(|image| ui.ctx().load_texture(&name, image, egui::TextureOptions::LINEAR)));
+            }
+        }
+        let texture = match preview {
+            ImagePreview::Ready(Some(texture)) => Some(egui::load::SizedTexture::from_handle(texture)),
+            _ => None,
+        };
+        let (chip, removed) = attachment_chip(ui, icon::FILE, &name, p().muted, &format!("Remove {name}"));
+        let id = chip.id.with(("image-preview", path));
+        if chip.on_hover_text(&name).clicked() {
+            ui.data_mut(|d| d.insert_temp(id, true));
+        }
+        if ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
+            let modal = egui::Modal::new(id).show(ui.ctx(), |ui| {
+                if let Some(source) = texture {
+                    let max = ui.ctx().content_rect().size() * 0.8;
+                    ui.add(egui::Image::from_texture(source).max_size(max));
+                } else if matches!(preview, ImagePreview::Loading(_)) {
+                    blot(ui, 18.0, p().agent);
+                } else {
+                    ui.label("Preview unavailable");
+                }
+                ui.horizontal(|ui| {
+                    ui.label(&name);
+                    if cfg!(target_os = "macos") && ui.button("Open in Preview").clicked() {
+                        let path = path.to_owned();
+                        std::thread::spawn(move || { let _ = std::process::Command::new("open").args(["-a", "Preview"]).arg(path).status(); });
+                    }
+                    if ui.button("Close").clicked() {
+                        ui.close();
+                    }
+                });
+            });
+            if modal.should_close() {
+                ui.data_mut(|d| d.remove::<bool>(id));
+            }
+        }
+        linger(ui.ctx(), id);
+        removed
     }
 
     pub(super) fn image_tile(&mut self, ui: &mut Ui, path: &Path, removable: bool) -> bool {
@@ -946,37 +1141,111 @@ impl App {
     /// Draws the popup above the composer; returns the row clicked.
     fn menu_popup(&self, ctx: &egui::Context, m: &Menu, above: egui::Rect) -> Option<usize> {
         let mut picked = None;
-        // Height from the row count: a bottom pivot uses last frame's size and leaves a gap when the rows shrink.
-        let height = m.rows.len() as f32 * 34.0 + 10.0;
+        let groups = {
+            let mut count = 0usize;
+            let mut last = None;
+            for h in &m.rows {
+                if let Some(g) = h.group && last != Some(g) {
+                    count += 1;
+                    last = Some(g);
+                }
+            }
+            count
+        };
+        let footer = 33.0;
+        let height = m.rows.len() as f32 * 34.0 + groups as f32 * 22.0 + footer + 10.0;
+        let pos = egui::pos2(above.left(), (above.top() - 8.0 - height).max(8.0));
         egui::Area::new(egui::Id::new("composer-menu"))
             .order(egui::Order::Foreground)
-            .fixed_pos(above.left_top() - egui::vec2(0.0, 8.0 + height))
+            .fixed_pos(pos)
             .show(ctx, |ui| {
-                Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).shadow(pop()).corner_radius(10).inner_margin(4).show(ui, |ui| {
-                    ui.set_width(above.width() - 8.0);
+                Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).shadow(pop()).corner_radius(10).inner_margin(6).show(ui, |ui| {
+                    ui.set_width((above.width() - 12.0).max(200.0));
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut heading = None;
                     for (i, h) in m.rows.iter().enumerate() {
+                        if let Some(g) = h.group && heading != Some(g) {
+                            heading = Some(g);
+                            Frame::new().inner_margin(Margin { left: 8, top: 6, bottom: 2, right: 8 }).show(ui, |ui| {
+                                ui.label(RichText::new(g).font(medium(11.0)).color(p().faint));
+                            });
+                        }
                         let resp = row_of(ui, 34.0, &h.name, i == m.sel, 0.0, |ui| {
+                            ui.label(ico(h.glyph).size(14.0).color(p().muted));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if !h.tag.is_empty() {
                                     ui.add(egui::Label::new(RichText::new(h.tag).size(12.0).color(p().faint)));
                                 }
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    ui.add(egui::Label::new(RichText::new(&h.name).color(p().text)).truncate());
+                                    let name_text = if h.group.is_some() {
+                                        RichText::new(&h.name).font(mono(12.5)).color(p().text)
+                                    } else {
+                                        RichText::new(&h.name).color(p().text)
+                                    };
+                                    ui.add(egui::Label::new(name_text).truncate());
                                     ui.add(egui::Label::new(RichText::new(&h.hint).size(12.0).color(p().muted)).truncate());
                                 });
                             });
                         });
-                        // Picked on press: the press already moves focus off the draft.
                         if resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
                             picked = Some(i);
                         }
                     }
+                    ui.add_space(4.0);
+                    let r = ui.cursor();
+                    ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        keycap(ui, "↑↓");
+                        ui.label(RichText::new("move").size(11.5).color(p().faint));
+                        if m.is_trigger {
+                            keycap(ui, "↵");
+                            ui.label(RichText::new("choose").size(11.5).color(p().faint));
+                        }
+                        keycap(ui, "tab");
+                        ui.label(RichText::new("fill").size(11.5).color(p().faint));
+                        if ui.available_width() > 84.0 {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new("type to filter").size(11.5).color(p().faint));
+                            });
+                        }
+                    });
                 });
             });
         picked
     }
 
+
+    pub(super) fn approval_shortcut(&self, ui: &Ui) -> bool {
+        let ctx = ui.ctx();
+        let Some((key, modifiers)) = ui.input(|i| i.events.iter().find_map(|event| match event {
+            egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. }
+                if modifiers.matches_exact(egui::Modifiers::COMMAND) => Some((Key::Enter, *modifiers)),
+            e if first_escape(e) => Some((Key::Escape, egui::Modifiers::NONE)),
+            _ => None,
+        })) else { return false };
+        let Some(thread) = self.thread.as_deref() else { return false };
+        let edit = draft_id().with(thread);
+        if !self.draft.is_empty() || has_images(self.draft_key()) || PASTING.load(Relaxed) > 0
+            || self.page_open() || self.remote_open() || self.show_settings || self.issues.is_some() || self.import.is_some()
+            || self.usage_window.is_some() || self.find.is_some() || self.selection_bar.is_some() || self.review.confirm.is_some()
+            || self.terminal_focused() || self.opening.is_some() || self.editor.expanded && self.show_changes
+            || self.escape_text_edit.is_some_and(|id| id != edit) || ctx.memory(|m| m.focused().is_some_and(|id| id != edit))
+            || egui::Popup::is_any_open(ctx) || menu_open(ctx) || self.sidebar_wants_escape(ctx)
+            || ctx.memory(|m| m.top_modal_layer().is_some()) || self.show_changes && ctx.viewport_rect().width() < changes::OVERLAY_BELOW
+            || ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new("lineage-open-id")).and_then(|id| d.get_temp::<bool>(id)).unwrap_or(false))
+            || ui.input(|i| !i.raw.dropped_files.is_empty() || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::Text(_))))
+        {
+            return false;
+        }
+        let Some((frame, id, whole)) = ui.data(|d| d.get_temp::<(u64, String, bool)>(edit.with("approval"))) else { return false };
+        if frame + 1 != ctx.cumulative_frame_nr() || key == Key::Enter && !whole || !ui.input_mut(|i| i.consume_key(modifiers, key)) {
+            return false;
+        }
+        self.core.answer(thread, &id, key == Key::Enter);
+        true
+    }
 
     pub(super) fn composer(&mut self, ui: &mut Ui, t: Option<&Thread>, stop_shortcut: bool) {
         let busy = t.is_some_and(|t| t.busy());
@@ -997,6 +1266,12 @@ impl App {
         if let Some(t) = t {
             self.continue_chip(ui, t);
             self.plan_row(ui, t);
+            if let Some(item) = pending_approval(t) {
+                let whole = self.approval(ui, t, item, None);
+                let frame = ui.ctx().cumulative_frame_nr();
+                ui.data_mut(|d| d.insert_temp(draft_id().with(&t.id).with("approval"), (frame, item.id.clone(), whole)));
+                ui.add_space(4.0);
+            }
         }
         let mut edit_id = draft_id();
         if let Some(owner) = self.draft_key() {
@@ -1071,8 +1346,11 @@ impl App {
                 if let Some(t) = t.filter(|_| ui.memory(|m| m.has_focus(edit_id))) {
                     self.prompt_history(ui, t, edit_id);
                 }
-                self.draft_images(ui);
-                self.picked_row(ui);
+                if let Some(owner) = self.draft_key().map(str::to_owned) {
+                    self.draft_attachments(ui, &owner, edit_id);
+                } else {
+                    self.picked_row(ui);
+                }
                 let skills = self.draft.contains('/').then(|| {
                     let ctx = ui.ctx().clone();
                     skills::known(&root, provider, move || ctx.request_repaint())
@@ -1105,7 +1383,7 @@ impl App {
                     .desired_rows(2)
                     .frame(egui::Frame::NONE)
                     .desired_width(f32::INFINITY);
-                let single_row_width = if busy { 710.0 } else if t.is_none() { 660.0 } else { 560.0 };
+                let single_row_width = if busy { 560.0 } else if t.is_none() { 540.0 } else { 440.0 };
                 let stacked = ui.available_width() < single_row_width;
                 let footer_height = if stacked { 64.0 + ui.spacing().item_spacing.y } else { 32.0 };
                 let pair_height = if t.is_none() && self.second.is_some() { 64.0 } else { 0.0 };
@@ -1140,21 +1418,37 @@ impl App {
                 if t.is_none() {
                     self.second_row(ui);
                 }
+                let active_controls = focused || !self.draft.is_empty() || has_images(self.draft_key())
+                    || ui.rect_contains_pointer(ui.max_rect()) || egui::Popup::is_any_open(ui.ctx());
+                let tools_fade = if ui.style().animation_time == 0.0 {
+                    if active_controls { 1.0 } else { 0.72 }
+                } else {
+                    egui::lerp(0.72..=1.0, ui.ctx().animate_bool_responsive(edit_id.with("controls-fade"), active_controls))
+                };
                 if stacked {
-                    ui.horizontal_wrapped(|ui| self.footer_controls(ui, t));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.multiply_opacity(tools_fade);
+                        self.footer_controls(ui, t);
+                    });
                 }
                 ui.horizontal(|ui| {
                     ui.set_min_height(32.0);
                     ui.spacing_mut().button_padding.x = 5.0;
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    self.draft_tools(ui, t, edit_id, &mut preview);
+                    ui.scope(|ui| {
+                        ui.multiply_opacity(tools_fade);
+                        self.draft_tools(ui, t, edit_id, &mut preview);
+                    });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let width_id = edit_id.with("controls-width");
                         let known = ui.data(|d| d.get_temp::<f32>(width_id));
                         let reserved = if stacked { 0.0 } else { known.map_or(f32::INFINITY, |width| width + 16.0) };
-                        self.footer_actions(ui, t, stop_shortcut, reserved);
+                        self.footer_actions(ui, t, stop_shortcut && t.is_none_or(|t| t.status != Status::WaitingApproval), reserved);
                         if !stacked {
-                            let used = ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.footer_controls(ui, t)).response.rect.width();
+                            let used = ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.multiply_opacity(tools_fade);
+                                self.footer_controls(ui, t);
+                            }).response.rect.width();
                             if known != Some(used) {
                                 ui.data_mut(|d| d.insert_temp(width_id, used));
                                 ui.ctx().request_repaint();
@@ -1374,6 +1668,9 @@ impl App {
             self.focus_composer = true;
             ui.ctx().request_repaint();
         }
+        if t.is_none() {
+            self.issues_button(ui);
+        }
         let (tip, glyph) = if *preview { ("Back to editing", icon::PENCIL_SIMPLE) } else { ("Preview Markdown", icon::EYE) };
         let toggle = ui.add_enabled_ui(!self.draft.is_empty(), |ui| toggle_button(ui, glyph, tip, "", *preview))
             .inner.on_disabled_hover_text("Write something to preview");
@@ -1381,9 +1678,8 @@ impl App {
             *preview = !*preview;
             self.focus_composer = !*preview;
         }
-        if t.is_none() {
-            self.issues_button(ui);
-        }
+        let (sep, _) = ui.allocate_exact_size(egui::vec2(5.0, 18.0), Sense::hover());
+        ui.painter().vline(sep.center().x, sep.top()..=sep.bottom(), Stroke::new(1.0, p().line));
     }
 
     fn footer_controls(&mut self, ui: &mut Ui, t: Option<&Thread>) {
@@ -1397,18 +1693,36 @@ impl App {
                 ui.add(egui::Label::new(tag(&branch)).truncate());
             }
         } else {
-            let both = self.second.is_some();
-            let mut worktree = self.worktree || both;
-            ui.add_enabled_ui(!both, |ui| {
-                segmented(
-                    ui, &mut worktree, &[(false, "Local"), (true, "Worktree")],
-                    Some("Run this thread in its own git worktree and branch, so sessions don't collide"),
-                );
-            });
-            if !both {
-                self.worktree = worktree;
-            }
             self.model_picker(ui);
+            let both = self.second.is_some();
+            let worktree = self.worktree || both;
+            let (mode_icon, mode_label) = if worktree { (icon::GIT_BRANCH, "Worktree") } else { (icon::FOLDER, "Local") };
+            let mode_resp = ui.add_enabled(
+                !both,
+                egui::Button::new((
+                    ico(mode_icon).size(14.0).color(p().muted),
+                    RichText::new(mode_label).color(p().muted),
+                    ico(icon::CARET_DOWN).size(12.0).color(p().muted),
+                ))
+                .frame_when_inactive(false)
+                .corner_radius(8),
+            );
+            mode_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !both, format!("Workspace: {mode_label}")));
+            let mode_tip = "Choose whether this thread runs in the project folder or its own git worktree";
+            mode_resp.clone().on_hover_text(mode_tip).on_disabled_hover_text("Try two always runs each model in its own worktree");
+            egui::Popup::menu(&mode_resp)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    menu_rows(ui);
+                    if ui.selectable_label(!self.worktree, (ico(icon::FOLDER).size(14.0).color(p().muted), "Local")).on_hover_text("Run directly in the project folder").clicked() {
+                        self.worktree = false;
+                        ui.close();
+                    }
+                    if ui.selectable_label(self.worktree, (ico(icon::GIT_BRANCH).size(14.0).color(p().muted), "Worktree")).on_hover_text("Run in its own git worktree and branch").clicked() {
+                        self.worktree = true;
+                        ui.close();
+                    }
+                });
             if let Some(branch) = self.picked_branch() {
                 if worktree {
                     self.pill(ui, "issue-branch", icon::GIT_BRANCH, &branch, "This thread works on this branch, in its own worktree");
@@ -1416,7 +1730,7 @@ impl App {
                 return;
             }
             let tip = "Give this task to two models, each in its own worktree, and keep the better answer";
-            let toggle = ui.selectable_label(both, "Try two").on_hover_text(tip);
+            let toggle = toggle_button(ui, icon::COLUMNS, "Try two", "", both).on_hover_text(tip);
             self.hot.insert("try-two", toggle.rect);
             if toggle.clicked() {
                 self.second = (!both).then(|| self.default_second());
@@ -2272,5 +2586,124 @@ mod tests {
         d.key(Key::Backspace);
         assert_eq!(d.app.draft, "ask");
         assert!(d.app.pastes.is_empty());
+    }
+
+    #[test]
+    fn docked_approval_shortcuts_fire_only_when_empty_and_uncovered() {
+        let mut d = Draft::new(&["zzprobe-alpha"]);
+        let id = d.threads[0].clone();
+        let core = d.app.core.clone();
+        let _provider = crate::claude::tests::asking_proc(&core, &id, &["r1", "r2"]);
+        let req1 = Item::new(Kind::Approval { request: "r1".into(), answer: None }, "Run a command");
+        let req1_id = req1.id.clone();
+        core.edit(&id, |t| {
+            t.status = Status::WaitingApproval;
+            t.items.push(req1);
+        });
+        let tap = |d: &mut Draft, key: Key, modifiers: egui::Modifiers| {
+            d.press(key, modifiers);
+            d.frame(vec![egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }]);
+        };
+        d.frame(vec![]);
+        d.app.draft = "not empty".into();
+        tap(&mut d, Key::Escape, egui::Modifiers::NONE);
+        assert!(matches!(core.lock().thread(&id).unwrap().items.iter().find(|i| i.id == req1_id).unwrap().kind, Kind::Approval { answer: None, .. }));
+        tap(&mut d, Key::Enter, egui::Modifiers::COMMAND);
+        assert!(matches!(core.lock().thread(&id).unwrap().items.iter().find(|i| i.id == req1_id).unwrap().kind, Kind::Approval { answer: None, .. }));
+        assert!(core.lock().thread(&id).unwrap().items.iter().any(|i| i.kind == Kind::User && i.text == "not empty"));
+
+        let wait_answered = |core: &Core, id: &str, item_id: &str, expected: bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if core.lock().thread(id).unwrap().items.iter().find(|i| i.id == item_id).is_some_and(|i| matches!(i.kind, Kind::Approval { answer: Some(a), .. } if a == expected)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("approval {item_id} was not answered {expected}");
+        };
+        d.app.draft.clear();
+        mark_menu_open(&d.ctx);
+        tap(&mut d, Key::Escape, egui::Modifiers::NONE);
+        assert!(matches!(core.lock().thread(&id).unwrap().items.iter().find(|i| i.id == req1_id).unwrap().kind, Kind::Approval { answer: None, .. }));
+        d.frame(vec![]);
+        tap(&mut d, Key::Enter, egui::Modifiers::COMMAND);
+        wait_answered(&core, &id, &req1_id, true);
+
+        let req2 = Item::new(Kind::Approval { request: "r2".into(), answer: None }, "Run a command");
+        let req2_id = req2.id.clone();
+        core.edit(&id, |t| {
+            t.status = Status::WaitingApproval;
+            t.items.push(req2);
+        });
+        d.frame(vec![]);
+        tap(&mut d, Key::Escape, egui::Modifiers::NONE);
+        wait_answered(&core, &id, &req2_id, false);
+
+        let mut long = Item::new(Kind::Approval { request: "r3".into(), answer: None }, "Run a command");
+        long.detail = "echo step\n".repeat(40) + "rm -rf build";
+        let long_id = long.id.clone();
+        core.edit(&id, |t| {
+            t.status = Status::WaitingApproval;
+            t.items.push(long);
+        });
+        d.frame(vec![]);
+        d.frame(vec![]);
+        tap(&mut d, Key::Enter, egui::Modifiers::COMMAND);
+        assert!(matches!(core.lock().thread(&id).unwrap().items.iter().find(|i| i.id == long_id).unwrap().kind, Kind::Approval { answer: None, .. }));
+    }
+
+    #[test]
+    fn slash_menu_groups_commands_and_filters_skills() {
+        let list = vec![
+            skills::Skill { name: "tdd".into(), description: "Test-driven development".into(), source: "user" },
+            skills::Skill { name: "compact".into(), description: "Summarize".into(), source: "built-in" },
+            skills::Skill { name: "clear".into(), description: "Start over".into(), source: "built-in" },
+            skills::Skill { name: "leo:btw".into(), description: "Side question".into(), source: "leo" },
+            skills::Skill { name: "leo:review".into(), description: "Review".into(), source: "leo" },
+            skills::Skill { name: "leo:goal".into(), description: "Goal".into(), source: "leo" },
+        ];
+        let all = skill_rows(&list, "", Provider::Claude);
+        let groups: Vec<_> = all.iter().map(|h| (h.group, h.name.as_str())).collect();
+        assert_eq!(groups, [
+            (Some("Conversation"), "/clear"),
+            (Some("Conversation"), "/compact"),
+            (Some("Conversation"), "/leo:btw"),
+            (Some("Work"), "/leo:goal"),
+            (Some("Work"), "/leo:review"),
+            (Some("Your skills"), "/tdd"),
+        ]);
+        let filtered = skill_rows(&list, "tdd", Provider::Claude);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "/tdd");
+        assert_eq!(filtered[0].tag, "Claude");
+        assert_eq!(filtered[0].glyph, icon::LIGHTNING);
+    }
+
+    #[test]
+    fn attachment_chip_deletes_on_close_click() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut removed = false;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0));
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let (_, r) = attachment_chip(ui, icon::FILE, "upload.rs", p().muted, "Remove upload.rs");
+            removed = r;
+        });
+        assert!(!removed);
+        let x_pos = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == icon::X => Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
+            _ => None,
+        }).expect("close icon drawn");
+        let click = |pressed| egui::Event::PointerButton { pos: x_pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: vec![egui::Event::PointerMoved(x_pos), click(true)], ..Default::default() }, |ui| {
+            let (_, r) = attachment_chip(ui, icon::FILE, "upload.rs", p().muted, "Remove upload.rs");
+            removed = r;
+        });
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: vec![click(false)], ..Default::default() }, |ui| {
+            let (_, r) = attachment_chip(ui, icon::FILE, "upload.rs", p().muted, "Remove upload.rs");
+            removed = r;
+        });
+        assert!(removed);
     }
 }

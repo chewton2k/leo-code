@@ -792,6 +792,17 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 let autonomous = core.lock().auto_approves(id);
                 let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
                 let verdict = verdict.max(crate::gate::publish_guard(&who, &name, input["command"].as_str().unwrap_or_default())).max(crate::gate::fix_guard(&who, &name, &input, &cwd));
+                let shell = input["command"].as_str().filter(|cmd| name == "Bash" && !cmd.trim().is_empty() && matches!(verdict, crate::gate::Verdict::Ask(_)))
+                    .map(|cmd| crate::state::ShellCommand {
+                        provider: Provider::Claude, command: cmd.into(), cwd, outside_sandbox: input["dangerouslyDisableSandbox"] == true,
+                    });
+                if let Some(cmd) = &shell
+                    && core.lock().thread(id).is_some_and(|t| t.active_turn(turn) && t.status != Status::Stopping && t.command_allowed(cmd))
+                {
+                    core.log_event("approval", id, json!({"how": "auto", "rule": "allowed here"}));
+                    let _ = proc.write(&permission_response(&request, true, Some(&input)));
+                    continue;
+                }
                 let why = match verdict {
                     crate::gate::Verdict::Allow => {
                         core.log_event("approval", id, json!({"how": "auto", "rule": name}));
@@ -813,6 +824,9 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     }
                     proc.turn.lock().unwrap().inputs.insert(request.clone(), input.clone());
                     let mut i = Item::new(Kind::Approval { request, answer: None }, approval_title(&name));
+                    if let Some(cmd) = shell.filter(|_| t.can_remember_command()) {
+                        t.context.pending_commands.insert(i.id.clone(), cmd);
+                    }
                     i.detail = if name == "Bash" {
                         let raw = input["command"].as_str().unwrap_or_default();
                         let command = truncate(&crate::compact::unwrap(raw).unwrap_or_else(|| raw.to_string()), 8192);
@@ -1814,6 +1828,56 @@ pub(crate) mod tests {
             t.turn = 1;
         });
         (proc, reader)
+    }
+
+    #[test]
+    fn remembered_shell_approval_is_exact_local_and_ephemeral() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.settings.autonomous = false);
+        let (proc, _reader) = live_proc(&core, &id, true);
+        let ask = |request: &str, command: &str| {
+            handle(&core, &id, &proc, &json!({"type": "control_request", "request_id": request,
+                "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": command}}}));
+        };
+        let cmd = "git reset --hard";
+        ask("first", cmd);
+        let item = core.lock().thread(&id).unwrap().items.last().unwrap().id.clone();
+        assert!(core.allow_here(&id, &item));
+        assert!(!core.allow_here(&id, &item));
+        ask("same", cmd);
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Running);
+        ask("different", "git reset --hard ");
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::WaitingApproval);
+        let t = core.lock().thread(&id).unwrap().clone();
+        let saved = serde_json::to_string(&t).unwrap();
+        assert!(!saved.contains(cmd));
+        let restored: Thread = serde_json::from_str(&saved).unwrap();
+        assert!(restored.context.allowed_commands.is_empty());
+        let last = || core.lock().thread(&id).unwrap().items.last().unwrap().clone();
+        let other = core.new_thread(&t.project, Provider::Claude, "default", None);
+        let (other_proc, _other_reader) = live_proc(&core, &other, true);
+        handle(&core, &other, &other_proc, &json!({"type": "control_request", "request_id": "other",
+            "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": cmd}}}));
+        assert!(matches!(core.lock().thread(&other).unwrap().items.last().unwrap().kind, Kind::Approval { ref request, answer: None } if request == "other"));
+        handle(&core, &id, &proc, &json!({"type": "control_request", "request_id": "sandbox",
+            "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": cmd, "dangerouslyDisableSandbox": true}}}));
+        assert!(matches!(last().kind, Kind::Approval { ref request, answer: None } if request == "sandbox"));
+        handle(&core, &id, &proc, &json!({"type": "control_request", "request_id": "edit",
+            "request": {"subtype": "can_use_tool", "tool_name": "Edit", "input": {"file_path": "/etc/hosts", "old_string": "a", "new_string": "b"}}}));
+        assert!(matches!(last().kind, Kind::Approval { ref request, answer: None } if request == "edit"));
+        assert!(!core.allow_here(&id, &last().id));
+        core.edit(&id, |t| t.walled = true);
+        ask("walled", cmd);
+        assert!(matches!(last().kind, Kind::Approval { ref request, answer: None } if request == "walled"));
+        assert!(!core.allow_here(&id, &last().id));
+        core.edit(&id, |t| {
+            t.walled = false;
+            t.harness.pull.fixing = Some(Default::default());
+        });
+        ask("fix", cmd);
+        assert!(matches!(last().kind, Kind::Approval { ref request, answer: None } if request == "fix"));
+        assert!(!core.allow_here(&id, &last().id));
     }
 
     #[test]
