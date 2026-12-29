@@ -386,6 +386,15 @@ pub fn medium(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("medium".into()))
 }
 
+/// GitHub's hues, one kept per name, so people are told apart before their name is read.
+pub fn author_color(name: &str) -> Color32 {
+    const DARK: [u32; 8] = [0x58a6ff, 0x3fb950, 0xbc8cff, 0xf0883e, 0xf778ba, 0xd29922, 0x39c5cf, 0xff7b72];
+    const LIGHT: [u32; 8] = [0x0969da, 0x1a7f37, 0x8250df, 0xbc4c00, 0xbf3989, 0x9a6700, 0x1b7c83, 0xcf222e];
+    let at = name.bytes().fold(0u32, |hash, byte| hash.wrapping_mul(31).wrapping_add(u32::from(byte))) % 8;
+    let [_, r, g, b] = if p().dark { DARK } else { LIGHT }[at as usize].to_be_bytes();
+    Color32::from_rgb(r, g, b)
+}
+
 /// A provider's own mark, only where it identifies that provider (leo notes' rule).
 pub fn provider_logo(provider: crate::state::Provider, size: f32) -> egui::Image<'static> {
     let img = match provider {
