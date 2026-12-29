@@ -377,7 +377,7 @@ fn answer_from_history(reviews: &[SavedReview]) -> Option<Answer> {
         issues,
         skipped: last.skipped,
         repeat: outcome.repeat,
-        fixed: outcome.fixed,
+        fixed: if last.cut { vec![] } else { outcome.fixed },
     })
 }
 
@@ -519,7 +519,7 @@ impl Core {
         let outcome = match_findings(&prior, &current);
         apply_outcome(&mut answer.issues, &outcome);
         answer.repeat = outcome.repeat;
-        answer.fixed = outcome.fixed;
+        answer.fixed = if answer.cut { vec![] } else { outcome.fixed };
         for older in &mut pull_history.reviews {
             for issue in &mut older.issues {
                 issue.lines.clear();
@@ -1023,7 +1023,7 @@ mod tests {
         let r1 = vec![item("upload.rs", 18, "let delay = base;", "backoff resets")];
         let r2 = vec![];
         let r3 = vec![item("upload.rs", 18, "let delay = base;", "backoff lost on 429")];
-        let fixed_out = match_findings(&[r1.clone()], &r2);
+        let fixed_out = match_findings(std::slice::from_ref(&r1), &r2);
         assert!(fixed_out.repeat);
         assert_eq!(fixed_out.fixed.len(), 1);
         assert_eq!(fixed_out.fixed[0].line, 18);
@@ -1055,12 +1055,12 @@ mod tests {
             item("a.rs", 14, "retry();", "shifted first"),
             item("a.rs", 30, "retry();", "shifted second"),
         ];
-        let shifted = match_findings(&[r1.clone()], &r2_both_shifted);
+        let shifted = match_findings(std::slice::from_ref(&r1), &r2_both_shifted);
         assert_eq!(shifted.marks, [(Delta::Moved, Some(10)), (Delta::Moved, Some(25))]);
         assert!(shifted.fixed.is_empty());
 
         let r2_one_fixed = vec![item("a.rs", 25, "retry();", "only second remains")];
-        let one_fixed = match_findings(&[r1.clone()], &r2_one_fixed);
+        let one_fixed = match_findings(std::slice::from_ref(&r1), &r2_one_fixed);
         assert_eq!(one_fixed.marks, [(Delta::Plain, None)]);
         assert_eq!(one_fixed.fixed.len(), 1);
         assert_eq!(one_fixed.fixed[0].line, 10);
@@ -1078,7 +1078,7 @@ mod tests {
     fn blank_code_line_only_matches_same_line_number() {
         let r1 = vec![item("a.rs", 10, "   ", "blank ten")];
         let r2 = vec![item("a.rs", 20, "", "blank twenty")];
-        let out = match_findings(&[r1.clone()], &r2);
+        let out = match_findings(std::slice::from_ref(&r1), &r2);
         assert_eq!(out.marks, [(Delta::New, None)]);
         assert_eq!(out.fixed.len(), 1);
         let back = match_findings(&[r1, r2], &[item("a.rs", 10, "", "blank ten again")]);
@@ -1139,6 +1139,14 @@ mod tests {
             assert_eq!(r2.issues[0].delta, Delta::Moved);
             assert_eq!(r2.issues[0].moved_from, Some(18));
             assert_eq!(r2.issues[1].delta, Delta::New);
+            let mut cut = answer(Action::Review);
+            (cut.head, cut.cut) = ("h3".into(), true);
+            let other = "https://github.com/team/repo/pull/43";
+            let mut seen = answer(Action::Review);
+            seen.issues = vec![Issue { severity: Severity::Bug, file: "a.rs".into(), line: 1, comment: "x".into(), deleted: false, lines: vec![], code_line: "x".into(), delta: Delta::Plain, moved_from: None }];
+            core.record_review(&project, other, &mut seen);
+            core.record_review(&project, other, &mut cut);
+            assert!(cut.repeat && cut.fixed.is_empty());
             core.store.flush();
             project
         };

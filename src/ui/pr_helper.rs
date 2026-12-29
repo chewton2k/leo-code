@@ -904,7 +904,7 @@ impl Detail {
             ui.add_space(8.0);
             ui.push_id(index, |ui| {
                 if answer.action == Action::Review {
-                    focus |= self.review_answer(ui, pull, state, index, answer, busy, start);
+                    focus |= self.review_answer(ui, pull, state, index, busy, start);
                 } else {
                     card(p().raised).inner_margin(12).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -1092,10 +1092,10 @@ impl Detail {
         pull: &Arc<PullInfo>,
         state: &Session,
         index: usize,
-        answer: &Answer,
         busy: bool,
         start: &mut Option<(Action, String)>,
     ) -> bool {
+        let answer = &state.answers[index];
         let stale = answer.head != pull.pr.head;
         if stale {
             card(p().raised)
@@ -1115,7 +1115,7 @@ impl Detail {
                     ui.add_space(4.0);
                     ui.add(egui::Label::new(RichText::new("Re-review to update findings for the latest commit.").size(12.5).color(p().muted)).wrap());
                     ui.add_space(8.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.horizontal(|ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let btn = egui::Button::new((
                             ico(icon::ARROWS_CLOCKWISE).size(13.0).color(p().on_accent),
                             RichText::new("Re-review").font(medium(12.0)).color(p().on_accent),
@@ -1126,7 +1126,7 @@ impl Detail {
                         if ui.add_enabled(!busy, btn).clicked() {
                             *start = Some((Action::Review, String::new()));
                         }
-                    });
+                    }));
                 });
             return false;
         }
@@ -1298,12 +1298,14 @@ impl Detail {
             }
         });
         ui.add_space(8.0);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if let Some(url) = state.posted.get(&index) {
-                ui.hyperlink_to("Posted on GitHub", url);
-            } else if !state.posting && ui.add(primary_button("Preview post…")).clicked() {
-                self.preview = Some(Preview::new(pull.clone(), index, answer));
-            }
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(url) = state.posted.get(&index) {
+                    ui.hyperlink_to("Posted on GitHub", url);
+                } else if !state.posting && ui.add(primary_button("Preview post…")).clicked() {
+                    self.preview = Some(Preview::new(pull.clone(), index, answer));
+                }
+            });
         });
         focus
     }
@@ -1380,7 +1382,7 @@ fn fixed_row(ui: &mut Ui, fixed: &helper::FixedIssue) {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 2.0);
                     ui.add(egui::Label::new(RichText::new(format!("{}:{}", fixed.file, fixed.line)).font(mono(11.0)).color(p().faint)).wrap());
-                    ui.label(RichText::new("Fixed").font(medium(11.5)).color(p().good));
+                    ui.label(RichText::new("Fixed").font(medium(11.5)).color(p().good)).on_hover_text("The latest review did not raise this again");
                 });
             });
         });
