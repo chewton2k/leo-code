@@ -3793,7 +3793,9 @@ fn pr_post(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &st
         core.log_event("remote", id, json!({"action": "pr post", "number": pr_number, "peer": peer.ip.to_string()}));
         return Ok(json!({"posting": true}));
     }
-    core.post_pull(target, stored.preview);
+    if !core.post_pull(target, stored.preview) {
+        return Err(err(409, "Another post is still being sent. Preview again in a moment."));
+    }
     core.log_event("remote", id, json!({"action": "pr post", "number": pr_number, "peer": peer.ip.to_string()}));
     Ok(json!({"posting": true}))
 }
@@ -7353,6 +7355,7 @@ mod tests {
             body: "PR body".into(),
             discussion: String::new(),
             mine: true,
+            comments: vec![],
         };
         let remote = r.core.remote.get().unwrap();
         let info_list = info.clone();
@@ -7436,6 +7439,7 @@ mod tests {
             body: "Old body".into(),
             discussion: String::new(),
             mine: true,
+            comments: vec![],
         };
         let remote = r.core.remote.get().unwrap();
         let info_view = info.clone();

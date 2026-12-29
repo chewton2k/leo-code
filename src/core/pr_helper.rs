@@ -383,9 +383,9 @@ fn comment_request(pr: &crate::git::Pr, current: &PullInfo, body: &str) -> Resul
 }
 
 impl Core {
-    pub(crate) fn post_pull(self: &Arc<Self>, target: Target, preview: Preview) {
+    pub(crate) fn post_pull(self: &Arc<Self>, target: Target, preview: Preview) -> bool {
         let session = self.pull_session(&target.project, &preview.pull.pr.url);
-        let Some(answer) = session.lock().unwrap().begin_post(preview.index) else { return };
+        let Some(answer) = session.lock().unwrap().begin_post(preview.index) else { return false };
         let core = self.clone();
         std::thread::spawn(move || {
             let pr = &preview.pull.pr;
@@ -406,6 +406,7 @@ impl Core {
             drop(s);
             (core.repaint)();
         });
+        true
     }
 
     pub(crate) fn post_pull_comment(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, body: String) {
