@@ -2369,7 +2369,7 @@ impl App {
                             self.core.save_settings(crate::state::Settings { terse_replies, ..current });
                         }
                     });
-                    setting(ui, false, |ui| label_with_note(ui, "Continue open plans", "Nudges an agent that stops early, up to 3 times per unchanged plan"), |ui| {
+                    setting(ui, false, |ui| label_with_note(ui, "Continue open plans", "Nudges an agent that stops early, up to 10 automatic turns per message"), |ui| {
                         let mut auto_continue = saved.auto_continue;
                         if switch(ui, "Continue open plans", &mut auto_continue) {
                             let current = self.core.lock().settings.clone();
