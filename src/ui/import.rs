@@ -301,8 +301,10 @@ impl App {
                 None => {
                     let line = cloning.progress.line();
                     let line = if line.is_empty() { "Starting…".to_string() } else { line };
-                    ui.add(egui::Label::new(RichText::new(line).font(mono(12.0)).color(p().muted)).truncate());
-                    ui.label(RichText::new("Close this to keep working; it carries on").size(12.0).color(p().faint));
+                    ui.horizontal(|ui| {
+                        info(ui, "Cloning continues if you close this window.");
+                        ui.add(egui::Label::new(RichText::new(line).font(mono(12.0)).color(p().muted)).truncate());
+                    });
                     ui.ctx().request_repaint_after(Duration::from_millis(250));
                 }
             }
@@ -504,7 +506,7 @@ impl App {
         };
         let needle = import.query.trim().to_lowercase();
         let mut choices: Vec<Choice> = Vec::new();
-        let mut hint = "Search";
+        let mut hint = "Search projects or paste a Git URL";
         let mut note: Option<String> = None;
         let mut enter_step: Option<Step> = None;
         let mut action = "";
@@ -520,11 +522,11 @@ impl App {
                 choices.extend(projects.iter().filter(|p| p.name.to_lowercase().contains(&needle)).map(|p| Choice::Project(p.id.clone())));
             }
             Step::Name => {
-                hint = "Name of the new project";
+                hint = "Project name";
                 match git::folder_name(&import.query) {
                     Ok(name) => enter_step = Some(Step::Folder(Then::Create(name.to_string()))),
                     Err(e) if !needle.is_empty() => note = Some(e),
-                    Err(_) => note = Some("Type a name, then choose where to put it".into()),
+                    Err(_) => note = Some("Choose a folder next".into()),
                 }
             }
             Step::Address | Step::GitHub => {
@@ -534,7 +536,7 @@ impl App {
                 match parsed {
                     Ok((source, name)) => enter_step = Some(Step::Folder(Then::Clone(source, name))),
                     Err(e) if !needle.is_empty() => note = Some(e),
-                    Err(_) => note = Some("Paste the repository, then choose where to clone it".into()),
+                    Err(_) => note = Some("Choose a clone location next".into()),
                 }
             }
             Step::Chats => {
@@ -612,16 +614,18 @@ impl App {
             Frame::new().inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.set_min_height(32.0);
-                    if import.step != Step::Start && ui.add(egui::Button::new(ico(icon::ARROW_LEFT).color(p().muted)).frame(false)).on_hover_text("Back").clicked() {
+                    if import.step != Step::Start && toggle_button(ui, icon::ARROW_LEFT, "Back", "", false).clicked() {
                         back = true;
                         import.query.clear();
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if import.step == Step::Start {
+                            leave = toggle_button(ui, icon::X, "Close project picker", "", false).clicked();
+                        }
                         if !action.is_empty() && ui.add_enabled(taken.is_none(), primary_button(action)).clicked() {
                             confirm = true;
                         }
-                        let field = egui::TextEdit::singleline(&mut import.query).id(egui::Id::new(FIELD)).hint_text(hint)
-                            .frame(egui::Frame::NONE).margin(Margin::symmetric(4, 6)).desired_width(f32::INFINITY);
+                        let field = text_field(egui::TextEdit::singleline(&mut import.query)).id(egui::Id::new(FIELD)).hint_text(hint).desired_width(f32::INFINITY);
                         let edit = ui.add(field);
                         if ui.memory(|m| m.focused().is_none()) {
                             edit.request_focus();
@@ -655,7 +659,7 @@ impl App {
                     let mut heading = "";
                     for (i, choice) in choices.iter().enumerate() {
                         let title = match choice {
-                            Choice::Go(_) | Choice::Paste(..) => "Sources",
+                            Choice::Go(_) | Choice::Paste(..) => "",
                             Choice::Project(_) => "Projects",
                             Choice::Enter(_) => "Folders",
                             Choice::Chat(_) => continue,
@@ -676,33 +680,31 @@ impl App {
                                 let (glyph, name, about) = SOURCES[at];
                                 let response = row_of(ui, 34.0, name, selected, 0.0, |ui| {
                                     ui.add_sized([20.0, 18.0], egui::Label::new(ico(glyph).color(p().muted)));
-                                    ui.label(RichText::new(name).color(p().text));
-                                    ui.add(egui::Label::new(RichText::new(about).size(12.0).color(p().faint)).truncate());
+                                    ui.add(egui::Label::new(RichText::new(name).color(p().text)).truncate());
+                                    if ui.available_width() > 150.0 {
+                                        ui.add(egui::Label::new(RichText::new(about).size(12.0).color(p().muted)).truncate());
+                                    }
                                 });
                                 self.hot.insert(["import-chats", "import-new", "import-folder", "import-url", "import-github"][at], response.rect);
-                                response
+                                response.on_hover_text(about)
                             }
                             Choice::Project(id) => {
                                 let Some(project) = projects.iter().find(|p| p.id == *id) else { continue };
-                                row_of(ui, 44.0, &project.name, selected, 0.0, |ui| {
+                                let here = if current.as_ref() == Some(id) { "Current · " } else if project.archived { "Closed · " } else { "" };
+                                let path = format!("{here}{}", tilde(&project.path, &home));
+                                row_of(ui, 36.0, &project.name, selected, 0.0, |ui| {
                                     self.project_icon(ui, project, 18.0);
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                            ui.spacing_mut().item_spacing.y = 1.0;
-                                            ui.add_space(5.0);
-                                            ui.add(egui::Label::new(RichText::new(&project.name).color(p().text)).truncate());
-                                            let here = if current.as_ref() == Some(id) { "Current · " } else if project.archived { "Closed · " } else { "" };
-                                            ui.add(egui::Label::new(RichText::new(format!("{here}{}", tilde(&project.path, &home))).size(12.0).color(p().faint)).truncate());
-                                        });
-                                    });
-                                })
+                                    let mut line = egui::text::LayoutJob::default();
+                                    line.append(&project.name, 0.0, egui::TextFormat::simple(medium(13.0), p().text));
+                                    line.append(&path, 10.0, egui::TextFormat::simple(medium(12.0), p().muted));
+                                    ui.add(egui::Label::new(line).truncate());
+                                }).on_hover_text(path)
                             }
                             Choice::Paste(_, name) => {
                                 let label = format!("Clone {name}");
                                 let response = row_of(ui, 34.0, &label, selected, 0.0, |ui| {
                                     ui.add_sized([20.0, 18.0], egui::Label::new(ico(icon::LINK).color(p().muted)));
-                                    ui.label(RichText::new(&label).color(p().text));
-                                    ui.label(RichText::new("From the link you pasted").size(12.0).color(p().faint));
+                                    ui.add(egui::Label::new(RichText::new(&label).color(p().text)).truncate());
                                 });
                                 self.hot.insert("import-paste", response.rect);
                                 response
@@ -729,7 +731,7 @@ impl App {
                         let label = format!("Continue with {name}");
                         if row_of(ui, 34.0, &label, true, 0.0, |ui| {
                             ui.add_sized([20.0, 18.0], egui::Label::new(ico(icon::ARROW_RIGHT).color(p().muted)));
-                            ui.label(RichText::new(&label).color(p().text));
+                            ui.add(egui::Label::new(RichText::new(&label).color(p().text)).truncate());
                         }).clicked() {
                             enter = true;
                         }
@@ -759,7 +761,7 @@ impl App {
                 ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
                 Frame::new().inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        browse = ui.add(egui::Button::new(tag("Choose in Finder")).frame(false)).clicked();
+                        browse = ui.add(egui::Button::new(tag("Choose in Finder")).frame_when_inactive(false)).clicked();
                     });
                 });
             }

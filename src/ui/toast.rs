@@ -131,28 +131,28 @@ impl App {
                         ui.set_opacity(progress);
                         let (glyph, color) = toast.tone.look();
                         card(p().raised)
-                            .stroke(Stroke::new(1.0, color.gamma_multiply(0.45)))
-                            .inner_margin(Margin { left: 10, right: 14, top: 9, bottom: 9 })
+                            .stroke(Stroke::new(1.0, p().line))
+                            .inner_margin(Margin::symmetric(12, 8))
                             .outer_margin(Margin { top: drop, bottom: (6 - drop).max(0), ..Margin::ZERO })
                             .shadow(pop())
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 10.0;
                                     badge(ui, toast.provider, glyph, color);
-                                    let button = if toast.action.is_some() { 96.0 } else { 0.0 };
-                                    ui.vertical(|ui| {
-                                        ui.set_max_width((max_width - 64.0 - button).max(96.0));
-                                        ui.spacing_mut().item_spacing.y = 1.0;
-                                        let (title, detail) = toast.text.split_once(" — ").unwrap_or((&toast.text, ""));
-                                        if detail.is_empty() {
-                                            ui.add_space(5.0);
-                                        }
-                                        ui.add(egui::Label::new(RichText::new(title).color(p().text)).truncate()).on_hover_text(&toast.text);
-                                        if let Some(first) = detail.chars().next() {
-                                            let detail = first.to_uppercase().chain(detail.chars().skip(1)).collect::<String>();
-                                            ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(p().faint)).truncate());
-                                        }
+                                    let button = toast.action.as_ref().map_or(0.0, |(label, _)| {
+                                        ui.painter().layout_no_wrap(label.clone(), egui::TextStyle::Button.resolve(ui.style()), p().text).size().x
+                                            + 2.0 * ui.spacing().button_padding.x + 10.0
                                     });
+                                    let (title, detail) = toast.text.split_once(" — ").unwrap_or((&toast.text, ""));
+                                    let mut line = egui::text::LayoutJob::default();
+                                    line.append(title, 0.0, egui::TextFormat::simple(medium(13.0), p().text));
+                                    if !detail.is_empty() {
+                                        line.append(detail, 8.0, egui::TextFormat::simple(medium(12.0), p().muted));
+                                    }
+                                    line.wrap.max_width = (ui.available_width() - button).max(1.0);
+                                    line.wrap.max_rows = 2;
+                                    let message = ui.fonts_mut(|fonts| fonts.layout_job(line));
+                                    ui.label(message).on_hover_text(&toast.text);
                                     if let Some((label, action)) = &toast.action {
                                         let button = ui.button(RichText::new(label).color(p().text));
                                         if matches!(action, ToastAction::UndoDiscard(_)) {
@@ -192,8 +192,7 @@ impl App {
 }
 
 fn badge(ui: &mut Ui, provider: Option<Provider>, glyph: &str, color: egui::Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(30.0), Sense::hover());
-    ui.painter().circle_filled(rect.center(), 15.0, color.gamma_multiply(0.16));
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(22.0), Sense::hover());
     let Some(provider) = provider else {
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, icon_font(17.0), color);
         return;

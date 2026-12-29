@@ -36,9 +36,7 @@ impl App {
 
     pub(super) fn issues_button(&mut self, ui: &mut Ui) {
         let tip = "Start from an issue or pull request";
-        let button = egui::Button::selectable(self.picked().is_some(), ico(icon::GITHUB_LOGO)).min_size(egui::vec2(28.0, 28.0));
-        let open = ui.add(button).on_hover_text(tip);
-        open.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+        let open = toggle_button(ui, icon::GITHUB_LOGO, tip, "", self.picked().is_some());
         self.hot.insert("issues", open.rect);
         if open.clicked()
             && let (Some(project), Some(dir)) = (self.project.clone(), self.project_path())
@@ -61,15 +59,13 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(ico(if pull { icon::GIT_PULL_REQUEST } else { icon::CIRCLE }).color(p().link));
+            ui.spacing_mut().button_padding.x = 4.0;
             let width = (ui.available_width() - 34.0).max(0.0);
             ui.allocate_ui_with_layout(egui::vec2(0.0, 28.0), Layout::left_to_right(Align::Center), |ui| {
                 ui.set_max_width(width);
                 ui.add(egui::Label::new(RichText::new(&title).color(p().link)).truncate());
             });
-            let button = egui::Button::new(ico(icon::X).color(p().muted)).frame_when_inactive(false);
-            let remove = ui.add(button).on_hover_text("Remove");
-            remove.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Remove {title}")));
-            drop = remove.clicked();
+            drop = toggle_button(ui, icon::X, &format!("Remove {title}"), "", false).clicked();
         });
         if drop && let Some(project) = &self.project {
             self.picked.remove(project);
@@ -135,8 +131,11 @@ impl App {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 0.0;
             Frame::new().inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
-                let field = egui::TextEdit::singleline(&mut issues.query).id(egui::Id::new(FIELD)).hint_text("Search, or paste a link");
-                let edit = ui.add(field.frame(egui::Frame::NONE).margin(Margin::symmetric(4, 6)).desired_width(f32::INFINITY));
+                let edit = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+                    leave |= toggle_button(ui, icon::X, "Close issue picker", "", false).clicked();
+                    ui.add(text_field(egui::TextEdit::singleline(&mut issues.query)).id(egui::Id::new(FIELD))
+                        .hint_text("Search issues and pull requests or paste a link").desired_width(f32::INFINITY))
+                }).inner;
                 if ui.memory(|m| m.focused().is_none()) {
                     edit.request_focus();
                 }
@@ -193,10 +192,11 @@ impl App {
                                 ui.add_space(4.0);
                             }
                             let row = row_of(ui, 34.0, &entry.title, i == issues.sel, 0.0, |ui| {
-                                ui.label(if entry.pull { ico(icon::GIT_PULL_REQUEST).color(p().link) } else { ico(icon::CIRCLE).color(p().good) });
                                 ui.label(RichText::new(format!("#{}", entry.number)).font(mono(12.0)).color(p().muted));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(RichText::new(&entry.tag).size(12.0).color(p().muted));
+                                    if !entry.tag.is_empty() && ui.available_width() > 200.0 {
+                                        ui.add(egui::Label::new(RichText::new(&entry.tag).size(12.0).color(p().muted)).truncate());
+                                    }
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                         ui.add(egui::Label::new(RichText::new(&entry.title).color(p().text)).truncate());
                                     });
@@ -208,7 +208,7 @@ impl App {
                             if i == issues.sel && (down || up) {
                                 row.scroll_to_me(None);
                             }
-                            if row.clicked() {
+                            if row.on_hover_text(format!("#{} {}  {}", entry.number, entry.title, entry.tag)).clicked() {
                                 chosen = Some(entry.clone());
                             }
                         }
