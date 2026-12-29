@@ -260,7 +260,7 @@ fn chips_of(graph: &Graph, i: usize) -> Vec<Chip> {
         if current {
             tip.push_str(". Checked out here");
         }
-        let chip = Chip { glyph: icon::GIT_BRANCH, text: local.name.clone(), color: p().text, border: p().faint, filled: current, tip };
+        let chip = Chip { glyph: icon::GIT_BRANCH, text: local.name.clone(), color: p().link, border: p().link, filled: current, tip };
         chips.insert(if current { 0 } else { chips.len() }, chip);
     }
     let pull = info.pull.map(|k| &graph.pulls[k]);
@@ -268,19 +268,19 @@ fn chips_of(graph: &Graph, i: usize) -> Vec<Chip> {
     let named = info.number.filter(|_| info.status == Status::Main || own.is_some());
     if let Some(number) = named {
         let (glyph, color, text, tip) = match own.map(|p| (p.state.as_str(), p.draft)) {
-            Some(("OPEN", draft)) => (icon::GIT_PULL_REQUEST, p().good, format!("#{number}"), if draft { "Draft pull request" } else { "Open pull request" }),
-            Some(("CLOSED", _)) => (icon::GIT_PULL_REQUEST, p().faint, format!("#{number} closed"), "Pull request closed without merging"),
+            Some(("OPEN", draft)) => (icon::GIT_PULL_REQUEST, if draft { p().faint } else { p().good }, format!("#{number}"), if draft { "Draft pull request" } else { "Open pull request" }),
+            Some(("CLOSED", _)) => (icon::GIT_PULL_REQUEST, p().bad, format!("#{number} closed"), "Pull request closed without merging"),
             _ => (icon::GIT_MERGE, p().merged, format!("#{number}"), "Merged pull request"),
         };
         chips.insert(chips.len().min(1), Chip { glyph, text, color, border: color, filled: false, tip: tip.into() });
     }
     for remote in here.iter().filter(|r| r.kind == RefKind::Remote) {
         if !here.iter().any(|r| r.kind == RefKind::Local && r.name == remote.branch) {
-            chips.push(Chip { glyph: icon::GIT_BRANCH, text: remote.name.clone(), color: p().muted, border: p().line, filled: false, tip: remote.name.clone() });
+            chips.push(Chip { glyph: icon::GIT_BRANCH, text: remote.name.clone(), color: p().link.gamma_multiply(0.75), border: p().line, filled: false, tip: remote.name.clone() });
         }
     }
     for tag in here.iter().filter(|r| r.kind == RefKind::Tag) {
-        chips.push(Chip { glyph: icon::TAG, text: tag.name.clone(), color: p().faint, border: p().line, filled: false, tip: format!("Tag {}", tag.name) });
+        chips.push(Chip { glyph: icon::TAG, text: tag.name.clone(), color: p().warn, border: p().line, filled: false, tip: format!("Tag {}", tag.name) });
     }
     chips
 }
@@ -325,13 +325,19 @@ fn chip_strip(ui: &mut Ui, chips: Vec<Chip>, room: f32) {
 
 fn avatar(ui: &mut Ui, commit: &Commit, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::hover());
-    ui.painter().circle_filled(rect.center(), size / 2.0, p().tint);
+    let ink = author_ink(commit);
+    ui.painter().circle_filled(rect.center(), size / 2.0, ink.gamma_multiply(0.22));
     let (text, font) = if commit.is_bot() {
         (icon::ROBOT.to_owned(), icon_font(size * 0.62))
     } else {
         (commit.author.chars().next().map_or("?".into(), |c| c.to_uppercase().collect()), medium(size * 0.55))
     };
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, font, p().muted);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, font, ink);
+}
+
+/// People get a color of their own; bots stay grey.
+fn author_ink(commit: &Commit) -> Color32 {
+    if commit.is_bot() { p().faint } else { crate::theme::author_color(&commit.author) }
 }
 
 fn quiet(ui: &mut Ui, text: &str) {
@@ -777,7 +783,7 @@ impl GitHistory {
             avatar(ui, commit, 30.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add(egui::Label::new(RichText::new(&commit.author).color(p().text)).truncate());
+                ui.add(egui::Label::new(RichText::new(&commit.author).color(author_ink(commit))).truncate());
                 let mut when = history::full_timestamp(commit.authored);
                 if (commit.committed - commit.authored).abs() >= 60 {
                     when.push_str(&format!(", committed {}", history::full_timestamp(commit.committed)));
@@ -987,7 +993,7 @@ fn row_text(ui: &mut Ui, graph: &Graph, i: usize, commit: &Commit, table: bool, 
         cell(ui, AUTHOR, &|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             avatar(ui, commit, 18.0);
-            ui.add(egui::Label::new(RichText::new(&commit.author).size(13.0).color(p().muted)).truncate());
+            ui.add(egui::Label::new(RichText::new(&commit.author).size(13.0).color(author_ink(commit))).truncate());
         });
         ui.add_space((right - WHEN - HASH - ui.cursor().left()).max(0.0));
         cell(ui, WHEN, &|ui| quiet(ui, &age));
@@ -1002,7 +1008,8 @@ fn row_text(ui: &mut Ui, graph: &Graph, i: usize, commit: &Commit, table: bool, 
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 18.0), Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 7.0;
             avatar(ui, commit, 17.0);
-            quiet(ui, &format!("{} · {age}", commit.author));
+            ui.add(egui::Label::new(RichText::new(&commit.author).size(12.0).color(author_ink(commit))).truncate());
+            quiet(ui, &format!("· {age}"));
         });
     });
 }

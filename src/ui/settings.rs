@@ -997,8 +997,8 @@ impl App {
                     next.code_size = code_size;
                 }
             });
-            setting(ui, false, |ui| label_with_note(ui, "Plan usage in the sidebar", ""), |ui| {
-                switch(ui, "Plan usage in the sidebar", &mut next.sidebar_usage);
+            setting(ui, false, |ui| label_with_note(ui, "Usage button in the sidebar", ""), |ui| {
+                switch(ui, "Usage button in the sidebar", &mut next.sidebar_usage);
             });
             setting_choice(ui, false, |ui| label_with_note(ui, "Times", "Schedules, history and reset times"), |ui| {
                 choice(ui, &mut next.clock_24h, &[(false, "12-hour"), (true, "24-hour")]);
