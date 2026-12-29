@@ -10,7 +10,7 @@ pub(super) const CONNECTIONS: usize = 48;
 const HEAD: usize = 32 * 1024;
 const TICKET: Duration = Duration::from_secs(300);
 const LIFETIME: Duration = Duration::from_secs(12 * 3600);
-const RECHECK: Duration = Duration::from_secs(5);
+const RECHECK: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_secs(2);
 const QUIET: Duration = Duration::from_secs(600);
 const COOKIE: &str = "leo_preview";
@@ -54,6 +54,11 @@ fn at_slot(host: &str, slot: u16) -> bool {
     host.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok()).is_some_and(|port| port == PORT + slot || port == TLS_PORT + slot)
 }
 
+fn own_page(head: &str) -> bool {
+    matches!(header(head, "sec-fetch-site"), None | Some("same-origin" | "none"))
+        || (head.starts_with("GET ") && header(head, "sec-fetch-mode") == Some("navigate") && header(head, "sec-fetch-dest") == Some("document"))
+}
+
 /// A page on any other address, such as another app's tab, must not reach this one.
 fn own_origin(head: &str) -> bool {
     let host = header(head, "host").unwrap_or_default();
@@ -82,9 +87,9 @@ fn secret() -> String {
 }
 
 /// Where to reach the server on `port`, when every program listening there runs from inside one of
-/// `roots` and holds none of `barred`. The outer `None` means something else holds the port, the inner
+/// `roots`, holds none of `barred` and is outside `walled`. The outer `None` means something else holds the port, the inner
 /// one that nothing is listening.
-fn served_from(port: u16, roots: &[PathBuf], barred: &[PathBuf]) -> Option<Option<SocketAddr>> {
+fn served_from(port: u16, roots: &[PathBuf], barred: &[PathBuf], walled: &[PathBuf]) -> Option<Option<SocketAddr>> {
     let lsof = |args: &[&str]| {
         let mut command = Command::new("/usr/sbin/lsof");
         command.args(["-nP", "-a"]).args(args);
@@ -99,7 +104,7 @@ fn served_from(port: u16, roots: &[PathBuf], barred: &[PathBuf]) -> Option<Optio
         pid.parse() != Ok(std::process::id())
             && lsof(&["-p", pid, "-d", "cwd", "-Fn"]).lines().filter_map(|line| line.strip_prefix('n')).any(|cwd| {
                 let cwd = Path::new(cwd);
-                roots.iter().any(|root| cwd.starts_with(root)) && !barred.iter().any(|dir| cwd.starts_with(dir) || dir.starts_with(cwd))
+                roots.iter().any(|root| cwd.starts_with(root)) && !barred.iter().any(|dir| cwd.starts_with(dir) || dir.starts_with(cwd)) && !walled.iter().any(|dir| cwd.starts_with(dir))
             })
     };
     if pids.is_empty() {
@@ -131,22 +136,24 @@ fn not_served(port: u16) -> (u16, String) {
 /// The server on `port` this thread may show the phone, and which app that is, or why not.
 fn showable(core: &Core, thread: &str, port: u16) -> Result<(Option<SocketAddr>, String), (u16, String)> {
     let cwd = core.script_dir(thread).map_err(|why| (409, why.to_string()))?;
-    let (project, path, fixing) = {
+    let (project, path, fixing, walled) = {
         let state = core.lock();
         let t = visible(&state, thread).ok_or((404, "Thread not found.".to_string()))?;
         if t.walled {
             return Err((403, "Apps from a walled thread stay on your Mac.".into()));
         }
         let fixing: Vec<String> = state.threads.iter().filter(|o| o.fixing()).map(|o| crate::state::thread_dir(&state, o)).collect();
-        (t.project.clone(), state.project(&t.project).map(|p| p.path.clone()), fixing)
+        let walled: Vec<String> = state.threads.iter().filter(|o| o.walled && !o.worktree_pending && !(o.archived && o.cwd.is_none())).map(|o| crate::state::thread_dir(&state, o)).collect();
+        (t.project.clone(), state.project(&t.project).map(|p| p.path.clone()), fixing, walled)
     };
     let real = |path: &String| std::fs::canonicalize(path).ok().filter(|path| path.parent().is_some());
     let roots: Vec<PathBuf> = path.iter().chain([&cwd]).filter_map(real).collect();
     let barred: Vec<PathBuf> = fixing.iter().filter_map(real).collect();
+    let walled: Vec<PathBuf> = walled.iter().filter_map(real).collect();
     if port < 1024 || port == super::PORT || port == PORT {
         return Err((400, "Use the port of your app's dev server, such as 3000.".into()));
     }
-    let upstream = served_from(port, &roots, &barred).ok_or_else(|| not_served(port))?;
+    let upstream = served_from(port, &roots, &barred, &walled).ok_or_else(|| not_served(port))?;
     Ok((upstream, format!("{project}:{cwd}:{port}")))
 }
 
@@ -480,7 +487,7 @@ pub(super) fn converse(core: &Arc<Core>, mut client: TcpStream, peer: &Peer) {
     let session = cookie_named(cookies, COOKIE).unwrap_or_default().to_string();
     let host = header(&head, "host").unwrap_or_default().to_string();
     let Some((port, upstream)) = remote.preview.current(core, remote, &session, machine, &host) else { return say(&mut client, 401, "", CLOSED) };
-    if !own_origin(&head) {
+    if !own_origin(&head) || !own_page(&head) {
         return say(&mut client, 403, "", "Another page tried to reach this app.");
     }
     // A service worker would outlive the share and answer for the next app at this address.
@@ -565,6 +572,17 @@ pub(super) fn converse(core: &Arc<Core>, mut client: TcpStream, peer: &Peer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_page_may_visit_the_app_but_not_call_it() {
+        let head = |method: &str, site: &str, mode: &str, dest: &str| format!("{method} / HTTP/1.1\r\nSec-Fetch-Site: {site}\r\nSec-Fetch-Mode: {mode}\r\nSec-Fetch-Dest: {dest}");
+        assert!(own_page("GET / HTTP/1.1"), "http sends no such headers");
+        assert!(own_page(&head("POST", "same-origin", "cors", "empty")));
+        assert!(own_page(&head("GET", "same-site", "navigate", "document")), "the visit from Leo's page");
+        for (method, mode, dest) in [("GET", "no-cors", "image"), ("GET", "no-cors", "script"), ("GET", "cors", "empty"), ("GET", "navigate", "iframe"), ("POST", "navigate", "document")] {
+            assert!(!own_page(&head(method, "same-site", mode, dest)), "{method} {mode} {dest}");
+        }
+    }
 
     #[test]
     fn each_app_keeps_its_own_address_until_all_are_taken() {

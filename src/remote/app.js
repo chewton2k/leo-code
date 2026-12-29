@@ -5949,6 +5949,7 @@ function syncChangesBar(data) {
   if (!step && !action) return hideChangesBar();
   changesBar.classList.toggle("is-form", Boolean(step));
   changesBarText.hidden = Boolean(step);
+  changesBarBtn.hidden = false;
   commitMessage.hidden = step !== "commit";
   changesBarAlt.hidden = !(step && action?.run);
   changesBarAlt.textContent = step ? action?.label || "" : "";
@@ -6170,6 +6171,7 @@ async function stopPreview(thread) {
   try {
     await apiAction(`/api/threads/${thread}/preview/stop`, {});
     note("Stopped sharing the app", "good");
+    if (current === thread && view.name === "run") await poll();
   } catch (error) {
     if (error?.status === 401) return signedOut();
     note(error?.message || "Could not stop sharing.", "error");
@@ -6272,13 +6274,17 @@ function showRun(data) {
     output.textContent = text;
     if (follow) content.scrollTop = content.scrollHeight;
   }
-  if (!may("approve") || data.blocked || (!run.running && !data.scripts.includes(run.script))) return hideChangesBar();
+  const offered = !data.blocked && (run.running || data.scripts.includes(run.script));
+  if (!may("approve") || (!offered && !data.sharing)) return hideChangesBar();
   const port = run.running ? Number(run.output.match(/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d{4,5})/)?.[1]) || 0 : 0;
-  changesBar.classList.toggle("is-form", !run.running);
-  changesBarText.hidden = !run.running;
+  changesBar.classList.toggle("is-form", !run.running || Boolean(data.sharing));
+  changesBarText.hidden = !run.running || Boolean(data.sharing);
   commitMessage.hidden = true;
-  changesBarAlt.hidden = true;
-  changesBarText.textContent = port ? `App running on port ${port}` : "Running an app?";
+  changesBarBtn.hidden = !offered;
+  changesBarAlt.hidden = !data.sharing;
+  changesBarAlt.textContent = `Stop sharing port ${data.sharing}`;
+  changesBarAlt.onclick = data.sharing ? () => stopPreview(thread) : null;
+  changesBarText.textContent = port ? `Running on port ${port}` : "Running an app?";
   changesBarBtn.textContent = run.running ? (port ? "Open app" : "Open a port") : "Run again";
   changesBarBtn.disabled = false;
   changesBarBtn.onclick = !run.running ? () => startScript(run.script) : port ? () => openPreview(port) : openPortSheet;

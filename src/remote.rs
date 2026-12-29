@@ -146,6 +146,10 @@ pub struct Remote {
 }
 
 impl Remote {
+    pub(crate) fn close_preview(&self) {
+        self.preview.close();
+    }
+
     fn load(core: &Core) -> Remote {
         let devices = devices::Devices::load(&core.store);
         let envs = envs::Envs::load(&core.store);
@@ -5366,6 +5370,11 @@ mod tests {
             assert!(Instant::now() < deadline, "{code} {body}");
             std::thread::sleep(Duration::from_millis(100));
         };
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let job = r.core.new_thread(&project, Provider::Claude, "sonnet", None);
+        r.core.edit(&job, |t| (t.walled, t.cwd) = (true, Some(folder.to_string_lossy().into_owned())));
+        assert_eq!(api(&open, json!({"port": port})).0, 409, "a walled job shares the folder");
+        r.core.edit(&job, |t| t.walled = false);
 
         assert!(ask("GET / HTTP/1.1\r\nHost: mac:47434\r\n\r\n".into()).starts_with("HTTP/1.1 401"));
         assert!(ask("GET / HTTP/1.1\r\nHost: mac:47434\r\nCookie: leo_preview=guess\r\n\r\n".into()).starts_with("HTTP/1.1 401"));
@@ -5381,6 +5390,7 @@ mod tests {
         for origin in ["http://mac:47435", "null"] {
             assert!(ask(format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nOrigin: {origin}\r\nCookie: {cookie}\r\n\r\n")).starts_with("HTTP/1.1 403"), "{origin}");
         }
+        assert!(ask(format!("GET /delete HTTP/1.1\r\nHost: mac:47434\r\nSec-Fetch-Site: same-site\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: image\r\nCookie: {cookie}\r\n\r\n")).starts_with("HTTP/1.1 403"), "another page's image tag");
         assert!(ask(format!("GET /sw.js HTTP/1.1\r\nHost: mac:47434\r\nService-Worker: script\r\nCookie: {cookie}\r\n\r\n")).starts_with("HTTP/1.1 403"));
         assert!(ask(format!("GET / HTTP/1.1\r\nHost: mac:47434\r\nContent-Length: 1\r\nContent-Length: 2\r\nCookie: {cookie}\r\n\r\nab")).starts_with("HTTP/1.1 400"));
         let answer = ask(format!(

@@ -121,8 +121,8 @@ A thread's **Run** button can show a dev server, such as `localhost:3000`, in th
 
 - Each app is served on a port of its own (47434 to 47465, or 8443 to 8474 with HTTPS), so one app's page cannot read another's. Requests that name another address are refused.
 - Only the phone that opened it can reach it, while it stays paired at **Send and approve**. The level, the server and the folder are checked again as it is used.
-- One port at a time, and only a program running from the thread's project folder. A server inside Docker is refused.
+- One port at a time, and only a program running from the thread's project folder. A server inside Docker is refused, and so is one in a walled job's folder. Starting a pull request fix stops sharing.
 - An app keeps its port, so what it stores on the phone is still there next time. After 32 different apps, the one opened longest ago gives up its port. Apps cannot install service workers.
-- **Only open apps you trust.** The browser treats ports on one computer as one site, so an app's code is not fully walled off from another previewed app: it can send requests to it, cookies can pass between them, and a Leo tab loaded before this feature can still leave the phone's key where an app can read it until you reload that tab.
+- **Only open apps you trust.** The browser treats ports on one computer as one site, so an app's code is not fully walled off from another previewed app: cookies can pass between them, over HTTP it can send requests to the other app (over HTTPS it can only open it), and a Leo tab loaded before this feature can still leave the phone's key where an app can read it until you reload that tab.
 - **Stop sharing**, turning phone access off, quitting Leo or 12 hours closes it.
 - The app is reached over your tailnet, never the public internet. If it calls a second local port, those calls do not work from the phone.

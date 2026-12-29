@@ -377,6 +377,9 @@ impl Core {
                 t.items.push(Item::new(Kind::Notice, "Cleared the goal before fixing, so its check command does not run on unreviewed changes."));
             }
             t.harness.pull.fixing = Some(Fixing { turn: t.turn + 1, from: (!pr.fork).then(|| pr.head.clone()) });
+            if let Some(remote) = self.remote.get() {
+                remote.close_preview();
+            }
             let start = self.start_request(t, request, vec![]);
             self.save_thread(t);
             self.store.save_meta(st);
