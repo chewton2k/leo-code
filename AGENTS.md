@@ -23,6 +23,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/state.rs` | `State`, `Thread`, `Item`, `Kind` — the UI/core contract |
 | `src/core.rs` | `Core`: state mutex + condvar, send/stop/cancel/answer, process spawn and sweep |
 | `src/core/turn.rs` | how a turn ends: stop and failure outcomes, queued messages, retries, switching provider, waking a waiting lead |
+| `src/core/pr_helper.rs` | Read-only pull request answers, findings and posting a confirmed preview |
 | `src/core/review.rs` | the read-only second review by the other provider: how it is run, and its findings |
 | `src/core/plan.rs` | each day's share of a provider's weekly plan, estimated per thread |
 | `src/core/schedule.rs` | scheduled runs: when each is next due, firing it once, and its thread |
@@ -74,6 +75,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/changes.rs` | the side panel (launcher, Changes, Files editor, full view), terminal drawer |
 | `src/ui/shells.rs` | the side panel's terminals: tabs, splits, trash |
 | `src/ui/git_history.rs` | the side panel's Git history: commit graph, search, folding, commit details and diffs |
+| `src/ui/pr_helper.rs` | Pull request browser, answers, questions and GitHub preview dialog |
 | `src/ui/activity.rs` | the side panel's Agents, Pull requests and Usage views |
 | `src/ui/settings.rs` | settings tabs, provider checks |
 | `src/ui/environments.rs` | the Environments tab in Settings: phone access, paired devices, pairing and removal |

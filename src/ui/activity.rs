@@ -51,7 +51,7 @@ fn total(usage: &crate::state::Usage) -> u64 {
     usage.input + usage.cached + usage.output
 }
 
-fn heading(ui: &mut Ui, text: &str) {
+pub(super) fn heading(ui: &mut Ui, text: &str) {
     ui.add_space(8.0);
     ui.add(egui::Label::new(RichText::new(text).font(medium(12.0)).color(p().muted)).truncate());
 }
@@ -188,38 +188,9 @@ impl App {
         }
         let branch = self.branch_pr();
         links.retain(|l| branch.as_ref().is_none_or(|pr| pr.url != *l));
-        if self.pulls_loading() && branch.is_none() {
-            heading(ui, "This branch");
-            ui.label(RichText::new("Reading checks…").color(p().muted));
-            for width in [0.7, 0.5, 0.6] {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width() * width, 14.0), Sense::hover());
-                ui.painter().rect_filled(rect, 5, p().tint);
-            }
-            return;
-        }
-        if branch.is_none() && links.is_empty() && !loading {
-            return empty(ui, "No pull requests yet", "Ones opened or mentioned in this thread show here.");
-        }
-        egui::ScrollArea::vertical().id_salt("pulls-panel").auto_shrink([false, true]).show(ui, |ui| {
-            if let Some(pr) = &branch {
-                heading(ui, "This branch");
-                self.pr_rows(ui, pr, true);
-            }
-            if !links.is_empty() {
-                heading(ui, "In this thread");
-            }
-            for link in &links {
-                let short = link.trim_start_matches("https://github.com/").replace("/pull/", " #");
-                let response = row(ui, &short, false, 0.0, |ui| {
-                    ui.style_mut().interaction.selectable_labels = false;
-                    ui.label(ico(icon::GITHUB_LOGO).color(p().link));
-                    ui.add(egui::Label::new(RichText::new(&short).color(p().text)).truncate());
-                });
-                if response.on_hover_text(link).clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(link));
-                }
-            }
-        });
+        let mut browser = std::mem::take(&mut self.pull_browser);
+        browser.show(ui, self, branch.as_ref(), &links, loading);
+        self.pull_browser = browser;
     }
 
     pub(super) fn usage_content(&mut self, ui: &mut Ui) {
