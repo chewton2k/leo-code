@@ -489,9 +489,13 @@ impl GitHistory {
             hot.insert("git-history-filter", filter.rect);
             egui::Popup::menu(&filter).width(210.0).show(|ui| {
                 if let Some(default) = default {
-                    let fold = ui.checkbox(&mut self.fold, "Fold merged")
-                        .on_hover_text(format!("Show only {} and work that is not merged yet", default.name));
-                    hot.insert("git-history-fold", fold.rect);
+                    ui.horizontal(|ui| {
+                        ui.label("Fold merged").on_hover_text(format!("Show only {} and work that is not merged yet", default.name));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            switch(ui, "Fold merged", &mut self.fold);
+                            hot.insert("git-history-fold", ui.min_rect());
+                        });
+                    });
                     ui.separator();
                 }
                 if let Some((_, _, view)) = &self.view {

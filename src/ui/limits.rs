@@ -61,7 +61,7 @@ fn provider_limits(ui: &mut Ui, provider: Provider, rows: &[Window], now: i64) {
         ui.label(RichText::new(provider.short_label()).font(medium(14.0)).color(p().text));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let text = if summary.is_empty() { "No limits reported yet" } else { &summary };
-            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(if low { p().warn } else { p().muted })).truncate())
+            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(if low { p().bad } else { p().muted })).truncate())
                 .on_hover_text(text);
         });
     });
@@ -83,12 +83,7 @@ fn provider_limits(ui: &mut Ui, provider: Provider, rows: &[Window], now: i64) {
                 tip.push_str(&format!(" · Even pace: {pace:.0}% left"));
             }
             let (rect, response) = ui.allocate_exact_size(egui::vec2(width.max(0.0), 5.0), Sense::hover());
-            ui.painter().rect_filled(rect, 2, p().line);
-            let used = (100.0 - left.clamp(0.0, 100.0)) / 100.0;
-            if used > 0.0 {
-                ui.painter().rect_filled(rect.with_max_x(rect.left() + rect.width() * used as f32), 2,
-                    if left <= LOW_PLAN_PERCENT { p().warn } else { p().muted });
-            }
+            plan_bar(ui, rect, left);
             response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &tip));
             response.on_hover_text(tip);
         }

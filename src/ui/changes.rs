@@ -906,11 +906,16 @@ impl App {
         let mut revert = false;
         egui::Popup::menu(&more).show(|ui| {
             menu_rows(ui);
-            let wrap = ui.checkbox(&mut self.editor.wrap, "Wrap long lines");
-            self.hot.insert("editor-wrap", wrap.rect);
-            if wrap.clicked() {
-                ui.close();
-            }
+            ui.horizontal(|ui| {
+                ui.label("Wrap long lines");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let toggled = switch(ui, "Wrap long lines", &mut self.editor.wrap);
+                    self.hot.insert("editor-wrap", ui.min_rect());
+                    if toggled {
+                        ui.close();
+                    }
+                });
+            });
             if ui.button("Copy path").clicked() {
                 ui.ctx().copy_text(rel.to_owned());
                 self.toast_as(Tone::Good, "Copied path");
