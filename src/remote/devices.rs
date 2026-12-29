@@ -48,7 +48,7 @@ pub(super) fn needs(method: &str, parts: &[&str]) -> Level {
     match (method, parts) {
         ("GET", ["api", "threads" | "usage" | "push" | "settings" | "env" | "envs"]) => Look,
         ("GET", ["api", "envs", "peers"]) => Approve,
-        ("GET", ["api", "threads", _] | ["api", "threads", _, "changes" | "files" | "file" | "pulls"] | ["api", "threads", _, "pr", "check-log" | "detail"] | ["api", "threads", _, "media", _, _]) => Look,
+        ("GET", ["api", "threads", _] | ["api", "threads", _, "changes" | "files" | "file" | "pulls"] | ["api", "threads", _, "pr", "check-log" | "detail"] | ["api", "threads", _, "review", _] | ["api", "threads", _, "media", _, _]) => Look,
         ("GET", ["api", "projects", _, "icon"] | ["api", "sky", _]) => Look,
         ("POST", ["api", "history"] | ["api", "push", "status" | "subscribe" | "unsubscribe"] | ["api", "preview", "stop"]) => Look,
         ("POST", ["api", "env", "unlink"] | ["api", "envs", "refresh"]) => Look,
@@ -60,7 +60,7 @@ pub(super) fn needs(method: &str, parts: &[&str]) -> Level {
         ("POST", ["api", "threads", _, "messages" | "stop" | "model" | "archive" | "unarchive" | "plan"]) => Send,
         ("POST", ["api", "threads", _, "rules"] | ["api", "threads", _, "rules", "undo"]) => Send,
         ("POST", ["api", "threads", _, "pr", "fix" | "ask"]) => Send,
-        ("POST", ["api", "threads", _, "check", _]) => Send,
+        ("POST", ["api", "threads", _, "check", _] | ["api", "threads", _, "review", _]) => Send,
         ("POST", ["api", "threads", _, "approvals", _]) => Approve,
         ("POST", ["api", "threads", _, "pr", "create" | "merge" | "preview" | "post"]) => Approve,
         ("POST", ["api", "favorites" | "folders" | "projects"]) => Approve,

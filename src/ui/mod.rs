@@ -38,6 +38,7 @@ mod picker;
 mod preview;
 mod pr_helper;
 mod remote_view;
+mod review;
 mod shells;
 mod activity;
 mod animals;
@@ -207,6 +208,7 @@ pub struct App {
     second: Option<(Provider, String, String)>,
     compare: Option<compare::Compare>,
     captain_form: Option<captains::Form>,
+    review_page: Option<review::ReviewPage>,
     keeping: Option<compare::Keeping>,
     uncommitted: compare::Uncommitted,
     providers: Option<ProviderChecks>,
@@ -465,6 +467,7 @@ impl App {
             second: None,
             compare: None,
             captain_form: None,
+            review_page: None,
             keeping: None,
             uncommitted: Default::default(),
             providers: Default::default(),
@@ -544,7 +547,7 @@ impl App {
         }
         self.show_agents = false;
         self.show_settings = false;
-        (self.compare, self.captain_form) = (None, None);
+        (self.compare, self.captain_form, self.review_page) = (None, None, None);
         self.unseed();
         self.opening = None;
         self.project = Some(id);
@@ -785,7 +788,7 @@ impl App {
     }
 
     fn page_open(&self) -> bool {
-        self.show_agents || self.compare.is_some() || self.captain_form.is_some()
+        self.show_agents || self.compare.is_some() || self.captain_form.is_some() || self.review_page.is_some()
     }
 
     fn provider_enabled(&mut self) -> bool {
@@ -1127,7 +1130,7 @@ impl App {
         }
         if esc && self.page_open() {
             if !std::mem::take(&mut self.show_agents) {
-                (self.compare, self.captain_form) = (None, None);
+                (self.compare, self.captain_form, self.review_page) = (None, None, None);
             }
             return false;
         }
@@ -1341,7 +1344,7 @@ impl App {
 
     fn set_panel(&mut self, open: bool) {
         self.show_agents = false;
-        (self.compare, self.captain_form) = (None, None);
+        (self.compare, self.captain_form, self.review_page) = (None, None, None);
         self.show_settings = false;
         self.show_changes = open;
         if self.show_changes && self.changes_job.is_none() {
@@ -1541,6 +1544,15 @@ impl eframe::App for App {
         if self.thread.is_some() || self.composing {
             (self.compare, self.captain_form) = (None, None);
         }
+        if self.show_agents
+            || self.compare.is_some()
+            || self.captain_form.is_some()
+            || self.remote_open()
+            || self.composing
+            || self.review_page.as_ref().is_some_and(|r| self.thread.as_deref() != Some(r.thread.as_str()))
+        {
+            self.review_page = None;
+        }
         self.poll_keep();
         self.sync_draft();
         let was_settings = self.show_settings;
@@ -1552,7 +1564,7 @@ impl eframe::App for App {
         self.sidebar(ui);
         self.hold_view(&ctx);
         self.sync_draft();
-        let bare = (self.show_agents && self.history) || self.compare.is_some() || self.captain_form.is_some();
+        let bare = (self.show_agents && self.history) || self.compare.is_some() || self.captain_form.is_some() || self.review_page.is_some();
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let sidebar_shown = ctx.animate_bool_responsive(egui::Id::new("sidebar").with("animation"), !self.sidebar_hidden);
         if bare && sidebar_shown < 1.0 && !full && cfg!(target_os = "macos") {

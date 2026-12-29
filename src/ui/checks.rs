@@ -36,6 +36,7 @@ pub(super) struct Verdict<'a> {
     pub tone: Tone,
     pub meta: String,
     pub note: &'a str,
+    pub openable: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -43,6 +44,7 @@ pub(super) enum Press {
     Rerun,
     Send,
     Cancel,
+    OpenReview,
 }
 
 pub(super) fn check_state(item: &Item, running: bool) -> (Line<'_>, (&'static str, Tone), Option<Provider>) {
@@ -68,16 +70,34 @@ fn took(ms: u64) -> String {
     }
 }
 
-pub(super) fn verdict(by: Provider, state: Reviewed, running: bool, note: &str) -> Verdict<'_> {
+pub(super) fn verdict<'a>(by: Provider, state: Reviewed, running: bool, note: &'a str, data: Option<&crate::core::ReviewData>) -> Verdict<'a> {
     let (tone, meta) = match state {
         Reviewed::Running if running => (Tone::Running, "Reviewing".into()),
         Reviewed::Running => (Tone::Quiet, "Stopped".into()),
         Reviewed::Found(0) => (Tone::Good, "No issues".into()),
-        Reviewed::Found(1) => (Tone::Warn, "1 comment".into()),
-        Reviewed::Found(n) => (Tone::Warn, format!("{n} comments")),
+        Reviewed::Found(n) => {
+            let label = data.map(|d| {
+                let (bugs, risks, notes) = d.counts();
+                if bugs + risks + notes == 0 {
+                    return "No issues".into();
+                }
+                let parts: Vec<String> = [
+                    (bugs, "bug", "bugs"),
+                    (risks, "risk", "risks"),
+                    (notes, "note", "notes"),
+                ]
+                .into_iter()
+                .filter(|&(count, ..)| count > 0)
+                .map(|(count, one, many)| format!("{count} {}", if count == 1 { one } else { many }))
+                .collect();
+                parts.join(" · ")
+            }).unwrap_or_else(|| if n == 1 { "1 comment".into() } else { format!("{n} comments") });
+            let tone = if label == "No issues" { Tone::Good } else { Tone::Warn };
+            (tone, label)
+        }
         Reviewed::Failed => (Tone::Bad, "Failed".into()),
     };
-    Verdict { by, tone, meta, note: if state == Reviewed::Failed { note } else { "" } }
+    Verdict { by, tone, meta, note: if state == Reviewed::Failed { note } else { "" }, openable: data.is_some() }
 }
 
 pub(super) fn show(
@@ -114,14 +134,29 @@ pub(super) fn show(
             row(ui, id.with(n), line);
         }
         if let Some(review) = review {
-            ui.horizontal(|ui| {
+            let rhead = ui.horizontal(|ui| {
                 ui.set_min_height(24.0);
                 ui.add(provider_logo(review.by, 14.0));
                 ui.label(RichText::new(format!("{} review", review.by.short_label())).color(p().text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if review.openable {
+                        ui.label(ico(icon::ARROW_RIGHT).size(12.0).color(p().link));
+                        ui.label(RichText::new("Open review").font(medium(12.0)).color(p().link));
+                    }
                     ui.label(RichText::new(&review.meta).size(12.0).color(review.tone.color()));
                 });
             });
+            if review.openable {
+                let hit = ui.interact(rhead.response.rect.expand2(egui::vec2(4.0, 2.0)), id.with("open-review"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Open review"));
+                if hit.hovered() || hit.has_focus() {
+                    ui.painter().rect_filled(rhead.response.rect.expand2(egui::vec2(4.0, 2.0)), 6, p().wash);
+                }
+                if hit.clicked() {
+                    pressed = Some(Press::OpenReview);
+                }
+            }
             if !review.note.is_empty() {
                 ui.add(egui::Label::new(RichText::new(review.note).size(12.0).color(p().muted)).wrap());
             }
@@ -197,10 +232,13 @@ impl App {
         let item = run[0];
         let running = self.core.checking(&item.id);
         let (line, chip, then) = check_state(item, running);
-        let review = run.get(1).and_then(|r| match r.kind {
-            Kind::Review { by, state } => Some(verdict(by, state, self.core.reviewing(&r.id), &r.detail)),
+        let review_item = run.get(1).copied().filter(|r| matches!(r.kind, Kind::Review { .. }));
+        let review_id = review_item.map(|r| r.id.clone());
+        let review_data = review_item.map(|r| r.review());
+        let review = review_item.and_then(|r| match r.kind {
+            Kind::Review { by, state } => Some(verdict(by, state, self.core.reviewing(&r.id), &r.detail, review_data.as_ref())),
             _ => None,
-        }).or_else(|| then.filter(|_| chip.1 != Tone::Good).map(|by| Verdict { by, tone: Tone::Quiet, meta: "Waiting for the check".into(), note: "" }));
+        }).or_else(|| then.filter(|_| chip.1 != Tone::Good).map(|by| Verdict { by, tone: Tone::Quiet, meta: "Waiting for the check".into(), note: "", openable: false }));
         let idle = !t.busy() && !self.in_side_chat;
         let mut buttons = Vec::new();
         if running {
@@ -216,6 +254,11 @@ impl App {
             Some(Press::Send) => {
                 let (line, ..) = check_state(item, false);
                 self.core.send(&t.id, &fix_request(&item.text, line.log));
+            }
+            Some(Press::OpenReview) => {
+                if let Some(id) = review_id {
+                    self.open_review(t.id.clone(), id);
+                }
             }
             _ => {}
         }

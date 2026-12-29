@@ -25,6 +25,8 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/core/turn.rs` | how a turn ends: stop and failure outcomes, queued messages, retries, switching provider, waking a waiting lead |
 | `src/core/pr_helper.rs` | Read-only pull request answers, findings and posting a confirmed preview |
 | `src/core/review.rs` | the read-only second review by the other provider: how it is run, and its findings |
+| `src/core/opinion.rs` | the plan card: when it shows, and the other provider checking a plan before building |
+| `src/core/checks.rs` | the project's check command after a turn and the review that follows it |
 | `src/core/plan.rs` | each day's share of a provider's weekly plan, estimated per thread |
 | `src/core/schedule.rs` | scheduled runs: when each is next due, firing it once, and its thread |
 | `src/core/pulls.rs` | watches a thread's pull request: fixing failed checks up to a cap, committing each fix for the person to push, merging when ready |
@@ -70,6 +72,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/usage.rs` | CPU, memory and disk gauges and their graph over time |
 | `src/ui/sections.rs` | the Overview card's sections and dragging them into a new order |
 | `src/ui/diff.rs` | diffs in the side panel: unified and split rows, line comments, hunk stage/unstage/discard and undo |
+| `src/ui/review.rs` | a thread's review page: verdict, diffs with comments, fix, ask and dismiss |
 | `src/ui/details.rs` | the Overview card: folder, editor, scripts, branch, PR checks and merge, agents, context, machine load |
 | `src/ui/sky.rs` | pixel-art backgrounds behind threads, dark mode only |
 | `src/ui/changes.rs` | the side panel (launcher, Changes, Files editor, full view), terminal drawer |

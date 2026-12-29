@@ -185,6 +185,7 @@ const PATHS = {
   checkcircle: ["M8.5 12.5l2.5 2.5 4.5-5"],
   stop: ["M7 7h10v10H7z"],
   play: ["M8 5l11 7-11 7z"],
+  bolt: ["M13 3L5 14h6l-1 7 8-11h-6l1-7z"],
   refresh: ["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"],
   gauge: ["M12 14l4-4", "M3.34 19a10 10 0 1 1 17.32 0"],
   lock: ["M7 11V8a5 5 0 0 1 10 0v3", "M5 11h14v10H5z"],
@@ -304,6 +305,13 @@ let prFinding = null;
 let prProviderChoice = null;
 let prOpenLines = new Set();
 let prLastActive = false;
+let reviewThread = "";
+let reviewItem = "";
+let reviewData = null;
+let reviewOpenFiles = new Map();
+let reviewOpenNotes = new Map();
+let reviewSent = new Set();
+let reviewLastRunning = false;
 let keepWorkingData = { mode: "off", at: null, time: "23:00", count: 0, running: 0 };
 let keepPick = "time";
 let keepTime = "23:00";
@@ -1129,6 +1137,7 @@ function viewKey(v) {
   if (v.name === "file") return "file:" + v.arg + ":" + (v.path || "");
   if (v.name === "pulls") return "pulls:" + v.arg;
   if (v.name === "pr") return "pr:" + v.arg + ":" + (v.number || "");
+  if (v.name === "review") return "review:" + v.arg + ":" + (v.item || "");
   if (v.name === "run") return "run:" + v.arg;
   if (v.name === "terminal") return "terminal:" + v.arg;
   if (v.name === "setting") return "setting:" + v.arg;
@@ -6007,9 +6016,115 @@ function planItemCard(item, canSend) {
   return planCard(by, item.reviewState, opinion.running, opinion, [], Boolean(opinion.act), item.id, canSend);
 }
 
+function reviewHash(thread, itemId) {
+  return "review=" + encodeURIComponent(decodeURIComponent(thread)) + "&i=" + encodeURIComponent(itemId);
+}
+
+function reviewFindingKey(f) {
+  return JSON.stringify([f.path || "", Number(f.line) || 0, f.note || ""]);
+}
+
+function reviewPlural(n) {
+  return n === 1 ? "" : "s";
+}
+
+function reviewSeverityMeta(severity) {
+  if (severity === "bug") return ["Bug", "Bugs", "is-bug"];
+  if (severity === "note") return ["Note", "Notes", "is-note"];
+  return ["Risk", "Risks", "is-risk"];
+}
+
+function reviewChip(label, cls, pulse) {
+  const chip = el("span", "rv-chip " + cls);
+  if (pulse) chip.append(el("span", "rv-pulse"));
+  chip.append(el("span", "", label));
+  return chip;
+}
+
+function reviewSeverityChips(bugs, risks, notes) {
+  const wrap = el("div", "rv-chips");
+  for (const [sev, count] of [["bug", bugs], ["risk", risks], ["note", notes]]) {
+    if (count > 0) {
+      const [one, many, cls] = reviewSeverityMeta(sev);
+      wrap.append(reviewChip(`${count} ${count === 1 ? one : many}`, cls));
+    }
+  }
+  return wrap;
+}
+
+function reviewCard(item) {
+  const r = item.review || {};
+  const by = String(r.by || item.reviewBy || "codex").toLowerCase();
+  const byLabel = r.byLabel || providerShort(by);
+  const state = item.reviewState;
+  const isRunning = state === "Running" && Boolean(r.running);
+  const isStopped = state === "Running" && !r.running;
+  const isFailed = state === "Failed";
+  const isFound = state && typeof state === "object" && state.Found !== undefined;
+  const foundCount = isFound ? Number(state.Found) || 0 : 0;
+  const bugs = Number(r.bugs) || 0;
+  const risks = Number(r.risks) || 0;
+  const notes = Number(r.notes) || 0;
+  const fileCount = Number(r.files) || 0;
+  const added = Number(r.added) || 0;
+  const removed = Number(r.removed) || 0;
+  const canOpen = item.canOpen !== false;
+
+  const card = button("", "card rv-card" + (isFailed ? " is-failed" : "") + (canOpen ? "" : " is-static"), () => {
+    if (canOpen) go(reviewHash(current, item.id));
+  });
+  if (!canOpen) card.disabled = true;
+
+  const head = el("div", "rv-card-head");
+  const title = el("div", "rv-card-title");
+  title.append(logo(by), el("span", "rv-card-name", item.text || "Review the changes"));
+  let statusNode;
+  if (isRunning) statusNode = reviewChip("running", "is-busy", true);
+  else if (isStopped) statusNode = reviewChip("stopped", "is-quiet");
+  else if (isFailed) statusNode = reviewChip("failed", "is-bad");
+  else if (foundCount === 0 || bugs + risks + notes === 0) statusNode = reviewChip("no issues", "is-good");
+  else statusNode = reviewSeverityChips(bugs, risks, notes);
+  head.append(title, statusNode);
+  card.append(head);
+
+  let summaryText = "";
+  if (isRunning) {
+    summaryText = fileCount > 0 ? `${byLabel} is reading ${fileCount} file${reviewPlural(fileCount)}` : `${byLabel} is reading the changes…`;
+  } else if (isStopped) {
+    summaryText = "Review stopped before finishing.";
+  } else if (isFailed) {
+    summaryText = String(r.error || "").trim();
+  } else if (foundCount === 0) {
+    summaryText = r.summary || "No issues found in the reviewed changes.";
+  } else if (isFound) {
+    if (r.summary) summaryText = r.summary;
+    else if (bugs + risks + notes === 0) summaryText = "All flagged findings were dismissed.";
+    else summaryText = r.firstTitle || r.firstNote || "";
+  }
+  if (summaryText) card.append(el("p", "rv-card-summary", summaryText));
+
+  const foot = el("div", "rv-card-foot");
+  let metaText = `${byLabel} · read only`;
+  if (fileCount > 0) {
+    metaText += ` · ${fileCount} file${reviewPlural(fileCount)} · +${added} \u2212${removed}`;
+  } else if (isFound) {
+    const count = Number(r.comments) || 0;
+    metaText += count === 0 ? " · no comments" : count === 1 ? " · 1 comment" : ` · ${count} comments`;
+  }
+  foot.append(el("span", "rv-card-meta", metaText));
+  if (canOpen) {
+    const open = el("span", "rv-card-open");
+    open.append(el("span", "", "Open review"), icon("chevron", "rv-open-ico"));
+    foot.append(open);
+  }
+  card.append(foot);
+  return card;
+}
+
 function entry(item) {
   if (item.kind === "approval") return approval(item);
   if (item.kind === "check") return checkCard(item, item.canSend);
+  if (item.kind === "review") return reviewCard(item);
   if (item.kind === "opinion") return planItemCard(item, item.canSend);
   if (item.kind === "tool") return toolNode(item, false);
   if (item.kind === "child") {
@@ -8513,6 +8628,7 @@ function showThread(data) {
       }
       enriched = { ...item, review, canSend: canSendHere && !locked };
     } else if (item.kind === "opinion") enriched = { ...item, canSend: canSendHere && !locked };
+    else if (item.kind === "review") enriched = { ...item, canOpen: !remote };
     else if (item.kind === "child") enriched = { ...item, agent: crew.get(item.thread) };
     else if ((locked || !canApproveHere) && item.waiting) enriched = { ...item, locked: true };
     const node = cached(item.id, enriched, () => entry(enriched), isNew);
@@ -8808,6 +8924,7 @@ const screens = {
   file: showFile,
   pulls: showPulls,
   pr: showPrDetail,
+  review: showReview,
   run: showRun,
   terminal: startTermView,
   new: showNew,
@@ -8822,6 +8939,432 @@ function pullsHash(thread) {
 
 function prHash(thread, number) {
   return "pr=" + encodeURIComponent(decodeURIComponent(thread)) + "&n=" + encodeURIComponent(String(number));
+}
+
+function reviewAskQuote(f) {
+  let q = `\`${f.path}:${f.line}\``;
+  if (f.title) q += ` \u2014 ${f.title}`;
+  if (f.text) q += `\n\`${f.text}\``;
+  if (f.note) q += `\n${f.note}`;
+  return q;
+}
+
+function effectiveReviewFiles(rev) {
+  const files = Array.isArray(rev?.files) ? rev.files.map((f) => ({
+    path: String(f.path || ""),
+    summary: String(f.summary || ""),
+    added: Number(f.added) || 0,
+    removed: Number(f.removed) || 0,
+    lines: Array.isArray(f.lines) ? f.lines : [],
+    nums: Array.isArray(f.nums) ? f.nums : [],
+  })) : [];
+  const comments = Array.isArray(rev?.comments) ? rev.comments : [];
+  for (const c of comments) {
+    const p = String(c.path || "");
+    if (!files.some((f) => f.path === p)) {
+      files.push({ path: p, summary: "", added: 0, removed: 0, lines: [], nums: [] });
+    }
+  }
+  return files;
+}
+
+function reviewFileOpenDefault(file, fileComments, isFirst, hasAnyPrimary) {
+  if (fileComments.some((c) => c.severity !== "note")) return true;
+  if (!hasAnyPrimary && isFirst && file.lines.length > 0) return true;
+  return false;
+}
+
+function reviewLineMatches(c, pair) {
+  const target = c.new_side ? (Number(pair[1]) || 0) : (Number(pair[0]) || 0);
+  return target > 0 && Number(c.line) === target;
+}
+
+function reviewSuggestionBox(beforeText, afterText) {
+  const box = el("div", "rv-sugg");
+  const head = el("div", "rv-sugg-head");
+  head.append(el("span", "rv-sugg-label", "Suggested change"));
+  const copyBtn = button("", "rv-pill is-quiet", () => {
+    navigator.clipboard?.writeText(afterText)
+      .then(() => note("Copied suggestion", "good"))
+      .catch(() => note("Could not copy", "error"));
+  });
+  copyBtn.append(icon("copy", "rv-btn-ico"), el("span", "", "Copy"));
+  head.append(copyBtn);
+  box.append(head);
+
+  const code = el("div", "rv-code-scroll rv-sugg-code");
+  if (beforeText) {
+    for (const line of String(beforeText).split("\n")) {
+      const row = el("div", "rv-sugg-line is-del");
+      row.append(el("span", "rv-sugg-sign", "\u2212"), el("span", "rv-sugg-text", line));
+      code.append(row);
+    }
+  }
+  for (const line of String(afterText).split("\n")) {
+    const row = el("div", "rv-sugg-line is-add");
+    row.append(el("span", "rv-sugg-sign", "+"), el("span", "rv-sugg-text", line));
+    code.append(row);
+  }
+  box.append(code);
+  return box;
+}
+
+async function runReviewAction(data, finding, actionName, control) {
+  if (control) control.disabled = true;
+  const path = `/api/threads/${current}/review/${encodeURIComponent(reviewItem)}`;
+  const body = { action: actionName, path: finding.path, line: Number(finding.line) || 0, note: finding.note || "" };
+  try {
+    await apiAction(path, body, 15000);
+    if (actionName === "fix") {
+      reviewSent.add(reviewFindingKey(finding));
+      note(`Sent fix to ${data.providerLabel || "agent"}`, "good");
+    } else {
+      note("");
+    }
+    const threadCacheKey = "thread:" + current;
+    if (viewCache.has(threadCacheKey)) viewCache.delete(threadCacheKey);
+    poll();
+  } catch (error) {
+    if (error?.status === 401) return signedOut();
+    const msg = error?.status === 403
+      ? (data.walled ? "Actions on walled threads stay on your Mac." : NOT_ALLOWED)
+      : error?.status === 409
+        ? (actionName === "fix" && data.busy ? "Wait for the agent to finish." : "That finding is no longer available.")
+        : "That did not go through. Try again.";
+    note(msg, "error");
+    if (control) control.disabled = false;
+  }
+}
+
+function reviewFindingCard(data, by, f, canAct, canAsk) {
+  const fKey = reviewFindingKey(f);
+  const isSent = reviewSent.has(fKey);
+  const [sevLabel, , sevCls] = reviewSeverityMeta(f.severity);
+  const card = el("div", "rv-finding " + (isSent ? "is-sent" : sevCls));
+
+  const head = el("div", "rv-finding-head");
+  const left = el("div", "rv-finding-left");
+  left.append(logo(by), isSent ? reviewChip("Sent to agent", "is-good") : reviewChip(sevLabel, sevCls));
+  head.append(left, el("span", "rv-line-no", `L${Number(f.line) || 0}`));
+  card.append(head);
+  if (f.title) card.append(el("h4", "rv-finding-title", f.title));
+
+  if (f.note) card.append(el("p", "rv-finding-note", f.note));
+  if (f.suggestion) card.append(reviewSuggestionBox(f.text || "", f.suggestion));
+
+  if (canAct || canAsk) {
+    const actions = el("div", "rv-actions");
+    if (canAct) {
+      if (isSent) {
+        const done = el("span", "rv-pill is-good");
+        done.append(icon("check", "rv-btn-ico"), el("span", "", "Fixing"));
+        actions.append(done);
+      } else {
+        const fixBtn = button("", "rv-pill is-fix", () => runReviewAction(data, f, "fix", fixBtn));
+        fixBtn.disabled = Boolean(data.busy);
+        if (data.busy) fixBtn.title = "Wait for the agent to finish";
+        fixBtn.append(icon("bolt", "rv-btn-ico"), el("span", "", "Fix"));
+        actions.append(fixBtn);
+      }
+    }
+    if (canAsk) {
+      const askBtn = button("", "rv-pill is-quiet", () => {
+        const key = encodeURIComponent(decodeURIComponent(current));
+        const existing = (unsent.get(key) || "").trimEnd();
+        const quote = reviewAskQuote(f);
+        unsent.set(key, existing ? `${existing}\n\n${quote}` : quote);
+        replace("t=" + encodeURIComponent(decodeURIComponent(current)), "back");
+        requestAnimationFrame(() => message.focus());
+      });
+      askBtn.append(icon("chat", "rv-btn-ico"), el("span", "", "Ask"));
+      actions.append(askBtn);
+    }
+    if (canAct) {
+      const dismissBtn = button("", "rv-pill is-quiet", () => runReviewAction(data, f, "dismiss", dismissBtn));
+      dismissBtn.append(icon("x", "rv-btn-ico"), el("span", "", "Dismiss"));
+      actions.append(dismissBtn);
+    }
+    card.append(actions);
+  }
+  return card;
+}
+
+function reviewFileCard(data, by, file, fileComments, open, notesOpen, canAct, canAsk) {
+  const primary = fileComments.filter((c) => c.severity !== "note");
+  const notes = fileComments.filter((c) => c.severity === "note");
+  const wrap = el("section", "card rv-file-card");
+  wrap.dataset.rvFile = file.path;
+
+  const head = button("", "rv-file-head", () => {
+    reviewOpenFiles.set(file.path, !open);
+    if (reviewData) showReview(reviewData);
+  });
+  head.setAttribute("aria-expanded", String(open));
+  const left = el("div", "rv-file-head-left");
+  left.append(icon("chevronDown", "rv-caret fold-turn" + (open ? " is-open" : "")), el("span", "rv-file-path", file.path));
+  if (primary.length > 0) left.append(el("span", "rv-count-pill", String(primary.length)));
+  const right = el("span", "diff-counts");
+  if (file.added > 0 || file.removed > 0) {
+    right.append(el("span", "add", `+${file.added}`), el("span", "del", `\u2212${file.removed}`));
+  }
+  head.append(left, right);
+  wrap.append(head);
+
+  if (!open) return wrap;
+
+  const body = el("div", "rv-file-body");
+  const matched = new Array(primary.length).fill(false);
+  const lineCount = Math.min(file.lines.length, file.nums.length);
+  if (lineCount > 0) {
+    let scroller = null;
+    const ensureScroller = () => {
+      if (!scroller) {
+        scroller = el("div", "rv-code-scroll");
+        body.append(scroller);
+      }
+      return scroller;
+    };
+    for (let idx = 0; idx < lineCount; idx += 1) {
+      const text = String(file.lines[idx] ?? "");
+      const pair = Array.isArray(file.nums[idx]) ? file.nums[idx] : [0, 0];
+      const oldN = Number(pair[0]) || 0;
+      const newN = Number(pair[1]) || 0;
+      const isHunk = text.startsWith("@@");
+      const isAdd = !isHunk && text.startsWith("+");
+      const isDel = !isHunk && text.startsWith("-");
+      const hits = [];
+      for (let hi = 0; hi < primary.length; hi += 1) {
+        if (reviewLineMatches(primary[hi], pair)) hits.push(hi);
+      }
+      const stripe = hits.map((hi) => primary[hi]).find((c) => !reviewSent.has(reviewFindingKey(c)));
+      const row = el(
+        "div",
+        "rv-diff-line"
+          + (isHunk ? " is-hunk" : isAdd ? " is-add" : isDel ? " is-del" : "")
+          + (stripe ? " has-" + (stripe.severity === "bug" ? "bug" : stripe.severity === "note" ? "note" : "risk") : ""),
+      );
+      if (!isHunk) {
+        row.append(el("span", "rv-num", oldN > 0 ? String(oldN) : ""), el("span", "rv-num", newN > 0 ? String(newN) : ""));
+      }
+      row.append(el("span", "rv-code", text));
+      ensureScroller().append(row);
+
+      if (hits.length > 0) {
+        scroller = null;
+        const inline = el("div", "rv-inline-findings");
+        for (const hi of hits) {
+          matched[hi] = true;
+          inline.append(reviewFindingCard(data, by, primary[hi], canAct, canAsk));
+        }
+        body.append(inline);
+      }
+    }
+  }
+
+  const unmatched = primary.filter((_, i) => !matched[i]);
+  if (unmatched.length > 0) {
+    const box = el("div", "rv-inline-findings");
+    for (const f of unmatched) box.append(reviewFindingCard(data, by, f, canAct, canAsk));
+    body.append(box);
+  }
+
+  if (notes.length > 0) {
+    const toggle = button("", "rv-notes-toggle", () => {
+      reviewOpenNotes.set(file.path, !notesOpen);
+      if (reviewData) showReview(reviewData);
+    });
+    toggle.setAttribute("aria-expanded", String(notesOpen));
+    const nLeft = el("div", "rv-notes-left");
+    nLeft.append(
+      icon("chevronDown", "rv-caret fold-turn" + (notesOpen ? " is-open" : "")),
+      reviewChip(String(notes.length), "is-note"),
+      el("span", "rv-notes-label", `Low-priority note${reviewPlural(notes.length)}`),
+    );
+    toggle.append(nLeft, el("span", "rv-notes-action", notesOpen ? "Hide" : "Show"));
+    body.append(toggle);
+    if (notesOpen) {
+      const box = el("div", "rv-inline-findings");
+      for (const f of notes) box.append(reviewFindingCard(data, by, f, canAct, canAsk));
+      body.append(box);
+    }
+  }
+
+  wrap.append(body);
+  return wrap;
+}
+
+function showReview(data) {
+  reviewData = data;
+  viewCache.set(viewKey(view), data);
+  const by = String(data.by || "codex").toLowerCase();
+  const byLabel = data.byLabel || providerShort(by);
+  const state = data.state;
+  const isRunning = state === "Running" && Boolean(data.running);
+  const isStopped = state === "Running" && !data.running;
+  const isFailed = state === "Failed";
+  const isFound = state && typeof state === "object" && state.Found !== undefined;
+  const foundCount = isFound ? Number(state.Found) || 0 : 0;
+  reviewLastRunning = isRunning;
+
+  byId("title").textContent = "Review";
+  subtitle(data.threadTitle || "");
+
+  const revObj = data.data || {};
+  const comments = Array.isArray(revObj.comments) ? revObj.comments : [];
+  const files = effectiveReviewFiles(revObj);
+  let bugs = 0;
+  let risks = 0;
+  let notes = 0;
+  for (const c of comments) {
+    if (c.severity === "bug") bugs += 1;
+    else if (c.severity === "note") notes += 1;
+    else risks += 1;
+  }
+  const added = files.reduce((sum, f) => sum + f.added, 0);
+  const removed = files.reduce((sum, f) => sum + f.removed, 0);
+  const locked = Boolean(data.archived || data.closed);
+  const canAsk = !locked && may("send");
+  const canAct = canAsk && !data.walled;
+
+  const customKey = JSON.stringify([
+    current,
+    reviewItem,
+    data,
+    canAct,
+    canAsk,
+    [...reviewOpenFiles.entries()],
+    [...reviewOpenNotes.entries()],
+    [...reviewSent.values()],
+  ]);
+
+  draw(data, () => {
+    const blocks = [];
+    const summary = el("section", "card rv-summary" + (isFailed ? " is-failed" : ""));
+    const top = el("div", "rv-summary-head");
+    const verdict = el("div", "rv-verdict");
+    let badgeIcon = "okCircle";
+    let badgeCls = "is-good";
+    let verdictText = "No issues found";
+    let pulseBadge = false;
+    if (isRunning) {
+      badgeCls = "is-busy";
+      verdictText = "Reviewing changes…";
+      pulseBadge = true;
+    } else if (isStopped) {
+      badgeIcon = "stopcircle";
+      badgeCls = "is-quiet";
+      verdictText = "Review stopped";
+    } else if (isFailed) {
+      badgeIcon = "badCircle";
+      badgeCls = "is-bad";
+      verdictText = "Couldn’t finish review";
+    } else if (foundCount === 0) {
+      badgeIcon = "okCircle";
+      badgeCls = "is-good";
+      verdictText = "No issues found";
+    } else if (bugs > 0) {
+      badgeIcon = "badCircle";
+      badgeCls = "is-bad";
+      verdictText = "Needs attention";
+    } else if (risks > 0) {
+      badgeIcon = "warning";
+      badgeCls = "is-warn";
+      verdictText = "Worth a look";
+    } else {
+      badgeIcon = "okCircle";
+      badgeCls = "is-good";
+      verdictText = "Looks good";
+    }
+    const badge = el("span", "rv-badge " + badgeCls);
+    badge.append(pulseBadge ? el("span", "rv-pulse") : icon(badgeIcon, "rv-badge-ico"));
+    verdict.append(badge, el("h3", "rv-verdict-title", verdictText));
+    top.append(verdict);
+    if (isFound && bugs + risks + notes > 0) {
+      top.append(reviewSeverityChips(bugs, risks, notes));
+    }
+    summary.append(top);
+
+    let metaText = `${byLabel} · read only`;
+    if (isFound && files.length > 0) {
+      metaText += ` · ${files.length} file${reviewPlural(files.length)} · +${added} \u2212${removed}`;
+    }
+    const meta = el("div", "rv-summary-meta");
+    meta.append(logo(by), el("span", "", metaText));
+    summary.append(meta);
+
+    if (isFailed && data.detail) {
+      summary.append(el("p", "rv-summary-text", String(data.detail).trim()));
+    } else if (isRunning && files.length > 0) {
+      const list = el("div", "rv-reading-list");
+      for (const f of files) {
+        const row = el("div", "rv-reading-row");
+        row.append(el("span", "rv-pulse"), el("span", "rv-file-path", f.path));
+        list.append(row);
+      }
+      summary.append(list);
+    } else if (isFound) {
+      const bodyText = revObj.summary
+        ? String(revObj.summary)
+        : (bugs + risks + notes === 0 && foundCount !== 0 ? "All flagged findings are dismissed." : "");
+      if (bodyText) summary.append(el("p", "rv-summary-text", bodyText));
+    }
+
+    if (isFound && files.length > 0) {
+      const fileList = el("div", "rv-file-list");
+      for (const f of files) {
+        const fComments = comments.filter((c) => c.path === f.path);
+        const hasCard = f.lines.length > 0 || fComments.length > 0;
+        const row = hasCard
+          ? button("", "rv-file-row", () => {
+              reviewOpenFiles.set(f.path, true);
+              showReview(data);
+              requestAnimationFrame(() => {
+                const target = [...content.querySelectorAll(".rv-file-card")].find((node) => node.dataset.rvFile === f.path);
+                target?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" });
+              });
+            })
+          : el("div", "rv-file-row is-static");
+        const main = el("div", "rv-file-row-main");
+        main.append(el("span", "rv-file-path", f.path));
+        if (f.summary) main.append(el("span", "rv-file-desc", f.summary));
+        const side = el("div", "rv-file-row-side");
+        if (f.added > 0 || f.removed > 0) {
+          const counts = el("span", "diff-counts");
+          counts.append(el("span", "add", `+${f.added}`), el("span", "del", `\u2212${f.removed}`));
+          side.append(counts);
+        }
+        const dots = el("span", "rv-dots");
+        if (fComments.length === 0) {
+          dots.append(icon("check", "rv-check-ok"));
+        } else {
+          for (const c of fComments.slice(0, 4)) {
+            dots.append(el("span", "rv-dot " + (c.severity === "bug" ? "is-bug" : c.severity === "note" ? "is-note" : "is-risk")));
+          }
+        }
+        side.append(dots);
+        row.append(main, side);
+        fileList.append(row);
+      }
+      summary.append(fileList);
+    }
+
+    blocks.push(summary);
+
+    if (!isFailed && files.length > 0) {
+      const hasAnyPrimary = comments.some((c) => c.severity !== "note");
+      files.forEach((f, idx) => {
+        const fComments = comments.filter((c) => c.path === f.path);
+        if (f.lines.length === 0 && fComments.length === 0) return;
+        const open = reviewOpenFiles.has(f.path)
+          ? reviewOpenFiles.get(f.path)
+          : reviewFileOpenDefault(f, fComments, idx === 0, hasAnyPrimary);
+        const notesOpen = Boolean(reviewOpenNotes.get(f.path));
+        blocks.push(reviewFileCard(data, by, f, fComments, open, notesOpen, canAct, canAsk));
+      });
+    }
+
+    return blocks;
+  }, customKey);
 }
 
 function prStateVisual(pr) {
@@ -9410,6 +9953,7 @@ function fetched(at) {
   if (at.name === "file") return apiAction(`/api/threads/${at.arg}/file?path=${encodeURIComponent(at.path || "")}`, undefined, 15000);
   if (at.name === "pulls") return apiAction(`/api/threads/${at.arg}/pulls`, undefined, 30000);
   if (at.name === "pr") return apiAction(`/api/threads/${at.arg}/pr/detail?number=${encodeURIComponent(String(at.number || ""))}${prLastActive ? "&cached=1" : ""}`, undefined, 30000);
+  if (at.name === "review") return apiAction(`/api/threads/${at.arg}/review/${encodeURIComponent(at.item || "")}`, undefined, 15000);
   if (at.name === "add") return api("/api/folders", { path: at.arg });
   if (at.name === "history") return api("/api/history", { query: historyQuery, shelf: historyShelf });
   if (at.name === "usage") return api("/api/usage");
@@ -9503,6 +10047,12 @@ async function poll() {
       if (at.name === "file") syncFileBar(null);
       return;
     }
+    if (at.name === "review") {
+      const retry = status === 403 || status === 404 ? null : button("Retry", "plain-action", () => poll());
+      const fallback = status === 403 ? "That review cannot be opened from your phone." : status === 404 ? "That review no longer exists." : "Could not reach your Mac.";
+      content.replaceChildren(stateCard("Review unavailable", error?.message || fallback, stateIcon("file"), retry));
+      return;
+    }
     if (at.name === "thread" && isRemoteMac(at.mac)) {
       const mac = macInfo(at.mac);
       const cached = viewCache.get(viewKey(at));
@@ -9523,9 +10073,9 @@ async function poll() {
       note("Cannot reach your Mac. Retrying…", "error");
     }
   }
-  const pause = at.name === "pr" && prLastActive && !failures
+  const pause = ((at.name === "pr" && prLastActive) || (at.name === "review" && reviewLastRunning)) && !failures
     ? 1500
-    : (at.name === "history" || at.name === "changes" || at.name === "pulls" || at.name === "pr") && !failures
+    : (at.name === "history" || at.name === "changes" || at.name === "pulls" || at.name === "pr" || at.name === "review") && !failures
       ? 10000
       : failures < 10
         ? 2000
@@ -9625,6 +10175,7 @@ function parse(hash) {
   if (hash.get("file")) return { name: "file", arg: encodeURIComponent(hash.get("file")), path: hash.get("path") || "", mac: "" };
   if (hash.get("pulls")) return { name: "pulls", arg: encodeURIComponent(hash.get("pulls")), mac: "" };
   if (hash.get("pr")) return { name: "pr", arg: encodeURIComponent(hash.get("pr")), number: Number(hash.get("n")) || 0, mac: "" };
+  if (hash.get("review")) return { name: "review", arg: encodeURIComponent(hash.get("review")), item: hash.get("i") || "", mac: "" };
   if (hash.get("t")) return { name: "thread", arg: encodeURIComponent(hash.get("t")), mac };
   if (hash.get("new")) return { name: "new", arg: hash.get("new"), mac };
   if (hash.has("add")) return { name: "add", arg: hash.get("add"), mac: "" };
@@ -9683,7 +10234,16 @@ function route() {
   const prevView = view;
   view = parse(new URLSearchParams(location.hash.slice(1)));
   if (prevView.name === "terminal" && (view.name !== "terminal" || prevView.arg !== view.arg)) stopTermView();
-  current = (view.name === "thread" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "pulls" || view.name === "pr" || view.name === "run" || view.name === "terminal") ? view.arg : "";
+  current = (view.name === "thread" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "pulls" || view.name === "pr" || view.name === "review" || view.name === "run" || view.name === "terminal") ? view.arg : "";
+  if (view.name === "review" && (reviewThread !== current || reviewItem !== (view.item || ""))) {
+    reviewThread = current;
+    reviewItem = view.item || "";
+    reviewData = null;
+    reviewOpenFiles.clear();
+    reviewOpenNotes.clear();
+    reviewSent.clear();
+    reviewLastRunning = false;
+  }
   if (view.name === "pulls" && pullsThread !== current) {
     pullsThread = current;
     pullsData = null;
@@ -9755,7 +10315,7 @@ function route() {
   }
   content.classList.toggle("chat", chatView);
   content.classList.toggle("terminal", termView);
-  content.classList.toggle("sub", view.name === "add" || view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "pulls" || view.name === "pr" || view.name === "run");
+  content.classList.toggle("sub", view.name === "add" || view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "pulls" || view.name === "pr" || view.name === "review" || view.name === "run");
   content.classList.toggle("barred", view.name === "changes" || view.name === "file" || view.name === "run");
   if (view.name !== "changes") syncChangesBar(null);
   if (view.name !== "file") syncFileBar(null);
@@ -9794,6 +10354,7 @@ function route() {
     files: "Files",
     pulls: "Pull requests",
     pr: view.number ? `#${view.number}` : "Pull request",
+    review: "Review",
     run: "Run",
     terminal: "Terminal",
     file: (view.path || "").split("/").pop() || "File",
@@ -9825,6 +10386,9 @@ function route() {
     byId("title").textContent = mac ? macShortName(mac.name) : "Mac";
     if (envsData) paintSettings();
   } else if (view.name === "changes") {
+    const preview = rowPreview.get(decodeURIComponent(current)) || viewCache.get("thread:" + current)?.thread;
+    if (preview) subtitle(preview.captain?.name || preview.title || "");
+  } else if (view.name === "review") {
     const preview = rowPreview.get(decodeURIComponent(current)) || viewCache.get("thread:" + current)?.thread;
     if (preview) subtitle(preview.captain?.name || preview.title || "");
   } else if (view.name === "terminal") {
@@ -10120,7 +10684,7 @@ window.addEventListener("keydown", (event) => {
     else if (infoSheetOpen) closeInfoSheet(true);
     else if (pickerOpen) closePicker(true);
     else if (projectSheetOpen) closeProjectSheet(true);
-    else if (view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "pulls" || view.name === "pr" || view.name === "run" || view.name === "terminal") byId("back").click();
+    else if (view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "pulls" || view.name === "pr" || view.name === "review" || view.name === "run" || view.name === "terminal") byId("back").click();
     else if (view.name === "settings" && searching) toggleSearch();
   }
 });
@@ -10161,7 +10725,7 @@ byId("back").addEventListener("click", () => {
   navDir = "back";
   if (history.state?.depth > 0) history.back();
   else if (view.name === "setting") replace("tab=settings", "back");
-  else if (view.name === "changes" || view.name === "run" || view.name === "pulls" || view.name === "terminal") replace("t=" + decodeURIComponent(current), "back");
+  else if (view.name === "changes" || view.name === "run" || view.name === "pulls" || view.name === "review" || view.name === "terminal") replace("t=" + decodeURIComponent(current), "back");
   else if (view.name === "pr") replace(pullsHash(current), "back");
   else if (view.name === "file") {
     const slash = (view.path || "").lastIndexOf("/");

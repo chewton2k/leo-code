@@ -236,6 +236,10 @@ impl App {
             self.captain_page(ui);
             return;
         }
+        if self.review_page.is_some() {
+            self.review_page(ui);
+            return;
+        }
         let Some(_) = &self.project else {
             self.first_run(ui);
             return;
@@ -1660,7 +1664,7 @@ impl App {
                     }
                     self.child_card(ui, item, thread)
                 }
-                Kind::Review { by, state } => self.review_card(ui, item, *by, *state),
+                Kind::Review { by, state } => self.review_card(ui, t, item, *by, *state),
                 Kind::Check { .. } => self.check_card(ui, t, run),
                 Kind::Opinion { by, state } => self.opinion_card(ui, t, item, *by, *state),
             }
@@ -2198,29 +2202,119 @@ impl App {
         }
     }
 
-    fn review_card(&self, ui: &mut Ui, item: &Item, by: Provider, state: Reviewed) {
-        let (word, comments) = match state {
-            Reviewed::Running if self.core.reviewing(&item.id) => ("running", String::new()),
-            Reviewed::Running => ("stopped", String::new()),
-            Reviewed::Found(0) => ("done", " · no comments".into()),
-            Reviewed::Found(1) => ("done", " · 1 comment".into()),
-            Reviewed::Found(n) => ("done", format!(" · {n} comments")),
-            Reviewed::Failed => ("failed", String::new()),
+    fn review_card(&mut self, ui: &mut Ui, t: &Thread, item: &Item, by: Provider, state: Reviewed) {
+        let running = state == Reviewed::Running && self.core.reviewing(&item.id);
+        let data = item.review();
+        let (bugs, risks, notes) = data.counts();
+        let (file_count, added, removed) = data.totals();
+        let edge = if state == Reviewed::Failed {
+            Stroke::new(1.0, p().bad.gamma_multiply(0.32))
+        } else {
+            Stroke::new(1.0, p().line.gamma_multiply(0.6))
         };
-        card(p().raised).shadow(lift()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(tag(word));
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(provider_logo(by, 14.0));
-                        ui.add(egui::Label::new(RichText::new(&item.text).color(p().text)).truncate());
+        let drawn = card(p().raised)
+            .shadow(lift())
+            .stroke(edge)
+            .inner_margin(Margin::symmetric(18, 15))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        match state {
+                            Reviewed::Running if running => {
+                                let a = breathe(ui.ctx());
+                                let galley = ui.painter().layout_no_wrap("running".to_owned(), medium(11.5), p().agent);
+                                let (rect, response) = ui.allocate_exact_size(galley.size() + egui::vec2(26.0, 6.0), Sense::hover());
+                                ui.painter().rect_filled(rect, 6, p().agent.gamma_multiply(0.14));
+                                ui.painter().circle_filled(egui::pos2(rect.left() + 10.0, rect.center().y), 3.2, p().agent.gamma_multiply(a));
+                                ui.painter().galley(egui::pos2(rect.left() + 19.0, rect.center().y - galley.size().y / 2.0), galley, p().agent);
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "running"));
+                            }
+                            Reviewed::Running => chip(ui, "stopped", p().muted, p().tint),
+                            Reviewed::Failed => chip(ui, "failed", p().bad, p().bad.gamma_multiply(0.12)),
+                            Reviewed::Found(0) => chip(ui, "no issues", p().good, p().good.gamma_multiply(0.12)),
+                            Reviewed::Found(_) if bugs + risks + notes == 0 => {
+                                chip(ui, "no issues", p().good, p().good.gamma_multiply(0.12));
+                            }
+                            Reviewed::Found(_) => {
+                                if notes > 0 { review::severity_count_chip(ui, crate::core::Severity::Note, notes); }
+                                if risks > 0 { review::severity_count_chip(ui, crate::core::Severity::Risk, risks); }
+                                if bugs > 0 { review::severity_count_chip(ui, crate::core::Severity::Bug, bugs); }
+                            }
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add(provider_logo(by, 14.0));
+                            ui.add(egui::Label::new(RichText::new(&item.text).font(medium(14.0)).color(p().text)).truncate());
+                        });
+                    });
+                });
+                let summary_line = match state {
+                    Reviewed::Running if running && file_count > 0 => {
+                        format!("{} is reading {file_count} file{}", by.short_label(), if file_count == 1 { "" } else { "s" })
+                    }
+                    Reviewed::Running if running => format!("{} is reading the changes…", by.short_label()),
+                    Reviewed::Running => "Review stopped before finishing.".into(),
+                    Reviewed::Failed => item.detail.lines().next().unwrap_or_default().trim().to_string(),
+                    Reviewed::Found(0) => {
+                        if !data.summary.is_empty() {
+                            data.summary.clone()
+                        } else {
+                            "No issues found in the reviewed changes.".into()
+                        }
+                    }
+                    Reviewed::Found(_) => {
+                        if !data.summary.is_empty() {
+                            data.summary.clone()
+                        } else if bugs + risks + notes == 0 {
+                            "All flagged findings were dismissed.".into()
+                        } else if let Some(first) = data.comments.first() {
+                            if !first.title.is_empty() { first.title.clone() } else { first.note.clone() }
+                        } else {
+                            String::new()
+                        }
+                    }
+                };
+                if !summary_line.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(summary_line).size(12.5).color(p().muted)).wrap());
+                }
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(ico(icon::ARROW_RIGHT).size(12.0).color(p().link));
+                        ui.label(RichText::new("Open review").font(medium(12.0)).color(p().link));
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let footer = if file_count > 0 {
+                                format!(
+                                    "{} · read only · {file_count} file{} · +{added} −{removed}",
+                                    by.short_label(),
+                                    if file_count == 1 { "" } else { "s" }
+                                )
+                            } else {
+                                let count = data.comments.len();
+                                let tail = match state {
+                                    Reviewed::Found(_) if count == 0 => " · no comments".into(),
+                                    Reviewed::Found(_) if count == 1 => " · 1 comment".into(),
+                                    Reviewed::Found(_) => format!(" · {count} comments"),
+                                    _ => String::new(),
+                                };
+                                format!("{} · read only{tail}", by.short_label())
+                            };
+                            ui.add(egui::Label::new(RichText::new(footer).size(12.0).color(p().muted)).truncate());
+                        });
                     });
                 });
             });
-            ui.label(RichText::new(format!("{} · read only{comments}", by.short_label())).size(12.0).color(p().muted));
-        });
+        let hit = ui.interact(drawn.response.rect, ui.id().with(("review-card", &item.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Open review"));
+        if hit.hovered() || hit.has_focus() {
+            ui.painter().rect_stroke(drawn.response.rect, 14, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
+        }
+        if hit.clicked() {
+            self.open_review(t.id.clone(), item.id.clone());
+        }
     }
 
     fn working_row(&self, ui: &mut Ui, t: &Thread) {
