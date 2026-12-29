@@ -2959,7 +2959,7 @@ impl App {
         }
         let was_hidden = self.page_open() && !self.show_settings;
         self.show_agents = false;
-        (self.compare, self.captain_form) = (None, None);
+        (self.compare, self.captain_form, self.review_page) = (None, None, None);
         self.show_terminal = was_hidden || !self.show_terminal;
         if self.show_terminal {
             self.terminal_wants_focus = true;
@@ -3484,7 +3484,7 @@ mod tests {
         let project = app.core.open_project(cwd);
         let id = app.core.new_thread(&project, Provider::Claude, "default", None);
         let found = ["First problem.", "Second problem."]
-            .map(|note| crate::core::Finding { path: "a.txt".into(), line: 1, new_side: true, text: "two".into(), note: note.into() });
+            .map(|note| crate::core::Finding { path: "a.txt".into(), line: 1, new_side: true, text: "two".into(), note: note.into(), ..Default::default() });
         let mut card = Item::new(Kind::Review { by: Provider::Codex, state: Reviewed::Found(2) }, "Review the changes");
         card.detail = serde_json::to_string(&found).unwrap();
         app.core.edit(&id, |t| {

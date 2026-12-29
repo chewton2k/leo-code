@@ -19,7 +19,7 @@ mod review;
 mod run;
 pub(crate) mod schedule;
 mod turn;
-pub(crate) use review::{Finding, reviewer_for};
+pub(crate) use review::{Finding, ReviewData, ReviewFile, Severity, reviewer_for};
 #[cfg(test)]
 use provider::codex_for_tier;
 

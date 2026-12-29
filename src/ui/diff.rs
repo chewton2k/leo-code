@@ -228,7 +228,7 @@ fn changed(old: &str, new: &str) -> Option<(Range<usize>, Range<usize>)> {
     (shared && old != new).then_some((prefix..old.len() - suffix, prefix..new.len() - suffix))
 }
 
-fn pairs(lines: &[String], range: Range<usize>) -> Vec<(Option<usize>, Option<usize>)> {
+pub(super) fn pairs(lines: &[String], range: Range<usize>) -> Vec<(Option<usize>, Option<usize>)> {
     let mut out = Vec::new();
     let mut i = range.start;
     let run = |mut i: usize, sign: char| {
@@ -253,7 +253,7 @@ fn pairs(lines: &[String], range: Range<usize>) -> Vec<(Option<usize>, Option<us
     out
 }
 
-fn highlights(lines: &[String], pairs: &[(Option<usize>, Option<usize>)]) -> HashMap<usize, Range<usize>> {
+pub(super) fn highlights(lines: &[String], pairs: &[(Option<usize>, Option<usize>)]) -> HashMap<usize, Range<usize>> {
     let mut out = HashMap::new();
     for &(old, new) in pairs {
         let (Some(old), Some(new)) = (old, new) else { continue };
@@ -268,7 +268,7 @@ fn highlights(lines: &[String], pairs: &[(Option<usize>, Option<usize>)]) -> Has
     out
 }
 
-fn code(line: &str, color: Color32, mark: Option<Range<usize>>) -> LayoutJob {
+pub(super) fn code(line: &str, color: Color32, mark: Option<Range<usize>>) -> LayoutJob {
     let format = TextFormat::simple(code_mono(12.0), color);
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
@@ -283,7 +283,7 @@ fn code(line: &str, color: Color32, mark: Option<Range<usize>>) -> LayoutJob {
     job
 }
 
-fn chunks(lines: &[String]) -> Vec<Range<usize>> {
+pub(super) fn chunks(lines: &[String]) -> Vec<Range<usize>> {
     let mut starts: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].starts_with("@@")).collect();
     if starts.first() != Some(&0) && !lines.is_empty() {
         starts.insert(0, 0);
@@ -406,15 +406,19 @@ impl Notes {
     }
 }
 
-fn number(ui: &Ui, right: f32, y: f32, value: usize) {
+pub(super) fn number(ui: &Ui, right: f32, y: f32, value: usize) {
     if value > 0 {
         ui.painter().text(pos2(right, y), egui::Align2::RIGHT_CENTER, value.to_string(), code_mono(11.0), p().faint);
     }
 }
 
-fn gutter(file: &FileChange) -> f32 {
-    let largest = file.nums.iter().map(|&(old, new)| old.max(new)).max().unwrap_or(0);
+pub(super) fn gutter_width(nums: &[(usize, usize)]) -> f32 {
+    let largest = nums.iter().map(|&(old, new)| old.max(new)).max().unwrap_or(0);
     largest.max(1).to_string().len() as f32 * (7.0 * code_size(11.0) / 11.0) + 10.0
+}
+
+fn gutter(file: &FileChange) -> f32 {
+    gutter_width(&file.nums)
 }
 
 fn unified(ui: &mut Ui, file: &FileChange, range: Range<usize>, gutter: f32, notes: &mut Notes) {
