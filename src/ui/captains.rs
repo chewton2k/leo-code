@@ -601,12 +601,14 @@ impl App {
 
     pub(super) fn captain_rows(&mut self, ui: &mut Ui, captains: &[&Thread], all: &[Thread]) {
         let proposals = self.core.lock().proposals.clone();
-        let empty = captains.is_empty() && proposals.is_empty();
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             ui.label(RichText::new("Captains").size(12.0).color(p().faint));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !empty && ui.add(egui::Button::new(ico(icon::PLUS).color(p().muted)).frame(false)).on_hover_text("New captain").clicked() {
+                let response = toggle_button(ui, icon::PLUS, "New captain", "", false);
+                self.hot.insert("new-captain", response.rect);
+                if response.clicked() {
                     self.new_captain_form();
                 }
             });
@@ -633,16 +635,6 @@ impl App {
                 }
             });
             ui.add_space(GAP);
-        }
-        if empty {
-            let response = row(ui, "New captain", false, 0.0, |ui| {
-                ui.add_sized([20.0, 16.0], egui::Label::new(ico(icon::PLUS).color(p().faint)));
-                ui.label(RichText::new("New captain").color(p().muted));
-            });
-            self.hot.insert("new-captain", response.rect);
-            if response.clicked() {
-                self.new_captain_form();
-            }
         }
     }
 }
