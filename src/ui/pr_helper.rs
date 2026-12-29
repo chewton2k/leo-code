@@ -1139,7 +1139,7 @@ impl Detail {
         }
         let extra = call.state.review_extras.get(&index).map(Arc::as_ref);
         let dismissed = call.state.dismissed.get(&index);
-                let loaded_diff = self.diff.as_ref().and_then(|r| r.as_ref().ok()).map(|(files, _)| files.as_slice());
+        let loaded_diff = self.diff.as_ref().and_then(|r| r.as_ref().ok()).map(|(files, _)| files.as_slice());
         let files = merge_review_files(extra, &answer.issues, loaded_diff);
         let visible_entries: Vec<(usize, Finding, review::FindingStatus)> = answer
             .issues
