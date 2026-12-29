@@ -4,7 +4,6 @@ const ROW: f32 = 62.0;
 const ROW_PORTRAIT_W: f32 = 38.0;
 const PILL_H_COMPACT: f32 = 18.0;
 const PILL_H: f32 = 22.0;
-const CHIP_H: f32 = 26.0;
 const ASKED_CAP: usize = 4_000;
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -186,13 +185,6 @@ pub(super) fn status_pill(ui: &mut Ui, glyph: &str, label: &str, color: Color32,
     resp
 }
 
-fn chip_frame(ui: &mut Ui, width: f32) -> (egui::Rect, egui::Response) {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, CHIP_H), Sense::hover());
-    ui.painter().rect_filled(rect, 7, p().raised);
-    ui.painter().rect_stroke(rect, 7, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
-    (rect, resp)
-}
-
 #[derive(Clone, Copy)]
 enum PortraitSize {
     Row,
@@ -230,28 +222,6 @@ fn portrait_tile(ui: &mut Ui, (art, who): &(String, String), provider: Provider,
         provider_logo(provider, logo_size).paint_at(ui, egui::Rect::from_center_size(tile.center(), egui::Vec2::splat(logo_size)));
     }
     resp.on_hover_text(if portrait { format!("{who} · {}", provider.label()) } else { provider.label().to_string() })
-}
-
-fn shelf_tab(ui: &mut Ui, current: &mut Shelf, target: Shelf, glyph: &str, label: &str, count: usize) -> egui::Response {
-    let on = *current == target;
-    let btn = egui::Button::new((
-        ico(glyph).size(13.0).color(if on { p().text } else { p().faint }),
-        RichText::new(label).font(medium(12.5)).color(if on { p().text } else { p().muted }),
-        RichText::new(count.to_string()).size(11.5).color(if on { p().muted } else { p().faint }),
-    ))
-    .corner_radius(CornerRadius::same(7))
-    .min_size(egui::vec2(0.0, 28.0))
-    .frame_when_inactive(on);
-    let btn = if on { btn.fill(p().raised).stroke(Stroke::new(1.0, p().line)) } else { btn.stroke(Stroke::NONE) };
-    let resp = ui.add(btn);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, format!("{label} {count}")));
-    if resp.has_focus() {
-        ui.painter().rect_stroke(resp.rect, 7, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
-    }
-    if resp.clicked() {
-        *current = target;
-    }
-    resp
 }
 
 pub(crate) fn past_matches<'a>(st: &'a State, query: &str) -> Vec<(&'a Thread, &'a str, bool)> {
@@ -314,41 +284,35 @@ impl App {
         let total = past.len();
         let archived = past.iter().filter(|p| p.archived).count();
         let settled = total - archived;
+        let compact = ui.available_width() < if self.sidebar_hidden { 500.0 } else { 420.0 };
         Frame::new().inner_margin(Margin::symmetric(24, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(ico(icon::CLOCK_COUNTER_CLOCKWISE).size(15.0).color(p().muted));
+                if self.sidebar_hidden {
+                    ui.add_space((sidebar::toggle_x(ui) - ui.cursor().left()).max(0.0));
+                    self.sidebar_toggle(ui);
+                }
                 ui.label(RichText::new("History").font(medium(14.0)).color(p().text));
-                if total > 0 {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let summary = if total == 1 { "1 thread".to_string() } else { format!("{total} threads") };
-                        ui.label(RichText::new(summary).size(12.0).color(p().faint));
-                    });
+                if !compact {
+                    search_bar(ui, search_id, &mut query, "Search titles, requests and replies");
                 }
             });
         });
         Frame::new().inner_margin(Margin { left: 24, right: 24, top: 2, bottom: 12 }).show(ui, |ui| {
-            search_bar(ui, search_id, &mut query, "Search titles, requests and replies");
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                Frame::new().fill(p().tint).corner_radius(10).inner_margin(Margin::same(3)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        shelf_tab(ui, &mut shelf, Shelf::All, icon::STACK, "All", total);
-                        shelf_tab(ui, &mut shelf, Shelf::Settled, icon::CHECK_CIRCLE, "Settled", settled);
-                        let tab = shelf_tab(ui, &mut shelf, Shelf::Archived, icon::ARCHIVE, "Archived", archived);
-                        self.hot.insert("history-archived", tab.rect);
-                    });
-                });
-                if !query.trim().is_empty() {
-                    let shown_count = past.iter().filter(|p| shelf == Shelf::All || p.archived == (shelf == Shelf::Archived)).count();
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let word = if shown_count == 1 { "match" } else { "matches" };
-                        ui.label(RichText::new(format!("{shown_count} {word}")).size(12.0).color(p().faint));
-                    });
-                }
-            });
+            if compact {
+                search_bar(ui, search_id, &mut query, "Search history");
+                ui.add_space(6.0);
+            }
+            let archived_id = ui.next_auto_id().with(2usize);
+            choice(ui, &mut shelf, &[
+                (Shelf::All, &format!("All  {total}")),
+                (Shelf::Settled, &format!("Settled  {settled}")),
+                (Shelf::Archived, &format!("Archived  {archived}")),
+            ]);
+            if let Some(tab) = ui.ctx().read_response(archived_id) {
+                self.hot.insert("history-archived", tab.rect);
+            }
         });
         past.retain(|p| shelf == Shelf::All || p.archived == (shelf == Shelf::Archived));
         if past.is_empty() {
@@ -415,11 +379,18 @@ impl App {
                 selected = past[0].id.clone();
             }
             let area = ui.available_rect_before_wrap();
-            let split = area.left() + (area.width() * 0.38).clamp(280.0, 390.0);
+            let stacked = area.width() < 620.0;
+            let split = if stacked { area.top() + area.height() * 0.42 } else { area.left() + (area.width() * 0.38).clamp(280.0, 390.0) };
             ui.painter().hline(area.x_range(), area.top(), Stroke::new(1.0, p().line));
-            ui.painter().vline(split, area.y_range(), Stroke::new(1.0, p().line));
+            let (left, right) = if stacked {
+                ui.painter().hline(area.x_range(), split, Stroke::new(1.0, p().line));
+                area.split_top_bottom_at_y(split)
+            } else {
+                ui.painter().vline(split, area.y_range(), Stroke::new(1.0, p().line));
+                area.split_left_right_at_x(split)
+            };
             let now = crate::core::unix_now();
-            let left = area.with_max_x(split).shrink2(egui::vec2(10.0, 8.0));
+            let left = left.shrink2(egui::vec2(10.0, 8.0));
             let mut list = ui.new_child(egui::UiBuilder::new().id_salt("history-left").max_rect(left));
             list.spacing_mut().item_spacing.y = 0.0;
             let entries = by_day(&past, local_day(now));
@@ -453,7 +424,6 @@ impl App {
                 },
             );
             if let Some(shown) = past.iter().find(|p| p.id == selected) {
-                let right = area.with_min_x(split + 1.0).with_min_y(area.top() + 1.0);
                 let mut pane = ui.new_child(egui::UiBuilder::new().id_salt("history-right").max_rect(right));
                 self.history_reading(&mut pane, shown, now);
             }
@@ -554,7 +524,7 @@ impl App {
         let exact_time = full_timestamp(past.last_active);
         let (badge_icon, badge_label, badge_color) = status_badge(past);
         egui::ScrollArea::vertical().id_salt(("history-reading", &past.id)).auto_shrink(false).show(ui, |ui| {
-            Frame::new().inner_margin(Margin::symmetric(36, 28)).show(ui, |ui| {
+            Frame::new().inner_margin(Margin::symmetric(20, 18)).show(ui, |ui| {
                 ui.set_width(ui.available_width().min(780.0));
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.horizontal(|ui| {
@@ -594,65 +564,30 @@ impl App {
                         ui.add(egui::Label::new(RichText::new(&past.title).font(medium(20.0)).color(p().text)).wrap());
                     });
                 });
-                ui.add_space(16.0);
+                ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-                    ui.spacing_mut().interact_size.y = CHIP_H;
-                    let proj_text = ui.painter().layout_no_wrap(past.project_name.clone(), medium(12.0), p().text);
-                    let (proj_rect, _) = chip_frame(ui, 9.0 + 14.0 + 6.0 + proj_text.size().x + 9.0);
-                    let proj_icon_rect = egui::Rect::from_center_size(egui::pos2(proj_rect.left() + 16.0, proj_rect.center().y), egui::Vec2::splat(14.0));
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                     if let Some(project) = &past.project_data {
-                        let mut icon_ui = ui.new_child(egui::UiBuilder::new().id_salt((&past.id, "head-proj")).max_rect(proj_icon_rect));
-                        self.project_icon(&mut icon_ui, project, 14.0);
+                        self.project_icon(ui, project, 14.0);
                     } else {
-                        let user = ui.painter().layout_no_wrap(icon::USER_CIRCLE.into(), icon_font(13.5), p().faint);
-                        ui.painter().galley(
-                            egui::pos2(proj_icon_rect.center().x - user.size().x / 2.0, proj_icon_rect.center().y - user.mesh_bounds.center().y),
-                            user,
-                            p().faint,
-                        );
+                        ui.label(ico(icon::USER_CIRCLE).size(14.0).color(p().faint));
                     }
-                    ui.painter().galley(
-                        egui::pos2(proj_rect.left() + 29.0, proj_rect.center().y - proj_text.mesh_bounds.center().y),
-                        proj_text,
-                        p().text,
-                    );
-                    let model_str = if past.model_label.is_empty() {
+                    ui.label(tag(&past.project_name));
+                    ui.label(tag("·"));
+                    ui.add(provider_logo(past.provider, 14.0));
+                    let model = if past.model_label.is_empty() {
                         past.provider.label().to_string()
                     } else {
                         format!("{} · {}", past.provider.short_label(), past.model_label)
                     };
-                    let model_text = ui.painter().layout_no_wrap(model_str, medium(12.0), p().text);
-                    let (model_rect, _) = chip_frame(ui, 9.0 + 13.0 + 6.0 + model_text.size().x + 9.0);
-                    let logo_rect = egui::Rect::from_center_size(egui::pos2(model_rect.left() + 15.5, model_rect.center().y), egui::Vec2::splat(13.0));
-                    provider_logo(past.provider, 13.0).paint_at(ui, logo_rect);
-                    ui.painter().galley(
-                        egui::pos2(model_rect.left() + 28.0, model_rect.center().y - model_text.mesh_bounds.center().y),
-                        model_text,
-                        p().text,
-                    );
+                    ui.label(tag(&model));
                     if !when.is_empty() {
-                        let clock_galley = ui.painter().layout_no_wrap(icon::CLOCK.into(), icon_font(12.5), p().faint);
-                        let when_text = ui.painter().layout_no_wrap(when.clone(), egui::FontId::proportional(12.0), p().muted);
-                        let clock_w = clock_galley.size().x;
-                        let (when_rect, when_resp) = chip_frame(ui, 9.0 + clock_w + 6.0 + when_text.size().x + 9.0);
-                        ui.painter().galley(
-                            egui::pos2(when_rect.left() + 9.0, when_rect.center().y - clock_galley.mesh_bounds.center().y),
-                            clock_galley,
-                            p().faint,
-                        );
-                        ui.painter().galley(
-                            egui::pos2(when_rect.left() + 9.0 + clock_w + 6.0, when_rect.center().y - when_text.mesh_bounds.center().y),
-                            when_text,
-                            p().muted,
-                        );
-                        if !exact_time.is_empty() {
-                            when_resp.on_hover_text(exact_time);
-                        }
+                        ui.label(tag("·"));
+                        ui.label(tag(&when)).on_hover_text(exact_time);
                     }
                 });
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let open = ui.add(
                         egui::Button::new((
