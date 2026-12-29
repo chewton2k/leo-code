@@ -1538,6 +1538,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             let fixing = core.lock().thread(id).filter(|t| t.fixing()).map(Thread::summary);
             let mut contained = Verdict::Allow;
             let mut asked = Vec::new();
+            let mut shell = None;
             let (title, detail, verdict, auto_rule) = match kind {
                 ApprovalKind::Command { cwd, actions, typed } => {
                     let cwd = cwd.as_deref().filter(|cwd| !cwd.is_empty());
@@ -1557,6 +1558,11 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     asked = actions.iter().cloned().chain([detail.clone()]).collect();
                     if let Some(t) = &fixing {
                         contained = crate::gate::fix_guard(t, "Bash", &json!({"dangerouslyDisableSandbox": true}), &project);
+                    }
+                    if !typed && !detail.trim().is_empty() {
+                        shell = Some(crate::state::ShellCommand {
+                            provider: Provider::Codex, command: detail.clone(), cwd: base.to_string_lossy().into_owned(), outside_sandbox: true,
+                        });
                     }
                     let detail = if detail.is_empty() { actions.join("\n") } else { detail };
                     let mut detail = truncate(&detail, 8192);
@@ -1593,12 +1599,22 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 answer(srv, &request, false);
                 return;
             }
+            if let Some(cmd) = &shell
+                && core.lock().thread(id).is_some_and(|t| t.active_turn(number) && t.status != Status::Stopping && t.command_allowed(cmd))
+            {
+                core.log_event("approval", id, json!({"how": "auto", "rule": "allowed here"}));
+                answer(srv, &request, true);
+                return;
+            }
             let mut presented = false;
             core.edit_turn(id, number, |t| {
                 if t.status == Status::Stopping {
                     return;
                 }
                 let mut i = Item::new(Kind::Approval { request: request.clone(), answer: None }, title);
+                if let Some(cmd) = shell.filter(|_| t.can_remember_command()) {
+                    t.context.pending_commands.insert(i.id.clone(), cmd);
+                }
                 i.detail = detail;
                 i.approval_generation = Some(srv.generation);
                 t.items.push(i);
@@ -2318,6 +2334,37 @@ mod tests {
         let mut written = String::new();
         reader.read_to_string(&mut written).unwrap();
         written
+    }
+
+    #[test]
+    fn remembered_commands_never_override_a_block_or_apply_to_other_requests() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.settings.autonomous = false);
+        let (srv, reader) = fake_server();
+        bound_turn(&core, &srv, &id);
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        let request = |n, kind, action| json!({"id": n, "method": "item/commandExecution/requestApproval", "params": {
+            "threadId": "s", "turnId": "r", "kind": kind, "command": "git reset --hard", "commandActions": [{"command": action}]
+        }});
+        dispatch(&core, &srv, &request(1, "command", "git reset --hard"));
+        let last = || core.lock().thread(&id).unwrap().items.last().unwrap().id.clone();
+        assert!(core.allow_here(&id, &last()));
+        dispatch(&core, &srv, &request(2, "command", "git reset --hard"));
+        dispatch(&core, &srv, &request(3, "command", "rm -rf /"));
+        dispatch(&core, &srv, &request(4, "writeStdin", ""));
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::WaitingApproval);
+        assert!(!core.allow_here(&id, &last()));
+        dispatch(&core, &srv, &edit_ask("unknown", Value::Null));
+        assert!(!core.allow_here(&id, &last()));
+        core.codex.lock().unwrap().take();
+        let written = replies(&core, srv, reader, &[]);
+        let replies: Vec<Value> = written.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+        assert_eq!(replies, [
+            json!({"id": 1, "result": {"decision": "accept"}}),
+            json!({"id": 2, "result": {"decision": "accept"}}),
+            json!({"id": 3, "result": {"decision": "decline"}}),
+        ]);
     }
 
     #[test]

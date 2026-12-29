@@ -367,6 +367,18 @@ pub struct AgentContext {
     pub rebuilding: usize,
     #[serde(skip)]
     pub warned: bool,
+    #[serde(skip)]
+    pub pending_commands: std::collections::HashMap<String, ShellCommand>,
+    #[serde(skip)]
+    pub allowed_commands: std::collections::HashSet<ShellCommand>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ShellCommand {
+    pub provider: Provider,
+    pub command: String,
+    pub cwd: String,
+    pub outside_sandbox: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -803,6 +815,14 @@ impl Thread {
     /// Whether a finished fix has yet to be committed.
     pub fn uncommitted(&self) -> bool {
         self.harness.pull.fixing.as_ref().is_some_and(|f| f.from.is_some()) && self.status == Status::Idle && !self.last_turn_stopped
+    }
+
+    pub fn can_remember_command(&self) -> bool {
+        !self.walled && !self.fixing() && !self.scout
+    }
+
+    pub fn command_allowed(&self, command: &ShellCommand) -> bool {
+        self.can_remember_command() && self.context.allowed_commands.contains(command)
     }
 
     pub fn is_worker(&self) -> bool {

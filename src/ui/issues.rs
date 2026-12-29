@@ -55,18 +55,8 @@ impl App {
     pub(super) fn picked_row(&mut self, ui: &mut Ui) {
         let Some((pull, block)) = self.picked().map(|p| (p.from.pull.is_some(), p.block.clone())) else { return };
         let title = github::parts(&block).into_iter().find_map(|p| if let github::Part::Data { title, .. } = p { Some(title.to_string()) } else { None }).unwrap_or_default();
-        let mut drop = false;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(ico(if pull { icon::GIT_PULL_REQUEST } else { icon::CIRCLE }).color(p().link));
-            ui.spacing_mut().button_padding.x = 4.0;
-            let width = (ui.available_width() - 34.0).max(0.0);
-            ui.allocate_ui_with_layout(egui::vec2(0.0, 28.0), Layout::left_to_right(Align::Center), |ui| {
-                ui.set_max_width(width);
-                ui.add(egui::Label::new(RichText::new(&title).color(p().link)).truncate());
-            });
-            drop = toggle_button(ui, icon::X, &format!("Remove {title}"), "", false).clicked();
-        });
+        let glyph = if pull { icon::GIT_PULL_REQUEST } else { icon::GITHUB_LOGO };
+        let (_, drop) = super::composer::attachment_chip(ui, glyph, &title, p().link, &format!("Remove {title}"));
         if drop && let Some(project) = &self.project {
             self.picked.remove(project);
             if self.draft == starter(pull) {

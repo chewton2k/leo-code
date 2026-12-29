@@ -966,6 +966,9 @@ impl App {
             }
             return false;
         }
+        if self.approval_shortcut(ui) {
+            return false;
+        }
         if self.keys.consume(ctx, Action::Sidebar) {
             self.sidebar_hidden = !self.sidebar_hidden;
         }
