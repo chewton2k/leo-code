@@ -629,6 +629,17 @@ impl App {
         let Some(id) = ctx.data_mut(|d| d.remove_temp::<String>(clicked_notification())) else { return };
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if let Some(rest) = id.strip_prefix("env:")
+            && let Some((mac_id, thread_id)) = rest.split_once(':')
+        {
+            let exists = self.core.remote.get().is_some_and(|r| r.has_linked_mac(mac_id));
+            if exists && !thread_id.is_empty() {
+                self.open_remote_thread(mac_id.to_string(), thread_id.to_string());
+                self.show_shortcuts = false;
+                self.close_palette();
+            }
+            return;
+        }
         self.reveal_thread(id);
     }
 
@@ -1425,6 +1436,7 @@ impl eframe::App for App {
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.diag.frame(ctx.input(|i| i.unstable_dt));
         let pending = self.watch_agents(focused);
+        self.watch_remote_alerts(focused);
         crate::mac::set_badge(if pending > 0 && !focused { Some(pending.to_string()) } else { None }.as_deref());
     }
 
@@ -1895,6 +1907,58 @@ impl App {
         self.watch_sig = Some(sig);
         self.last_pending = pending;
         pending
+    }
+
+    fn watch_remote_alerts(&mut self, focused: bool) {
+        if self.first_frame {
+            return;
+        }
+        let Some(remote) = self.core.remote.get() else { return };
+        let alerts = remote.take_desktop_alerts();
+        if alerts.is_empty() {
+            return;
+        }
+        let settings = self.core.lock().settings.clone();
+        let macs = remote.linked_macs();
+        let mut sound = false;
+        for alert in alerts {
+            let Some((mac, _)) = macs.iter().find(|(m, _)| m.id == alert.mac_id) else { continue };
+            if !settings.notify || !mac.notify {
+                continue;
+            }
+            let status = match alert.kind {
+                crate::remote::RemoteAlertKind::Approval => Status::WaitingApproval,
+                crate::remote::RemoteAlertKind::Failed => Status::Failed,
+                crate::remote::RemoteAlertKind::Finished => Status::Idle,
+            };
+            if !alerts_on(&settings, status) {
+                continue;
+            }
+            let on_screen = self.thread_view_visible()
+                && self.remote_ui.selected_thread() == Some((alert.mac_id.as_str(), alert.thread_id.as_str()));
+            if focused {
+                if alert.kind == crate::remote::RemoteAlertKind::Approval && !on_screen {
+                    self.toast_with_action(
+                        format!("“{}” needs you on {}", alert.title, alert.mac_name),
+                        "Open",
+                        ToastAction::OpenRemoteThread { mac_id: alert.mac_id, thread_id: alert.thread_id },
+                    )
+                    .tone = Tone::Ask;
+                }
+                continue;
+            }
+            let body = match alert.kind {
+                crate::remote::RemoteAlertKind::Approval => format!("{} needs you on {}", alert.name, alert.mac_name),
+                crate::remote::RemoteAlertKind::Finished => format!("{} finished on {}", alert.name, alert.mac_name),
+                crate::remote::RemoteAlertKind::Failed => format!("{} stopped with an error on {}", alert.name, alert.mac_name),
+            };
+            let target = format!("env:{}:{}", alert.mac_id, alert.thread_id);
+            notify(Some(&target), &alert.title, &body);
+            sound = true;
+        }
+        if sound && settings.notify_sound {
+            play_sound(&settings.sound_name);
+        }
     }
 }
 

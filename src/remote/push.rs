@@ -42,6 +42,10 @@ impl Default for PushPrefs {
 }
 
 impl PushPrefs {
+    pub(super) fn any(self) -> bool {
+        self.approval || self.finished || self.failed
+    }
+
     fn allows(self, kind: AlertKind) -> bool {
         match kind {
             AlertKind::Approval => self.approval,
@@ -78,8 +82,8 @@ pub(super) struct PushSub {
     pub token: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum AlertKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertKind {
     Approval,
     Finished,
     Failed,
@@ -111,28 +115,44 @@ impl AlertKind {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct AlertEvent {
-    kind: AlertKind,
-    thread_id: String,
-    title: String,
-    detail: String,
-    walled: bool,
-    question: bool,
-    command: bool,
+pub(super) struct AlertEvent {
+    pub(super) kind: AlertKind,
+    pub(super) thread_id: String,
+    pub(super) mac_id: Option<String>,
+    pub(super) mac_name: Option<String>,
+    pub(super) title: String,
+    pub(super) detail: String,
+    pub(super) walled: bool,
+    pub(super) question: bool,
+    pub(super) command: bool,
 }
 
 impl AlertEvent {
     fn payload(&self) -> Value {
         let title = &self.title;
-        let body = match self.kind {
-            _ if self.walled => title.clone(),
-            AlertKind::Approval if self.question => format!("{title} has a question"),
-            AlertKind::Approval if self.command && !self.detail.is_empty() => format!("{title} wants to run {}", self.detail),
-            AlertKind::Approval => format!("{title} needs your approval"),
-            AlertKind::Finished => format!("{title} is ready to read"),
-            AlertKind::Failed => format!("{title} stopped with an error"),
+        let body = if let Some(mac) = &self.mac_name {
+            match self.kind {
+                _ if self.walled => format!("{title} on {mac}"),
+                AlertKind::Approval if self.question => format!("{title} has a question on {mac}"),
+                AlertKind::Approval => format!("{title} needs your approval on {mac}"),
+                AlertKind::Finished => format!("{title} is ready to read on {mac}"),
+                AlertKind::Failed => format!("{title} stopped with an error on {mac}"),
+            }
+        } else {
+            match self.kind {
+                _ if self.walled => title.clone(),
+                AlertKind::Approval if self.question => format!("{title} has a question"),
+                AlertKind::Approval if self.command && !self.detail.is_empty() => format!("{title} wants to run {}", self.detail),
+                AlertKind::Approval => format!("{title} needs your approval"),
+                AlertKind::Finished => format!("{title} is ready to read"),
+                AlertKind::Failed => format!("{title} stopped with an error"),
+            }
         };
-        json!({"kind": self.kind.as_str(), "title": self.kind.heading(), "body": body, "thread": self.thread_id})
+        let mut out = json!({"kind": self.kind.as_str(), "title": self.kind.heading(), "body": body, "thread": self.thread_id});
+        if let Some(mac_id) = &self.mac_id {
+            out["mac"] = json!(mac_id);
+        }
+        out
     }
 
     fn banner(&self, seq: u64) -> Value {
@@ -144,6 +164,10 @@ impl AlertEvent {
 struct AlertTracker {
     seeded: bool,
     last: HashMap<String, Status>,
+}
+
+pub(super) fn ended_by_person(t: &Thread) -> bool {
+    t.last_turn_stopped || t.items.last().is_some_and(|i| i.kind == Kind::Notice && i.text == MEASUREMENT_CANCELLED)
 }
 
 fn eligible(state: &State, t: &Thread) -> bool {
@@ -164,7 +188,7 @@ fn carries_credential(text: &str) -> bool {
         })
 }
 
-fn clip(raw: &str) -> String {
+pub(super) fn clip(raw: &str) -> String {
     let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if looks_secret(raw) || looks_secret(&clean) || carries_credential(&clean) {
         return String::new();
@@ -208,7 +232,7 @@ fn make_alert(t: &Thread, kind: AlertKind) -> AlertEvent {
         None if kind == AlertKind::Failed => clip(first_line(t.items.iter().rev().find(|i| i.kind == Kind::Notice).map_or("", |i| &i.text))),
         None => String::new(),
     };
-    AlertEvent { kind, thread_id: t.id.clone(), title, detail, walled: t.walled, question, command }
+    AlertEvent { kind, thread_id: t.id.clone(), mac_id: None, mac_name: None, title, detail, walled: t.walled, question, command }
 }
 
 impl AlertTracker {
@@ -229,11 +253,10 @@ impl AlertTracker {
                 continue;
             }
             let ran = matches!(was, Some(Status::Running | Status::WaitingApproval)) && !t.is_worker();
-            let cancelled = t.items.last().is_some_and(|i| i.kind == Kind::Notice && i.text == MEASUREMENT_CANCELLED);
             let kind = match status {
                 Status::WaitingApproval => AlertKind::Approval,
                 Status::Failed if ran => AlertKind::Failed,
-                Status::Idle if ran && !t.last_turn_stopped && !cancelled => AlertKind::Finished,
+                Status::Idle if ran && !ended_by_person(t) => AlertKind::Finished,
                 _ => continue,
             };
             alerts.push(make_alert(t, kind));
@@ -254,6 +277,7 @@ pub(super) struct PushHub {
     subs: Mutex<Subs>,
     tracker: Mutex<AlertTracker>,
     pending: Mutex<Vec<AlertEvent>>,
+    pending_remote: Mutex<Vec<(String, AlertEvent)>>,
     recent: Mutex<VecDeque<(Instant, u64, AlertEvent)>>,
     outbox: Mutex<VecDeque<String>>,
     in_flight: Mutex<HashMap<String, String>>,
@@ -278,6 +302,7 @@ impl PushHub {
             subs: Mutex::new(Subs { owners, list }),
             tracker: Mutex::default(),
             pending: Mutex::default(),
+            pending_remote: Mutex::default(),
             recent: Mutex::default(),
             outbox: Mutex::default(),
             in_flight: Mutex::default(),
@@ -298,6 +323,7 @@ impl PushHub {
     pub(super) fn helper_gone(&self) {
         self.vapid_requested.store(false, Ordering::Relaxed);
         self.pending.lock().unwrap().clear();
+        self.pending_remote.lock().unwrap().clear();
         self.outbox.lock().unwrap().clear();
         self.in_flight.lock().unwrap().clear();
     }
@@ -337,9 +363,39 @@ impl PushHub {
         self.pending.lock().unwrap().extend(alerts);
     }
 
+    pub(super) fn active_sub_owners(&self) -> HashSet<String> {
+        let subs = self.subs.lock().unwrap();
+        subs.list
+            .iter()
+            .filter(|s| subs.owners.contains(&s.token) && s.prefs.any())
+            .map(|s| s.token.clone())
+            .collect()
+    }
+
+    pub(super) fn enqueue_remote_alerts(&self, alerts: Vec<(String, AlertEvent)>) {
+        if alerts.is_empty() {
+            return;
+        }
+        let mut pending = self.pending_remote.lock().unwrap();
+        let room = OUTBOX_CAP.saturating_sub(pending.len());
+        pending.extend(alerts.into_iter().take(room));
+    }
+
+    pub(super) fn drop_remote_mac(&self, mac_id: &str) {
+        self.pending_remote.lock().unwrap().retain(|(_, alert)| alert.mac_id.as_deref() != Some(mac_id));
+        self.outbox.lock().unwrap().retain(|line| {
+            let mac = serde_json::from_str::<Value>(line)
+                .ok()
+                .and_then(|v| v["push"]["payload"].as_str().and_then(|p| serde_json::from_str::<Value>(p).ok()))
+                .and_then(|p| p["mac"].as_str().map(str::to_owned));
+            mac.as_deref() != Some(mac_id)
+        });
+    }
+
     pub(super) fn dispatch(&self) {
         let alerts = std::mem::take(&mut *self.pending.lock().unwrap());
-        if alerts.is_empty() {
+        let remote_alerts = std::mem::take(&mut *self.pending_remote.lock().unwrap());
+        if alerts.is_empty() && remote_alerts.is_empty() {
             return;
         }
         let Some(vapid) = self.vapid.lock().unwrap().clone() else { return };
@@ -347,29 +403,39 @@ impl PushHub {
         for alert in alerts {
             let payload = alert.payload().to_string();
             for sub in subs.list.iter().filter(|sub| subs.owners.contains(&sub.token) && sub.prefs.allows(alert.kind)) {
-                let job_id = uuid::Uuid::new_v4().simple().to_string();
-                {
-                    let mut flight = self.in_flight.lock().unwrap();
-                    if flight.len() >= IN_FLIGHT_CAP {
-                        flight.clear();
-                    }
-                    flight.insert(job_id.clone(), sub.id.clone());
-                }
-                self.enqueue(json!({
-                    "push": {
-                        "id": job_id,
-                        "endpoint": sub.endpoint,
-                        "p256dh": sub.p256dh,
-                        "auth": sub.auth,
-                        "payload": payload,
-                        "vapidPublic": vapid.public,
-                        "vapidPrivate": vapid.private,
-                        "urgency": alert.kind.urgency(),
-                        "ttl": 86400,
-                    }
-                }));
+                self.queue_push(&vapid, sub, alert.kind, &payload);
             }
         }
+        for (owner, alert) in remote_alerts {
+            let payload = alert.payload().to_string();
+            for sub in subs.list.iter().filter(|sub| sub.token == owner && subs.owners.contains(&sub.token) && sub.prefs.allows(alert.kind)) {
+                self.queue_push(&vapid, sub, alert.kind, &payload);
+            }
+        }
+    }
+
+    fn queue_push(&self, vapid: &VapidKeys, sub: &PushSub, kind: AlertKind, payload: &str) {
+        let job_id = uuid::Uuid::new_v4().simple().to_string();
+        {
+            let mut flight = self.in_flight.lock().unwrap();
+            if flight.len() >= IN_FLIGHT_CAP {
+                flight.clear();
+            }
+            flight.insert(job_id.clone(), sub.id.clone());
+        }
+        self.enqueue(json!({
+            "push": {
+                "id": job_id,
+                "endpoint": sub.endpoint,
+                "p256dh": sub.p256dh,
+                "auth": sub.auth,
+                "payload": payload,
+                "vapidPublic": vapid.public,
+                "vapidPrivate": vapid.private,
+                "urgency": kind.urgency(),
+                "ttl": 86400,
+            }
+        }));
     }
 
     /// Returns what to log when the helper reports a push that did not arrive.
@@ -417,6 +483,7 @@ impl PushHub {
     }
 
     pub(super) fn revoke(&self, store: &Store, owner: &str) {
+        self.pending_remote.lock().unwrap().retain(|(who, _)| who != owner);
         let mut subs = self.subs.lock().unwrap();
         subs.owners.remove(owner);
         let (gone, kept): (Vec<PushSub>, Vec<PushSub>) = std::mem::take(&mut subs.list).into_iter().partition(|s| s.token == owner);

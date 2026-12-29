@@ -34,6 +34,7 @@ pub(super) struct Toast {
 
 pub(super) enum ToastAction {
     OpenThread(String),
+    OpenRemoteThread { mac_id: String, thread_id: String },
     Restart(PathBuf), Unarchive(String),
     OpenProject(String),
     ShowImport,
@@ -100,6 +101,11 @@ impl App {
         toasts.retain(|toast| {
             toast.expires() > now
                 && !matches!(&toast.action, Some((_, ToastAction::OpenThread(id))) if self.on_screen(id, side.as_deref()))
+                && !matches!(
+                    &toast.action,
+                    Some((_, ToastAction::OpenRemoteThread { mac_id, thread_id }))
+                        if self.thread_view_visible() && self.remote_ui.selected_thread() == Some((mac_id.as_str(), thread_id.as_str()))
+                )
         });
         self.toasts = toasts;
         if self.toasts.is_empty() {
@@ -165,6 +171,11 @@ impl App {
         if let Some(index) = clicked {
             match self.toasts.remove(index).action {
                 Some((_, ToastAction::OpenThread(id))) => self.reveal_thread(id),
+                Some((_, ToastAction::OpenRemoteThread { mac_id, thread_id })) => {
+                    self.open_remote_thread(mac_id, thread_id);
+                    self.show_shortcuts = false;
+                    self.close_palette();
+                }
                 Some((_, ToastAction::Restart(bundle))) => self.restart_into(ctx, bundle), Some((_, ToastAction::Unarchive(id))) => self.core.set_archived(&id, false),
                 Some((_, ToastAction::OpenProject(id))) => self.select_project(id),
                 Some((_, ToastAction::ShowImport)) => self.open_project(),
