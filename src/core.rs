@@ -1711,10 +1711,6 @@ impl Core {
 
     fn start_request(&self, t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
         let compact = t.provider == Provider::Codex && text == "/compact" && images.is_empty();
-        if !t.is_worker() && t.recall.is_none() && !text.starts_with('/') && !replied(t) {
-            let hints = self.memory.context_hints(&self.store, &t.project, &crate::github::shown(&text), &t.id, 700);
-            t.recall = (!hints.is_empty()).then(|| format!("{}\n{hints}", crate::memory::HINTS_HEADER));
-        }
         if let Some(c) = &t.captain {
             t.ask_push = !c.push || text.starts_with(JOB_PREFIX);
         }
@@ -1726,6 +1722,10 @@ impl Core {
         // Sent again after its guard was lifted, a fix request still carries what strangers wrote. leo commits nothing for it.
         if !t.fixing() && crate::github::is_fix(&text) {
             t.harness.pull.fixing = Some(crate::state::Fixing { turn: t.turn + 1, from: None });
+        }
+        if !t.is_worker() && !t.walled && !t.fixing() && !t.project.is_empty() && t.recall.is_none() && !text.starts_with('/') && !replied(t) {
+            let hints = self.memory.context_hints(&self.store, &t.project, &crate::github::shown(&text), &t.id, 1200);
+            t.recall = (!hints.is_empty()).then(|| format!("{}\n{hints}", crate::memory::HINTS_HEADER));
         }
         if let Some(remote) = self.remote.get().filter(|_| t.fixing()) {
             remote.close_preview();
@@ -3343,6 +3343,35 @@ impl Core {
         let _ = self.memory.delete(&self.store, project_id, Some(namespace), key, scope);
     }
 
+    pub fn rule_eligible(&self, thread: &str) -> Option<String> {
+        let st = self.lock();
+        let t = st.thread(thread)?;
+        if t.is_worker() || t.walled || t.fixing() || t.project.is_empty() {
+            return None;
+        }
+        let proj = st.project(&t.project)?;
+        (!proj.archived).then(|| proj.id.clone())
+    }
+
+    pub fn save_rule(
+        &self,
+        thread: &str,
+        namespace: &str,
+        key: &str,
+        rule: &str,
+        replace: bool,
+    ) -> Result<(String, Option<crate::memory::Entry>), crate::memory::RuleError> {
+        let Some(project) = self.rule_eligible(thread) else {
+            return Err(crate::memory::RuleError::Invalid("rules cannot be saved on this thread".into()));
+        };
+        let previous = self.memory.save_rule(&self.store, &project, namespace, key, rule, replace)?;
+        Ok((project, previous))
+    }
+
+    pub fn undo_rule(&self, project: &str, namespace: &str, key: &str, previous: Option<crate::memory::Entry>) {
+        let _ = self.memory.undo_rule(&self.store, project, namespace, key, previous);
+    }
+
     #[cfg(test)]
     pub fn turn_done(&self, thread: &str, final_text: Option<String>) {
         self.update(|st| {
@@ -3785,7 +3814,7 @@ fn turn_prompt(t: &Thread, text: &str) -> String {
     let prompt = t.handoff.as_deref().map_or_else(|| text.to_string(), |h| format!("{h}\n\n{text}"));
     let prompt = match &t.recall {
         // After the text, so a leading slash command or skill still reads as one.
-        Some(recall) if !text.starts_with('/') && !replied(t) => format!("{prompt}\n\n{recall}"),
+        Some(recall) if !t.walled && !t.fixing() && !text.starts_with('/') && !replied(t) => format!("{prompt}\n\n{recall}"),
         _ => prompt,
     };
     let prompt = if let Some(fix) = &t.harness.pull.fixing
@@ -7255,6 +7284,36 @@ pub(crate) mod tests {
         assert_eq!(turn_prompt(&t, "and now?"), "and now?");
         core.set_captain(&id, Captain { push: true, ..captain });
         assert!(!core.lock().thread(&id).unwrap().ask_push);
+    }
+
+    #[test]
+    fn saved_rule_reaches_every_provider_and_skips_walled_or_fixing_threads() {
+        let dir = TestDir::new();
+        let (core, seed) = thread(&dir);
+        let project = core.lock().thread(&seed).unwrap().project.clone();
+        core.save_rule(&seed, "patterns", "test-command", "Run cargo test -- --test-threads=2.", false).unwrap();
+
+        for provider in Provider::ALL {
+            core.update(|st| st.settings.prefs_mut(provider).enabled = true);
+            let later = core.new_thread(&project, provider, "default", None);
+            let (_, _, prompt, _) = core.prepare_send(&later, "add retry button to settings", vec![]).unwrap();
+            assert!(prompt.contains("test-command: Run cargo test -- --test-threads=2."), "{provider:?}: {prompt}");
+        }
+
+        let walled = core.new_thread(&project, Provider::Claude, "default", None);
+        core.edit(&walled, |t| t.walled = true);
+        assert!(core.rule_eligible(&walled).is_none());
+        let (_, _, prompt, _) = core.prepare_send(&walled, "add retry button", vec![]).unwrap();
+        assert!(!prompt.contains("test-command"), "{prompt}");
+
+        let fixing = core.new_thread(&project, Provider::Claude, "default", None);
+        core.edit(&fixing, |t| t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None }));
+        assert!(core.rule_eligible(&fixing).is_none());
+        let (_, _, prompt, _) = core.prepare_send(&fixing, "add retry button", vec![]).unwrap();
+        assert!(!prompt.contains("test-command"), "{prompt}");
+
+        let worker = core.new_thread(&project, Provider::Claude, "default", Some(&seed));
+        assert!(core.rule_eligible(&worker).is_none());
     }
 
     #[test]

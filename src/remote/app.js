@@ -124,6 +124,7 @@ const optimisticModels = new Map();
 const viewCache = new Map();
 const rowPreview = new Map();
 const pendingOutbound = new Map();
+const ruleOfferStates = new Map();
 const usageResetEls = new Map();
 
 const STATUS_LABELS = {
@@ -8319,8 +8320,11 @@ function showThread(data) {
     ran = data.ran || [];
     rev = data.rev;
   }
+  const offer = !remote && canSendHere && !locked ? thread.ruleOffer : null;
+  const ruleState = offer ? getRuleState(macId, thread.id, offer) : null;
+  const ruleKey = ruleState ? [offer.id, ruleState.mode, ruleState.editing, ruleState.ns, ruleState.existing, ruleState.busy, ruleState.error].join("|") : "";
   const outbound = pendingOutbound.get(current) || [];
-  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound]);
+  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound, ruleKey]);
   if (key === shown) return;
   const isInitial = seededThread !== `${macId}:${current}`;
   const atEnd = isInitial || pinnedToBottom;
@@ -8384,6 +8388,7 @@ function showThread(data) {
   }
   for (const text of thread.queue) nodes.push(cached("queue:" + text, text, () => el("div", "user queued", "Queued: " + text), false));
   for (const out of keptOutbound) nodes.push(cached("out:" + out.id, out, () => pendingBubble(out), true));
+  if (offer && ruleState) nodes.push(cached("rule:" + offer.id, ruleKey, () => renderRuleCard(thread.id, offer, ruleState), false));
   if (thread.status === "Running") {
     if (!workingNode) {
       workingNode = el("div", "working");
@@ -8412,6 +8417,225 @@ function showThread(data) {
     hasUnseenReply = true;
     setJumpVisible(true);
   }
+}
+
+const RULE_GROUPS = ["patterns", "decisions", "failures"];
+
+function getRuleState(macId, threadId, offer) {
+  const mapKey = `${macId}:${threadId}:${offer.id}`;
+  let st = ruleOfferStates.get(mapKey);
+  if (!st) {
+    st = {
+      mode: offer.secret ? "secret" : "offer",
+      editing: false,
+      ns: RULE_GROUPS.includes(offer.namespace) ? offer.namespace : "patterns",
+      key: offer.key || "",
+      rule: offer.rule || "",
+      existing: "",
+      undoId: "",
+      busy: false,
+      error: "",
+    };
+    ruleOfferStates.set(mapKey, st);
+  }
+  return st;
+}
+
+function redrawRuleOffer() {
+  if (!activeThread || !current) return;
+  shown = "";
+  showThread({ thread: activeThread, items, rev });
+}
+
+async function savePhoneRule(threadId, st, replace) {
+  if (st.busy) return;
+  st.busy = true;
+  st.error = "";
+  redrawRuleOffer();
+  try {
+    const response = await authed(`/api/threads/${encodeURIComponent(threadId)}/rules`, {
+      method: "POST",
+      body: JSON.stringify({
+        namespace: st.ns,
+        key: st.key,
+        rule: st.rule,
+        replace: Boolean(replace),
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (response.status === 401) {
+      signedOut();
+      return;
+    }
+    const payload = await response.json().catch(() => ({}));
+    if (response.ok && payload.saved) {
+      st.mode = "saved";
+      st.editing = false;
+      st.rule = payload.rule || st.rule.trim();
+      st.key = payload.key || st.key.trim();
+      st.ns = payload.namespace || st.ns;
+      st.undoId = payload.undoId || "";
+      st.existing = "";
+    } else if (payload.code === "secret") {
+      st.mode = "secret";
+      st.editing = false;
+    } else if (response.status === 409 && payload.code === "conflict") {
+      st.mode = "conflict";
+      st.editing = false;
+      st.existing = typeof payload.existing === "string" ? payload.existing : "";
+    } else {
+      st.error = typeof payload.error === "string" && payload.error ? payload.error : "Could not save rule.";
+    }
+  } catch (_) {
+    st.error = "Could not save rule. Try again.";
+  } finally {
+    st.busy = false;
+    redrawRuleOffer();
+  }
+}
+
+async function undoPhoneRule(threadId, st) {
+  if (st.busy || !st.undoId) return;
+  st.busy = true;
+  st.error = "";
+  redrawRuleOffer();
+  try {
+    const response = await authed(`/api/threads/${encodeURIComponent(threadId)}/rules/undo`, {
+      method: "POST",
+      body: JSON.stringify({ undoId: st.undoId }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (response.status === 401) {
+      signedOut();
+      return;
+    }
+    if (response.ok) {
+      st.undoId = "";
+      st.mode = "offer";
+    } else {
+      st.error = "Could not undo.";
+    }
+  } catch (_) {
+    st.error = "Could not undo. Try again.";
+  } finally {
+    st.busy = false;
+    redrawRuleOffer();
+  }
+}
+
+function renderRuleCard(threadId, offer, st) {
+  const mode = st.mode;
+  const card = el("section", `rule-card is-${mode}`);
+  const head = el("div", "rule-card-head");
+  const titleText =
+    mode === "saved" ? "Rule saved"
+      : mode === "secret" ? "Looks like a secret"
+        : mode === "conflict" ? "Replaces a rule"
+          : mode === "dismissed" ? "Dismissed"
+            : "Remember this?";
+  head.append(el("span", "rule-card-title", titleText));
+  if (mode === "offer") {
+    const editBtn = button(st.editing ? "Done" : "Edit", "rule-ghost", () => {
+      st.editing = !st.editing;
+      redrawRuleOffer();
+    });
+    head.append(editBtn);
+  } else if (mode === "secret") {
+    head.append(el("span", "rule-chip-bad", "Blocked"));
+  }
+  card.append(head);
+
+  let primaryBtn = null;
+  const syncPrimary = () => {
+    if (!primaryBtn) return;
+    primaryBtn.disabled = st.busy || !st.rule.trim() || !st.key.trim();
+  };
+
+  if (mode === "offer" && st.editing) {
+    const ruleArea = el("textarea", "rule-input");
+    ruleArea.rows = 2;
+    ruleArea.value = st.rule;
+    ruleArea.setAttribute("aria-label", "Rule");
+    ruleArea.addEventListener("input", () => {
+      st.rule = ruleArea.value;
+      syncPrimary();
+    });
+    const fields = el("div", "rule-edit-fields");
+    const groupRow = el("div", "rule-field-row");
+    groupRow.append(el("span", "rule-field-label", "Group"));
+    const seg = el("div", "segments");
+    for (const ns of RULE_GROUPS) {
+      const b = button(ns, "segment", () => {
+        st.ns = ns;
+        redrawRuleOffer();
+      });
+      b.setAttribute("aria-pressed", String(st.ns === ns));
+      seg.append(b);
+    }
+    groupRow.append(seg);
+    const keyRow = el("div", "rule-field-row");
+    keyRow.append(el("span", "rule-field-label", "Key"));
+    const keyInput = el("input", "rule-input mono");
+    keyInput.type = "text";
+    keyInput.value = st.key;
+    keyInput.setAttribute("aria-label", "Key");
+    keyInput.addEventListener("input", () => {
+      st.key = keyInput.value;
+      syncPrimary();
+    });
+    keyRow.append(keyInput);
+    fields.append(groupRow, keyRow);
+    card.append(ruleArea, fields);
+  } else if (mode === "secret") {
+    card.append(el("div", "rule-card-sub", "Remove the token before saving."));
+    const secretInput = el("input", "rule-input mono is-bad");
+    secretInput.type = "text";
+    secretInput.value = st.rule;
+    secretInput.setAttribute("aria-label", "Rule text");
+    secretInput.addEventListener("input", () => {
+      st.rule = secretInput.value;
+      syncPrimary();
+    });
+    card.append(secretInput);
+  } else if (mode === "conflict") {
+    card.append(el("div", "rule-card-sub", st.existing ? `Saved: \u201c${st.existing}\u201d` : st.rule));
+  } else if (mode === "dismissed") {
+    card.append(el("div", "rule-card-sub", "Nothing saved."));
+  } else {
+    card.append(el("div", "rule-card-sub", st.rule));
+  }
+
+  if (st.error) {
+    card.append(el("div", "rule-error", st.error));
+  }
+
+  const actions = el("div", "rule-actions");
+  if (mode === "saved") {
+    const undoBtn = button("Undo", "rule-btn soft", () => undoPhoneRule(threadId, st));
+    undoBtn.disabled = st.busy || !st.undoId;
+    actions.append(undoBtn);
+  } else if (mode === "dismissed") {
+    const showBtn = button("Show again", "rule-btn soft", () => {
+      st.mode = offer.secret ? "secret" : "offer";
+      redrawRuleOffer();
+    });
+    actions.append(showBtn);
+  } else {
+    const leftBtn = button(mode === "conflict" ? "Keep existing" : "Not now", "rule-btn soft", () => {
+      st.mode = "dismissed";
+      st.editing = false;
+      st.error = "";
+      redrawRuleOffer();
+    });
+    leftBtn.disabled = st.busy;
+    primaryBtn = button(mode === "conflict" ? "Replace" : "Save rule", "rule-btn primary", () => {
+      savePhoneRule(threadId, st, mode === "conflict");
+    });
+    syncPrimary();
+    actions.append(leftBtn, primaryBtn);
+  }
+  card.append(actions);
+  return card;
 }
 
 const screens = {
