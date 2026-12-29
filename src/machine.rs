@@ -42,9 +42,13 @@ pub fn watch(dir: &str) {
 pub fn record(dir: String) {
     watch(&dir);
     std::thread::spawn(move || {
+        let mut before = cpu_ticks();
+        std::thread::sleep(Duration::from_millis(500));
         loop {
             let dir = DISK.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let load = load(&dir);
+            let now = cpu_ticks();
+            let load = load(&dir, busy_percent(before, now));
+            before = now;
             *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(load);
             let sample = Sample { at: crate::core::unix_now(), cpu: load.cpu_percent as f32, memory: share(load.memory) as f32, disk: share(load.disk) as f32 };
             keep(&mut HISTORY.lock().unwrap_or_else(|e| e.into_inner()), sample);
@@ -70,17 +74,29 @@ pub fn name() -> String {
     host.trim_end_matches(".local").to_string()
 }
 
-pub fn load(dir: &str) -> Load {
-    Load { cpu_percent: cpu_percent(), memory: memory(), disk: disk(dir) }
+fn load(dir: &str, cpu_percent: f64) -> Load {
+    Load { cpu_percent, memory: memory(), disk: disk(dir) }
 }
 
-fn cpu_percent() -> f64 {
-    let mut averages = [0f64; 3];
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    if unsafe { libc::getloadavg(averages.as_mut_ptr(), 3) } < 1 {
-        return 0.0;
-    }
-    (averages[0] / cores as f64 * 100.0).min(100.0)
+/// Ticks are user, system, idle and nice, summed over every core since boot; they wrap.
+fn busy_percent(before: [u32; 4], now: [u32; 4]) -> f64 {
+    let spent: [u64; 4] = std::array::from_fn(|i| u64::from(now[i].wrapping_sub(before[i])));
+    let total: u64 = spent.iter().sum();
+    share((total - spent[2], total))
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+fn cpu_ticks() -> [u32; 4] {
+    let mut info: libc::host_cpu_load_info = unsafe { std::mem::zeroed() };
+    let mut count = (std::mem::size_of::<libc::host_cpu_load_info>() / std::mem::size_of::<libc::integer_t>()) as libc::mach_msg_type_number_t;
+    let got = unsafe { libc::host_statistics(libc::mach_host_self(), libc::HOST_CPU_LOAD_INFO, (&raw mut info).cast(), &mut count) };
+    if got == 0 { info.cpu_ticks } else { [0; 4] }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cpu_ticks() -> [u32; 4] {
+    [0; 4]
 }
 
 fn disk(dir: &str) -> (u64, u64) {
@@ -107,7 +123,9 @@ fn memory() -> (u64, u64) {
     if read != 0 || got != 0 {
         return (0, total);
     }
-    let pages = u64::from(stats.active_count) + u64::from(stats.wire_count) + u64::from(stats.compressor_page_count);
+    // Activity Monitor's "Memory Used": app memory, wired and compressed.
+    let app = u64::from(stats.internal_page_count).saturating_sub(u64::from(stats.purgeable_count));
+    let pages = app + u64::from(stats.wire_count) + u64::from(stats.compressor_page_count);
     ((pages * page).min(total), total)
 }
 
@@ -132,8 +150,17 @@ mod tests {
     }
 
     #[test]
+    fn cpu_is_the_share_of_ticks_not_spent_idle() {
+        assert_eq!(busy_percent([0; 4], [30, 10, 60, 0]), 40.0);
+        assert_eq!(busy_percent([u32::MAX, 0, 0, 0], [9, 0, 30, 0]), 25.0);
+        assert_eq!(busy_percent([5; 4], [5; 4]), 0.0);
+    }
+
+    #[test]
     fn the_load_of_this_machine_is_plausible() {
-        let load = load(std::env::temp_dir().to_str().unwrap());
+        let before = cpu_ticks();
+        std::thread::sleep(Duration::from_millis(100));
+        let load = load(std::env::temp_dir().to_str().unwrap(), busy_percent(before, cpu_ticks()));
         assert!((0.0..=100.0).contains(&load.cpu_percent));
         assert!(load.disk.1 > 0 && load.disk.0 <= load.disk.1);
         assert!(load.memory.0 <= load.memory.1);

@@ -682,16 +682,16 @@ impl App {
             ui.label(small("Reading machine load…"));
             return;
         };
-        let short = |(used, total): (u64, u64)| format!("{:.0}/{:.0} GB", gigabytes(used), gigabytes(total));
+        let short = |(used, total): (u64, u64), places: usize| format!("{:.places$}/{:.places$} GB", gigabytes(used), gigabytes(total));
         let long = |name: &str, (used, total): (u64, u64)| {
             format!("{name}: {:.1} of {:.0} GB in use, {:.1} GB free", gigabytes(used), gigabytes(total), gigabytes(total.saturating_sub(used)))
         };
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let open = self.side.chart.open;
         let gauges = [
-            (Metric::Cpu, load.cpu_percent, format!("{cores} cores"), format!("CPU: average load over the last minute across {cores} cores")),
-            (Metric::Memory, share(load.memory), short(load.memory), long("Memory", load.memory)),
-            (Metric::Disk, share(load.disk), short(load.disk), long("Disk", load.disk)),
+            (Metric::Cpu, load.cpu_percent, format!("{cores} cores"), format!("CPU: how busy the {cores} cores were over the last few seconds")),
+            (Metric::Memory, share(load.memory), short(load.memory, 1), long("Memory", load.memory)),
+            (Metric::Disk, share(load.disk), short(load.disk, 0), long("Disk", load.disk)),
         ];
         let mut opened = false;
         ui.horizontal(|ui| {
