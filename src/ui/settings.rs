@@ -149,120 +149,48 @@ fn stacked(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
     ui.add_space(12.0);
 }
 
-#[derive(Clone, Copy)]
-struct ChoiceRowCache {
-    last_width: f32,
-    lead_w: f32,
-    ctrl_w: f32,
-    row_h: f32,
-    single_row: bool,
-}
+const LEAD_MIN: f32 = 220.0;
 
 fn setting_choice(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), control: impl FnOnce(&mut Ui)) {
     if !first {
         let r = ui.cursor();
         ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
     }
-    ui.scope(|ui| {
-        let width = ui.available_width();
-        let id = ui.id();
-        let cached = ui.data(|d| d.get_temp::<ChoiceRowCache>(id));
-        let single_row = match cached {
-            Some(c) if (c.last_width - width).abs() < 2.0 => c.single_row,
-            Some(c) => width >= 440.0 && c.lead_w + 16.0 + c.ctrl_w <= width,
-            None => width >= 440.0,
-        };
-        let row_h = cached.map_or(32.0, |c| c.row_h);
-
-        if single_row {
-            ui.add_space(12.0);
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, row_h), Sense::hover());
-            let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)));
-            let ctrl_rect = right_ui.scope(control).response.rect;
-
-            let lead_avail = (ctrl_rect.left() - rect.left() - 16.0).max(0.0);
-            let lead_max = rect.with_max_x((rect.left() + lead_avail).max(rect.left()));
-            let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(lead_max).layout(Layout::left_to_right(Align::Center)));
-            let lead_rect = left_ui
-                .scope(|ui| {
-                    ui.set_max_width(lead_avail);
-                    lead(ui);
-                })
-                .response
-                .rect;
-
-            let wrapped_ctrl = ctrl_rect.height() > 38.0;
-            let cramped_lead = lead_avail < 120.0 || lead_rect.right() > ctrl_rect.left() - 10.0;
-            let next_h = lead_rect.height().max(ctrl_rect.height()).max(32.0);
-            if wrapped_ctrl || cramped_lead {
-                ui.data_mut(|d| {
-                    d.insert_temp(
-                        id,
-                        ChoiceRowCache {
-                            last_width: width,
-                            lead_w: lead_rect.width(),
-                            ctrl_w: ctrl_rect.width(),
-                            row_h: 32.0,
-                            single_row: false,
-                        },
-                    );
-                });
-                ui.ctx().request_discard("setting_choice stack");
-            } else if (next_h - row_h).abs() > 0.5 || cached.is_none_or(|c| !c.single_row || (c.last_width - width).abs() >= 2.0) {
-                ui.data_mut(|d| {
-                    d.insert_temp(
-                        id,
-                        ChoiceRowCache {
-                            last_width: width,
-                            lead_w: lead_rect.width(),
-                            ctrl_w: ctrl_rect.width(),
-                            row_h: next_h,
-                            single_row: true,
-                        },
-                    );
-                });
-                if (next_h - row_h).abs() > 0.5 {
-                    ui.ctx().request_discard("setting_choice height");
-                }
-            }
-            ui.add_space(12.0);
+    let width = ui.available_width();
+    let id = ui.next_auto_id().with("setting_choice");
+    let (known, known_lead): (egui::Vec2, f32) = ui.data(|d| d.get_temp(id)).unwrap_or((egui::vec2(0.0, 32.0), 20.0));
+    let lead_width = width - known.x - 16.0;
+    let unwrapped = |ui: &mut Ui, min: egui::Pos2| ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(min, egui::vec2(width, known.y))).layout(Layout::left_to_right(Align::Center)));
+    let mut size = known;
+    let lead_height;
+    ui.add_space(12.0);
+    if lead_width >= LEAD_MIN {
+        let height = known.y.max(known_lead);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+        let lead_rect = egui::Rect::from_min_size(egui::pos2(rect.left(), rect.center().y - known_lead / 2.0), egui::vec2(lead_width, known_lead));
+        let mut left = ui.new_child(egui::UiBuilder::new().max_rect(lead_rect).layout(Layout::top_down(Align::Min)));
+        lead(&mut left);
+        lead_height = left.min_rect().height();
+        let mut right = unwrapped(ui, egui::pos2(rect.right() - known.x, rect.center().y - known.y / 2.0));
+        control(&mut right);
+        size = right.min_rect().size();
+    } else {
+        lead_height = ui.scope(lead).response.rect.height();
+        ui.add_space(8.0);
+        if known.x <= width {
+            let mut child = unwrapped(ui, ui.cursor().min);
+            control(&mut child);
+            size = child.min_rect().size();
+            ui.allocate_rect(child.min_rect(), Sense::hover());
         } else {
-            ui.add_space(12.0);
-            let lead_rect = ui.scope(lead).response.rect;
-            ui.add_space(8.0);
-            let ctrl_rect = ui.horizontal_wrapped(control).response.rect;
-            ui.add_space(12.0);
-            let fits_now = width >= 440.0 && ctrl_rect.height() <= 38.0 && lead_rect.width() + 16.0 + ctrl_rect.width() <= width;
-            if fits_now {
-                ui.data_mut(|d| {
-                    d.insert_temp(
-                        id,
-                        ChoiceRowCache {
-                            last_width: width,
-                            lead_w: lead_rect.width(),
-                            ctrl_w: ctrl_rect.width(),
-                            row_h: lead_rect.height().max(ctrl_rect.height()).max(32.0),
-                            single_row: true,
-                        },
-                    );
-                });
-                ui.ctx().request_discard("setting_choice unstack");
-            } else if cached.is_none_or(|c| c.single_row || (c.last_width - width).abs() >= 2.0) {
-                ui.data_mut(|d| {
-                    d.insert_temp(
-                        id,
-                        ChoiceRowCache {
-                            last_width: width,
-                            lead_w: lead_rect.width(),
-                            ctrl_w: ctrl_rect.width(),
-                            row_h: 32.0,
-                            single_row: false,
-                        },
-                    );
-                });
-            }
+            ui.horizontal_wrapped(control);
         }
-    });
+    }
+    ui.add_space(12.0);
+    if (size - known).length() > 0.5 || (lead_height - known_lead).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(id, (size, lead_height)));
+        ui.ctx().request_discard("setting_choice size");
+    }
 }
 
 fn accent_swatches(ui: &mut Ui, current: &str) -> Option<&'static str> {
@@ -1188,9 +1116,9 @@ impl App {
                     |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            pill_toggle(ui, "Agent fails", &mut next.notify_failed, "Error, crash, or limit with no fallback");
-                            pill_toggle(ui, "Needs approval", &mut next.notify_approval, "Agent paused to ask a question or for approval");
                             pill_toggle(ui, "Finishes", &mut next.notify_finished, "Turn ended with a reply ready");
+                            pill_toggle(ui, "Needs approval", &mut next.notify_approval, "Agent paused to ask a question or for approval");
+                            pill_toggle(ui, "Agent fails", &mut next.notify_failed, "Error, crash, or limit with no fallback");
                         });
                     },
                 );
@@ -1204,8 +1132,8 @@ impl App {
                     |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            test = tip_icon_button(ui, icon::SPEAKER_HIGH, "Preview sound", true).clicked();
                             choice(ui, &mut next.sound_name, &SOUNDS.map(|(file, label)| (file.to_string(), label)));
+                            test = tip_icon_button(ui, icon::SPEAKER_HIGH, "Preview sound", true).clicked();
                         });
                     },
                 );
@@ -2943,6 +2871,35 @@ mod tests {
         assert!(wide_ctrl.left() > wide_lead.right(), "{wide_lead:?} vs {wide_ctrl:?}");
         let (narrow_lead, narrow_ctrl) = run(320.0);
         assert!(narrow_ctrl.top() >= narrow_lead.bottom(), "{narrow_lead:?} vs {narrow_ctrl:?}");
+    }
+
+    #[test]
+    fn setting_choice_settles_at_every_width() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for width in (300..760).step_by(4) {
+            let (mut picked, mut passes) = (0, 0);
+            for _ in 0..4 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, 400.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    ui.push_id(width, |ui| {
+                        setting_choice(
+                            ui,
+                            true,
+                            |ui| {
+                                override_lead(ui, "Where new threads start", ("test", "test"), false, |ui| quiet(ui, "Project folder or separate worktree", p().faint));
+                            },
+                            |ui| {
+                                choice(ui, &mut picked, &[(0, "Global"), (1, "Local"), (2, "Worktree")]);
+                            },
+                        );
+                    });
+                });
+                out.textures_delta.clear();
+                passes = out.platform_output.num_completed_passes;
+            }
+            assert_eq!(passes, 1, "still relaying out at width {width}");
+        }
     }
 
     #[test]
