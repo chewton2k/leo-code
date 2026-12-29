@@ -13,7 +13,7 @@ pub(super) enum Tone {
 }
 
 impl Tone {
-    fn color(self) -> Color32 {
+    pub(super) fn color(self) -> Color32 {
         match self {
             Tone::Good => p().good,
             Tone::Bad => p().bad,

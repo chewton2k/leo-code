@@ -592,7 +592,7 @@ impl Core {
                 };
                 let (diff, cut) = github::pull_diff(&target.cwd, &pull.pr)?;
                 let prompt = prompt(action, &pull, &diff, cut, &history, &question);
-                let result = core.read_only_reply(by, &settings, &walls, &target.cwd, prompt);
+                let result = core.read_only_reply(by, &settings, &walls, &target.cwd, prompt, &|| true);
                 if let Some(id) = &target.thread {
                     core.plan_ran(by, id);
                 }

@@ -1912,7 +1912,7 @@ impl App {
 
     /// The agent's plan pinned above the composer: one line, a click shows every step.
     fn plan_row(&mut self, ui: &mut Ui, t: &Thread) {
-        let Some((done, total)) = t.harness.progress() else { return };
+        let Some((done, total)) = t.harness.progress().filter(|_| crate::core::opinion::plan_offer(t).is_none()) else { return };
         let plan = &t.harness.plan;
         let current = plan.iter().find(|s| s.status == StepStatus::Active).or_else(|| plan.iter().find(|s| s.status != StepStatus::Done));
         let line = format!("Plan {done}/{total}{}", current.map(|s| format!(" · {}", s.text)).unwrap_or_default());

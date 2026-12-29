@@ -139,6 +139,10 @@ pub enum Kind {
         by: Provider,
         state: Reviewed,
     },
+    Opinion {
+        by: Provider,
+        state: Reviewed,
+    },
     Check {
         state: Checked,
         ms: u64,
@@ -253,6 +257,7 @@ impl Item {
             Kind::Child { .. } => "child",
             Kind::Review { .. } => "review",
             Kind::Check { .. } => "check",
+            Kind::Opinion { .. } => "opinion",
         }
     }
 

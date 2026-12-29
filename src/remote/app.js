@@ -256,6 +256,7 @@ let shown = "";
 let art = null;
 let items = [];
 let ran = [];
+const planReviewers = new Map();
 let workers = 0;
 let round = 0;
 let failures = 0;
@@ -5767,7 +5768,7 @@ function toolGroup(run) {
 }
 
 const CHECK_STATES = {
-  running: ["Running", "agent", "refresh"],
+  running: ["Running", "busy", "refresh"],
   passed: ["Verified", "good", "checkcircle"],
   failed: ["Failed", "bad", "xcircle"],
   stopped: ["Stopped", "quiet", "circle"],
@@ -5857,9 +5858,159 @@ function ranCard(ran, canSend) {
   return checkShell(state, rows, actions);
 }
 
+function providerShort(id) {
+  return providerInfo(id)?.short || (id === "codex" ? "Codex" : id === "claude" ? "Claude" : id);
+}
+
+function planTally(concerns) {
+  return ["gap", "risk", "note"]
+    .map((level) => {
+      const n = concerns.filter((c) => c.level === level).length;
+      return n === 0 ? "" : n === 1 ? `1 ${level}` : `${n} ${level}s`;
+    })
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function planAction(body, label, key, primary) {
+  const control = button(label, primary ? "primary" : "", async () => {
+    control.disabled = true;
+    await act(current, "plan", body, key, { 409: "That plan check is no longer available." });
+    control.disabled = false;
+  });
+  return control;
+}
+
+function planCard(by, reviewState, running, opinion, reviewers, mayAct, itemId, canSend) {
+  const steps = Array.isArray(opinion?.steps) ? opinion.steps : [];
+  const concerns = Array.isArray(opinion?.concerns) ? opinion.concerns : [];
+  const error = typeof opinion?.error === "string" ? opinion.error : "";
+  const isReady = reviewState === null || reviewState === undefined;
+  const isRunning = reviewState === "Running" && Boolean(running);
+  const isStopped = reviewState === "Running" && !running;
+  const isFailed = reviewState === "Failed";
+  const foundCount = !isReady && typeof reviewState === "object" ? Number(reviewState.Found) || 0 : 0;
+  const isApproved = !isReady && typeof reviewState === "object" && foundCount === 0;
+  const isConcerns = foundCount > 0;
+  const tone = isReady || isStopped ? "quiet" : isRunning ? "busy" : isApproved ? "good" : isConcerns ? "warn" : "bad";
+  const status = isRunning
+    ? "Asking " + providerShort(by)
+    : isStopped
+      ? "Stopped"
+      : isApproved
+        ? "No gaps"
+        : isConcerns
+          ? planTally(concerns)
+          : isFailed
+            ? "Unavailable"
+            : "";
+
+  const card = el("section", "card checks plan " + tone);
+  const head = el("div", "checks-head plan-head");
+  const title = el("div", "plan-title");
+  if (!isReady) title.append(logo(by));
+  title.append(el("h3", "", `Plan · ${steps.length} steps`));
+  head.append(title, isReady ? el("span", "plan-note", "Read-only check") : el("span", "checks-chip " + tone, status));
+  card.append(head);
+
+  if (isFailed) {
+    card.append(el("p", "plan-error", error));
+  } else if (isConcerns) {
+    const list = el("div", "plan-list");
+    for (const concern of concerns) {
+      const level = concern.level === "gap" || concern.level === "risk" ? concern.level : "note";
+      const word = level === "gap" ? "Gap" : level === "risk" ? "Risk" : "Note";
+      const row = el("div", "plan-row");
+      const dot = el("span", "plan-dot " + level);
+      dot.title = word;
+      dot.setAttribute("aria-label", word);
+      row.append(dot, el("span", "plan-text", concern.comment || ""));
+      list.append(row);
+    }
+    card.append(list);
+  } else {
+    const list = el("div", "plan-list");
+    for (const step of steps) {
+      const row = el("div", "plan-row");
+      row.append(el("span", "plan-step-mark"), el("span", "plan-text", step));
+      list.append(row);
+    }
+    card.append(list);
+  }
+
+  if (mayAct && canSend) {
+    const actionKey = itemId ? "plan:" + itemId : "plan:offer";
+    if (isRunning) {
+      const bar = el("div", "actions plan-actions is-single");
+      bar.append(planAction({ action: "cancel", item: itemId }, "Cancel", actionKey, false));
+      card.append(bar);
+    } else if (isReady) {
+      const bar = el("div", "actions plan-actions");
+      const buildBtn = planAction({ action: "build" }, "Build now", actionKey, false);
+      const askGroup = el("div", "plan-ask-group");
+      let currentPick = by;
+      let picker = null;
+      const askBtn = button("", "primary plan-ask-btn", async () => {
+        askBtn.disabled = true;
+        if (picker) picker.disabled = true;
+        await act(current, "plan", { action: "ask", by: currentPick }, actionKey, { 409: "That plan check is no longer available." });
+        askBtn.disabled = false;
+        if (picker) picker.disabled = false;
+      });
+      askBtn.append(logo(currentPick), el("span", "", "Ask " + providerShort(currentPick)));
+      askGroup.append(askBtn);
+      if (Array.isArray(reviewers) && reviewers.length > 1) {
+        const wrap = el("div", "plan-ask-pick");
+        wrap.append(icon("chevronDown"));
+        picker = el("select");
+        picker.setAttribute("aria-label", "Choose who reviews");
+        for (const id of reviewers) {
+          const opt = el("option", "", providerShort(id));
+          opt.value = id;
+          opt.selected = id === currentPick;
+          picker.append(opt);
+        }
+        picker.addEventListener("change", () => {
+          currentPick = picker.value;
+          planReviewers.set(current, currentPick);
+          askBtn.replaceChildren(logo(currentPick), el("span", "", "Ask " + providerShort(currentPick)));
+        });
+        wrap.append(picker);
+        askGroup.append(wrap);
+      }
+      bar.append(buildBtn, askGroup);
+      card.append(bar);
+    } else {
+      const bar = el("div", "actions plan-actions");
+      const left = isApproved
+        ? planAction({ action: "ask", by }, "Ask again", actionKey, false)
+        : planAction({ action: "build" }, "Build anyway", actionKey, false);
+      const right = isApproved
+        ? planAction({ action: "build" }, "Build now", actionKey, true)
+        : isConcerns
+          ? planAction({ action: "revise", item: itemId }, "Revise plan", actionKey, true)
+          : planAction({ action: "ask", by }, "Retry", actionKey, true);
+      bar.append(left, right);
+      card.append(bar);
+    }
+  }
+  return card;
+}
+
+function planOfferCard(offer, picked, canSend) {
+  return planCard(picked, null, false, { steps: offer.steps, concerns: [], error: "" }, offer.reviewers || [], true, "", canSend);
+}
+
+function planItemCard(item, canSend) {
+  const by = String(item.reviewBy || "claude").toLowerCase();
+  const opinion = item.opinion || { steps: [], concerns: [], error: "", running: false, act: false };
+  return planCard(by, item.reviewState, opinion.running, opinion, [], Boolean(opinion.act), item.id, canSend);
+}
+
 function entry(item) {
   if (item.kind === "approval") return approval(item);
   if (item.kind === "check") return checkCard(item, item.canSend);
+  if (item.kind === "opinion") return planItemCard(item, item.canSend);
   if (item.kind === "tool") return toolNode(item, false);
   if (item.kind === "child") {
     const child = button("", "child", () => go(threadHash(item.thread, activeMac())));
@@ -8323,8 +8474,10 @@ function showThread(data) {
   const offer = !remote && canSendHere && !locked ? thread.ruleOffer : null;
   const ruleState = offer ? getRuleState(macId, thread.id, offer) : null;
   const ruleKey = ruleState ? [offer.id, ruleState.mode, ruleState.editing, ruleState.ns, ruleState.existing, ruleState.busy, ruleState.error].join("|") : "";
+  const planOffer = thread.planOffer || null;
+  const planBy = planReviewers.get(current) || "";
   const outbound = pendingOutbound.get(current) || [];
-  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound, ruleKey]);
+  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound, ruleKey]);
   if (key === shown) return;
   const isInitial = seededThread !== `${macId}:${current}`;
   const atEnd = isInitial || pinnedToBottom;
@@ -8359,7 +8512,8 @@ function showThread(data) {
         i += 1;
       }
       enriched = { ...item, review, canSend: canSendHere && !locked };
-    } else if (item.kind === "child") enriched = { ...item, agent: crew.get(item.thread) };
+    } else if (item.kind === "opinion") enriched = { ...item, canSend: canSendHere && !locked };
+    else if (item.kind === "child") enriched = { ...item, agent: crew.get(item.thread) };
     else if ((locked || !canApproveHere) && item.waiting) enriched = { ...item, locked: true };
     const node = cached(item.id, enriched, () => entry(enriched), isNew);
     const echo = isNew && item.kind === "user" && outbound.find((o) => o.text === stripAttachmentRefs(item.text));
@@ -8385,6 +8539,11 @@ function showThread(data) {
   if (ran.length && thread.status !== "Running") {
     const canSend = canSendHere && !locked;
     nodes.push(cached("ran:" + current, { ran, canSend }, () => ranCard(ran, canSend), false));
+  }
+  if (planOffer) {
+    const canSend = canSendHere && !locked;
+    const picked = Array.isArray(planOffer.reviewers) && planOffer.reviewers.includes(planBy) ? planBy : planOffer.by;
+    nodes.push(cached("plan-offer:" + current, { planOffer, picked, canSend }, () => planOfferCard(planOffer, picked, canSend), false));
   }
   for (const text of thread.queue) nodes.push(cached("queue:" + text, text, () => el("div", "user queued", "Queued: " + text), false));
   for (const out of keptOutbound) nodes.push(cached("out:" + out.id, out, () => pendingBubble(out), true));

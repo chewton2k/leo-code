@@ -1279,9 +1279,21 @@ pub(super) struct PressButton {
     min_size: egui::Vec2,
     truncate: bool,
     medium_weight: bool,
+    logo: Option<crate::state::Provider>,
+    glyph: bool,
 }
 
 impl PressButton {
+    pub(super) fn glyph(mut self) -> Self {
+        self.glyph = true;
+        self
+    }
+
+    pub(super) fn logo(mut self, provider: crate::state::Provider) -> Self {
+        self.logo = Some(provider);
+        self
+    }
+
     pub(super) fn min_size(mut self, size: egui::Vec2) -> Self {
         self.min_size = size;
         self
@@ -1296,7 +1308,11 @@ impl PressButton {
 impl egui::Widget for PressButton {
     fn ui(self, ui: &mut Ui) -> egui::Response {
         let pad = ui.spacing().button_padding;
-        let font = if self.medium_weight { medium(13.0) } else { egui::TextStyle::Button.resolve(ui.style()) };
+        let font = match (self.glyph, self.medium_weight) {
+            (true, _) => icon_font(14.0),
+            (false, true) => medium(13.0),
+            (false, false) => egui::TextStyle::Button.resolve(ui.style()),
+        };
         let enabled = ui.is_enabled();
         let ink = if enabled { self.ink } else { self.ink.gamma_multiply(0.5) };
         let fill = if enabled { self.fill } else { self.fill.gamma_multiply(0.5) };
@@ -1309,7 +1325,8 @@ impl egui::Widget for PressButton {
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = self.truncate;
         let galley = ui.painter().layout_job(job);
-        let desired = (galley.size() + pad * 2.0).max(self.min_size);
+        let lead = if self.logo.is_some() { 20.0 } else { 0.0 };
+        let desired = (galley.size() + pad * 2.0 + egui::vec2(lead, 0.0)).max(self.min_size);
         let desired = if self.truncate {
             egui::vec2(desired.x.min(ui.available_width().max(self.min_size.x)), desired.y)
         } else {
@@ -1324,9 +1341,15 @@ impl egui::Widget for PressButton {
             ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
         }
         let text_pos = egui::pos2(
-            painted.center().x - galley.size().x / 2.0,
+            painted.center().x - (galley.size().x - lead) / 2.0,
             painted.center().y - galley.mesh_bounds.center().y,
         );
+        if let Some(provider) = self.logo {
+            let at = egui::pos2(text_pos.x - 13.0, painted.center().y);
+            let logo = crate::theme::provider_logo(provider, 14.0);
+            let logo = if provider == crate::state::Provider::Claude { logo } else { logo.tint(ink) };
+            logo.paint_at(ui, egui::Rect::from_center_size(at, egui::Vec2::splat(14.0)));
+        }
         ui.painter().galley(text_pos, galley, ink);
         if enabled {
             resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1344,6 +1367,8 @@ pub(super) fn primary_button(text: &str) -> PressButton {
         min_size: egui::vec2(0.0, 28.0),
         truncate: false,
         medium_weight: true,
+        logo: None,
+        glyph: false,
     }
 }
 
@@ -1355,6 +1380,8 @@ pub(super) fn secondary_button(text: &str) -> PressButton {
         min_size: egui::vec2(0.0, 28.0),
         truncate: false,
         medium_weight: false,
+        logo: None,
+        glyph: false,
     }
 }
 
