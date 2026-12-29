@@ -753,26 +753,6 @@ pub(super) struct PrForm {
     base_job: Option<Job<Option<String>>>,
 }
 
-/// Two buttons that fill the width between them: equal halves, unless a label needs more, or one under the other when both do not fit.
-/// Each comes as its label and the width of what stands before it.
-fn button_pair(ui: &mut Ui, buttons: [(&str, f32); 2]) -> [egui::Rect; 2] {
-    const HEIGHT: f32 = 28.0;
-    let gap = ui.spacing().item_spacing;
-    let pad = 2.0 * ui.spacing().button_padding.x;
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let [first, second] = buttons.map(|(label, lead)| ui.painter().layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE).size().x.ceil() + lead + pad);
-    let width = ui.available_width();
-    let half = (width - gap.x) / 2.0;
-    let stacked = first + second + gap.x > width;
-    let (area, _) = ui.allocate_exact_size(egui::vec2(width, if stacked { 2.0 * HEIGHT + gap.y } else { HEIGHT }), Sense::hover());
-    let slot = |x: f32, y: f32, width: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(width, HEIGHT));
-    if stacked {
-        return [slot(0.0, 0.0, width), slot(0.0, HEIGHT + gap.y, width)];
-    }
-    let left = half.max(first).min(width - gap.x - second);
-    [slot(0.0, 0.0, left), slot(left + gap.x, 0.0, width - gap.x - left)]
-}
-
 impl App {
     pub(super) fn save_editor_recovery(&mut self) {
         if let Err(error) = self.editor.persist_recovery(&self.core.store) {
@@ -920,39 +900,50 @@ impl App {
         }
     }
 
-    fn open_file_menu(&mut self, ui: &mut Ui, rel: &str) {
-        let editors = self.editors();
-        let root = self.editor.root.clone();
-        let open = |app: Option<&'static str>| {
-            let Some(path) = root.as_deref().and_then(|root| resolve_inside(root, rel).ok()) else { return };
-            let path = path.to_string_lossy().into_owned();
-            match app {
-                Some(app) => details::open_in(Some(app), path),
-                None => reveal_in_finder(path),
-            }
-        };
-        let more = egui::Button::new(ico(icon::CARET_DOWN).size(12.0).color(p().faint)).frame_when_inactive(false);
-        let more = ui.add(more);
-        more.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Other apps"));
+    fn file_tools(&mut self, ui: &mut Ui, rel: &str, can_revert: bool) -> bool {
+        let more = toggle_button(ui, icon::DOTS_THREE, "File tools", "", false);
+        self.hot.insert("editor-tools", more.rect);
+        let mut revert = false;
         egui::Popup::menu(&more).show(|ui| {
             menu_rows(ui);
-            for app in editors.iter().copied() {
-                if ui.button(format!("Open in {}", details::editor_name(app))).clicked() {
-                    open(Some(app));
+            ui.horizontal(|ui| {
+                ui.label("Wrap long lines");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let toggled = switch(ui, "Wrap long lines", &mut self.editor.wrap);
+                    self.hot.insert("editor-wrap", ui.min_rect());
+                    if toggled {
+                        ui.close();
+                    }
+                });
+            });
+            if ui.button("Copy path").clicked() {
+                ui.ctx().copy_text(rel.to_owned());
+                self.toast_as(Tone::Good, "Copied path");
+                ui.close();
+            }
+            for app in self.editors().into_iter().map(Some).chain([None]) {
+                let label = app.map_or("Show in Finder".to_owned(), |app| format!("Open in {}", details::editor_name(app)));
+                if ui.button(label).clicked() {
+                    if let Some(root) = self.editor.root.clone() {
+                        let rel = rel.to_owned();
+                        std::thread::spawn(move || {
+                            let Ok(path) = resolve_inside(&root, &rel) else { return };
+                            let path = path.to_string_lossy().into_owned();
+                            match app {
+                                Some(app) => details::open_in(Some(app), path),
+                                None => reveal_in_finder(path),
+                            }
+                        });
+                    }
                     ui.close();
                 }
             }
-            if ui.button("Show in Finder").clicked() {
-                open(None);
+            if can_revert && ui.button("Revert to the saved file").clicked() {
+                revert = true;
                 ui.close();
             }
         });
-        let first = editors.first().copied();
-        let tip = first.map_or("Show in Finder".to_string(), |app| format!("Open in {}", details::editor_name(app)));
-        let glyph = if first.is_some() { icon::ARROW_SQUARE_OUT } else { icon::FOLDER_OPEN };
-        if toggle_button(ui, glyph, &tip, "", false).clicked() {
-            open(first);
-        }
+        revert
     }
 
     fn save_editor_file(&mut self, ctx: &egui::Context, force: bool) {
@@ -1195,28 +1186,13 @@ impl App {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if ui.add(egui::Button::new(ico(icon::MAGNIFYING_GLASS).color(if self.editor.find_open { p().accent } else { p().muted })).frame(false)).on_hover_text("Find in file").clicked() {
+                    revert_file = self.file_tools(ui, &open_path, dirty && !conflict && !saving && !loading);
+                    if toggle_button(ui, icon::MAGNIFYING_GLASS, "Find in file", "", self.editor.find_open).clicked() {
                         self.editor.find_open = !self.editor.find_open;
                         self.editor.find_focus = self.editor.find_open;
                     }
-                    let wrap = toggle_button(ui, icon::ARROW_ELBOW_DOWN_LEFT, "Wrap long lines", "", self.editor.wrap);
-                    self.hot.insert("editor-wrap", wrap.rect);
-                    if wrap.clicked() {
-                        self.editor.wrap = !self.editor.wrap;
-                    }
-                    if toggle_button(ui, icon::COPY, "Copy path", "", false).clicked() {
-                        ui.ctx().copy_text(open_path.clone());
-                        self.toast_as(Tone::Good, "Copied path");
-                    }
-                    self.open_file_menu(ui, &open_path);
-                    if dirty && !conflict {
-                        let revert = ui.add_enabled_ui(!saving && !loading, |ui| toggle_button(ui, icon::ARROW_COUNTER_CLOCKWISE, "Revert to the saved file", "", false)).inner;
-                        if revert.clicked() {
-                            revert_file = true;
-                        }
-                    }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let crumbs = open_path.split('/').collect::<Vec<_>>().join(" › ");
+                        let crumbs = open_path.replace('/', " / ");
                         let label = if dirty { format!("• {crumbs}") } else { crumbs };
                         ui.add(egui::Label::new(RichText::new(label).font(mono(12.0)).color(p().text)).truncate()).on_hover_text(&open_path);
                     });
@@ -1318,21 +1294,20 @@ impl App {
                 " · Not saved"
             } else if self.editor.reloaded_at.is_some() {
                 " · Reloaded"
-            } else if self.editor.saved_at.is_some() {
-                " · Saved"
             } else {
-                ""
+                " · Saved"
             };
             let (ln, col) = (self.editor.cursor_pos.0.max(1), self.editor.cursor_pos.1.max(1));
             let footer_text = format!(
-                "Ln {ln}, Col {col} · {} · {line_count} lines · {byte_count} bytes{large_note}{status}",
+                "Ln {ln}, Col {col} · {}{status}{large_note}",
                 super::syntax::lang_label(lang)
             );
             egui::Panel::bottom("code-editor-footer")
                 .show_separator_line(true)
                 .frame(Frame::new().fill(p().ground).inner_margin(Margin::symmetric(12, 4)))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(footer_text).font(mono(11.0)).color(if conflict { p().danger } else { p().faint }));
+                    ui.add(egui::Label::new(RichText::new(footer_text).font(mono(11.0)).color(if conflict { p().danger } else { p().faint }))
+                        .truncate()).on_hover_text(format!("{line_count} lines · {byte_count} bytes"));
                 });
             let matches_snapshot = self.editor.cached_matches.clone();
             let active_match = self.editor.find_idx;
@@ -1519,7 +1494,9 @@ impl App {
             self.editor_tree(ui, &ctx);
             return;
         }
-        self.editor_tabs_bar(ui, &ctx);
+        if self.editor.open_tabs.len() > 1 {
+            self.editor_tabs_bar(ui, &ctx);
+        }
         self.editor_surface(ui, &ctx, false);
     }
     /// The focused thread's own directory (an isolated worker's worktree), else the project path.
@@ -1643,7 +1620,9 @@ impl App {
             && let Some(path) = self.git_project.clone()
         {
             self.changes_at = Some(Instant::now());
-            let (cwd, thread, core) = (path.clone(), self.git_thread.clone(), self.core.clone());
+            let scope = notes_id(&self.git_project, &self.git_thread).with("all-changes");
+            let all = ctx.data(|d| d.get_temp::<bool>(scope)).unwrap_or(false);
+            let (cwd, thread, core) = (path.clone(), self.git_thread.clone().filter(|_| !all), self.core.clone());
             self.changes_job = Some((path, spawn_job(ctx, move || {
                 if let Some(id) = thread {
                     core.ensure_loaded(&id);
@@ -1802,7 +1781,14 @@ impl App {
                     let (name, glyph, hot) = surface.describe();
                     let selected = self.editor.tab == surface;
                     let attention = surface == RightTab::Code && self.editor.has_attention();
-                    let title = selected.then(|| ui.painter().layout_no_wrap(name.to_owned(), medium(12.5), p().text));
+                    let title = selected.then(|| {
+                        let label = match surface {
+                            RightTab::GitHistory => "Git",
+                            RightTab::SideChat => "Chat",
+                            _ => name,
+                        };
+                        ui.painter().layout_no_wrap(label.to_owned(), medium(12.5), p().text)
+                    });
                     let width = title.as_ref().map_or(44.0, |text| 60.0 + text.size().x);
                     let (_, rect) = ui.allocate_space(egui::vec2(width, 30.0));
                     let id = ui.make_persistent_id(hot);
@@ -1884,6 +1870,10 @@ impl App {
                 });
                 self.hot.insert(hot, response.rect);
                 if response.clicked() {
+                    if surface == RightTab::Usage {
+                        self.open_usage();
+                        continue;
+                    }
                     self.editor.tab = surface;
                     self.shells.grab = surface == RightTab::Terminal;
                     if surface == RightTab::SideChat {
@@ -1927,7 +1917,7 @@ impl App {
                     }
                     ui.spacing_mut().button_padding = egui::vec2(5.0, 5.0);
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    self.header_buttons(ui, &folders, store);
+                    self.header_buttons(ui);
                     inline = !self.editor.opened.is_empty() && ui.available_width() >= 190.0;
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         if inline {
@@ -1942,10 +1932,6 @@ impl App {
                 self.surface_bar(ui);
             }
         });
-        if self.editor.tab == RightTab::Changes && matches!(changes, Some(Ok(_))) {
-            let branch = self.focused.as_ref().and_then(|(_, t)| t.cwd.as_deref()).map(|cwd| self.core.lock().branch_of(cwd));
-            self.changes_summary(ui, view, branch.as_deref());
-        }
         match self.editor.tab {
             RightTab::Overview => {
                 self.overview_content(ui);
@@ -1982,16 +1968,53 @@ impl App {
                 self.side_chat_content(ui);
                 return;
             }
-            RightTab::Agents | RightTab::Pulls | RightTab::Usage => {
+            RightTab::Agents | RightTab::Pulls => {
                 self.changes = changes;
-                Frame::new().inner_margin(Margin::symmetric(12, 0)).show(ui, |ui| match self.editor.tab {
-                    RightTab::Agents => self.agents_content(ui),
-                    RightTab::Pulls => self.pulls_content(ui),
-                    _ => self.usage_content(ui),
+                Frame::new().inner_margin(Margin::symmetric(12, 0)).show(ui, |ui| {
+                    if self.editor.tab == RightTab::Agents {
+                        self.agents_content(ui);
+                    } else {
+                        self.pulls_content(ui);
+                    }
+                });
+                return;
+            }
+            RightTab::Usage => {
+                self.changes = changes;
+                Frame::new().inner_margin(Margin::symmetric(16, 24)).show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("Usage opens in its own window.").color(p().muted));
+                        ui.add_space(10.0);
+                        if ui.add(primary_button("Open Usage")).clicked() {
+                            self.open_usage();
+                        }
+                    });
                 });
                 return;
             }
             RightTab::Changes => {}
+        }
+        let wide = self.editor.expanded && ui.available_width() >= MASTER_DETAIL && !(files.is_empty() && staged.is_empty());
+        let scope = store.with("all-changes");
+        let all = ui.data(|d| d.get_temp::<bool>(scope)).unwrap_or(false);
+        let chosen = scope.with(("chosen", all));
+        let loaded = matches!(changes, Some(Ok(_)));
+        let stored_selected = ui.data(|d| d.get_temp::<(bool, String)>(chosen));
+        let mut selected = stored_selected.clone().filter(|(side, path)| {
+            !loaded || if *side { staged } else { files }.iter().any(|f| f.path == *path)
+        });
+        if wide && selected.is_none() && loaded {
+            let first = staged.first().map(|f| (true, f)).or_else(|| files.first().map(|f| (false, f)));
+            selected = first.map(|(side, f)| (side, f.path.clone()));
+        }
+        let listing = wide || selected.is_none();
+        if listing && self.changes_summary(ui, view, &folders, store, all) {
+            self.review.confirm = None;
+            self.review.error = None;
+            self.changes = changes;
+            self.refresh_changes(ui.ctx());
+            ui.label(tag("Checking for changes…"));
+            return;
         }
         if self.git_project.is_some() && self.git_thread == self.thread {
             let focused = self.focused.take();
@@ -2006,47 +2029,42 @@ impl App {
             }
         }
         self.review_error(ui, store);
-        self.changes_footer(ui, view);
+        if listing {
+            self.changes_footer(ui, view);
+        }
 
         let mut open_editor_path = None;
-        let wide = self.editor.expanded && ui.available_width() >= MASTER_DETAIL && !(files.is_empty() && staged.is_empty());
-        let chosen = store.with("chosen");
-        let mut selected = wide.then(|| {
-            let kept = ui.data(|d| d.get_temp::<(bool, String)>(chosen)).filter(|(side, path)| {
-                if *side { staged } else { files }.iter().any(|f| f.path == *path)
-            });
-            kept.or_else(|| {
-                let first = staged.first().map(|f| (true, f)).or_else(|| files.first().map(|f| (false, f)));
-                first.map(|(side, f)| (side, f.path.clone()))
-            })
-        });
         let mut asked = None;
         if wide {
             egui::Panel::left("changes-list")
                 .resizable(true)
-                .default_size(240.0)
-                .size_range(180.0..=360.0)
+                .default_size(260.0)
+                .size_range(220.0..=360.0)
                 .show_separator_line(true)
                 .frame(Frame::new().inner_margin(Margin::symmetric(6, 4)))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("changes-files").auto_shrink(false).show(ui, |ui| {
-                        self.changes_list(ui, view, store, selected.as_mut(), &mut open_editor_path, &mut asked);
+                        self.changes_list(ui, view, store, &mut selected, &mut open_editor_path, &mut asked);
                     });
                 });
         }
-        egui::ScrollArea::vertical().min_scrolled_height(0.0).auto_shrink(false).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            if let Some(Some((side, path))) = &selected {
-                if let Some(f) = if *side { staged } else { files }.iter().find(|f| f.path == *path) {
-                    Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-                        file_header(ui, f, None);
-                        ui.add_space(6.0);
-                        self.file_review(ui, f, *side, store, &mut asked);
-                    });
-                }
-                return;
+        if let Some((side, path)) = selected.clone().filter(|_| wide || !listing)
+            && let Some(file) = if side { staged } else { files }.iter().find(|f| f.path == path)
+        {
+            let back = self.diff_header(ui, file, wide, &mut open_editor_path);
+            if back {
+                selected = None;
+                self.review.confirm = None;
             }
-            let settled = matches!(changes, Some(Ok(_))) && self.git_thread.is_some();
+            egui::ScrollArea::vertical().id_salt(("change-detail", chosen, side, &path)).min_scrolled_height(0.0).auto_shrink(false).show(ui, |ui| {
+                Frame::new().inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+                    self.file_review(ui, file, side, store, &mut asked);
+                });
+            });
+        } else {
+            egui::ScrollArea::vertical().id_salt("changes-files").min_scrolled_height(0.0).auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+            let settled = matches!(changes, Some(Ok(_))) && self.git_thread.is_some() && !all;
             if files.is_empty() && staged.is_empty() && settled {
                 let pr = self.branch_pr().filter(|pr| pr.state == "OPEN");
                 let others = view.others;
@@ -2073,10 +2091,19 @@ impl App {
                     }
                 });
             }
-            Frame::new().inner_margin(Margin::symmetric(8, 0)).show(ui, |ui| self.changes_list(ui, view, store, None, &mut open_editor_path, &mut asked));
-        });
-        if let Some(Some(selected)) = selected {
-            ui.data_mut(|d| d.insert_temp(chosen, selected));
+                Frame::new().inner_margin(Margin::symmetric(8, 0)).show(ui, |ui| {
+                    self.changes_list(ui, view, store, &mut selected, &mut open_editor_path, &mut asked);
+                });
+            });
+        }
+        if loaded || selected.is_some() {
+            ui.data_mut(|d| {
+                if let Some(selected) = selected {
+                    d.insert_temp(chosen, selected);
+                } else {
+                    d.remove::<(bool, String)>(chosen);
+                }
+            });
         }
         if let Some((staged, path, ask)) = asked {
             self.answer(ui.ctx(), view, staged, path, ask);
@@ -2087,10 +2114,7 @@ impl App {
         }
     }
 
-    fn header_buttons(&mut self, ui: &mut Ui, folders: &BTreeSet<&str>, store: egui::Id) {
-        if self.editor.tab == RightTab::SideChat {
-            return;
-        }
+    fn header_buttons(&mut self, ui: &mut Ui) {
         let (glyph, tip) = if self.editor.expanded { (icon::ARROWS_IN_SIMPLE, "Back to thread") } else { (icon::ARROWS_OUT_SIMPLE, "Full view") };
         let full = toggle_button(ui, glyph, tip, "", false);
         self.hot.insert("editor-expand", full.rect);
@@ -2098,64 +2122,85 @@ impl App {
             self.editor.expanded = !self.editor.expanded;
             ui.ctx().request_repaint();
         }
-        if self.editor.tab != RightTab::Changes {
-            return;
-        }
-        let refresh = egui::Button::new(ico(icon::ARROW_CLOCKWISE).color(p().muted)).frame_when_inactive(false);
-        let refresh = ui.add_enabled(self.changes_job.is_none() && self.git_job.is_none(), refresh);
-        refresh.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, refresh.enabled(), "Refresh changes"));
-        if refresh.on_hover_text("Refresh changes").on_disabled_hover_text("Waiting for Git").clicked() {
-            self.refresh_changes(ui.ctx());
-        }
-        if !folders.is_empty() {
-            let all = folders.iter().all(|dir| folded(ui, store, dir));
-            let (glyph, tip) = if all { (icon::ARROWS_OUT_LINE_VERTICAL, "Expand all") } else { (icon::ARROWS_IN_LINE_VERTICAL, "Collapse all") };
-            if toggle_button(ui, glyph, tip, "", false).clicked() {
-                folders.iter().for_each(|dir| {
-                    ui.data_mut(|d| d.insert_temp(store.with(("folder", *dir)), !all));
-                });
-            }
-        }
     }
 
-    fn changes_summary(&mut self, ui: &mut Ui, view: &crate::git::ChangeView, branch: Option<&str>) {
-        let (count, added, removed) = view.totals();
-        let mut split = self.core.lock().settings.diff_split;
+    fn changes_summary(&mut self, ui: &mut Ui, view: &crate::git::ChangeView, folders: &BTreeSet<&str>, store: egui::Id, all: bool) -> bool {
+        let mut scope = all;
+        let split = self.core.lock().settings.diff_split;
         let whole = ui.available_width();
+        let idle = self.changes_job.is_none() && self.git_job.is_none() && !self.review.busy();
         Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if count > 0 {
-                        let layout = ui.scope(|ui| segmented(ui, &mut split, &[(false, "Unified"), (true, "Split")], Some("Diff layout")));
-                        let (rect, clicked) = (layout.response.rect, layout.inner);
-                        self.hot.insert("diff-unified", rect.with_max_x(rect.center().x));
-                        self.hot.insert("diff-split", rect.with_min_x(rect.center().x));
-                        if clicked {
-                            self.core.update(|st| st.settings.diff_split = split);
-                            if split && whole < diff::SPLIT_EXPANDS_BELOW {
-                                self.editor.expanded = true;
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let refresh = ui.add_enabled_ui(idle, |ui| toggle_button(ui, icon::ARROW_CLOCKWISE, "Refresh changes", "", false)).inner;
+                    if refresh.clicked() {
+                        self.refresh_changes(ui.ctx());
+                    }
+                    if !folders.is_empty() {
+                        let folded_all = folders.iter().all(|dir| folded(ui, store, dir));
+                        let (glyph, tip) = if folded_all { (icon::ARROWS_OUT_LINE_VERTICAL, "Expand folders") } else { (icon::ARROWS_IN_LINE_VERTICAL, "Collapse folders") };
+                        if toggle_button(ui, glyph, tip, "", false).clicked() {
+                            for dir in folders {
+                                ui.data_mut(|d| d.insert_temp(store.with(("folder", *dir)), !folded_all));
                             }
                         }
                     }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(tag(&format!("{count} file{} ·", if count == 1 { "" } else { "s" })));
-                        ui.label(line_counts(added, removed));
-                        let hunks: usize = view.staged.iter().map(|f| f.hunks.len().max(1)).sum();
-                        if hunks > 0 && ui.available_width() > 100.0 {
-                            Frame::new().fill(p().good.gamma_multiply(0.14)).corner_radius(8).inner_margin(Margin::symmetric(8, 2)).show(ui, |ui| {
-                                ui.label(tag(&format!("{hunks} hunk{} staged", if hunks == 1 { "" } else { "s" })).color(p().good));
-                            });
+                    let tip = if split { "Unified diff" } else { "Split diff" };
+                    let layout = toggle_button(ui, icon::COLUMNS, tip, "", split);
+                    self.hot.insert(if split { "diff-unified" } else { "diff-split" }, layout.rect);
+                    if layout.clicked() {
+                        self.core.update(|st| st.settings.diff_split = !split);
+                        if !split && whole < diff::SPLIT_EXPANDS_BELOW {
+                            self.editor.expanded = true;
                         }
-                        if let Some(name) = branch
-                            && ui.available_width() > 60.0
-                        {
-                            ui.add(egui::Label::new(tag(name)).truncate());
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if self.git_thread.is_some() {
+                            let label = format!("All · {}", view.all_files);
+                            ui.add_enabled_ui(idle, |ui| segmented(ui, &mut scope, &[(false, "This thread"), (true, label.as_str())], Some("Change scope")));
+                        } else {
+                            ui.label(tag(&format!("All · {}", view.all_files)));
                         }
                     });
                 });
             });
         });
         ui.add_space(6.0);
+        if scope != all {
+            ui.data_mut(|d| d.insert_temp(store.with("all-changes"), scope));
+            ui.ctx().request_repaint();
+        }
+        scope != all
+    }
+
+    fn diff_header(&mut self, ui: &mut Ui, file: &FileChange, wide: bool, editor: &mut Option<String>) -> bool {
+        let mut back = false;
+        Frame::new().inner_margin(Margin::symmetric(12, 2)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if !wide {
+                    let response = toggle_button(ui, icon::ARROW_LEFT, "Back to changes", "", false);
+                    self.hot.insert("diff-back", response.rect);
+                    back = response.clicked();
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ui.add_enabled_ui(file.status != 'D', |ui| toggle_button(ui, icon::ARROW_SQUARE_OUT, "Open in editor", "", false)).inner.clicked() {
+                        *editor = Some(file.path.clone());
+                    }
+                    if toggle_button(ui, icon::COPY, "Copy path", "", false).clicked() {
+                        ui.ctx().copy_text(file.path.clone());
+                        self.toast_as(Tone::Good, "Copied path");
+                    }
+                    ui.label(line_counts(file.added, file.removed));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&file.path).font(mono(12.0)).color(p().text)).truncate())
+                            .on_hover_text(&file.path);
+                    });
+                });
+            });
+        });
+        back
     }
 
     fn review_error(&mut self, ui: &mut Ui, store: egui::Id) {
@@ -2189,7 +2234,7 @@ impl App {
         ui: &mut Ui,
         view: &crate::git::ChangeView,
         store: egui::Id,
-        mut selected: Option<&mut Option<(bool, String)>>,
+        selected: &mut Option<(bool, String)>,
         open_editor: &mut Option<String>,
         asked: &mut Option<(bool, String, diff::Ask)>,
     ) {
@@ -2217,7 +2262,7 @@ impl App {
                 ui.data_mut(|d| d.insert_temp(store.with(("folder", key)), open));
             }
             if open {
-                self.file_rows(ui, files, side, store, selected.as_deref_mut(), open_editor, asked);
+                self.file_rows(ui, files, side, store, selected, open_editor, asked);
             }
         }
     }
@@ -2229,7 +2274,7 @@ impl App {
         files: &[FileChange],
         staged: bool,
         store: egui::Id,
-        mut selected: Option<&mut Option<(bool, String)>>,
+        selected: &mut Option<(bool, String)>,
         open_editor: &mut Option<String>,
         asked: &mut Option<(bool, String, diff::Ask)>,
     ) {
@@ -2265,16 +2310,20 @@ impl App {
                     continue;
                 }
                 for f in group {
-                    let key = format!("diff:{store:?}:{}{}", f.path, if staged { ":staged" } else { "" });
-                    let current = selected.as_ref().is_some_and(|s| s.as_ref().is_some_and(|(side, path)| *side == staged && *path == f.path));
+                    let current = selected.as_ref().is_some_and(|(side, path)| *side == staged && *path == f.path);
+                    let mut hunks = self.hunk_controls(staged, false, false);
                     let resp = row(ui, &f.path, current, if dir.is_empty() { 0.0 } else { 16.0 }, |ui| {
                         ui.style_mut().interaction.selectable_labels = false;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             if f.removed > 0 {
                                 ui.label(tag(&format!("−{}", f.removed)).color(p().bad));
                             }
                             if f.added > 0 {
                                 ui.label(tag(&format!("+{}", f.added)).color(p().good));
+                            }
+                            if f.live {
+                                diff::file_actions(ui, f, &mut hunks);
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.label(RichText::new(f.status.to_string()).font(mono(12.0)).color(status_color(f.status)));
@@ -2284,6 +2333,12 @@ impl App {
                             });
                         });
                     });
+                    if f.live && !staged {
+                        diff::file_confirmation(ui, f, &mut hunks);
+                    }
+                    if let Some(ask) = hunks.asked {
+                        *asked = Some((staged, f.path.clone(), ask));
+                    }
                     self.hot.entry(if staged { "staged-file" } else { "changed-file" }).or_insert(resp.rect);
                     let root = self.git_dir();
                     resp.context_menu(|ui| {
@@ -2303,33 +2358,31 @@ impl App {
                             ui.close();
                         }
                     });
-                    if let Some(selected) = selected.as_deref_mut() {
-                        if resp.clicked() {
-                            *selected = Some((staged, f.path.clone()));
-                        }
-                        continue;
-                    }
-                    if resp.clicked() && !self.expanded.remove(&key) {
-                        self.expanded.insert(key.clone());
-                    }
-                    if self.expanded.contains(&key) {
-                        Frame::new().inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| self.file_review(ui, f, staged, store, asked));
+                    if resp.clicked() {
+                        *selected = Some((staged, f.path.clone()));
                     }
                 }
             }
         });
     }
 
-    fn file_review(&mut self, ui: &mut Ui, file: &FileChange, staged: bool, store: egui::Id, asked: &mut Option<(bool, String, diff::Ask)>) {
-        let split = self.core.lock().settings.diff_split;
-        let mut hunks = diff::Hunks {
+    fn hunk_controls(&mut self, staged: bool, split: bool, navigate: bool) -> diff::Hunks<'_> {
+        diff::Hunks {
             staged,
             split,
+            navigate,
             ready: !self.review.busy() && !self.review.outdated && self.git_job.is_none(),
             review: &self.review,
             asked: None,
             hot: &mut self.hot,
-        };
+        }
+    }
+
+    fn file_review(&mut self, ui: &mut Ui, file: &FileChange, staged: bool, store: egui::Id, asked: &mut Option<(bool, String, diff::Ask)>) {
+        let split = self.core.lock().settings.diff_split;
+        let navigate = !self.terminal_focused() && self.palette.is_none() && !self.show_shortcuts
+            && !self.show_settings && self.usage_window.is_none() && ui.memory(|m| m.top_modal_layer().is_none());
+        let mut hunks = self.hunk_controls(staged, split, navigate);
         diff::diff_body(ui, file, store, true, Some(&mut hunks));
         if let Some(ask) = hunks.asked {
             *asked = Some((staged, file.path.clone(), ask));
@@ -2586,10 +2639,8 @@ impl App {
         let mut draft = self.draft_failure(ui, owner);
         Frame::new().fill(p().tint).corner_radius(8).inner_margin(Margin { left: 12, right: 4, top: 3, bottom: 3 }).show(ui, |ui| {
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
-                let button = egui::Button::new("Draft").frame_when_inactive(false).min_size(egui::vec2(0.0, 28.0));
-                let button = ui
-                    .add_enabled(!nothing && self.draft_job.is_none() && self.git_job.is_none() && drafter.is_some(), button)
-                    .on_hover_text("Write this from the diff")
+                let enabled = !nothing && self.draft_job.is_none() && self.git_job.is_none() && drafter.is_some();
+                let button = ui.add_enabled_ui(enabled, |ui| toggle_button(ui, icon::LIGHTNING, "Draft commit message from the diff", "", false)).inner
                     .on_disabled_hover_text(if drafter.is_none() { "This thread's provider cannot write drafts" } else if nothing { "No changes to describe" } else { "Waiting for the last draft or Git" });
                 self.hot.insert("draft-commit", button.rect);
                 draft |= button.clicked();
@@ -2695,7 +2746,7 @@ impl App {
         }
     }
 
-    fn review_button(&mut self, ui: &mut Ui, reviewer: &Reviewer, view: &crate::git::ChangeView) {
+    fn review_action(&mut self, ui: &mut Ui, reviewer: &Reviewer, view: &crate::git::ChangeView) -> Option<String> {
         let running = reviewer.last.as_ref().and_then(|(card, _)| match card.kind {
             Kind::Review { by, state: Reviewed::Running } if self.core.reviewing(&card.id) => Some(by),
             _ => None,
@@ -2703,20 +2754,25 @@ impl App {
         let by = running.unwrap_or_else(|| reviewer_for(reviewer.own));
         let unready = self.unready(by, reviewer.walled);
         let empty = view.files.is_empty() && view.staged.is_empty();
-        let label = match running {
-            Some(_) => format!("{} is reviewing…", by.short_label()),
-            None => format!("Review with {}", by.short_label()),
-        };
+        let label = if running.is_some() { "Reviewing…" } else { "Review" };
         let enabled = running.is_none() && !empty && unready.is_none() && self.git_project.is_some();
-        let button = egui::Button::new((provider_logo(by, 14.0), label)).min_size(egui::vec2(ui.available_width(), 28.0));
-        let review = ui.add_enabled(enabled, button).on_hover_text("A second agent reads the diff. It cannot change files.");
+        let tip = match &unready {
+            Some(why) => why.clone(),
+            None if empty => "No changes to review".into(),
+            None if running.is_some() => format!("{} is reviewing the diff", by.short_label()),
+            None => format!("Review with {}. A second agent reads the diff. It cannot change files.", by.short_label()),
+        };
+        let ink = if enabled { p().muted } else { p().faint };
+        let button = egui::Button::new((ico(icon::EYE).size(14.0).color(ink), RichText::new(label).color(ink)))
+            .frame_when_inactive(false)
+            .corner_radius(8)
+            .min_size(egui::vec2(0.0, 28.0));
+        let review = ui.add_enabled(enabled, button).on_hover_text(&tip).on_disabled_hover_text(&tip);
         self.hot.insert("review", review.rect);
         if review.clicked() {
             self.ask_reviewer(by, reviewer.own, view);
         }
-        if let Some(why) = unready {
-            ui.add(egui::Label::new(RichText::new(why).size(12.0).color(p().muted)).wrap());
-        }
+        unready
     }
 
     fn ask_reviewer(&mut self, by: Provider, own: Provider, view: &crate::git::ChangeView) {
@@ -2777,24 +2833,23 @@ impl App {
                         }
                     }
                 }
-                {
+                let mut unready = None;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     let idle = self.git_job.is_none() && !self.review.busy() && !self.review.outdated && self.git_project.is_some();
                     let pending = self.git_job.as_ref().filter(|(_, owner, ..)| *owner == store).map(|(_, _, msg, _)| msg.is_some());
                     let committing = pending == Some(true);
+                    let count = if staged > 0 { staged } else { committable.len() };
                     let label = if committing {
                         "Committing…".into()
-                    } else if staged > 0 {
-                        format!("Commit staged ({staged})")
+                    } else if count > 0 {
+                        format!("Commit {count}")
                     } else {
-                        format!("Commit {} file{}", committable.len(), if committable.len() == 1 { "" } else { "s" })
+                        "Commit".into()
                     };
                     let nothing = staged == 0 && committable.is_empty();
-                    let create = if pending == Some(false) && !self.bringing { "Creating PR…" } else { "Create PR" };
-                    let [commit_slot, pr_slot] = button_pair(ui, [(&label, 0.0), (create, 15.0 + ui.spacing().icon_spacing)]);
-                    let fill = |ui: &mut Ui, slot: egui::Rect, enabled: bool, button: egui::Button<'_>| {
-                        ui.new_child(egui::UiBuilder::new().max_rect(slot)).add_enabled(enabled, button.truncate().min_size(slot.size()))
-                    };
-                    let commit = fill(ui, commit_slot, idle && !nothing && !self.commit_msg.trim().is_empty(), primary_button(&label))
+                    let commit = ui
+                        .add_enabled(idle && !nothing && !self.commit_msg.trim().is_empty(), primary_button(&label).truncate())
                         .on_hover_text(if staged > 0 {
                             format!("Commits only what is staged: {staged} file{}", if staged == 1 { "" } else { "s" })
                         } else {
@@ -2812,10 +2867,16 @@ impl App {
                         let index = (staged > 0).then(|| (view.root.clone(), view.index.clone()));
                         self.start_git_action(ui.ctx(), Some(self.commit_msg.clone()), committable.to_vec(), index);
                     }
-                    let pr = egui::Button::new((ico(icon::GITHUB_LOGO).color(p().link), create));
+                    let create = if pending == Some(false) && !self.bringing { "Creating…" } else { "PR" };
+                    let pr = egui::Button::new((ico(icon::GITHUB_LOGO).size(14.0).color(p().link), create))
+                        .corner_radius(8)
+                        .min_size(egui::vec2(0.0, 28.0))
+                        .truncate();
                     let open = self.branch_pr().filter(|pr| pr.state == "OPEN");
-                    let pr = fill(ui, pr_slot, idle && open.is_none(), pr);
-                    let pr = pr.on_disabled_hover_text(open.map_or("Waiting for Git".into(), |pr| format!("Pull request #{} is open", pr.number)));
+                    let pr = ui
+                        .add_enabled(idle && open.is_none(), pr)
+                        .on_hover_text("Create a pull request")
+                        .on_disabled_hover_text(open.map_or("Waiting for Git".into(), |pr| format!("Pull request #{} is open", pr.number)));
                     self.hot.insert("create-pr", pr.rect);
                     if pr.clicked()
                         && let Some(cwd) = self.git_project.clone()
@@ -2824,9 +2885,14 @@ impl App {
                         self.pr_forms.insert(store, PrForm { base_job, ..Default::default() });
                         self.start_draft(ui.ctx(), store, None);
                     }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        unready = self.review_action(ui, &reviewer, view);
+                    });
+                });
+                if let Some(why) = unready {
+                    ui.add(egui::Label::new(RichText::new(why).size(12.0).color(p().muted)).wrap());
                 }
                 self.bring_controls(ui, store);
-                self.review_button(ui, &reviewer, view);
                 self.git_result(ui, store);
             },
         );
@@ -3642,6 +3708,7 @@ END
         settle(&mut app);
         assert_eq!(disk(), text("first", "second"));
 
+        click(&mut app, "changed-file");
         click(&mut app, "discard-hunk");
         settle(&mut app);
         std::fs::write(&file, text("first", "agent")).unwrap();
@@ -3739,26 +3806,113 @@ END
     }
 
     #[test]
-    fn commit_and_create_pr_fill_the_column_at_every_width() {
+    fn compact_commit_row_fits_a_narrow_panel() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.git_project = Some(dir.0.to_string_lossy().into_owned());
+        let view = crate::git::ChangeView {
+            files: vec![FileChange { path: "a.rs".into(), status: 'M', added: 2, live: true, ..Default::default() }, FileChange { path: "b.rs".into(), status: 'A', added: 3, live: true, ..Default::default() }],
+            committable: vec!["a.rs".into(), "b.rs".into()],
+            all_files: 2,
+            ..Default::default()
+        };
         let ctx = egui::Context::default();
-        let mut out = ctx.run_ui(Default::default(), |ui| {
-            for width in [150.0, 220.0, 292.0, 460.0, 900.0] {
-                for (first, second) in [("Commit", "Create PR"), ("Commit 1,204 files", "Create PR"), ("Stage and commit 3 files", "View PR #1024")] {
-                    ui.allocate_ui_with_layout(egui::vec2(width, 80.0), Layout::top_down(Align::Min), |ui| {
-                        ui.set_width(width);
-                        let column = ui.max_rect().x_range();
-                        let [a, b] = button_pair(ui, [(first, 0.0), (second, 20.0)]);
-                        assert_eq!((a.left(), b.right()), (column.min, column.max), "{width} {first}");
-                        if a.top() == b.top() {
-                            assert_eq!(b.left() - a.right(), ui.spacing().item_spacing.x, "{width} {first}");
-                        } else {
-                            assert_eq!((a.right(), b.left()), (column.max, column.min), "{width} {first}");
-                        }
-                    });
-                }
-            }
+        crate::theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 400.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.changes_footer(ui, &view);
         });
         out.textures_delta.clear();
+        for key in ["draft-commit", "commit", "create-pr", "review"] {
+            let rect = app.hot[key];
+            assert!(screen.contains_rect(rect), "{key} clipped: {rect:?}");
+        }
+        assert!((app.hot["commit"].center().y - app.hot["create-pr"].center().y).abs() < 2.0);
+        assert!((app.hot["commit"].center().y - app.hot["review"].center().y).abs() < 2.0);
+    }
+
+    #[test]
+    fn file_row_actions_confirm_discard_and_keep_diff_closed() {
+        let dir = crate::core::tests::TestDir::new();
+        let repo = dir.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        run(&["init", "-q", "--template="]);
+        for (key, value) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgSign", "false"), ("core.hooksPath", "/dev/null")] {
+            run(&["config", "--local", key, value]);
+        }
+        let tracked = repo.join("a.txt");
+        let untracked = repo.join("new.txt");
+        std::fs::write(&tracked, "one\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-qm", "init"]);
+        std::fs::write(&tracked, "two\n").unwrap();
+        std::fs::write(&untracked, "fresh\n").unwrap();
+
+        let store = crate::store::Store::open(dir.0.join("data"));
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let cwd = repo.to_str().unwrap();
+        let project = app.core.open_project(cwd);
+        app.git_project = Some(cwd.into());
+        app.project = Some(project);
+        app.show_changes = true;
+        app.editor.tab = RightTab::Changes;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 600.0));
+        let frame = |app: &mut App, events| {
+            app.hot.clear();
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                app.update_git(&ctx);
+                app.changes_content(ui);
+                app.draw_toasts(&ctx);
+            });
+        };
+        let settle = |app: &mut App| {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                frame(app, vec![]);
+                let idle = !app.review.busy() && !app.review.outdated && app.changes_job.is_none() && app.git_job.is_none();
+                if idle && matches!(app.changes, Some(Ok(_))) {
+                    break;
+                }
+                assert!(Instant::now() < until, "git never settled");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            frame(app, vec![]);
+            frame(app, vec![]);
+        };
+        let click = |app: &mut App, target: &str| {
+            settle(app);
+            let pos = app.hot.get(target).unwrap_or_else(|| panic!("no {target}")).center();
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+                frame(app, vec![egui::Event::PointerMoved(pos), button]);
+            }
+        };
+
+        settle(&mut app);
+        assert!(screen.contains_rect(app.hot["stage-file"]));
+        assert!(screen.contains_rect(app.hot["discard-file"]));
+        click(&mut app, "discard-file");
+        settle(&mut app);
+        assert!(app.hot.contains_key("confirm-discard"));
+        assert!(!app.hot.contains_key("diff-back"));
+        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "two\n");
+        click(&mut app, "confirm-discard");
+        settle(&mut app);
+        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "one\n");
+        assert_eq!(std::fs::read_to_string(&untracked).unwrap(), "fresh\n");
+        click(&mut app, "undo-discard");
+        settle(&mut app);
+        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "two\n");
     }
 
     #[test]

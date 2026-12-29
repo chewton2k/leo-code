@@ -37,7 +37,6 @@ pub(super) struct GitHistory {
     query: String,
     hits: Option<(String, Arc<Graph>, Vec<bool>)>,
     view: Option<Drawn>,
-    changed_at: Option<Instant>,
     open: Option<String>,
     opened_at: Option<Instant>,
     closing: Option<String>,
@@ -480,13 +479,54 @@ impl GitHistory {
     }
 
     fn toolbar(&mut self, ui: &mut Ui, graph: &Arc<Graph>, hot: &mut HashMap<&'static str, egui::Rect>) {
-        ui.spacing_mut().item_spacing.y = 0.0;
         let search = egui::Id::new("git-history-search");
         let (down, enter) = ui.input(|i| (i.key_pressed(Key::ArrowDown), i.key_pressed(Key::Enter)));
         let searching = ui.memory(|m| m.has_focus(search));
-        let before = ui.cursor().min;
-        search_bar(ui, search, &mut self.query, "Search message, author, branch or hash");
-        hot.insert("git-history-search", egui::Rect::from_min_size(before, egui::vec2(120.0, 36.0)));
+        let before = (self.only_default, self.fold);
+        let default = graph.log.refs.default.as_ref();
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
+            let filter = toggle_button(ui, icon::FUNNEL_SIMPLE, "Git history filters and legend", "", self.fold);
+            hot.insert("git-history-filter", filter.rect);
+            egui::Popup::menu(&filter).width(210.0).show(|ui| {
+                if let Some(default) = default {
+                    ui.horizontal(|ui| {
+                        ui.label("Fold merged").on_hover_text(format!("Show only {} and work that is not merged yet", default.name));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            switch(ui, "Fold merged", &mut self.fold);
+                            hot.insert("git-history-fold", ui.min_rect());
+                        });
+                    });
+                    ui.separator();
+                }
+                if let Some((_, _, view)) = &self.view {
+                    self.legend(ui, graph, view, p().raised);
+                }
+            });
+            if let Some(default) = default {
+                let only = format!("{} only", default.name);
+                let name = if self.only_default { only.as_str() } else { "All branches" };
+                let scope = egui::ComboBox::from_id_salt("git-history-branch")
+                    .width(112.0)
+                    .truncate()
+                    .selected_text(name)
+                    .show_ui(ui, |ui| {
+                        for (value, label) in [(false, "All branches"), (true, only.as_str())] {
+                            if ui.selectable_value(&mut self.only_default, value, label).clicked() {
+                                ui.close();
+                            }
+                        }
+                    });
+                hot.insert("git-history-scope", scope.response.on_hover_text(name).rect);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let at = ui.cursor().min;
+                hot.insert("git-history-search", egui::Rect::from_min_size(at, egui::vec2(ui.available_width(), 36.0)));
+                search_bar(ui, search, &mut self.query, "Search commits");
+            });
+        });
+        if before != (self.only_default, self.fold) {
+            ui.ctx().request_repaint();
+        }
         if !self.query.trim().is_empty() && self.hits.as_ref().is_none_or(|(q, g, _)| *q != self.query || !Arc::ptr_eq(g, graph)) {
             self.hits = Some((self.query.clone(), graph.clone(), matches(graph, &self.query)));
         }
@@ -496,32 +536,6 @@ impl GitHistory {
             let first = shown.iter().find(|c| c.map_or(hits.is_none(), |i| hits.is_none_or(|hits| hits[i])));
             self.focus = first.map(|c| c.map_or(String::new(), |i| graph.commits()[i].hash.clone()));
             self.by_mouse = false;
-        }
-        ui.add_space(10.0);
-        if let Some(default) = &graph.log.refs.default {
-            let before = (self.only_default, self.fold);
-            let only = format!("{} only", default.name.chars().take(18).collect::<String>());
-            let options = [(false, "All branches"), (true, only.as_str())];
-            let fold = |ui: &mut Ui, on: &mut bool, hot: &mut HashMap<&'static str, egui::Rect>| {
-                let label = ui.add(egui::Label::new(RichText::new("Fold merged").color(p().muted)).sense(Sense::click()));
-                let tip = format!("Show only {} and work that is not merged yet", default.name);
-                if label.on_hover_text(tip).clicked() {
-                    *on = !*on;
-                }
-                let at = ui.cursor().min;
-                switch(ui, "Fold merged", on);
-                hot.insert("git-history-fold", egui::Rect::from_min_size(at, egui::vec2(36.0, 28.0)));
-            };
-            let at = ui.cursor().min;
-            hot.insert("git-history-scope", egui::Rect::from_min_size(at + egui::vec2(ui.available_width() * 0.75, 0.0), egui::vec2(40.0, 32.0)));
-            choice(ui, &mut self.only_default, &options);
-            ui.add_space(6.0);
-            ui.horizontal(|ui| fold(ui, &mut self.fold, hot));
-            if before != (self.only_default, self.fold) {
-                self.changed_at = Some(Instant::now());
-                ui.ctx().request_repaint();
-            }
-            ui.add_space(4.0);
         }
     }
 
@@ -1097,7 +1111,6 @@ impl App {
         Frame::new().inner_margin(pad).show(ui, |ui| state.toolbar(ui, &graph, hot));
         let (kept, shape, view) = state.view.take()?;
         Frame::new().inner_margin(pad).show(ui, |ui| {
-            state.legend(ui, &graph, &view, ground);
             if let Some(error) = &failed {
                 ui.add_space(6.0);
                 ui.add(egui::Label::new(RichText::new(format!("Could not refresh: {error}")).size(12.0).color(p().danger)).wrap());
@@ -1108,9 +1121,6 @@ impl App {
         let act = Frame::new()
             .inner_margin(Margin { left: 8, right: 8, top: 0, bottom: 0 })
             .show(ui, |ui| {
-                if let Some(at) = state.changed_at {
-                    ui.set_opacity(0.25 + 0.75 * reveal(ui.ctx(), at, 200));
-                }
                 state.list(ui, self, &graph, &view, ground, hot)
             })
             .inner;
@@ -1402,5 +1412,26 @@ mod tests {
         std::fs::remove_dir_all(format!("{repo}/.git")).unwrap();
         p.app.git_history.read_at = None;
         p.wait(|s| s.trouble == Some(Trouble::NotRepo) && s.graph.is_none());
+    }
+
+    #[test]
+    fn toolbar_controls_share_one_row_at_narrow_width() {
+        let mut p = panel(&["one"]);
+        p.wait(|s| s.graph.is_some());
+        p.app.hot.clear();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 500.0));
+        let mut out = p.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            p.app.git_history_content(ui);
+        });
+        out.textures_delta.clear();
+        let search = p.app.hot["git-history-search"];
+        let scope = p.app.hot["git-history-scope"];
+        let filter = p.app.hot["git-history-filter"];
+        for (name, rect) in [("search", search), ("scope", scope), ("filter", filter)] {
+            assert!(screen.contains_rect(rect), "{name} clipped: {rect:?}");
+        }
+        assert!((search.center().y - scope.center().y).abs() < 2.0);
+        assert!((scope.center().y - filter.center().y).abs() < 2.0);
+        assert!(search.right() <= scope.left() && scope.right() <= filter.left());
     }
 }
