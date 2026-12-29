@@ -83,10 +83,12 @@ pub(super) fn show(ui: &mut Ui, id: egui::Id, check: PlanCheck) -> Option<Choice
             return;
         }
         if running {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(secondary_button("Cancel")).clicked() {
-                    choice = Some(Choice::Cancel);
-                }
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(secondary_button("Cancel")).clicked() {
+                        choice = Some(Choice::Cancel);
+                    }
+                });
             });
             return;
         }
@@ -101,10 +103,11 @@ pub(super) fn show(ui: &mut Ui, id: egui::Id, check: PlanCheck) -> Option<Choice
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let picked = ui.data(|d| d.get_temp::<Provider>(id)).filter(|p| reviewers.contains(p)).unwrap_or(by);
                     let label = format!("Ask {}", picked.short_label());
-                    if ui.add(primary_button(&label).logo(picked).min_size(egui::vec2(half.x - 30.0, half.y))).clicked() {
+                    if ui.add(primary_button(&label).logo(picked).min_size(egui::vec2(half.x - 32.0, half.y))).clicked() {
                         choice = Some(Choice::Ask(picked));
                     }
-                    let caret = ui.add(primary_button(icon::CARET_DOWN).min_size(egui::vec2(28.0, half.y)));
+                    ui.spacing_mut().button_padding.x = 0.0;
+                    let caret = ui.add(primary_button(icon::CARET_DOWN).glyph().min_size(egui::vec2(30.0, half.y)));
                     let caret = caret.on_hover_text("Choose who reviews");
                     caret.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Choose who reviews"));
                     egui::Popup::menu(&caret).show(|ui| {

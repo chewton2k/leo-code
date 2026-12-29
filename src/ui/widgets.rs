@@ -1280,9 +1280,15 @@ pub(super) struct PressButton {
     truncate: bool,
     medium_weight: bool,
     logo: Option<crate::state::Provider>,
+    glyph: bool,
 }
 
 impl PressButton {
+    pub(super) fn glyph(mut self) -> Self {
+        self.glyph = true;
+        self
+    }
+
     pub(super) fn logo(mut self, provider: crate::state::Provider) -> Self {
         self.logo = Some(provider);
         self
@@ -1302,7 +1308,11 @@ impl PressButton {
 impl egui::Widget for PressButton {
     fn ui(self, ui: &mut Ui) -> egui::Response {
         let pad = ui.spacing().button_padding;
-        let font = if self.medium_weight { medium(13.0) } else { egui::TextStyle::Button.resolve(ui.style()) };
+        let font = match (self.glyph, self.medium_weight) {
+            (true, _) => icon_font(14.0),
+            (false, true) => medium(13.0),
+            (false, false) => egui::TextStyle::Button.resolve(ui.style()),
+        };
         let enabled = ui.is_enabled();
         let ink = if enabled { self.ink } else { self.ink.gamma_multiply(0.5) };
         let fill = if enabled { self.fill } else { self.fill.gamma_multiply(0.5) };
@@ -1336,7 +1346,9 @@ impl egui::Widget for PressButton {
         );
         if let Some(provider) = self.logo {
             let at = egui::pos2(text_pos.x - 13.0, painted.center().y);
-            crate::theme::provider_logo(provider, 14.0).paint_at(ui, egui::Rect::from_center_size(at, egui::Vec2::splat(14.0)));
+            let logo = crate::theme::provider_logo(provider, 14.0);
+            let logo = if provider == crate::state::Provider::Claude { logo } else { logo.tint(ink) };
+            logo.paint_at(ui, egui::Rect::from_center_size(at, egui::Vec2::splat(14.0)));
         }
         ui.painter().galley(text_pos, galley, ink);
         if enabled {
@@ -1356,6 +1368,7 @@ pub(super) fn primary_button(text: &str) -> PressButton {
         truncate: false,
         medium_weight: true,
         logo: None,
+        glyph: false,
     }
 }
 
@@ -1368,6 +1381,7 @@ pub(super) fn secondary_button(text: &str) -> PressButton {
         truncate: false,
         medium_weight: false,
         logo: None,
+        glyph: false,
     }
 }
 
