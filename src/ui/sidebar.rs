@@ -1246,7 +1246,7 @@ mod tests {
         ];
         let threads = threads.each_ref();
         assert_eq!(matching_threads(&threads, &[], "bUiLd"), HashSet::from(["root", "worker", "nested"]));
-        let project = Project { id: "p".into(), name: "Acme".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], muted: false, overrides: Default::default() };
+        let project = Project { id: "p".into(), name: "Acme".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default() };
         assert_eq!(matching_threads(&threads, &[project], "acm").len(), 4);
     }
 

@@ -128,7 +128,7 @@ pub fn may_watch(t: &Thread) -> bool {
 }
 
 pub fn may_fix_alone(t: &Thread, pr: &Pr) -> bool {
-    may_watch(t) && !pr.fork && t.provider != Provider::Agy
+    may_watch(t) && !pr.fork && t.provider.can_fix()
 }
 
 impl Core {
@@ -335,7 +335,7 @@ impl Core {
     /// Claim the try and start its turn in one saved step, so neither a restart nor a message sent meanwhile can repeat it.
     fn begin_fix(&self, thread: &str, pr: &Pr, request: String, auto: bool) -> Option<TurnStart> {
         self.ensure_loaded(thread);
-        if self.lock().thread(thread).is_some_and(|t| t.provider == Provider::Agy) {
+        if self.lock().thread(thread).is_some_and(|t| !t.provider.can_fix()) {
             self.notice(thread, "Antigravity cannot run a fix, because leo cannot check its commands first. Switch this thread to Claude or Codex.");
             return None;
         }

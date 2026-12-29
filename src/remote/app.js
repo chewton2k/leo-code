@@ -254,6 +254,7 @@ let rev = "";
 let shown = "";
 let art = null;
 let items = [];
+let ran = [];
 let workers = 0;
 let round = 0;
 let failures = 0;
@@ -5764,8 +5765,100 @@ function toolGroup(run) {
   return fold;
 }
 
+const CHECK_STATES = {
+  running: ["Running", "agent", "refresh"],
+  passed: ["Verified", "good", "checkcircle"],
+  failed: ["Failed", "bad", "xcircle"],
+  stopped: ["Stopped", "quiet", "circle"],
+  stale: ["Unverified", "warn", "warning"],
+};
+
+function checkShell(state, rows, actions) {
+  const [label, tone] = CHECK_STATES[state];
+  const card = el("section", "card checks " + tone);
+  const head = el("div", "checks-head");
+  head.append(el("h3", "", "Checks"), el("span", "checks-chip " + tone, label));
+  card.append(head, ...rows);
+  if (actions.length) {
+    const bar = el("div", "actions");
+    bar.append(...actions);
+    card.append(bar);
+  }
+  return card;
+}
+
+function checkRow(key, state, command, meta, output) {
+  const [, tone, glyph] = CHECK_STATES[state];
+  const row = el(output ? "details" : "div", "check-row " + tone);
+  const head = el(output ? "summary" : "div", "check-line");
+  head.append(icon(glyph, "check-mark"), el("code", "", command), el("span", "check-meta", meta));
+  row.append(head);
+  if (output) {
+    row.append(el("pre", "", output));
+    row.open = state === "failed" ? !foldedTools.has(key) : unfolded.has(key);
+    row.addEventListener("toggle", () => {
+      (row.open ? unfolded : foldedTools).add(key);
+      (row.open ? foldedTools : unfolded).delete(key);
+    });
+  }
+  return row;
+}
+
+function checkAction(item, action, label, primary) {
+  const control = button(label, primary ? "primary" : "", async () => {
+    control.disabled = true;
+    await act(current, "check/" + encodeURIComponent(item), { action }, "check:" + item, { 409: "That check can no longer be run or sent." });
+    control.disabled = false;
+  });
+  return control;
+}
+
+function reviewLine(review) {
+  const state = review.reviewState;
+  const found = state && typeof state === "object" ? state.Found : undefined;
+  const meta = found === undefined ? (state === "Failed" ? "Failed" : "Reviewing") : found === 0 ? "No issues" : found === 1 ? "1 comment" : found + " comments";
+  const line = el("div", "check-review");
+  const by = String(review.reviewBy || "claude").toLowerCase();
+  line.append(logo(by), el("span", "", (providerInfo(by)?.short || review.reviewBy) + " review"), el("span", "check-meta", meta));
+  return line;
+}
+
+function checkCard(item, canSend) {
+  const state = String(item.check?.state || "Stopped").toLowerCase();
+  const failed = state === "failed";
+  const cut = failed ? item.detail.indexOf("\n") : -1;
+  const meta = failed
+    ? item.detail.slice(0, cut < 0 ? undefined : cut)
+    : state === "passed"
+      ? (item.check.ms / 1000).toFixed(1) + "s"
+      : state;
+  const output = failed ? (cut < 0 ? "" : item.detail.slice(cut + 1)) : item.detail;
+  const rows = [checkRow("check:" + item.id, state, item.text, meta, output.trim())];
+  if (item.review) rows.push(reviewLine(item.review));
+  const actions = !canSend
+    ? []
+    : state === "running"
+      ? [checkAction(item.id, "cancel", "Cancel")]
+      : failed
+        ? [checkAction(item.id, "send", "Send back", true), checkAction(item.id, "rerun", "Re-run")]
+        : [checkAction(item.id, "rerun", "Re-run")];
+  return checkShell(state, rows, actions);
+}
+
+function ranCard(ran, canSend) {
+  const stateOf = (r) => (r.stale ? "stale" : r.failed ? "failed" : "passed");
+  const states = ran.map(stateOf);
+  const state = states.includes("failed") ? "failed" : states.includes("stale") ? "stale" : "passed";
+  const rows = ran.map((r, i) =>
+    checkRow("ran:" + current + ":" + r.command, states[i], r.command, r.stale ? "files changed since" : states[i], r.output.trim()),
+  );
+  const actions = canSend && state !== "passed" ? [checkAction("ran", "send", state === "failed" ? "Send back" : "Run them again", true)] : [];
+  return checkShell(state, rows, actions);
+}
+
 function entry(item) {
   if (item.kind === "approval") return approval(item);
+  if (item.kind === "check") return checkCard(item, item.canSend);
   if (item.kind === "tool") return toolNode(item, false);
   if (item.kind === "child") {
     const child = button("", "child", () => go(threadHash(item.thread, activeMac())));
@@ -8223,10 +8316,11 @@ function showThread(data) {
   if (pickerOpen) renderPicker();
   if (data.items) {
     items = data.items;
+    ran = data.ran || [];
     rev = data.rev;
   }
   const outbound = pendingOutbound.get(current) || [];
-  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound]);
+  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound]);
   if (key === shown) return;
   const isInitial = seededThread !== `${macId}:${current}`;
   const atEnd = isInitial || pinnedToBottom;
@@ -8254,7 +8348,14 @@ function showThread(data) {
     if (isNew) arrivedNew = true;
     seenItemIds.add(item.id);
     let enriched = item;
-    if (item.kind === "child") enriched = { ...item, agent: crew.get(item.thread) };
+    if (item.kind === "check") {
+      const review = items[i + 1]?.kind === "review" ? items[i + 1] : null;
+      if (review) {
+        seenItemIds.add(review.id);
+        i += 1;
+      }
+      enriched = { ...item, review, canSend: canSendHere && !locked };
+    } else if (item.kind === "child") enriched = { ...item, agent: crew.get(item.thread) };
     else if ((locked || !canApproveHere) && item.waiting) enriched = { ...item, locked: true };
     const node = cached(item.id, enriched, () => entry(enriched), isNew);
     const echo = isNew && item.kind === "user" && outbound.find((o) => o.text === stripAttachmentRefs(item.text));
@@ -8276,6 +8377,10 @@ function showThread(data) {
   if (keptOutbound.length !== outbound.length) {
     if (keptOutbound.length) pendingOutbound.set(current, keptOutbound);
     else pendingOutbound.delete(current);
+  }
+  if (ran.length && thread.status !== "Running") {
+    const canSend = canSendHere && !locked;
+    nodes.push(cached("ran:" + current, { ran, canSend }, () => ranCard(ran, canSend), false));
   }
   for (const text of thread.queue) nodes.push(cached("queue:" + text, text, () => el("div", "user queued", "Queued: " + text), false));
   for (const out of keptOutbound) nodes.push(cached("out:" + out.id, out, () => pendingBubble(out), true));

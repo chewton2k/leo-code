@@ -81,6 +81,7 @@ impl Core {
             self.unsettle(thread);
             self.measure(thread, turn);
         } else {
+            self.run_checks(thread, turn);
             self.wake(thread);
         }
     }
@@ -307,6 +308,7 @@ impl Core {
             let agy_listed = if settings.agy.enabled { st.agy_models.clone() } else { vec![] };
             let task_routing = settings.task_routing || st.thread(thread).is_some_and(|t| t.auto);
             let auto_next = st.thread(thread).and_then(|t| super::auto_next(st, t));
+            let checks = st.thread(thread).and_then(|t| super::checks::plan(st, t));
             let mut codex_spent = false;
             let busy_workers: Vec<String> = st.children(thread).filter(|c| c.busy()).map(|c| c.id.clone()).collect();
             let (children_busy, auto_continue) = (!busy_workers.is_empty(), settings.auto_continue);
@@ -423,6 +425,7 @@ impl Core {
                 self.kill_agent(thread);
             }
             let rebuilding = std::mem::take(&mut t.context.rebuilding);
+            t.harness.checking = None;
             let start = match end {
                 TurnEnd::Stopped(_) | TurnEnd::StopTimedOut if rebuilding > 0 && t.status == Status::Stopping => {
                     self.kill_agent(thread);
@@ -477,6 +480,9 @@ impl Core {
                             {
                                 kill_group(proc.pid);
                             }
+                        }
+                        if start.is_none() && !asking && !asks(&t.items) && !children_busy && rebuilding == 0 && !compacted && !t.harness.measuring {
+                            (t.harness.checking, t.harness.once) = (checks, None);
                         }
                         start
                     } else {

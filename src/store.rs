@@ -1032,7 +1032,7 @@ mod tests {
         let dir = TestDir::new();
         let store = open(&dir);
         let mut st = State::default();
-        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], muted: false, overrides: Default::default() });
+        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default() });
         let schedule = serde_json::json!({"id": "s", "name": "n", "project": "p", "prompt": "go", "enabled": true, "cadence": {"Hours": 1}, "provider": "claude", "model": "m"});
         st.schedules.push(serde_json::from_value(schedule).unwrap());
         store.save_meta(&st);
@@ -1053,7 +1053,7 @@ mod tests {
         let dir = TestDir::new();
         let store = open(&dir);
         let mut saved = State::default();
-        saved.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], muted: false, overrides: Default::default() });
+        saved.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default() });
         store.save_meta(&saved);
         store.flush();
         let primary = store.dir.join("state.json");
@@ -1248,7 +1248,7 @@ mod tests {
         let dir = TestDir::new();
         let store = open(&dir);
         let mut st = State::default();
-        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], muted: false, overrides: Default::default() });
+        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default() });
         st.threads.push(Thread {
             id: "t".into(),
             name: String::new(),

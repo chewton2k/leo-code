@@ -301,7 +301,7 @@ pub(super) fn fix_button(ui: &mut Ui, app: &mut App, pull: &PullInfo, only: &Pr,
         ui.label(RichText::new(if committing && !busy { "Committing…" } else { "Fixing…" }).color(p().agent));
         return;
     }
-    let tip = if t.provider == Provider::Agy {
+    let tip = if !t.provider.can_fix() {
         "Antigravity cannot run a fix. Switch this thread to Claude or Codex."
     } else if busy {
         "Waiting for the agent to finish"
@@ -311,7 +311,7 @@ pub(super) fn fix_button(ui: &mut Ui, app: &mut App, pull: &PullInfo, only: &Pr,
         "Send this to the branch's thread. leo commits the fix and you push it"
     };
     let styled = if primary { button(p().on_accent).fill(p().accent) } else { button(p().text).fill(p().tint) };
-    if ui.add_enabled(!busy && t.provider != Provider::Agy, styled).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+    if ui.add_enabled(!busy && t.provider.can_fix(), styled).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
         app.core.fix_pull(&t.id, &target.cwd, only, true);
     }
 }
