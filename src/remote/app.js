@@ -213,6 +213,9 @@ const PATHS = {
   globe: ["M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z", "M3.5 12h17", "M12 3.5c5 5.5 5 11.5 0 17-5-5.5-5-11.5 0-17z"],
   trash: ["M4.5 7h15", "M9.5 7V4.5h5V7", "M6.5 7l1 13h9l1-13", "M10 11v5.5", "M14 11v5.5"],
   plus: ["M12 5v14", "M5 12h14"],
+  book: ["M4 5.5A2.5 2.5 0 0 1 6.5 3H12v17H6.5A2.5 2.5 0 0 0 4 21z", "M20 5.5A2.5 2.5 0 0 0 17.5 3H12v17h5.5a2.5 2.5 0 0 1 2.5 1z"],
+  search: ["M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z", "M20 20l-4-4"],
+  pencil: ["M12 20h9", "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"],
 };
 const MAX_FILES = 4;
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
@@ -274,6 +277,16 @@ let filesResultsEl = null;
 let fileData = null;
 let fileThread = "";
 let filePath = "";
+let pullsData = null;
+let pullsThread = "";
+let prData = null;
+let prThread = "";
+let prNumber = 0;
+let prQuestion = "";
+let prFinding = null;
+let prProviderChoice = null;
+let prOpenLines = new Set();
+let prLastActive = false;
 let keepWorkingData = { mode: "off", at: null, time: "23:00", count: 0, running: 0 };
 let keepPick = "time";
 let keepTime = "23:00";
@@ -1097,6 +1110,8 @@ function viewKey(v) {
   if (v.name === "add") return "add:" + v.arg;
   if (v.name === "files") return "files:" + v.arg + ":" + (v.dir || "");
   if (v.name === "file") return "file:" + v.arg + ":" + (v.path || "");
+  if (v.name === "pulls") return "pulls:" + v.arg;
+  if (v.name === "pr") return "pr:" + v.arg + ":" + (v.number || "");
   if (v.name === "run") return "run:" + v.arg;
   if (v.name === "setting") return "setting:" + v.arg;
   return v.name;
@@ -1258,6 +1273,7 @@ function setTabbarVisible(show) {
   tabbar.classList.toggle("is-visible", show);
   tabbar.setAttribute("aria-hidden", String(!show));
   tabbar.inert = !show;
+  content.classList.toggle("tabbed", show);
 }
 
 function setJumpVisible(show) {
@@ -3374,12 +3390,15 @@ function showAgents(data) {
         if (t.stepsTotal && !prefs.plan) meta.push(`${t.stepsDone || 0}/${t.stepsTotal} steps`);
         if (t.queueCount) meta.push(`${t.queueCount} queued`);
         if (t.contextPercent) meta.push(`${t.contextPercent}% context`);
+        const statusWord = (t.statusLabel || STATUS_LABELS[t.status] || "").trim();
+        const repeatsGroup = statusWord.toLowerCase() === def.heading.toLowerCase()
+          || statusWord.toLowerCase() === (t.groupLabel || "").toLowerCase();
         card.append(
           agentRow(t, 0, t.captain?.name || t.title, meta, t.status, {
             group: def.key,
             muted: def.muted,
             activity: t.activity || "",
-            trailing: t.statusLabel || STATUS_LABELS[t.status] || "",
+            trailing: repeatsGroup ? "" : statusWord,
             showBits: true,
             swipeable: !isRemoteMac(macId),
             mac: macId,
@@ -6586,6 +6605,11 @@ function showChanges(data) {
     const open = button("", "row", () => go(filesHash(current, "")));
     open.append(icon("folder", "glyph"), el("span", "name", "All files"), icon("chevron", "row-chevron"));
     all.append(open);
+    if (data.hasRepo) {
+      const pullsBtn = button("", "row", () => go(pullsHash(current)));
+      pullsBtn.append(icon("pr", "glyph"), el("span", "name", "Pull requests"), icon("chevron", "row-chevron"));
+      all.append(pullsBtn);
+    }
     browse.append(all);
     const blocks = done ? [committedCard(data, done)] : [];
     if (!pr && !files.length && !data.prError && !data.diffError) {
@@ -6619,6 +6643,9 @@ function showChanges(data) {
         prRow.append(icon("pr", "glyph " + iconCls), label);
         if (href) prRow.append(chevron());
         card.append(prRow);
+        const helperRow = button("", "row", () => go(prHash(current, pr.number)));
+        helperRow.append(icon("book", "glyph is-link"), el("span", "name", "Helper"), chevron());
+        card.append(helperRow);
 
         if (pr.state === "OPEN" && pr.checks.length > 0) {
           const failed = pr.checks.filter((c) => c.state === "failed").length;
@@ -7062,12 +7089,534 @@ const screens = {
   changes: showChanges,
   files: showFiles,
   file: showFile,
+  pulls: showPulls,
+  pr: showPrDetail,
   run: showRun,
   new: showNew,
   add: showAdd,
   settings: showSettings,
   setting: showSettings,
 };
+
+function pullsHash(thread) {
+  return "pulls=" + encodeURIComponent(decodeURIComponent(thread));
+}
+
+function prHash(thread, number) {
+  return "pr=" + encodeURIComponent(decodeURIComponent(thread)) + "&n=" + encodeURIComponent(String(number));
+}
+
+function prStateVisual(pr) {
+  if (pr.state === "MERGED") return ["pr", "is-merged", "Merged"];
+  if (pr.state === "CLOSED") return ["badCircle", "is-bad", "Closed"];
+  const checks = Array.isArray(pr.checks) ? pr.checks : [];
+  if (checks.some((c) => c.state === "failed")) return ["badCircle", "is-bad", "Checks failed"];
+  if (pr.conflicting) return ["warning", "is-warn", "Conflicts"];
+  if (pr.draft) return ["pr", "", "Draft"];
+  if (pr.canMerge) return ["okCircle", "is-good", "Ready"];
+  if (checks.some((c) => c.state === "pending")) return ["clockCircle", "is-warn", "Checks running"];
+  return ["pr", "is-good", "Open"];
+}
+
+function prChip(text, cls) {
+  return el("span", "pr-chip" + (cls ? " " + cls : ""), text);
+}
+
+function prListRow(pull) {
+  const [ic, cls, stateText] = prStateVisual(pull);
+  const row = button("", "row pr-list-row", () => go(prHash(current, pull.number)));
+  const label = el("span", "label");
+  label.append(el("span", "name", `#${pull.number} ${pull.title || "Pull request"}`));
+  const meta = el("span", "pr-row-meta");
+  meta.append(
+    el("span", "meta", pull.author || "ghost"),
+    prChip(stateText, cls),
+    el("span", "diff-counts", ""),
+  );
+  meta.lastChild.append(el("span", "add", `+${pull.added || 0}`), el("span", "del", `\u2212${pull.removed || 0}`));
+  label.append(meta);
+  row.append(icon(ic, "glyph " + cls), label, chevron());
+  return row;
+}
+
+function showPulls(data) {
+  pullsData = data;
+  viewCache.set("pulls:" + current, data);
+  if (data.repo) subtitle(data.repo);
+  const pulls = Array.isArray(data.pulls) ? data.pulls : [];
+  const drawKey = "pulls:" + JSON.stringify([current, data]);
+  draw(data, () => {
+    const blocks = [];
+    const actions = el("div", "pr-top-actions");
+    const refresh = button("", "pr-pill-btn", () => poll());
+    refresh.append(icon("refresh", "glyph"), el("span", "", "Refresh"));
+    actions.append(refresh);
+    blocks.push(actions);
+    const branch = data.branchUrl ? pulls.find((p) => p.url === data.branchUrl) : null;
+    if (branch) {
+      const sec = el("section", "block");
+      sec.append(sectionLabel("This branch"));
+      const card = el("div", "group");
+      card.append(prListRow(branch));
+      sec.append(card);
+      blocks.push(sec);
+    }
+    const others = pulls.filter((p) => !branch || p.url !== branch.url);
+    const open = others.filter((p) => p.state === "OPEN");
+    const openSec = el("section", "block");
+    openSec.append(sectionLabel("Open", { count: open.length }));
+    const openCard = el("div", "group");
+    if (open.length) {
+      for (const p of open) openCard.append(prListRow(p));
+    } else {
+      openCard.append(el("p", "hint", "No other open pull requests."));
+    }
+    openSec.append(openCard);
+    blocks.push(openSec);
+    const closed = others.filter((p) => p.state !== "OPEN").slice(0, 5);
+    if (closed.length) {
+      const closedSec = el("section", "block");
+      closedSec.append(sectionLabel("Recently closed", { count: closed.length }));
+      const closedCard = el("div", "group");
+      for (const p of closed) closedCard.append(prListRow(p));
+      closedSec.append(closedCard);
+      blocks.push(closedSec);
+    }
+    if (!pulls.length) {
+      blocks.push(stateCard("No pull requests", "Pull requests in this repository appear here.", stateIcon("pr")));
+    }
+    return blocks;
+  }, drawKey);
+}
+
+function prSeverityInfo(sev) {
+  if (sev === "bug") return ["Bug", "is-bad"];
+  if (sev === "risk") return ["Risk", "is-warn"];
+  return ["Note", "is-link"];
+}
+
+function prAnswerHeading(action) {
+  if (action === "explain") return "Explanation";
+  if (action === "review") return "Review";
+  if (action === "describe") return "Draft";
+  return "Answer";
+}
+
+function showPrDetail(data) {
+  prData = data;
+  viewCache.set("pr:" + current + ":" + prNumber, data);
+  const pull = data.pull;
+  const sess = data.session || {};
+  const busy = Boolean(sess.running || sess.posting);
+  prLastActive = busy;
+  byId("title").textContent = `#${pull.number}`;
+  subtitle(pull.repo || "");
+  const allowed = Array.isArray(data.providers) ? data.providers : [];
+  const chosenProvider = prProviderChoice !== null ? prProviderChoice : (data.selectedProvider || "");
+  const drawKey = "pr:" + JSON.stringify([current, prNumber, pull, sess, allowed, chosenProvider, data.walled, data.canPost, may("send"), may("approve")]);
+  draw(data, () => {
+    const blocks = [];
+    const [ic, cls, stateText] = prStateVisual(pull);
+    const headCard = el("section", "block");
+    const hc = el("div", "group pr-head-card");
+    hc.append(el("h3", "pr-title", pull.title || "Pull request"));
+    const meta = el("div", "pr-row-meta");
+    meta.append(icon(ic, "glyph " + cls), prChip(stateText, cls), el("span", "meta", pull.author || "ghost"));
+    const counts = el("span", "diff-counts");
+    counts.append(el("span", "add", `+${pull.added || 0}`), el("span", "del", `\u2212${pull.removed || 0}`));
+    meta.append(counts);
+    hc.append(meta);
+    const headActions = el("div", "pr-head-links");
+    if (pull.base) headActions.append(el("span", "meta", `Into ${pull.base}`));
+    const href = safeHref(pull.url);
+    if (href) {
+      const gh = el("a", "pr-pill-btn", "");
+      gh.href = href;
+      gh.target = "_blank";
+      gh.rel = "noopener noreferrer";
+      gh.append(icon("globe", "glyph"), el("span", "", "GitHub"));
+      headActions.append(gh);
+    }
+    const refresh = button("", "pr-pill-btn", () => poll());
+    refresh.append(icon("refresh", "glyph"), el("span", "", "Refresh"));
+    headActions.append(refresh);
+    hc.append(headActions);
+    headCard.append(hc);
+    blocks.push(headCard);
+
+    const actSec = el("section", "block");
+    const actBar = el("div", "pr-action-bar");
+    for (const [act, label, icName, primary] of [
+      ["explain", "Explain", "book", true],
+      ["review", "Review", "search", false],
+      ["describe", "Describe", "pencil", false],
+    ]) {
+      const btn = button("", "pr-action-btn" + (primary ? " is-primary" : ""), () => startPrAction(act, ""));
+      btn.disabled = busy || !may("send") || !allowed.length;
+      btn.append(icon(icName, "glyph"), el("span", "", label));
+      actBar.append(btn);
+    }
+    const selectWrap = el("label", "pr-provider-wrap");
+    const sel = document.createElement("select");
+    sel.className = "pr-provider-select";
+    sel.setAttribute("aria-label", "Provider");
+    const autoOpt = document.createElement("option");
+    autoOpt.value = "";
+    autoOpt.textContent = "Auto";
+    sel.append(autoOpt);
+    for (const prov of allowed) {
+      const opt = document.createElement("option");
+      opt.value = prov.id;
+      opt.textContent = prov.label;
+      sel.append(opt);
+    }
+    sel.value = allowed.some((p) => p.id === chosenProvider) ? chosenProvider : "";
+    sel.disabled = busy || !may("send") || !allowed.length;
+    sel.addEventListener("change", () => {
+      prProviderChoice = sel.value;
+    });
+    selectWrap.append(sel);
+    actBar.append(selectWrap);
+    actSec.append(actBar);
+
+    const askForm = document.createElement("form");
+    askForm.className = "pr-ask-form";
+    const askInput = document.createElement("input");
+    askInput.type = "text";
+    askInput.className = "pr-ask-input";
+    askInput.placeholder = "Ask about this PR";
+    askInput.setAttribute("aria-label", "Ask about this PR");
+    askInput.value = prQuestion;
+    askInput.disabled = busy || !may("send") || !allowed.length;
+    const askBtn = button("Ask", "pr-action-btn is-primary pr-ask-submit", () => {});
+    askBtn.type = "submit";
+    askBtn.disabled = busy || !may("send") || !allowed.length || !prQuestion.trim();
+    askInput.addEventListener("input", () => {
+      prQuestion = askInput.value;
+      if (!prQuestion) prFinding = null;
+      askBtn.disabled = busy || !may("send") || !allowed.length || !prQuestion.trim();
+    });
+    askForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (!prQuestion.trim() || busy || !may("send") || !allowed.length) return;
+      const q = prQuestion.trim();
+      const f = prFinding;
+      prQuestion = "";
+      prFinding = null;
+      startPrAction("ask", q, f);
+    });
+    askForm.append(askInput, askBtn);
+    actSec.append(askForm);
+    if (prFinding) {
+      const fChip = el("div", "pr-finding-tag");
+      fChip.append(el("span", "", `About finding ${prFinding[1] + 1}`));
+      const clearF = button("Clear", "pr-finding-clear", () => {
+        prFinding = null;
+        shown = "";
+        showPrDetail(data);
+      });
+      fChip.append(clearF);
+      actSec.append(fChip);
+    }
+    if (!allowed.length) {
+      actSec.append(el("p", "pr-note", "No signed-in provider is available for this PR."));
+    }
+    blocks.push(actSec);
+
+    if (sess.running) {
+      const card = el("div", "group pr-status-card");
+      card.append(icon("working", "glyph is-link"), el("span", "", `${prAnswerHeading(sess.running)} · Reading diff…`));
+      blocks.push(card);
+    }
+    if (sess.posting) {
+      const card = el("div", "group pr-status-card");
+      card.append(icon("working", "glyph is-link"), el("span", "", "Sending to GitHub…"));
+      blocks.push(card);
+    }
+    if (sess.error) {
+      const card = el("div", "group pr-error-card");
+      card.append(icon("badCircle", "glyph is-bad"), el("span", "", sess.error));
+      blocks.push(card);
+    }
+    if (sess.failedPost) {
+      const card = el("div", "group pr-error-card");
+      const wrap = el("div", "pr-error-body");
+      wrap.append(el("span", "", sess.failedPost.error || "Could not post to GitHub."));
+      if (data.canPost && may("approve")) {
+        wrap.append(button("Reopen preview", "pr-pill-btn", () => openPrPreviewSheet(pull.number, sess.failedPost.index)));
+      }
+      card.append(icon("badCircle", "glyph is-bad"), wrap);
+      blocks.push(card);
+    }
+
+    const answers = Array.isArray(sess.answers) ? sess.answers : [];
+    if (!answers.length && !sess.running && !sess.error) {
+      blocks.push(stateCard("PR helper", "Pick Explain, Review, Describe, or ask a question below.", stateIcon("book")));
+    }
+    for (let i = answers.length - 1; i >= 0; i -= 1) {
+      const ans = answers[i];
+      const sec = el("section", "block");
+      const card = el("div", "group pr-answer-card");
+      const head = el("div", "pr-answer-head");
+      head.append(el("strong", "", prAnswerHeading(ans.action)), el("span", "meta", ans.by || ""));
+      card.append(head);
+      if (ans.stale) card.append(el("p", "pr-warn-text", "New commits since this answer."));
+      if (ans.cut) card.append(el("p", "pr-warn-text", "Large diff cut short. Covers only the first part."));
+      if (ans.skipped > 0) card.append(el("p", "meta", `Left out, outside diff: ${ans.skipped}`));
+      if (ans.question) card.append(el("p", "pr-question-text", ans.question));
+      if (ans.action === "review") {
+        const issues = Array.isArray(ans.issues) ? ans.issues : [];
+        if (!issues.length) {
+          card.append(el("p", "pr-plain-text", "No findings in the reviewed lines."));
+        } else {
+          const chips = el("div", "pr-row-meta");
+          for (const sev of ["bug", "risk", "note"]) {
+            const [word, sCls] = prSeverityInfo(sev);
+            const count = issues.filter((it) => it.severity === sev).length;
+            chips.append(prChip(`${word} · ${count}`, sCls));
+          }
+          card.append(chips);
+          for (let n = 0; n < issues.length; n += 1) {
+            const it = issues[n];
+            const [word, sCls] = prSeverityInfo(it.severity);
+            const item = el("div", "pr-finding " + sCls);
+            const fHead = el("div", "pr-finding-head");
+            fHead.append(el("span", "pr-sev " + sCls, word), el("code", "pr-file-ref", `${it.file}:${it.line}`));
+            item.append(fHead, el("p", "pr-plain-text", it.comment || ""));
+            const lineKey = `${ans.index}:${n}`;
+            const open = prOpenLines.has(lineKey);
+            const actions = el("div", "pr-finding-actions");
+            if (Array.isArray(it.lines) && it.lines.length) {
+              const toggle = button(open ? "Hide lines" : "Show lines", "pr-pill-btn", () => {
+                if (prOpenLines.has(lineKey)) prOpenLines.delete(lineKey);
+                else prOpenLines.add(lineKey);
+                shown = "";
+                showPrDetail(data);
+              });
+              actions.append(toggle);
+            }
+            if (may("send") && !busy && allowed.length) {
+              actions.append(button("Ask about it", "pr-pill-btn", () => {
+                prFinding = [ans.index, n];
+                prQuestion = `How would I fix finding ${n + 1} on line ${it.line}?`;
+                shown = "";
+                showPrDetail(data);
+                const input = content.querySelector(".pr-ask-input");
+                if (input) input.focus();
+              }));
+            }
+            item.append(actions);
+            if (open && Array.isArray(it.lines) && it.lines.length) {
+              const code = el("div", "diff-view pr-snippet");
+              for (const [ln, txt] of it.lines) {
+                const kind = String(txt || "").startsWith("+") ? "is-add" : String(txt || "").startsWith("-") ? "is-del" : "";
+                code.append(el("div", "diff-line " + kind, `${ln} ${txt || ""}`));
+              }
+              item.append(code);
+            }
+            card.append(item);
+          }
+        }
+      } else {
+        card.append(el("p", "pr-plain-text", ans.text || ""));
+      }
+      const foot = el("div", "pr-answer-foot");
+      if (ans.action === "describe") {
+        foot.append(button("Copy", "pr-pill-btn", () => {
+          navigator.clipboard?.writeText(ans.text || "").then(() => note("Copied draft", "good")).catch(() => note("Could not copy", "error"));
+        }));
+      }
+      const postedHref = safeHref(ans.postedUrl);
+      if (postedHref) {
+        const link = el("a", "pr-pill-btn", "Posted on GitHub");
+        link.href = postedHref;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        foot.append(link);
+      } else if (!sess.posting && !(ans.stale && ans.action === "review") && data.canPost && may("approve")) {
+        foot.append(button("Preview post", "pr-pill-btn is-primary", () => openPrPreviewSheet(pull.number, ans.index)));
+      }
+      if (foot.children.length) card.append(foot);
+      sec.append(card);
+      blocks.push(sec);
+    }
+    return blocks;
+  }, drawKey);
+}
+
+async function startPrAction(action, question, finding) {
+  const thread = current;
+  const num = prNumber;
+  const body = { number: num, action };
+  if (action === "ask") {
+    body.question = question;
+    if (Array.isArray(finding)) body.finding = finding;
+  }
+  if (prProviderChoice !== null) body.provider = prProviderChoice || "auto";
+  try {
+    await apiAction(`/api/threads/${thread}/pr/ask`, body, 30000);
+    await poll();
+  } catch (error) {
+    if (error?.status === 401) return signedOut();
+    note(error?.message || "Could not start pull request helper.", "error");
+    if (prData) showPrDetail(prData);
+  }
+}
+
+async function openPrPreviewSheet(number, index) {
+  const thread = current;
+  let preview;
+  try {
+    preview = await apiAction(`/api/threads/${thread}/pr/preview`, { number, index }, 30000);
+  } catch (error) {
+    if (error?.status === 401) return signedOut();
+    note(error?.message || "Could not build preview.", "error");
+    return;
+  }
+  renderPrPreviewSheet(thread, number, index, preview);
+}
+
+function renderPrPreviewSheet(thread, number, index, initial) {
+  let server = initial;
+  let localTitle = server.title ?? null;
+  let localBody = server.body || "";
+  let localComments = (server.comments || []).map((c) => ({ file: c.file, line: c.line, deleted: c.deleted, include: Boolean(c.include), body: c.body || "" }));
+  let sendingPost = false;
+  let sheetToken = 0;
+
+  const isDirty = () => {
+    if (server.replace && localTitle !== (server.title ?? "")) return true;
+    if (localBody !== (server.body || "")) return true;
+    const orig = server.comments || [];
+    if (localComments.length !== orig.length) return true;
+    return localComments.some((c, i) => c.include !== Boolean(orig[i].include) || c.body !== (orig[i].body || ""));
+  };
+  const canPostNow = () => {
+    if (!localBody.trim()) return false;
+    if (server.replace && !(localTitle || "").trim()) return false;
+    if (localComments.length && (!localComments.some((c) => c.include) || localComments.some((c) => c.include && !c.body.trim()))) return false;
+    return true;
+  };
+  const verbLabel = () => {
+    if (isDirty()) return "Update preview";
+    if (server.replace) return "Replace title and description";
+    if (server.action === "review") return "Post review";
+    return "Post comment";
+  };
+
+  const infoText = server.replace
+    ? "This replaces the current title and description on GitHub."
+    : server.action === "review"
+      ? "Post selected comments as one GitHub review. This does not approve or request changes."
+      : "Post this comment on the pull request as your GitHub account.";
+  const nodes = [el("p", server.replace ? "sheet-warn" : "sheet-ask", infoText)];
+
+  if (server.replace) {
+    nodes.push(el("p", "pr-sheet-sub", "Current"));
+    const cur = el("div", "group pr-current-box");
+    cur.append(el("strong", "", server.currentTitle || ""), el("p", "pr-plain-text", server.currentBody || ""));
+    nodes.push(cur);
+    const titleWrap = el("label", "sheet-field");
+    titleWrap.append(el("span", "", "New title"));
+    const titleInput = document.createElement("input");
+    titleInput.value = localTitle || "";
+    titleInput.addEventListener("input", () => {
+      localTitle = titleInput.value;
+      syncBtn();
+    });
+    titleWrap.append(titleInput);
+    nodes.push(titleWrap);
+  }
+
+  const bodyWrap = el("label", "sheet-field");
+  bodyWrap.append(el("span", "", server.replace ? "New description" : "Comment"));
+  const bodyInput = document.createElement("textarea");
+  bodyInput.rows = 4;
+  bodyInput.value = localBody;
+  bodyInput.addEventListener("input", () => {
+    localBody = bodyInput.value;
+    syncBtn();
+  });
+  bodyWrap.append(bodyInput);
+  nodes.push(bodyWrap);
+
+  for (let i = 0; i < localComments.length; i += 1) {
+    const c = localComments[i];
+    const row = el("div", "pr-preview-comment");
+    const check = el("label", "pr-check-label");
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = c.include;
+    const ta = document.createElement("textarea");
+    ta.rows = 2;
+    ta.value = c.body;
+    ta.disabled = !c.include;
+    cb.addEventListener("change", () => {
+      c.include = cb.checked;
+      ta.disabled = !c.include;
+      syncBtn();
+    });
+    ta.addEventListener("input", () => {
+      c.body = ta.value;
+      syncBtn();
+    });
+    check.append(cb, el("span", "", `${c.file}:${c.line} (${c.deleted ? "old" : "new"})`));
+    row.append(check, ta);
+    nodes.push(row);
+  }
+
+  const cleanedNote = el("p", "sheet-warn", "Text adjusted for mentions, hidden comments or length. Check the updated preview.");
+  cleanedNote.hidden = !server.cleaned;
+  nodes.push(cleanedNote);
+
+  const actions = el("div", "sheet-actions");
+  const cancel = button("Cancel", "sheet-btn", () => closeActionSheet(true));
+  const submit = button(verbLabel(), "sheet-btn primary", async () => {
+    if (sendingPost || !canPostNow()) return;
+    sendingPost = true;
+    cancel.disabled = true;
+    submit.disabled = true;
+    if (isDirty()) {
+      const payload = { number, index, body: localBody };
+      if (server.replace) payload.title = localTitle;
+      if (localComments.length) payload.comments = localComments.map((c) => ({ include: c.include, body: c.body }));
+      try {
+        const updated = await apiAction(`/api/threads/${thread}/pr/preview`, payload, 30000);
+        if (actionSheetOpen && actionSheetToken === sheetToken) renderPrPreviewSheet(thread, number, index, updated);
+      } catch (error) {
+        sendingPost = false;
+        cancel.disabled = false;
+        syncBtn();
+        if (error?.status === 401) return signedOut();
+        note(error?.message || "Could not update preview.", "error");
+      }
+      return;
+    }
+    const postPayload = { previewId: server.previewId, confirm: true, body: server.body };
+    if (server.replace) postPayload.title = server.title;
+    if (server.comments?.length) postPayload.comments = server.comments.map((c) => ({ include: Boolean(c.include), body: c.body }));
+    try {
+      await apiAction(`/api/threads/${thread}/pr/post`, postPayload, 30000);
+      if (actionSheetOpen && actionSheetToken === sheetToken) closeActionSheet(true);
+      note("Sending to GitHub…", "good");
+      await poll();
+    } catch (error) {
+      sendingPost = false;
+      cancel.disabled = false;
+      syncBtn();
+      if (error?.status === 401) return signedOut();
+      note(error?.message || "Could not post to GitHub.", "error");
+    }
+  });
+  const syncBtn = () => {
+    submit.textContent = sendingPost ? (isDirty() ? "Updating…" : "Sending…") : verbLabel();
+    submit.disabled = sendingPost || !canPostNow();
+  };
+  syncBtn();
+  actions.append(cancel, submit);
+  nodes.push(actions);
+  sheetToken = openActionSheet(`${server.repo} #${server.number}`, nodes);
+}
 
 function fetched(at) {
   const base = apiBaseForMac(at.mac);
@@ -7083,6 +7632,8 @@ function fetched(at) {
     return apiAction(`/api/threads/${at.arg}/files${qs ? "?" + qs : ""}`, undefined, 15000);
   }
   if (at.name === "file") return apiAction(`/api/threads/${at.arg}/file?path=${encodeURIComponent(at.path || "")}`, undefined, 15000);
+  if (at.name === "pulls") return apiAction(`/api/threads/${at.arg}/pulls`, undefined, 30000);
+  if (at.name === "pr") return apiAction(`/api/threads/${at.arg}/pr/detail?number=${encodeURIComponent(String(at.number || ""))}${prLastActive ? "&cached=1" : ""}`, undefined, 30000);
   if (at.name === "add") return api("/api/folders", { path: at.arg });
   if (at.name === "history") return api("/api/history", { query: historyQuery, shelf: historyShelf });
   if (at.name === "usage") return api("/api/usage");
@@ -7169,13 +7720,19 @@ async function poll() {
       offline = true;
       paintSettings();
       note(settingsData ? OFFLINE : "Cannot reach your Mac. Retrying…");
-    } else if (at.name === "changes") {
+    } else if (at.name === "changes" || at.name === "pulls" || at.name === "pr") {
       note(error?.message || "Cannot reach your Mac. Retrying…", "error", () => poll());
     } else {
       note("Cannot reach your Mac. Retrying…", "error");
     }
   }
-  const pause = (at.name === "history" || at.name === "changes") && !failures ? 10000 : failures < 10 ? 2000 : 30000;
+  const pause = at.name === "pr" && prLastActive && !failures
+    ? 1500
+    : (at.name === "history" || at.name === "changes" || at.name === "pulls" || at.name === "pr") && !failures
+      ? 10000
+      : failures < 10
+        ? 2000
+        : 30000;
   if (mine === round) timer = setTimeout(poll, held ? 500 : pause);
 }
 
@@ -7244,6 +7801,10 @@ function signedOut(reason) {
   changesCheckLogs.clear();
   filesData = null;
   fileData = null;
+  pullsData = null;
+  prData = null;
+  prOpenLines.clear();
+  prLastActive = false;
   filesSearchEl = null;
   filesResultsEl = null;
   setTabbarVisible(false);
@@ -7262,6 +7823,8 @@ function parse(hash) {
   if (hash.get("run")) return { name: "run", arg: encodeURIComponent(hash.get("run")), mac: "" };
   if (hash.get("files")) return { name: "files", arg: encodeURIComponent(hash.get("files")), dir: hash.get("dir") || "", mac: "" };
   if (hash.get("file")) return { name: "file", arg: encodeURIComponent(hash.get("file")), path: hash.get("path") || "", mac: "" };
+  if (hash.get("pulls")) return { name: "pulls", arg: encodeURIComponent(hash.get("pulls")), mac: "" };
+  if (hash.get("pr")) return { name: "pr", arg: encodeURIComponent(hash.get("pr")), number: Number(hash.get("n")) || 0, mac: "" };
   if (hash.get("t")) return { name: "thread", arg: encodeURIComponent(hash.get("t")), mac };
   if (hash.get("new")) return { name: "new", arg: hash.get("new"), mac };
   if (hash.has("add")) return { name: "add", arg: hash.get("add"), mac: "" };
@@ -7319,7 +7882,21 @@ function route() {
   if (shown && view.name !== "thread") scrolled.set(view.name + view.arg, content.scrollTop);
   const prevView = view;
   view = parse(new URLSearchParams(location.hash.slice(1)));
-  current = (view.name === "thread" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "run") ? view.arg : "";
+  current = (view.name === "thread" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "pulls" || view.name === "pr" || view.name === "run") ? view.arg : "";
+  if (view.name === "pulls" && pullsThread !== current) {
+    pullsThread = current;
+    pullsData = null;
+  }
+  if (view.name === "pr" && (prThread !== current || prNumber !== (view.number || 0))) {
+    prThread = current;
+    prNumber = view.number || 0;
+    prData = null;
+    prQuestion = "";
+    prFinding = null;
+    prProviderChoice = null;
+    prOpenLines.clear();
+    prLastActive = false;
+  }
   if (view.name === "changes" && changesThread !== current) {
     changesThread = current;
     changesData = null;
@@ -7365,8 +7942,7 @@ function route() {
   headerEl.dataset.mode = tabView ? "tab" : chatView ? "chat" : "sub";
   headerEl.classList.remove("is-scrolled");
   content.classList.toggle("chat", chatView);
-  content.classList.toggle("sub", view.name === "add" || view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "run");
-  content.classList.remove("tabbed");
+  content.classList.toggle("sub", view.name === "add" || view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "pulls" || view.name === "pr" || view.name === "run");
   content.classList.toggle("barred", view.name === "changes" || view.name === "file" || view.name === "run");
   if (view.name !== "changes") syncChangesBar(null);
   if (view.name !== "file") syncFileBar(null);
@@ -7402,6 +7978,8 @@ function route() {
     thread: "",
     changes: "Changes",
     files: "Files",
+    pulls: "Pull requests",
+    pr: view.number ? `#${view.number}` : "Pull request",
     run: "Run",
     file: (view.path || "").split("/").pop() || "File",
     new: "New thread",
@@ -7720,7 +8298,7 @@ window.addEventListener("keydown", (event) => {
     else if (infoSheetOpen) closeInfoSheet(true);
     else if (pickerOpen) closePicker(true);
     else if (projectSheetOpen) closeProjectSheet(true);
-    else if (view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "run") byId("back").click();
+    else if (view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "pulls" || view.name === "pr" || view.name === "run") byId("back").click();
     else if (view.name === "settings" && searching) toggleSearch();
   }
 });
@@ -7761,7 +8339,8 @@ byId("back").addEventListener("click", () => {
   navDir = "back";
   if (history.state?.depth > 0) history.back();
   else if (view.name === "setting") replace("tab=settings", "back");
-  else if (view.name === "changes" || view.name === "run") replace("t=" + decodeURIComponent(current), "back");
+  else if (view.name === "changes" || view.name === "run" || view.name === "pulls") replace("t=" + decodeURIComponent(current), "back");
+  else if (view.name === "pr") replace(pullsHash(current), "back");
   else if (view.name === "file") {
     const slash = (view.path || "").lastIndexOf("/");
     replace(filesHash(current, slash > 0 ? view.path.slice(0, slash) : ""), "back");

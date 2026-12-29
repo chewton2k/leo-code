@@ -163,7 +163,7 @@ pub(crate) fn available(settings: &Settings, signed: [bool; 3], walled: bool) ->
         .collect()
 }
 
-fn provider(action: Action, own: Provider, selected: Option<Provider>, allowed: &[Provider]) -> Result<Provider, String> {
+pub(crate) fn provider(action: Action, own: Provider, selected: Option<Provider>, allowed: &[Provider]) -> Result<Provider, String> {
     let other = reviewer_for(own);
     let auto = if own == Provider::Agy || action == Action::Review && allowed.contains(&other) { other } else { own };
     let by = selected.filter(|p| allowed.contains(p)).unwrap_or(auto);
@@ -186,6 +186,10 @@ impl Core {
     }
 
     pub(crate) fn answer_pull(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, action: Action, question: String, signed: [bool; 3]) {
+        self.answer_pull_with(target, pull, action, question, signed, None);
+    }
+
+    pub(crate) fn answer_pull_with(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, action: Action, question: String, signed: [bool; 3], chosen: Option<Option<Provider>>) {
         let session = self.pull_session(&target.project, &pull.pr.url);
         let history = {
             let mut s = session.lock().unwrap();
@@ -216,7 +220,8 @@ impl Core {
                     let mut settings = st.settings.clone();
                     let walls = t.map(|t| st.walls(t, core.store.dir())).unwrap_or_default();
                     let own = t.map_or_else(|| settings.provider(), |t| t.provider);
-                    let by = provider(action, own, settings.pr_provider, &available(&settings, signed, !walls.is_empty()))?;
+                    let selected = chosen.unwrap_or(settings.pr_provider);
+                    let by = provider(action, own, selected, &available(&settings, signed, !walls.is_empty()))?;
                     if let Some(t) = t.filter(|t| t.provider == by) {
                         let prefs = settings.prefs_mut(by);
                         prefs.model.clone_from(&t.model);
@@ -378,9 +383,9 @@ fn comment_request(pr: &crate::git::Pr, current: &PullInfo, body: &str) -> Resul
 }
 
 impl Core {
-    pub(crate) fn post_pull(self: &Arc<Self>, target: Target, preview: Preview) {
+    pub(crate) fn post_pull(self: &Arc<Self>, target: Target, preview: Preview) -> bool {
         let session = self.pull_session(&target.project, &preview.pull.pr.url);
-        let Some(answer) = session.lock().unwrap().begin_post(preview.index) else { return };
+        let Some(answer) = session.lock().unwrap().begin_post(preview.index) else { return false };
         let core = self.clone();
         std::thread::spawn(move || {
             let pr = &preview.pull.pr;
@@ -401,6 +406,7 @@ impl Core {
             drop(s);
             (core.repaint)();
         });
+        true
     }
 
     pub(crate) fn post_pull_comment(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, body: String) {

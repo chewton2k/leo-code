@@ -454,6 +454,15 @@ fn override_binary(path: &str) -> Option<PathBuf> {
     Some(binary)
 }
 
+#[cfg(not(test))]
+pub(crate) fn check_signed_in([claude, codex, agy]: [String; 3]) -> [bool; 3] {
+    [
+        provider_info(Provider::Claude, claude).signed_in,
+        provider_info(Provider::Codex, codex).signed_in,
+        provider_info(Provider::Agy, agy).signed_in,
+    ]
+}
+
 fn check_provider_paths(slot: &ProviderChecks, ctx: &egui::Context, [claude, codex, agy]: [String; 3]) {
     let slot = slot.clone();
     let ctx = ctx.clone();
@@ -632,6 +641,7 @@ impl App {
     pub(super) fn signed_in(&mut self) -> [bool; 3] {
         if let Some(info) = self.providers.as_ref().and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|i| i.each_ref().map(|i| i.signed_in))) {
             self.signed_in = info;
+            self.core.set_signed_in(info);
         }
         self.signed_in
     }

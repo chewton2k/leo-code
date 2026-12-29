@@ -42,6 +42,8 @@ mod animals;
 mod sections;
 mod selection;
 mod settings;
+#[cfg(not(test))]
+pub(crate) use settings::check_signed_in;
 mod side_chat;
 mod sidebar;
 mod sky;
