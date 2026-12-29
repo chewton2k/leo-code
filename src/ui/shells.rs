@@ -256,7 +256,7 @@ impl App {
             self.shells.folders.entry(path.clone()).or_default().add(id);
         }
         let (groups, group, active) = self.shells.folders.get(&path).map(|f| (f.groups.clone(), f.group, f.active)).unwrap_or_default();
-        let (mut show, mut divide, mut add, mut trash, mut hide) = (None, None, false, false, false);
+        let (mut show, mut divide, mut add, mut trash) = (None, None, false, false);
         Frame::new().inner_margin(Margin::symmetric(12, 2)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -265,8 +265,7 @@ impl App {
                         self.hot.insert(hot, response.rect);
                         response.clicked()
                     };
-                    hide = tool(ui, icon::X, "Close (terminals keep running)", "term-hide");
-                    ui.separator();
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     if !groups.is_empty() {
                         trash = tool(ui, icon::TRASH, "Kill this terminal", "term-trash");
                         if tool(ui, icon::ROWS, "Split down", "term-split-down") {
@@ -327,9 +326,6 @@ impl App {
         }
         if trash {
             self.shells.kill(&path, active);
-        }
-        if hide {
-            self.close_surface(changes::RightTab::Terminal);
         }
     }
 }
