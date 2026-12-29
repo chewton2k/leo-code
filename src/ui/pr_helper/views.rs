@@ -277,7 +277,7 @@ pub(super) fn check_mark(state: CheckState) -> (&'static str, Color32) {
 }
 
 /// The branch's own thread, when the pull request shown is the one for that branch.
-fn matching(app: &App, pull: &PullInfo) -> Option<Thread> {
+pub(super) fn matching(app: &App, pull: &PullInfo) -> Option<Thread> {
     let branch_matches = app.branch_pr().is_some_and(|b| b.url.eq_ignore_ascii_case(&pull.pr.url));
     app.pull_thread().filter(|_| branch_matches)
 }

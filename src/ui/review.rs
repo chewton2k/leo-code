@@ -28,12 +28,39 @@ impl ReviewPage {
     }
 }
 
-enum Action {
-    Fix(Finding),
-    Ask(Finding),
-    Dismiss(Finding),
+pub(super) enum CardAction {
+    Fix(usize),
+    Ask(usize),
+    Dismiss(usize),
     Copy(String),
     JumpFile(String),
+}
+
+pub(super) type FindingStatus = Option<(&'static str, Color32, Option<String>)>;
+
+pub(super) struct CommentItem<'a> {
+    pub(super) id: usize,
+    pub(super) finding: &'a Finding,
+    pub(super) status: FindingStatus,
+    pub(super) fix_enabled: bool,
+    pub(super) fix_tip: &'a str,
+    pub(super) sent: bool,
+}
+
+pub(super) struct FileCardState {
+    pub(super) open: bool,
+    pub(super) notes_open: bool,
+}
+
+pub(super) struct SummaryView<'a> {
+    pub(super) by: Provider,
+    pub(super) state: Reviewed,
+    pub(super) running: bool,
+    pub(super) verdict: Option<(Color32, Color32, &'static str, &'static str)>,
+    pub(super) detail: &'a str,
+    pub(super) summary: &'a str,
+    pub(super) files: &'a [ReviewFile],
+    pub(super) comments: &'a [Finding],
 }
 
 pub(super) fn severity_style(severity: Severity) -> (&'static str, &'static str, Color32, Color32) {
@@ -50,7 +77,7 @@ pub(super) fn severity_count_chip(ui: &mut Ui, severity: Severity, count: usize)
     chip(ui, &text, fg, bg);
 }
 
-fn plural(n: usize) -> &'static str {
+pub(super) fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
@@ -103,7 +130,7 @@ fn matches_line(c: &Finding, nums: (usize, usize)) -> bool {
     target > 0 && c.line == target
 }
 
-fn file_open_default(file: &ReviewFile, comments: &[&Finding], first: bool, has_any_primary: bool) -> bool {
+pub(super) fn file_open_default(file: &ReviewFile, comments: &[&Finding], first: bool, has_any_primary: bool) -> bool {
     if comments.iter().any(|c| c.severity != Severity::Note) {
         return true;
     }
@@ -162,112 +189,141 @@ fn verdict_badge(ui: &mut Ui, bg: Color32, draw: impl FnOnce(&mut Ui)) {
     draw(&mut child);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn summary_card(
-    ui: &mut Ui,
-    by: Provider,
-    state: Reviewed,
-    running: bool,
-    detail: &str,
-    data: &ReviewData,
-    files: &[ReviewFile],
-    actions: &mut Vec<Action>,
-) {
-    let (bugs, risks, notes) = data.counts();
+pub(super) fn summary_card(ui: &mut Ui, view: &SummaryView<'_>, jump: &mut Option<String>) {
+    let mut counts = (0usize, 0usize, 0usize);
+    for c in view.comments {
+        match c.severity {
+            Severity::Bug => counts.0 += 1,
+            Severity::Risk => counts.1 += 1,
+            Severity::Note => counts.2 += 1,
+        }
+    }
+    let (bugs, risks, notes) = counts;
     let total_open = bugs + risks + notes;
-    let file_count = files.len();
-    let (_, added, removed) = data.totals();
-    let edge = if state == Reviewed::Failed {
+    let file_count = view.files.len();
+    let added: usize = view.files.iter().map(|f| f.added).sum();
+    let removed: usize = view.files.iter().map(|f| f.removed).sum();
+    let narrow_card = ui.available_width() < 460.0;
+    let edge = if view.state == Reviewed::Failed {
         Stroke::new(1.0, p().bad.gamma_multiply(0.32))
     } else {
         Stroke::new(1.0, p().line.gamma_multiply(0.7))
     };
+    let margin = if narrow_card { Margin::symmetric(14, 14) } else { Margin::symmetric(20, 18) };
 
     card(p().raised)
         .shadow(lift())
         .stroke(edge)
-        .inner_margin(Margin::symmetric(20, 18))
+        .inner_margin(margin)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 14.0;
+            ui.spacing_mut().item_spacing.y = 12.0;
+            let show_chips = matches!(view.state, Reviewed::Found(_)) && total_open > 0;
+            let draw_chips = |ui: &mut Ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                for (severity, count) in [(Severity::Bug, bugs), (Severity::Risk, risks), (Severity::Note, notes)] {
+                    if count > 0 {
+                        severity_count_chip(ui, severity, count);
+                    }
+                }
+            };
+            let draw_verdict = |ui: &mut Ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if let Some((bg, fg, mark, title)) = view.verdict {
+                    verdict_badge(ui, bg, |ui| {
+                        ui.label(ico(mark).size(15.0).color(fg));
+                    });
+                    ui.add(egui::Label::new(RichText::new(title).font(medium(15.5)).color(p().text)).wrap());
+                    return;
+                }
+                match view.state {
+                    Reviewed::Running if view.running => {
+                        verdict_badge(ui, p().agent.gamma_multiply(0.14), |ui| {
+                            let a = breathe(ui.ctx());
+                            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 4.5, p().agent.gamma_multiply(a));
+                        });
+                        ui.add(egui::Label::new(RichText::new("Reviewing changes…").font(medium(15.5)).color(p().text)).wrap());
+                    }
+                    Reviewed::Running => {
+                        verdict_badge(ui, p().tint, |ui| {
+                            ui.label(ico(icon::MINUS_CIRCLE).size(15.0).color(p().muted));
+                        });
+                        ui.add(egui::Label::new(RichText::new("Review stopped").font(medium(15.5)).color(p().text)).wrap());
+                    }
+                    Reviewed::Failed => {
+                        verdict_badge(ui, p().bad.gamma_multiply(0.14), |ui| {
+                            ui.label(ico(icon::WARNING_CIRCLE).size(15.0).color(p().bad));
+                        });
+                        ui.add(egui::Label::new(RichText::new("Couldn’t finish review").font(medium(15.5)).color(p().text)).wrap());
+                    }
+                    Reviewed::Found(0) => {
+                        verdict_badge(ui, p().good.gamma_multiply(0.14), |ui| {
+                            ui.label(ico(icon::CHECK_CIRCLE).size(15.0).color(p().good));
+                        });
+                        ui.add(egui::Label::new(RichText::new("No issues found").font(medium(15.5)).color(p().text)).wrap());
+                    }
+                    Reviewed::Found(_) => {
+                        let (bg, fg, mark, title) = if bugs > 0 {
+                            (p().bad.gamma_multiply(0.14), p().bad, icon::WARNING_CIRCLE, "Needs attention")
+                        } else if risks > 0 {
+                            (p().warn.gamma_multiply(0.14), p().warn, icon::WARNING, "Worth a look")
+                        } else {
+                            (p().good.gamma_multiply(0.14), p().good, icon::CHECK_CIRCLE, "Looks good")
+                        };
+                        verdict_badge(ui, bg, |ui| {
+                            ui.label(ico(mark).size(15.0).color(fg));
+                        });
+                        ui.add(egui::Label::new(RichText::new(title).font(medium(15.5)).color(p().text)).wrap());
+                    }
+                }
+            };
 
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    match state {
-                        Reviewed::Running if running => {
-                            verdict_badge(ui, p().agent.gamma_multiply(0.14), |ui| {
-                                let a = breathe(ui.ctx());
-                                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                                ui.painter().circle_filled(dot.center(), 4.5, p().agent.gamma_multiply(a));
-                            });
-                            ui.add(egui::Label::new(RichText::new("Reviewing changes…").font(medium(15.5)).color(p().text)).wrap());
-                        }
-                        Reviewed::Running => {
-                            verdict_badge(ui, p().tint, |ui| {
-                                ui.label(ico(icon::MINUS_CIRCLE).size(15.0).color(p().muted));
-                            });
-                            ui.add(egui::Label::new(RichText::new("Review stopped").font(medium(15.5)).color(p().text)).wrap());
-                        }
-                        Reviewed::Failed => {
-                            verdict_badge(ui, p().bad.gamma_multiply(0.14), |ui| {
-                                ui.label(ico(icon::WARNING_CIRCLE).size(15.0).color(p().bad));
-                            });
-                            ui.add(egui::Label::new(RichText::new("Couldn’t finish review").font(medium(15.5)).color(p().text)).wrap());
-                        }
-                        Reviewed::Found(0) => {
-                            verdict_badge(ui, p().good.gamma_multiply(0.14), |ui| {
-                                ui.label(ico(icon::CHECK_CIRCLE).size(15.0).color(p().good));
-                            });
-                            ui.add(egui::Label::new(RichText::new("No issues found").font(medium(15.5)).color(p().text)).wrap());
-                        }
-                        Reviewed::Found(_) => {
-                            let (bg, fg, mark, title) = if bugs > 0 {
-                                (p().bad.gamma_multiply(0.14), p().bad, icon::WARNING_CIRCLE, "Needs attention")
-                            } else if risks > 0 {
-                                (p().warn.gamma_multiply(0.14), p().warn, icon::WARNING, "Worth a look")
-                            } else {
-                                (p().good.gamma_multiply(0.14), p().good, icon::CHECK_CIRCLE, "Looks good")
-                            };
-                            verdict_badge(ui, bg, |ui| {
-                                ui.label(ico(mark).size(15.0).color(fg));
-                            });
-                            ui.add(egui::Label::new(RichText::new(title).font(medium(15.5)).color(p().text)).wrap());
-                        }
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if matches!(state, Reviewed::Found(_)) {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        for (severity, count) in [(Severity::Note, notes), (Severity::Risk, risks), (Severity::Bug, bugs)] {
-                            if count > 0 {
-                                severity_count_chip(ui, severity, count);
+                if ui.available_width() >= 420.0 {
+                    ui.horizontal(|ui| {
+                        draw_verdict(ui);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if show_chips {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for (severity, count) in [(Severity::Note, notes), (Severity::Risk, risks), (Severity::Bug, bugs)] {
+                                    if count > 0 {
+                                        severity_count_chip(ui, severity, count);
+                                    }
+                                }
                             }
-                        }
-                    }
+                        });
                     });
-                });
-                let mut sub = format!("{} · read only", by.short_label());
-                if matches!(state, Reviewed::Found(_)) && file_count > 0 {
+                } else {
+                    ui.horizontal(|ui| {
+                        draw_verdict(ui);
+                    });
+                    if show_chips {
+                        ui.horizontal_wrapped(draw_chips);
+                    }
+                }
+                let mut sub = format!("{} · read only", view.by.short_label());
+                if matches!(view.state, Reviewed::Found(_)) && file_count > 0 {
                     sub.push_str(&format!(" · {file_count} file{} · +{added} −{removed}", plural(file_count)));
                 }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.add(provider_logo(by, 13.0));
+                    ui.add(provider_logo(view.by, 13.0));
                     ui.add(egui::Label::new(RichText::new(sub).size(12.5).color(p().muted)).wrap());
                 });
             });
 
-            match state {
+            match view.state {
                 Reviewed::Failed => {
-                    if !detail.trim().is_empty() {
-                        ui.add(egui::Label::new(RichText::new(detail.trim()).size(13.0).color(p().muted)).selectable(true).wrap());
+                    if !view.detail.trim().is_empty() {
+                        ui.add(egui::Label::new(RichText::new(view.detail.trim()).size(13.0).color(p().muted)).selectable(true).wrap());
                     }
                 }
-                Reviewed::Running if running => {
+                Reviewed::Running if view.running => {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
-                        for file in files {
+                        for file in view.files {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 let a = breathe(ui.ctx());
@@ -280,9 +336,9 @@ fn summary_card(
                 }
                 Reviewed::Running => {}
                 Reviewed::Found(_) => {
-                    let body = if !data.summary.is_empty() {
-                        data.summary.as_str()
-                    } else if total_open == 0 && state != Reviewed::Found(0) {
+                    let body = if !view.summary.is_empty() {
+                        view.summary
+                    } else if total_open == 0 && view.state != Reviewed::Found(0) && view.verdict.is_none() {
                         "All flagged findings are dismissed."
                     } else {
                         ""
@@ -293,36 +349,90 @@ fn summary_card(
                 }
             }
 
-            if matches!(state, Reviewed::Found(_)) && !files.is_empty() {
+            if matches!(view.state, Reviewed::Found(_)) && !view.files.is_empty() {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let row_w = ui.available_width();
-                    let show_desc = row_w >= 460.0;
-                    for file in files {
-                        let file_comments: Vec<&Finding> = data.comments.iter().filter(|c| c.path == file.path).collect();
+                    let show_desc_inline = row_w >= 460.0;
+                    let show_dots = row_w >= 230.0;
+                    for file in view.files {
+                        let file_comments: Vec<&Finding> = view.comments.iter().filter(|c| c.path == file.path).collect();
                         let has_card = !file.lines.is_empty() || !file_comments.is_empty();
+                        if !show_desc_inline && !file.summary.is_empty() {
+                            let row_id = ui.id().with(("review-sum-row", &file.path));
+                            let hovered = ui
+                                .data(|d| d.get_temp::<egui::Rect>(row_id))
+                                .is_some_and(|r| ui.rect_contains_pointer(r));
+                            let drawn = Frame::new()
+                                .fill(if has_card && hovered { p().wash } else { Color32::TRANSPARENT })
+                                .corner_radius(8)
+                                .inner_margin(Margin::symmetric(6, 5))
+                                .show(ui, |ui| {
+                                    ui.set_width((row_w - 12.0).max(40.0));
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.horizontal(|ui| {
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            if show_dots {
+                                                let dots_w = if file_comments.is_empty() { 14.0 } else { (file_comments.len().min(4) as f32) * 9.0 };
+                                                let (dots_r, _) = ui.allocate_exact_size(vec2(dots_w, 16.0), Sense::hover());
+                                                if file_comments.is_empty() {
+                                                    let g = ui.painter().layout_no_wrap(icon::CHECK.into(), icon_font(12.5), p().good);
+                                                    let at = pos2(dots_r.right() - g.size().x, dots_r.center().y - g.mesh_bounds.center().y);
+                                                    ui.painter().galley(at, g, p().good);
+                                                } else {
+                                                    let mut x = dots_r.right() - 4.0;
+                                                    for c in file_comments.iter().rev().take(4) {
+                                                        let (_, _, col, _) = severity_style(c.severity);
+                                                        ui.painter().circle_filled(pos2(x, dots_r.center().y), 3.5, col);
+                                                        x -= 9.0;
+                                                    }
+                                                }
+                                            }
+                                            if file.added > 0 || file.removed > 0 {
+                                                ui.label(line_counts(file.added, file.removed));
+                                            }
+                                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                                ui.add(egui::Label::new(RichText::new(&file.path).font(code_mono(12.0)).color(p().text)).truncate().selectable(false));
+                                            });
+                                        });
+                                    });
+                                    ui.add(egui::Label::new(RichText::new(&file.summary).size(12.0).color(p().muted)).wrap().selectable(false));
+                                });
+                            ui.data_mut(|d| d.insert_temp(row_id, drawn.response.rect));
+                            if has_card {
+                                let resp = ui.interact(drawn.response.rect, row_id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &file.path));
+                                if resp.clicked() {
+                                    *jump = Some(file.path.clone());
+                                }
+                            }
+                            continue;
+                        }
                         let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 30.0), if has_card { Sense::click() } else { Sense::hover() });
                         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &file.path));
                         let bg = row_fill(ui, &resp, false);
                         if bg != Color32::TRANSPARENT {
-                            ui.painter().rect_filled(rect.expand2(vec2(8.0, 0.0)), 8, bg);
+                            ui.painter().rect_filled(rect.expand2(vec2(6.0, 0.0)), 8, bg);
                         }
                         let inner = rect;
                         let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
                         rui.spacing_mut().item_spacing.x = 12.0;
                         rui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
-                            let (dots_r, _) = ui.allocate_exact_size(vec2(34.0, 16.0), Sense::hover());
-                            if file_comments.is_empty() {
-                                let g = ui.painter().layout_no_wrap(icon::CHECK.into(), icon_font(12.5), p().good);
-                                let at = pos2(dots_r.right() - g.size().x, dots_r.center().y - g.mesh_bounds.center().y);
-                                ui.painter().galley(at, g, p().good);
-                            } else {
-                                let mut x = dots_r.right() - 4.0;
-                                for c in file_comments.iter().rev().take(4) {
-                                    let (_, _, col, _) = severity_style(c.severity);
-                                    ui.painter().circle_filled(pos2(x, dots_r.center().y), 3.5, col);
-                                    x -= 9.0;
+                            if show_dots {
+                                let (dots_r, _) = ui.allocate_exact_size(vec2(34.0, 16.0), Sense::hover());
+                                if file_comments.is_empty() {
+                                    let g = ui.painter().layout_no_wrap(icon::CHECK.into(), icon_font(12.5), p().good);
+                                    let at = pos2(dots_r.right() - g.size().x, dots_r.center().y - g.mesh_bounds.center().y);
+                                    ui.painter().galley(at, g, p().good);
+                                } else {
+                                    let mut x = dots_r.right() - 4.0;
+                                    for c in file_comments.iter().rev().take(4) {
+                                        let (_, _, col, _) = severity_style(c.severity);
+                                        ui.painter().circle_filled(pos2(x, dots_r.center().y), 3.5, col);
+                                        x -= 9.0;
+                                    }
                                 }
                             }
                             if file.added > 0 || file.removed > 0 {
@@ -330,18 +440,18 @@ fn summary_card(
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 12.0;
-                                let path_w = if show_desc { (inner.width() * 0.34).clamp(110.0, 220.0) } else { ui.available_width() };
+                                let path_w = if show_desc_inline { (inner.width() * 0.34).clamp(110.0, 220.0) } else { ui.available_width() };
                                 ui.allocate_ui_with_layout(vec2(path_w, inner.height()), Layout::left_to_right(Align::Center), |ui| {
                                     ui.set_max_width(path_w);
                                     ui.add(egui::Label::new(RichText::new(&file.path).font(code_mono(12.0)).color(p().text)).truncate().selectable(false));
                                 });
-                                if show_desc && !file.summary.is_empty() {
+                                if show_desc_inline && !file.summary.is_empty() {
                                     ui.add(egui::Label::new(RichText::new(&file.summary).size(12.5).color(p().muted)).truncate().selectable(false));
                                 }
                             });
                         });
                         if has_card && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            actions.push(Action::JumpFile(file.path.clone()));
+                            *jump = Some(file.path.clone());
                         }
                     }
                 });
@@ -349,7 +459,7 @@ fn summary_card(
         });
 }
 
-fn suggestion_box(ui: &mut Ui, id: egui::Id, before: &str, after: &str, actions: &mut Vec<Action>) {
+fn suggestion_box(ui: &mut Ui, id: egui::Id, before: &str, after: &str, actions: &mut Vec<CardAction>) {
     Frame::new()
         .fill(p().code_bg)
         .stroke(Stroke::new(1.0, p().line))
@@ -363,7 +473,7 @@ fn suggestion_box(ui: &mut Ui, id: egui::Id, before: &str, after: &str, actions:
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let copy = action_pill(ui, icon::COPY, "Copy", p().muted, Color32::TRANSPARENT, Color32::TRANSPARENT);
                         if copy.on_hover_text("Copy suggested change").clicked() {
-                            actions.push(Action::Copy(after.to_string()));
+                            actions.push(CardAction::Copy(after.to_string()));
                         }
                     });
                 });
@@ -396,6 +506,7 @@ fn suggestion_box(ui: &mut Ui, id: egui::Id, before: &str, after: &str, actions:
                     });
                 }
             });
+            ui.add_space(5.0);
         });
 }
 
@@ -403,13 +514,12 @@ fn finding_card(
     ui: &mut Ui,
     id: egui::Id,
     by: Provider,
-    finding: &Finding,
-    idle: bool,
-    sent: bool,
-    actions: &mut Vec<Action>,
+    item: &CommentItem<'_>,
+    actions: &mut Vec<CardAction>,
 ) {
+    let finding = item.finding;
     let (sev_label, _, sev_fg, sev_bg) = severity_style(finding.severity);
-    let stripe_color = if sent { p().good } else { sev_fg };
+    let stripe_color = if item.sent { p().good } else { sev_fg };
     let width = ui.available_width();
     let frame = Frame::new()
         .fill(p().raised)
@@ -417,26 +527,50 @@ fn finding_card(
         .corner_radius(12)
         .inner_margin(Margin { left: 17, right: 15, top: 13, bottom: 13 });
     let drawn = frame.show(ui, |ui| {
-        ui.set_width((width - 34.0).max(120.0));
+        ui.set_width((width - 34.0).max(40.0));
         ui.spacing_mut().item_spacing.y = 9.0;
 
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(format!("L{}", finding.line)).font(mono(11.5)).color(p().faint));
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.add(provider_logo(by, 14.0));
-                    if sent {
-                        chip(ui, "Sent to agent", p().good, p().good.gamma_multiply(0.14));
-                    } else {
-                        chip(ui, sev_label, sev_fg, sev_bg);
-                    }
-                    if !finding.title.is_empty() {
-                        ui.add(egui::Label::new(RichText::new(&finding.title).font(medium(13.0)).color(p().text)).truncate());
-                    }
+        let draw_badges = |ui: &mut Ui| {
+            ui.add(provider_logo(by, 14.0));
+            if item.sent {
+                chip(ui, "Sent to agent", p().good, p().good.gamma_multiply(0.14));
+            } else {
+                chip(ui, sev_label, sev_fg, sev_bg);
+            }
+            if let Some((status_label, status_color, ref tip)) = item.status {
+                let r = ui.scope(|ui| chip(ui, status_label, status_color, status_color.gamma_multiply(0.12))).response;
+                if let Some(tip) = tip {
+                    r.on_hover_text(tip);
+                }
+            }
+        };
+
+        if ui.available_width() >= 360.0 {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("L{}", finding.line)).font(mono(11.5)).color(p().faint));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        draw_badges(ui);
+                        if !finding.title.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(&finding.title).font(medium(13.0)).color(p().text)).truncate());
+                        }
+                    });
                 });
             });
-        });
+        } else {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    draw_badges(ui);
+                    ui.label(RichText::new(format!("L{}", finding.line)).font(mono(11.5)).color(p().faint));
+                });
+                if !finding.title.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&finding.title).font(medium(13.0)).color(p().text)).wrap());
+                }
+            });
+        }
 
         ui.add(egui::Label::new(RichText::new(&finding.note).size(13.0).color(p().muted)).selectable(true).wrap());
 
@@ -446,26 +580,26 @@ fn finding_card(
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            if sent {
+            if item.sent {
                 let _ = action_pill(ui, icon::CHECK, "Fixing", p().good, p().good.gamma_multiply(0.14), p().good);
             } else {
                 let fix = ui
-                    .add_enabled_ui(idle, |ui| {
+                    .add_enabled_ui(item.fix_enabled, |ui| {
                         action_pill(ui, icon::LIGHTNING, "Fix", p().agent, p().agent.gamma_multiply(0.14), p().agent)
                     })
                     .inner
-                    .on_disabled_hover_text("Wait for the agent to finish");
+                    .on_disabled_hover_text(item.fix_tip);
                 if fix.clicked() {
-                    actions.push(Action::Fix(finding.clone()));
+                    actions.push(CardAction::Fix(item.id));
                 }
             }
             let ask = action_pill(ui, icon::CHAT_CIRCLE, "Ask", p().muted, Color32::TRANSPARENT, Color32::TRANSPARENT);
             if ask.clicked() {
-                actions.push(Action::Ask(finding.clone()));
+                actions.push(CardAction::Ask(item.id));
             }
             let dismiss = action_pill(ui, icon::X, "Dismiss", p().muted, Color32::TRANSPARENT, Color32::TRANSPARENT);
             if dismiss.clicked() {
-                actions.push(Action::Dismiss(finding.clone()));
+                actions.push(CardAction::Dismiss(item.id));
             }
         });
     });
@@ -474,23 +608,19 @@ fn finding_card(
     ui.painter().rect_filled(bar, 2.0, stripe_color);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn file_diff_card(
+pub(super) fn file_diff_card(
     ui: &mut Ui,
     id: egui::Id,
     by: Provider,
     file: &ReviewFile,
-    comments: &[&Finding],
-    open: bool,
-    notes_open: bool,
-    idle: bool,
-    sent: &HashSet<FindingKey>,
-    actions: &mut Vec<Action>,
-) -> (bool, bool) {
-    let mut next_open = open;
-    let mut next_notes = notes_open;
-    let primary: Vec<&Finding> = comments.iter().copied().filter(|c| c.severity != Severity::Note).collect();
-    let notes: Vec<&Finding> = comments.iter().copied().filter(|c| c.severity == Severity::Note).collect();
+    comments: &[CommentItem<'_>],
+    state: &mut FileCardState,
+    actions: &mut Vec<CardAction>,
+) {
+    let open = state.open;
+    let notes_open = state.notes_open;
+    let primary: Vec<&CommentItem<'_>> = comments.iter().filter(|c| c.finding.severity != Severity::Note).collect();
+    let notes: Vec<&CommentItem<'_>> = comments.iter().filter(|c| c.finding.severity == Severity::Note).collect();
     let openness = disclosure_openness(ui.ctx(), id, open);
 
     let card_frame = Frame::new()
@@ -525,7 +655,7 @@ fn file_diff_card(
             });
         });
         if head_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            next_open = !open;
+            state.open = !open;
         }
 
         disclosure_body(ui, id, open, |ui| {
@@ -562,12 +692,14 @@ fn file_diff_card(
                             let line_hits: Vec<usize> = primary
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, c)| matches_line(c, nums))
+                                .filter(|(_, c)| matches_line(c.finding, nums))
                                 .map(|(i, _)| i)
                                 .collect();
-                            let stripe = line_hits.iter().find_map(|&i| {
-                                (!sent.contains(&finding_key(primary[i]))).then(|| severity_style(primary[i].severity).2)
-                            });
+                            let stripe = line_hits
+                                .iter()
+                                .filter(|&&i| !primary[i].sent)
+                                .map(|&i| severity_style(primary[i].finding.severity).2)
+                                .next();
                             let row_rect = Frame::new()
                                 .fill(bg)
                                 .inner_margin(Margin { left: (gutter * 2.0 + 18.0).clamp(0.0, 127.0) as i8, right: 14, top: 2, bottom: 2 })
@@ -589,11 +721,10 @@ fn file_diff_card(
                             for hit in line_hits {
                                 matched[hit] = true;
                                 let c = primary[hit];
-                                let is_sent = sent.contains(&finding_key(c));
                                 ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().min.y, Stroke::new(1.0, p().line));
                                 Frame::new().fill(p().page).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    finding_card(ui, id.with(("f", idx, hit)), by, c, idle, is_sent, actions);
+                                    finding_card(ui, id.with(("f", idx, hit)), by, c, actions);
                                 });
                                 ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().min.y, Stroke::new(1.0, p().line));
                             }
@@ -601,7 +732,7 @@ fn file_diff_card(
                     }
                 }
 
-                let unmatched: Vec<(usize, &Finding)> = primary
+                let unmatched: Vec<(usize, &CommentItem<'_>)> = primary
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| !matched[*i])
@@ -612,8 +743,7 @@ fn file_diff_card(
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 10.0;
                         for (i, c) in unmatched {
-                            let is_sent = sent.contains(&finding_key(c));
-                            finding_card(ui, id.with(("u", i)), by, c, idle, is_sent, actions);
+                            finding_card(ui, id.with(("u", i)), by, c, actions);
                         }
                     });
                 }
@@ -641,15 +771,14 @@ fn file_diff_card(
                         });
                     });
                     if nresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        next_notes = !notes_open;
+                        state.notes_open = !notes_open;
                     }
                     disclosure_body(ui, note_id, notes_open, |ui| {
                         Frame::new().fill(p().page).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 10.0;
                             for (i, c) in notes.iter().enumerate() {
-                                let is_sent = sent.contains(&finding_key(c));
-                                finding_card(ui, note_id.with(i), by, c, idle, is_sent, actions);
+                                finding_card(ui, note_id.with(i), by, c, actions);
                             }
                         });
                     });
@@ -657,8 +786,6 @@ fn file_diff_card(
             });
         });
     });
-
-    (next_open, next_notes)
 }
 
 impl App {
@@ -720,6 +847,7 @@ impl App {
         }
 
         let mut actions = Vec::new();
+        let mut jump = None;
         let has_any_primary = data.comments.iter().any(|c| c.severity != Severity::Note);
         let scroll_to = self.review_page.as_mut().and_then(|r| r.scroll_to.take());
 
@@ -739,15 +867,34 @@ impl App {
                         ui.set_width(col_w);
                         ui.spacing_mut().item_spacing.y = 16.0;
 
-                        summary_card(ui, by, state, running, &detail, &data, &files, &mut actions);
+                        summary_card(
+                            ui,
+                            &SummaryView {
+                                by,
+                                state,
+                                running,
+                                verdict: None,
+                                detail: &detail,
+                                summary: &data.summary,
+                                files: &files,
+                                comments: &data.comments,
+                            },
+                            &mut jump,
+                        );
 
                         if state != Reviewed::Failed && !files.is_empty() {
                             for (idx, file) in files.iter().enumerate() {
-                                let file_comments: Vec<&Finding> = data.comments.iter().filter(|c| c.path == file.path).collect();
-                                if file.lines.is_empty() && file_comments.is_empty() {
+                                let indexed: Vec<(usize, &Finding)> = data
+                                    .comments
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, c)| c.path == file.path)
+                                    .collect();
+                                if file.lines.is_empty() && indexed.is_empty() {
                                     continue;
                                 }
-                                let default_open = file_open_default(file, &file_comments, idx == 0, has_any_primary);
+                                let file_findings: Vec<&Finding> = indexed.iter().map(|(_, c)| *c).collect();
+                                let default_open = file_open_default(file, &file_findings, idx == 0, has_any_primary);
                                 let (open, notes_open, sent_snapshot) = {
                                     let Some(page) = self.review_page.as_ref() else { break };
                                     (
@@ -756,28 +903,29 @@ impl App {
                                         page.sent.clone(),
                                     )
                                 };
+                                let items: Vec<CommentItem<'_>> = indexed
+                                    .iter()
+                                    .map(|&(cid, finding)| CommentItem {
+                                        id: cid,
+                                        finding,
+                                        status: None,
+                                        fix_enabled: idle,
+                                        fix_tip: "Wait for the agent to finish",
+                                        sent: sent_snapshot.contains(&finding_key(finding)),
+                                    })
+                                    .collect();
                                 let card_id = ui.make_persistent_id(("review-file", &item_id, &file.path));
                                 if scroll_to.as_deref() == Some(file.path.as_str()) {
                                     ui.scroll_to_rect(egui::Rect::from_min_size(ui.cursor().min, vec2(0.0, 0.0)), Some(Align::TOP));
                                 }
-                                let (next_open, next_notes) = file_diff_card(
-                                    ui,
-                                    card_id,
-                                    by,
-                                    file,
-                                    &file_comments,
-                                    open,
-                                    notes_open,
-                                    idle,
-                                    &sent_snapshot,
-                                    &mut actions,
-                                );
+                                let mut card_state = FileCardState { open, notes_open };
+                                file_diff_card(ui, card_id, by, file, &items, &mut card_state, &mut actions);
                                 if let Some(page) = self.review_page.as_mut() {
-                                    if next_open != open {
-                                        page.open_files.insert(file.path.clone(), next_open);
+                                    if card_state.open != open {
+                                        page.open_files.insert(file.path.clone(), card_state.open);
                                     }
-                                    if next_notes != notes_open {
-                                        page.open_notes.insert(file.path.clone(), next_notes);
+                                    if card_state.notes_open != notes_open {
+                                        page.open_notes.insert(file.path.clone(), card_state.notes_open);
                                     }
                                 }
                             }
@@ -787,30 +935,40 @@ impl App {
                 ui.add_space(28.0);
             });
 
+        if let Some(path) = jump {
+            actions.push(CardAction::JumpFile(path));
+        }
+
         for action in actions {
             match action {
-                Action::Fix(finding) => {
-                    if idle {
-                        let key = finding_key(&finding);
+                CardAction::Fix(idx) => {
+                    if idle
+                        && let Some(finding) = data.comments.get(idx)
+                    {
+                        let key = finding_key(finding);
                         if let Some(page) = self.review_page.as_mut() {
                             page.sent.insert(key);
                         }
-                        self.core.send(&thread_id, &fix_message(&finding));
+                        self.core.send(&thread_id, &fix_message(finding));
                         self.toast_as(Tone::Good, format!("Sent fix to {}", thread_provider.short_label()));
                     }
                 }
-                Action::Ask(finding) => {
-                    self.review_page = None;
-                    self.quote(ui.ctx(), &ask_quote(&finding));
+                CardAction::Ask(idx) => {
+                    if let Some(finding) = data.comments.get(idx) {
+                        self.review_page = None;
+                        self.quote(ui.ctx(), &ask_quote(finding));
+                    }
                 }
-                Action::Dismiss(finding) => {
-                    self.core.drop_findings(&thread_id, &item_id, Some((&finding.path, finding.line, &finding.note)));
+                CardAction::Dismiss(idx) => {
+                    if let Some(finding) = data.comments.get(idx) {
+                        self.core.drop_findings(&thread_id, &item_id, Some((&finding.path, finding.line, &finding.note)));
+                    }
                 }
-                Action::Copy(text) => {
+                CardAction::Copy(text) => {
                     ui.ctx().copy_text(text);
                     self.toast_as(Tone::Good, "Copied suggestion");
                 }
-                Action::JumpFile(path) => {
+                CardAction::JumpFile(path) => {
                     if let Some(page) = self.review_page.as_mut() {
                         page.open_files.insert(path.clone(), true);
                         page.scroll_to = Some(path);
