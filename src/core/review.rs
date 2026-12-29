@@ -68,6 +68,11 @@ impl Core {
         reply(by, &out, &err)
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_reviewing(&self, item: &str) {
+        self.reviews.lock().unwrap().insert(item.into());
+    }
+
     pub fn reviewing(&self, item: &str) -> bool {
         self.reviews.lock().unwrap().contains(item)
     }

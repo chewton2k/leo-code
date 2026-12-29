@@ -1750,7 +1750,21 @@ fn set_cached_totals(remote: &Remote, cwd: &str, found: Option<(usize, usize)>) 
     map.insert(cwd.to_string(), (Instant::now(), false, found));
 }
 
-fn opened(core: &Arc<Core>, remote: &Remote, state: &State, t: &Thread) -> Value {
+fn plan_offer_json(state: &State, signed: [bool; 3], t: &Thread) -> Value {
+    let Some(steps) = crate::core::opinion::plan_offer(t) else { return Value::Null };
+    let reviewers = crate::core::pr_helper::available(&state.settings, signed, false);
+    let other = crate::core::reviewer_for(t.provider);
+    let Some(by) = reviewers.iter().copied().find(|p| *p == other).or_else(|| reviewers.first().copied()) else {
+        return Value::Null;
+    };
+    json!({
+        "steps": steps,
+        "by": by.name(),
+        "reviewers": reviewers.iter().map(|p| p.name()).collect::<Vec<_>>(),
+    })
+}
+
+fn opened(core: &Arc<Core>, remote: &Remote, state: &State, signed: [bool; 3], t: &Thread) -> Value {
     let workers = state.descendants(&t.id).iter().filter(|w| state.thread(w).is_some_and(Thread::busy)).count();
     let cwd = crate::state::thread_dir(state, t);
     let home = std::env::var("HOME").unwrap_or_default();
@@ -1776,6 +1790,7 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, t: &Thread) -> Value
     out["contextWindow"] = json!(t.effective_context_window());
     out["scriptRunning"] = json!(core.script_run(&t.id).is_some_and(|r| r.running()));
     out["changes"] = totals.map_or(Value::Null, |(added, removed)| json!({"added": added, "removed": removed}));
+    out["planOffer"] = plan_offer_json(state, signed, t);
     let open = shown(state, t);
     out["crew"] = state.crew(&t.id).filter(|c| if open { shown(state, c) } else { readable(state, &c.id).is_some() }).map(|c| summary(state, c)).collect();
     out
@@ -1862,8 +1877,18 @@ fn item(provider: Provider, i: &Item) -> Value {
         _ => (None, None),
     };
     let questions = if open { i.questions() } else { None };
+    let opinion = matches!(i.kind, Kind::Opinion { .. }).then(|| {
+        let o = i.opinion();
+        json!({
+            "steps": o.steps,
+            "concerns": o.concerns,
+            "error": o.error,
+            "running": false,
+            "act": false,
+        })
+    });
     let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
-    let detail = if questions.is_some() { String::new() } else { detail };
+    let detail = if questions.is_some() || opinion.is_some() { String::new() } else { detail };
     json!({
         "id": i.id,
         "kind": i.role(),
@@ -1877,6 +1902,7 @@ fn item(provider: Provider, i: &Item) -> Value {
         "thread": child,
         "reviewBy": review_by,
         "reviewState": review_state,
+        "opinion": opinion,
         "check": match i.kind {
             Kind::Check { state, ms, .. } => json!({"state": state, "ms": ms}),
             _ => Value::Null,
@@ -2029,13 +2055,14 @@ fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(
 }
 
 fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) -> Option<Value> {
+    let signed = core.signed_in();
     let revision = |t: &Thread| format!("{}-{}", remote.run, t.rev);
     {
         let state = core.lock();
         let t = readable(&state, id)?;
         if since == Some(revision(t).as_str()) {
             return Some(json!({
-                "thread": opened(core, remote, &state, t),
+                "thread": opened(core, remote, &state, signed, t),
                 "rev": since,
                 "items": null,
                 "background": phone_sky(&state.settings.background),
@@ -2043,16 +2070,22 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) 
         }
     }
     core.ensure_loaded(id);
-    let (thread, background, rev, rendered, ran) = {
+    let (thread, background, rev, mut rendered, ran, opinions) = {
         let state = core.lock();
         let t = readable(&state, id)?;
         let provider = t.provider;
+        let mut opinions = Vec::new();
         let rendered: Vec<Value> = recent(&t.items)
             .into_iter()
-            .map(|i| {
+            .enumerate()
+            .map(|(at, i)| {
                 let mut val = item(provider, &i);
                 if matches!(i.kind, Kind::Check { state: Checked::Running, .. }) && !core.checking(&i.id) {
                     val["check"]["state"] = json!(Checked::Stopped);
+                }
+                if matches!(i.kind, Kind::Opinion { .. }) {
+                    val["opinion"]["act"] = json!(crate::core::opinion::plan_card(t, &i.id));
+                    opinions.push((at, i.id.clone()));
                 }
                 let refs = media_refs(&state, t, &i);
                 if !refs.is_empty() {
@@ -2062,13 +2095,17 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) 
             })
             .collect();
         (
-            opened(core, remote, &state, t),
+            opened(core, remote, &state, signed, t),
             phone_sky(&state.settings.background),
             revision(t),
             rendered,
             crate::core::checks::shown_ran_checks(t).into_iter().map(|r| json!({"command": r.command, "output": truncate(r.output, DETAIL_CAP), "failed": r.failed, "stale": r.stale})).collect::<Vec<_>>(),
+            opinions,
         )
     };
+    for (at, item_id) in opinions {
+        rendered[at]["opinion"]["running"] = json!(core.reviewing(&item_id));
+    }
     Some(json!({
         "thread": thread,
         "rev": rev,
@@ -3954,6 +3991,88 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             clear_keep_modes(core, vec![modes.ok_or(403u16)?]);
             core.set_archived(id, true);
             "archive"
+        }
+        ["plan"] => {
+            if walled {
+                return Err(403);
+            }
+            core.ensure_loaded(id);
+            match body["action"].as_str() {
+                Some("build") => {
+                    if !provider_on {
+                        return Err(409);
+                    }
+                    let (offer, card) = {
+                        let state = core.lock();
+                        let t = visible(&state, id).ok_or(404u16)?;
+                        let offer = crate::core::opinion::plan_offer(t).is_some();
+                        let card = t.items.iter().find(|i| matches!(i.kind, Kind::Opinion { .. }) && crate::core::opinion::plan_card(t, &i.id)).map(|i| i.id.clone());
+                        (offer, card)
+                    };
+                    if !offer && card.is_none() {
+                        return Err(409);
+                    }
+                    if card.as_deref().is_some_and(|item| core.reviewing(item)) {
+                        return Err(409);
+                    }
+                    core.send(id, crate::core::opinion::BUILD);
+                }
+                Some("ask") => {
+                    let by: Provider = serde_json::from_value(body["by"].clone()).map_err(|_| 400u16)?;
+                    if !by.can_review() {
+                        return Err(400);
+                    }
+                    let signed = core.signed_in();
+                    let (offer, card) = {
+                        let state = core.lock();
+                        let t = visible(&state, id).ok_or(404u16)?;
+                        let allowed = crate::core::pr_helper::available(&state.settings, signed, false);
+                        if !allowed.contains(&by) {
+                            return Err(409);
+                        }
+                        let offer = crate::core::opinion::plan_offer(t).is_some();
+                        let card = t.items.iter().find(|i| matches!(i.kind, Kind::Opinion { .. }) && crate::core::opinion::plan_card(t, &i.id)).map(|i| i.id.clone());
+                        (offer, card)
+                    };
+                    if !offer && card.is_none() {
+                        return Err(409);
+                    }
+                    if card.as_deref().is_some_and(|item| core.reviewing(item)) {
+                        return Err(409);
+                    }
+                    core.ask_opinion(id, by);
+                }
+                Some("revise") => {
+                    if !provider_on {
+                        return Err(409);
+                    }
+                    let item = body["item"].as_str().ok_or(400u16)?;
+                    let message = {
+                        let state = core.lock();
+                        let t = visible(&state, id).ok_or(404u16)?;
+                        if !crate::core::opinion::plan_card(t, item) {
+                            return Err(409);
+                        }
+                        t.items.iter().find(|i| i.id == item && matches!(i.kind, Kind::Opinion { state: Reviewed::Found(1..), .. })).map(|i| i.opinion().revise_request())
+                    };
+                    core.send(id, &message.ok_or(409u16)?);
+                }
+                Some("cancel") => {
+                    let item = body["item"].as_str().ok_or(400u16)?;
+                    let present = {
+                        let state = core.lock();
+                        let t = visible(&state, id).ok_or(404u16)?;
+                        crate::core::opinion::plan_card(t, item)
+                            && t.items.iter().any(|i| i.id == item && matches!(i.kind, Kind::Opinion { .. }))
+                    };
+                    if !present || !core.reviewing(item) {
+                        return Err(409);
+                    }
+                    core.cancel_opinion(id, item);
+                }
+                _ => return Err(400),
+            }
+            "plan"
         }
         ["check", item] => {
             if walled {
@@ -6729,6 +6848,94 @@ mod tests {
     }
 
     #[test]
+    fn plan_route_serves_offer_and_opinion_and_handles_actions_and_refusals() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = Running::new();
+        let fake = r._dir.0.join("fake-codex");
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        r.core.update(|st| st.settings.codex.path = fake.to_string_lossy().into_owned());
+        r.core.set_signed_in([true, true, false]);
+        let remote = r.core.remote.get().unwrap();
+        let look = remote.add_device(&r.core, Level::Look).0;
+
+        let (code, body) = r.request("POST", &format!("/api/threads/{}/plan", r.id), &look, r#"{"action":"build"}"#);
+        assert_eq!(code, 403, "{body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["needs"], json!("send"));
+        assert_eq!(r.post("plan", json!({"action": "bogus"})), 400);
+        assert_eq!(r.post("plan", json!({"action": "build"})), 409);
+        assert_eq!(r.post("plan", json!({"action": "revise", "item": "missing"})), 409);
+        assert_eq!(r.post("plan", json!({"action": "cancel", "item": "missing"})), 409);
+        assert!(r.read()["thread"]["planOffer"].is_null());
+
+        let plan_reply = "Plan:\n1. First step\n2. Second step";
+        r.core.edit(&r.id, |t| {
+            t.items = vec![Item::new(Kind::User, "Plan this change"), Item::new(Kind::Assistant, plan_reply)];
+        });
+        let offer = r.read()["thread"]["planOffer"].clone();
+        assert_eq!(offer, json!({"steps": ["First step", "Second step"], "by": "claude", "reviewers": ["claude", "codex"]}));
+        assert_eq!(r.post("plan", json!({"action": "ask", "by": "agy"})), 400);
+        r.core.update(|st| st.settings.claude.enabled = false);
+        assert_eq!(r.post("plan", json!({"action": "ask", "by": "claude"})), 409);
+        assert_eq!(r.read()["thread"]["planOffer"]["by"], json!("codex"));
+        r.core.update(|st| st.settings.claude.enabled = true);
+        r.core.edit(&r.id, |t| t.walled = true);
+        assert_eq!(r.post("plan", json!({"action": "build"})), 403);
+        r.core.edit(&r.id, |t| t.walled = false);
+
+        let mut running_item = Item::new(Kind::Opinion { by: Provider::Codex, state: Reviewed::Running }, "Plan check");
+        running_item.detail = json!({"steps": ["First step", "Second step"], "concerns": [], "error": ""}).to_string();
+        let running_id = running_item.id.clone();
+        r.core.edit(&r.id, |t| t.items.push(running_item));
+        r.core.mark_reviewing(&running_id);
+        let items = r.read()["items"].clone();
+        let shown_running = items.as_array().unwrap().iter().find(|i| i["id"] == running_id).unwrap();
+        assert_eq!(shown_running["detail"], json!(""));
+        assert_eq!(shown_running["opinion"]["running"], json!(true));
+        assert_eq!(shown_running["opinion"]["act"], json!(true));
+        assert_eq!(r.post("plan", json!({"action": "build"})), 409);
+        assert_eq!(r.post("plan", json!({"action": "cancel", "item": running_id})), 202);
+        assert_eq!(r.post("plan", json!({"action": "cancel", "item": running_id})), 409);
+        assert!(r.read()["thread"]["planOffer"].is_object());
+
+        let mut found_item = Item::new(Kind::Opinion { by: Provider::Claude, state: Reviewed::Found(1) }, "Plan check");
+        found_item.detail = json!({"steps": ["First step", "Second step"], "concerns": [{"level": "gap", "comment": "Missing limit"}], "error": ""}).to_string();
+        let found_id = found_item.id.clone();
+        let expected_revise = found_item.opinion().revise_request();
+        r.core.edit(&r.id, |t| t.items.push(found_item));
+        let items = r.read()["items"].clone();
+        let shown_found = items.as_array().unwrap().iter().find(|i| i["id"] == found_id).unwrap();
+        assert_eq!(shown_found["detail"], json!(""));
+        assert_eq!(shown_found["reviewBy"], json!("claude"));
+        assert_eq!(shown_found["reviewState"], json!({"Found": 1}));
+        assert_eq!(shown_found["opinion"]["concerns"], json!([{"level": "gap", "comment": "Missing limit"}]));
+        assert_eq!(shown_found["opinion"]["running"], json!(false));
+        assert_eq!(shown_found["opinion"]["act"], json!(true));
+        r.core.update(|st| st.settings.codex.enabled = false);
+        assert_eq!(r.post("plan", json!({"action": "revise", "item": found_id})), 409);
+        assert_eq!(r.post("plan", json!({"action": "build"})), 409);
+        r.core.update(|st| st.settings.codex.enabled = true);
+        assert_eq!(r.post("plan", json!({"action": "revise", "item": found_id})), 202);
+        assert!(r.core.lock().thread(&r.id).unwrap().items.iter().any(|i| i.kind == Kind::User && i.text == expected_revise));
+
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let other = r.core.new_thread(&project, Provider::Codex, "default", None);
+        r.core.edit(&other, |t| {
+            t.items = vec![Item::new(Kind::User, "Plan this change"), Item::new(Kind::Assistant, plan_reply)];
+        });
+        assert_eq!(r.request("POST", &format!("/api/threads/{other}/plan"), &r.token, r#"{"action":"build"}"#).0, 202);
+        assert!(r.core.lock().thread(&other).unwrap().items.iter().any(|i| i.kind == Kind::User && i.text == crate::core::opinion::BUILD));
+        for tid in [&r.id, &other] {
+            for _ in 0..100 {
+                if !r.core.lock().thread(tid).unwrap().busy() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[test]
     fn files_and_check_log_routes_require_token_and_allow_look_level() {
         let r = Running::new();
         let repo = r._dir.0.join("repo-files-auth");
@@ -7581,6 +7788,7 @@ mod tests {
         assert_eq!(devices::needs("POST", &["api", "threads", "t1", "pr", "ask"]), Level::Send);
         assert_eq!(devices::needs("POST", &["api", "threads", "t1", "pr", "preview"]), Level::Approve);
         assert_eq!(devices::needs("POST", &["api", "threads", "t1", "pr", "post"]), Level::Approve);
+        assert_eq!(devices::needs("POST", &["api", "threads", "t1", "plan"]), Level::Send);
 
         for (method, path) in [
             ("GET", format!("/api/threads/{}/pulls", r.id)),
