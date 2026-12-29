@@ -3485,8 +3485,7 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
         })
     });
     let mut pull_out = pull_summary_json(&pull);
-    pull_out["title"] = json!(pull.pr.title);
-    pull_out["body"] = json!(pull.body);
+    pull_out["body"] = json!(crate::github::clean_text(&pull.body, 16_000));
     pull_out["repo"] = json!(repo);
     Ok(json!({
         "pull": pull_out,
@@ -7352,7 +7351,7 @@ mod tests {
             author: "octocat".into(),
             added: 12,
             removed: 4,
-            body: "PR body".into(),
+            body: "PR body<!-- hidden -->\u{200b}".into(),
             discussion: String::new(),
             mine: true,
             comments: vec![],
@@ -7399,7 +7398,9 @@ mod tests {
         }
 
         assert_eq!(r.request("GET", &format!("/api/threads/{}/pulls", r.id), &look, "").0, 200);
-        assert_eq!(r.request("GET", &format!("/api/threads/{}/pr/detail?number=42", r.id), &look, "").0, 200);
+        let (code, detail) = r.request("GET", &format!("/api/threads/{}/pr/detail?number=42", r.id), &look, "");
+        assert_eq!(code, 200);
+        assert!(detail.contains("PR body") && !detail.contains("hidden") && !detail.contains('\u{200b}'), "{detail}");
 
         let ask_body = json!({"number": 42, "action": "explain"}).to_string();
         let (code, body) = r.request("POST", &format!("/api/threads/{}/pr/ask", r.id), &look, &ask_body);
