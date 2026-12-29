@@ -652,8 +652,9 @@ pub(super) fn search_bar(ui: &mut Ui, search_id: egui::Id, query: &mut String, h
         let clear_rect = egui::Rect::from_center_size(egui::pos2(bar.right() - 18.0, bar.center().y), egui::Vec2::splat(24.0));
         let clear = ui.interact(clear_rect, search_id.with("clear"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         clear.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Clear search"));
-        if clear.hovered() {
-            ui.painter().circle_filled(clear_rect.center(), 11.0, p().wash);
+        ui.painter().circle_filled(clear_rect.center(), 11.0, row_fill(ui, &clear, false));
+        if clear.has_focus() {
+            ui.painter().circle_stroke(clear_rect.center(), 11.0, Stroke::new(2.0, p().text));
         }
         let x_color = if clear.hovered() { p().text } else { p().faint };
         let x_galley = ui.painter().layout_no_wrap(icon::X.into(), icon_font(13.0), x_color);
@@ -712,6 +713,9 @@ fn toggle(ui: &mut Ui, icon: egui::Atom<'static>, text: &str, badge: egui::Widge
     // A fill override would also hide hover and press, so only the on state sets one.
     let mut button = if on { b.fill(p().soft()) } else { b }.atom_ui(ui);
     button.response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, button.response.enabled(), on, text));
+    if button.response.has_focus() {
+        ui.painter().rect_stroke(button.response.rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+    }
     button.response = button.response.on_hover_text(text);
     button
 }

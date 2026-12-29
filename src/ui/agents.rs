@@ -209,9 +209,9 @@ impl App {
                 ui.vertical_centered(|ui| {
                     blot(ui, 36.0, p().muted);
                     ui.add_space(12.0);
-                    ui.label(RichText::new("Quiet desk right now").font(medium(18.0)).color(p().text));
+                    ui.label(RichText::new("No agents yet").font(medium(18.0)).color(p().text));
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Agent activity across your projects will appear here.").color(p().muted));
+                    ui.label(RichText::new("Start a thread to see its activity here.").color(p().muted));
                 });
             });
             return;
@@ -290,9 +290,9 @@ impl App {
                                 agent_mark(ui, &agent.face, agent.provider, Some(agent.color));
                                 ui.add_space(2.0);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let status = RichText::new(agent.label).color(color);
-                                    ui.label(if agent.unread || !group.muted_title() { status.font(medium(12.0)) } else { status.size(12.0) });
-                                    ui.label(ico(group.icon()).size(12.0).color(color));
+                                    if agent.label != group.heading() {
+                                        ui.label(RichText::new(agent.label).font(medium(12.0)).color(color));
+                                    }
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                         let title = RichText::new(&agent.title)
                                             .font(medium(13.5))

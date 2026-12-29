@@ -908,7 +908,7 @@ impl App {
                     let max = ui.ctx().content_rect().size() * 0.8;
                     ui.add(egui::Image::from_texture(source).max_size(max));
                 } else if matches!(preview, ImagePreview::Loading(_)) {
-                    ui.spinner();
+                    blot(ui, 18.0, p().agent);
                 } else {
                     ui.label("Preview unavailable");
                 }
@@ -932,7 +932,13 @@ impl App {
             return false;
         }
         let close = egui::Rect::from_min_size(rect.right_top() - egui::vec2(22.0, 0.0), egui::vec2(22.0, 22.0));
-        let remove = ui.put(close, egui::Button::new(ico(icon::X).size(12.0).color(p().text)).fill(p().raised).corner_radius(6));
+        let remove = ui.interact(close, id.with("remove"), Sense::click());
+        ui.painter().rect_filled(close, 6, p().raised);
+        ui.painter().rect_filled(close, 6, row_fill(ui, &remove, false));
+        if remove.has_focus() {
+            ui.painter().rect_stroke(close, 6, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+        }
+        ui.painter().text(close.center(), egui::Align2::CENTER_CENTER, icon::X, icon_font(12.0), p().text);
         remove.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Remove image"));
         remove.on_hover_text("Remove image").clicked()
     }
@@ -950,19 +956,16 @@ impl App {
                     ui.set_width(above.width() - 8.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for (i, h) in m.rows.iter().enumerate() {
-                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::click());
-                        let bg = if i == m.sel { p().soft() } else if resp.hovered() { p().wash } else { Color32::TRANSPARENT };
-                        ui.painter().rect_filled(rect, 8, bg);
-                        let mut row = ui.new_child(
-                            egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(10.0, 0.0))).layout(Layout::right_to_left(Align::Center)),
-                        );
-                        if !h.tag.is_empty() {
-                            row.add(egui::Label::new(RichText::new(h.tag).size(12.0).color(p().faint)));
-                        }
-                        row.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.add(egui::Label::new(RichText::new(&h.name).color(p().text)).truncate());
-                            ui.add(egui::Label::new(RichText::new(&h.hint).size(12.0).color(p().faint)).truncate());
+                        let resp = row_of(ui, 34.0, &h.name, i == m.sel, 0.0, |ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if !h.tag.is_empty() {
+                                    ui.add(egui::Label::new(RichText::new(h.tag).size(12.0).color(p().faint)));
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(&h.name).color(p().text)).truncate());
+                                    ui.add(egui::Label::new(RichText::new(&h.hint).size(12.0).color(p().muted)).truncate());
+                                });
+                            });
                         });
                         // Picked on press: the press already moves focus off the draft.
                         if resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
@@ -1138,10 +1141,12 @@ impl App {
                     self.second_row(ui);
                 }
                 if stacked {
-                    ui.horizontal(|ui| self.footer_controls(ui, t));
+                    ui.horizontal_wrapped(|ui| self.footer_controls(ui, t));
                 }
                 ui.horizontal(|ui| {
                     ui.set_min_height(32.0);
+                    ui.spacing_mut().button_padding.x = 5.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     self.draft_tools(ui, t, edit_id, &mut preview);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let width_id = edit_id.with("controls-width");
@@ -1361,8 +1366,7 @@ impl App {
     }
 
     fn draft_tools(&mut self, ui: &mut Ui, t: Option<&Thread>, edit_id: egui::Id, preview: &mut bool) {
-        let attach = ui.add(egui::Button::new(ico(icon::PAPERCLIP)).frame_when_inactive(false).min_size(egui::vec2(28.0, 28.0))).on_hover_text("Attach files or images");
-        attach.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Attach files or images"));
+        let attach = toggle_button(ui, icon::PAPERCLIP, "Attach files or images", "", false);
         if attach.clicked()
             && let Some(paths) = rfd::FileDialog::new().set_title("Attach files or images").pick_files()
         {
@@ -1371,9 +1375,8 @@ impl App {
             ui.ctx().request_repaint();
         }
         let (tip, glyph) = if *preview { ("Back to editing", icon::PENCIL_SIMPLE) } else { ("Preview Markdown", icon::EYE) };
-        let button = egui::Button::selectable(*preview, ico(glyph)).min_size(egui::vec2(28.0, 28.0));
-        let toggle = ui.add_enabled(!self.draft.is_empty(), button).on_hover_text(tip).on_disabled_hover_text("Write something to preview");
-        toggle.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, toggle.enabled(), *preview, tip));
+        let toggle = ui.add_enabled_ui(!self.draft.is_empty(), |ui| toggle_button(ui, glyph, tip, "", *preview))
+            .inner.on_disabled_hover_text("Write something to preview");
         if toggle.clicked() {
             *preview = !*preview;
             self.focus_composer = !*preview;
@@ -1569,8 +1572,9 @@ impl App {
         let failed = workers.iter().filter(|w| w.2).count();
         card(p().tint).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                for (face, provider, ..) in workers.iter().take(5) {
+            ui.horizontal_wrapped(|ui| {
+                let visible = if ui.available_width() < 420.0 { 1 } else { 5 };
+                for (face, provider, ..) in workers.iter().take(visible) {
                     agent_mark(ui, face, *provider, None);
                 }
                 ui.add_space(4.0);
@@ -1580,9 +1584,7 @@ impl App {
                     ui.label(RichText::new(format!("{failed} failed")).color(p().bad));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let close = ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false));
-                    close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Dismiss"));
-                    if close.on_hover_text("Dismiss").clicked() {
+                    if toggle_button(ui, icon::X, "Dismiss", "", false).clicked() {
                         ui.data_mut(|d| d.insert_temp(dismissed, t.turn));
                     }
                     if ui.add(primary_button("Continue")).clicked() {
@@ -1697,7 +1699,7 @@ impl App {
                             let button = |ui: &mut Ui, content: egui::Button<'_>, name: &'static str, blocked: Option<&str>| {
                                 let enabled = blocked.is_none();
                                 let response = ui
-                                    .add_enabled(enabled, content.small().frame_when_inactive(false))
+                                    .add_enabled(enabled, content.small().frame_when_inactive(false).min_size(egui::Vec2::splat(24.0)))
                                     .on_hover_text(name)
                                     .on_disabled_hover_text(blocked.unwrap_or_default());
                                 response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));

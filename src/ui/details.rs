@@ -112,11 +112,6 @@ fn name(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).color(p().text)).truncate());
 }
 
-fn counts(ui: &mut Ui, added: usize, removed: usize) {
-    ui.label(RichText::new(format!("−{removed}")).font(mono(SMALL)).color(p().bad));
-    ui.label(RichText::new(format!("+{added}")).font(mono(SMALL)).color(p().good));
-}
-
 impl App {
     pub(super) fn branch_pr(&self) -> Option<Pr> {
         self.side.git.pr.clone()
@@ -215,35 +210,22 @@ impl App {
     }
 
     pub(super) fn folder_rows(&mut self, ui: &mut Ui) {
-        line(ui, "This Mac", icon::DESKTOP, p().muted, |ui| name(ui, &crate::machine::name()));
-        let Some(dir) = self.side.dir.clone() else { return };
-        let home = std::env::var("HOME").unwrap_or_default();
-        let thread = self.focused.as_ref().map(|(_, t)| t);
-        let own_folder = thread.is_some_and(|t| t.project.is_empty());
-        let worktree = thread.is_some_and(|t| t.cwd.is_some()) && !own_folder;
-        let shown = if own_folder {
-            "Captain's folder".into()
-        } else if worktree {
-            std::path::Path::new(&dir).file_name().map_or(dir.clone(), |n| n.to_string_lossy().into_owned())
-        } else {
-            tilde(&dir, &home)
+        let Some(dir) = self.side.dir.clone() else {
+            line(ui, "This Mac", icon::DESKTOP, p().muted, |ui| name(ui, &crate::machine::name()));
+            return;
         };
-        let glyph = if worktree { icon::GIT_FORK } else { icon::FOLDER };
-        let copy = line(ui, "Copy folder path", glyph, p().muted, |ui| name(ui, &shown));
-        if copy.on_hover_text(format!("{dir} (click to copy)")).clicked() {
-            ui.ctx().copy_text(dir.clone());
-            self.toast_as(Tone::Good, "Copied path");
-        }
         let editors = self.editors();
         let first = editors.first().copied();
         let label = format!("Open in {}", first.map_or("Finder", editor_name));
-        with_trailing(
-            ui,
-            |ui| {
-                if first.is_none() {
-                    return;
-                }
-                ui.menu_button(ico(icon::CARET_DOWN).color(p().faint), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().button_padding = egui::vec2(5.0, 5.0);
+            ui.spacing_mut().item_spacing.x = 3.0;
+            if toggle_button(ui, icon::CODE, &label, "", false).clicked() {
+                open_in(first, dir.clone());
+            }
+            if first.is_some() {
+                let choose = toggle_button(ui, icon::CARET_DOWN, "Choose editor", "", false);
+                egui::Popup::menu(&choose).show(|ui| {
                     menu_rows(ui);
                     for app in editors.iter().copied().map(Some).chain([None]) {
                         if ui.button(app.unwrap_or("Finder")).clicked() {
@@ -252,18 +234,28 @@ impl App {
                         }
                     }
                 });
-            },
-            |ui| {
-                if line(ui, &label, icon::CODE, p().muted, |ui| name(ui, &label)).clicked() {
-                    open_in(first, dir.clone());
-                }
-            },
-        );
-        if line(ui, "Terminal", icon::TERMINAL_WINDOW, p().muted, |ui| name(ui, "Terminal")).clicked() {
-            self.show_terminal = true;
-            self.terminal_wants_focus = true;
-        }
-        self.script_rows(ui);
+            }
+            if toggle_button(ui, icon::TERMINAL_WINDOW, "Focus terminal", "", self.show_terminal).clicked() {
+                self.show_terminal = true;
+                self.terminal_wants_focus = true;
+            }
+            if toggle_button(ui, icon::FILE_CODE, "Browse and edit files", "", false).clicked() {
+                self.editor.tab = changes::RightTab::Code;
+                self.show_changes = true;
+            }
+            if self.project.as_ref().is_some_and(|id| self.core.lock().project(id).is_some()) {
+                let scripts = toggle_button(ui, icon::PLAY, "Project scripts", "", false);
+                egui::Popup::menu(&scripts).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                    ui.set_width(260.0);
+                    self.script_rows(ui);
+                });
+            }
+            let copy = format!("Copy folder path · {}\n{dir}", crate::machine::name());
+            if toggle_button(ui, icon::FOLDER, &copy, "", false).clicked() {
+                ui.ctx().copy_text(dir.clone());
+                self.toast_as(Tone::Good, "Copied path");
+            }
+        });
     }
 
     fn script_rows(&mut self, ui: &mut Ui) {
@@ -286,6 +278,7 @@ impl App {
                 self.terminal_cmd = Some(format!("cd '{dir}' && {script}"));
                 self.show_terminal = true;
                 self.terminal_wants_focus = true;
+                ui.close();
             }
             run.context_menu(|ui| {
                 menu_rows(ui);
@@ -324,43 +317,43 @@ impl App {
     pub(super) fn git_rows(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let branch = self.poll_branch(&ctx).map(str::to_string);
-        if let Some(branch) = branch {
-            let r = line(ui, &branch, icon::GIT_BRANCH, p().link, |ui| {
-                ui.add(egui::Label::new(RichText::new(&branch).font(mono(TEXT)).color(p().link)).truncate());
-            });
-            if r.on_hover_text("Click to copy branch name").clicked() {
-                ui.ctx().copy_text(branch.clone());
-                self.toast_as(Tone::Good, format!("Copied branch “{branch}”"));
-            }
-        } else {
-            line(ui, "No git branch", icon::GIT_BRANCH, p().faint, |ui| name(ui, "No git branch"));
+        let mut changes = false;
+        let totals = self.side.git.totals;
+        let loaded = self.side.git.loaded;
+        with_trailing(
+            ui,
+            |ui| {
+                changes = toggle_button(ui, icon::GIT_COMMIT, "Commit changes", "", false).clicked();
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if let Some((added, removed)) = totals {
+                    let width = (ui.available_width() - 94.0).max(40.0);
+                    let counts = ui.add_sized([width.min(105.0), ROW], egui::Button::new(line_counts(added, removed)).frame_when_inactive(false).truncate());
+                    changes |= counts.on_hover_text(format!("Changes vs main · +{added} −{removed}")).clicked();
+                } else if !loaded {
+                    ui.label(small("…")).on_hover_text("Reading changes");
+                }
+            },
+            |ui| {
+                if let Some(branch) = branch {
+                    let r = line(ui, &branch, icon::GIT_BRANCH, p().link, |ui| {
+                        ui.add(egui::Label::new(RichText::new(&branch).font(mono(TEXT)).color(p().link)).truncate());
+                    });
+                    if r.on_hover_text(format!("Copy branch · {branch}")).clicked() {
+                        ui.ctx().copy_text(branch.clone());
+                        self.toast_as(Tone::Good, format!("Copied branch “{branch}”"));
+                    }
+                } else {
+                    let label = if self.side.git.loaded { "No git branch" } else { "Reading branch…" };
+                    line(ui, label, icon::GIT_BRANCH, p().faint, |ui| name(ui, label));
+                }
+            },
+        );
+        if changes {
+            self.editor.tab = changes::RightTab::Changes;
+            self.show_changes = true;
         }
         if let Some(pr) = self.side.git.pr.clone() {
             self.pr_rows(ui, &pr, false);
-        }
-        let mut open_tab = None;
-        if line(ui, "Commit", icon::GIT_COMMIT, p().muted, |ui| name(ui, "Commit")).clicked() {
-            open_tab = Some(changes::RightTab::Changes);
-        }
-        let totals = self.side.git.totals;
-        let changed = line(ui, "Changes", icon::GIT_DIFF, p().muted, |ui| {
-            name(ui, "Changes vs main");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| match totals {
-                Some((added, removed)) => counts(ui, added, removed),
-                None => {
-                    ui.label(small("…"));
-                }
-            });
-        });
-        if changed.clicked() {
-            open_tab = Some(changes::RightTab::Changes);
-        }
-        if line(ui, "Browse code", icon::FILE_CODE, p().muted, |ui| name(ui, "Browse & edit code")).clicked() {
-            open_tab = Some(changes::RightTab::Code);
-        }
-        if let Some(tab) = open_tab {
-            self.editor.tab = tab;
-            self.show_changes = true;
         }
     }
 
@@ -603,6 +596,12 @@ impl App {
 
     pub(super) fn agent_rows(&mut self, ui: &mut Ui) {
         let Some(thread) = self.focused.as_ref().map(|(_, t)| t.clone()) else { return };
+        let used = 100.0 * thread.context_tokens as f64 / thread.effective_context_window() as f64;
+        padded(ui, |ui| {
+            let (bar, response) = super::thread::usage_row(ui, "Context", &format!("{used:.0}%"));
+            usage_bar(ui, bar.with_max_x(response.rect.right() - 44.0), used);
+            response.on_hover_text(format!("{} / {} tokens", compact(thread.context_tokens), compact(thread.effective_context_window())));
+        });
         let mut open_agent = None;
         if let Some(agents) = self.lineage_agents(&thread) {
             let id = egui::Id::new(("overview-prev", &agents[0].id));
@@ -646,9 +645,7 @@ impl App {
                     }
                 }
             });
-            ui.separator();
         }
-        padded(ui, |ui| self.provider_rows(ui, &thread));
         if let Some((project, id)) = open_agent {
             self.open_thread(project, id);
         }
@@ -674,14 +671,27 @@ impl App {
     }
 
     pub(super) fn resource_rows(&mut self, ui: &mut Ui) {
-        padded(ui, |ui| self.machine_rows(ui));
-    }
-
-    fn machine_rows(&mut self, ui: &mut Ui) {
         let Some(load) = self.side.load else {
             ui.label(small("Reading machine load…"));
             return;
         };
+        let id = ui.make_persistent_id("machine-load");
+        let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        let summary = format!("CPU {:.0}%  ·  {:.1} GB RAM", load.cpu_percent, gigabytes(load.memory.0));
+        let response = row_of(ui, ROW, &summary, open, 0.0, |ui| {
+            ui.label(small(&summary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| caret(ui, open));
+        });
+        if response.on_hover_text(format!("{} · CPU, memory and disk", crate::machine::name())).clicked() {
+            open = !open;
+            ui.data_mut(|d| d.insert_temp(id, open));
+        }
+        if open {
+            padded(ui, |ui| self.machine_rows(ui, load));
+        }
+    }
+
+    fn machine_rows(&mut self, ui: &mut Ui, load: Load) {
         let short = |(used, total): (u64, u64), places: usize| format!("{:.places$}/{:.places$} GB", gigabytes(used), gigabytes(total));
         let long = |name: &str, (used, total): (u64, u64)| {
             format!("{name}: {:.1} of {:.0} GB in use, {:.1} GB free", gigabytes(used), gigabytes(total), gigabytes(total.saturating_sub(used)))

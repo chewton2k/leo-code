@@ -8,7 +8,7 @@ pub(super) enum Section {
     Resources,
 }
 
-const ALL: [Section; 4] = [Section::Workspace, Section::Git, Section::Agent, Section::Resources];
+const ALL: [Section; 4] = [Section::Git, Section::Agent, Section::Workspace, Section::Resources];
 
 impl Section {
     fn key(self) -> &'static str {
@@ -62,6 +62,18 @@ fn drop_place(order: &[Section], centres: &[(Section, f32)], dragged: Section, c
 
 impl App {
     pub(super) fn panel_sections(&mut self, ui: &mut Ui) {
+        Frame::new()
+            .fill(p().raised)
+            .stroke(Stroke::new(1.0, p().line))
+            .shadow(lift())
+            .corner_radius(14)
+            .inner_margin(Margin::symmetric(6, 8))
+            .show(ui, |ui| self.overview_rows(ui));
+    }
+
+    fn overview_rows(&mut self, ui: &mut Ui) {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 3.0;
         let mut order = self.side.order.clone().unwrap_or_else(|| ordered(&self.core.lock().settings.panel_order));
         let mut centres = Vec::new();
         let (mut dragged, mut released, mut step) = (None, false, None);
@@ -79,26 +91,25 @@ impl App {
             let id = egui::Id::new(("panel-section", section.key()));
             let lifted = ui.ctx().is_being_dragged(id);
             let mut grip = egui::Rect::NOTHING;
-            let edge = if lifted { p().link } else { p().line };
+            if matches!(section, Section::Workspace) && !centres.is_empty() {
+                ui.separator();
+            }
             let slot = ui.cursor().top() - origin;
             let held = pointer.filter(|_| lifted).map(|at| at.y - origin - ui.data(|d| d.get_temp::<f32>(grab_id)).unwrap_or_default());
             let glide = if held.is_some() { 0.0 } else { ui.style().animation_time };
             let shown = ui.ctx().animate_value_with_time(id.with(("top", &thread)), held.unwrap_or(slot), glide);
             let layer = if lifted { egui::LayerId::new(egui::Order::Tooltip, id.with("layer")) } else { ui.layer_id() };
             let offset = egui::emath::TSTransform::from_translation(egui::vec2(0.0, shown - slot));
-            let card = Frame::new()
-                .fill(p().raised)
-                .stroke(Stroke::new(1.0, edge))
-                .shadow(if lifted { pop() } else { lift() })
-                .corner_radius(14)
-                .inner_margin(Margin::symmetric(6, 4));
-            let mut body = |ui: &mut Ui| card.show(ui, |ui| {
+            let mut body = |ui: &mut Ui| {
+                let mut frame = Frame::new().inner_margin(Margin { left: 20, right: 4, top: 2, bottom: 2 });
+                if lifted {
+                    frame = frame.fill(p().raised).corner_radius(8).shadow(pop());
+                }
+                frame.show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    ui.set_min_height(24.0);
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    let (header, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
-                    ui.painter().text(header.left_center() + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, section.title(), medium(12.0), p().faint);
-                    grip = egui::Rect::from_center_size(header.right_center() - egui::vec2(16.0, 0.0), egui::vec2(24.0, 18.0));
-                    ui.add_space(6.0);
+                    grip = egui::Rect::from_min_size(ui.cursor().min - egui::vec2(20.0, 0.0), egui::vec2(20.0, 24.0));
                     match section {
                         Section::Workspace => self.folder_rows(ui),
                         Section::Git => self.git_rows(ui),
@@ -107,7 +118,8 @@ impl App {
                     }
                 })
                 .response
-                .rect;
+                .rect
+            };
             let rect = if lifted {
                 let response = ui.scope_builder(egui::UiBuilder::new().layer_id(layer), &mut body);
                 ui.ctx().transform_layer_shapes(layer, offset);
@@ -124,6 +136,9 @@ impl App {
             if ui.rect_contains_pointer(rect) || lifted || handle.has_focus() {
                 let ink = if handle.hovered() || lifted || handle.has_focus() { p().text } else { p().muted };
                 ui.painter().text(grip.center(), egui::Align2::CENTER_CENTER, icon::DOTS_SIX_VERTICAL, icon_font(17.0), ink);
+            }
+            if handle.has_focus() {
+                ui.painter().rect_stroke(grip, 5, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
             }
             if handle.drag_started()
                 && let Some(at) = pointer
@@ -173,7 +188,7 @@ mod tests {
     #[test]
     fn a_saved_order_survives_unknown_and_missing_names() {
         let saved = ["git", "gone", "git", "resources"].map(String::from);
-        assert_eq!(ordered(&saved), [Git, Resources, Workspace, Agent]);
+        assert_eq!(ordered(&saved), [Git, Resources, Agent, Workspace]);
         assert_eq!(ordered(&[]), ALL);
     }
 
@@ -211,7 +226,7 @@ mod tests {
 
     #[test]
     fn dragging_past_a_sections_middle_takes_its_place() {
-        let mut order = ALL.to_vec();
+        let mut order = vec![Workspace, Git, Agent, Resources];
         let centres = [(Workspace, 100.0), (Git, 300.0), (Resources, 500.0)];
         let card = |top: f32| egui::Rangef::new(top, top + 150.0);
         assert_eq!(drop_place(&order, &centres, Workspace, card(140.0)), None);
