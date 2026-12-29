@@ -3029,7 +3029,7 @@ pub(crate) fn even_pace_left(window: &str, reset: Option<i64>, now: i64) -> Opti
         _ => return None,
     };
     let left = reset? - now;
-    (0..=length).contains(&left).then_some(100.0 * left as f64 / length as f64)
+    (left > 0).then(|| 100.0 * left.min(length) as f64 / length as f64)
 }
 
 pub(super) fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool) {
@@ -3218,6 +3218,7 @@ mod tests {
         assert_eq!(even_pace_left("7d", Some(604_800), 0), Some(100.0));
         assert_eq!(even_pace_left("5h", Some(-1), 0), None);
         assert_eq!(even_pace_left("plan", Some(60), 0), None);
+        assert_eq!(even_pace_left("5h", Some(30 * 86_400), 0), Some(100.0));
     }
 
     #[test]

@@ -216,7 +216,7 @@ impl App {
             ui.ctx().data_mut(|d| d.insert_temp(breakdown_id, next_open));
         }
         disclosure_body(ui, breakdown_id, next_open, |ui| {
-            heading(ui, thread.provider.short_label());
+            heading(ui, super::limits::plan_name(thread.provider));
             let fresh = usage.input.saturating_sub(usage.claude_cache_writes);
             for (name, value) in [("Input", fresh), ("Cache writes", usage.claude_cache_writes), ("Cache read", usage.cached), ("Output", usage.output)] {
                 super::thread::usage_row(ui, name, &compact(value));
@@ -266,7 +266,7 @@ impl App {
             let scheduled: HashSet<String> = st.schedules.iter().flat_map(|s| [s.target.clone(), s.last_thread_id.clone()]).flatten().collect();
             (week, scheduled)
         };
-        let name = provider.short_label();
+        let name = super::limits::plan_name(provider);
         if week.reading.is_none() {
             match self.core.plan_fetching(provider) {
                 Some(false) => {

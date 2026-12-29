@@ -3589,6 +3589,7 @@ function usageResetCopy(win, now) {
   const resetAt = typeof win.resetsAt === "number" ? win.resetsAt : null;
   if (resetAt === null) return "";
   const left = resetAt - now;
+  if (left <= 0) return "";
   const dur = formatDuration(left);
   if (dur === "soon") return "Resets soon";
   if (left > 0 && left < 86400) return used > 0 ? `+${used}% in ${dur} (${formatClock(resetAt)})` : `Resets ${formatClock(resetAt)}`;

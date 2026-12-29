@@ -425,6 +425,16 @@ pub fn author_color(name: &str) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+pub fn provider_color(provider: crate::state::Provider) -> Color32 {
+    let (dark, light) = match provider {
+        crate::state::Provider::Claude => (0xc97355, 0xc96442),
+        crate::state::Provider::Codex => (0x98a2b3, 0x545b68),
+        crate::state::Provider::Agy => (0x8476d8, 0x5b63d3),
+    };
+    let [_, r, g, b] = u32::to_be_bytes(if p().dark { dark } else { light });
+    Color32::from_rgb(r, g, b)
+}
+
 /// A provider's own mark, only where it identifies that provider (leo notes' rule).
 pub fn provider_logo(provider: crate::state::Provider, size: f32) -> egui::Image<'static> {
     let img = match provider {

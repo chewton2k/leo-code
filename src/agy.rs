@@ -419,7 +419,7 @@ pub fn parse_usage(text: &str) -> Vec<(String, f64, Option<i64>)> {
                     "plan"
                 };
                 let used = if lower.contains("remaining") || lower.contains("left") { (100.0 - val).clamp(0.0, 100.0) } else { val.clamp(0.0, 100.0) };
-                limits.push((label.to_string(), used, None));
+                limits.push((label.to_string(), used, line.split_whitespace().find_map(crate::github::parse_iso_utc)));
             }
         }
     }
@@ -1133,6 +1133,8 @@ read line
 
         let usage = parse_usage("5h window: 40% used\n7d window: 80% remaining\n");
         assert_eq!(usage, vec![("5h".into(), 40.0, None), ("7d".into(), 20.0, None)]);
+        let usage = parse_usage("Gemini Models\tWeekly Limit Remaining\t62%\t2027-01-03T08:42:05Z\nGemini Models\tFive Hour Limit Remaining\t0%\t2026-12-29T11:29:24Z\n");
+        assert_eq!(usage, vec![("7d".into(), 38.0, Some(1_798_965_725)), ("5h".into(), 100.0, Some(1_798_543_764))]);
     }
 
     #[test]
