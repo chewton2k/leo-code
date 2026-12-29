@@ -638,6 +638,7 @@ pub struct Core {
     steer_notes: Mutex<Vec<(String, String)>>,
     reviews: Mutex<HashSet<String>>,
     pr_helpers: Mutex<pr_helper::Sessions>,
+    signed_in: Mutex<[bool; 3]>,
     plan_ran: Mutex<HashSet<(Provider, String)>>,
     plan_fetching: Mutex<HashMap<Provider, bool>>,
     plan_updated: Mutex<Option<i64>>,
@@ -767,6 +768,7 @@ impl Core {
             steer_notes: Mutex::default(),
             reviews: Mutex::default(),
             pr_helpers: Mutex::default(),
+            signed_in: Mutex::new([false; 3]),
             plan_ran: Mutex::default(),
             plan_fetching: Mutex::default(),
             plan_updated: Mutex::default(),
@@ -775,6 +777,14 @@ impl Core {
         claude::start_reaper(&core);
         crate::agy::start_reaper(&core);
         core
+    }
+
+    pub(crate) fn signed_in(&self) -> [bool; 3] {
+        *self.signed_in.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn set_signed_in(&self, signed: [bool; 3]) {
+        *self.signed_in.lock().unwrap_or_else(|e| e.into_inner()) = signed;
     }
 
     /// Queue one warning when a plan window first reaches `usage_warn` percent; `window` + `resets_at` name the window.
