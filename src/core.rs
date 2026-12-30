@@ -2568,23 +2568,26 @@ impl Core {
     fn save_turn_changes(&self, thread: &str, turn: u64, dir: &str, before: &str) {
         let deadline = Instant::now() + Duration::from_secs(3);
         let result = crate::git::snapshot(dir, deadline.saturating_duration_since(Instant::now())).and_then(|after| {
-            let files = crate::git::line_counts(dir, before, &after, deadline.saturating_duration_since(Instant::now()))?;
-            Ok((after, files))
+            let paths = crate::git::edited_paths(dir, before, &after, deadline.saturating_duration_since(Instant::now()))?;
+            Ok((after, paths))
         });
+        let lines = result.as_ref().ok().and_then(|(after, _)| crate::git::line_counts(dir, before, after, Duration::from_secs(3)).ok());
         self.update(|st| {
             let mut windows = self.change_turns.lock().unwrap();
             if !windows.get(thread).is_some_and(|w| w.turn == turn) {
                 return;
             }
             let window = windows.remove(thread).unwrap();
-            if let (Ok((after, files)), Some(t)) = (result, st.thread_mut_if(thread, |t| t.active_turn(turn))) {
+            if let (Ok((after, paths)), Some(t)) = (result, st.thread_mut_if(thread, |t| t.active_turn(turn))) {
                 let mut changed = TurnChanged { turn, ..Default::default() };
                 // shortcut: concurrent turns in one checkout can only claim paths their provider reported.
-                for (path, added, removed) in files.into_iter().filter(|(p, ..)| !window.shared || window.reported.contains(p)) {
+                for path in paths.into_iter().filter(|p| !window.shared || window.reported.contains(p)) {
+                    if let Some((added, removed)) = lines.as_ref().and_then(|lines| lines.get(&path)) {
+                        changed.files += 1;
+                        changed.added += added;
+                        changed.removed += removed;
+                    }
                     t.change_trees.entry(path).or_insert_with(|| (before.to_owned(), String::new())).1 = after.clone();
-                    changed.files += 1;
-                    changed.added += added;
-                    changed.removed += removed;
                 }
                 t.harness.changed = (changed.files > 0).then_some(changed);
             }
@@ -2636,9 +2639,11 @@ impl Core {
                     notice.detail = expected;
                 }
                 self.edit(thread, |t| {
+                    t.harness.changed = None;
                     t.items.push(notice);
                     self.save_thread(t);
                 });
+                self.update(|st| self.store.save_meta(st));
             }
             Err(e) => self.notice(thread, format!("Could not undo: {e}")),
         }
@@ -7877,6 +7882,29 @@ pub(crate) mod tests {
         assert!(core.undo_count(&id, "missing").is_err());
         core.edit(&other, |t| t.archived = true);
         assert!(core.can_undo(&id));
+    }
+
+    #[test]
+    fn undo_drops_the_card_for_the_changes_it_reverted() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let cwd = dir.0.join("repo");
+        std::fs::create_dir(&cwd).unwrap();
+        git_in(&cwd, &["init", "-q"]);
+        let path = cwd.to_string_lossy().into_owned();
+        let tree = crate::git::snapshot(&path, Duration::from_secs(10)).unwrap();
+        std::fs::write(cwd.join("new.txt"), "added\n").unwrap();
+        core.edit(&id, |t| {
+            t.cwd = Some(path.clone());
+            let mut asked = Item::new(Kind::User, "add a file");
+            asked.snapshot = Some(tree.clone());
+            t.items.push(asked);
+            t.harness.changed = Some(TurnChanged { turn: t.turn, files: 1, added: 1, removed: 0 });
+        });
+        let item = core.lock().thread(&id).unwrap().items[0].id.clone();
+        core.undo(&id, &item);
+        assert!(!cwd.join("new.txt").exists());
+        assert_eq!(core.lock().thread(&id).unwrap().harness.changed, None);
     }
 
     #[test]
