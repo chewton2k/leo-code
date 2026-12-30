@@ -737,20 +737,52 @@ impl App {
                     });
                 });
             });
-            let line = ui.cursor();
-            ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
+            if import.step != Step::Start {
+                let line = ui.cursor();
+                ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
+            }
             if import.step == Step::Start {
-                Frame::new().inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 2 }).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-                        for (glyph, label, accessible, hot_key, step) in way_in_buttons() {
-                            let resp = icon_pill_button(ui, glyph, label, accessible);
-                            self.hot.insert(hot_key, resp.rect);
-                            if resp.clicked() {
-                                go_step = Some(step);
+                Frame::new().inner_margin(Margin { left: 14, right: 14, top: 2, bottom: 8 }).show(ui, |ui| {
+                    let buttons = way_in_buttons();
+                    let gap = 8.0;
+                    let avail = ui.available_width();
+                    let cols = if avail >= 320.0 { 4 } else { 2 };
+                    let tile_w = ((avail - gap * (cols - 1) as f32) / cols as f32).max(40.0);
+                    for chunk in buttons.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for &(glyph, label, accessible, hot_key, ref step) in chunk {
+                                let (rect, resp) = ui.allocate_exact_size(egui::vec2(tile_w, 60.0), Sense::click());
+                                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, accessible));
+                                let bg = row_fill(ui, &resp, false);
+                                if bg != Color32::TRANSPARENT {
+                                    ui.painter().rect_filled(rect, 10, bg);
+                                }
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    10,
+                                    if resp.has_focus() { Stroke::new(2.0, p().text) } else { Stroke::new(1.0, p().line) },
+                                    egui::StrokeKind::Inside,
+                                );
+                                let icon_color = if resp.hovered() { p().text } else { p().muted };
+                                let icon_g = ui.painter().layout_no_wrap(glyph.to_string(), icon_font(18.0), icon_color);
+                                let label_g = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(12.0), p().text);
+                                let icon_h = icon_g.size().y;
+                                let total_h = icon_h + 5.0 + label_g.size().y;
+                                let top = rect.center().y - total_h * 0.5;
+                                ui.painter().galley(egui::pos2(rect.center().x - icon_g.size().x * 0.5, top), icon_g, icon_color);
+                                ui.painter().galley(egui::pos2(rect.center().x - label_g.size().x * 0.5, top + icon_h + 5.0), label_g, p().text);
+                                self.hot.insert(hot_key, rect);
+                                let resp = resp.on_hover_text(accessible).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if resp.clicked() {
+                                    go_step = Some(step.clone());
+                                }
                             }
+                        });
+                        if cols < 4 {
+                            ui.add_space(gap);
                         }
-                    });
+                    }
                 });
                 self.cloning_status(ui);
             }
@@ -797,11 +829,11 @@ impl App {
                                 };
                                 let age = compact_age(now, *last_active);
                                 let is_current = current.as_ref() == Some(id);
-                                row_of(ui, 44.0, &project.name, selected, 0.0, |ui| {
+                                row_of(ui, 48.0, &project.name, selected, 0.0, |ui| {
                                     self.project_icon(ui, project, 24.0);
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if is_current {
-                                            chip(ui, "current", p().muted, p().raised);
+                                            ui.label(RichText::new("current").size(12.0).color(p().faint));
                                         } else if project.archived {
                                             chip(ui, "closed", p().faint, p().tint);
                                         } else if !age.is_empty() {
@@ -809,7 +841,7 @@ impl App {
                                         }
                                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                             ui.spacing_mut().item_spacing.y = 1.0;
-                                            ui.add_space(5.0);
+                                            ui.add_space(7.0);
                                             ui.add(egui::Label::new(RichText::new(&project.name).color(p().text)).truncate());
                                             ui.add(egui::Label::new(RichText::new(&detail).size(12.0).color(p().faint)).truncate());
                                         });

@@ -182,13 +182,6 @@ fn action_pill(ui: &mut Ui, glyph: &str, label: &str, fg: Color32, bg: Color32, 
     }
 }
 
-fn verdict_badge(ui: &mut Ui, bg: Color32, draw: impl FnOnce(&mut Ui)) {
-    let (rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
-    ui.painter().rect_filled(rect, 8, bg);
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::centered_and_justified(egui::Direction::LeftToRight)));
-    draw(&mut child);
-}
-
 pub(super) fn summary_card(ui: &mut Ui, view: &SummaryView<'_>, jump: &mut Option<String>) {
     let mut counts = (0usize, 0usize, 0usize);
     for c in view.comments {
@@ -203,289 +196,286 @@ pub(super) fn summary_card(ui: &mut Ui, view: &SummaryView<'_>, jump: &mut Optio
     let file_count = view.files.len();
     let added: usize = view.files.iter().map(|f| f.added).sum();
     let removed: usize = view.files.iter().map(|f| f.removed).sum();
-    let narrow_card = ui.available_width() < 460.0;
-    let edge = if view.state == Reviewed::Failed {
-        Stroke::new(1.0, p().bad.gamma_multiply(0.32))
-    } else {
-        Stroke::new(1.0, p().line.gamma_multiply(0.7))
-    };
-    let margin = if narrow_card { Margin::symmetric(14, 14) } else { Margin::symmetric(20, 18) };
+    let title_size = if ui.available_width() < 460.0 { 20.0 } else { 22.0 };
 
-    card(p().raised)
-        .shadow(lift())
-        .stroke(edge)
-        .inner_margin(margin)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 12.0;
-            let show_chips = matches!(view.state, Reviewed::Found(_)) && total_open > 0;
-            let draw_chips = |ui: &mut Ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                for (severity, count) in [(Severity::Bug, bugs), (Severity::Risk, risks), (Severity::Note, notes)] {
-                    if count > 0 {
-                        severity_count_chip(ui, severity, count);
-                    }
+    ui.vertical(|ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 8.0;
+        let show_counts = matches!(view.state, Reviewed::Found(_)) && total_open > 0;
+        let draw_counts = |ui: &mut Ui, rev: bool| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            let mut order = [(Severity::Bug, bugs), (Severity::Risk, risks), (Severity::Note, notes)];
+            if rev {
+                order.reverse();
+            }
+            let mut first = true;
+            for (severity, count) in order {
+                if count == 0 {
+                    continue;
                 }
-            };
-            let draw_verdict = |ui: &mut Ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                if let Some((bg, fg, mark, title)) = view.verdict {
-                    verdict_badge(ui, bg, |ui| {
-                        ui.label(ico(mark).size(15.0).color(fg));
-                    });
-                    ui.add(egui::Label::new(RichText::new(title).font(medium(15.5)).color(p().text)).wrap());
-                    return;
+                if !first {
+                    ui.label(RichText::new("·").size(13.0).color(p().faint));
                 }
-                match view.state {
-                    Reviewed::Running if view.running => {
-                        verdict_badge(ui, p().agent.gamma_multiply(0.14), |ui| {
-                            let a = breathe(ui.ctx());
-                            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 4.5, p().agent.gamma_multiply(a));
-                        });
-                        ui.add(egui::Label::new(RichText::new("Reviewing changes…").font(medium(15.5)).color(p().text)).wrap());
-                    }
-                    Reviewed::Running => {
-                        verdict_badge(ui, p().tint, |ui| {
-                            ui.label(ico(icon::MINUS_CIRCLE).size(15.0).color(p().muted));
-                        });
-                        ui.add(egui::Label::new(RichText::new("Review stopped").font(medium(15.5)).color(p().text)).wrap());
-                    }
-                    Reviewed::Failed => {
-                        verdict_badge(ui, p().bad.gamma_multiply(0.14), |ui| {
-                            ui.label(ico(icon::WARNING_CIRCLE).size(15.0).color(p().bad));
-                        });
-                        ui.add(egui::Label::new(RichText::new("Couldn’t finish review").font(medium(15.5)).color(p().text)).wrap());
-                    }
-                    Reviewed::Found(0) => {
-                        verdict_badge(ui, p().good.gamma_multiply(0.14), |ui| {
-                            ui.label(ico(icon::CHECK_CIRCLE).size(15.0).color(p().good));
-                        });
-                        ui.add(egui::Label::new(RichText::new("No issues found").font(medium(15.5)).color(p().text)).wrap());
-                    }
-                    Reviewed::Found(_) => {
-                        let (bg, fg, mark, title) = if bugs > 0 {
-                            (p().bad.gamma_multiply(0.14), p().bad, icon::WARNING_CIRCLE, "Needs attention")
-                        } else if risks > 0 {
-                            (p().warn.gamma_multiply(0.14), p().warn, icon::WARNING, "Worth a look")
-                        } else {
-                            (p().good.gamma_multiply(0.14), p().good, icon::CHECK_CIRCLE, "Looks good")
-                        };
-                        verdict_badge(ui, bg, |ui| {
-                            ui.label(ico(mark).size(15.0).color(fg));
-                        });
-                        ui.add(egui::Label::new(RichText::new(title).font(medium(15.5)).color(p().text)).wrap());
-                    }
-                }
-            };
-
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                if ui.available_width() >= 420.0 {
-                    ui.horizontal(|ui| {
-                        draw_verdict(ui);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if show_chips {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                for (severity, count) in [(Severity::Note, notes), (Severity::Risk, risks), (Severity::Bug, bugs)] {
-                                    if count > 0 {
-                                        severity_count_chip(ui, severity, count);
-                                    }
-                                }
-                            }
-                        });
-                    });
-                } else {
-                    ui.horizontal(|ui| {
-                        draw_verdict(ui);
-                    });
-                    if show_chips {
-                        ui.horizontal_wrapped(draw_chips);
-                    }
-                }
-                let mut sub = format!("{} · read only", view.by.short_label());
-                if matches!(view.state, Reviewed::Found(_)) && file_count > 0 {
-                    sub.push_str(&format!(" · {file_count} file{} · +{added} −{removed}", plural(file_count)));
-                }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.add(provider_logo(view.by, 13.0));
-                    ui.add(egui::Label::new(RichText::new(sub).size(12.5).color(p().muted)).wrap());
-                });
-            });
-
+                first = false;
+                let (one, many, fg, _) = severity_style(severity);
+                ui.label(RichText::new(format!("{count} {}", if count == 1 { one } else { many })).size(13.0).color(fg));
+            }
+        };
+        let draw_verdict = |ui: &mut Ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if let Some((_, fg, mark, title)) = view.verdict {
+                ui.label(ico(mark).size(22.0).color(fg));
+                ui.add(egui::Label::new(RichText::new(title).font(medium(title_size)).color(p().text)).wrap());
+                return;
+            }
             match view.state {
-                Reviewed::Failed => {
-                    if !view.detail.trim().is_empty() {
-                        ui.add(egui::Label::new(RichText::new(view.detail.trim()).size(13.0).color(p().muted)).selectable(true).wrap());
-                    }
-                }
                 Reviewed::Running if view.running => {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 8.0;
-                        for file in view.files {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let a = breathe(ui.ctx());
-                                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 12.0), Sense::hover());
-                                ui.painter().circle_filled(dot.center(), 3.0, p().agent.gamma_multiply(a));
-                                ui.add(egui::Label::new(RichText::new(&file.path).font(code_mono(12.0)).color(p().text)).truncate());
-                            });
-                        }
-                    });
+                    let a = breathe(ui.ctx());
+                    let (dot, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 5.0, p().agent.gamma_multiply(a));
+                    ui.add(egui::Label::new(RichText::new("Reviewing changes…").font(medium(title_size)).color(p().text)).wrap());
                 }
-                Reviewed::Running => {}
+                Reviewed::Running => {
+                    ui.label(ico(icon::MINUS_CIRCLE).size(22.0).color(p().muted));
+                    ui.add(egui::Label::new(RichText::new("Review stopped").font(medium(title_size)).color(p().text)).wrap());
+                }
+                Reviewed::Failed => {
+                    ui.label(ico(icon::WARNING_CIRCLE).size(22.0).color(p().bad));
+                    ui.add(egui::Label::new(RichText::new("Couldn’t finish review").font(medium(title_size)).color(p().text)).wrap());
+                }
+                Reviewed::Found(0) => {
+                    ui.label(ico(icon::CHECK_CIRCLE).size(22.0).color(p().good));
+                    ui.add(egui::Label::new(RichText::new("No issues found").font(medium(title_size)).color(p().text)).wrap());
+                }
                 Reviewed::Found(_) => {
-                    let body = if !view.summary.is_empty() {
-                        view.summary
-                    } else if total_open == 0 && view.state != Reviewed::Found(0) && view.verdict.is_none() {
-                        "All flagged findings are dismissed."
+                    let (fg, mark, title) = if bugs > 0 {
+                        (p().bad, icon::WARNING_CIRCLE, "Needs attention")
+                    } else if risks > 0 {
+                        (p().warn, icon::WARNING, "Worth a look")
                     } else {
-                        ""
+                        (p().good, icon::CHECK_CIRCLE, "Looks good")
                     };
-                    if !body.is_empty() {
-                        ui.add(egui::Label::new(RichText::new(body).size(13.5).color(p().text)).wrap());
-                    }
+                    ui.label(ico(mark).size(22.0).color(fg));
+                    ui.add(egui::Label::new(RichText::new(title).font(medium(title_size)).color(p().text)).wrap());
                 }
             }
+        };
 
-            if matches!(view.state, Reviewed::Found(_)) && !view.files.is_empty() {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            if ui.available_width() >= 420.0 {
+                ui.horizontal(|ui| {
+                    draw_verdict(ui);
+                    if show_counts {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            draw_counts(ui, true);
+                        });
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    draw_verdict(ui);
+                });
+                if show_counts {
+                    ui.horizontal_wrapped(|ui| draw_counts(ui, false));
+                }
+            }
+            let mut sub = format!("{} · read only", view.by.short_label());
+            if matches!(view.state, Reviewed::Found(_)) && file_count > 0 {
+                sub.push_str(&format!(" · {file_count} file{}", plural(file_count)));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add(provider_logo(view.by, 13.0));
+                ui.label(RichText::new(sub).size(12.5).color(p().faint));
+                if matches!(view.state, Reviewed::Found(_)) && file_count > 0 {
+                    ui.label(RichText::new("·").size(12.5).color(p().faint));
+                    ui.label(line_counts(added, removed));
+                }
+            });
+        });
+
+        match view.state {
+            Reviewed::Failed => {
+                if !view.detail.trim().is_empty() {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(view.detail.trim()).size(13.0).color(p().muted)).selectable(true).wrap());
+                }
+            }
+            Reviewed::Running if view.running => {
+                ui.add_space(4.0);
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    let row_w = ui.available_width();
-                    let show_desc_inline = row_w >= 460.0;
-                    let show_dots = row_w >= 230.0;
+                    ui.spacing_mut().item_spacing.y = 8.0;
                     for file in view.files {
-                        let file_comments: Vec<&Finding> = view.comments.iter().filter(|c| c.path == file.path).collect();
-                        let has_card = !file.lines.is_empty() || !file_comments.is_empty();
-                        if !show_desc_inline && !file.summary.is_empty() {
-                            let row_id = ui.id().with(("review-sum-row", &file.path));
-                            let hovered = ui
-                                .data(|d| d.get_temp::<egui::Rect>(row_id))
-                                .is_some_and(|r| ui.rect_contains_pointer(r));
-                            let drawn = Frame::new()
-                                .fill(if has_card && hovered { p().wash } else { Color32::TRANSPARENT })
-                                .corner_radius(8)
-                                .inner_margin(Margin::symmetric(6, 5))
-                                .show(ui, |ui| {
-                                    ui.set_width((row_w - 12.0).max(40.0));
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.horizontal(|ui| {
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.spacing_mut().item_spacing.x = 8.0;
-                                            if show_dots {
-                                                let dots_w = if file_comments.is_empty() { 14.0 } else { (file_comments.len().min(4) as f32) * 9.0 };
-                                                let (dots_r, _) = ui.allocate_exact_size(vec2(dots_w, 16.0), Sense::hover());
-                                                if file_comments.is_empty() {
-                                                    let g = ui.painter().layout_no_wrap(icon::CHECK.into(), icon_font(12.5), p().good);
-                                                    let at = pos2(dots_r.right() - g.size().x, dots_r.center().y - g.mesh_bounds.center().y);
-                                                    ui.painter().galley(at, g, p().good);
-                                                } else {
-                                                    let mut x = dots_r.right() - 4.0;
-                                                    for c in file_comments.iter().rev().take(4) {
-                                                        let (_, _, col, _) = severity_style(c.severity);
-                                                        ui.painter().circle_filled(pos2(x, dots_r.center().y), 3.5, col);
-                                                        x -= 9.0;
-                                                    }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let a = breathe(ui.ctx());
+                            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 12.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 3.0, p().agent.gamma_multiply(a));
+                            ui.add(egui::Label::new(RichText::new(&file.path).font(code_mono(12.0)).color(p().text)).truncate());
+                        });
+                    }
+                });
+            }
+            Reviewed::Running => {}
+            Reviewed::Found(_) => {
+                let body = if !view.summary.is_empty() {
+                    view.summary
+                } else if total_open == 0 && view.state != Reviewed::Found(0) && view.verdict.is_none() {
+                    "All flagged findings are dismissed."
+                } else {
+                    ""
+                };
+                if !body.is_empty() {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(body).size(14.0).color(p().text)).wrap());
+                }
+            }
+        }
+
+        let show_overview = matches!(view.state, Reviewed::Found(_))
+            && (view.files.len() > 1
+                || view.files.iter().any(|f| !f.summary.is_empty() || (f.lines.is_empty() && view.comments.iter().all(|c| c.path != f.path))));
+        if show_overview {
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let row_w = ui.available_width();
+                let show_desc_inline = row_w >= 460.0;
+                let show_dots = row_w >= 230.0;
+                for (row_idx, file) in view.files.iter().enumerate() {
+                    if row_idx > 0 {
+                        let line = ui.cursor();
+                        ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
+                    }
+                    let file_comments: Vec<&Finding> = view.comments.iter().filter(|c| c.path == file.path).collect();
+                    let has_card = !file.lines.is_empty() || !file_comments.is_empty();
+                    if !show_desc_inline && !file.summary.is_empty() {
+                        let row_id = ui.id().with(("review-sum-row", &file.path));
+                        let hovered = ui
+                            .data(|d| d.get_temp::<egui::Rect>(row_id))
+                            .is_some_and(|r| ui.rect_contains_pointer(r));
+                        let drawn = Frame::new()
+                            .fill(if has_card && hovered { p().wash } else { Color32::TRANSPARENT })
+                            .corner_radius(8)
+                            .inner_margin(Margin::symmetric(6, 7))
+                            .show(ui, |ui| {
+                                ui.set_width((row_w - 12.0).max(40.0));
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if show_dots {
+                                            let dots_w = if file_comments.is_empty() { 14.0 } else { (file_comments.len().min(4) as f32) * 9.0 };
+                                            let (dots_r, _) = ui.allocate_exact_size(vec2(dots_w, 16.0), Sense::hover());
+                                            if file_comments.is_empty() {
+                                                let g = ui.painter().layout_no_wrap(icon::CHECK.into(), icon_font(12.5), p().good);
+                                                let at = pos2(dots_r.right() - g.size().x, dots_r.center().y - g.mesh_bounds.center().y);
+                                                ui.painter().galley(at, g, p().good);
+                                            } else {
+                                                let mut x = dots_r.right() - 4.0;
+                                                for c in file_comments.iter().rev().take(4) {
+                                                    let (_, _, col, _) = severity_style(c.severity);
+                                                    ui.painter().circle_filled(pos2(x, dots_r.center().y), 3.5, col);
+                                                    x -= 9.0;
                                                 }
                                             }
-                                            if file.added > 0 || file.removed > 0 {
-                                                ui.label(line_counts(file.added, file.removed));
-                                            }
-                                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                                ui.add(egui::Label::new(RichText::new(&file.path).font(code_mono(12.0)).color(p().text)).truncate().selectable(false));
-                                            });
+                                        }
+                                        if file.added > 0 || file.removed > 0 {
+                                            ui.label(line_counts(file.added, file.removed));
+                                        }
+                                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                            ui.add(egui::Label::new(RichText::new(&file.path).font(code_mono(12.0)).color(p().text)).truncate().selectable(false));
                                         });
                                     });
-                                    ui.add(egui::Label::new(RichText::new(&file.summary).size(12.0).color(p().muted)).wrap().selectable(false));
                                 });
-                            ui.data_mut(|d| d.insert_temp(row_id, drawn.response.rect));
-                            if has_card {
-                                let resp = ui.interact(drawn.response.rect, row_id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &file.path));
-                                if resp.clicked() {
-                                    *jump = Some(file.path.clone());
-                                }
-                            }
-                            continue;
-                        }
-                        let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 30.0), if has_card { Sense::click() } else { Sense::hover() });
-                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &file.path));
-                        let bg = row_fill(ui, &resp, false);
-                        if bg != Color32::TRANSPARENT {
-                            ui.painter().rect_filled(rect.expand2(vec2(6.0, 0.0)), 8, bg);
-                        }
-                        let inner = rect;
-                        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
-                        rui.spacing_mut().item_spacing.x = 12.0;
-                        rui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            if show_dots {
-                                let (dots_r, _) = ui.allocate_exact_size(vec2(34.0, 16.0), Sense::hover());
-                                if file_comments.is_empty() {
-                                    let g = ui.painter().layout_no_wrap(icon::CHECK.into(), icon_font(12.5), p().good);
-                                    let at = pos2(dots_r.right() - g.size().x, dots_r.center().y - g.mesh_bounds.center().y);
-                                    ui.painter().galley(at, g, p().good);
-                                } else {
-                                    let mut x = dots_r.right() - 4.0;
-                                    for c in file_comments.iter().rev().take(4) {
-                                        let (_, _, col, _) = severity_style(c.severity);
-                                        ui.painter().circle_filled(pos2(x, dots_r.center().y), 3.5, col);
-                                        x -= 9.0;
-                                    }
-                                }
-                            }
-                            if file.added > 0 || file.removed > 0 {
-                                ui.label(line_counts(file.added, file.removed));
-                            }
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 12.0;
-                                let path_w = if show_desc_inline { (inner.width() * 0.34).clamp(110.0, 220.0) } else { ui.available_width() };
-                                ui.allocate_ui_with_layout(vec2(path_w, inner.height()), Layout::left_to_right(Align::Center), |ui| {
-                                    ui.set_max_width(path_w);
-                                    ui.add(egui::Label::new(RichText::new(&file.path).font(code_mono(12.0)).color(p().text)).truncate().selectable(false));
-                                });
-                                if show_desc_inline && !file.summary.is_empty() {
-                                    ui.add(egui::Label::new(RichText::new(&file.summary).size(12.5).color(p().muted)).truncate().selectable(false));
-                                }
+                                ui.add(egui::Label::new(RichText::new(&file.summary).size(12.0).color(p().muted)).wrap().selectable(false));
                             });
-                        });
-                        if has_card && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            *jump = Some(file.path.clone());
+                        ui.data_mut(|d| d.insert_temp(row_id, drawn.response.rect));
+                        if has_card {
+                            let resp = ui.interact(drawn.response.rect, row_id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &file.path));
+                            if resp.clicked() {
+                                *jump = Some(file.path.clone());
+                            }
                         }
+                        continue;
                     }
-                });
-            }
-        });
+                    let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 34.0), if has_card { Sense::click() } else { Sense::hover() });
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &file.path));
+                    let bg = row_fill(ui, &resp, false);
+                    if bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(rect, 8, bg);
+                    }
+                    let inner = rect.shrink2(vec2(4.0, 0.0));
+                    let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
+                    rui.spacing_mut().item_spacing.x = 12.0;
+                    rui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if show_dots {
+                            let (dots_r, _) = ui.allocate_exact_size(vec2(34.0, 16.0), Sense::hover());
+                            if file_comments.is_empty() {
+                                let g = ui.painter().layout_no_wrap(icon::CHECK.into(), icon_font(12.5), p().good);
+                                let at = pos2(dots_r.right() - g.size().x, dots_r.center().y - g.mesh_bounds.center().y);
+                                ui.painter().galley(at, g, p().good);
+                            } else {
+                                let mut x = dots_r.right() - 4.0;
+                                for c in file_comments.iter().rev().take(4) {
+                                    let (_, _, col, _) = severity_style(c.severity);
+                                    ui.painter().circle_filled(pos2(x, dots_r.center().y), 3.5, col);
+                                    x -= 9.0;
+                                }
+                            }
+                        }
+                        if file.added > 0 || file.removed > 0 {
+                            ui.label(line_counts(file.added, file.removed));
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            let path_w = if show_desc_inline { (inner.width() * 0.34).clamp(110.0, 220.0) } else { ui.available_width() };
+                            ui.allocate_ui_with_layout(vec2(path_w, inner.height()), Layout::left_to_right(Align::Center), |ui| {
+                                ui.set_max_width(path_w);
+                                ui.add(egui::Label::new(RichText::new(&file.path).font(code_mono(12.0)).color(p().text)).truncate().selectable(false));
+                            });
+                            if show_desc_inline && !file.summary.is_empty() {
+                                ui.add(egui::Label::new(RichText::new(&file.summary).size(12.5).color(p().muted)).truncate().selectable(false));
+                            }
+                        });
+                    });
+                    if has_card && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        *jump = Some(file.path.clone());
+                    }
+                }
+            });
+        }
+    });
 }
 
 fn suggestion_box(ui: &mut Ui, id: egui::Id, before: &str, after: &str, actions: &mut Vec<CardAction>) {
     Frame::new()
         .fill(p().code_bg)
-        .stroke(Stroke::new(1.0, p().line))
-        .corner_radius(9)
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
-            Frame::new().inner_margin(Margin::symmetric(10, 5)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Suggested change").font(medium(11.0)).color(p().faint));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let copy = action_pill(ui, icon::COPY, "Copy", p().muted, Color32::TRANSPARENT, Color32::TRANSPARENT);
-                        if copy.on_hover_text("Copy suggested change").clicked() {
-                            actions.push(CardAction::Copy(after.to_string()));
-                        }
-                    });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Suggested change").size(12.0).color(p().faint));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let copy = action_pill(ui, icon::COPY, "Copy", p().muted, Color32::TRANSPARENT, Color32::TRANSPARENT);
+                    if copy.on_hover_text("Copy suggested change").clicked() {
+                        actions.push(CardAction::Copy(after.to_string()));
+                    }
                 });
             });
-            ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().min.y, Stroke::new(1.0, p().line));
+            ui.add_space(6.0);
             egui::ScrollArea::horizontal().id_salt(id).auto_shrink([false, true]).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.spacing_mut().interact_size.y = 0.0;
                 if !before.is_empty() {
                     for line in before.lines() {
-                        Frame::new().fill(p().bad.gamma_multiply(0.10)).inner_margin(Margin::symmetric(10, 2)).show(ui, |ui| {
+                        Frame::new().fill(p().bad.gamma_multiply(0.10)).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -496,7 +486,7 @@ fn suggestion_box(ui: &mut Ui, id: egui::Id, before: &str, after: &str, actions:
                     }
                 }
                 for line in after.lines() {
-                    Frame::new().fill(p().good.gamma_multiply(0.10)).inner_margin(Margin::symmetric(10, 2)).show(ui, |ui| {
+                    Frame::new().fill(p().good.gamma_multiply(0.10)).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
@@ -506,36 +496,32 @@ fn suggestion_box(ui: &mut Ui, id: egui::Id, before: &str, after: &str, actions:
                     });
                 }
             });
-            ui.add_space(5.0);
         });
 }
 
 fn finding_card(
     ui: &mut Ui,
     id: egui::Id,
-    by: Provider,
+    _by: Provider,
     item: &CommentItem<'_>,
     actions: &mut Vec<CardAction>,
 ) {
     let finding = item.finding;
-    let (sev_label, _, sev_fg, sev_bg) = severity_style(finding.severity);
+    let (sev_label, _, sev_fg, _) = severity_style(finding.severity);
     let stripe_color = if item.sent { p().good } else { sev_fg };
     let width = ui.available_width();
     let frame = Frame::new()
-        .fill(p().raised)
-        .stroke(Stroke::new(1.0, p().line.gamma_multiply(0.85)))
-        .corner_radius(12)
-        .inner_margin(Margin { left: 17, right: 15, top: 13, bottom: 13 });
+        .outer_margin(Margin::symmetric(0, 8))
+        .inner_margin(Margin { left: 16, right: 0, top: 4, bottom: 4 });
     let drawn = frame.show(ui, |ui| {
-        ui.set_width((width - 34.0).max(40.0));
-        ui.spacing_mut().item_spacing.y = 9.0;
+        ui.set_width((width - 16.0).max(40.0));
+        ui.spacing_mut().item_spacing.y = 8.0;
 
         let draw_badges = |ui: &mut Ui| {
-            ui.add(provider_logo(by, 14.0));
             if item.sent {
-                chip(ui, "Sent to agent", p().good, p().good.gamma_multiply(0.14));
+                ui.label(RichText::new("Sent to agent").font(medium(13.0)).color(p().good));
             } else {
-                chip(ui, sev_label, sev_fg, sev_bg);
+                ui.label(RichText::new(sev_label).font(medium(13.0)).color(sev_fg));
             }
             if let Some((status_label, status_color, ref tip)) = item.status {
                 let r = ui.scope(|ui| chip(ui, status_label, status_color, status_color.gamma_multiply(0.12))).response;
@@ -548,9 +534,9 @@ fn finding_card(
         if ui.available_width() >= 360.0 {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(format!("L{}", finding.line)).font(mono(11.5)).color(p().faint));
+                    ui.label(RichText::new(format!("L{}", finding.line)).font(mono(12.0)).color(p().faint));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         draw_badges(ui);
                         if !finding.title.is_empty() {
                             ui.add(egui::Label::new(RichText::new(&finding.title).font(medium(13.0)).color(p().text)).truncate());
@@ -560,11 +546,11 @@ fn finding_card(
             });
         } else {
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 5.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
                     draw_badges(ui);
-                    ui.label(RichText::new(format!("L{}", finding.line)).font(mono(11.5)).color(p().faint));
+                    ui.label(RichText::new(format!("L{}", finding.line)).font(mono(12.0)).color(p().faint));
                 });
                 if !finding.title.is_empty() {
                     ui.add(egui::Label::new(RichText::new(&finding.title).font(medium(13.0)).color(p().text)).wrap());
@@ -585,7 +571,7 @@ fn finding_card(
             } else {
                 let fix = ui
                     .add_enabled_ui(item.fix_enabled, |ui| {
-                        action_pill(ui, icon::LIGHTNING, "Fix", p().agent, p().agent.gamma_multiply(0.14), p().agent)
+                        action_pill(ui, icon::LIGHTNING, "Fix", p().text, p().tint, p().line)
                     })
                     .inner
                     .on_hover_text(item.fix_tip)
@@ -605,8 +591,8 @@ fn finding_card(
         });
     });
     let card_rect = drawn.response.rect;
-    let bar = egui::Rect::from_min_max(card_rect.left_top() + vec2(1.0, 6.0), pos2(card_rect.left() + 4.0, card_rect.bottom() - 6.0));
-    ui.painter().rect_filled(bar, 2.0, stripe_color);
+    let bar = egui::Rect::from_min_max(card_rect.left_top(), pos2(card_rect.left() + 3.0, card_rect.bottom()));
+    ui.painter().rect_filled(bar, 0.0, stripe_color);
 }
 
 pub(super) fn file_diff_card(
@@ -624,21 +610,17 @@ pub(super) fn file_diff_card(
     let notes: Vec<&CommentItem<'_>> = comments.iter().filter(|c| c.finding.severity == Severity::Note).collect();
     let openness = disclosure_openness(ui.ctx(), id, open);
 
-    let card_frame = Frame::new()
-        .fill(p().raised)
-        .stroke(Stroke::new(1.0, p().line.gamma_multiply(0.8)))
-        .corner_radius(14);
-    card_frame.show(ui, |ui| {
+    ui.vertical(|ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
 
         let head_w = ui.available_width();
-        let (head_rect, head_resp) = ui.allocate_exact_size(vec2(head_w, 42.0), Sense::click());
+        let (head_rect, head_resp) = ui.allocate_exact_size(vec2(head_w, 40.0), Sense::click());
         head_resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, &file.path));
         if head_resp.hovered() || head_resp.has_focus() {
-            ui.painter().rect_filled(head_rect, CornerRadius { nw: 14, ne: 14, sw: if open { 0 } else { 14 }, se: if open { 0 } else { 14 } }, p().wash);
+            ui.painter().rect_filled(head_rect, 8, p().wash);
         }
-        let inner = head_rect.shrink2(vec2(14.0, 0.0));
+        let inner = head_rect.shrink2(vec2(4.0, 0.0));
         let mut hui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
         hui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
@@ -649,163 +631,147 @@ pub(super) fn file_diff_card(
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let (caret_r, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
                 disclosure_caret(ui, caret_r, openness, p().faint, 12.0);
-                ui.add(egui::Label::new(RichText::new(&file.path).font(code_mono(12.5)).color(p().text)).truncate().selectable(false));
+                ui.add(egui::Label::new(RichText::new(&file.path).font(code_mono(13.0)).color(p().text)).truncate().selectable(false));
                 if !primary.is_empty() {
                     chip(ui, &primary.len().to_string(), p().muted, p().tint);
                 }
             });
         });
+        ui.painter().hline(head_rect.x_range(), head_rect.bottom(), Stroke::new(1.0, p().line));
         if head_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             state.open = !open;
         }
 
         disclosure_body(ui, id, open, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().min.y, Stroke::new(1.0, p().line));
+            ui.add_space(6.0);
+            let mut matched = vec![false; primary.len()];
 
-            let foot = CornerRadius { nw: 0, ne: 0, sw: 13, se: 13 };
-            Frame::new().fill(p().page).corner_radius(foot).inner_margin(Margin { left: 0, right: 0, top: 0, bottom: 8 }).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let mut matched = vec![false; primary.len()];
-
-                if !file.lines.is_empty() {
-                    let all_id = id.with("all-lines");
-                    let limit = if ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false) {
-                        usize::MAX
-                    } else {
-                        diff::LINE_LIMIT
-                    };
-                    let line_count = file.lines.len().min(file.nums.len());
-                    let shown = line_count.min(limit);
-                    let gutter = diff::gutter_width(&file.nums[..shown]);
-                    let chunks = diff::chunks(&file.lines[..shown]);
-                    for (chunk_idx, range) in chunks.into_iter().enumerate() {
-                        let header = file.lines[range.start].starts_with("@@");
-                        if header {
-                            Frame::new().fill(p().code_bg).inner_margin(Margin::symmetric(14, 5)).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.add(egui::Label::new(RichText::new(&file.lines[range.start]).font(code_mono(11.0)).color(p().faint)).truncate());
-                            });
-                            ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().min.y, Stroke::new(1.0, p().line));
-                        }
-                        let body = range.start + usize::from(header)..range.end;
-                        let pairs = diff::pairs(&file.lines[..shown], body.clone());
-                        let marks = diff::highlights(&file.lines[..shown], &pairs);
-                        for idx in body {
-                            let line = &file.lines[idx];
-                            let nums = file.nums[idx];
-                            let (fg, bg) = changes::diff_colors(line);
-                            let mark = marks.get(&idx).map(|m| m.start + 1..m.end + 1);
-                            let line_hits: Vec<usize> = primary
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, c)| matches_line(c.finding, nums))
-                                .map(|(i, _)| i)
-                                .collect();
-                            let stripe = line_hits
-                                .iter()
-                                .filter(|&&i| !primary[i].sent)
-                                .map(|&i| severity_style(primary[i].finding.severity).2)
-                                .next();
-                            let row_rect = Frame::new()
-                                .fill(bg)
-                                .inner_margin(Margin { left: (gutter * 2.0 + 18.0).clamp(0.0, 127.0) as i8, right: 14, top: 2, bottom: 2 })
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    egui::ScrollArea::horizontal().id_salt(id.with(("line", chunk_idx, idx))).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-                                        ui.add(egui::Label::new(diff::code(line, fg, mark)).extend());
-                                    });
-                                })
-                                .response
-                                .rect;
-                            if let Some(color) = stripe {
-                                let mark_rect = egui::Rect::from_min_max(row_rect.left_top(), pos2(row_rect.left() + 3.0, row_rect.bottom()));
-                                ui.painter().rect_filled(mark_rect, 0, color);
-                            }
-                            diff::number(ui, row_rect.left() + 6.0 + gutter, row_rect.center().y, nums.0);
-                            diff::number(ui, row_rect.left() + 6.0 + gutter * 2.0, row_rect.center().y, nums.1);
-
-                            for hit in line_hits {
-                                matched[hit] = true;
-                                let c = primary[hit];
-                                ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().min.y, Stroke::new(1.0, p().line));
-                                Frame::new().fill(p().page).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    finding_card(ui, id.with(("f", idx, hit)), by, c, actions);
-                                });
-                                ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().min.y, Stroke::new(1.0, p().line));
-                            }
-                        }
-                    }
-                    if line_count > shown {
-                        let more = line_count - shown;
-                        let label = format!("Show {more} more line{}", plural(more));
-                        Frame::new().fill(p().page).inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
-                            let btn = egui::Button::new(RichText::new(label).size(12.0).color(p().text))
-                                .fill(p().raised)
-                                .stroke(Stroke::new(1.0, p().line))
-                                .corner_radius(8)
-                                .min_size(vec2(0.0, 24.0));
-                            if ui.add(btn).clicked() {
-                                ui.data_mut(|d| d.insert_temp(all_id, true));
-                            }
-                        });
-                    }
-                }
-
-                let unmatched: Vec<(usize, &CommentItem<'_>)> = primary
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| !matched[*i])
-                    .map(|(i, &c)| (i, c))
-                    .collect();
-                if !unmatched.is_empty() {
-                    Frame::new().fill(p().page).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 10.0;
-                        for (i, c) in unmatched {
-                            finding_card(ui, id.with(("u", i)), by, c, actions);
-                        }
-                    });
-                }
-
-                if !notes.is_empty() {
-                    let note_id = id.with("notes");
-                    let note_openness = disclosure_openness(ui.ctx(), note_id, notes_open);
-                    ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().min.y, Stroke::new(1.0, p().line));
-                    let (nrow, nresp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
-                    let label = format!("Low-priority note{}", plural(notes.len()));
-                    nresp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, notes_open, &label));
-                    if nresp.hovered() || nresp.has_focus() {
-                        ui.painter().rect_filled(nrow, 0, p().wash);
-                    }
-                    let ninner = nrow.shrink2(vec2(14.0, 0.0));
-                    let mut nui = ui.new_child(egui::UiBuilder::new().max_rect(ninner).layout(Layout::left_to_right(Align::Center)));
-                    nui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(if notes_open { "Hide" } else { "Show" }).size(11.5).color(p().faint));
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 7.0;
-                            let (caret_r, _) = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
-                            disclosure_caret(ui, caret_r, note_openness, p().faint, 12.0);
-                            chip(ui, &notes.len().to_string(), p().link, p().link.gamma_multiply(0.12));
-                            ui.label(RichText::new(label).size(12.0).color(p().muted));
-                        });
-                    });
-                    if nresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        state.notes_open = !notes_open;
-                    }
-                    disclosure_body(ui, note_id, notes_open, |ui| {
-                        Frame::new().fill(p().page).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+            if !file.lines.is_empty() {
+                let all_id = id.with("all-lines");
+                let limit = if ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false) {
+                    usize::MAX
+                } else {
+                    diff::LINE_LIMIT
+                };
+                let line_count = file.lines.len().min(file.nums.len());
+                let shown = line_count.min(limit);
+                let gutter = diff::gutter_width(&file.nums[..shown]);
+                let chunks = diff::chunks(&file.lines[..shown]);
+                for (chunk_idx, range) in chunks.into_iter().enumerate() {
+                    let header = file.lines[range.start].starts_with("@@");
+                    if header {
+                        Frame::new().fill(p().code_bg).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.spacing_mut().item_spacing.y = 10.0;
-                            for (i, c) in notes.iter().enumerate() {
-                                finding_card(ui, note_id.with(i), by, c, actions);
-                            }
+                            ui.add(egui::Label::new(RichText::new(&file.lines[range.start]).font(code_mono(11.0)).color(p().faint)).truncate());
                         });
+                    }
+                    let body = range.start + usize::from(header)..range.end;
+                    let pairs = diff::pairs(&file.lines[..shown], body.clone());
+                    let marks = diff::highlights(&file.lines[..shown], &pairs);
+                    for idx in body {
+                        let line = &file.lines[idx];
+                        let nums = file.nums[idx];
+                        let (fg, bg) = changes::diff_colors(line);
+                        let mark = marks.get(&idx).map(|m| m.start + 1..m.end + 1);
+                        let line_hits: Vec<usize> = primary
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| matches_line(c.finding, nums))
+                            .map(|(i, _)| i)
+                            .collect();
+                        let stripe = line_hits
+                            .iter()
+                            .filter(|&&i| !primary[i].sent)
+                            .map(|&i| severity_style(primary[i].finding.severity).2)
+                            .next();
+                        let row_rect = Frame::new()
+                            .fill(bg)
+                            .inner_margin(Margin { left: (gutter * 2.0 + 18.0).clamp(0.0, 127.0) as i8, right: 8, top: 2, bottom: 2 })
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::ScrollArea::horizontal().id_salt(id.with(("line", chunk_idx, idx))).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                                    ui.add(egui::Label::new(diff::code(line, fg, mark)).extend());
+                                });
+                            })
+                            .response
+                            .rect;
+                        if let Some(color) = stripe {
+                            let mark_rect = egui::Rect::from_min_max(row_rect.left_top(), pos2(row_rect.left() + 3.0, row_rect.bottom()));
+                            ui.painter().rect_filled(mark_rect, 0, color);
+                        }
+                        diff::number(ui, row_rect.left() + 6.0 + gutter, row_rect.center().y, nums.0);
+                        diff::number(ui, row_rect.left() + 6.0 + gutter * 2.0, row_rect.center().y, nums.1);
+
+                        for hit in line_hits {
+                            matched[hit] = true;
+                            let c = primary[hit];
+                            finding_card(ui, id.with(("f", idx, hit)), by, c, actions);
+                        }
+                    }
+                }
+                if line_count > shown {
+                    let more = line_count - shown;
+                    let label = format!("Show {more} more line{}", plural(more));
+                    Frame::new().inner_margin(Margin::symmetric(0, 8)).show(ui, |ui| {
+                        let btn = egui::Button::new(RichText::new(label).size(12.0).color(p().text))
+                            .fill(p().tint)
+                            .corner_radius(8)
+                            .min_size(vec2(0.0, 24.0));
+                        if ui.add(btn).clicked() {
+                            ui.data_mut(|d| d.insert_temp(all_id, true));
+                        }
                     });
                 }
-            });
+            }
+
+            let unmatched: Vec<(usize, &CommentItem<'_>)> = primary
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !matched[*i])
+                .map(|(i, &c)| (i, c))
+                .collect();
+            if !unmatched.is_empty() {
+                ui.add_space(4.0);
+                for (i, c) in unmatched {
+                    finding_card(ui, id.with(("u", i)), by, c, actions);
+                }
+            }
+
+            if !notes.is_empty() {
+                let note_id = id.with("notes");
+                let note_openness = disclosure_openness(ui.ctx(), note_id, notes_open);
+                ui.add_space(4.0);
+                ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().min.y, Stroke::new(1.0, p().line));
+                let (nrow, nresp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+                let label = format!("Low-priority note{}", plural(notes.len()));
+                nresp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, notes_open, &label));
+                if nresp.hovered() || nresp.has_focus() {
+                    ui.painter().rect_filled(nrow, 8, p().wash);
+                }
+                let ninner = nrow.shrink2(vec2(4.0, 0.0));
+                let mut nui = ui.new_child(egui::UiBuilder::new().max_rect(ninner).layout(Layout::left_to_right(Align::Center)));
+                nui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(if notes_open { "Hide" } else { "Show" }).size(11.5).color(p().faint));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let (caret_r, _) = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
+                        disclosure_caret(ui, caret_r, note_openness, p().faint, 12.0);
+                        chip(ui, &notes.len().to_string(), p().link, p().link.gamma_multiply(0.12));
+                        ui.label(RichText::new(label).size(12.0).color(p().muted));
+                    });
+                });
+                if nresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    state.notes_open = !notes_open;
+                }
+                disclosure_body(ui, note_id, notes_open, |ui| {
+                    ui.add_space(4.0);
+                    for (i, c) in notes.iter().enumerate() {
+                        finding_card(ui, note_id.with(i), by, c, actions);
+                    }
+                });
+            }
+            ui.add_space(8.0);
         });
     });
 }
@@ -887,7 +853,7 @@ impl App {
                     ui.add_space(pad_x);
                     ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                         ui.set_width(col_w);
-                        ui.spacing_mut().item_spacing.y = 16.0;
+                        ui.spacing_mut().item_spacing.y = 0.0;
 
                         summary_card(
                             ui,
@@ -903,6 +869,7 @@ impl App {
                             },
                             &mut jump,
                         );
+                        ui.add_space(18.0);
 
                         if state != Reviewed::Failed && !files.is_empty() {
                             for (idx, file) in files.iter().enumerate() {
