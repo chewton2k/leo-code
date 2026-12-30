@@ -1887,7 +1887,7 @@ impl App {
                     for step in plan {
                         let (glyph, color) = match step.status {
                             StepStatus::Done => (icon::CHECK, p().muted),
-                            StepStatus::Active => (icon::ARROW_RIGHT, if t.busy() { p().agent } else { p().text }),
+                            StepStatus::Active => (icon::ARROW_RIGHT, if t.busy() { p().running } else { p().text }),
                             StepStatus::Pending => (icon::CIRCLE, p().text),
                         };
                         ui.horizontal_top(|ui| {

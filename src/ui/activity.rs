@@ -141,7 +141,7 @@ impl App {
                 list(egui::Id::new(("helpers", &t.id))).show(ui, |ui| {
                     for (helper, child) in ordered(&t.helpers) {
                         let color = match helper.status {
-                            HelperStatus::Running => p().agent,
+                            HelperStatus::Running => p().running,
                             HelperStatus::Done => p().good,
                             HelperStatus::Failed => p().bad,
                             HelperStatus::Stopped => p().faint,

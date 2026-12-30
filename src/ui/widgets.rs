@@ -112,9 +112,9 @@ pub fn breathe(ctx: &egui::Context) -> f32 {
 }
 
 /// leo's ink-blot mark (from leo-cli's `leo-mark`), drawn in a square of `size`.
-/// It breathes in agent blue, the busy colour; any other colour stays still so idle screens never repaint.
+/// It breathes in the busy colours; any other colour stays still so idle screens never repaint.
 pub fn blot(ui: &mut Ui, size: f32, color: Color32) -> egui::Response {
-    let color = if color == p().agent { color.gamma_multiply(breathe(ui.ctx())) } else { color };
+    let color = if color == p().agent || color == p().running { color.gamma_multiply(breathe(ui.ctx())) } else { color };
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(size.max(16.0)), Sense::hover());
     let p = |x: f32, y: f32| rect.center() + egui::vec2(x - 50.0, y - 50.0) * (size / 100.0);
     const C: [[f32; 8]; 12] = [
@@ -246,7 +246,8 @@ pub(super) fn agent_mark(ui: &mut Ui, (art, who): &(String, String), provider: P
 
 pub(super) fn status_color(t: &Thread) -> Color32 {
     match t.status {
-        Status::Running | Status::WaitingApproval => p().agent,
+        Status::Running => p().running,
+        Status::WaitingApproval => p().warn,
         Status::Failed => p().bad,
         Status::Idle if t.is_worker() && t.final_text.is_some() && !t.last_turn_stopped => p().good,
         _ => p().faint,

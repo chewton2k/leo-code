@@ -1184,7 +1184,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(tag(&count.to_string()));
                 if needs_you {
-                    ui.label(RichText::new("Needs you").size(12.0).color(p().agent));
+                    ui.label(RichText::new("Needs you").size(12.0).color(p().warn));
                 }
             });
         })
@@ -1250,7 +1250,7 @@ impl App {
                         let resp = row(ui, &agent.title, agent.id == t.id, 0.0, |ui| {
                             agent_mark(ui, &face(agent), agent.provider, Some(status_color(agent)));
                             if agent.status == Status::WaitingApproval {
-                                ui.label(RichText::new("Needs you").size(12.0).color(p().agent));
+                                ui.label(RichText::new("Needs you").size(12.0).color(p().warn));
                             }
                             ui.add(egui::Label::new(RichText::new(&agent.title).color(p().text)).truncate());
                         });
@@ -1649,7 +1649,7 @@ impl App {
                         } else if all_done {
                             (icon::CHECK, p().good)
                         } else {
-                            (icon::CLOCK, p().agent)
+                            (icon::CLOCK, p().running)
                         };
                         let summary = activity_summary(t.provider, run);
                         let head = ui.horizontal(|ui| {
@@ -2144,7 +2144,7 @@ impl App {
         let color = if failed {
             p().bad
         } else if !item.done {
-            p().agent
+            p().running
         } else {
             p().muted
         };
@@ -2334,11 +2334,11 @@ impl App {
                         match state {
                             Reviewed::Running if running => {
                                 let a = breathe(ui.ctx());
-                                let galley = ui.painter().layout_no_wrap("running".to_owned(), medium(11.5), p().agent);
+                                let galley = ui.painter().layout_no_wrap("running".to_owned(), medium(11.5), p().running);
                                 let (rect, response) = ui.allocate_exact_size(galley.size() + egui::vec2(26.0, 6.0), Sense::hover());
-                                ui.painter().rect_filled(rect, 6, p().agent.gamma_multiply(0.14));
-                                ui.painter().circle_filled(egui::pos2(rect.left() + 10.0, rect.center().y), 3.2, p().agent.gamma_multiply(a));
-                                ui.painter().galley(egui::pos2(rect.left() + 19.0, rect.center().y - galley.size().y / 2.0), galley, p().agent);
+                                ui.painter().rect_filled(rect, 6, p().running.gamma_multiply(0.14));
+                                ui.painter().circle_filled(egui::pos2(rect.left() + 10.0, rect.center().y), 3.2, p().running.gamma_multiply(a));
+                                ui.painter().galley(egui::pos2(rect.left() + 19.0, rect.center().y - galley.size().y / 2.0), galley, p().running);
                                 response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "running"));
                             }
                             Reviewed::Running => chip(ui, "stopped", p().muted, p().tint),
@@ -2479,7 +2479,7 @@ impl App {
         };
         let row = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            blot(ui, 12.0, p().agent);
+            blot(ui, 12.0, p().running);
             let secs = start.elapsed().as_secs();
             let mut parts = vec![step.clone(), if secs < 60 { format!("{secs}s") } else { format!("{}m {:02}s", secs / 60, secs % 60) }];
             // What else the turn is waiting on, so a long quiet step never reads as a hang.
@@ -2820,7 +2820,8 @@ impl App {
         let running = status == Status::Running;
         let stopping = status == Status::Stopping;
         let dot_color = match status {
-            Status::Running | Status::WaitingApproval | Status::Stopping => p().agent,
+            Status::Running | Status::Stopping => p().running,
+            Status::WaitingApproval => p().warn,
             Status::Failed => p().bad,
             Status::Idle if !stopped => p().good,
             _ => p().faint,
@@ -2838,7 +2839,7 @@ impl App {
         let verdict = (!busy && !report.trim().is_empty()).then(|| job_verdict(&report));
         let report_key = format!("job-report:{}", item.id);
         let report_open = self.expanded.contains(&report_key);
-        let border = if waiting { p().agent } else { p().line };
+        let border = if waiting { p().warn } else { p().line };
         card(p().raised).stroke(Stroke::new(if waiting { 1.5 } else { 1.0 }, border)).corner_radius(12).inner_margin(Margin::same(14)).shadow(lift()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -2853,7 +2854,7 @@ impl App {
                 });
             });
             if waiting {
-                ui.label(RichText::new("Needs you").size(12.5).color(p().agent));
+                ui.label(RichText::new("Needs you").size(12.5).color(p().warn));
             }
             if busy {
                 let mut meta = vec![model];
@@ -2874,7 +2875,7 @@ impl App {
                             ui.spacing_mut().item_spacing.y = 6.0;
                             for helper in &helpers {
                                 let (hc, pulse) = match helper.status {
-                                    "running" => (p().agent, true),
+                                    "running" => (p().running, true),
                                     "done" => (p().good, false),
                                     "failed" => (p().bad, false),
                                     _ => (p().faint, false),
@@ -3757,7 +3758,7 @@ pub(super) fn activity_summary(provider: Provider, run: &[&Item]) -> String {
 
 fn tool_result(provider: Provider, item: &Item) -> Option<(String, Option<Color32>, bool)> {
     if !item.done {
-        return Some(("running".into(), Some(p().agent), true));
+        return Some(("running".into(), Some(p().running), true));
     }
     if item.failed(provider) {
         return Some(("failed".into(), Some(p().bad), true));
@@ -5096,7 +5097,7 @@ mod tests {
         assert_eq!(tool_result(Provider::Claude, &run), Some(("failed".into(), Some(p().bad), true)));
 
         run.done = false;
-        assert_eq!(tool_result(Provider::Claude, &run), Some(("running".into(), Some(p().agent), true)));
+        assert_eq!(tool_result(Provider::Claude, &run), Some(("running".into(), Some(p().running), true)));
     }
 
     #[test]

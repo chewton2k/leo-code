@@ -123,7 +123,7 @@ fn status(captain: &Thread, all: &[Thread]) -> (&'static str, Color32, Pose) {
     if captain.status == Status::WaitingApproval || crew().any(|t| t.status == Status::WaitingApproval) {
         ("needs you", p().warn, Pose::Still)
     } else if captain.busy() || crew().any(Thread::busy) {
-        ("working", p().agent, Pose::Working)
+        ("working", p().running, Pose::Working)
     } else if captain.status == Status::Failed {
         ("failed", p().bad, Pose::Still)
     } else {

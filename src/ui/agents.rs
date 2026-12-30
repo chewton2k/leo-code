@@ -74,7 +74,7 @@ impl AgentGroup {
     fn color(self) -> Color32 {
         match self {
             AgentGroup::NeedsAttention => p().warn,
-            AgentGroup::Working => p().agent,
+            AgentGroup::Working => p().running,
             AgentGroup::Failed => p().bad,
             AgentGroup::Stopping | AgentGroup::Cancelled => p().warn,
             AgentGroup::Finished => p().good,
@@ -653,7 +653,7 @@ mod tests {
         assert_eq!(captains[0].status, AgentGroup::Working);
         assert!(captains[0].running);
         assert_eq!(needs[0].color, p().warn);
-        assert_eq!(working[0].color, p().agent);
+        assert_eq!(working[0].color, p().running);
         assert_eq!(failed[0].color, p().bad);
         assert_eq!(stopping[0].color, p().warn);
         assert_eq!(finished[0].color, p().good);

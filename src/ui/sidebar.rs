@@ -522,12 +522,12 @@ impl App {
         };
         let on_agents = self.show_agents && !self.history;
         let agents = row(ui, "Agents", on_agents, 0.0, |ui| {
-            ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::USERS_THREE).color(if live_agents > 0 { p().agent } else { p().faint })));
+            ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::USERS_THREE).color(if live_agents > 0 { p().running } else { p().faint })));
             ui.label(RichText::new("Agents").color(if on_agents { p().text } else { p().muted }));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if live_agents > 0 {
                     let badge = if waiting_agents > 0 { format!("{waiting_agents}!") } else { live_agents.to_string() };
-                    ui.label(RichText::new(badge).font(medium(11.5)).color(if waiting_agents > 0 { p().warn } else { p().agent }));
+                    ui.label(RichText::new(badge).font(medium(11.5)).color(if waiting_agents > 0 { p().warn } else { p().running }));
                 }
             });
         });
@@ -1009,7 +1009,7 @@ impl App {
                 }
             } else {
                 let mark = if t.busy() {
-                    blot(ui, 10.0, if t.archived { p().faint } else if t.status == Status::WaitingApproval { p().warn } else { p().agent })
+                    blot(ui, 10.0, if t.archived { p().faint } else if t.status == Status::WaitingApproval { p().warn } else { p().running })
                 } else {
                     dot(ui, if t.archived { p().faint } else { status_color(t) })
                 };
@@ -1089,7 +1089,7 @@ impl App {
                 if !settled && t.pinned {
                     ui.label(ico(icon::PUSH_PIN).size(12.0).color(p().faint)).on_hover_text("Pinned");
                 }
-                for (count, glyph, color, what) in [(waiting, icon::WARNING, p().agent, "need you"), (working, icon::CIRCLE_NOTCH, p().muted, "working")] {
+                for (count, glyph, color, what) in [(waiting, icon::WARNING, p().warn, "need you"), (working, icon::CIRCLE_NOTCH, p().running, "working")] {
                     if count > 0 {
                         ui.label(RichText::new(count.to_string()).size(12.0).color(color)).on_hover_text(format!("Agents {what}: {count}"));
                         ui.label(ico(glyph).size(12.0).color(color));
@@ -1124,7 +1124,7 @@ impl App {
                                 title_rect = Some(ui.add(title).rect);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
-                                    ui.add(egui::Label::new(RichText::new(state).size(12.0).color(p().agent)).truncate());
+                                    ui.add(egui::Label::new(RichText::new(state).size(12.0).color(p().running)).truncate());
                                     if let Some(branch) = &branch && ui.available_width() > 42.0 {
                                         ui.label(RichText::new("·").size(12.0).color(p().muted));
                                         ui.label(ico(icon::GIT_BRANCH).size(12.0).color(p().faint));
