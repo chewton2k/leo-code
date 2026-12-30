@@ -1762,7 +1762,7 @@ impl App {
                                     ui.set_invisible();
                                 }
                                 ui.spacing_mut().item_spacing.x = 2.0;
-                                ui.add_space(-6.0);
+                                ui.add_space(-5.0);
                                 let (glyph, color) = if copied { (icon::CHECK, p().good) } else { (icon::COPY, p().muted) };
                                 if reply_action(ui, glyph, color, if copied { "Copied" } else { "Copy message" }).clicked() {
                                     ui.ctx().copy_text(item.text.clone());
@@ -3226,7 +3226,8 @@ fn last_replies(items: &[Item], busy: bool) -> Vec<&str> {
 }
 
 fn reply_action(ui: &mut Ui, glyph: &str, color: Color32, label: &str) -> egui::Response {
-    let button = egui::Button::new(RichText::new(glyph).font(icon_font(16.0)).color(color)).frame_when_inactive(false).min_size(egui::vec2(28.0, 28.0));
+    ui.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
+    let button = egui::Button::new(RichText::new(glyph).font(icon_font(13.0)).color(color)).frame_when_inactive(false).min_size(egui::vec2(24.0, 24.0));
     let response = ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     response.on_hover_text(label)
