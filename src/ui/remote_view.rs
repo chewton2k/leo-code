@@ -176,7 +176,7 @@ pub(super) struct RemoteUi {
     last_transcript_poll: Option<(String, String, Instant)>,
     overview_open: bool,
     overview_initialized: bool,
-    this_mac_collapsed: bool,
+    pub(super) this_mac_collapsed: bool,
     drafts: HashMap<DraftKey, RemoteDraft>,
     stops: HashMap<(String, String), RemoteStopState>,
     approvals: HashMap<(String, String, String), RemoteApprovalState>,

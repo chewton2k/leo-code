@@ -85,7 +85,11 @@ pub(super) fn letter(name: &str) -> String {
 
 impl App {
     pub(super) fn project_icon(&mut self, ui: &mut Ui, project: &Project, size: f32) -> egui::Response {
-        let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::click());
+        self.project_badge(ui, project, size, Sense::click())
+    }
+
+    pub(super) fn project_badge(&mut self, ui: &mut Ui, project: &Project, size: f32, sense: Sense) -> egui::Response {
+        let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), sense);
         if !ui.is_rect_visible(rect) {
             return response;
         }

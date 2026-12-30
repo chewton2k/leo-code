@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) const FILTER: &str = "sidebar-filter";
+pub(super) const SETTLED: &str = "sidebar-settled";
 const RENAME: &str = "sidebar-rename";
 pub(super) const DELETE: &str = "sidebar-delete";
 const COLLAPSED: &str = "sidebar-collapsed";
@@ -9,12 +10,14 @@ pub(super) const REMOVE: &str = "sidebar-remove-project";
 pub(super) const FILTER_EDIT: &str = "sidebar-filter-edit";
 /// Below this height the menu scrolls with the threads and usage takes one line, or no thread would fit.
 const SHORT_WINDOW: f32 = 640.0;
+const SETTLED_HEIGHT: f32 = 34.0;
 
 pub(super) struct SidebarList {
     revision: u64,
     projects: Vec<Project>,
     threads: Vec<Thread>,
     index: HashMap<String, usize>,
+    settled: Vec<usize>,
     agents: HashMap<String, (usize, usize)>,
 }
 
@@ -244,8 +247,36 @@ pub(super) fn arrange(leads: Vec<&Thread>, sort: SidebarSort, needs_you: impl Fn
     out
 }
 
+pub(super) fn settled_order(mut leads: Vec<&Thread>) -> Vec<&Thread> {
+    leads.sort_by_key(|t| std::cmp::Reverse(t.last_active));
+    arrange(leads, SidebarSort::Created, |_| false, |_| false)
+}
+
 fn worktree_branch(st: &State, t: &Thread) -> Option<String> {
     t.cwd.as_deref().filter(|cwd| cwd.contains("/.leo/worktrees/")).map(|cwd| st.branch_of(cwd))
+}
+
+fn working_time(elapsed: Duration) -> (String, Duration) {
+    let secs = elapsed.as_secs();
+    let (unit, suffix) = match secs {
+        0..60 => (1, "s"),
+        60..3600 => (60, "m"),
+        3600..86400 => (3600, "h"),
+        _ => (86400, "d"),
+    };
+    (format!("{}{}", secs / unit, suffix), Duration::from_secs(secs - secs % unit + unit) - elapsed)
+}
+
+fn row_pull(t: &Thread, seen: Option<(u64, Option<bool>)>) -> Option<(u64, bool)> {
+    let from = t.harness.from.as_ref().and_then(|from| from.pull).unwrap_or_default();
+    let number = [t.harness.pull.number, from, t.settled_pull, seen.map_or(0, |p| p.0)].into_iter().find(|n| *n > 0)?;
+    if let Some((_, merged)) = seen.filter(|p| p.0 == number) {
+        return merged.map(|merged| (number, merged));
+    }
+    if number == t.settled_pull {
+        return t.merged.then_some((number, true));
+    }
+    Some((number, false))
 }
 
 fn menu_heading(ui: &mut Ui, text: &str) {
@@ -292,9 +323,13 @@ impl App {
                 summary.final_text = t.final_text.as_ref().map(|_| String::new());
                 summary
             }).collect();
-            let index = threads.iter().enumerate().map(|(at, t)| (t.id.clone(), at)).collect();
+            let index: HashMap<_, _> = threads.iter().enumerate().map(|(at, t)| (t.id.clone(), at)).collect();
             let agents = agent_counts(&threads).into_iter().map(|(id, counts)| (id.to_string(), counts)).collect();
-            Arc::new(SidebarList { revision: self.core.revision(), projects: st.projects.clone(), threads, index, agents })
+            let settled = settled_order(threads.iter().filter(|t| {
+                t.settled && !t.archived && t.parent.is_none() && !t.is_side_chat() && !State::is_captain_lead(t)
+                    && st.project(&t.project).is_some_and(|p| !p.archived)
+            }).collect()).iter().map(|t| index[&t.id]).collect();
+            Arc::new(SidebarList { revision: self.core.revision(), projects: st.projects.clone(), threads, index, agents, settled })
         };
         self.listed = Some(list.clone());
         list
@@ -373,11 +408,52 @@ impl App {
                 head_ui.label(RichText::new("Leo Code").font(medium(15.0)).color(p().text));
                 let short = ui.max_rect().height() < SHORT_WINDOW;
                 let room = (ui.available_height() - 52.0).max(0.0);
+                let listed = self.sidebar_list();
+                let filtering = ui.data(|d| d.get_temp::<String>(egui::Id::new(FILTER))).is_some_and(|q| !q.is_empty());
+                let show_settled = !filtering && !listed.settled.is_empty() && !(self.remote_ui.this_mac_collapsed && self.has_linked_macs());
+                if let Some(t) = self.thread.as_deref().and_then(|id| listed.get(id))
+                    && t.cwd.is_some() && t.cwd == self.side.dir
+                    && listed.projects.iter().any(|p| p.id == t.project && Some(&p.path) != t.cwd.as_ref())
+                    && let Some(pr) = self.branch_pr()
+                {
+                    let merged = match pr.state.as_str() { "MERGED" => Some(true), "OPEN" => Some(false), _ => None };
+                    ui.data_mut(|d| d.insert_temp(egui::Id::new(("thread-pull", &t.id)), (pr.number, merged)));
+                }
+                let id = egui::Id::new(SETTLED);
+                let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+                let progress = disclosure_openness(ui.ctx(), id, open);
+                let stride = SETTLED_HEIGHT + ui.spacing().item_spacing.y;
+                let rows = ((room - 390.0) / stride).floor().clamp(1.0, 6.0);
+                let height = rows.min(listed.settled.len() as f32) * stride * progress;
+                let room = if show_settled { (room - 36.0 - height).max(0.0) } else { room };
                 if short {
                     egui::ScrollArea::vertical().id_salt("sidebar-short").max_height(room).auto_shrink(false).show(ui, |ui| self.sidebar_body(ui, None));
                 } else {
                     let end = ui.cursor().top() + room;
                     self.sidebar_body(ui, Some(end));
+                }
+                if show_settled {
+                    let header = row_of(ui, 32.0, "Settled", false, 0.0, |ui| {
+                        ui.label(RichText::new("Settled").font(medium(13.0)).color(p().muted));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(14.0), Sense::hover());
+                            disclosure_caret(ui, rect, progress * 2.0 - 1.0, p().muted, 13.0);
+                            ui.label(RichText::new(listed.settled.len().to_string()).size(12.0).color(p().muted));
+                        });
+                    });
+                    if header.clicked() {
+                        ui.data_mut(|d| d.insert_temp(id, !open));
+                    }
+                    if height > 4.0 {
+                        let settled: Vec<_> = listed.settled.iter().map(|&i| &listed.threads[i]).collect();
+                        ui.scope(|ui| {
+                            ui.spacing_mut().scroll.floating = false;
+                            ui.spacing_mut().scroll.bar_width = 5.0;
+                            ui.multiply_opacity(progress);
+                            egui::ScrollArea::vertical().id_salt(SETTLED).min_scrolled_height(0.0).max_height(height - 4.0)
+                                .auto_shrink(false).show(ui, |ui| self.thread_rows(ui, &settled, &listed));
+                        });
+                    }
                 }
                 ui.add_space(4.0);
                 let (divider, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
@@ -505,6 +581,7 @@ impl App {
                 .desired_width(f32::INFINITY))
         };
         if edit.changed() {
+            ui.ctx().request_repaint();
             ui.data_mut(|data| data.remove::<(String, String)>(rename_id));
         }
         let listed = self.sidebar_list();
@@ -770,11 +847,15 @@ impl App {
         let proj_open = filtering || !collapsed.contains(&proj.id);
         disclosure_body(ui, fold_id, proj_open, |ui| {
             let archived_leads = list.threads.iter().filter(|t| t.project == proj.id && t.parent.is_none() && !t.is_side_chat() && t.archived).count();
-            let leads = project_threads.into_iter().filter(|t| t.parent.is_none() && !t.is_side_chat() && visible.contains(t.id.as_str())).rev().collect();
+            let mut leads: Vec<_> = project_threads.into_iter().filter(|t| t.parent.is_none() && !t.is_side_chat() && visible.contains(t.id.as_str())).rev().collect();
+            let had_threads = !leads.is_empty();
+            leads.retain(|t| filtering || !t.settled);
             let sort = self.core.lock().settings.sidebar_sort;
             let leads = arrange(leads, sort, |t| list.agents(&t.id).1 > 0, |t| self.thread_unread(t));
             if leads.is_empty() {
-                let empty_msg = if archived_leads > 0 && !filtering {
+                let empty_msg = if had_threads {
+                    "No active threads".to_string()
+                } else if archived_leads > 0 && !filtering {
                     format!("No active threads · {archived_leads} in History")
                 } else {
                     "No threads yet".to_string()
@@ -784,7 +865,6 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(empty_msg).color(p().faint)).truncate());
                 });
             }
-            let (settled, leads): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| !filtering && t.settled);
             let (pinned, recent): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| t.pinned);
             if !pinned.is_empty() {
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 22.0), Layout::left_to_right(Align::Center), |ui| {
@@ -799,21 +879,6 @@ impl App {
                 }
             }
             self.thread_rows(ui, &recent, list);
-            if !settled.is_empty() {
-                let settled_id = ui.id().with((&proj.id, "settled-threads"));
-                let settled_open = ui.ctx().data(|d| d.get_temp::<bool>(settled_id)).unwrap_or(false);
-                let settled_t = disclosure_openness(ui.ctx(), settled_id, settled_open);
-                let settled_resp = row_of(ui, 26.0, &format!("Settled · {}", settled.len()), false, 0.0, |ui| {
-                    let (space, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
-                    disclosure_caret(ui, space, settled_t, p().faint, 11.0);
-                    ui.label(RichText::new(format!("Settled · {}", settled.len())).size(12.0).color(p().muted));
-                });
-                let next_settled = if settled_resp.clicked() { !settled_open } else { settled_open };
-                if next_settled != settled_open {
-                    ui.ctx().data_mut(|d| d.insert_temp(settled_id, next_settled));
-                }
-                disclosure_body(ui, settled_id, next_settled, |ui| self.thread_rows(ui, &settled, list));
-            }
         });
     }
 
@@ -862,8 +927,17 @@ impl App {
         let mut draft = ui.data(|data| data.get_temp::<(String, String)>(rename_id)).filter(|(id, _)| id == &t.id).map(|(_, title)| title);
         // "Needs you" gets a line of its own, so asking never costs the title its room.
         let asks = t.status == Status::WaitingApproval && !t.archived && draft.is_none();
-        let height = if asks { 46.0 } else { self.thread_row_height() };
+        let settled = t.settled && ui.data(|d| d.get_temp::<String>(egui::Id::new(FILTER))).is_none_or(|q| q.is_empty());
+        let running = self.row_fields.0 && matches!(t.status, Status::Running | Status::Stopping) && !t.archived && draft.is_none();
+        let height = if settled { SETTLED_HEIGHT } else if running { 52.0 } else if asks { 46.0 } else { self.thread_row_height() };
         let slot = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), height));
+        if settled {
+            let key = egui::Id::new(SETTLED).with("reveal");
+            if ui.data(|d| d.get_temp::<String>(key)).as_ref() == Some(&t.id) {
+                ui.scroll_to_rect(slot, None);
+                ui.data_mut(|d| d.remove::<String>(key));
+            }
+        }
         if draft.is_none()
             && !ui.is_rect_visible(slot)
             && !ui.memory(|m| m.has_focus(ui.next_auto_id()))
@@ -883,13 +957,18 @@ impl App {
         let mut edit = None;
         let mut archive = false;
         let mut fold = false;
+        let mut over_action = false;
         let unread = !t.archived && (t.unread || (!selected && self.thread_unread(t)));
         let (show_status, show_plan, show_branch) = self.row_fields;
-        let branch = show_branch.then(|| worktree_branch(&self.core.lock(), t)).flatten();
+        let project = list.projects.iter().find(|p| p.id == t.project);
+        let pull = if !t.settled && !t.archived && t.status == Status::Idle {
+            row_pull(t, ui.data(|d| d.get_temp(egui::Id::new(("thread-pull", &t.id)))))
+        } else { None };
+        let branch = (running || show_branch).then(|| worktree_branch(&self.core.lock(), t)).flatten();
         let (working, waiting) = list.agents(&t.id);
         let word = match t.status {
             _ if t.archived => None,
-            Status::Running => Some(("Working", p().muted)),
+            Status::Running | Status::Stopping if !running => Some(("Working", p().muted)),
             Status::Failed => Some(("Failed", p().muted)),
             _ => None,
         };
@@ -911,32 +990,48 @@ impl App {
                 return;
             }
             let hovered = ui.rect_contains_pointer(ui.max_rect());
-            let mark = if t.busy() {
-                blot(ui, 10.0, if t.archived { p().faint } else { p().agent })
+            let dim = settled && !selected && !hovered;
+            if settled {
+                if let Some(project) = project {
+                    ui.scope(|ui| {
+                        if dim { ui.multiply_opacity(0.49); }
+                        self.project_badge(ui, project, 16.0, Sense::hover());
+                    });
+                }
             } else {
-                dot(ui, if t.archived { p().faint } else { status_color(t) })
-            };
-            if let Some((word, color)) = word {
-                if show_status && wide {
-                    ui.label(RichText::new(word).size(12.0).color(color));
+                let mark = if t.busy() {
+                    blot(ui, 10.0, if t.archived { p().faint } else { p().agent })
                 } else {
-                    mark.on_hover_text(word);
+                    dot(ui, if t.archived { p().faint } else { status_color(t) })
+                };
+                if let Some((word, color)) = word {
+                    if show_status && wide {
+                        ui.label(RichText::new(word).size(12.0).color(color));
+                    } else {
+                        mark.on_hover_text(word);
+                    }
                 }
             }
             ui.scope(|ui| {
-                if t.archived || t.settled {
+                if dim || !settled && (t.archived || t.settled) {
                     ui.multiply_opacity(0.5);
                 }
                 agent_mark(ui, &face(t), t.provider, None);
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if draft.is_none() {
-                    let age_text = if t.archived {
+                    let age_text = if let Some((n, _)) = pull {
+                        format!("PR #{n}")
+                    } else if running {
+                        String::new()
+                    } else if t.archived {
                         "archived".to_string()
                     } else {
                         compact_age(crate::core::unix_now(), t.last_active)
                     };
-                    let slot_w = if t.archived || t.settled { 52.0 } else { 28.0 };
+                    let slot_w = if pull.is_some() {
+                        ui.painter().layout_no_wrap(age_text.clone(), medium(12.0), p().good).size().x.max(28.0)
+                    } else if t.archived || t.settled { 52.0 } else { 28.0 };
                     let can_fold = t.can_fold() && working + waiting == 0;
                     let slot_id = ui.id().with(("thread-end", &t.id));
                     row_end_slot(
@@ -946,15 +1041,21 @@ impl App {
                         slot_w,
                         20.0,
                         |ui| {
-                            if !age_text.is_empty() {
+                            if let Some((_, merged)) = pull {
+                                ui.label(RichText::new(&age_text).font(medium(12.0)).color(if merged { p().merged } else { p().good }));
+                            } else if settled {
+                                if dim { ui.multiply_opacity(0.49); }
+                                ui.label(RichText::new(&age_text).size(12.0).color(p().muted));
+                            } else if !age_text.is_empty() {
                                 ui.label(RichText::new(&age_text).size(11.5).color(p().faint));
                             }
                         },
                         |ui| {
                             // small() skips Button's interact_size.y (28pt) clamp that shifted the icon 4pt below center.
-                            let action = |ui: &mut Ui, glyph, label| {
+                            let mut action = |ui: &mut Ui, glyph, label| {
                                 let button = ui.add(egui::Button::new(ico(glyph).color(p().muted)).frame(false).small().min_size(egui::vec2(20.0, 20.0)));
                                 button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+                                over_action |= button.contains_pointer();
                                 button.on_hover_text(label).clicked()
                             };
                             if t.archived || t.settled || !can_fold {
@@ -968,13 +1069,13 @@ impl App {
                         },
                     );
                 }
-                if unread {
+                if unread && !settled {
                     dot(ui, p().agent).on_hover_text("Unread");
                 }
-                if t.muted {
+                if !settled && t.muted {
                     ui.label(ico(icon::BELL_SLASH).size(12.0).color(p().faint)).on_hover_text("Notifications muted");
                 }
-                if t.pinned {
+                if !settled && t.pinned {
                     ui.label(ico(icon::PUSH_PIN).size(12.0).color(p().faint)).on_hover_text("Pinned");
                 }
                 for (count, glyph, color, what) in [(waiting, icon::WARNING, p().agent, "need you"), (working, icon::CIRCLE_NOTCH, p().muted, "working")] {
@@ -983,10 +1084,10 @@ impl App {
                         ui.label(ico(glyph).size(12.0).color(color));
                     }
                 }
-                if let Some((done, total)) = t.harness.progress().filter(|(done, total)| show_plan && (t.busy() || done < total)) {
+                if let Some((done, total)) = t.harness.progress().filter(|(done, total)| !settled && show_plan && (t.busy() || done < total)) {
                     ui.label(RichText::new(format!("{done}/{total}")).size(12.0).color(p().faint)).on_hover_text("Plan steps done");
                 }
-                if let Some(branch) = branch.as_ref().filter(|_| ui.available_width() >= 140.0) {
+                if let Some(branch) = branch.as_ref().filter(|_| !running && !settled && ui.available_width() >= 140.0) {
                     let size = egui::vec2((ui.available_width() * 0.4).min(96.0), 20.0);
                     ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
                         ui.add(egui::Label::new(RichText::new(branch).font(mono(11.0)).color(p().faint)).truncate()).on_hover_text(branch);
@@ -996,10 +1097,31 @@ impl App {
                     if let Some(title) = &mut draft {
                         edit = Some(ui.add(egui::TextEdit::singleline(title).id(edit_id).desired_width(f32::INFINITY).text_color(color)));
                     } else {
-                        let title = RichText::new(model.as_deref().unwrap_or(&t.title)).color(color);
+                        if dim { ui.multiply_opacity(0.68); }
+                        let title = RichText::new(model.as_deref().unwrap_or(&t.title)).color(if settled || running { p().text } else { color });
                         let title = if unread { title.font(medium(egui::TextStyle::Body.resolve(ui.style()).size)) } else { title };
                         let title = egui::Label::new(title).truncate();
-                        if asks {
+                        if running {
+                            let mut state = "Working".to_string();
+                            if let Some((start, _)) = self.core.turn_started_at(&t.id, t.turn) {
+                                let (elapsed, next) = working_time(start.elapsed());
+                                ui.ctx().request_repaint_after(next);
+                                state.push_str(&format!(" · {elapsed}"));
+                            }
+                            ui.vertical(|ui| {
+                                ui.add_space(4.0);
+                                title_rect = Some(ui.add(title).rect);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.add(egui::Label::new(RichText::new(state).size(12.0).color(p().agent)).truncate());
+                                    if let Some(branch) = &branch && ui.available_width() > 42.0 {
+                                        ui.label(RichText::new("·").size(12.0).color(p().muted));
+                                        ui.label(ico(icon::GIT_BRANCH).size(12.0).color(p().faint));
+                                        ui.add(egui::Label::new(RichText::new(branch).size(12.0).color(p().muted)).truncate()).on_hover_text(branch);
+                                    }
+                                });
+                            });
+                        } else if asks {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 let lines = ui.text_style_height(&egui::TextStyle::Body) + ui.text_style_height(&egui::TextStyle::Small);
@@ -1015,6 +1137,9 @@ impl App {
             });
         });
         ui.set_opacity(opacity);
+        if settled && !over_action && draft.is_none() && let Some(project) = project {
+            resp.clone().on_hover_text_at_pointer(&project.name);
+        }
         if let Some((edit, title)) = edit.zip(draft) {
             if edit.lost_focus() {
                 if ui.input(|input| input.key_pressed(Key::Enter)) {
@@ -1078,9 +1203,11 @@ impl App {
             }
         });
         if fold {
-            if self.core.set_settled(&t.id, !t.settled) && !t.settled {
+            if self.core.set_settled(&t.id, !t.settled) {
                 mark_leaving(ui.ctx(), leave_scope, row_idx, t.title.clone(), height);
-                self.toast_with_action(format!("Settled “{}”", t.title), "Undo", ToastAction::Unsettle(vec![t.id.clone()]));
+                if !t.settled {
+                    self.toast_with_action(format!("Settled “{}”", t.title), "Undo", ToastAction::Unsettle(vec![t.id.clone()]));
+                }
             }
         } else if archive {
             if !t.archived {
@@ -1213,9 +1340,154 @@ mod tests {
                 egui::Shape::Text(t) => Some(t.galley.text()),
                 _ => None,
             }).collect();
-            assert!(labels.contains(&"Settled · 1"), "{labels:?}");
+            assert!(labels.contains(&"Settled"), "{labels:?}");
             assert!(!labels.contains(&"Folded reply"));
         }
+    }
+
+    #[test]
+    fn settled_list_orders_projects_together_and_restores_a_row() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let core = crate::core::Core::new(store, || {});
+        let mut app = App::new(core.clone(), lock, Default::default());
+        let add = |title: &str, age| {
+            let path = dir.0.join(title);
+            std::fs::create_dir(&path).unwrap();
+            let project = core.open_project(&path.to_string_lossy());
+            let id = core.new_thread(&project, Provider::Claude, "default", None);
+            core.rename(&id, title);
+            core.edit(&id, |t| t.last_active = crate::core::unix_now() - age);
+            assert!(core.set_settled(&id, true));
+            id
+        };
+        let old = add("Older", 300);
+        let new = add("Newer", 60);
+        core.rename(&old, "Old task");
+        core.rename(&new, "New task");
+        app.thread = Some(new.clone());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(SETTLED), true));
+        let mut frame = |events| {
+            let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 800.0))), ..Default::default() };
+            let output = ctx.run_ui(input, |ui| app.sidebar(ui));
+            output.shapes.into_iter().filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.0, t.galley.rows.first()?.visuals.mesh.vertices.first()?.color)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let labels = frame(vec![]);
+        let row = |name: &str| labels.iter().rev().find(|x| x.0 == name).unwrap();
+        assert_eq!(labels.iter().filter(|x| x.0.starts_with("Settled")).count(), 1);
+        assert_eq!(labels.iter().filter(|x| x.0 == "No active threads").count(), 2);
+        assert!(row("Settled").1.y < row("New task").1.y && row("New task").1.y < row("Old task").1.y);
+        assert_ne!(row("New task").2, row("Old task").2);
+        let hover = egui::Event::PointerMoved(row("Old task").1);
+        let mut labels = Vec::new();
+        for _ in 0..15 { labels = frame(vec![hover.clone()]); }
+        let pos = labels.iter().find(|x| x.0 == icon::ARROW_COUNTER_CLOCKWISE).unwrap().1;
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+        assert!(!core.lock().thread(&old).unwrap().settled);
+        assert!(core.lock().thread(&new).unwrap().settled);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(FILTER), "New task".to_string()));
+        let labels = frame(vec![]);
+        assert!(!labels.iter().any(|x| x.0 == "Settled"));
+        assert!(labels.iter().any(|x| x.0 == "New task"));
+    }
+
+    #[test]
+    fn settled_attempts_of_a_pair_stay_together() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let core = crate::core::Core::new(store, || {});
+        let project = core.open_project(&dir.0.to_string_lossy());
+        let threads: Vec<Thread> = [(30, Some("p")), (20, None), (10, Some("p"))].into_iter().map(|(at, pair)| {
+            let id = core.new_thread(&project, Provider::Claude, "default", None);
+            core.edit(&id, |t| {
+                t.last_active = at;
+                t.pair = pair.map(str::to_string);
+            });
+            core.lock().thread(&id).unwrap().list_entry()
+        }).collect();
+        let order: Vec<_> = settled_order(threads.iter().rev().collect()).iter().map(|t| t.last_active).collect();
+        assert_eq!(order, [10, 30, 20]);
+    }
+
+    #[test]
+    fn cycling_threads_skips_collapsed_settled_rows() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let core = crate::core::Core::new(store, || {});
+        let mut app = App::new(core.clone(), lock, Default::default());
+        let project = core.open_project(&dir.0.to_string_lossy());
+        let active = core.new_thread(&project, Provider::Claude, "default", None);
+        let settled = core.new_thread(&project, Provider::Claude, "default", None);
+        assert!(core.set_settled(&settled, true));
+        app.project = Some(project);
+        app.thread = Some(active.clone());
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            app.cycle_thread(ui, false);
+            assert_eq!(app.thread.as_ref(), Some(&active));
+            ui.data_mut(|d| d.insert_temp(egui::Id::new(SETTLED), true));
+            app.cycle_thread(ui, false);
+            assert_eq!(app.thread.as_ref(), Some(&settled));
+            app.cycle_thread(ui, true);
+            assert_eq!(app.thread.as_ref(), Some(&active));
+        });
+    }
+
+    #[test]
+    fn working_rows_and_pull_states() {
+        assert_eq!(working_time(Duration::from_millis(59500)), ("59s".into(), Duration::from_millis(500)));
+        assert_eq!(working_time(Duration::from_secs(245)), ("4m".into(), Duration::from_secs(55)));
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let core = crate::core::Core::new(store, || {});
+        let mut app = App::new(core.clone(), lock, Default::default());
+        let project = core.open_project(&dir.0.to_string_lossy());
+        let id = core.new_thread(&project, Provider::Claude, "default", None);
+        core.edit(&id, |t| {
+            t.harness.pull.number = 84;
+            t.cwd = Some("/demo/.leo/worktrees/checkout".into());
+            assert_eq!(row_pull(t, None), Some((84, false)));
+            assert_eq!(row_pull(t, Some((84, None))), None);
+            assert_eq!(row_pull(t, Some((84, Some(true)))), Some((84, true)));
+        });
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut labels = || {
+            let output = ctx.run_ui(Default::default(), |ui| app.sidebar(ui));
+            output.shapes.into_iter().filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        assert!(labels().iter().any(|s| s == "PR #84"));
+        core.edit(&id, |t| {
+            t.harness.pull.number = 0;
+            assert_eq!(row_pull(t, Some((84, Some(false)))), Some((84, false)));
+            t.settled_pull = 84;
+            assert_eq!(row_pull(t, None), None);
+            t.merged = true;
+            assert_eq!(row_pull(t, None), Some((84, true)));
+        });
+        for status in [Status::Running, Status::Stopping] {
+            core.edit(&id, |t| t.status = status);
+            let shown = labels();
+            assert!(shown.iter().any(|s| s.starts_with("Working")), "{shown:?}");
+            assert_eq!(shown.iter().filter(|s| s.ends_with("checkout")).count(), 1, "{shown:?}");
+            assert!(!shown.iter().any(|s| s == "PR #84"));
+        }
+        core.update(|st| st.settings.row_status = false);
+        assert!(!labels().iter().any(|s| s.starts_with("Working") || s.ends_with("checkout")));
     }
 
     #[test]
