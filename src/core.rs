@@ -1766,7 +1766,7 @@ impl Core {
         if t.auto && !t.is_worker() {
             t.effort = None;
         }
-        t.take_over_runs(&text);
+        t.take_over_runs(&text, &images);
         let start = begin_turn_with(t, text, images);
         if t.auto && !t.is_worker() {
             let dispatch = Dispatch { provider: t.provider, model: t.model.clone(), why: String::new() };
@@ -3632,7 +3632,7 @@ fn auto_model(st: &State, provider: Provider) -> String {
 
 /// The window that leaves the provider nearly or fully used: what is left and when it resets.
 fn running_out(st: &State, provider: Provider) -> Option<(f64, Option<i64>)> {
-    let low = crate::ui::plan_limits(st, provider).into_iter().take(2).filter_map(|(_, left, reset)| left.map(|n| (n, reset))).filter(|(n, _)| *n <= AUTO_LOW);
+    let low = crate::ui::plan_limits(st, provider).into_iter().filter(|(window, ..)| ["5h", "7d", "24h"].contains(&window.as_str())).filter_map(|(_, left, reset)| left.map(|n| (n, reset))).filter(|(n, _)| *n <= AUTO_LOW);
     low.min_by(|a, b| a.0.total_cmp(&b.0)).or_else(|| st.spent(provider, unix_now()).then_some((0.0, None)))
 }
 

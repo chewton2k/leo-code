@@ -950,12 +950,12 @@ impl Thread {
     pub fn did_not_finish(&self) -> bool {
         matches!(self.status, Status::Failed | Status::Cancelled) || self.last_turn_stopped
     }
-    pub(crate) fn take_over_runs(&mut self, request: &str) {
+    pub(crate) fn take_over_runs(&mut self, request: &str, images: &[String]) {
         let failed = self.did_not_finish();
         for run in &mut self.harness.runs {
             match run.phase {
                 RunPhase::Active => run.phase = RunPhase::Ended { failed },
-                RunPhase::Waiting if run.prompt == request => run.phase = RunPhase::Active,
+                RunPhase::Waiting if run.prompt == request && images.is_empty() => run.phase = RunPhase::Active,
                 _ => {}
             }
         }
