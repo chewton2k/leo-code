@@ -396,17 +396,21 @@ impl App {
                 None => {
                     let line = cloning.progress.line();
                     let line = if line.is_empty() { "Starting…".to_string() } else { line };
-                    info(ui, "Cloning continues if you close this window.");
+                    let closing = "Cloning continues if you close this window.";
                     if let Some((percent, details)) = clone_progress(&line) {
                         ui.horizontal(|ui| {
+                            info(ui, closing);
                             ui.label(RichText::new(format!("Downloading · {percent}%")).size(12.0).color(p().muted));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.add(egui::Label::new(RichText::new(details.replace(" | ", " · ")).size(12.0).color(p().muted)).truncate());
                             });
                         });
-                        ui.add(egui::ProgressBar::new(f32::from(percent) / 100.0).fill(p().running).desired_width(ui.available_width()));
+                        ui.add(egui::ProgressBar::new(f32::from(percent) / 100.0).fill(p().running).desired_width(ui.available_width()).desired_height(6.0));
                     } else {
-                        ui.add(egui::Label::new(RichText::new(line).font(mono(12.0)).color(p().muted)).truncate());
+                        ui.horizontal(|ui| {
+                            info(ui, closing);
+                            ui.add(egui::Label::new(RichText::new(line).font(mono(12.0)).color(p().muted)).truncate());
+                        });
                     }
                     ui.ctx().request_repaint_after(Duration::from_millis(250));
                 }

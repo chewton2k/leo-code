@@ -1321,7 +1321,7 @@ impl App {
                 .flat_map(|view| view.staged.iter().chain(&view.files)).filter(|file| file.path == open_path).collect();
             let added: usize = files.iter().map(|file| file.added).sum();
             let removed: usize = files.iter().map(|file| file.removed).sum();
-            let changed_lines: std::collections::HashSet<usize> = files.iter().flat_map(|file| file.lines.iter().zip(&file.nums))
+            let changed_lines: std::collections::HashSet<usize> = files.last().into_iter().flat_map(|file| file.lines.iter().zip(&file.nums))
                 .filter_map(|(line, &(_, new))| (line.starts_with('+') && new > 0).then_some(new)).collect();
             egui::Panel::bottom("code-editor-footer")
                 .show_separator_line(true)
@@ -1329,15 +1329,18 @@ impl App {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if expanded {
+                            if expanded && !files.is_empty() {
                                 ui.label(RichText::new(format!("−{removed}")).font(mono(11.0)).color(p().bad));
                                 ui.label(RichText::new(format!("+{added}")).font(mono(11.0)).color(p().good));
-                                if let Some(branch) = &branch {
-                                    ui.add(egui::Label::new(RichText::new(branch).font(mono(11.0)).color(p().faint)).truncate());
-                                }
                             }
-                            ui.add(egui::Label::new(RichText::new(footer_text).font(mono(11.0)).color(if conflict { p().danger } else { p().faint }))
-                                .truncate()).on_hover_text(format!("{line_count} lines · {byte_count} bytes"));
+                            if expanded && let Some(branch) = &branch {
+                                ui.label(RichText::new(branch).font(mono(11.0)).color(p().faint));
+                                ui.label(ico(icon::GIT_BRANCH).size(12.0).color(p().faint));
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(egui::Label::new(RichText::new(footer_text).font(mono(11.0)).color(if conflict { p().danger } else { p().faint }))
+                                    .truncate()).on_hover_text(format!("{line_count} lines · {byte_count} bytes"));
+                            });
                         });
                     });
                 });

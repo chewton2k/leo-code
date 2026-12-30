@@ -968,9 +968,6 @@ impl App {
     }
 
     fn shortcuts(&mut self, ui: &Ui) -> bool {
-        if self.media_viewer.is_some() {
-            return false;
-        }
         use egui::{KeyboardShortcut as K, Modifiers as M};
         let ctx = ui.ctx();
         if let Some(action) = self.recording.filter(|_| self.records_shortcuts()) {

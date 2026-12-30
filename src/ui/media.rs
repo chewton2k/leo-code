@@ -211,32 +211,56 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) { step = -1; }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) { step = 1; }
         let modal = egui::Modal::new(egui::Id::new("media-viewer"))
-            .frame(Frame::new().fill(p().ground).inner_margin(12))
+            .backdrop_color(p().ground.gamma_multiply(0.94))
+            .frame(Frame::NONE)
             .show(ctx, |ui| {
-                let size = ctx.viewport_rect().size();
+                let size = ctx.content_rect().size();
                 ui.set_width((size.x - 48.0).clamp(100.0, 1100.0));
                 let (name, path) = &viewer.files[viewer.index];
+                let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                let count = format!("{} of {}", viewer.index + 1, viewer.files.len());
+                let detail = if name == file.as_ref() { count } else { format!("{file} · {count}") };
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        close |= close_button(ui, "Close", false, 24.0).clicked();
-                        let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-                        ui.add(egui::Label::new(RichText::new(format!("{name} · {file} · {} of {}", viewer.index + 1, viewer.files.len())).color(p().text)).truncate());
-                    });
-                });
-                if ui.add(secondary_button(if is_page(path) == Some(true) { "Open in browser" } else { "Open in Preview" }).truncate()).clicked() { open_file(path.clone()); }
-                ui.horizontal(|ui| {
-                    if ui.button("‹").clicked() { step = -1; }
-                    let available = egui::vec2((ui.available_width() - 40.0).max(1.0), (size.y - 180.0).max(40.0));
-                    ui.allocate_ui_with_layout(available, Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                        match &viewer.preview {
-                            ImagePreview::Loading(_) => { ui.label("Loading…"); }
-                            ImagePreview::Ready(Some(texture)) => { ui.add(egui::Image::from_texture(egui::load::SizedTexture::from_handle(texture)).max_size(available)); }
-                            ImagePreview::Ready(None) => { ui.label("No preview for this file"); }
+                        close |= close_button(ui, "Close", false, 28.0).clicked();
+                        let action = if is_page(path) == Some(true) { "Open in browser" } else { "Open in Preview" };
+                        if ui.add(secondary_button(action)).clicked() {
+                            open_file(path.clone());
                         }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(name).font(medium(15.0)).color(p().text)).truncate());
+                            ui.add(egui::Label::new(RichText::new(detail).color(p().muted)).truncate());
+                        });
                     });
-                    if ui.button("›").clicked() { step = 1; }
                 });
-                ui.centered_and_justified(|ui| { ui.add(egui::Label::new(RichText::new("← → to move between pictures · Esc to close").color(p().faint)).wrap()); });
+                ui.add_space(12.0);
+                let row = egui::vec2(ui.available_width(), (size.y - 180.0).max(40.0));
+                ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+                    let several = viewer.files.len() > 1;
+                    if several && icon_button(ui, icon::CARET_LEFT, "Previous", false, viewer.index > 0).clicked() {
+                        step = -1;
+                    }
+                    let arrow = if several { 36.0 } else { 0.0 };
+                    let (area, _) = ui.allocate_exact_size(egui::vec2((ui.available_width() - arrow).max(1.0), row.y), Sense::hover());
+                    let note = |words: &str| {
+                        ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, words, egui::FontId::proportional(14.0), p().muted);
+                    };
+                    match &viewer.preview {
+                        ImagePreview::Loading(_) => note("Loading…"),
+                        ImagePreview::Ready(None) => note("No preview for this file"),
+                        ImagePreview::Ready(Some(texture)) => {
+                            let full = texture.size_vec2();
+                            let fit = (area.width() / full.x).min(area.height() / full.y).min(1.0);
+                            egui::Image::from_texture(texture).corner_radius(12).paint_at(ui, egui::Rect::from_center_size(area.center(), full * fit));
+                        }
+                    }
+                    if several && icon_button(ui, icon::CARET_RIGHT, "Next", false, viewer.index + 1 < viewer.files.len()).clicked() {
+                        step = 1;
+                    }
+                });
+                ui.add_space(8.0);
+                let hint = if viewer.files.len() > 1 { "← → to move between pictures · Esc to close" } else { "Esc to close" };
+                ui.vertical_centered(|ui| ui.label(RichText::new(hint).size(12.0).color(p().faint)));
             });
         close |= modal.backdrop_response.clicked();
         if !close {
@@ -323,6 +347,11 @@ impl App {
             }
         });
         if enlarge && let Some(index) = gallery.iter().position(|(_, file)| file == path) {
+            ui.memory_mut(|memory| {
+                if let Some(focused) = memory.focused() {
+                    memory.surrender_focus(focused);
+                }
+            });
             self.media_viewer = Some(Viewer::new(ui.ctx(), gallery.to_vec(), index));
         }
         if previewed {

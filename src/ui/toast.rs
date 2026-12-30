@@ -193,55 +193,63 @@ impl App {
                             .shadow(pop())
                             .show(ui, |ui| {
                                 ui.set_width(max_width - 26.0);
-                                if matches!(&toast.action, Some((_, ToastAction::Restart(_)))) {
+                                if let Some((label, ToastAction::Restart(_))) = &toast.action {
                                     ui.horizontal(|ui| {
                                         badge(ui, toast.provider, glyph, color);
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if close_button(ui, "Dismiss", false, 24.0).clicked() { dismissed = Some(index); }
-                                            ui.add(egui::Label::new(RichText::new(&toast.text).font(medium(13.0)).color(p().text)).wrap());
+                                            if close_button(ui, "Dismiss", false, 24.0).clicked() {
+                                                dismissed = Some(index);
+                                            }
+                                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                                ui.add(egui::Label::new(RichText::new(&toast.text).font(medium(13.0)).color(p().text)).wrap());
+                                            });
                                         });
                                     });
-                                    if let Some((label, _)) = &toast.action {
-                                        if ui.add(primary_button(label).truncate()).clicked() { clicked = Some(index); }
-                                    }
-                                } else {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    ui.set_min_height(24.0);
-                                    badge(ui, toast.provider, glyph, color);
-                                    let action_w = toast.action.as_ref().map_or(0.0, |(label, _)| {
-                                        ui.painter().layout_no_wrap(label.clone(), medium(12.0), p().text).size().x
-                                            + 2.0 * ui.spacing().button_padding.x
-                                            + 8.0
-                                    });
-                                    let controls_w = action_w + 24.0 + 8.0;
-                                    let (title, detail) = toast.text.split_once(" — ").unwrap_or((&toast.text, ""));
-                                    let text_max = (ui.available_width() - controls_w).max(40.0);
-                                    ui.vertical(|ui| {
-                                        ui.set_width(text_max);
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        if detail.is_empty() {
-                                            ui.add_space(7.0);
-                                        }
-                                        wrapped(ui, title, medium(13.0), p().text, 3).on_hover_text(&toast.text);
-                                        if !detail.is_empty() {
-                                            wrapped(ui, detail, egui::FontId::proportional(12.0), p().faint, 4).on_hover_text(&toast.text);
-                                        }
-                                    });
-                                    if let Some((label, action)) = &toast.action {
-                                        let button = ui.add(secondary_button(label).min_size(egui::vec2(0.0, 24.0)));
-                                        if matches!(action, ToastAction::UndoDiscard(_)) {
-                                            self.hot.insert("undo-discard", button.rect);
-                                        }
-                                        if button.clicked() {
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(30.0);
+                                        if ui.add(primary_button(label)).clicked() {
                                             clicked = Some(index);
                                         }
-                                    }
-                                    let close = close_button(ui, "Dismiss", false, 24.0);
-                                    if close.clicked() {
-                                        dismissed = Some(index);
-                                    }
-                                });
+                                    });
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.set_min_height(24.0);
+                                        badge(ui, toast.provider, glyph, color);
+                                        let action_w = toast.action.as_ref().map_or(0.0, |(label, _)| {
+                                            ui.painter().layout_no_wrap(label.clone(), medium(12.0), p().text).size().x
+                                                + 2.0 * ui.spacing().button_padding.x
+                                                + 8.0
+                                        });
+                                        let controls_w = action_w + 24.0 + 8.0;
+                                        let (title, detail) = toast.text.split_once(" — ").unwrap_or((&toast.text, ""));
+                                        let text_max = (ui.available_width() - controls_w).max(40.0);
+                                        ui.vertical(|ui| {
+                                            ui.set_width(text_max);
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            if detail.is_empty() {
+                                                ui.add_space(7.0);
+                                            }
+                                            wrapped(ui, title, medium(13.0), p().text, 3).on_hover_text(&toast.text);
+                                            if !detail.is_empty() {
+                                                wrapped(ui, detail, egui::FontId::proportional(12.0), p().faint, 4).on_hover_text(&toast.text);
+                                            }
+                                        });
+                                        if let Some((label, action)) = &toast.action {
+                                            let button = ui.add(secondary_button(label).min_size(egui::vec2(0.0, 24.0)));
+                                            if matches!(action, ToastAction::UndoDiscard(_)) {
+                                                self.hot.insert("undo-discard", button.rect);
+                                            }
+                                            if button.clicked() {
+                                                clicked = Some(index);
+                                            }
+                                        }
+                                        let close = close_button(ui, "Dismiss", false, 24.0);
+                                        if close.clicked() {
+                                            dismissed = Some(index);
+                                        }
+                                    });
                                 }
                             });
                     });
