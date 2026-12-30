@@ -1328,7 +1328,7 @@ impl Core {
             let captain = Captain { home: Some(home.to_string()), chief: false, ..t.captain.clone()? };
             let hand = |h: &&Thread| !h.archived && h.project == project && h.captain.as_ref().is_some_and(|c| c.home.as_deref() == Some(home));
             let existing = st.threads.iter().find(hand).map(|h| {
-                let stale = !h.busy() && (h.provider, &h.model, &h.effort) != (t.provider, &t.model, &t.effort);
+                let stale = !h.busy() && h.provider != t.provider;
                 (h.id.clone(), stale)
             });
             (existing, t.provider, t.model.clone(), t.effort.clone(), captain)
@@ -1337,11 +1337,7 @@ impl Core {
             return Some(self.new_captain(project, provider, &model, effort, captain));
         };
         if stale {
-            if self.lock().thread(&id).is_some_and(|h| h.provider == provider) {
-                self.set_model(&id, provider, &model, effort.as_deref());
-            } else {
-                let _ = self.apply_switch(&id, provider, &model, effort.as_deref());
-            }
+            let _ = self.apply_switch(&id, provider, &model, effort.as_deref());
         }
         Some(id)
     }

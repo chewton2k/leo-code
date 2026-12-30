@@ -349,8 +349,8 @@ const WORKER_RESULT_API: &str = r#"type Result = { id: string; name: string; sta
 const CHIEF_API: &str = r#"You are the chief captain, so you also have leo.captains. Captains are standing agents, each with one job; the user sees them and can stop them. A captain with project null works across projects: every task for it runs in its own walled-off copy of the one project you name.
 leo.captains: {
   list(): { captains: { id: string; name: string; project: string | null; job: string; status: "idle" | "working" | "needs_user" | "failed"; last: string | null; jobs?: { project: string; status: string; last: string | null }[] }[]; jobs: { project: string; status: string; last: string | null }[]; projects: string[] };
-  /** Give a captain (id, name, or "me" for yourself) a task. project is required when its project is null or it is you, and must be one the user named in their last message. State the objective, scope and acceptance check. At most 8 per user message. Publishing from these tasks asks the user. */
-  send(id: string, task: string, project?: string): string;
+  /** Give a captain (id, name, or "me" for yourself) a task. project is required when its project is null or it is you, and must be one the user named in their last message. State the objective, scope and acceptance check. At most 8 per user message. Publishing from these tasks asks the user. size picks the model for a project task, never above your own: small for lookups, test runs and small edits; medium for ordinary changes; large (your own model) for reviews, debugging and design. */
+  send(id: string, task: string, project?: string, size?: "small" | "medium" | "large"): string;
   /** Block until that captain's task is idle, needs the user, or `seconds` pass. last is the task's report. */
   wait(id: string, seconds?: number, project?: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
   /** Stop a task you sent that is still running, when the user asks or it is no longer needed. */
@@ -362,8 +362,8 @@ leo.captains: {
 const HOME_API: &str = r#"You are a captain's home page, so you also have leo.captains. You have no project files here: every task runs in your own walled-off copy of one project.
 leo.captains: {
   list(): { jobs: { project: string; status: "idle" | "working" | "needs_user" | "failed"; last: string | null }[]; projects: string[] };
-  /** Run a task in a project. project must be one the user named in their last message; if several are open and they named none, ask. State the objective, scope and acceptance check. At most 8 per user message. Publishing from these tasks asks the user. */
-  send(id: "me", task: string, project: string): string;
+  /** Run a task in a project. project must be one the user named in their last message; if several are open and they named none, ask. State the objective, scope and acceptance check. At most 8 per user message. Publishing from these tasks asks the user. size picks the model, never above your own: small for lookups, test runs and small edits; medium for ordinary changes; large (your own model) for reviews, debugging and design. */
+  send(id: "me", task: string, project: string, size?: "small" | "medium" | "large"): string;
   /** Block until that task is idle, needs the user, or `seconds` pass. last is the task's report. */
   wait(id: "me", seconds: number, project: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
   /** Stop a task you sent that is still running, when the user asks or it is no longer needed. */
@@ -523,6 +523,12 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
         "send" => {
             let id = &target()?;
             let task = v["task"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 8000).ok_or("task must be 1 to 8000 bytes of text")?;
+            let size = match v["size"].as_str() {
+                Some(size) if !TIERS.contains(&size) => return Err("size must be small, medium or large".into()),
+                Some(size) => size.to_string(),
+                None if pick_tier(None, task).0 == "small" => "small".into(),
+                None => "large".into(),
+            };
             core.ensure_loaded(thread);
             let project = if roams(id) { Some(open_project()?) } else { None };
             {
@@ -551,6 +557,9 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
                 Some((project, _)) => core.captain_hand(id, project).ok_or("that captain is gone")?,
                 None => id.clone(),
             };
+            if project.is_some() {
+                size_job(core, thread, &worker, &size, deadline)?;
+            }
             wait_to_start(core, thread, &worker, deadline)?;
             let name = core.lock().thread(&worker).map(|t| t.title.clone()).ok_or("that captain is gone")?;
             let message = format!("{JOB_PREFIX} {me}, not from the user. Publishing needs the user's approval.\n\n{task}");
@@ -1115,6 +1124,45 @@ fn wait_to_start(core: &Core, caller: &str, target: &str, deadline: Instant) -> 
         return Ok(());
     }
     wait_for_room(core, caller, deadline).map_err(|e| e.message)
+}
+
+/// The captain's model, or a cheaper one of its provider for a smaller job.
+fn job_model(core: &Core, captain: &str, size: &str) -> Option<(Provider, String, Option<String>)> {
+    let (provider, own, effort) = core.lock().thread(captain).map(|t| (t.provider, t.model.clone(), t.effort.clone()))?;
+    let rank = model_rank(core, provider, &own);
+    let want = TIERS.iter().position(|t| *t == size);
+    let cheaper = rank.zip(want).filter(|(rank, want)| want < rank && size != "large").and_then(|(rank, _)| {
+        let (routed, model, effort, _) = worker_route(core, size, Some(provider), false, false).ok()?;
+        let fits = routed == provider && model_rank(core, routed, &model).is_some_and(|r| r < rank);
+        fits.then(|| (model, Some(effort.to_string()).filter(|e| !e.is_empty())))
+    });
+    let (model, effort) = cheaper.unwrap_or((own, effort));
+    Some((provider, model, effort))
+}
+
+/// Puts a project's hand on the model this job needs. A bigger job waits for the hand rather than queue on a smaller model.
+fn size_job(core: &Arc<Core>, captain: &str, hand: &str, size: &str, deadline: Instant) -> Result<(), String> {
+    let Some((provider, model, effort)) = job_model(core, captain, size) else { return Ok(()) };
+    let (current, busy) = core.lock().thread(hand).map(|t| ((t.provider, t.model.clone(), t.effort.clone()), t.busy())).ok_or("that captain is gone")?;
+    if current == (provider, model.clone(), effort.clone()) {
+        return Ok(());
+    }
+    if busy {
+        if model_rank(core, provider, &model) <= model_rank(core, current.0, &current.1) {
+            return Ok(());
+        }
+        let stopped = stop_check(core, captain);
+        let left = deadline.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_secs(5));
+        core.wait_until(left, |st| stopped(st) || !st.working(hand));
+        if stopped(&core.lock()) {
+            return Err(STOPPED.into());
+        }
+        if core.lock().working(hand) {
+            return Err("that project is still on a smaller task; wait for it, then send this one".into());
+        }
+    }
+    core.set_model(hand, provider, &model, effort.as_deref());
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2152,7 +2200,7 @@ const leo = Object.freeze({
   }),
   captains: Object.freeze({
     list: () => __call(__captains, { op: 'list' }),
-    send: (id, task, project) => __call(__captains, { op: 'send', id, task, project }),
+    send: (id, task, project, size) => __call(__captains, { op: 'send', id, task, project, size }),
     wait: (id, seconds, project) => __call(__captains, { op: 'wait', id, seconds, project }),
     stop: (id, project) => __call(__captains, { op: 'stop', id, project }),
     propose: (o) => __call(__captains, { ...o, op: 'propose' }),
@@ -3467,6 +3515,33 @@ mod tests {
         assert_eq!(call("return leo.captains.wait('me', 0, 'leo-code').last").unwrap(), report);
         c.edit(&hand, |t| t.final_text = Some("y".repeat(WAIT_REPORT + 7)));
         assert!(call("return leo.captains.wait('me', 0, 'leo-code').last").unwrap().ends_with("cut: 7 more characters"));
+    }
+
+    #[test]
+    fn a_captain_job_runs_on_a_model_of_its_size_never_above_the_captains() {
+        let (c, _d) = core();
+        let folder = TestDir::new();
+        let path = folder.0.join("leo-code");
+        std::fs::create_dir_all(&path).unwrap();
+        c.open_project(&path.to_string_lossy());
+        for (own, cases) in [
+            ("claude-opus-5-6", [("", "review", "opus"), ("'small'", "review", "haiku"), ("'medium'", "review", "sonnet"), ("'large'", "review", "opus"), ("", "run the tests", "haiku")]),
+            ("claude-sonnet-5-6", [("", "review", "sonnet"), ("'small'", "review", "haiku"), ("'medium'", "review", "sonnet"), ("'large'", "review", "sonnet"), ("", "run the tests", "haiku")]),
+        ] {
+            let home = c.new_captain("", Provider::Claude, own, None, Captain { name: "Pinch".into(), ..Default::default() });
+            c.edit(&home, |t| t.items.push(Item::new(Kind::User, "leo code please")));
+            let call = |code: &str| run_with(&c, &home, code, RUN_LIMIT, |_, _, _| {});
+            for (size, task, family) in cases {
+                let size = if size.is_empty() { String::new() } else { format!(", {size}") };
+                call(&format!("return leo.captains.send('me', '{task}', 'leo code'{size})")).unwrap();
+                let hand = c.lock().thread(&home).unwrap().harness.jobs[0].clone();
+                let model = c.lock().thread(&hand).unwrap().model.clone();
+                assert!(model.contains(family), "{own} {size} {task} ran on {model}");
+                call("return leo.captains.stop('me', 'leo code').status").unwrap();
+                c.edit(&hand, |t| t.status = Status::Idle);
+            }
+            assert!(call("return leo.captains.send('me', 'review', 'leo code', 'huge')").unwrap_err().contains("small, medium or large"));
+        }
     }
 
     #[test]
