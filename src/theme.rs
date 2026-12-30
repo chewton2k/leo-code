@@ -55,26 +55,26 @@ pub struct Palette {
 }
 
 const NIGHT: Palette = Palette {
-    sky: Color32::from_rgb(176, 192, 228),
-    ground: Color32::from_rgb(0x08, 0x09, 0x0d),
-    page: Color32::from_rgb(0x0b, 0x0c, 0x11),
-    raised: Color32::from_rgb(0x17, 0x1a, 0x23),
-    tint: Color32::from_rgb(0x1e, 0x21, 0x2b),
-    wash: Color32::from_rgba_unmultiplied_const(238, 240, 246, 17),
-    code_bg: Color32::from_rgb(0x14, 0x17, 0x20),
-    terminal_bg: Color32::from_rgb(0x08, 0x09, 0x0d),
-    text: Color32::from_rgb(0xee, 0xf0, 0xf6),
-    muted: Color32::from_rgb(0xb7, 0xbc, 0xcb),
-    faint: Color32::from_rgb(0x99, 0x9f, 0xb0),
-    line: Color32::from_rgb(0x25, 0x29, 0x36),
-    agent: Color32::from_rgb(0x79, 0xc0, 0xff),
-    accent: Color32::from_rgb(0xe6, 0xe8, 0xf0),
-    on_accent: Color32::from_rgb(0x0b, 0x0c, 0x11),
-    prompt: Color32::from_rgb(0x1e, 0x21, 0x2b),
+    sky: Color32::from_rgb(0xc4, 0xc4, 0xc4),
+    ground: Color32::from_rgb(0x09, 0x09, 0x09),
+    page: Color32::from_rgb(0x0e, 0x0e, 0x0e),
+    raised: Color32::from_rgb(0x19, 0x19, 0x19),
+    tint: Color32::from_rgb(0x23, 0x23, 0x23),
+    wash: Color32::from_rgba_unmultiplied_const(240, 240, 240, 17),
+    code_bg: Color32::from_rgb(0x16, 0x16, 0x16),
+    terminal_bg: Color32::from_rgb(0x09, 0x09, 0x09),
+    text: Color32::from_rgb(0xef, 0xef, 0xef),
+    muted: Color32::from_rgb(0xbd, 0xbd, 0xbd),
+    faint: Color32::from_rgb(0x9e, 0x9e, 0x9e),
+    line: Color32::from_rgb(0x2b, 0x2b, 0x2b),
+    agent: Color32::from_rgb(0xe8, 0xe8, 0xe8),
+    accent: Color32::from_rgb(0xe8, 0xe8, 0xe8),
+    on_accent: Color32::from_rgb(0x0e, 0x0e, 0x0e),
+    prompt: Color32::from_rgb(0x23, 0x23, 0x23),
     good: Color32::from_rgb(0x3f, 0xb9, 0x50),
     bad: Color32::from_rgb(0xf8, 0x51, 0x49),
     danger: Color32::from_rgb(0xff, 0x6b, 0x61),
-    link: Color32::from_rgb(0x58, 0xa6, 0xff),
+    link: Color32::from_rgb(0xdc, 0xdc, 0xdc),
     merged: Color32::from_rgb(0xb0, 0x83, 0xff),
     warn: Color32::from_rgb(0xe3, 0xb3, 0x41),
     orange: Color32::from_rgb(0xf0, 0x88, 0x3e),
@@ -83,31 +83,30 @@ const NIGHT: Palette = Palette {
 };
 
 const LIGHT: Palette = Palette {
-    sky: Color32::from_rgb(79, 63, 27),
-    ground: Color32::from_rgb(0xf0, 0xee, 0xe8),
-    page: Color32::from_rgb(0xfa, 0xf9, 0xf6),
+    sky: Color32::from_rgb(0x45, 0x45, 0x45),
+    ground: Color32::from_rgb(0xef, 0xef, 0xef),
+    page: Color32::from_rgb(0xfa, 0xfa, 0xfa),
     raised: Color32::from_rgb(0xff, 0xff, 0xff),
-    tint: Color32::from_rgb(0xec, 0xe9, 0xe2),
-    wash: Color32::from_rgba_unmultiplied_const(28, 28, 26, 13),
-    code_bg: Color32::from_rgb(0xf1, 0xef, 0xea),
-    terminal_bg: Color32::from_rgb(0xf4, 0xf2, 0xec),
-    text: Color32::from_rgb(0x1c, 0x1c, 0x1a),
-    muted: Color32::from_rgb(0x4a, 0x49, 0x45),
-    faint: Color32::from_rgb(0x5d, 0x5c, 0x57),
-    line: Color32::from_rgb(0xdc, 0xd9, 0xd1),
-    agent: Color32::from_rgb(0x09, 0x69, 0xda),
-    accent: Color32::from_rgb(0x54, 0x47, 0x38),
-    on_accent: Color32::from_rgb(0xfa, 0xf9, 0xf6),
-    prompt: Color32::from_rgb(0xec, 0xe6, 0xdc),
+    tint: Color32::from_rgb(0xeb, 0xeb, 0xeb),
+    wash: Color32::from_rgba_unmultiplied_const(0, 0, 0, 13),
+    code_bg: Color32::from_rgb(0xf1, 0xf1, 0xf1),
+    terminal_bg: Color32::from_rgb(0xf4, 0xf4, 0xf4),
+    text: Color32::from_rgb(0x1b, 0x1b, 0x1b),
+    muted: Color32::from_rgb(0x49, 0x49, 0x49),
+    faint: Color32::from_rgb(0x5c, 0x5c, 0x5c),
+    line: Color32::from_rgb(0xda, 0xda, 0xda),
+    agent: Color32::from_rgb(0x26, 0x26, 0x26),
+    accent: Color32::from_rgb(0x2e, 0x2e, 0x2e),
+    on_accent: Color32::from_rgb(0xfa, 0xfa, 0xfa),
+    prompt: Color32::from_rgb(0xe9, 0xe9, 0xe9),
     good: Color32::from_rgb(0x1a, 0x7f, 0x37),
     bad: Color32::from_rgb(0xcf, 0x22, 0x2e),
     danger: Color32::from_rgb(0xbd, 0x2e, 0x27),
-    link: Color32::from_rgb(0x09, 0x69, 0xda),
+    link: Color32::from_rgb(0x26, 0x26, 0x26),
     merged: Color32::from_rgb(0x82, 0x50, 0xdf),
     warn: Color32::from_rgb(0x9a, 0x67, 0x00),
     orange: Color32::from_rgb(0xbc, 0x4c, 0x00),
-    // Warm shadow, rgba(60, 50, 35, .2)
-    shadow: Color32::from_rgba_premultiplied(12, 10, 7, 51),
+    shadow: Color32::from_black_alpha(46),
     dark: false,
 };
 
@@ -135,10 +134,10 @@ pub const ACCENTS: [Accent; 6] = [
     Accent {
         id: "default",
         label: "Default",
-        dark: Color32::from_rgb(0xe6, 0xe8, 0xf0),
-        on_dark: Color32::from_rgb(0x0b, 0x0c, 0x11),
-        light: Color32::from_rgb(0x54, 0x47, 0x38),
-        on_light: Color32::from_rgb(0xfa, 0xf9, 0xf6),
+        dark: Color32::from_rgb(0xe8, 0xe8, 0xe8),
+        on_dark: Color32::from_rgb(0x0e, 0x0e, 0x0e),
+        light: Color32::from_rgb(0x2e, 0x2e, 0x2e),
+        on_light: Color32::from_rgb(0xfa, 0xfa, 0xfa),
     },
     Accent {
         id: "blue",
@@ -329,6 +328,10 @@ impl Palette {
         Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), if self.dark { 33 } else { 27 })
     }
 
+    pub fn selected(&self) -> Color32 {
+        if self.dark { self.tint.lerp_to_gamma(self.text, 0.13) } else { self.raised }
+    }
+
     pub fn shimmer(&self) -> Color32 {
         if self.dark {
             self.tint.lerp_to_gamma(self.text, 0.08)
@@ -432,7 +435,7 @@ pub fn author_color(name: &str) -> Color32 {
 pub fn provider_color(provider: crate::state::Provider) -> Color32 {
     let (dark, light) = match provider {
         crate::state::Provider::Claude => (0xc97355, 0xc96442),
-        crate::state::Provider::Codex => (0x98a2b3, 0x545b68),
+        crate::state::Provider::Codex => (0xa6a6a6, 0x575757),
         crate::state::Provider::Agy => (0x8476d8, 0x5b63d3),
     };
     let [_, r, g, b] = u32::to_be_bytes(if p().dark { dark } else { light });

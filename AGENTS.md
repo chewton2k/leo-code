@@ -55,6 +55,8 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/keys.rs` | every keyboard shortcut, its default and the person's changes |
 | `src/ui/sidebar.rs` | project and thread list |
 | `src/ui/limits.rs` | the sidebar's usage button and the Usage window: plan limits, weekly use, tokens |
+| `src/ui/spend.rs` | the Usage window's Cost and Tokens pages |
+| `src/usage_log.rs` | token counts and API-price estimates read from Claude, Codex and Antigravity logs on this Mac |
 | `src/ui/schedules.rs` | the Scheduled tasks tab in Settings, its form and missed-run banners |
 | `src/ui/history.rs` | settled and archived threads, searchable |
 | `src/ui/avatar.rs` | a project's own icon from its folder, or a lettered tile |

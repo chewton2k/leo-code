@@ -189,7 +189,7 @@ pub struct Remote {
     #[cfg(test)]
     pr_post_mock: Mutex<Option<PrPostMock>>,
     #[cfg(test)]
-    usage_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    usage_hook: Mutex<Option<std::sync::mpsc::Sender<[bool; 3]>>>,
 }
 
 impl Remote {
@@ -1647,15 +1647,12 @@ fn maybe_refresh_usage(core: &Arc<Core>, remote: &Remote) -> bool {
         }
         *last = Some(Instant::now());
     }
+    let enabled = Core::enabled_usage(&core.lock());
     #[cfg(test)]
-    {
-        if let Some(hook) = remote.usage_hook.lock().unwrap().clone() {
-            hook();
-        }
-        let _ = core;
+    if let Some(hook) = remote.usage_hook.lock().unwrap().as_ref() {
+        let _ = hook.send(enabled);
     }
-    #[cfg(not(test))]
-    core.load_usage();
+    core.load_usage(enabled);
     true
 }
 
@@ -1665,8 +1662,9 @@ fn usage_json(state: &State, core: &Core) -> Value {
     let mut failed = Vec::new();
     let providers: Vec<Value> = Provider::ALL
         .into_iter()
-        .filter(|&p| state.settings.prefs(p).enabled)
-        .map(|p| {
+        .zip(Core::enabled_usage(state))
+        .filter(|(_, enabled)| *enabled)
+        .map(|(p, _)| {
             match core.plan_fetching(p) {
                 Some(false) => refreshing = true,
                 Some(true) => failed.push(p.short_label()),
@@ -6132,24 +6130,21 @@ mod tests {
     #[test]
     fn usage_refresh_is_rate_limited_and_reports_status() {
         let r = Running::new();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let counter = hits.clone();
-        *r.core.remote.get().unwrap().usage_hook.lock().unwrap() = Some(Arc::new(move || {
-            counter.fetch_add(1, Ordering::Relaxed);
-        }));
+        let (requested, requests) = std::sync::mpsc::channel();
+        *r.core.remote.get().unwrap().usage_hook.lock().unwrap() = Some(requested);
 
         assert_eq!(r.get("/api/usage").0, 200);
-        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        assert!(requests.try_recv().is_err());
 
         let (code, first) = r.get("/api/usage?refresh=1");
         assert_eq!(code, 200);
-        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(requests.try_recv().unwrap(), [true, true, false]);
         assert_eq!(first["refreshing"], false);
         assert_eq!(first["failed"], json!([]));
         assert!(first["updatedAt"].is_null());
 
         assert_eq!(r.get("/api/usage?refresh=1").0, 200);
-        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert!(requests.try_recv().is_err());
 
         r.core.plan_fetch(Provider::Claude, Some(false));
         r.core.plan_fetch(Provider::Codex, Some(true));
@@ -6162,9 +6157,13 @@ mod tests {
         assert_eq!(done["refreshing"], false);
         assert!(done["updatedAt"].as_i64().is_some());
 
+        r.core.update(|st| st.settings.codex.enabled = false);
+        r.core.set_signed_in([true, true, false]);
         *r.core.remote.get().unwrap().usage_refresh.lock().unwrap() = Instant::now().checked_sub(USAGE_REFRESH_COOLDOWN);
-        assert_eq!(r.get("/api/usage?refresh=1").0, 200);
-        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        let (code, data) = r.get("/api/usage?refresh=1");
+        assert_eq!(code, 200);
+        assert_eq!(requests.try_recv().unwrap(), [true, false, false]);
+        assert!(data["providers"].as_array().unwrap().iter().all(|p| p["id"] != "codex"));
     }
 
     #[test]

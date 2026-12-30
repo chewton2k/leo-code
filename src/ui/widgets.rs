@@ -349,8 +349,10 @@ pub(super) fn compact(n: u64) -> String {
         return n.to_string();
     } else if n < 999_500 {
         (n as f64 / 1e3, "k")
-    } else {
+    } else if n < 999_500_000 {
         (n as f64 / 1e6, "M")
+    } else {
+        (n as f64 / 1e9, "B")
     };
     if (v * 10.0).round() >= 1000.0 { format!("{v:.0}{u}") } else { format!("{v:.1}{u}") }
 }
@@ -762,7 +764,7 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
     }
     if let Some(sel) = options.iter().position(|(v, _)| *v == *value) {
         let pill = glide(ui, resp.id.with("seg-pill"), sel, segs[sel]);
-        ui.painter().rect_filled(pill, 8, p().link);
+        ui.painter().rect_filled(pill, 8, p().selected());
     }
     for (i, (v, label)) in options.iter().enumerate() {
         let name = names.get(i).copied();
@@ -773,7 +775,7 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
         }
         let on_t = motion_linear(ui.ctx(), hits[i].id.with("on"), active, BASE);
         let hov_t = motion_linear(ui.ctx(), hits[i].id.with("hov"), hits[i].hovered(), FAST);
-        let color = p().muted.lerp_to_gamma(p().text, hov_t).lerp_to_gamma(p().page, on_t);
+        let color = p().muted.lerp_to_gamma(p().text, (hov_t * 0.55).max(on_t));
         ui.painter().text(segs[i].center(), egui::Align2::CENTER_CENTER, *label, medium(13.0), color);
         if hits[i].has_focus() {
             ui.painter().rect_stroke(segs[i], 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
@@ -1190,7 +1192,13 @@ pub(crate) fn plan_label(window: &str) -> &str {
 
 pub(crate) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, Option<f64>, Option<i64>)> {
     let now = crate::core::unix_now();
-    let remaining = |used, reset: Option<i64>| if reset.is_some_and(|at| at <= now) { 100.0 } else { remaining_percent(used) };
+    reported_plan_limits(st, provider).into_iter().map(|(window, left, reset)| {
+        let left = left.map(|left| if reset.is_some_and(|at| at <= now) { 100.0 } else { left });
+        (window, left, reset)
+    }).collect()
+}
+
+pub(super) fn reported_plan_limits(st: &State, provider: Provider) -> Vec<(String, Option<f64>, Option<i64>)> {
     let reported: Vec<(String, f64, Option<i64>)> = match provider {
         Provider::Claude => st.claude_limits.clone(),
         Provider::Agy => st.agy_limits.clone(),
@@ -1201,9 +1209,9 @@ pub(crate) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, Option
     };
     let mut rows: Vec<_> = ["5h", "7d"].into_iter().map(|window| {
         let found = reported.iter().find(|(name, _, _)| plan_window(name) == Some(window));
-        (window.to_string(), found.map(|(_, used, reset)| remaining(*used, *reset)), found.and_then(|(_, _, reset)| *reset))
+        (window.to_string(), found.map(|(_, used, _)| remaining_percent(*used)), found.and_then(|(_, _, reset)| *reset))
     }).collect();
-    rows.extend(reported.into_iter().filter(|(name, _, _)| plan_window(name).is_none()).map(|(name, used, reset)| (name.replace('_', " "), Some(remaining(used, reset)), reset)));
+    rows.extend(reported.into_iter().filter(|(name, _, _)| plan_window(name).is_none()).map(|(name, used, reset)| (name.replace('_', " "), Some(remaining_percent(used)), reset)));
     rows
 }
 
@@ -1541,6 +1549,7 @@ mod tests {
         assert_eq!(compact(99_950), "100k");
         assert_eq!(compact(99_950_000), "100M");
         assert_eq!(compact(100_500), "100k");
+        assert_eq!(compact(28_300_000_000), "28.3B");
     }
 
     #[test]

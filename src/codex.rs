@@ -265,7 +265,7 @@ fn model_picks(result: &Value) -> HashMap<&'static str, String> {
         .collect()
 }
 
-fn record_limits(core: &Core, snapshot: &Value) {
+fn record_limits(core: &Core, snapshot: &Value) -> bool {
     let windows: Vec<_> = ["primary", "secondary"]
         .into_iter()
         .filter_map(|name| rate_window(&snapshot[name]).map(|limits| (name, limits)))
@@ -277,26 +277,16 @@ fn record_limits(core: &Core, snapshot: &Value) {
             limits
         })
         .collect();
-    if let Some(binding) = windows.iter().max_by(|a, b| a.used_percent.total_cmp(&b.used_percent)).cloned() {
-        core.note_plan_updated();
-        core.update(|st| { st.codex_limits = Some(binding); st.codex_windows = windows; });
-    }
+    let Some(binding) = windows.iter().max_by(|a, b| a.used_percent.total_cmp(&b.used_percent)).cloned() else { return false };
+    core.note_plan_updated();
+    core.update(|st| { st.codex_limits = Some(binding); st.codex_windows = windows; });
+    true
 }
 
-/// Fetch the plan windows off the UI thread, so they show before any turn has run.
-pub fn load_usage(core: &Arc<Core>) {
-    let core = core.clone();
-    std::thread::spawn(move || {
-        core.plan_fetch(Provider::Codex, Some(false));
-        if let Ok(server) = ensure(&core, true)
-            && let Ok(reply) = server.request("account/rateLimits/read", Value::Null, Duration::from_secs(20))
-        {
-            record_limits(&core, &reply["rateLimits"]);
-            core.plan_fetch(Provider::Codex, None);
-        } else {
-            core.plan_fetch(Provider::Codex, Some(true));
-        }
-    });
+pub fn read_usage(core: &Arc<Core>) -> bool {
+    let Ok(server) = ensure(core, true) else { return false };
+    let Ok(reply) = server.request("account/rateLimits/read", Value::Null, Duration::from_secs(20)) else { return false };
+    record_limits(core, &reply["rateLimits"])
 }
 
 /// Start Codex in the background so its model list fills the picker.

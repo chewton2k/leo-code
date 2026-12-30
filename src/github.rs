@@ -641,6 +641,26 @@ pub(crate) fn parse_iso_utc(raw: &str) -> Option<i64> {
         return None;
     }
     let num = |a: usize, b: usize| std::str::from_utf8(bytes.get(a..b)?).ok()?.parse::<i64>().ok();
+    let mut zone = 19;
+    if bytes[zone] == b'.' {
+        zone += 1;
+        let digits = bytes[zone..].iter().take_while(|digit| digit.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        zone += digits;
+    }
+    let offset = match &bytes[zone..] {
+        [b'Z'] => 0,
+        [sign @ (b'+' | b'-'), a, b, b':', c, d] if [a, b, c, d].into_iter().all(u8::is_ascii_digit) => {
+            let (hours, minutes) = (num(zone + 1, zone + 3)?, num(zone + 4, zone + 6)?);
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            (hours * 3600 + minutes * 60) * if *sign == b'+' { 1 } else { -1 }
+        }
+        _ => return None,
+    };
     let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
     let (hour, min, sec) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
@@ -653,7 +673,7 @@ pub(crate) fn parse_iso_utc(raw: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + hour * 3600 + min * 60 + sec)
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec - offset)
 }
 
 fn pull_info(v: &Value) -> Result<PullInfo, String> {
@@ -1027,6 +1047,9 @@ mod tests {
         assert_eq!((code(&"x".repeat(21), 20), code("  \n", 20)), (None, None));
         assert_eq!(parse_iso_utc("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_iso_utc("2026-12-25T10:00:00Z"), Some(1_798_192_800));
+        assert_eq!(parse_iso_utc("2026-12-25T15:30:00.123+05:30"), Some(1_798_192_800));
+        assert_eq!(parse_iso_utc("2026-12-25T06:30:00-03:30"), Some(1_798_192_800));
+        assert_eq!(parse_iso_utc("2026-12-25T10:00:00+05:60"), None);
         assert_eq!(parse_iso_utc("invalid"), None);
         let raw = serde_json::json!({
             "number": 7, "url": "https://github.com/o/r/pull/7", "headRefOid": "abc",

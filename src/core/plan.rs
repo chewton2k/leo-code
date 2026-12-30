@@ -35,6 +35,30 @@ impl Core {
         });
     }
 
+    fn claim_plan(&self, provider: Provider) -> bool {
+        let mut fetching = self.plan_fetching.lock().unwrap_or_else(|e| e.into_inner());
+        let status = fetching.entry(provider).or_insert(true);
+        std::mem::replace(status, false)
+    }
+
+    pub(super) fn fetch_plan(self: &Arc<Self>, provider: Provider, read: impl FnOnce(&Arc<Self>) -> bool + Send + 'static) -> Option<std::thread::JoinHandle<()>> {
+        if !self.claim_plan(provider) {
+            return None;
+        }
+        (self.repaint)();
+        let core = self.clone();
+        match std::thread::Builder::new().spawn(move || {
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&core))).unwrap_or(false);
+            core.plan_fetch(provider, (!ok).then_some(true));
+        }) {
+            Ok(task) => Some(task),
+            Err(_) => {
+                self.plan_fetch(provider, Some(true));
+                None
+            }
+        }
+    }
+
     pub(crate) fn plan_fetch(&self, provider: Provider, failed: Option<bool>) {
         self.update(|_| {
             let mut fetching = self.plan_fetching.lock().unwrap_or_else(|e| e.into_inner());
@@ -127,6 +151,26 @@ fn record(week: &mut WeekUse, percent: f64, resets_at: Option<i64>, now: i64, th
 mod tests {
     use super::super::tests::{TestDir, thread};
     use super::*;
+
+    #[test]
+    fn overlapping_quota_refreshes_claim_once_and_failures_allow_a_retry() {
+        let dir = TestDir::new();
+        let core = dir.core();
+        let (release, wait) = std::sync::mpsc::channel();
+        let running = core.fetch_plan(Provider::Codex, move |_| {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            false
+        }).unwrap();
+        assert_eq!(core.plan_fetching(Provider::Codex), Some(false));
+        assert!(core.fetch_plan(Provider::Codex, |_| panic!("overlapping request")).is_none());
+        release.send(()).unwrap();
+        running.join().unwrap();
+        assert_eq!(core.plan_fetching(Provider::Codex), Some(true));
+        core.fetch_plan(Provider::Codex, |_| panic!("fixture panic")).unwrap().join().unwrap();
+        assert_eq!(core.plan_fetching(Provider::Codex), Some(true));
+        core.fetch_plan(Provider::Codex, |_| true).unwrap().join().unwrap();
+        assert_eq!(core.plan_fetching(Provider::Codex), None);
+    }
 
     #[test]
     fn a_rise_is_split_between_the_threads_that_ran_and_kept_for_a_week() {

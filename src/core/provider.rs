@@ -7,20 +7,28 @@ pub(super) struct Listed<'a> {
 }
 
 impl Core {
-    /// Ask every enabled provider for its plan windows.
-    pub fn load_usage(self: &Arc<Self>) {
-        let [claude_on, codex_on, agy_on] = {
-            let st = self.lock();
-            Provider::ALL.map(|provider| st.settings.prefs(provider).enabled)
-        };
-        if claude_on && self.plan_fetching(Provider::Claude) != Some(false) {
-            claude::load_usage(self);
+    pub fn load_enabled_usage(self: &Arc<Self>) {
+        let enabled = Self::enabled_usage(&self.lock());
+        self.load_usage(enabled);
+    }
+
+    pub(crate) fn enabled_usage(st: &State) -> [bool; 3] {
+        Provider::ALL.map(|provider| st.settings.prefs(provider).enabled)
+    }
+
+    pub fn load_usage(self: &Arc<Self>, requested: [bool; 3]) {
+        if cfg!(test) {
+            return;
         }
-        if codex_on && self.plan_fetching(Provider::Codex) != Some(false) {
-            codex::load_usage(self);
-        }
-        if agy_on && self.plan_fetching(Provider::Agy) != Some(false) {
-            crate::agy::load_usage(self);
+        for (provider, requested) in Provider::ALL.into_iter().zip(requested) {
+            if requested {
+                let read = match provider {
+                    Provider::Claude => claude::read_usage,
+                    Provider::Codex => codex::read_usage,
+                    Provider::Agy => crate::agy::read_usage,
+                };
+                drop(self.fetch_plan(provider, read));
+            }
         }
     }
 

@@ -3802,6 +3802,13 @@ fn pad_code(ui: &Ui, slot: egui::layers::ShapeIdx) {
 
 fn code_chips(clipped: &egui::epaint::ClippedShape) -> Vec<egui::Shape> {
     let egui::Shape::Text(text) = &clipped.shape else { return Vec::new() };
+    if text.fallback_color == p().link {
+        return text.galley.rows.iter().filter_map(|row| {
+            let area = row.glyphs.iter().fold(egui::Rect::NOTHING, |area, glyph| area.union(glyph.logical_rect()));
+            let area = area.translate(text.pos.to_vec2() + row.pos.to_vec2()).intersect(clipped.clip_rect);
+            area.is_positive().then(|| egui::Shape::hline(area.x_range(), area.bottom() - 1.5, Stroke::new(1.0, p().faint)))
+        }).collect();
+    }
     if !text.galley.job.sections.iter().all(|section| section.format.background == CHIP_MARK) {
         return Vec::new();
     }

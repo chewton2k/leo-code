@@ -32,6 +32,7 @@ mod keys;
 mod import;
 mod issues;
 mod limits;
+mod spend;
 mod media;
 pub(crate) use media::{PAGE_CAP as MEDIA_PAGE_CAP, file_refs as media_file_refs, resolve as media_resolve};
 mod palette;
@@ -166,6 +167,8 @@ pub struct App {
     usage_provider: Option<Provider>,
     usage_day: Option<i64>,
     usage_window: Option<limits::UsageTab>,
+    usage_requests: limits::LimitRequests,
+    spend: spend::Spend,
     project_review: Option<(String, String)>,
     review_cli: HashMap<Provider, (Instant, String, bool)>,
     review_notes: Option<(String, String, Vec<diff::DiffNote>)>,
@@ -430,6 +433,8 @@ impl App {
             usage_provider: None,
             usage_day: None,
             usage_window: None,
+            usage_requests: Default::default(),
+            spend: Default::default(),
             project_review: None,
             review_cli: Default::default(),
             review_notes: None,
