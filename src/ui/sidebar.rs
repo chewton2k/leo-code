@@ -195,8 +195,6 @@ pub(super) fn matching_threads<'a>(threads: &[&'a Thread], projects: &[Project],
     visible
 }
 
-const OLDER_SECS: i64 = 7 * 86_400;
-
 /// (working, waiting for the person) among every agent below each lead; leads with neither are left out.
 pub(super) fn agent_counts(threads: &[Thread]) -> HashMap<&str, (usize, usize)> {
     let parents: HashMap<&str, Option<&str>> = threads.iter().map(|t| (t.id.as_str(), t.parent.as_deref())).collect();
@@ -258,10 +256,6 @@ fn menu_check(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
     let response = ui.add(egui::Button::new(label).right_text(ico(if on { icon::CHECK } else { "" }).color(p().text)));
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, label));
     response
-}
-
-fn is_older(t: &Thread, now: i64) -> bool {
-    !t.busy() && t.last_active > 0 && t.last_active <= now.saturating_sub(OLDER_SECS)
 }
 
 impl App {
@@ -345,6 +339,14 @@ impl App {
     }
 
     pub(super) fn sidebar(&mut self, ui: &mut Ui) {
+        if let Some(ids) = self.settle_job.as_ref().and_then(details::take) {
+            self.settle_job = None;
+            if ids.is_empty() {
+                self.toast_as(Tone::Good, "No finished threads to settle");
+            } else {
+                self.toast_with_action(format!("Settled {} threads", ids.len()), "Undo", ToastAction::Unsettle(ids));
+            }
+        }
         let open = !self.sidebar_hidden;
         let frame = Frame::new().fill(p().ground).inner_margin(Margin { left: 8, right: 8, top: 0, bottom: 12 });
         ResizePanel::Sidebar
@@ -632,6 +634,7 @@ impl App {
             .map(|(_, name)| name);
         let here = selected_project && self.thread.is_none() && !self.page_open() && !self.show_settings;
         let mut header = None;
+        let mut settle = false;
         let fold_id = egui::Id::new(("project-fold", &proj.id));
         let openness = disclosure_openness(ui.ctx(), fold_id, !folded);
         let row = row_of(ui, if self.compact_sidebar { 26.0 } else { 30.0 }, &proj.name, here, 0.0, |ui| {
@@ -652,7 +655,9 @@ impl App {
                         .desired_width(f32::INFINITY),
                 ))
             } else {
-                let size = egui::vec2((ui.available_width() - 27.0).max(0.0), 24.0);
+                let full = ui.available_width() >= 180.0;
+                let reserve = if proj.archived { 27.0 } else if full { 125.0 } else { 53.0 };
+                let size = egui::vec2((ui.available_width() - reserve).max(0.0), 24.0);
                 ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                     ui.set_min_size(size);
                     let color = if selected_project || hovered { p().text } else { p().muted };
@@ -666,6 +671,10 @@ impl App {
                         ui.add(name);
                     }
                 });
+                if !proj.archived {
+                    let text = if full { RichText::new("Settle finished").size(12.0) } else { ico(icon::CHECK) };
+                    settle = ui.add_enabled(self.settle_job.is_none(), egui::Button::new(text.color(p().link)).small().frame(false)).on_hover_text("Settle finished").clicked();
+                }
                 None
             };
             let more = draft.is_none().then(|| {
@@ -676,6 +685,10 @@ impl App {
             header = Some((caret, badge, label, more));
         });
         let Some((caret, badge, label, more)) = header else { return };
+        if settle {
+            let (core, project) = (self.core.clone(), proj.id.clone());
+            self.settle_job = Some(spawn_job(ui.ctx(), move || core.settle_finished(Some(&project))));
+        }
         if badge.clicked() && !proj.archived {
             self.select_project(proj.id.clone());
         }
@@ -769,14 +782,8 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(empty_msg).color(p().faint)).truncate());
                 });
             }
-            let now = crate::core::unix_now();
-            let stale = |t: &Thread| {
-                !filtering && is_older(t, now) && self.thread.as_deref() != Some(t.id.as_str()) && !self.thread_unread(t) && list.agents(&t.id) == (0, 0)
-            };
-            let (pinned, leads): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| t.pinned);
-            let (older, recent): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| {
-                stale(t) && (t.pair.is_none() || list.threads.iter().filter(|x| x.id != t.id && x.pair == t.pair).all(&stale))
-            });
+            let (settled, leads): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| !filtering && t.settled);
+            let (pinned, recent): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| t.pinned);
             if !pinned.is_empty() {
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 22.0), Layout::left_to_right(Align::Center), |ui| {
                     ui.add_space(8.0);
@@ -790,20 +797,20 @@ impl App {
                 }
             }
             self.thread_rows(ui, &recent, list);
-            if !older.is_empty() {
-                let older_id = ui.id().with((&proj.id, "older-threads"));
-                let older_open = ui.ctx().data(|d| d.get_temp::<bool>(older_id)).unwrap_or(false);
-                let older_t = disclosure_openness(ui.ctx(), older_id, older_open);
-                let older_resp = row_of(ui, 26.0, &format!("Show {} older", older.len()), false, 0.0, |ui| {
+            if !settled.is_empty() {
+                let settled_id = ui.id().with((&proj.id, "settled-threads"));
+                let settled_open = ui.ctx().data(|d| d.get_temp::<bool>(settled_id)).unwrap_or(false);
+                let settled_t = disclosure_openness(ui.ctx(), settled_id, settled_open);
+                let settled_resp = row_of(ui, 26.0, &format!("Settled · {}", settled.len()), false, 0.0, |ui| {
                     let (space, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
-                    disclosure_caret(ui, space, older_t, p().faint, 11.0);
-                    ui.label(RichText::new(format!("Show {} older", older.len())).size(12.0).color(p().muted));
+                    disclosure_caret(ui, space, settled_t, p().faint, 11.0);
+                    ui.label(RichText::new(format!("Settled · {}", settled.len())).size(12.0).color(p().muted));
                 });
-                let next_older = if older_resp.clicked() { !older_open } else { older_open };
-                if next_older != older_open {
-                    ui.ctx().data_mut(|d| d.insert_temp(older_id, next_older));
+                let next_settled = if settled_resp.clicked() { !settled_open } else { settled_open };
+                if next_settled != settled_open {
+                    ui.ctx().data_mut(|d| d.insert_temp(settled_id, next_settled));
                 }
-                disclosure_body(ui, older_id, next_older, |ui| self.thread_rows(ui, &older, list));
+                disclosure_body(ui, settled_id, next_settled, |ui| self.thread_rows(ui, &settled, list));
             }
         });
     }
@@ -873,6 +880,7 @@ impl App {
         let mut title_rect = None;
         let mut edit = None;
         let mut archive = false;
+        let mut fold = false;
         let unread = !t.archived && (t.unread || (!selected && self.thread_unread(t)));
         let (show_status, show_plan, show_branch) = self.row_fields;
         let branch = show_branch.then(|| worktree_branch(&self.core.lock(), t)).flatten();
@@ -883,7 +891,7 @@ impl App {
             Status::Failed => Some(("Failed", p().muted)),
             _ => None,
         };
-        let color = if t.archived {
+        let color = if t.archived || t.settled {
             p().faint
         } else if selected || unread {
             p().text
@@ -914,7 +922,7 @@ impl App {
                 }
             }
             ui.scope(|ui| {
-                if t.archived {
+                if t.archived || t.settled {
                     ui.multiply_opacity(0.5);
                 }
                 agent_mark(ui, &face(t), t.provider, None);
@@ -926,8 +934,8 @@ impl App {
                     } else {
                         compact_age(crate::core::unix_now(), t.last_active)
                     };
-                    let slot_w = if t.archived { 52.0 } else { 28.0 };
-                    let label = if t.archived { "Unarchive" } else { "Archive" };
+                    let slot_w = if t.archived || t.settled { 52.0 } else { 28.0 };
+                    let can_fold = t.can_fold() && working + waiting == 0;
                     let slot_id = ui.id().with(("thread-end", &t.id));
                     row_end_slot(
                         ui,
@@ -942,14 +950,19 @@ impl App {
                         },
                         |ui| {
                             // small() skips Button's interact_size.y (28pt) clamp that shifted the icon 4pt below center.
-                            let button = ui.add(
-                                egui::Button::new(ico(icon::ARCHIVE).color(p().muted))
-                                    .frame(false)
-                                    .small()
-                                    .min_size(egui::vec2(20.0, 20.0)),
-                            );
-                            button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-                            archive = button.on_hover_text(label).clicked();
+                            let action = |ui: &mut Ui, glyph, label| {
+                                let button = ui.add(egui::Button::new(ico(glyph).color(p().muted)).frame(false).small().min_size(egui::vec2(20.0, 20.0)));
+                                button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+                                button.on_hover_text(label).clicked()
+                            };
+                            if t.archived || t.settled || !can_fold {
+                                archive = action(ui, icon::ARCHIVE, if t.archived { "Unarchive" } else { "Archive" });
+                            }
+                            if t.settled {
+                                fold = action(ui, icon::ARROW_COUNTER_CLOCKWISE, "Unsettle");
+                            } else if can_fold {
+                                fold = action(ui, icon::CHECK, "Settle now");
+                            }
                         },
                     );
                 }
@@ -1039,7 +1052,7 @@ impl App {
                 } else {
                     self.seen_turn.remove(&t.id);
                 }
-                self.core.set_thread(&t.id, |t| t.unread = !unread);
+                self.core.set_thread(&t.id, |t| if unread { t.mark_read() } else { t.unread = true });
                 ui.close();
             }
             let (bell_icon, mute_label) = if t.muted { (icon::BELL, "Unmute notifications") } else { (icon::BELL_SLASH, "Mute notifications") };
@@ -1048,6 +1061,11 @@ impl App {
                 ui.close();
             }
             ui.separator();
+            if (t.settled || t.can_fold() && working + waiting == 0)
+                && menu_item(ui, if t.settled { icon::ARROW_COUNTER_CLOCKWISE } else { icon::CHECK }, if t.settled { "Unsettle" } else { "Settle" }, "", p().text).clicked() {
+                fold = true;
+                ui.close();
+            }
             if menu_item(ui, icon::ARCHIVE, if t.archived { "Unarchive" } else { "Archive" }, "", p().text).clicked() {
                 archive = true;
                 ui.close();
@@ -1057,7 +1075,12 @@ impl App {
                 ui.close();
             }
         });
-        if archive {
+        if fold {
+            if self.core.set_settled(&t.id, !t.settled) && !t.settled {
+                mark_leaving(ui.ctx(), leave_scope, row_idx, t.title.clone(), height);
+                self.toast_with_action(format!("Settled “{}”", t.title), "Undo", ToastAction::Unsettle(vec![t.id.clone()]));
+            }
+        } else if archive {
             if !t.archived {
                 mark_leaving(ui.ctx(), leave_scope, row_idx, t.title.clone(), height);
             }
@@ -1170,6 +1193,30 @@ mod tests {
     }
 
     #[test]
+    fn settled_rows_fold_at_narrow_and_wide_widths() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(crate::core::Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Agy, "default", None);
+        app.core.rename(&id, "Folded reply");
+        assert!(app.core.set_settled(&id, true));
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for width in [200.0, 320.0] {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 700.0))), ..Default::default() };
+            let output = ctx.run_ui(input, |ui| app.sidebar(ui));
+            let labels: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            }).collect();
+            assert!(labels.contains(&"Settled · 1"), "{labels:?}");
+            assert!(!labels.contains(&"Folded reply"));
+        }
+    }
+
+    #[test]
     fn the_kept_list_follows_every_state_change() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
@@ -1207,7 +1254,7 @@ mod tests {
         assert!(ctx.data(|d| d.get_temp::<String>(id)).is_none());
     }
     #[test]
-    fn agent_counts_cover_nested_workers_and_idle_leads_age_out() {
+    fn agent_counts_cover_nested_workers() {
         let thread = |id: &str, parent: Option<&str>, status: &str| -> Thread {
             serde_json::from_value(serde_json::json!({
                 "id": id, "project": "p", "parent": parent, "title": id,
@@ -1215,17 +1262,13 @@ mod tests {
             }))
             .unwrap()
         };
-        let mut threads = vec![
+        let threads = vec![
             thread("lead", None, "Idle"),
             thread("worker", Some("lead"), "Running"),
             thread("nested", Some("worker"), "WaitingApproval"),
             thread("done", Some("lead"), "Idle"),
         ];
         assert_eq!(agent_counts(&threads).get("lead"), Some(&(1, 1)));
-        assert!(!is_older(&threads[0], OLDER_SECS * 2));
-        threads[0].last_active = 1;
-        assert!(is_older(&threads[0], OLDER_SECS + 1));
-        assert!(!is_older(&threads[0], OLDER_SECS));
     }
 
 

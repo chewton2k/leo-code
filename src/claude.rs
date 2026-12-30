@@ -1702,7 +1702,7 @@ pub(crate) mod tests {
             archived: false,
             queue: vec![],
             queue_images: vec![],
-            pinned: false,
+            settled: false, read_at: 0, settled_pull: 0, merged: false, phone_seen: None, pinned: false,
             muted: false,
             unread: false,
             last_active: 0,

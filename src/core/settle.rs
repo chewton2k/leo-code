@@ -1,0 +1,154 @@
+use super::*;
+
+impl Thread {
+    pub fn mark_read(&mut self) {
+        self.unread = false;
+        self.read_at = unix_now();
+    }
+
+    pub fn can_fold(&self) -> bool {
+        !self.archived && !self.is_side_chat() && self.parent.is_none() && !State::is_captain_lead(self)
+            && !self.busy() && self.pair.is_none() && !self.worktree_pending && self.queue.is_empty()
+            && self.resume_at.is_none() && self.resume_text.is_none() && !self.harness.measuring
+    }
+
+    pub(super) fn due(&self, now: i64, days: u8) -> bool {
+        days > 0 && self.last_active > 0 && now.saturating_sub(self.last_active.max(self.read_at)) >= i64::from(days) * 86_400
+    }
+}
+
+impl Core {
+    pub fn set_settled(&self, id: &str, settled: bool) -> bool {
+        if settled {
+            return self.fold_thread(id, None);
+        }
+        self.update(|st| {
+            let Some(t) = st.thread_mut_if(id, |t| t.settled && !t.archived) else { return false };
+            t.settled = false;
+            t.read_at = unix_now();
+            self.store.save_meta(st);
+            true
+        })
+    }
+
+    pub(super) fn fold_thread(&self, id: &str, merged: Option<u64>) -> bool {
+        self.update(|st| {
+            if st.working(id) { return false; }
+            let Some(t) = st.thread_mut_if(id, |t| t.can_fold() && !t.settled) else { return false };
+            t.settled = true;
+            if let Some(n) = merged { t.settled_pull = n; }
+            t.merged = merged.is_some();
+            self.store.save_meta(st);
+            true
+        })
+    }
+
+    pub(super) fn eligible(&self, st: &State, t: &Thread, terminals: &[(u64, String)]) -> bool {
+        if !t.can_fold() || t.settled || t.pinned || t.unread || t.last_active == 0 || t.walled
+            || st.project(&t.project).is_none_or(|p| p.archived) {
+            return false;
+        }
+        let focus = self.focus.lock().unwrap().clone();
+        st.family_ids(&t.id).iter().all(|id| {
+            st.thread(id).is_some_and(|x| {
+                !x.busy() && !asks(&x.items) && !x.final_text.as_deref().is_some_and(|s| s.trim_end().ends_with('?'))
+                    && !x.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. }))
+                    && !st.settling.contains(id) && !x.unread && !x.uncommitted() && !x.worktree_pending
+                    && x.queue.is_empty() && x.resume_at.is_none() && x.resume_text.is_none() && !x.harness.measuring
+                    && !x.has_running_helpers() && !self.checking.lock().unwrap().contains_key(id)
+                    && focus.as_ref() != Some(id) && !x.phone_seen.is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+                    && !self.script_run(id).is_some_and(|r| r.running())
+                    && !terminals.iter().any(|(_, path)| *path == thread_dir(st, x))
+            })
+        })
+    }
+
+    pub fn settle_finished(&self, project: Option<&str>) -> Vec<String> {
+        let terminals = self.terminals.list();
+        let candidates: Vec<_> = {
+            let st = self.lock();
+            st.threads.iter().filter(|t| project.is_none_or(|p| t.project == p) && self.eligible(&st, t, &terminals))
+                .map(|t| (t.id.clone(), t.turn, thread_dir(&st, t), t.harness.pull.number)).collect()
+        };
+        let mut checked = HashMap::new();
+        let mut folded = Vec::new();
+        for (id, turn, dir, number) in candidates {
+            if self.closing.load(Ordering::Acquire) { break; }
+            let Some(pull) = *checked.entry((dir.clone(), number)).or_insert_with(|| clean(&dir, number)) else { continue };
+            if project.is_none() {
+                let st = self.lock();
+                if !st.thread(&id).is_some_and(|t| pull.is_some_and(|(n, _)| n != t.settled_pull) || t.due(unix_now(), st.settings.settle_days)) {
+                    continue;
+                }
+            }
+            if self.unlanded(std::slice::from_ref(&id)).is_err() { continue; }
+            if self.apply_settle(&id, turn, &dir, number, pull, project.is_some()) {
+                folded.push(id);
+            }
+        }
+        folded
+    }
+
+    pub(super) fn watched_settle(&self, id: &str, dir: &str, pr: &crate::git::Pr, merged: bool) {
+        let turn = {
+            let st = self.lock();
+            let Some(t) = st.thread(id).filter(|t| t.harness.pull.number == pr.number) else { return };
+            t.turn
+        };
+        self.set_pull_watch(id, pr.number, |w| (w.fix, w.merge) = (false, false));
+        if crate::git::head_commit(dir).as_ref() != Some(&pr.head)
+            || !crate::git::git_timed(dir, &["status", "--porcelain", "--untracked-files=all"], Duration::from_secs(5)).is_ok_and(|s| s.is_empty())
+            || self.unlanded(&[id.into()]).is_err() {
+            return;
+        }
+        self.apply_settle(id, turn, dir, pr.number, Some((pr.number, merged)), false);
+    }
+
+    fn apply_settle(&self, id: &str, turn: u64, dir: &str, number: u64, pull: Option<(u64, bool)>, bulk: bool) -> bool {
+        self.update(|st| {
+            let Some(t) = st.thread(id).filter(|t| t.turn == turn && t.harness.pull.number == number && thread_dir(st, t) == dir
+                && self.eligible(st, t, &self.terminals.list())) else { return false };
+            let immediate = pull.filter(|(n, _)| *n != t.settled_pull);
+            if !bulk && immediate.is_none() && !t.due(unix_now(), st.settings.settle_days) { return false; }
+            let t = st.thread_mut(id).unwrap();
+            t.settled = true;
+            if let Some((n, merged)) = immediate {
+                t.settled_pull = n;
+                t.merged = merged;
+                if merged {
+                    self.settled_pulls.lock().unwrap().push((id.to_string(), n));
+                }
+            }
+            self.store.save_meta(st);
+            true
+        })
+    }
+}
+
+fn clean(dir: &str, number: u64) -> Option<Option<(u64, bool)>> {
+    let path = Path::new(dir);
+    if !path.is_dir() { return None; }
+    if !path.ancestors().any(|p| p.join(".git").exists()) {
+        return (number == 0).then_some(None);
+    }
+    let git = |args: &[&str]| crate::git::git_timed(dir, args, Duration::from_secs(5)).ok();
+    if !git(&["status", "--porcelain", "--untracked-files=all"])?.is_empty() { return None; }
+    let remote = !git(&["remote"])?.trim().is_empty();
+    let mut closed = None;
+    if number != 0 || remote && crate::git::repo_url(dir).is_some_and(|url| url.starts_with("https://github.com/")) {
+        match crate::git::pr_status(dir, (number != 0).then_some(number)).ok()? {
+            Some(pr) if pr.state == "MERGED" && crate::git::head_commit(dir).as_ref() == Some(&pr.head) => return Some(Some((pr.number, true))),
+            Some(pr) if pr.state == "CLOSED" => closed = Some((pr.number, false)),
+            Some(_) => return None,
+            None if number != 0 => return None,
+            None => {}
+        }
+    }
+    if let Some(base) = crate::git::default_branch(dir) {
+        let base = if remote { format!("origin/{base}") } else { base };
+        if !git(&["rev-list", "-1", &format!("{base}..HEAD")])?.trim().is_empty() { return None; }
+    } else if remote || crate::git::head_commit(dir).is_some() {
+        return None;
+    }
+    Some(closed)
+}

@@ -183,6 +183,7 @@ pub struct App {
     default_seen: (String, String),
     row_fields: (bool, bool, bool),
     pinned_at: Option<(String, Instant)>,
+    settle_job: Option<Job<Vec<String>>>,
     /// Turn last viewed per thread this session; a finished turn beyond it is unread.
     seen_turn: std::collections::HashMap<String, u64>,
     toasts: Vec<Toast>,
@@ -373,7 +374,7 @@ impl App {
         let st = core.lock();
         let settings = st.settings.clone();
         let thread = st.threads.iter().rev().find(|t| {
-            t.parent.is_none() && !t.is_side_chat() && !t.archived && st.project(&t.project).is_some_and(|p| !p.archived)
+            t.parent.is_none() && !t.is_side_chat() && !t.archived && !t.settled && st.project(&t.project).is_some_and(|p| !p.archived)
         });
         let project = thread.map(|t| t.project.clone()).or_else(|| st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone()));
         let thread = thread.map(|t| t.id.clone());
@@ -439,6 +440,7 @@ impl App {
             picked: HashMap::new(),
             cloning: None,
             sidebar_hidden: false,
+            settle_job: None,
             seen_turn,
             zoom: 1.0,
             row_fields: (true, true, false),
@@ -673,7 +675,7 @@ impl App {
 
     fn clear_unread(&self, thread: &str) {
         if self.core.lock().thread(thread).is_some_and(|t| t.unread) {
-            self.core.set_thread(thread, |t| t.unread = false);
+            self.core.set_thread(thread, Thread::mark_read);
         }
     }
 

@@ -707,25 +707,29 @@ pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: 
 }
 
 pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], tooltip: Option<&str>) -> bool {
-    segments(ui, value, options, &[], tooltip)
+    segments(ui, value, options, &[], tooltip, false)
 }
 
 pub(super) fn icon_segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], names: &[&str]) -> bool {
-    segments(ui, value, options, names, None)
+    segments(ui, value, options, names, None, false)
 }
 
-fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], names: &[&str], tooltip: Option<&str>) -> bool {
+pub(super) fn full_choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    segments(ui, value, options, &[], None, true)
+}
+
+fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], names: &[&str], tooltip: Option<&str>, full: bool) -> bool {
     if options.is_empty() {
         return false;
     }
     let compact = tooltip.is_some() || !names.is_empty();
-    let height = if compact { ui.spacing().interact_size.y } else { 32.0 };
+    let height = if compact { ui.spacing().interact_size.y } else if full { 38.0 } else { 32.0 };
     let padding = if !names.is_empty() { 20.0 } else if compact { 16.0 } else { 24.0 };
     let mut widths: Vec<f32> = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), medium(13.0), p().muted).size().x + padding).collect();
     let mut total = widths.iter().sum::<f32>() + 6.0;
     let mut columns = options.len();
     let available = if ui.layout().main_wrap() { ui.max_rect().width() } else { ui.available_width() };
-    if !compact && total > available {
+    if full || !compact && total > available {
         let widest = widths.iter().copied().fold(1.0, f32::max);
         let fit = (((available - 6.0) / widest) as usize).clamp(1, options.len());
         columns = options.len().div_ceil(options.len().div_ceil(fit));

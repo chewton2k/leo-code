@@ -666,6 +666,16 @@ pub struct Thread {
     #[serde(default)]
     pub archived: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settled: bool,
+    #[serde(default)]
+    pub read_at: i64,
+    #[serde(default)]
+    pub settled_pull: u64,
+    #[serde(default)]
+    pub merged: bool,
+    #[serde(skip)]
+    pub phone_seen: Option<std::time::Instant>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
@@ -872,6 +882,7 @@ impl Thread {
 
     /// Queue a message with its images, keeping `queue_images` aligned with `queue`.
     pub fn queue_insert(&mut self, at: usize, text: String, images: Vec<String>) {
+        self.settled = false;
         self.queue_images.resize(self.queue.len(), vec![]);
         self.queue.insert(at, text);
         self.queue_images.insert(at, images);
@@ -981,6 +992,11 @@ impl Thread {
             usage: self.usage.clone(),
             turn: self.turn,
             archived: self.archived,
+            settled: self.settled,
+            read_at: self.read_at,
+            settled_pull: self.settled_pull,
+            merged: self.merged,
+            phone_seen: None,
             pinned: self.pinned,
             muted: self.muted,
             unread: self.unread,
@@ -1205,6 +1221,7 @@ pub struct Settings {
     pub transcript_font: String,
     pub transcript_size: f32,
     pub chat_width: f32,
+    pub settle_days: u8,
     pub sidebar_sort: SidebarSort,
     pub row_status: bool,
     pub row_plan: bool,
@@ -1325,6 +1342,7 @@ impl Default for Settings {
             transcript_font: "inter".into(),
             transcript_size: 14.0,
             chat_width: 760.0,
+            settle_days: 1,
             sidebar_sort: SidebarSort::default(),
             row_status: true,
             row_plan: true,
@@ -1994,7 +2012,7 @@ mod tests {
             archived,
             queue: vec![],
             queue_images: vec![],
-            pinned: false,
+            settled: false, read_at: 0, settled_pull: 0, merged: false, phone_seen: None, pinned: false,
             muted: false,
             unread: false,
             last_active: 0,
@@ -2119,7 +2137,7 @@ mod tests {
                 archived: false,
                 queue: vec![],
                 queue_images: vec![],
-                pinned: false,
+                settled: false, read_at: 0, settled_pull: 0, merged: false, phone_seen: None, pinned: false,
                 muted: false,
                 unread: false,
                 last_active: 0,

@@ -1039,7 +1039,12 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             }
         }
         ("GET", ["api", "threads", id]) => match transcript(core, remote, id, request.query.strip_prefix("rev=")) {
-            Some(found) => answer(200, found),
+            Some(found) => {
+                if level >= Level::Send && core.lock().thread(id).is_some_and(|t| !t.busy() && t.unread && !t.archived) {
+                    core.set_thread(id, |t| if !t.busy() { t.mark_read() });
+                }
+                answer(200, found)
+            }
             None => answer(404, json!({})),
         },
         ("GET", ["api", "threads", id, "changes"]) => match thread_changes_json(core, remote, id) {
@@ -1454,6 +1459,8 @@ fn summary(state: &State, t: &Thread) -> Value {
         "walled": t.walled,
         "auto": t.auto,
         "archived": t.archived,
+        "settled": t.settled,
+        "canSettle": t.can_fold(),
         "closed": state.place(t).is_some_and(|(_, closed)| closed),
         "status": t.status,
         "group": group.key(),
@@ -2086,7 +2093,7 @@ fn past(state: &State, body: &Value) -> Result<Value, u16> {
     };
     let found = crate::ui::past_matches(state, query);
     let archived = found.iter().filter(|(t, ..)| t.archived).count();
-    let mut kept = found.iter().filter(|(t, ..)| wanted.is_none_or(|wanted| t.archived == wanted));
+    let mut kept = found.iter().filter(|(t, ..)| wanted.is_none_or(|wanted| if wanted { t.archived } else { t.settled }));
     let threads: Vec<Value> = kept
         .by_ref()
         .take(HISTORY_CAP)
@@ -2099,7 +2106,7 @@ fn past(state: &State, body: &Value) -> Result<Value, u16> {
     Ok(json!({
         "threads": threads,
         "more": kept.next().is_some(),
-        "counts": {"all": found.len(), "settled": found.len() - archived, "archived": archived},
+        "counts": {"all": found.len(), "settled": found.iter().filter(|(t, ..)| t.settled).count(), "archived": archived},
     }))
 }
 
@@ -2333,6 +2340,12 @@ fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(
 fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) -> Option<Value> {
     let signed = core.signed_in();
     let revision = |t: &Thread| format!("{}-{}", remote.run, t.rev);
+    {
+        let mut state = core.lock();
+        readable(&state, id)?;
+        let t = state.threads.iter_mut().find(|t| t.id == id)?;
+        t.phone_seen = Some(std::time::Instant::now());
+    }
     {
         let state = core.lock();
         let t = readable(&state, id)?;
@@ -3661,7 +3674,7 @@ fn pr_merge(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &s
         .map(str::trim)
         .filter(|b| !b.is_empty() && b.len() <= 255 && !b.chars().any(char::is_control))
         .ok_or_else(|| err(400, "Missing pull request base branch."))?;
-    let settle = body["settle"].as_bool().unwrap_or(false);
+    let settle = body["settle"].as_bool().unwrap_or(true);
     let pr = gh_pr_status(remote, &cwd)
         .map_err(|e| err(502, &e))?
         .ok_or_else(|| err(404, "No pull request found for this branch."))?;
@@ -3703,10 +3716,13 @@ fn pr_merge(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &s
     } else {
         None
     };
-    let settled = settle_info.is_some();
-    if let Some(modes) = settle_info {
+    let settled = settle_info.is_some_and(|modes| {
+        if !core.settle_pull(id, pr.number) { return false; }
         clear_keep_modes(core, vec![modes]);
-        core.set_archived(id, true);
+        true
+    });
+    if !settle {
+        core.set_thread(id, |t| t.settled_pull = pr.number);
     }
     core.log_event("remote", id, json!({"action": "pr merge", "number": pr.number, "head": pr.head, "base": pr.base, "settled": settled, "peer": peer.ip.to_string()}));
     Ok(json!({"merged": true, "number": pr.number, "settled": settled}))
@@ -4599,6 +4615,10 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             core.stop(id);
             "stop"
         }
+        [action @ ("settle" | "unsettle")] => {
+            if !core.set_settled(id, *action == "settle") { return Err(409); }
+            *action
+        }
         ["archive"] => {
             let modes = {
                 let state = core.lock();
@@ -5375,6 +5395,8 @@ mod tests {
                 ("POST", at("rules/undo"), json!({}), Send, 400),
                 ("POST", at("stop"), Value::Null, Send, 202),
                 ("POST", at("model"), json!({"provider": "claude", "model": model}), Send, 202),
+                ("POST", at("settle"), Value::Null, Send, 202),
+                ("POST", at("unsettle"), Value::Null, Send, 202),
                 ("POST", at("archive"), Value::Null, Send, 202),
                 ("POST", at("unarchive"), Value::Null, Send, 202),
                 ("POST", at("pr/fix"), json!({}), Send, 409),
@@ -5401,7 +5423,10 @@ mod tests {
             ];
             let arrange = |path: &str| {
                 r.core.edit(&r.id, |t| {
-                    t.status = if path.ends_with("/model") { Status::Idle } else if path.contains("approvals") { Status::WaitingApproval } else { Status::Running };
+                    t.queue.clear();
+                    t.queue_images.clear();
+                    t.settled = path.ends_with("/unsettle");
+                    t.status = if path.ends_with("/model") || path.ends_with("settle") { Status::Idle } else if path.contains("approvals") { Status::WaitingApproval } else { Status::Running };
                     t.archived = path.ends_with("/unarchive");
                     t.harness.until = Some(crate::state::Until { at: i64::MAX, started: 0, mission: String::new(), idle: 0 });
                 });
@@ -5570,6 +5595,10 @@ mod tests {
         assert_eq!(r.post("unarchive", Value::Null), 202);
         assert!(!r.core.lock().thread(&r.id).unwrap().archived);
         assert_eq!(r.post("unarchive", Value::Null), 404);
+        assert_eq!(r.post("settle", Value::Null), 202);
+        assert_eq!(ids(json!({"shelf": "settled"})), (1, 0));
+        assert_eq!(r.post("unsettle", Value::Null), 202);
+        assert_eq!(ids(json!({"shelf": "settled"})), (0, 0));
         assert_eq!(r.request("POST", &format!("/api/threads/{}/archive", r.id), "wrong", "").0, 401);
         r.core.edit(&r.id, |t| t.harness.until = Some(crate::state::Until { at: i64::MAX, started: 0, mission: String::new(), idle: 0 }));
         assert_eq!(r.post("archive", Value::Null), 202);
@@ -6452,6 +6481,7 @@ mod tests {
             ("notify_failed", json!(false)),
             ("terse_replies", json!(false)),
             ("auto_continue", json!(false)),
+            ("settle_days", json!(3)),
             ("sidebar_sort", json!("Status")),
             ("row_status", json!(false)),
             ("row_plan", json!(false)),
@@ -6479,7 +6509,7 @@ mod tests {
         let r = Running::new();
         let allowed = [
             "ui_zoom", "transcript_font", "transcript_size", "chat_width", "send_on_enter", "steer_mid_turn", "notify", "notify_sound", "sound_name",
-            "notify_finished", "notify_approval", "notify_failed", "model", "terse_replies", "auto_continue", "sidebar_sort", "row_status", "row_plan",
+            "notify_finished", "notify_approval", "notify_failed", "model", "terse_replies", "auto_continue", "settle_days", "sidebar_sort", "row_status", "row_plan",
             "row_branch", "autonomous",
         ];
         let before = r.core.lock().settings.clone();
@@ -6501,6 +6531,7 @@ mod tests {
             ("ui_zoom", json!(3.0)),
             ("transcript_font", json!("comic")),
             ("sound_name", json!("../../secret")),
+            ("settle_days", json!(2)),
             ("sidebar_sort", json!("Random")),
             ("notify", json!("yes")),
             ("model", json!({"provider": "claude", "model": "nope"})),
@@ -6817,7 +6848,9 @@ mod tests {
         assert!(output.contains("two\nred\n") && !output.contains("one") && !output.contains("AKIA"), "{output:?}");
         assert!(r.core.lock().thread(&r.id).unwrap().items.iter().any(|i| i.text.contains("from your phone")));
 
+        r.core.edit(&r.id, |t| t.last_active = 1);
         assert_eq!(r.send(&at("run"), json!({"script": "sleep 60"})).0, 202);
+        assert!(r.core.settle_finished(Some(&project)).is_empty());
         assert_eq!(r.send(&at("run"), json!({"script": "sleep 60"})).0, 409);
         assert_eq!(r.read()["thread"]["scriptRunning"], true);
         assert_eq!(r.send(&at("run/stop"), json!({})).0, 200);
@@ -7155,14 +7188,18 @@ mod tests {
         );
         assert!(r.core.lock().thread(&r.id).unwrap().walled);
 
-        r.core.edit(&r.id, |t| t.walled = false);
+        r.core.edit(&r.id, |t| {
+            t.walled = false;
+            t.queue.clear();
+            t.queue_images.clear();
+        });
         let (code, done) = r.send(
             &format!("/api/threads/{}/pr/merge", r.id),
             json!({"number": 42, "head": "aaaa1111bbbb", "base": "main", "confirm": true, "settle": true}),
         );
         assert_eq!((code, done["merged"].as_bool(), done["settled"].as_bool()), (200, Some(true), Some(true)));
         assert_eq!(merged.lock().unwrap().as_slice(), &[(42, "aaaa1111bbbb".into())]);
-        assert!(r.core.lock().thread(&r.id).unwrap().archived);
+        assert!(r.core.lock().thread(&r.id).unwrap().settled);
     }
 
     #[test]
@@ -7271,7 +7308,7 @@ mod tests {
         assert_eq!((code, res["merged"].as_bool(), res["settled"].as_bool()), (200, Some(true), Some(true)));
         let st = r.core.lock();
         let t = st.thread(&r.id).unwrap();
-        assert!(t.archived);
+        assert!(t.settled && !t.archived);
         assert!(t.harness.until.is_none());
         assert!(t.harness.goal.is_none());
     }

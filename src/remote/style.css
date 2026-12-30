@@ -7958,3 +7958,23 @@ main.terminal.is-kb .term-tools {
 .row.term-disabled {
   opacity: 0.6;
 }
+
+.thread-line {
+  display: flex;
+  align-items: center;
+}
+
+.thread-line > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.thread-line.settled > :first-child {
+  opacity: .65;
+}
+
+.row.settled-fold {
+  min-height: 44px;
+  font-size: 14px;
+  color: var(--muted);
+}

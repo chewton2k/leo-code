@@ -10,7 +10,7 @@ const SETTINGS_TABS: [(&str, &str, &str, &str); 9] = [
     (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound finished approval fails awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs"),
     (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys"),
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
-    (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky bamboo temple none strength subtle bright accent color blue green violet amber rose compact sidebar rows comfortable tools activity folded open code terminal text size plan usage clock time 12 24 hour reduce motion zoom scale transcript font size chat width reading"),
+    (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky bamboo temple none strength subtle bright accent color blue green violet amber rose compact sidebar settle finished threads rows comfortable tools activity folded open code terminal text size plan usage clock time 12 24 hour reduce motion zoom scale transcript font size chat width reading"),
     (icon::FOLDERS, "Projects", "tab-projects", "folder repository setup command add clone remove project model effort approvals permissions worktree local branch prefix override"),
     (icon::DEVICES, "Environments", "tab-environments", "tailscale remote access mac phone tablet device pair pairing link connect built-in sign in remove level look send approve"),
     (icon::CALENDAR_BLANK, "Scheduled tasks", "tab-schedules", "schedules recurring automation cron repeat daily weekly hourly interval once later missed"),
@@ -1320,6 +1320,13 @@ impl App {
                     },
                 );
             });
+        });
+        section(ui, "Settle finished threads", |ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new("After you've read the reply. Merged and closed pull requests settle at once.").color(p().muted));
+            ui.add_space(10.0);
+            full_choice(ui, &mut next.settle_days, &[(0, "Never"), (1, "1 day"), (3, "3 days"), (7, "7 days")]);
+            ui.add_space(10.0);
         });
         section(ui, "Interface", |ui| {
             setting_choice(ui, true, |ui| label_with_note(ui, "Sidebar rows", ""), |ui| {

@@ -114,6 +114,14 @@ fn ready(pr: &Pr) -> bool {
 }
 
 pub fn start(core: &Arc<Core>) {
+    let scan = Arc::downgrade(core);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+            let Some(core) = scan.upgrade() else { return };
+            core.settle_finished(None);
+        }
+    });
     let weak = Arc::downgrade(core);
     std::thread::spawn(move || {
         loop {
@@ -256,9 +264,13 @@ impl Core {
             Next::Wait => {}
             Next::Fix => return self.fix(thread, dir, pr, true, true),
             Next::Merge => self.merge_ready(thread, dir, pr),
-            Next::Settle => self.settle_pull(thread, pr.number),
+            Next::Settle => self.watched_settle(thread, dir, pr, true),
             Next::Off(why) => {
-                self.set_pull_watch(thread, pr.number, |w| (w.fix, w.merge) = (false, false));
+                if matches!(pr.state.as_str(), "MERGED" | "CLOSED") {
+                    self.watched_settle(thread, dir, pr, pr.state == "MERGED");
+                } else {
+                    self.set_pull_watch(thread, pr.number, |w| (w.fix, w.merge) = (false, false));
+                }
                 if !why.is_empty() {
                     self.notice(thread, why);
                 }
@@ -284,8 +296,8 @@ impl Core {
         let now = if merged.is_err() { crate::git::pr_status(dir, Some(pr.number)) } else { Ok(None) };
         self.run_pull(thread, |run| run.merging = false);
         match (merged, now) {
-            (Ok(()), _) => self.settle_pull(thread, pr.number),
-            (Err(_), Ok(Some(now))) if now.state == "MERGED" => self.settle_pull(thread, pr.number),
+            (Ok(()), _) => self.watched_settle(thread, dir, pr, true),
+            (Err(_), Ok(Some(now))) if now.state == "MERGED" => self.watched_settle(thread, dir, pr, true),
             (Err(_), Ok(Some(now))) if now.head != pr.head => {}
             (Err(why), _) => {
                 self.set_pull_watch(thread, pr.number, |w| w.merge = false);
@@ -294,11 +306,12 @@ impl Core {
         }
     }
 
-    fn settle_pull(self: &Arc<Self>, thread: &str, number: u64) {
+    pub(crate) fn settle_pull(&self, thread: &str, number: u64) -> bool {
         self.set_pull_watch(thread, number, |w| (w.fix, w.merge) = (false, false));
-        self.set_archived(thread, true);
+        if !self.fold_thread(thread, Some(number)) { return false; }
         self.settled_pulls.lock().unwrap().push((thread.to_string(), number));
         (self.repaint)();
+        true
     }
 
     /// Ask the thread's agent to fix what is broken on `pr`; `logs` off sends it without the failed checks' logs.
@@ -528,6 +541,35 @@ mod tests {
     fn a_new_base_branch_turns_merging_off() {
         let on = PullWatch { number: 42, merge: true, merge_head: "aaa".into(), merge_base: "main".into(), ..Default::default() };
         assert!(matches!(next(&Pr { base: "release".into(), ..pr(CheckState::Passed) }, &on, &NOW), Next::Off(_)));
+    }
+
+    #[test]
+    fn watched_pulls_settle_once_after_they_close_or_merge() {
+        let mut rig = Rig::new();
+        let (core, id) = (&rig.core, &rig.id);
+        core.edit(id, |t| {
+            t.harness.pull = PullWatch { number: 42, ..Default::default() };
+            t.last_active = unix_now();
+        });
+        let settled = || core.lock().thread(id).unwrap().settled;
+        core.step_pull(id, &rig.folder, &rig.pr);
+        assert!(!settled());
+        rig.pr.state = "CLOSED".into();
+        core.set_focus(Some(id));
+        core.step_pull(id, &rig.folder, &rig.pr);
+        assert!(!settled());
+        core.set_focus(None);
+        core.step_pull(id, &rig.folder, &rig.pr);
+        assert!(settled());
+        assert!(core.set_settled(id, false));
+        core.step_pull(id, &rig.folder, &rig.pr);
+        assert!(!settled());
+        rig.pr.number = 43;
+        rig.pr.state = "MERGED".into();
+        core.set_pull_watch(id, 43, |w| w.merge = true);
+        core.step_pull(id, &rig.folder, &rig.pr);
+        assert!(settled());
+        assert_eq!(core.take_settled_pulls(), [(id.clone(), 43)]);
     }
 
     #[test]
