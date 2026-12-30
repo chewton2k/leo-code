@@ -356,6 +356,9 @@ impl Core {
                 ),
                 None => (0, 0, 0, 0, 0),
             };
+            if ms > 0 {
+                t.turn_ms = ms;
+            }
             if tin + tout + tcached > 0 {
                 self.last_turn.lock().unwrap().insert(thread.to_string(), (tin, tcached, tout));
             }

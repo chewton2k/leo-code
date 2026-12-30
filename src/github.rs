@@ -836,6 +836,28 @@ pub fn pasted(input: &str, home: &str) -> Option<Result<Entry, String>> {
     Some(Ok(Entry { pull, number, title: format!("{owner}/{name}#{number}"), tag: String::new(), url: format!("https://{host}/{owner}/{name}/{kind}/{number}") }))
 }
 
+/// What the picker shows about an entry before it is picked.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Glance {
+    pub body: String,
+    pub created: Option<i64>,
+    pub comments: usize,
+}
+
+pub fn glance(cwd: &str, entry: &Entry) -> Result<Glance, String> {
+    let kind = if entry.pull { "pr" } else { "issue" };
+    glanced(&read(cwd, &[kind, "view", &entry.url, "--json", "body,createdAt,comments"]).map_err(plainly)?)
+}
+
+fn glanced(json: &str) -> Result<Glance, String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("gh: {e}"))?;
+    Ok(Glance {
+        body: clip(&readable(v["body"].as_str().unwrap_or_default(), BODY_CAP / 2), 1_200),
+        created: v["createdAt"].as_str().and_then(parse_iso_utc),
+        comments: v["comments"].as_array().map_or(0, Vec::len),
+    })
+}
+
 /// What a new thread starts from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Picked {
@@ -890,6 +912,14 @@ mod tests {
         for gone in ["bot", "<details", "<p>", "</a>", "b.svg", "  Retries"] {
             assert!(!shown.contains(gone), "{gone}\n{shown}");
         }
+    }
+
+    #[test]
+    fn a_glance_keeps_readable_text_the_date_and_the_comment_count() {
+        let glance = glanced(r#"{"body":"<!-- bot -->Quoted <b>commas</b> split.","createdAt":"2026-01-02T03:04:05Z","comments":[{},{},{}]}"#).unwrap();
+        assert_eq!(glance, Glance { body: "Quoted **commas** split.".into(), created: parse_iso_utc("2026-01-02T03:04:05Z"), comments: 3 });
+        assert_eq!(glanced("{}").unwrap(), Glance::default());
+        assert!(glanced("nope").is_err());
     }
 
     #[test]

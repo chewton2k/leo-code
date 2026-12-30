@@ -1737,7 +1737,7 @@ impl App {
                         ui.close();
                     }
                 });
-            if let Some(branch) = self.picked_branch() {
+            if let Some(branch) = self.picked_branch().filter(|_| !both) {
                 if worktree {
                     self.pill(ui, "issue-branch", icon::GIT_BRANCH, &branch, "This thread works on this branch, in its own worktree");
                 }
@@ -1809,7 +1809,7 @@ impl App {
         self.core.set_model(&t.id, choice.0, &choice.1, (!keep).then_some(choice.2.as_str()))
     }
 
-    fn default_second(&self) -> (Provider, String, String) {
+    pub(super) fn default_second(&self) -> (Provider, String, String) {
         let st = self.core.lock();
         let provider = Provider::ALL.into_iter().find(|&p| p != self.provider && st.settings.prefs(p).enabled).unwrap_or(self.provider);
         let prefs = st.settings.prefs(provider);
