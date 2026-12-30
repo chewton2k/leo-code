@@ -349,8 +349,10 @@ pub(super) fn compact(n: u64) -> String {
         return n.to_string();
     } else if n < 999_500 {
         (n as f64 / 1e3, "k")
-    } else {
+    } else if n < 999_500_000 {
         (n as f64 / 1e6, "M")
+    } else {
+        (n as f64 / 1e9, "B")
     };
     if (v * 10.0).round() >= 1000.0 { format!("{v:.0}{u}") } else { format!("{v:.1}{u}") }
 }
@@ -1541,6 +1543,7 @@ mod tests {
         assert_eq!(compact(99_950), "100k");
         assert_eq!(compact(99_950_000), "100M");
         assert_eq!(compact(100_500), "100k");
+        assert_eq!(compact(28_300_000_000), "28.3B");
     }
 
     #[test]

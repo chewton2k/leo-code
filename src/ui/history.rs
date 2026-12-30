@@ -33,7 +33,7 @@ struct Past {
     last_active: i64,
 }
 
-fn local_day(secs: i64) -> i64 {
+pub(super) fn local_day(secs: i64) -> i64 {
     let (at, mut tm) = (secs as libc::time_t, unsafe { std::mem::zeroed::<libc::tm>() });
     // SAFETY: localtime_r only writes the zeroed struct it is given.
     unsafe { libc::localtime_r(&at, &mut tm) };

@@ -27,7 +27,6 @@ mod store;
 mod terminal;
 mod theme;
 mod update;
-#[allow(dead_code)]
 mod usage_log;
 
 use eframe::egui;
