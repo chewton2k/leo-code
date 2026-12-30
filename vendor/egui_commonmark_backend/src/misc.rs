@@ -174,7 +174,7 @@ impl Style {
             text = text.strong();
         }
 
-        if self.strong || self.heading.is_some_and(|level| level < 4) {
+        if self.strong || self.heading.is_some() {
             text = text.variation(b"wght", 680.0);
         }
 
