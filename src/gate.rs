@@ -536,7 +536,7 @@ fn segment(segment: &str, project: &str, cwd: &mut Option<&Path>, read_only: boo
         .and_then(|i| (i + 1..args.len()).find(|&j| args[j] != "--"))).flatten();
     let shell_script = script_arg.map(|j| args[j]);
     let mut verdict = cleaned.iter().enumerate()
-        .filter(|(i, word)| !((read_only || *i + 1 == prefix.len() || script_index == Some(*i) && !word.starts_with('-')) && instruction_path(word)))
+        .filter(|(i, word)| !((read_only || !name.is_empty() && *i + 1 == prefix.len() || script_index == Some(*i) && !word.starts_with('-')) && instruction_path(word)))
         .filter(|(i, _)| script_arg.is_none_or(|j| prefix.len() + j != *i))
         .map(|(_, word)| protected(word)).fold(Verdict::Allow, Verdict::max);
     if writes_device(segment) {
@@ -1561,6 +1561,8 @@ mod tests {
             "~/.claude/x", "~/.claude/skills/x/y ~/.ssh/id_rsa", "~/.claude/skills/x/y>~/.claude/skills/x/y",
             "~/.claude/skills/../x", "touch ~/.claude/skills/x/y",
             "echo \"$(cat a > /dev/disk2)\"", "echo x > /dev/null\"disk2\"",
+            "time -o ~/.claude/skills/x/SKILL.md", "/usr/bin/time -o ~/.claude/skills/x/SKILL.md env",
+            "timeout ~/.claude/skills/x/y", "env -C ~/.claude/skills/x/y", "xargs -a ~/.claude/skills/x/y",
         ] {
             assert!(matches!(judge_command(cmd, "/tmp"), Verdict::Block(_)), "{cmd}");
         }

@@ -590,6 +590,7 @@ pub struct Core {
     repaint: Box<dyn Fn() + Send + Sync>,
     pub(crate) store: Store,
     hands: Mutex<()>,
+    captain_jobs: Mutex<Vec<(String, String, String)>>,
     worktree_cleanup: Mutex<()>,
     closing: AtomicBool,
     process_start: Mutex<()>,
@@ -740,6 +741,7 @@ impl Core {
             repaint: Box::new(repaint),
             store,
             hands: Mutex::default(),
+            captain_jobs: Mutex::default(),
             worktree_cleanup: Mutex::new(()),
             closing: AtomicBool::new(false),
             process_start: Mutex::new(()),
@@ -1342,6 +1344,25 @@ impl Core {
             }
         }
         Some(id)
+    }
+
+    pub(crate) fn note_captain_job(&self, captain: &str, worker: &str, message: String) {
+        let mut jobs = self.captain_jobs.lock().unwrap();
+        jobs.push((captain.to_string(), worker.to_string(), message));
+        let spare = jobs.len().saturating_sub(64);
+        jobs.drain(..spare);
+    }
+
+    /// Stop `worker` only while the last thing asked of it is a task `captain` sent, checked in the same step as the stop.
+    pub(crate) fn stop_captain_job(self: &Arc<Self>, captain: &str, worker: &str) -> bool {
+        let sent: Vec<String> = self.captain_jobs.lock().unwrap().iter()
+            .filter(|(from, to, _)| from == captain && to == worker)
+            .map(|(_, _, message)| message.clone())
+            .collect();
+        self.stop_threads(worker, true, false, &|t| {
+            let asked = t.items.iter().rev().find(|i| i.kind == Kind::User && i.detail.is_empty());
+            asked.is_some_and(|i| sent.contains(&i.text))
+        })
     }
 
     pub fn set_captain(&self, thread: &str, captain: Captain) {
@@ -2805,13 +2826,13 @@ impl Core {
     /// Ask a thread and its busy workers to stop; each is confirmed by its provider or timed out.
     pub fn stop(self: &Arc<Self>, thread: &str) {
         self.end_measuring(thread);
-        self.stop_threads(thread, true, false);
+        self.stop_threads(thread, true, false, &|_| true);
     }
 
     /// Like `stop`, but leaves the thread's workers running.
     pub fn stop_only(self: &Arc<Self>, thread: &str) {
         self.end_measuring(thread);
-        self.stop_threads(thread, false, false);
+        self.stop_threads(thread, false, false, &|_| true);
     }
 
     /// Stop also ends a goal loop waiting on its metric; the thread is idle then, so `stop_threads` skips it.
@@ -2838,7 +2859,7 @@ impl Core {
     /// Stop a turn whose agent collapsed part of its context; `finish_turn` then starts it over in a fresh session.
     pub(crate) fn stop_for_rebuild(self: &Arc<Self>, thread: &str) {
         if self.lock().thread(thread).is_some_and(|t| t.context.rebuilding > 0) {
-            self.stop_threads(thread, false, true);
+            self.stop_threads(thread, false, true, &|_| true);
         }
     }
 
@@ -2849,8 +2870,12 @@ impl Core {
         (total > 0).then(|| (st.children(lead).filter(|c| !c.busy()).count(), total))
     }
 
-    fn stop_threads(self: &Arc<Self>, thread: &str, cascade: bool, rebuild: bool) {
+    /// False when `still` no longer holds for the thread, or nothing was running.
+    fn stop_threads(self: &Arc<Self>, thread: &str, cascade: bool, rebuild: bool, still: &dyn Fn(&Thread) -> bool) -> bool {
         let stopping = self.update(|st| {
+            if !st.thread(thread).is_some_and(still) {
+                return vec![];
+            }
             if let Some(t) = st.thread_mut_if(thread, |t| !t.harness.awaiting.is_empty() || !t.harness.jobs.is_empty()) {
                 t.harness.awaiting.clear();
                 if !rebuild {
@@ -2880,6 +2905,7 @@ impl Core {
             }
             stopping
         });
+        let stopped = !stopping.is_empty();
         for (id, provider, turn) in stopping {
             self.interrupt(&id, provider, turn);
             let core = self.clone();
@@ -2891,6 +2917,7 @@ impl Core {
                 }
             });
         }
+        stopped
     }
 
     /// Warn once per turn about a running thread with no provider output for `limit` and no tool step in
