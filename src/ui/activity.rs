@@ -48,7 +48,7 @@ fn ordered(helpers: &[Helper]) -> Vec<(&Helper, bool)> {
 }
 
 fn total(usage: &crate::state::Usage) -> u64 {
-    usage.input + usage.cached + usage.output
+    usage.input.saturating_add(usage.cached).saturating_add(usage.output)
 }
 
 pub(super) fn heading(ui: &mut Ui, text: &str) {
@@ -187,9 +187,9 @@ impl App {
         self.with_pull_browser(|browser, app| browser.show(ui, app, branch.as_ref(), &links, loading));
     }
 
-    pub(super) fn thread_usage(&self, ui: &mut Ui) -> Option<Provider> {
-        let family = self.family();
-        let thread = family.iter().find(|t| self.thread.as_ref() == Some(&t.id))?;
+    pub(super) fn thread_usage(&self, ui: &mut Ui) {
+        let family: Vec<_> = self.family().into_iter().filter(|t| self.spend.only.is_none_or(|only| only == t.provider)).collect();
+        let Some(thread) = family.iter().find(|t| self.thread.as_ref() == Some(&t.id)) else { return };
         let usage = &thread.usage;
         let turns = if usage.turns == 1 { "turn" } else { "turns" };
         ui.horizontal(|ui| {
@@ -231,7 +231,7 @@ impl App {
                     super::thread::usage_row(ui, &title, &compact(total(&t.usage)));
                 }
             }
-            let helpers: u64 = family.iter().flat_map(|t| &t.helpers).filter(|h| h.parent.is_none()).map(|h| h.tokens).sum();
+            let helpers: u64 = family.iter().flat_map(|t| &t.helpers).filter(|h| h.parent.is_none()).map(|h| h.tokens).fold(0, u64::saturating_add);
             if family.iter().any(|t| !t.helpers.is_empty()) {
                 heading(ui, "Sub-agents");
                 let value = if helpers > 0 { compact(helpers) } else { "not reported".into() };
@@ -239,22 +239,23 @@ impl App {
             }
             if !others.is_empty() {
                 heading(ui, "All threads, without sub-agents");
-                super::thread::usage_row(ui, "Tokens", &compact(family.iter().map(|t| total(&t.usage)).sum()));
+                super::thread::usage_row(ui, "Tokens", &compact(family.iter().map(|t| total(&t.usage)).fold(0, u64::saturating_add)));
             }
         });
-        Some(thread.provider)
     }
 
-    pub(super) fn plan_use(&mut self, ui: &mut Ui, current: Option<Provider>) {
-        let provider = self.usage_provider.or(current).unwrap_or(Provider::Claude);
-        let mut picked = provider;
+    pub(super) fn plan_use(&mut self, ui: &mut Ui, mut provider: Provider, available: Option<&[Provider]>) {
         ui.label(RichText::new("What used your plan").size(12.0).color(p().muted));
         ui.add_space(6.0);
-        let options = [(Provider::Claude, "Claude"), (Provider::Codex, "Codex"), (Provider::Agy, "Antigravity")];
-        let switch = ui.scope(|ui| segmented(ui, &mut picked, &options, None));
-        self.hot.insert("usage-codex", switch.response.rect);
-        if switch.inner {
-            self.usage_provider = Some(picked);
+        if let Some(available) = available
+            && available.len() > 1
+        {
+            let options: Vec<_> = available.iter().map(|&p| (p, super::limits::plan_name(p))).collect();
+            let switch = ui.scope(|ui| segmented(ui, &mut provider, &options, None));
+            self.hot.insert("usage-codex", switch.response.rect);
+            if switch.inner {
+                self.usage_provider = Some(provider);
+            }
         }
         ui.add_space(8.0);
         let now = crate::core::unix_now();
@@ -273,7 +274,7 @@ impl App {
                 }
                 Some(true) => {
                     if error_state(ui, "Could not read this week’s use", &format!("The {name} usage report did not load."), Some("Try again")) {
-                        self.core.load_usage();
+                        self.core.load_usage(Provider::ALL.map(|p| p == provider));
                     }
                 }
                 None => {

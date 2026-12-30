@@ -1,3 +1,4 @@
+use crate::chats::Homes;
 use crate::env::run_capped;
 use crate::github::parse_iso_utc;
 use crate::state::Provider;
@@ -6,13 +7,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::ops::AddAssign;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 const SQLITE_BIN: &str = "/usr/bin/sqlite3";
 const SQLITE_TIMEOUT: Duration = Duration::from_secs(10);
 const SQLITE_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -64,7 +65,7 @@ impl AddAssign for Tokens {
 pub struct Row {
     pub provider: Provider,
     pub session: String,
-    pub hour: i64,
+    pub at: i64,
     pub model: String,
     pub tokens: Tokens,
 }
@@ -165,9 +166,8 @@ struct Cache {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedFile {
-    size: u64,
-    mtime_secs: i64,
-    mtime_nanos: u32,
+    stamp: FileStamp,
+    wal: Option<FileStamp>,
     data: CachedData,
 }
 
@@ -186,11 +186,11 @@ struct ClaudeEntry {
     k: u64,
     s: u32,
     m: u16,
-    h: i64,
+    at: i64,
     t: Tokens,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct FileStamp {
     size: u64,
     mtime_secs: i64,
@@ -211,190 +211,132 @@ impl FileStamp {
         }
     }
 
-    fn matches(&self, cached: &CachedFile) -> bool {
-        self.size == cached.size
-            && self.mtime_secs == cached.mtime_secs
-            && self.mtime_nanos == cached.mtime_nanos
+}
+
+impl Cache {
+    fn read(&mut self, path: &Path, stamp: FileStamp, wal: Option<FileStamp>, dirty: &mut bool, parse: impl FnOnce() -> io::Result<CachedData>) -> io::Result<&CachedData> {
+        let key = path.to_string_lossy().into_owned();
+        let entry = self.files.entry(key);
+        use std::collections::hash_map::Entry;
+        let file = match entry {
+            Entry::Occupied(file) if file.get().stamp == stamp && file.get().wal == wal => file.into_mut(),
+            entry => {
+                let data = parse()?;
+                *dirty = true;
+                entry.insert_entry(CachedFile { stamp, wal, data }).into_mut()
+            }
+        };
+        Ok(&file.data)
     }
 }
 
-pub fn scan(home: &Path, store: &Store, since_unix: i64) -> Vec<Row> {
+pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::Result<Vec<Row>> {
     let mut cache = load_cache(store);
     let mut dirty = false;
-    let mut seen_paths = HashSet::new();
 
     let mut claude_files = Vec::new();
-    let claude_root = home.join(".claude").join("projects");
-    collect_files(&claude_root, "jsonl", true, &mut claude_files);
+    let claude_root = homes.claude.join("projects");
+    collect_files(&claude_root, "jsonl", true, &mut claude_files)?;
     claude_files.sort();
 
     let mut codex_files = Vec::new();
-    collect_files(&home.join(".codex").join("sessions"), "jsonl", true, &mut codex_files);
-    collect_files(&home.join(".codex").join("archived_sessions"), "jsonl", false, &mut codex_files);
+    collect_files(&homes.codex.join("sessions"), "jsonl", true, &mut codex_files)?;
+    collect_files(&homes.codex.join("archived_sessions"), "jsonl", false, &mut codex_files)?;
     codex_files.sort();
 
     let mut agy_files = Vec::new();
-    collect_files(&home.join(".gemini").join("antigravity-cli").join("conversations"), "db", false, &mut agy_files);
-    agy_files.sort();
+    collect_files(&home.join(".gemini/antigravity-cli/conversations"), "db", false, &mut agy_files)?;
+    let seen: HashSet<_> = claude_files.iter().chain(&codex_files).chain(&agy_files).map(|path| path.to_string_lossy()).collect();
 
-    let mut claude_active: Vec<String> = Vec::new();
-    for path in claude_files {
-        let key = path.to_string_lossy().into_owned();
-        seen_paths.insert(key.clone());
-        let Ok(meta) = fs::metadata(&path) else { continue };
-        let stamp = FileStamp::from_meta(&meta);
+    let mut dedup: HashMap<u64, (String, i64, String, Tokens)> = HashMap::new();
+    for path in &claude_files {
+        let stamp = FileStamp::from_meta(&fs::metadata(path)?);
         if stamp.mtime_secs < since_unix {
             continue;
         }
-        let fresh = cache
-            .files
-            .get(&key)
-            .is_some_and(|c| stamp.matches(c) && matches!(c.data, CachedData::Claude { .. }));
-        if !fresh {
-            let parent_session = claude_parent_session(&path, &claude_root);
-            if let Ok(data) = parse_claude_file(&path, parent_session.as_deref()) {
-                cache.files.insert(
-                    key.clone(),
-                    CachedFile {
-                        size: stamp.size,
-                        mtime_secs: stamp.mtime_secs,
-                        mtime_nanos: stamp.mtime_nanos,
-                        data,
-                    },
-                );
-                dirty = true;
+        let data = cache.read(path, stamp, None, &mut dirty, || {
+            let parent = claude_parent_session(path, &claude_root);
+            parse_claude_file(path, parent.as_deref())
+        })?;
+        let CachedData::Claude { sessions, models, entries } = data else { continue };
+        for entry in entries {
+            if dedup.get(&entry.k).is_none_or(|(_, _, _, existing)| entry.t.output > existing.output) {
+                let session = sessions.get(entry.s as usize).cloned().unwrap_or_default();
+                let model = models.get(entry.m as usize).cloned().unwrap_or_default();
+                dedup.insert(entry.k, (session, entry.at, model, entry.t));
             }
-        }
-        if cache.files.contains_key(&key) {
-            claude_active.push(key);
         }
     }
 
     let mut agg: HashMap<(u8, String, i64, String), Tokens> = HashMap::new();
-
-    let mut dedup: HashMap<u64, (String, i64, String, Tokens)> = HashMap::new();
-    for key in claude_active {
-        let Some(CachedFile { data: CachedData::Claude { sessions, models, entries }, .. }) = cache.files.get(&key) else {
-            continue;
-        };
-        for entry in entries {
-            let replace = match dedup.get(&entry.k) {
-                None => true,
-                Some((_, _, _, existing)) => entry.t.output > existing.output,
-            };
-            if replace {
-                let session = sessions.get(entry.s as usize).cloned().unwrap_or_default();
-                let model = models.get(entry.m as usize).cloned().unwrap_or_default();
-                dedup.insert(entry.k, (session, entry.h, model, entry.t));
-            }
+    let mut add = |provider, session: String, at, model: String, tokens: Tokens| {
+        if at >= since_unix && !tokens.is_empty() {
+            *agg.entry((provider_order(provider), session, at, model)).or_default() += tokens;
         }
-    }
-    for (session, hour, model, tokens) in dedup.into_values() {
-        if hour * 3600 >= since_unix && !tokens.is_empty() {
-            *agg.entry((provider_order(Provider::Claude), session, hour, model)).or_default() += tokens;
-        }
+    };
+    for (session, at, model, tokens) in dedup.into_values() {
+        add(Provider::Claude, session, at, model, tokens);
     }
 
-    for path in codex_files {
-        let key = path.to_string_lossy().into_owned();
-        seen_paths.insert(key.clone());
-        let Ok(meta) = fs::metadata(&path) else { continue };
-        let stamp = FileStamp::from_meta(&meta);
+    let mut codex = HashMap::new();
+    for path in &codex_files {
+        let stamp = FileStamp::from_meta(&fs::metadata(path)?);
         if stamp.mtime_secs < since_unix {
             continue;
         }
-        let fresh = cache
-            .files
-            .get(&key)
-            .is_some_and(|c| stamp.matches(c) && matches!(c.data, CachedData::Rows(_)));
-        if !fresh
-            && let Ok(rows) = parse_codex_file(&path, stamp.mtime_secs)
-        {
-            cache.files.insert(
-                key.clone(),
-                CachedFile {
-                    size: stamp.size,
-                    mtime_secs: stamp.mtime_secs,
-                    mtime_nanos: stamp.mtime_nanos,
-                    data: CachedData::Rows(rows),
-                },
-            );
-            dirty = true;
+        let data = cache.read(path, stamp, None, &mut dirty, || parse_codex_file(path, stamp.mtime_secs).map(CachedData::Rows))?;
+        let CachedData::Rows(rows) = data else { continue };
+        if let Some(first) = rows.first() {
+            let rank = (stamp.size, stamp.mtime_secs, stamp.mtime_nanos);
+            let chosen = codex.entry(first.session.clone()).or_insert((rank, path));
+            if rank > chosen.0 {
+                *chosen = (rank, path);
+            }
         }
-        if let Some(CachedFile { data: CachedData::Rows(rows), .. }) = cache.files.get(&key) {
+    }
+    for (_, path) in codex.into_values() {
+        if let CachedData::Rows(rows) = &cache.files[&*path.to_string_lossy()].data {
             for row in rows {
-                if row.hour * 3600 >= since_unix && !row.tokens.is_empty() {
-                    *agg.entry((provider_order(row.provider), row.session.clone(), row.hour, row.model.clone()))
-                        .or_default() += row.tokens;
-                }
+                add(row.provider, row.session.clone(), row.at, row.model.clone(), row.tokens);
             }
         }
     }
 
-    for path in agy_files {
-        let key = path.to_string_lossy().into_owned();
-        seen_paths.insert(key.clone());
-        let Ok(meta) = fs::metadata(&path) else { continue };
-        let stamp = FileStamp::from_meta(&meta);
-        if stamp.mtime_secs < since_unix {
+    for path in &agy_files {
+        let (stamp, wal) = sqlite_stamp(path)?;
+        let modified = wal.map_or(stamp.mtime_secs, |wal| wal.mtime_secs.max(stamp.mtime_secs));
+        if modified < since_unix {
             continue;
         }
-        let fresh = cache
-            .files
-            .get(&key)
-            .is_some_and(|c| stamp.matches(c) && matches!(c.data, CachedData::Rows(_)));
-        if !fresh
-            && let Some(rows) = parse_agy_file(&path, stamp.mtime_secs)
-        {
-            cache.files.insert(
-                key.clone(),
-                CachedFile {
-                    size: stamp.size,
-                    mtime_secs: stamp.mtime_secs,
-                    mtime_nanos: stamp.mtime_nanos,
-                    data: CachedData::Rows(rows),
-                },
-            );
-            dirty = true;
-        }
-        if let Some(CachedFile { data: CachedData::Rows(rows), .. }) = cache.files.get(&key) {
+        let data = cache.read(path, stamp, wal, &mut dirty, || {
+            let immutable = wal.is_none() && sqlite_uses_wal(path)?;
+            let rows = parse_agy_file(path, modified, immutable).ok_or_else(|| io::Error::other("Could not read an Antigravity database"))?;
+            if sqlite_stamp(path)? != (stamp, wal) {
+                return Err(io::Error::other("An Antigravity database changed during the scan. Try again."));
+            }
+            Ok(CachedData::Rows(rows))
+        })?;
+        if let CachedData::Rows(rows) = data {
             for row in rows {
-                if row.hour * 3600 >= since_unix && !row.tokens.is_empty() {
-                    *agg.entry((provider_order(row.provider), row.session.clone(), row.hour, row.model.clone()))
-                        .or_default() += row.tokens;
-                }
+                add(row.provider, row.session.clone(), row.at, row.model.clone(), row.tokens);
             }
         }
     }
 
-    let before_len = cache.files.len();
-    cache.files.retain(|k, _| seen_paths.contains(k));
-    if cache.files.len() != before_len {
-        dirty = true;
-    }
-
-    if dirty {
+    let before = cache.files.len();
+    cache.files.retain(|path, _| seen.contains(path.as_str()));
+    if dirty || cache.files.len() != before {
         save_cache(store, &cache);
     }
 
-    let mut rows: Vec<Row> = agg
-        .into_iter()
-        .map(|((p, session, hour, model), tokens)| Row {
-            provider: provider_from_order(p),
-            session,
-            hour,
-            model,
-            tokens,
-        })
-        .collect();
-    rows.sort_by(|a, b| {
-        a.hour
-            .cmp(&b.hour)
-            .then_with(|| provider_order(a.provider).cmp(&provider_order(b.provider)))
-            .then_with(|| a.session.cmp(&b.session))
-            .then_with(|| a.model.cmp(&b.model))
-    });
-    rows
+    let mut rows: Vec<Row> = agg.into_iter().map(|((p, session, at, model), tokens)| Row {
+        provider: provider_from_order(p), session, at, model, tokens,
+    }).collect();
+    rows.sort_by(|a, b| a.at.cmp(&b.at)
+        .then_with(|| provider_order(a.provider).cmp(&provider_order(b.provider)))
+        .then_with(|| a.session.cmp(&b.session))
+        .then_with(|| a.model.cmp(&b.model)));
+    Ok(rows)
 }
 
 fn provider_order(p: Provider) -> u8 {
@@ -427,19 +369,25 @@ fn save_cache(store: &Store, cache: &Cache) {
     }
 }
 
-fn collect_files(dir: &Path, ext: &str, recursive: bool, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else { continue };
+fn collect_files(dir: &Path, ext: &str, recursive: bool, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let ft = entry.file_type()?;
         let path = entry.path();
         if ft.is_dir() {
             if recursive {
-                collect_files(&path, ext, true, out);
+                collect_files(&path, ext, true, out)?;
             }
         } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
             out.push(path);
         }
     }
+    Ok(())
 }
 
 fn for_each_line<F: FnMut(&[u8])>(path: &Path, mut on_line: F) -> std::io::Result<()> {
@@ -611,7 +559,7 @@ fn parse_claude_file(path: &Path, parent_session: Option<&str>) -> std::io::Resu
                     k: key,
                     s,
                     m,
-                    h: ts.div_euclid(3600),
+                    at: ts,
                     t: tokens,
                 },
             );
@@ -619,7 +567,7 @@ fn parse_claude_file(path: &Path, parent_session: Option<&str>) -> std::io::Resu
     })?;
 
     let mut entries: Vec<ClaudeEntry> = by_key.into_values().collect();
-    entries.sort_by_key(|e| (e.h, e.k));
+    entries.sort_by_key(|e| (e.at, e.k));
     Ok(CachedData::Claude { sessions, models, entries })
 }
 
@@ -722,7 +670,7 @@ fn parse_codex_file(path: &Path, fallback_ts: i64) -> std::io::Result<Vec<Row>> 
                     Some(t) => {
                         let d = match prev_total {
                             None => last.unwrap_or(t),
-                            Some(prev) if t.went_down_from(&prev) => last.unwrap_or_default(),
+                            Some(prev) if t.went_down_from(&prev) => last.unwrap_or(t),
                             Some(prev) => t.delta_from(&prev),
                         };
                         prev_total = Some(t);
@@ -745,8 +693,7 @@ fn parse_codex_file(path: &Path, fallback_ts: i64) -> std::io::Result<Vec<Row>> 
                     .and_then(Value::as_str)
                     .and_then(parse_iso_utc)
                     .unwrap_or(fallback_ts);
-                let hour = ts.div_euclid(3600);
-                *agg.entry((session.clone(), hour, model.clone())).or_default() += tokens;
+                *agg.entry((session.clone(), ts, model.clone())).or_default() += tokens;
             }
             _ => {}
         }
@@ -754,19 +701,41 @@ fn parse_codex_file(path: &Path, fallback_ts: i64) -> std::io::Result<Vec<Row>> 
 
     let mut rows: Vec<Row> = agg
         .into_iter()
-        .map(|((session, hour, model), tokens)| Row {
+        .map(|((session, at, model), tokens)| Row {
             provider: Provider::Codex,
             session,
-            hour,
+            at,
             model,
             tokens,
         })
         .collect();
-    rows.sort_by(|a, b| a.hour.cmp(&b.hour).then_with(|| a.session.cmp(&b.session)).then_with(|| a.model.cmp(&b.model)));
+    rows.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.session.cmp(&b.session)).then_with(|| a.model.cmp(&b.model)));
     Ok(rows)
 }
 
-fn sqlite_ro_uri(path: &Path) -> String {
+fn sqlite_stamp(path: &Path) -> io::Result<(FileStamp, Option<FileStamp>)> {
+    let stamp = FileStamp::from_meta(&fs::metadata(path)?);
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let wal = match fs::metadata(wal) {
+        Ok(meta) => Some(FileStamp::from_meta(&meta)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    Ok((stamp, wal))
+}
+
+fn sqlite_uses_wal(path: &Path) -> io::Result<bool> {
+    let mut header = [0; 20];
+    let mut file = fs::File::open(path)?;
+    match file.read_exact(&mut header) {
+        Ok(()) => Ok(&header[..16] == b"SQLite format 3\0" && header[18..] == [2, 2]),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn sqlite_ro_uri(path: &Path, immutable: bool) -> String {
     let raw = path.to_string_lossy();
     let mut out = String::with_capacity(raw.len() + 16);
     out.push_str("file:");
@@ -779,7 +748,7 @@ fn sqlite_ro_uri(path: &Path) -> String {
             _ => out.push(ch),
         }
     }
-    out.push_str("?mode=ro");
+    out.push_str(if immutable { "?mode=ro&immutable=1" } else { "?mode=ro" });
     out
 }
 
@@ -973,31 +942,32 @@ fn find_proto_timestamp(data: &[u8], depth: u8) -> Option<i64> {
     found
 }
 
-fn query_step_timestamps(uri: &str) -> (HashMap<i64, i64>, Option<i64>) {
+fn query_step_timestamps(uri: &str) -> Option<(HashMap<i64, i64>, Option<i64>)> {
     let mut by_idx = HashMap::new();
     let mut first = None;
-    let indexed = sqlite_rows(uri, "SELECT idx, hex(metadata) FROM steps WHERE metadata IS NOT NULL ORDER BY idx", |line| {
-        let Some((idx_s, hex)) = line.trim_end().split_once('|') else { return };
-        let Ok(idx) = idx_s.parse::<i64>() else { return };
-        let Some(bytes) = decode_hex(hex) else { return };
-        if let Some(ts) = find_proto_timestamp(&bytes, 0) {
-            first.get_or_insert(ts);
-            by_idx.insert(idx, ts);
-        }
-    });
-    if indexed.is_none() {
+    let columns = run_sqlite(uri, "SELECT name FROM pragma_table_info('steps');")?;
+    if columns.lines().any(|name| name == "idx") {
+        sqlite_rows(uri, "SELECT idx, hex(metadata) FROM steps WHERE metadata IS NOT NULL ORDER BY idx", |line| {
+            let Some((idx, hex)) = line.trim_end().split_once('|') else { return };
+            let Ok(idx) = idx.parse::<i64>() else { return };
+            if let Some(ts) = decode_hex(hex).and_then(|bytes| find_proto_timestamp(&bytes, 0)) {
+                first.get_or_insert(ts);
+                by_idx.insert(idx, ts);
+            }
+        })?;
+    } else if columns.lines().any(|name| name == "metadata") {
         sqlite_rows(uri, "SELECT hex(metadata) FROM steps WHERE metadata IS NOT NULL", |line| {
             if first.is_none() {
                 first = decode_hex(line).and_then(|bytes| find_proto_timestamp(&bytes, 0));
             }
-        });
+        })?;
     }
-    (by_idx, first)
+    Some((by_idx, first))
 }
 
-fn parse_agy_file(path: &Path, fallback_ts: i64) -> Option<Vec<Row>> {
-    let uri = sqlite_ro_uri(path);
-    let (step_ts, first_ts) = query_step_timestamps(&uri);
+fn parse_agy_file(path: &Path, fallback_ts: i64, immutable: bool) -> Option<Vec<Row>> {
+    let uri = sqlite_ro_uri(path, immutable);
+    let (step_ts, first_ts) = query_step_timestamps(&uri)?;
     let session = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
     let mut agg: HashMap<(i64, String), Tokens> = HashMap::new();
 
@@ -1010,21 +980,20 @@ fn parse_agy_file(path: &Path, fallback_ts: i64) -> Option<Vec<Row>> {
             return;
         }
         let ts = step_ts.get(&idx).copied().or(first_ts).unwrap_or(fallback_ts);
-        let hour = ts.div_euclid(3600);
-        *agg.entry((hour, model)).or_default() += tokens;
+        *agg.entry((ts, model)).or_default() += tokens;
     })?;
 
     let mut rows: Vec<Row> = agg
         .into_iter()
-        .map(|((hour, model), tokens)| Row {
+        .map(|((at, model), tokens)| Row {
             provider: Provider::Agy,
             session: session.clone(),
-            hour,
+            at,
             model,
             tokens,
         })
         .collect();
-    rows.sort_by(|a, b| a.hour.cmp(&b.hour).then_with(|| a.model.cmp(&b.model)));
+    rows.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.model.cmp(&b.model)));
     Some(rows)
 }
 
@@ -1062,6 +1031,10 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn scan_fixture(home: &Path, store: &Store, since: i64) -> Vec<Row> {
+        scan(home, &Homes::resolve(home, |_| None), store, since).unwrap()
     }
 
     fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
@@ -1169,18 +1142,21 @@ mod tests {
         );
 
         let since = parse_iso_utc("2026-12-20T00:00:00Z").unwrap();
-        let rows = scan(home, &store, since);
-        assert_eq!(rows.len(), 2);
+        let rows = scan_fixture(home, &store, since);
+        assert_eq!(rows.len(), 3);
 
-        let sonnet = rows.iter().find(|r| r.model == "claude-sonnet-5-6").unwrap();
-        assert_eq!(sonnet.provider, Provider::Claude);
-        assert_eq!(sonnet.session, "sess-a");
-        assert_eq!(sonnet.tokens.input, 105);
-        assert_eq!(sonnet.tokens.cache_read, 200);
-        assert_eq!(sonnet.tokens.cache_write, 50);
-        assert_eq!(sonnet.tokens.cache_write_1h, 20);
-        assert_eq!(sonnet.tokens.output, 127);
-        assert_eq!(sonnet.tokens.thinking, 30);
+        let mut sonnet = Tokens::default();
+        for row in rows.iter().filter(|r| r.model == "claude-sonnet-5-6") {
+            assert_eq!(row.provider, Provider::Claude);
+            assert_eq!(row.session, "sess-a");
+            sonnet += row.tokens;
+        }
+        assert_eq!(sonnet.input, 105);
+        assert_eq!(sonnet.cache_read, 200);
+        assert_eq!(sonnet.cache_write, 50);
+        assert_eq!(sonnet.cache_write_1h, 20);
+        assert_eq!(sonnet.output, 127);
+        assert_eq!(sonnet.thinking, 30);
 
         let haiku = rows.iter().find(|r| r.model == "claude-haiku-5-5").unwrap();
         assert_eq!(haiku.session, "sess-a");
@@ -1200,14 +1176,15 @@ mod tests {
             r#"{"type":"event_msg","timestamp":"2026-12-21T08:05:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"cache_write_input_tokens":100,"output_tokens":200,"reasoning_output_tokens":50},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"cache_write_input_tokens":100,"output_tokens":200,"reasoning_output_tokens":50}}}}"#,
             r#"{"type":"event_msg","timestamp":"2026-12-21T08:05:10Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"cache_write_input_tokens":100,"output_tokens":200,"reasoning_output_tokens":50},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"cache_write_input_tokens":100,"output_tokens":200,"reasoning_output_tokens":50}}}}"#,
             r#"{"type":"event_msg","timestamp":"2026-12-21T08:10:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1500,"cached_input_tokens":700,"cache_write_input_tokens":100,"output_tokens":350,"reasoning_output_tokens":90},"last_token_usage":{"input_tokens":500,"cached_input_tokens":300,"cache_write_input_tokens":0,"output_tokens":150,"reasoning_output_tokens":40}}}}"#,
-            r#"{"type":"event_msg","timestamp":"2026-12-21T08:20:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300,"cached_input_tokens":100,"cache_write_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":10},"last_token_usage":{"input_tokens":300,"cached_input_tokens":100,"cache_write_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":10}}}}"#,
+            r#"{"type":"event_msg","timestamp":"2026-12-21T08:20:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300,"cached_input_tokens":100,"cache_write_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":10}}}}"#,
         ];
         tmp.write(".codex/sessions/2026/12/21/rollout.jsonl", format!("{}\n", lines.join("\n")).as_bytes());
+        tmp.write(".codex/archived_sessions/rollout.jsonl", format!("{}\n", lines.join("\n")).as_bytes());
 
         let archived = [
             r#"{"type":"session_meta","timestamp":"2026-12-21T09:00:00Z","payload":{"id":"codex-arch"}}"#,
             r#"{"type":"turn_context","timestamp":"2026-12-21T09:00:01Z","payload":{"model":"gpt-6-luna"}}"#,
-            r#"{"type":"event_msg","timestamp":"2026-12-21T09:01:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200,"cached_input_tokens":50,"cache_write_input_tokens":0,"output_tokens":40,"reasoning_output_tokens":5}}}}"#,
+            r#"{"type":"event_msg","timestamp":"2026-12-21T14:31:00+05:30","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200,"cached_input_tokens":50,"cache_write_input_tokens":0,"output_tokens":40,"reasoning_output_tokens":5}}}}"#,
         ];
         tmp.write(".codex/archived_sessions/arch.jsonl", format!("{}\n", archived.join("\n")).as_bytes());
 
@@ -1220,20 +1197,24 @@ mod tests {
         tmp.write(".codex/sessions/2026/12/21/mixed.jsonl", format!("{}\n", mixed.join("\n")).as_bytes());
 
         let since = parse_iso_utc("2026-12-21T00:00:00Z").unwrap();
-        let rows = scan(home, &store, since);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows.iter().find(|r| r.session == "codex-mixed").unwrap().tokens.input, 130);
+        let rows = scan_fixture(home, &store, since);
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows.iter().filter(|r| r.session == "codex-mixed").map(|r| r.tokens.input).sum::<u64>(), 130);
 
-        let s1 = rows.iter().find(|r| r.session == "codex-s1").unwrap();
-        assert_eq!(s1.provider, Provider::Codex);
-        assert_eq!(s1.model, "gpt-6.2-sol");
-        assert_eq!(s1.tokens.input, 900);
-        assert_eq!(s1.tokens.cache_read, 800);
-        assert_eq!(s1.tokens.cache_write, 100);
-        assert_eq!(s1.tokens.output, 400);
-        assert_eq!(s1.tokens.thinking, 100);
+        let mut s1 = Tokens::default();
+        for row in rows.iter().filter(|r| r.session == "codex-s1") {
+            assert_eq!(row.provider, Provider::Codex);
+            assert_eq!(row.model, "gpt-6.2-sol");
+            s1 += row.tokens;
+        }
+        assert_eq!(s1.input, 900);
+        assert_eq!(s1.cache_read, 800);
+        assert_eq!(s1.cache_write, 100);
+        assert_eq!(s1.output, 400);
+        assert_eq!(s1.thinking, 100);
 
         let arch = rows.iter().find(|r| r.session == "codex-arch").unwrap();
+        assert_eq!(arch.at, parse_iso_utc("2026-12-21T09:01:00Z").unwrap());
         assert_eq!(arch.tokens.input, 150);
         assert_eq!(arch.tokens.cache_read, 50);
         assert_eq!(arch.tokens.output, 40);
@@ -1279,18 +1260,60 @@ mod tests {
         build_sqlite_fixture(&db_path, &sql);
 
         let since = parse_iso_utc("2026-12-22T00:00:00Z").unwrap();
-        let rows = scan(home, &store, since);
+        let rows = scan_fixture(home, &store, since);
         assert_eq!(rows.len(), 1);
         let r = &rows[0];
         assert_eq!(r.provider, Provider::Agy);
         assert_eq!(r.session, "conv-42");
-        assert_eq!(r.hour, ts_secs / 3600);
+        assert_eq!(r.at, ts_secs);
         assert_eq!(r.model, "gemini-3.5-flash");
         assert_eq!(r.tokens.input, 120);
         assert_eq!(r.tokens.output, 80);
         assert_eq!(r.tokens.cache_write, 30);
         assert_eq!(r.tokens.cache_read, 400);
         assert_eq!(r.tokens.thinking, 25);
+
+        build_sqlite_fixture(&db_path, "PRAGMA journal_mode=WAL;");
+        let before = scan_fixture(home, &store, since);
+        let original = FileStamp::from_meta(&fs::metadata(&db_path).unwrap());
+        let changed = Command::new(SQLITE_BIN).arg(&db_path).arg(".dbconfig no_ckpt_on_close on")
+            .arg("INSERT INTO gen_metadata SELECT idx + 1, data FROM gen_metadata;")
+            .output().unwrap();
+        assert!(changed.status.success());
+        assert_eq!(FileStamp::from_meta(&fs::metadata(&db_path).unwrap()), original);
+        let after = scan_fixture(home, &store, since);
+        assert_eq!(before[0].tokens.total(), 630);
+        assert_eq!(after[0].tokens.total(), 1260);
+    }
+
+    #[test]
+    fn a_failed_query_is_retryable_and_keeps_the_last_good_cache() {
+        let tmp = TempDir::new();
+        let store = tmp.store();
+        let homes = Homes::resolve(&tmp.0, |_| None);
+        let path = tmp.0.join(".gemini/antigravity-cli/conversations/conv.db");
+        build_sqlite_fixture(&path, "CREATE TABLE gen_metadata(idx INTEGER, data BLOB);");
+        assert!(scan(&tmp.0, &homes, &store, 0).unwrap().is_empty());
+        let cached = store.load_usage_cache().unwrap();
+        build_sqlite_fixture(&path, "ALTER TABLE gen_metadata RENAME TO broken;");
+        assert!(scan(&tmp.0, &homes, &store, 0).is_err());
+        assert_eq!(store.load_usage_cache(), Some(cached));
+        build_sqlite_fixture(&path, "ALTER TABLE broken RENAME TO gen_metadata;");
+        assert!(scan(&tmp.0, &homes, &store, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn configured_log_homes_are_used_for_both_providers() {
+        let tmp = TempDir::new();
+        let homes = Homes::resolve(&tmp.0, |name| match name {
+            "CLAUDE_CONFIG_DIR" => Some(tmp.0.join("anthropic").into_os_string()),
+            "CODEX_HOME" => Some(tmp.0.join("openai").into_os_string()),
+            _ => None,
+        });
+        tmp.write("anthropic/projects/p/chat.jsonl", br#"{"type":"assistant","timestamp":"2026-12-23T12:00:00Z","message":{"id":"m1","model":"claude-haiku-5-5","usage":{"output_tokens":5}}}"#);
+        tmp.write("openai/sessions/rollout.jsonl", br#"{"type":"event_msg","timestamp":"2026-12-23T12:01:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":7}}}}"#);
+        let rows = scan(&tmp.0, &homes, &tmp.store(), 0).unwrap();
+        assert_eq!(rows.iter().map(|r| (r.provider, r.tokens.output)).collect::<Vec<_>>(), [(Provider::Claude, 5), (Provider::Codex, 7)]);
     }
 
     #[test]
@@ -1303,7 +1326,7 @@ mod tests {
         let path = tmp.write(".claude/projects/p/sc.jsonl", format!("{line1}\n").as_bytes());
         let since = parse_iso_utc("2026-12-23T00:00:00Z").unwrap();
 
-        let rows1 = scan(home, &store, since);
+        let rows1 = scan_fixture(home, &store, since);
         assert_eq!(rows1.len(), 1);
         assert_eq!(rows1[0].tokens.input, 10);
 
@@ -1314,15 +1337,15 @@ mod tests {
         }
         save_cache(&store, &cache);
 
-        let rows_cached = scan(home, &store, since);
+        let rows_cached = scan_fixture(home, &store, since);
         assert_eq!(rows_cached[0].tokens.input, 77);
 
         let line2 = r#"{"type":"assistant","timestamp":"2026-12-23T12:05:00Z","requestId":"r2","sessionId":"sc","message":{"id":"m2","model":"claude-haiku-5-5","usage":{"input_tokens":20,"output_tokens":8}}}"#;
         tmp.write(".claude/projects/p/sc.jsonl", format!("{line1}\n{line2}\n").as_bytes());
 
-        let rows_grown = scan(home, &store, since);
-        assert_eq!(rows_grown.len(), 1);
-        assert_eq!(rows_grown[0].tokens.input, 30);
-        assert_eq!(rows_grown[0].tokens.output, 13);
+        let rows_grown = scan_fixture(home, &store, since);
+        assert_eq!(rows_grown.len(), 2);
+        assert_eq!((rows_grown[0].tokens.input, rows_grown[0].tokens.output), (10, 5));
+        assert_eq!((rows_grown[1].tokens.input, rows_grown[1].tokens.output), (20, 8));
     }
 }

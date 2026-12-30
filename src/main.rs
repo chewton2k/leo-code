@@ -111,7 +111,7 @@ fn main() -> eframe::Result {
                 eprintln!("leo: {e}");
             }
             remote::start(&core);
-            core.load_usage();
+            core.load_enabled_usage();
             core::schedule::start(&core);
             core::pulls::start(&core);
             let mut app = ui::App::new(core, lock, restart.clone());

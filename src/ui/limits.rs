@@ -15,14 +15,35 @@ const TOP_THREADS: usize = 10;
 
 type Window = (String, Option<f64>, Option<i64>);
 
+#[derive(Default)]
+pub(super) struct LimitRequests([bool; 3]);
+
+impl LimitRequests {
+    fn update(&mut self, signed: [bool; 3], only: Option<Provider>, refresh: bool) -> [bool; 3] {
+        let eligible = std::array::from_fn(|n| signed[n] && only.is_none_or(|provider| provider == Provider::ALL[n]));
+        let previous = std::mem::replace(&mut self.0, eligible);
+        std::array::from_fn(|n| eligible[n] && (refresh || !previous[n]))
+    }
+}
+
 fn shown_limits(st: &State, signed_in: [bool; 3]) -> Vec<(Provider, Vec<Window>)> {
     Provider::ALL
         .into_iter()
         .zip(signed_in)
-        .map(|(provider, signed)| (provider, signed, plan_limits(st, provider)))
-        .filter(|(_, signed, rows)| *signed || rows.iter().any(|(_, left, _)| left.is_some()))
-        .map(|(provider, _, rows)| (provider, rows))
+        .filter(|(_, signed)| *signed)
+        .map(|(provider, _)| (provider, widgets::reported_plan_limits(st, provider)))
         .collect()
+}
+
+fn expired(reset: Option<i64>, now: i64) -> bool {
+    reset.is_some_and(|at| at <= now)
+}
+
+fn weekly_provider(only: Option<Provider>, current: Option<Provider>, available: &[Provider]) -> Option<Provider> {
+    match only {
+        Some(provider) => available.contains(&provider).then_some(provider),
+        None => current.filter(|provider| available.contains(provider)).or_else(|| available.first().copied()),
+    }
 }
 
 fn countdown(seconds: i64) -> String {
@@ -131,9 +152,13 @@ fn limit_card(ui: &mut Ui, provider: Provider, window: &str, left: f64, reset: O
 
 fn standing(limits: &[(Provider, Vec<Window>)], now: i64) -> (&'static str, egui::Color32, String) {
     let mut worst: Option<(bool, f64, String)> = None;
+    let mut complete = !limits.is_empty();
     for (provider, rows) in limits {
         for (window, left, reset) in rows {
-            let Some(left) = *left else { continue };
+            let Some(left) = left.filter(|left| left.is_finite() && reset.is_some_and(|at| at > now)) else {
+                complete = false;
+                continue;
+            };
             let low = left <= LOW_PLAN_PERCENT;
             let ahead = super::even_pace_left(window, *reset, now).is_some_and(|pace| pace_copy(left, pace) == "Ahead of pace");
             if !(low || ahead) || worst.as_ref().is_some_and(|(was_low, was, _)| (*was_low, -was) >= (low, -left)) {
@@ -149,7 +174,8 @@ fn standing(limits: &[(Provider, Vec<Window>)], now: i64) -> (&'static str, egui
     match worst {
         Some((true, _, said)) => (icon::WARNING, p().bad, said),
         Some((false, _, said)) => (icon::TREND_UP, p().warn, format!("{said}. Ahead of an even pace.")),
-        None => (icon::CHECK_CIRCLE, p().good, "Every limit is on track".to_string()),
+        None if complete => (icon::CHECK_CIRCLE, p().good, "Every limit is on track".to_string()),
+        None => (icon::INFO, p().muted, "Some limits are unavailable or stale".to_string()),
     }
 }
 
@@ -164,7 +190,11 @@ fn provider_limits(ui: &mut Ui, provider: Provider, rows: &[Window], now: i64) {
     }
     for (window, left, reset) in rows {
         let Some(left) = *left else { continue };
-        limit_card(ui, provider, window, left, *reset, now);
+        if expired(*reset, now) {
+            ui.label(RichText::new(format!("{} · Stale · {left:.0}% left at last reading", plan_label(window))).size(12.0).color(p().muted));
+        } else {
+            limit_card(ui, provider, window, left, *reset, now);
+        }
         ui.add_space(4.0);
     }
 }
@@ -174,12 +204,14 @@ impl App {
     pub(super) fn usage_button(&mut self, ui: &mut Ui) {
         let signed_in = self.signed_in();
         let limits = shown_limits(&self.core.lock(), signed_in);
+        let now = crate::core::unix_now();
         let mut low = false;
         let mut lines = vec![];
         for (provider, rows) in &limits {
-            for (window, left, _) in rows {
-                low |= left.is_some_and(|n| n <= LOW_PLAN_PERCENT);
-                let left = left.map_or_else(|| "unknown".into(), |n| format!("{n:.0}% left"));
+            for (window, left, reset) in rows {
+                let stale = expired(*reset, now);
+                low |= !stale && left.is_some_and(|n| n <= LOW_PLAN_PERCENT);
+                let left = if stale { "stale".into() } else { left.map_or_else(|| "unknown".into(), |n| format!("{n:.0}% left")) };
                 lines.push(format!("{} {}: {left}", plan_name(*provider), plan_label(window)));
             }
         }
@@ -196,7 +228,7 @@ impl App {
     pub(super) fn open_usage(&mut self) {
         self.usage_window = Some(UsageTab::Limits);
         self.spend.stale = true;
-        self.core.load_usage();
+        self.usage_requests = LimitRequests::default();
     }
 
     pub(super) fn usage_ui(&mut self, ctx: &egui::Context) {
@@ -209,6 +241,7 @@ impl App {
         let shown = self.thread.clone();
         let mut tab = self.usage_window.unwrap_or_default();
         let mut close = false;
+        let mut refresh = false;
         let modal = egui::Modal::new(egui::Id::new("usage-window")).frame(frame).show(ctx, |ui| {
             ui.set_width(width - 28.0);
             let wide = ui.available_width() >= 780.0;
@@ -232,7 +265,7 @@ impl App {
                     close = toggle_button(ui, icon::X, "Close Usage", "", false).clicked();
                     if toggle_button(ui, icon::ARROW_CLOCKWISE, "Refresh usage", "", false).clicked() {
                         self.spend.stale = true;
-                        self.core.load_usage();
+                        refresh = true;
                     }
                     if tab != UsageTab::Limits && self.spend.loading() {
                         ui.spinner();
@@ -247,6 +280,9 @@ impl App {
                     }
                 });
             });
+            let signed = self.signed_in();
+            let requests = self.usage_requests.update(signed, self.spend.only, refresh);
+            self.core.load_usage(requests);
             if !wide {
                 ui.horizontal_wrapped(|ui| {
                     self.usage_tabs(ui, &mut tab);
@@ -274,7 +310,7 @@ impl App {
                                 ui.add_space(20.0);
                                 ui.separator();
                                 ui.add_space(14.0);
-                                ui.label(RichText::new("Threads in Leo").font(medium(14.0)).color(p().text));
+                                ui.label(RichText::new("Threads in Leo · All time").font(medium(14.0)).color(p().text));
                                 ui.add_space(8.0);
                                 self.thread_usage(ui);
                                 ui.add_space(12.0);
@@ -323,23 +359,26 @@ impl App {
             provider_limits(ui, provider, &rows, now);
             ui.add_space(22.0);
         }
+        let available: Vec<_> = Provider::ALL.into_iter().zip(signed_in).filter_map(|(provider, signed)| signed.then_some(provider)).collect();
         let (tracked, current) = {
             let st = self.core.lock();
-            let tracked = Provider::ALL.into_iter().any(|provider| st.plan_use.week(provider).is_some_and(|week| week.reading.is_some()));
-            let current = self.spend.only.or_else(|| st.threads.iter().find(|t| self.thread.as_ref() == Some(&t.id)).map(|t| t.provider));
+            let tracked = available.iter().any(|&provider| st.plan_use.week(provider).is_some_and(|week| week.reading.is_some()));
+            let current = self.usage_provider.or_else(|| st.threads.iter().find(|t| self.thread.as_ref() == Some(&t.id)).map(|t| t.provider));
             (tracked, current)
         };
-        if tracked {
+        if tracked
+            && let Some(provider) = weekly_provider(self.spend.only, current, &available)
+        {
             ui.separator();
             ui.add_space(14.0);
-            self.plan_use(ui, current);
+            self.plan_use(ui, provider, self.spend.only.is_none().then_some(available.as_slice()));
         }
     }
 
     fn usage_tokens(&mut self, ui: &mut Ui) {
         let mut threads: Vec<(u64, String, String, Provider)> = vec![];
         for t in &self.core.lock().threads {
-            let total = t.usage.input + t.usage.cached + t.usage.output;
+            let total = t.usage.input.saturating_add(t.usage.cached).saturating_add(t.usage.output);
             if total > 0 && self.spend.only.is_none_or(|only| only == t.provider) {
                 threads.push((total, t.id.clone(), t.title.clone(), t.provider));
             }
@@ -373,6 +412,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_open_window_fetches_limits_when_sign_in_arrives() {
+        let mut requests = LimitRequests::default();
+        assert_eq!(requests.update([false; 3], None, false), [false; 3]);
+        assert_eq!(requests.update([true, false, false], None, false), [true, false, false]);
+        assert_eq!(requests.update([true, true, false], None, false), [false, true, false]);
+        assert_eq!(requests.update([true, true, false], None, false), [false; 3]);
+        assert_eq!(requests.update([true, true, false], Some(Provider::Codex), true), [false, true, false]);
+    }
+
+    #[test]
+    fn standing_requires_fresh_readings_from_signed_in_providers() {
+        let mut st = State {
+            claude_limits: vec![("5h".into(), 99.0, Some(21_000)), ("7d".into(), 99.0, Some(620_000))],
+            agy_limits: vec![("5h".into(), 1.0, Some(21_000))],
+            ..Default::default()
+        };
+        let mut limits = shown_limits(&st, [false, false, true]);
+        assert_eq!(limits.len(), 1);
+        assert_eq!(standing(&limits, 20_000).2, "Some limits are unavailable or stale");
+        st.agy_limits.push(("7d".into(), 1.0, Some(620_000)));
+        limits = shown_limits(&st, [false, false, true]);
+        assert_eq!(standing(&limits, 20_000).2, "Every limit is on track");
+        assert_eq!(standing(&limits, 21_000).2, "Some limits are unavailable or stale");
+        assert_eq!(limits[0].1[0].1, Some(99.0));
+        assert!(expired(limits[0].1[0].2, 21_000));
+    }
+
+    #[test]
+    fn a_weekly_selection_cannot_override_the_provider_filter() {
+        let available = [Provider::Claude, Provider::Codex];
+        assert_eq!(weekly_provider(None, Some(Provider::Claude), &available), Some(Provider::Claude));
+        assert_eq!(weekly_provider(Some(Provider::Codex), Some(Provider::Claude), &available), Some(Provider::Codex));
+        assert_eq!(weekly_provider(Some(Provider::Agy), Some(Provider::Claude), &available), None);
+    }
+
+    #[test]
+    fn token_thread_sections_render_only_the_selected_provider() {
+        let dir = crate::core::tests::TestDir::new();
+        let (core, codex) = crate::core::tests::thread(&dir);
+        let project = core.lock().thread(&codex).unwrap().project.clone();
+        let claude = core.new_thread(&project, Provider::Claude, "default", None);
+        core.edit(&codex, |t| {
+            t.title = "Codex activity".into();
+            t.usage.input = u64::MAX;
+            t.usage.cached = 200;
+        });
+        core.edit(&claude, |t| {
+            t.title = "Claude activity".into();
+            t.usage.output = 500;
+        });
+        let store = core.store.lock().unwrap();
+        let mut app = App::new(core.clone(), store, Default::default());
+        app.thread = Some(codex);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for (provider, shown, hidden) in [
+            (Provider::Claude, "Claude activity", "Codex activity"),
+            (Provider::Codex, "Codex activity", "Claude activity"),
+        ] {
+            app.spend.only = Some(provider);
+            let frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.thread_usage(ui);
+                app.usage_tokens(ui);
+            });
+            let has = |label| frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label));
+            assert!(has(shown));
+            assert!(!has(hidden));
+            assert_eq!(has("This thread"), provider == Provider::Codex);
+        }
+    }
+
+    #[test]
     fn countdowns_use_the_two_largest_units() {
         assert_eq!(countdown(6 * 86_400 + 17 * 3600), "6d 17h");
         assert_eq!(countdown(4 * 3600 + 57 * 60), "4h 57m");
@@ -381,7 +492,7 @@ mod tests {
         assert_eq!(shown.iter().map(|(provider, _)| *provider).collect::<Vec<_>>(), [Provider::Agy]);
         let limits = vec![(Provider::Codex, vec![("5h".to_string(), Some(6.0), Some(3600)), ("7d".to_string(), Some(90.0), None)])];
         assert_eq!(standing(&limits, 0).2, "Codex session has 6% left, resets in 1h 0m");
-        assert_eq!(standing(&[], 0).2, "Every limit is on track");
+        assert_eq!(standing(&[], 0).2, "Some limits are unavailable or stale");
         assert_eq!(reset_copy(63.0, Some(5 * 86_400), 0), "+37% in 5d 0h");
         assert_eq!(reset_copy(100.0, Some(2 * 86_400), 0), "Resets in 2d 0h");
         assert_eq!(reset_copy(63.0, Some(10), 20), "");

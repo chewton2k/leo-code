@@ -944,29 +944,27 @@ fn plan_event(name: &str, input: &Value) -> Option<Ev> {
 }
 
 /// Fetch the plan windows off the UI thread; `/usage` answers without a model call.
-pub fn load_usage(core: &Arc<Core>) {
-    let core = core.clone();
-    std::thread::spawn(move || {
-        let path = core.lock().settings.claude.path.clone();
-        let Some(binary) = crate::env::resolve("claude", &path) else { return };
-        core.plan_fetch(Provider::Claude, Some(false));
-        let mut command = std::process::Command::new(binary);
-        command
-            .args(["-p", "/usage", "--output-format", "json", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence", "--tools", ""])
-            .env("PATH", crate::env::login_path())
-            .current_dir(std::env::temp_dir());
-        if let Ok((status, stdout, _)) = crate::env::run_capped(&mut command, Duration::from_secs(30), 64 * 1024)
-            && status.success()
-            && let Ok(v) = serde_json::from_slice::<Value>(&stdout)
-        {
-            for (window, percent, resets_at) in usage_windows(v["result"].as_str().unwrap_or_default(), crate::core::unix_now()) {
-                record_window(&core, window, percent, resets_at);
-            }
-            core.plan_fetch(Provider::Claude, None);
-        } else {
-            core.plan_fetch(Provider::Claude, Some(true));
-        }
-    });
+pub fn read_usage(core: &Arc<Core>) -> bool {
+    let path = core.lock().settings.claude.path.clone();
+    let Some(binary) = crate::env::resolve("claude", &path) else { return false };
+    let mut command = std::process::Command::new(binary);
+    command
+        .args(["-p", "/usage", "--output-format", "json", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence", "--tools", ""])
+        .env("PATH", crate::env::login_path())
+        .current_dir(std::env::temp_dir());
+    let Ok((status, stdout, _)) = crate::env::run_capped(&mut command, Duration::from_secs(30), 64 * 1024) else { return false };
+    let Ok(v) = serde_json::from_slice::<Value>(&stdout) else { return false };
+    if !status.success() {
+        return false;
+    }
+    let windows = usage_windows(v["result"].as_str().unwrap_or_default(), crate::core::unix_now());
+    if windows.is_empty() {
+        return false;
+    }
+    for (window, percent, resets_at) in windows {
+        record_window(core, window, percent, resets_at);
+    }
+    true
 }
 
 /// (window, percent used, reset unix seconds) from the text of `/usage`.

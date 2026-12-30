@@ -475,40 +475,29 @@ pub(crate) fn reset_at(why: &str, now: i64) -> Option<i64> {
     wait.map(|wait| now.saturating_add(wait)).or_else(|| crate::claude::reset_at(why, now))
 }
 
-fn fetch_usage(core: &Arc<Core>, binary: &Path) {
-    core.plan_fetch(Provider::Agy, Some(false));
-    if let Ok((out, stdout, _)) = crate::env::run_capped(
-        Command::new(binary).arg("usage").stdin(Stdio::null()),
+pub fn read_usage(core: &Arc<Core>) -> bool {
+    let path = core.lock().settings.agy.path.clone();
+    let Some(binary) = crate::env::resolve("agy", &path) else { return false };
+    let Ok((status, stdout, _)) = crate::env::run_capped(
+        Command::new(&binary).arg("usage").stdin(Stdio::null()),
         CLI_TIMEOUT,
         32 * 1024,
-    ) && out.success()
-    {
-        let text = String::from_utf8_lossy(&stdout);
-        let limits = parse_usage(&text);
-        if !limits.is_empty() {
-            for (window, used, reset) in &limits {
-                if crate::ui::plan_window(window) == Some("7d") {
-                    core.week_reading(Provider::Agy, *used, *reset);
-                }
-            }
-            core.note_plan_updated();
-            core.update(|st| st.agy_limits = limits);
-            core.plan_fetch(Provider::Agy, None);
-        } else {
-            core.plan_fetch(Provider::Agy, Some(true));
-        }
-    } else {
-        core.plan_fetch(Provider::Agy, Some(true));
+    ) else { return false };
+    if !status.success() {
+        return false;
     }
-}
-
-pub fn load_usage(core: &Arc<Core>) {
-    let core = core.clone();
-    std::thread::spawn(move || {
-        let override_path = core.lock().settings.agy.path.clone();
-        let Some(binary) = crate::env::resolve("agy", &override_path) else { return };
-        fetch_usage(&core, &binary);
-    });
+    let limits = parse_usage(&String::from_utf8_lossy(&stdout));
+    if limits.is_empty() {
+        return false;
+    }
+    for (window, used, reset) in &limits {
+        if crate::ui::plan_window(window) == Some("7d") {
+            core.week_reading(Provider::Agy, *used, *reset);
+        }
+    }
+    core.note_plan_updated();
+    core.update(|st| st.agy_limits = limits);
+    true
 }
 
 /// Fetch live models and quota off the UI thread; leaves fallback table intact when signed out.
@@ -529,7 +518,7 @@ pub fn load_models(core: &Arc<Core>) {
                 core.update(|st| st.agy_models = parsed);
             }
         }
-        fetch_usage(&core, &binary);
+        core.load_usage([false, false, true]);
     });
 }
 

@@ -639,7 +639,7 @@ function applyLook() {
   const cs = CODE_SIZES.find(([k]) => k === codeSize)?.[2] || 13;
   root.style.setProperty("--code-size", `${cs}px`);
   root.style.setProperty("--sky-opacity", skyOpacityFor(strength));
-  for (const meta of document.querySelectorAll('meta[name="theme-color"]')) meta.content = isDark() ? "#0b0c11" : "#faf9f6";
+  for (const meta of document.querySelectorAll('meta[name="theme-color"]')) meta.content = isDark() ? "#0e0e0e" : "#fafafa";
   if (skyScene && token) syncSky(skyScene);
 }
 

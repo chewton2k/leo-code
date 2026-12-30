@@ -43,8 +43,16 @@ pub struct Homes {
 
 impl Homes {
     pub fn from_env() -> Self {
-        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-        let at = |name: &str, folder: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map_or_else(|| home.join(folder), PathBuf::from);
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        Self::for_home(&home)
+    }
+
+    pub(crate) fn for_home(home: &Path) -> Self {
+        Self::resolve(home, |name| std::env::var_os(name))
+    }
+
+    pub(crate) fn resolve(home: &Path, get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Self {
+        let at = |name, folder| get(name).filter(|value| !value.is_empty()).map_or_else(|| home.join(folder), PathBuf::from);
         Self { claude: at("CLAUDE_CONFIG_DIR", ".claude"), codex: at("CODEX_HOME", ".codex") }
     }
 }
