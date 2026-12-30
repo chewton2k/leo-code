@@ -88,8 +88,9 @@ impl AgentGroup {
     }
 }
 
-pub(crate) fn classify(t: &Thread) -> (AgentGroup, &'static str) {
+pub(crate) fn classify(st: &State, t: &Thread) -> (AgentGroup, &'static str) {
     match t.status {
+        Status::Running if st.quiet_minutes(t).is_some() => (AgentGroup::Working, "Quiet"),
         Status::WaitingApproval => (AgentGroup::NeedsAttention, "Approval needed"),
         Status::Running => (AgentGroup::Working, "Working"),
         Status::Idle if t.harness.measuring => (AgentGroup::Working, "Checking goal"),
@@ -161,6 +162,12 @@ enum AgentAction {
     Stop(String),
 }
 
+fn quiet_line(t: &Thread, minutes: u64) -> String {
+    let silent = format!("No response for {minutes} min");
+    let last = t.items.iter().rev().find(|i| i.kind == Kind::Tool).and_then(|i| i.text.lines().next());
+    last.map_or_else(|| silent.clone(), |step| format!("{silent} · last: {step}").chars().take(160).collect())
+}
+
 pub(crate) fn activity(t: &Thread) -> String {
     if t.worktree_pending {
         return if t.busy() { "Preparing worktree" } else { "Worktree unavailable" }.into();
@@ -180,7 +187,8 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
     let mut sections: [Vec<AgentRow>; AgentGroup::ALL.len()] = std::array::from_fn(|_| Vec::new());
     for t in st.threads.iter().filter(|t| !t.archived && !t.is_side_chat()) {
         let Some((project_name, false)) = st.place(t) else { continue };
-        let (group, label) = classify(t);
+        let (group, label) = classify(st, t);
+        let quiet = st.quiet_minutes(t);
         let provider = if t.provider == Provider::Agy { t.provider.label() } else { t.provider.short_label() };
         let captain = t.captain.as_ref().filter(|_| State::is_captain_lead(t));
         let caption = captain.map(|c| c.role.as_str()).filter(|role| !role.is_empty()).unwrap_or(project_name);
@@ -217,11 +225,11 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
             project: t.project.clone(),
             origin,
             detail,
-            activity: activity(t),
+            activity: quiet.map_or_else(|| activity(t), |minutes| quiet_line(t, minutes)),
             face: face(t),
             provider: t.provider,
             status: group,
-            color: group.color(),
+            color: if quiet.is_some() { p().warn } else { group.color() },
             label,
             last_active: t.last_active,
             unread,

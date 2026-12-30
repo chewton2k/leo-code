@@ -5,10 +5,12 @@ const HORIZON: i64 = 8 * 86_400;
 const ASLEEP: i64 = 60;
 const TICK: Duration = Duration::from_secs(5);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+const MOST_FAILURES: u8 = 3;
 
 const SKIPPED: &str = "Skipped a run: the previous one was still going.";
 const UNSAVED: &str = "Skipped a run: leo could not save, so nothing was sent.";
 const TOO_LATE: &str = "Its time has passed. Edit it and pick a new time to run it.";
+const GAVE_UP: &str = "Paused after 3 runs in a row that did not finish. Turn it on again to retry.";
 
 pub fn start(core: &Arc<Core>) {
     let weak = Arc::downgrade(core);
@@ -18,6 +20,7 @@ pub fn start(core: &Arc<Core>) {
             std::thread::sleep(TICK);
             let Some(core) = weak.upgrade() else { return };
             core.run_schedules(unix_now());
+            core.stop_overdue(TICK.as_secs());
         }
     });
 }
@@ -120,7 +123,62 @@ impl Core {
         {
             return None;
         }
+        if !self.safe_to_run(&s) {
+            return None;
+        }
         self.dispatch(id, now)
+    }
+
+    fn safe_to_run(&self, s: &Schedule) -> bool {
+        let (held, failed) = {
+            let st = self.lock();
+            let target = s.target.as_ref().and_then(|t| st.thread(t));
+            let provider = target.map_or(s.provider, |t| t.provider);
+            let moves = target.map_or(s.model == AUTO, |t| t.auto);
+            let held = !moves && !matches!(s.cadence, Cadence::Once { .. });
+            let held = running_out(&st, provider).filter(|_| held).map(|(left, _)| {
+                format!("Skipped a run: {} has {left:.0}% of its plan left.", provider.short_label())
+            });
+            let last = s.last_thread_id.as_ref().and_then(|t| st.thread(t));
+            (held, last.is_some_and(|t| t.status == Status::Failed || t.last_turn_stopped))
+        };
+        let failures = if failed { s.failures.saturating_add(1) } else { 0 };
+        if held.is_none() && failures >= MOST_FAILURES {
+            self.pause_schedule(&s.id, GAVE_UP.into());
+            return false;
+        }
+        let run = held.is_none();
+        self.update(|st| {
+            let Some(found) = st.schedules.iter_mut().find(|x| x.id == s.id) else { return };
+            match held {
+                Some(why) => (found.note, found.missed_at) = (why, None),
+                None => found.failures = failures,
+            }
+            self.store.save_meta(st);
+        });
+        run
+    }
+
+    pub(crate) fn stop_overdue(self: &Arc<Self>, elapsed: u64) {
+        let mut over = vec![];
+        {
+            let mut guard = self.lock();
+            let State { schedules, threads, .. } = &mut *guard;
+            for s in schedules {
+                let Some(most) = s.max_minutes else { continue };
+                let run = |t: &&Thread| Some(&t.id) == s.last_thread_id.as_ref() && t.status == Status::Running && Some(t.turn) == s.run_turn;
+                let Some(t) = threads.iter().find(run) else { continue };
+                s.ran += elapsed;
+                if s.ran >= u64::from(most) * 60 {
+                    s.run_turn = None;
+                    over.push((t.id.clone(), most));
+                }
+            }
+        }
+        for (thread, most) in over {
+            self.stop(&thread);
+            self.edit(&thread, |t| t.items.push(Item::new(Kind::Notice, format!("Stopped: this scheduled run passed its {most} minute limit"))));
+        }
     }
 
     fn check_passes(&self, s: &Schedule, command: &str, folder: &str) -> bool {
@@ -304,6 +362,7 @@ impl Core {
             if let Some(found) = st.schedules.iter_mut().find(|x| x.id == id) {
                 found.last_run_at = Some(now);
                 found.last_thread_id = Some(thread.clone());
+                (found.run_turn, found.ran) = (None, 0);
                 if found.target.is_some() {
                     found.target = Some(thread.clone());
                 }
@@ -315,6 +374,12 @@ impl Core {
             return None;
         }
         let start = self.prepare_send(&thread, &s.prompt, vec![])?;
+        let turn = self.lock().thread(&thread).map(|t| t.turn);
+        self.update(|st| {
+            if let Some(found) = st.schedules.iter_mut().find(|x| x.id == id) {
+                found.run_turn = turn;
+            }
+        });
         Some((thread, start))
     }
 
@@ -377,6 +442,10 @@ impl Core {
                 }
             }
             s.next_at = upcoming(s.cadence, now, s.last_slot);
+            s.failures = 0;
+            if let Some(at) = old {
+                (s.run_turn, s.ran) = (st.schedules[at].run_turn, st.schedules[at].ran);
+            }
             match old {
                 Some(at) => st.schedules[at] = s.clone(),
                 None => st.schedules.push(s.clone()),
@@ -402,6 +471,7 @@ impl Core {
             }
             s.enabled = on;
             if on {
+                s.failures = 0;
                 s.note.clear();
                 s.next_at = upcoming(s.cadence, now, s.last_slot);
             } else {
@@ -480,6 +550,10 @@ mod tests {
             base: None,
             only_if: None,
             checking: None,
+            max_minutes: None,
+            failures: 0,
+            run_turn: None,
+            ran: 0,
         }
     }
 
@@ -591,6 +665,48 @@ mod tests {
         end_turns(&core);
         assert!(core.fire_due(late + 10).is_empty());
         assert_eq!(get(&core).next_at, Some(local(2026, 3, 9, 9, 0)), "the 8th already ran under the wrong clock");
+    }
+
+    #[test]
+    fn three_runs_in_a_row_that_did_not_finish_pause_the_schedule() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let slot = create(&core, schedule(&project, Cadence::Hours(1), None), 1_800_000_000);
+        for run in 0..3 {
+            assert_eq!(core.fire_due(slot + run * 3600).len(), 1);
+            let id = get(&core).last_thread_id.unwrap();
+            core.edit(&id, |t| t.status = Status::Failed);
+        }
+        assert!(core.fire_due(slot + 3 * 3600).is_empty());
+        assert_eq!((get(&core).enabled, get(&core).note.as_str()), (false, GAVE_UP));
+        core.enable_schedule("s", true, slot + 4 * 3600);
+        assert_eq!(core.fire_due(slot + 6 * 3600).len(), 1);
+    }
+
+    #[test]
+    fn a_repeating_run_is_skipped_while_the_plan_is_nearly_used_up() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        core.update(|st| st.claude_limits = vec![("five_hour".into(), 97.0, Some(i64::MAX))]);
+        let slot = create(&core, schedule(&project, Cadence::Hours(1), None), 1_800_000_000);
+        assert!(core.fire_due(slot).is_empty());
+        assert_eq!(get(&core).note, "Skipped a run: Claude has 3% of its plan left.");
+        assert!(get(&core).enabled);
+    }
+
+    #[test]
+    fn a_run_past_its_time_limit_is_stopped() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let slot = create(&core, Schedule { max_minutes: Some(30), ..schedule(&project, Cadence::Hours(1), None) }, 1_800_000_000);
+        assert_eq!(core.fire_due(slot).len(), 1);
+        let id = get(&core).last_thread_id.unwrap();
+        let status = || core.lock().thread(&id).unwrap().status;
+        core.stop_overdue(29 * 60);
+        assert_eq!(status(), Status::Running);
+        core.stop_overdue(60);
+        assert_ne!(status(), Status::Running);
+        assert!(core.lock().thread(&id).unwrap().items.iter().any(|i| i.text == "Stopped: this scheduled run passed its 30 minute limit"));
     }
 
     #[test]

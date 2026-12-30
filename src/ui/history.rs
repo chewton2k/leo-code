@@ -257,7 +257,7 @@ fn past_threads(st: &State, query: &str) -> Vec<Past> {
             } else if t.settled {
                 detail.push_str(" · Settled");
             }
-            let (group, status_label) = agent_classify(t);
+            let (group, status_label) = agent_classify(st, t);
             let model_label = if t.model.is_empty() || t.model == "default" { String::new() } else { model_label(st, &t.model) };
             Past {
                 id: t.id.clone(),

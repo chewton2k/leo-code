@@ -2960,26 +2960,10 @@ impl Core {
         let workers: Vec<String> = self.update(|st| {
             let mut stalled = self.stalled.lock().unwrap();
             let mut workers = vec![];
-            let mut busy_ancestors = HashSet::new();
-            for child in st.threads.iter().filter(|t| t.busy()) {
-                let mut parent = child.parent.as_deref();
-                while let Some(id) = parent {
-                    if !busy_ancestors.insert(id.to_string()) {
-                        break;
-                    }
-                    parent = st.thread(id).and_then(|t| t.parent.as_deref());
-                }
-            }
-            for t in &mut st.threads {
-                if busy_ancestors.contains(&t.id) {
-                    continue;
-                }
-                let silence = t.touched.map(|at| at.elapsed()).filter(|_| t.status == Status::Running);
-                let Some(silence) = silence.filter(|s| *s >= limit) else { continue };
-                // Only this turn's steps: an older one left unfinished by a crash must not silence the check.
-                let asked = t.items.iter().rposition(|i| i.kind == Kind::User && i.detail != STEER_DETAIL).map_or(0, |n| n + 1);
-                let step_running = t.items[asked..].iter().any(|i| i.kind == Kind::Tool && !i.done);
-                if !step_running && stalled.get(&t.id) != Some(&t.turn) {
+            let quiet: Vec<_> = st.threads.iter().filter_map(|t| st.silence(t, limit).map(|s| (t.id.clone(), s))).collect();
+            for (id, silence) in quiet {
+                let Some(t) = st.thread_mut(&id) else { continue };
+                if !t.mid_step() && stalled.get(&t.id) != Some(&t.turn) {
                     stalled.insert(t.id.clone(), t.turn);
                     let minutes = limit.as_secs().div_ceil(60);
                     let name = t.provider.short_label();
@@ -6084,6 +6068,20 @@ pub(crate) mod tests {
         assert_eq!((t.status, t.turn), (Status::Idle, 0));
         assert!(t.queue.is_empty() && t.items.len() == 1);
         assert_eq!(t.items[0].text, "Codex is turned off in Settings");
+    }
+
+    #[test]
+    fn a_long_silent_thread_reads_as_quiet_unless_a_step_is_still_running() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let mut st = core.lock();
+        let t = st.thread_mut(&id).unwrap();
+        t.status = Status::Running;
+        t.touched = std::time::Instant::now().checked_sub(stall_limit() + Duration::from_secs(60));
+        assert_eq!(crate::ui::agent_classify(&st, st.thread(&id).unwrap()).1, "Quiet");
+        let step = Item { done: false, ..Item::new(Kind::Tool, "cargo test") };
+        st.thread_mut(&id).unwrap().items.push(step);
+        assert_eq!(crate::ui::agent_classify(&st, st.thread(&id).unwrap()).1, "Working");
     }
 
     #[test]

@@ -974,6 +974,7 @@ impl App {
             row_pull(t, ui.data(|d| d.get_temp(egui::Id::new(("thread-pull", &t.id)))))
         } else { None };
         let branch = (running || show_branch).then(|| worktree_branch(&self.core.lock(), t)).flatten();
+        let quiet = running.then(|| self.core.lock().quiet_minutes(t)).flatten();
         let (working, waiting) = list.agents(&t.id);
         let word = match t.status {
             _ if t.archived => None,
@@ -1119,12 +1120,16 @@ impl App {
                                 ui.ctx().request_repaint_after(next);
                                 state.push_str(&format!(" · {elapsed}"));
                             }
+                            let mut tone = p().running;
+                            if let Some(minutes) = quiet {
+                                (state, tone) = (format!("Quiet {minutes} min"), p().warn);
+                            }
                             ui.vertical(|ui| {
                                 ui.add_space(4.0);
                                 title_rect = Some(ui.add(title).rect);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
-                                    ui.add(egui::Label::new(RichText::new(state).size(12.0).color(p().running)).truncate());
+                                    ui.add(egui::Label::new(RichText::new(state).size(12.0).color(tone)).truncate());
                                     if let Some(branch) = &branch && ui.available_width() > 42.0 {
                                         ui.label(RichText::new("·").size(12.0).color(p().muted));
                                         ui.label(ico(icon::GIT_BRANCH).size(12.0).color(p().faint));

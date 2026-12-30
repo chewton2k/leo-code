@@ -68,6 +68,7 @@ pub(super) struct Form {
     worktree: bool,
     base: Option<String>,
     only_if: String,
+    max_minutes: Option<u32>,
     same_thread: bool,
     target: Option<String>,
     choice: Choice,
@@ -75,6 +76,8 @@ pub(super) struct Form {
     error: Option<&'static str>,
     opened: Instant,
 }
+
+const LIMITS: [(Option<u32>, &str); 5] = [(None, "No limit"), (Some(30), "30 minutes"), (Some(60), "1 hour"), (Some(120), "2 hours"), (Some(240), "4 hours")];
 
 struct Lists {
     projects: Vec<(String, String)>,
@@ -369,6 +372,7 @@ impl Form {
             worktree: false,
             base: None,
             only_if: String::new(),
+            max_minutes: None,
             same_thread: false,
             target: None,
             choice,
@@ -384,6 +388,7 @@ impl Form {
         (form.id, form.name, form.prompt, form.enabled) = (Some(s.id.clone()), s.name.clone(), s.prompt.clone(), s.enabled);
         (form.same_thread, form.target) = (s.target.is_some(), s.target.clone());
         (form.worktree, form.base, form.only_if) = (s.worktree, s.base.clone(), s.only_if.clone().unwrap_or_default());
+        form.max_minutes = s.max_minutes;
         form.set_cadence(s.cadence);
         form.was = Some(s.cadence);
         form
@@ -453,6 +458,10 @@ impl Form {
             base: self.base.clone().filter(|_| self.worktree && !self.same_thread),
             only_if: (!self.only_if.trim().is_empty()).then(|| self.only_if.trim().to_string()),
             checking: None,
+            max_minutes: self.max_minutes,
+            failures: 0,
+            run_turn: None,
+            ran: 0,
         })
     }
 }
@@ -940,6 +949,16 @@ impl App {
         });
         let note = if form.same_thread { "If that thread has moved to another provider, it keeps its own model." } else { "" };
         form_row(ui, false, "Model", note, |ui| self.pick_for(ui, &mut form.choice, false));
+        form_row(ui, false, "Stop after", "A run still working after this long is stopped.", |ui| {
+            let chosen = LIMITS.iter().find(|(most, _)| *most == form.max_minutes).map_or("Custom", |(_, label)| label);
+            dropdown(ui, "Stop after", chosen, |ui| {
+                for (most, label) in LIMITS {
+                    if option(ui, most == form.max_minutes, label) {
+                        form.max_minutes = most;
+                    }
+                }
+            });
+        });
         if form.worktree && !form.same_thread && lists.branches == Some(None) {
             ui.add(Label::new(RichText::new(NO_REPO).size(12.0).color(p().warn)).wrap());
         }
@@ -1110,6 +1129,7 @@ mod tests {
             (form.name, form.prompt) = ("n".into(), "go".into());
             let mut saved = form.finish(now).unwrap();
             (saved.cadence, saved.worktree, saved.base, saved.only_if) = (cadence, true, Some("main".into()), Some("true".into()));
+            saved.max_minutes = Some(60);
             let back = Form::edit(&saved).finish(now).unwrap();
             assert_eq!(back, saved);
             let mut empty = Form::edit(&saved);
