@@ -2671,11 +2671,10 @@ impl App {
                 let tier = w.tier.clone().unwrap_or_default();
                 let helpers = job_helpers(&st, w);
                 let report = w.final_text.as_deref().filter(|_| !w.fixing()).unwrap_or_default().to_string();
-                let (done, total) = w.harness.progress().unwrap_or((0, 0));
-                (w.status, w.busy(), w.last_turn_stopped, w.turn, model, tier, helpers, report, (done, total))
+                (w.status, w.busy(), w.last_turn_stopped, w.turn, model, tier, helpers, report)
             })
         };
-        let Some((status, busy, stopped, turn, model, tier, helpers, report, _progress)) = info else {
+        let Some((status, busy, stopped, turn, model, tier, helpers, report)) = info else {
             card(p().raised).stroke(Stroke::new(1.0, p().line)).corner_radius(12).inner_margin(Margin::same(14)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -2807,7 +2806,7 @@ impl App {
                 if report_open {
                     Frame::new().fill(p().code_bg).stroke(Stroke::new(1.0, p().line)).corner_radius(8).inner_margin(Margin::same(10)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(RichText::new(report.trim()).size(13.0).color(p().text)).wrap());
+                        markdown(ui, &mut self.md, &report_key, &hard_breaks(report.trim()), p().text, false);
                     });
                 }
             } else {
@@ -2948,7 +2947,7 @@ fn has_problem_bullet(report: &str) -> bool {
             return false;
         }
         let body = rest.trim_start_matches(['*', '[', ' ']);
-        ["bug:", "bug ", "issue:", "problem:", "error:", "fail:", "warning:", "high:", "high ", "medium:", "medium ", "critical:", "critical ", "fix:"]
+        ["bug:", "issue:", "problem:", "error:", "fail:", "warning:", "high:", "medium:", "critical:"]
             .iter()
             .any(|p| body.starts_with(p))
             || ["[high]", "[medium]", "[critical]", "[bug]", "[error]"]
@@ -2967,33 +2966,25 @@ pub(crate) fn job_verdict(report: &str) -> JobVerdict {
     let verdict = clip_chars(&clean_verdict_line(raw_first), 120);
     let detail = clip_chars(&clean_verdict_line(raw_second), 160);
     let vlow = verdict.to_ascii_lowercase();
-    let all_low = report.to_ascii_lowercase();
-    let negated_clean = all_low.contains("no issues")
-        || all_low.contains("no problems")
-        || all_low.contains("no findings")
-        || all_low.contains("none found")
-        || all_low.contains("no bugs");
-    let tone = if ["not ready", "fail", "failed", "broken", "critical", "blocked", "regression", "error"]
-        .iter()
-        .any(|k| vlow.contains(k))
-    {
+    let words: Vec<&str> = vlow.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let says = |any: &[&str]| any.iter().any(|k| vlow.contains(k));
+    let word = |any: &[&str]| words.iter().any(|w| any.contains(w));
+    let clean = says(&["no issues", "no problems", "no findings", "no bugs", "none found"]);
+    let bad = says(&["not ready", "verdict: fail", "could not", "couldn't"]) || words.first() == Some(&"failed") || word(&["blocked"]);
+    let warn = says(&["ready after", "needs fix", "needs work", "needs attention"]);
+    let good = clean || word(&["ready", "pass", "passed", "passes", "lgtm", "clean", "fixed", "done"]);
+    let tone = if bad {
         "bad"
-    } else if ["warn", "partial", "caution", "needs fix", "needs attention", "risk"]
-        .iter()
-        .any(|k| vlow.contains(k))
-    {
+    } else if warn {
         "warn"
-    } else if ["ready", "pass", "passed", "all good", "clean", "lgtm", "fixed", "no issues", "no problems"]
-        .iter()
-        .any(|k| vlow.contains(k))
-    {
+    } else if good {
         "good"
     } else {
         "neutral"
     };
-    let nonzero = has_nonzero_issue_count(&all_low);
-    let listed = nonzero || has_problem_bullet(report);
-    let has_problems = tone == "bad" || tone == "warn" || nonzero || (listed && !negated_clean);
+    let head = format!("{vlow}\n{}", detail.to_ascii_lowercase());
+    let found = !word(&["fixed"]) && !clean && (has_nonzero_issue_count(&head) || has_problem_bullet(report));
+    let has_problems = says(&["not ready"]) || warn || found;
     JobVerdict { verdict, detail, tone, has_problems }
 }
 
@@ -5234,6 +5225,11 @@ mod tests {
 
         let clean = job_verdict("Summary\n- Updated button padding\n- Verified build");
         assert!(!clean.has_problems);
+
+        for (report, tone) in [("Fixed the failing test", "good"), ("Added error handling to the upload", "neutral"), ("Fixed all 3 issues\n- Bug: race condition in stop", "good")] {
+            let done = job_verdict(report);
+            assert_eq!((done.tone, done.has_problems), (tone, false), "{report}");
+        }
     }
 
     #[test]
