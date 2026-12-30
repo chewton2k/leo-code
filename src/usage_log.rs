@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::ops::AddAssign;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,6 +16,8 @@ const CACHE_VERSION: u32 = 1;
 const SQLITE_BIN: &str = "/usr/bin/sqlite3";
 const SQLITE_TIMEOUT: Duration = Duration::from_secs(10);
 const SQLITE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const SQLITE_PAGE: usize = 200;
+const MAX_LINE_BYTES: u64 = 32 * 1024 * 1024;
 const MIN_TIMESTAMP: i64 = 1_577_836_800;
 const MAX_TIMESTAMP: i64 = 2_524_608_000;
 
@@ -446,9 +448,13 @@ fn for_each_line<F: FnMut(&[u8])>(path: &Path, mut on_line: F) -> std::io::Resul
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        let n = reader.read_until(b'\n', &mut buf)?;
+        let n = (&mut reader).take(MAX_LINE_BYTES).read_until(b'\n', &mut buf)?;
         if n == 0 {
             break;
+        }
+        if n as u64 == MAX_LINE_BYTES && !buf.ends_with(b"\n") {
+            reader.skip_until(b'\n')?;
+            buf.clear();
         }
         if buf.ends_with(b"\n") {
             buf.pop();
@@ -646,6 +652,16 @@ impl CodexUsage {
             || self.reasoning < prev.reasoning
     }
 
+    fn plus(&self, more: &Self) -> Self {
+        Self {
+            input: self.input.saturating_add(more.input),
+            cached: self.cached.saturating_add(more.cached),
+            cache_write: self.cache_write.saturating_add(more.cache_write),
+            output: self.output.saturating_add(more.output),
+            reasoning: self.reasoning.saturating_add(more.reasoning),
+        }
+    }
+
     fn delta_from(&self, prev: &Self) -> Self {
         Self {
             input: self.input.saturating_sub(prev.input),
@@ -713,7 +729,10 @@ fn parse_codex_file(path: &Path, fallback_ts: i64) -> std::io::Result<Vec<Row>> 
                         d
                     }
                     None => match last {
-                        Some(l) => l,
+                        Some(l) => {
+                            prev_total = prev_total.map(|prev| prev.plus(&l));
+                            l
+                        }
                         None => return,
                     },
                 };
@@ -768,10 +787,22 @@ fn run_sqlite(uri: &str, sql: &str) -> Option<String> {
     let mut cmd = Command::new(SQLITE_BIN);
     cmd.args(["-readonly", "-separator", "|", uri, sql]);
     let (status, out, _) = run_capped(&mut cmd, SQLITE_TIMEOUT, SQLITE_MAX_BYTES).ok()?;
-    if !status.success() {
+    if !status.success() || out.len() >= SQLITE_MAX_BYTES {
         return None;
     }
     String::from_utf8(out).ok()
+}
+
+fn sqlite_rows(uri: &str, query: &str, mut on_row: impl FnMut(&str)) -> Option<()> {
+    let mut offset = 0;
+    loop {
+        let out = run_sqlite(uri, &format!("{query} LIMIT {SQLITE_PAGE} OFFSET {offset};"))?;
+        out.lines().for_each(&mut on_row);
+        if out.lines().count() < SQLITE_PAGE {
+            return Some(());
+        }
+        offset += SQLITE_PAGE;
+    }
 }
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
@@ -945,51 +976,43 @@ fn find_proto_timestamp(data: &[u8], depth: u8) -> Option<i64> {
 fn query_step_timestamps(uri: &str) -> (HashMap<i64, i64>, Option<i64>) {
     let mut by_idx = HashMap::new();
     let mut first = None;
-    if let Some(out) = run_sqlite(uri, "SELECT idx, hex(metadata) FROM steps WHERE metadata IS NOT NULL ORDER BY idx;") {
-        for line in out.lines() {
-            let Some((idx_s, hex)) = line.trim_end().split_once('|') else { continue };
-            let Ok(idx) = idx_s.parse::<i64>() else { continue };
-            let Some(bytes) = decode_hex(hex) else { continue };
-            if let Some(ts) = find_proto_timestamp(&bytes, 0) {
-                if first.is_none() {
-                    first = Some(ts);
-                }
-                by_idx.insert(idx, ts);
-            }
+    let indexed = sqlite_rows(uri, "SELECT idx, hex(metadata) FROM steps WHERE metadata IS NOT NULL ORDER BY idx", |line| {
+        let Some((idx_s, hex)) = line.trim_end().split_once('|') else { return };
+        let Ok(idx) = idx_s.parse::<i64>() else { return };
+        let Some(bytes) = decode_hex(hex) else { return };
+        if let Some(ts) = find_proto_timestamp(&bytes, 0) {
+            first.get_or_insert(ts);
+            by_idx.insert(idx, ts);
         }
-        return (by_idx, first);
-    }
-    if let Some(out) = run_sqlite(uri, "SELECT hex(metadata) FROM steps WHERE metadata IS NOT NULL;") {
-        for line in out.lines() {
-            let Some(bytes) = decode_hex(line) else { continue };
-            if let Some(ts) = find_proto_timestamp(&bytes, 0) {
-                first = Some(ts);
-                break;
+    });
+    if indexed.is_none() {
+        sqlite_rows(uri, "SELECT hex(metadata) FROM steps WHERE metadata IS NOT NULL", |line| {
+            if first.is_none() {
+                first = decode_hex(line).and_then(|bytes| find_proto_timestamp(&bytes, 0));
             }
-        }
+        });
     }
     (by_idx, first)
 }
 
 fn parse_agy_file(path: &Path, fallback_ts: i64) -> Option<Vec<Row>> {
     let uri = sqlite_ro_uri(path);
-    let out = run_sqlite(&uri, "SELECT idx, hex(data) FROM gen_metadata ORDER BY idx;")?;
     let (step_ts, first_ts) = query_step_timestamps(&uri);
     let session = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
     let mut agg: HashMap<(i64, String), Tokens> = HashMap::new();
 
-    for line in out.lines() {
-        let Some((idx_s, hex)) = line.trim_end().split_once('|') else { continue };
-        let Ok(idx) = idx_s.parse::<i64>() else { continue };
-        let Some(blob) = decode_hex(hex) else { continue };
+    sqlite_rows(&uri, "SELECT idx, hex(data) FROM gen_metadata ORDER BY idx", |line| {
+        let Some((idx_s, hex)) = line.trim_end().split_once('|') else { return };
+        let Ok(idx) = idx_s.parse::<i64>() else { return };
+        let Some(blob) = decode_hex(hex) else { return };
         let (model, tokens) = parse_agy_usage(&blob);
         if tokens.is_empty() {
-            continue;
+            return;
         }
         let ts = step_ts.get(&idx).copied().or(first_ts).unwrap_or(fallback_ts);
         let hour = ts.div_euclid(3600);
         *agg.entry((hour, model)).or_default() += tokens;
-    }
+    })?;
 
     let mut rows: Vec<Row> = agg
         .into_iter()
@@ -1188,9 +1211,18 @@ mod tests {
         ];
         tmp.write(".codex/archived_sessions/arch.jsonl", format!("{}\n", archived.join("\n")).as_bytes());
 
+        let mixed = [
+            r#"{"type":"session_meta","timestamp":"2026-12-21T10:00:00Z","payload":{"id":"codex-mixed"}}"#,
+            r#"{"type":"event_msg","timestamp":"2026-12-21T10:01:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100}}}}"#,
+            r#"{"type":"event_msg","timestamp":"2026-12-21T10:02:00Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":20}}}}"#,
+            r#"{"type":"event_msg","timestamp":"2026-12-21T10:03:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":130}}}}"#,
+        ];
+        tmp.write(".codex/sessions/2026/12/21/mixed.jsonl", format!("{}\n", mixed.join("\n")).as_bytes());
+
         let since = parse_iso_utc("2026-12-21T00:00:00Z").unwrap();
         let rows = scan(home, &store, since);
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.iter().find(|r| r.session == "codex-mixed").unwrap().tokens.input, 130);
 
         let s1 = rows.iter().find(|r| r.session == "codex-s1").unwrap();
         assert_eq!(s1.provider, Provider::Codex);

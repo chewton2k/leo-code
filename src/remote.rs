@@ -2429,16 +2429,16 @@ fn gh_create_pr(remote: &Remote, cwd: &str, title: &str, body: &str) -> Result<S
     crate::git::create_pr_with(cwd, title, body)
 }
 
-fn gh_merge_pr(remote: &Remote, cwd: &str, number: u64, head: &str) -> Result<(), String> {
+fn gh_merge_pr(remote: &Remote, cwd: &str, pr: &crate::git::Pr) -> Result<(), String> {
     #[cfg(test)]
     if let Some(mock) = remote.gh_mock.lock().unwrap().clone() {
-        return match mock(cwd, &GhCall::Merge { number, head })? {
+        return match mock(cwd, &GhCall::Merge { number: pr.number, head: &pr.head })? {
             GhReply::Merged => Ok(()),
             _ => Err("unexpected mock reply".into()),
         };
     }
     let _ = remote;
-    crate::git::merge_pr(cwd, number, head)
+    crate::git::merge_pr(cwd, &pr.url, &pr.head)
 }
 
 fn gh_check_log(remote: &Remote, cwd: &str, pr: &crate::git::Pr, name: &str) -> Result<crate::github::CheckLog, String> {
@@ -3696,7 +3696,7 @@ fn pr_merge(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &s
         return Err(err(409, "Cannot merge while checks are still running."));
     }
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
-    gh_merge_pr(remote, &cwd, pr.number, &pr.head).map_err(|e| {
+    gh_merge_pr(remote, &cwd, &pr).map_err(|e| {
         let code = if e.to_lowercase().contains("head") || e.to_lowercase().contains("conflict") { 409 } else { 502 };
         err(code, &e)
     })?;

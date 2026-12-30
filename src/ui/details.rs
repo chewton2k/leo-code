@@ -460,10 +460,10 @@ impl App {
                 if ui.button("Confirm merge").clicked() {
                     self.side.confirm_merge = None;
                     if let Some(dir) = self.side.dir.clone() {
-                        let (number, head) = (pr.number, pr.head.clone());
+                        let (number, url, head) = (pr.number, pr.url.clone(), pr.head.clone());
                         let (core, target) = (self.core.clone(), thread.as_ref().map(|t| t.id.clone()));
                         self.side.merge_job = Some((number, spawn_job(ui.ctx(), move || {
-                            crate::git::merge_pr(&dir, number, &head)?;
+                            crate::git::merge_pr(&dir, &url, &head)?;
                             Ok(target.is_some_and(|id| core.settle_pull(&id, number)))
                         })));
                     }
