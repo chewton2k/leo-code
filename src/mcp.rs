@@ -562,9 +562,6 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
             let name = core.lock().thread(&worker).map(|t| t.title.clone()).ok_or("that captain is gone")?;
             let message = format!("{JOB_PREFIX} {me}, not from the user. Publishing needs the user's approval.\n\n{task}");
             core.note_captain_job(thread, &worker, message.clone());
-            if project.is_some() {
-                core.edit(&worker, |t| t.title = crate::core::title_from(task));
-            }
             if let Some(start) = core.prepare_send(&worker, &message, vec![]) {
                 launch(core, &worker, start);
             }
@@ -3488,6 +3485,7 @@ mod tests {
         call("return leo.captains.send('me', 'review', 'leo code')").unwrap();
         let hand = c.lock().thread(&home).unwrap().harness.jobs[0].clone();
         assert!(c.lock().thread(&hand).unwrap().busy());
+        call("return leo.captains.send('me', 'and the docs', 'leo code')").unwrap();
         assert_eq!(c.lock().thread(&hand).unwrap().title, "review");
         assert_eq!(call(stop).unwrap(), "idle");
         assert!(c.lock().thread(&home).unwrap().harness.jobs.is_empty());
