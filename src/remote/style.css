@@ -12,7 +12,7 @@
   --line: #dadada;
   --card-line: rgba(0, 0, 0, 0.08);
   --accent: #2e2e2e;
-  --on-accent: #ffffff;
+  --on-accent: #fafafa;
   --pill: #ffffff;
   --danger: #bd2e27;
   --merged: #8250df;
@@ -25,6 +25,7 @@
   --bad: #cf222e;
   --warn: #9a6700;
   --orange: #bc4c00;
+  --running: #0969da;
   --warn-bg: #fbf3df;
   --bad-bg: #fdebec;
   --link: #262626;
@@ -94,6 +95,7 @@
     --bad: #f85149;
     --warn: #e3b341;
     --orange: #f0883e;
+    --running: #58a6ff;
     --warn-bg: rgba(227, 179, 65, 0.12);
     --bad-bg: rgba(248, 81, 73, 0.13);
     --link: #dcdcdc;
@@ -240,7 +242,7 @@ header {
 }
 
 header[data-mode="tab"] {
-  align-items: flex-end;
+  align-items: center;
   padding-top: calc(16px + env(safe-area-inset-top));
   padding-bottom: 12px;
 }
@@ -305,6 +307,25 @@ header[data-mode="sub"] #subtitle {
 
 #subtitle:empty {
   display: none;
+}
+
+#header #subtitle[data-tone="needs"] {
+  color: var(--warn);
+  font-weight: 500;
+}
+
+#header #subtitle[data-tone="working"] {
+  color: var(--running);
+  font-weight: 500;
+}
+
+#header #subtitle[data-tone="failed"] {
+  color: var(--bad);
+  font-weight: 500;
+}
+
+#header #subtitle[data-tone="idle"] {
+  color: var(--faint);
 }
 
 .round-glass {
@@ -617,9 +638,12 @@ main.nav-tab-prev {
   font-variant-numeric: tabular-nums;
 }
 
-.section-label[data-group="needs"],
+.section-label[data-group="needs"] {
+  color: var(--warn);
+}
+
 .section-label[data-group="working"] {
-  color: var(--agent);
+  color: var(--running);
 }
 
 .section-label[data-group="failed"] {
@@ -645,6 +669,103 @@ main.nav-tab-prev {
 
 .group + .group {
   margin-top: 10px;
+}
+
+.flat-list {
+  display: flex;
+  flex-direction: column;
+  overflow-x: clip;
+}
+
+.flat-list + .flat-list {
+  margin-top: 14px;
+}
+
+.flat-list > .project {
+  min-height: 40px;
+  padding: 6px 0 4px;
+  gap: 10px;
+}
+
+.flat-list > .project h3 {
+  color: var(--faint);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.flat-list > .project .tile,
+.flat-list > .project .project-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+
+.flat-list > .project .project-add {
+  margin-right: -6px;
+}
+
+.flat-list > :not(.project):not(.hint) + :not(.project):not(.hint) {
+  border-top: 1px solid var(--line);
+}
+
+.flat-list > .project + .swipe-wrap,
+.flat-list > .project + .row,
+.flat-list > .project + .hint {
+  border-top: 0;
+}
+
+.flat-list .row {
+  min-height: 66px;
+  gap: 14px;
+  padding: 11px 0;
+}
+
+.flat-list .row:active:not(:disabled) {
+  background: var(--tint);
+  border-radius: 12px;
+}
+
+.flat-list .depth1 {
+  padding-left: 24px;
+}
+
+.flat-list .depth2 {
+  padding-left: 42px;
+}
+
+.flat-list .swipe-wrap {
+  border-top: 0;
+}
+
+.flat-list .swipe-wrap > .row {
+  background: var(--page);
+}
+
+.flat-list .agent {
+  width: 36px;
+  height: 36px;
+}
+
+.flat-list .badge {
+  right: -4px;
+  bottom: -3px;
+  width: 17px;
+  height: 17px;
+  background: var(--page);
+  border-color: var(--line);
+}
+
+.flat-list .dot {
+  border-color: var(--page);
+}
+
+.flat-list .hint {
+  padding: 8px 0 12px;
+}
+
+.flat-list .thread-line > .project-add {
+  margin-right: -6px;
 }
 
 .project {
@@ -907,24 +1028,24 @@ header .agent > .project-icon {
 
 .dot[data-status="Running"],
 .dot[data-status="Stopping"],
-.dot[data-status="WaitingApproval"] {
-  background: var(--agent);
+.dot[data-group="working"],
+.dot[data-group="stopping"] {
+  background: var(--running);
+}
+
+.dot[data-status="WaitingApproval"],
+.dot[data-group="needs"] {
+  background: var(--warn);
 }
 
 .dot[data-status="Failed"] {
   background: var(--bad);
 }
 
-.dot[data-group="needs"],
-.dot[data-group="working"] {
-  background: var(--agent);
-}
-
 .dot[data-group="failed"] {
   background: var(--bad);
 }
 
-.dot[data-group="stopping"],
 .dot[data-group="cancelled"] {
   background: var(--warn);
 }
@@ -984,20 +1105,35 @@ small {
   line-height: 1.3;
 }
 
-.row[data-status="Running"] .meta,
-.row[data-status="WaitingApproval"] .meta,
-.row[data-group="needs"] .row-status,
-.row[data-group="working"] .row-status,
-.working {
-  color: var(--agent);
+.status-word[data-tone="needs"] {
+  color: var(--warn);
+  font-weight: 500;
 }
 
-.row[data-status="WaitingApproval"] .meta,
+.status-word[data-tone="working"] {
+  color: var(--running);
+  font-weight: 500;
+}
+
+.status-word[data-tone="failed"] {
+  color: var(--bad);
+  font-weight: 500;
+}
+
+.status-word[data-tone="idle"] {
+  color: var(--faint);
+}
+
 .row[data-group="needs"] .row-status {
+  color: var(--warn);
   font-weight: 600;
 }
 
-.row[data-status="Failed"] .meta,
+.row[data-group="working"] .row-status,
+.working {
+  color: var(--running);
+}
+
 .row[data-group="failed"] .row-status {
   color: var(--bad);
 }
@@ -1024,6 +1160,11 @@ small {
   .row {
     gap: 10px;
     padding: 12px 10px 12px 12px;
+  }
+
+  .flat-list .row {
+    gap: 12px;
+    padding: 11px 0;
   }
 }
 
@@ -1436,7 +1577,7 @@ main.is-ptr-settling {
 
 .primary {
   background: var(--accent);
-  color: var(--page);
+  color: var(--on-accent);
   border-radius: var(--radius-control);
 }
 
@@ -2135,15 +2276,96 @@ pre code {
   border: 1.5px solid var(--agent);
 }
 
+.card.approval {
+  gap: 10px;
+  padding: 14px;
+  border-radius: 16px;
+  box-shadow: none;
+}
+
+.card.approval.open {
+  background: var(--raised);
+  border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+}
+
+.card.approval:not(.open) {
+  background: var(--tint);
+  border: 1px solid transparent;
+}
+
+.approval-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.approval-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  color: var(--warn);
+}
+
+.card.approval:not(.open) .approval-icon {
+  color: var(--muted);
+}
+
+.approval-icon svg {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+}
+
+.approval-reason {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
 .card.approval pre {
+  margin: 0;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--code);
+  font-size: var(--code-size);
+  line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.card.approval:not(.open) pre {
+  background: var(--page);
 }
 
 .actions {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
+}
+
+.approval-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 2px;
+}
+
+.approval-actions > button {
+  width: 100%;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  font-weight: 600;
 }
 
 .card.checks.bad {
@@ -2475,7 +2697,7 @@ summary.check-line {
 }
 
 .pulse {
-  background: var(--agent);
+  background: var(--running);
   animation: breathe 1.8s ease-in-out infinite;
 }
 
@@ -3753,30 +3975,12 @@ summary.check-line {
 
 /* Changes and PR */
 
-.changes-pill {
-  width: auto;
-  padding: 0 11px;
-  gap: 6px;
-  font-size: 13px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.changes-pill .add,
 .diff-counts .add {
   color: var(--good);
 }
 
-.changes-pill .del,
 .diff-counts .del {
   color: var(--bad);
-}
-
-.changes-pill svg {
-  width: 17px;
-  height: 17px;
-  color: var(--muted);
 }
 
 .diff-counts {
@@ -3926,6 +4130,11 @@ main.sub.barred {
   flex-direction: column;
   gap: 14px;
   padding-top: 4px;
+}
+
+#action-body .row > .logo {
+  width: 20px;
+  height: 20px;
 }
 
 .sheet-ask {
@@ -5756,21 +5965,6 @@ main.sub {
   color: var(--bad);
 }
 
-.run-btn {
-  position: relative;
-}
-
-.run-btn.is-running::after {
-  content: "";
-  position: absolute;
-  top: 10px;
-  right: 9px;
-  width: 8px;
-  height: 8px;
-  background: var(--good);
-  border-radius: 999px;
-}
-
 .run-stop {
   padding: 0 18px;
   font-weight: 600;
@@ -5816,11 +6010,6 @@ main.sub {
   overflow-wrap: anywhere;
   user-select: text;
   -webkit-user-select: text;
-}
-
-header[data-mode="chat"]:has(#run-btn:not([hidden])) .header-pill .pill-btn {
-  min-width: 38px;
-  padding: 0 7px;
 }
 
 .port-row {

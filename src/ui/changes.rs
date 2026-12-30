@@ -65,6 +65,10 @@ fn file_mark(name: &str) -> (&'static str, Color32) {
     }
 }
 
+const TAB_WIDTH: f32 = 44.0;
+const TAB_SNUG: f32 = 30.0;
+const TAB_MIN: f32 = 24.0;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileSig {
     len: u64,
@@ -1570,9 +1574,9 @@ impl App {
             self.changes_job = None;
         }
         if let Some((path, owner, message, mut result)) = self.git_job.as_ref().and_then(|(path, owner, msg, slot)| {
-            slot.lock().unwrap_or_else(|e| e.into_inner()).take().map(|result| (path, *owner, msg, result))
+            slot.lock().unwrap_or_else(|e| e.into_inner()).take().map(|result| (path.clone(), *owner, msg.clone(), result))
         }) {
-            if let (Err(error), Some(message)) = (&mut result, message) {
+            if let (Err(error), Some(message)) = (&mut result, &message) {
                 let mut restore = |draft: &mut String| {
                     if draft.is_empty() {
                         draft.clone_from(message);
@@ -1586,16 +1590,28 @@ impl App {
                     ctx.data_mut(|d| restore(d.get_temp_mut_or_default::<String>(owner.with("commit"))));
                 }
             }
-            if self.git_project.as_ref() == Some(path) {
+            if self.git_project.as_ref() == Some(&path) {
                 self.changes_at = None;
             }
-            if message.is_none() && !self.bringing && result.is_ok() {
+            if message.is_none() && !self.bringing && !self.pulling && result.is_ok() {
                 self.pr_forms.remove(&owner);
                 self.refresh_side();
             }
-            self.git_note = Some((owner, result));
+            if let Err(error) = &result
+                && !self.pulling
+                && ["[rejected]", "fetch first", "non-fast-forward"].iter().any(|sign| error.contains(sign))
+            {
+                let text = "Push failed — The remote has newer commits. Pull, then try again.";
+                self.toast_with_action(text, "Pull", toast::ToastAction::Pull(path.clone())).tone = toast::Tone::Bad;
+            }
+            match result {
+                Ok(done) if self.pulling => self.toast_as(toast::Tone::Good, &done),
+                Err(error) if self.pulling => self.toast_as(toast::Tone::Bad, &error),
+                result => self.git_note = Some((owner, result)),
+            }
             self.git_job = None;
             self.bringing = false;
+            self.pulling = false;
         }
 
         // The Changes view says whether this branch has a pull request already.
@@ -1672,6 +1688,22 @@ impl App {
                 }),
             ));
         }
+    }
+
+    pub(super) fn start_pull(&mut self, ctx: &egui::Context, path: String) {
+        let working = {
+            let st = self.core.lock();
+            st.threads.iter().any(|t| t.busy() && t.cwd.as_deref().or_else(|| st.project(&t.project).map(|p| p.path.as_str())) == Some(path.as_str()))
+        };
+        if working || self.git_job.is_some() || self.review.busy() {
+            self.toast_with_action("Wait for the work in this folder to finish, then pull", "Pull", toast::ToastAction::Pull(path));
+            return;
+        }
+        let cwd = path.clone();
+        (self.git_note, self.changes_at, self.pulling) = (None, None, true);
+        self.git_job = Some((path, notes_id(&self.git_project, &self.git_thread), None, spawn_job(ctx, move || {
+            crate::git::pull_rebase(&cwd).map(|()| "Pulled the newer commits. Try again.".to_string())
+        })));
     }
 
     fn start_bring(&mut self, ctx: &egui::Context, thread: String, resolve: bool) {
@@ -1775,6 +1807,22 @@ impl App {
         }
     }
 
+    fn tab_title(&self, ui: &Ui, surface: RightTab) -> std::sync::Arc<egui::Galley> {
+        let label = match surface {
+            RightTab::GitHistory => "Git",
+            RightTab::SideChat => "Chat",
+            _ => surface.describe().0,
+        };
+        ui.painter().layout_no_wrap(label.to_owned(), medium(12.5), p().text)
+    }
+
+    fn tabs_width(&self, ui: &Ui, each: f32) -> f32 {
+        let open = &self.editor.opened;
+        let named = open.contains(&self.editor.tab).then(|| 60.0 + self.tab_title(ui, self.editor.tab).size().x);
+        let others = open.len() - usize::from(named.is_some());
+        named.unwrap_or_default() + others as f32 * each + 2.0 * open.len().saturating_sub(1) as f32
+    }
+
     fn surface_bar(&mut self, ui: &mut Ui) {
         let shown = egui::Id::new("panel-tab-shown");
         let mut close = None;
@@ -1784,39 +1832,38 @@ impl App {
             egui::ScrollArea::horizontal().id_salt("panel-tabs").max_width(strip).auto_shrink([false, true])
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
+                let others = self.editor.opened.iter().filter(|&&open| open != self.editor.tab).count().max(1) as f32;
+                let spare = strip - (self.tabs_width(ui, 0.0));
+                let narrow = (spare / others).floor().clamp(TAB_MIN, TAB_WIDTH);
                 for &surface in &self.editor.opened {
                     let (name, glyph, hot) = surface.describe();
                     let selected = self.editor.tab == surface;
                     let attention = surface == RightTab::Code && self.editor.has_attention();
-                    let title = selected.then(|| {
-                        let label = match surface {
-                            RightTab::GitHistory => "Git",
-                            RightTab::SideChat => "Chat",
-                            _ => name,
-                        };
-                        ui.painter().layout_no_wrap(label.to_owned(), medium(12.5), p().text)
-                    });
-                    let width = title.as_ref().map_or(44.0, |text| 60.0 + text.size().x);
+                    let title = selected.then(|| self.tab_title(ui, surface));
+                    let width = title.as_ref().map_or(narrow, |text| 60.0 + text.size().x);
+                    let closable = selected || narrow >= TAB_WIDTH;
                     let (_, rect) = ui.allocate_space(egui::vec2(width, 30.0));
                     let id = ui.make_persistent_id(hot);
-                    let (body, cross) = rect.split_left_right_at_x(rect.right() - 22.0);
+                    let (body, cross) = if closable { rect.split_left_right_at_x(rect.right() - 22.0) } else { (rect, egui::Rect::NOTHING) };
                     let tab = ui.interact(body, id, Sense::click());
-                    let x = ui.interact(cross, id.with("close"), Sense::click());
+                    let x = ui.interact(cross, id.with("close"), if closable { Sense::click() } else { Sense::hover() });
                     let row = tab.union(x.clone());
                     tab.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, name));
-                    x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Close {name}")));
+                    if closable {
+                        x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Close {name}")));
+                    }
                     ui.painter().rect_filled(rect, 8, row_fill(ui, &row, selected));
                     if tab.has_focus() || x.has_focus() {
                         ui.painter().rect_stroke(if x.has_focus() { cross } else { body }, 6, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
                     }
                     let ink = if attention { p().danger } else if selected { p().text } else { p().muted };
-                    let centre = body.left_center() + egui::vec2(if selected { 16.0 } else { 12.0 }, 0.0);
+                    let centre = if closable { body.left_center() + egui::vec2(if selected { 16.0 } else { 12.0 }, 0.0) } else { rect.center() };
                     ui.painter().text(centre, egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(15.0), ink);
                     if let Some(title) = title {
                         let at = egui::pos2(centre.x + 14.0, centre.y - title.mesh_bounds.center().y);
                         ui.painter().galley(at, title, p().text);
                     }
-                    if selected || row.hovered() || tab.has_focus() || x.has_focus() || x.is_pointer_button_down_on() {
+                    if closable && (selected || row.hovered() || tab.has_focus() || x.has_focus() || x.is_pointer_button_down_on()) {
                         let hit = egui::Rect::from_center_size(cross.center(), egui::Vec2::splat(20.0));
                         ui.painter().rect_filled(hit, 6, row_fill(ui, &x, false));
                         let ink = if x.hovered() || x.has_focus() { p().text } else { p().muted };
@@ -1935,7 +1982,7 @@ impl App {
                     ui.spacing_mut().button_padding = egui::vec2(5.0, 5.0);
                     ui.spacing_mut().item_spacing.x = 3.0;
                     self.header_buttons(ui);
-                    inline = !self.editor.opened.is_empty() && ui.available_width() >= 190.0;
+                    inline = !self.editor.opened.is_empty() && ui.available_width() >= 190.0_f32.max(self.tabs_width(ui, TAB_SNUG) + 32.0);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         if inline {
                             self.surface_bar(ui);
@@ -2598,7 +2645,7 @@ impl App {
             self.start_draft(ui.ctx(), owner, None);
         }
         let writing = self.draft_job.as_ref().is_some_and(|(of, pull, _)| *of == owner && *pull);
-        let creating = self.git_job.as_ref().is_some_and(|(_, of, msg, _)| *of == owner && msg.is_none());
+        let creating = !self.pulling && self.git_job.as_ref().is_some_and(|(_, of, msg, _)| *of == owner && msg.is_none());
         let idle = self.git_job.is_none() && !self.review.busy();
         let Some(form) = self.pr_forms.get_mut(&owner) else { return };
         let heading = form.base.as_ref().map_or("New pull request".into(), |base| format!("New pull request into {base}"));
@@ -2880,7 +2927,7 @@ impl App {
                         let index = (staged > 0).then(|| (view.root.clone(), view.index.clone()));
                         self.start_git_action(ui.ctx(), Some(self.commit_msg.clone()), committable.to_vec(), index);
                     }
-                    let create = if pending == Some(false) && !self.bringing { "Creating…" } else { "PR" };
+                    let create = if pending == Some(false) && !self.bringing && !self.pulling { "Creating…" } else { "PR" };
                     let pr = egui::Button::new((ico(icon::GITHUB_LOGO).size(14.0).color(p().link), create))
                         .corner_radius(8)
                         .min_size(egui::vec2(0.0, 28.0))
@@ -2909,6 +2956,7 @@ impl App {
                 self.git_result(ui, store);
             },
         );
+        self.hot.insert("commit-box", footer.response.rect);
         if (footer.response.rect.bottom() - available.bottom()).abs() > 0.5 {
             ui.ctx().request_discard("Changes footer height changed");
         }
@@ -3987,6 +4035,25 @@ END
             out.textures_delta.clear();
         }
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Chat" && s.clip_rect.contains_rect(t.visual_bounding_rect()))));
+    }
+
+    #[test]
+    fn five_open_views_all_fit_a_default_width_panel_row() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.editor.opened = vec![RightTab::Changes, RightTab::Preview, RightTab::GitHistory, RightTab::Code, RightTab::SideChat];
+        app.editor.tab = RightTab::SideChat;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 100.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| app.surface_bar(ui));
+        out.textures_delta.clear();
+        let glyphs = app.editor.opened.iter().map(|surface| surface.describe().1).chain(["Chat"]);
+        for glyph in glyphs {
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == glyph && s.clip_rect.contains_rect(t.visual_bounding_rect()))), "{glyph:?} is cut off");
+        }
     }
 
     #[test]

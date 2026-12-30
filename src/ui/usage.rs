@@ -1,7 +1,6 @@
 use super::*;
 use crate::machine::{EVERY, Sample};
 
-const RING_PIXELS: usize = 24;
 const SMALL: f32 = 12.0;
 const TEXT: f32 = 13.0;
 const MAX_COLUMNS: i64 = 48;
@@ -50,28 +49,25 @@ impl Chart {
     }
 }
 
-fn lit_pixels(percent: f64) -> usize {
-    (percent.clamp(0.0, 100.0) / 100.0 * RING_PIXELS as f64).round() as usize
-}
-
-pub(super) fn gauge(ui: &mut Ui, width: f32, metric: Metric, percent: f64, detail: &str, hint: &str, open: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 76.0), Sense::click());
+pub(super) fn stat(ui: &mut Ui, metric: Metric, percent: f64, value: &str, hint: &str, open: bool) -> egui::Response {
     let title = metric.title();
+    let color = usage_color(percent, p().muted);
+    let glyph = match metric {
+        Metric::Cpu => icon::CPU,
+        Metric::Memory => icon::MEMORY,
+        Metric::Disk => icon::HARD_DRIVE,
+    };
+    let mark = ui.painter().layout_no_wrap(glyph.to_owned(), icon_font(14.0), color);
+    let text = ui.painter().layout_no_wrap(value.to_owned(), egui::FontId::proportional(SMALL), color);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(mark.size().x + text.size().x + 17.0, 26.0), Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, format!("{title} {percent:.0}%. {hint}")));
     if open || response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect, 10, if open { p().tint } else { p().wash });
+        ui.painter().rect_filled(rect, 8, if open { p().tint } else { p().wash });
     }
-    let centre = egui::pos2(rect.center().x, rect.top() + 24.0);
-    let lit = lit_pixels(percent);
-    let color = usage_color(percent, p().link);
-    for pixel in 0..RING_PIXELS {
-        let angle = pixel as f32 / RING_PIXELS as f32 * std::f32::consts::TAU;
-        let at = centre + egui::vec2(angle.sin(), -angle.cos()) * 19.0;
-        ui.painter().rect_filled(egui::Rect::from_center_size(at, egui::Vec2::splat(4.0)), 0, if pixel < lit { color } else { p().line });
-    }
-    ui.painter().text(centre, egui::Align2::CENTER_CENTER, format!("{percent:.0}%"), medium(SMALL), p().text);
-    ui.painter().text(egui::pos2(centre.x, rect.top() + 54.0), egui::Align2::CENTER_CENTER, title, medium(SMALL), if open { p().text } else { p().muted });
-    ui.painter().text(egui::pos2(centre.x, rect.top() + 68.0), egui::Align2::CENTER_CENTER, detail, mono(SMALL), p().faint);
+    let centred = |x: f32, galley: &egui::Galley| egui::pos2(x, rect.center().y - galley.mesh_bounds.center().y);
+    let after = rect.left() + 11.0 + mark.size().x;
+    ui.painter().galley(centred(rect.left() + 6.0, &mark), mark, color);
+    ui.painter().galley(centred(after, &text), text, color);
     response.on_hover_text(format!("{hint}\nClick for a graph over time"))
 }
 
@@ -238,7 +234,6 @@ mod tests {
 
     #[test]
     fn a_ring_lights_pixels_in_proportion_and_a_second_click_closes_the_graph() {
-        assert_eq!([0.0, 50.0, 100.0, 140.0].map(lit_pixels), [0, RING_PIXELS / 2, RING_PIXELS, RING_PIXELS]);
         let mut chart = Chart::default();
         chart.toggle(Metric::Cpu);
         chart.toggle(Metric::Disk);

@@ -1,6 +1,6 @@
 use super::*;
 use crate::git::{CheckState, Pr};
-use super::usage::{Metric, gauge, graph};
+use super::usage::{Metric, graph, stat};
 use crate::machine::{Load, share};
 
 pub(super) const CARD_WIDTH: f32 = 280.0;
@@ -101,6 +101,16 @@ fn with_trailing(ui: &mut Ui, trailing: impl FnOnce(&mut Ui), content: impl FnOn
 
 fn padded(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
     Frame::new().inner_margin(Margin::symmetric(8, 2)).show(ui, content);
+}
+
+fn meter(ui: &mut Ui, name: &str, value: &str) -> (egui::Rect, egui::Response) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{name} {value}")));
+    let y = rect.top() + 9.0;
+    ui.painter().text(egui::pos2(rect.left(), y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(SMALL), p().muted);
+    ui.painter().text(egui::pos2(rect.right(), y), egui::Align2::RIGHT_CENTER, value, egui::FontId::proportional(SMALL), p().faint);
+    let bar = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 8.0), egui::pos2(rect.right(), rect.bottom() - 4.0));
+    (bar, response)
 }
 
 fn small(text: &str) -> RichText {
@@ -236,7 +246,6 @@ impl App {
     }
 
     pub(super) fn folder_rows(&mut self, ui: &mut Ui) {
-        line(ui, "This Mac", icon::DESKTOP, p().muted, |ui| name(ui, &crate::machine::name()));
         let Some(dir) = self.side.dir.clone() else { return };
         let home = std::env::var("HOME").unwrap_or_default();
         let thread = self.focused.as_ref().map(|(_, t)| t);
@@ -247,10 +256,16 @@ impl App {
         } else if worktree {
             std::path::Path::new(&dir).file_name().map_or(dir.clone(), |n| n.to_string_lossy().into_owned())
         } else {
-            tilde(&dir, &home)
+            let st = self.core.lock();
+            self.project.as_deref().and_then(|id| st.project(id)).map_or_else(|| tilde(&dir, &home), |project| project.name.clone())
         };
         let glyph = if worktree { icon::GIT_FORK } else { icon::FOLDER };
-        let copy = line(ui, "Copy folder path", glyph, p().muted, |ui| name(ui, &shown));
+        let copy = line(ui, "Copy folder path", glyph, p().muted, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(ico(icon::COPY).color(p().faint));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| name(ui, &shown));
+            });
+        });
         if copy.on_hover_text(format!("{dir} (click to copy)")).clicked() {
             ui.ctx().copy_text(dir.clone());
             self.toast_as(Tone::Good, "Copied path");
@@ -323,7 +338,7 @@ impl App {
         }
         match self.side.new_script.take() {
             None => {
-                if line(ui, "Add project script", icon::PLUS, p().muted, |ui| name(ui, "Add project script")).clicked() {
+                if line(ui, "Add script", icon::PLUS, p().muted, |ui| name(ui, "Add script")).clicked() {
                     self.side.new_script = Some(String::new());
                 }
             }
@@ -373,7 +388,7 @@ impl App {
         if changed.clicked() {
             open_tab = Some(changes::RightTab::Changes);
         }
-        if line(ui, "Browse code", icon::FILE_CODE, p().muted, |ui| name(ui, "Browse & edit code")).clicked() {
+        if line(ui, "Browse code", icon::FILE_CODE, p().muted, |ui| name(ui, "Browse code")).clicked() {
             open_tab = Some(changes::RightTab::Code);
         }
         if let Some(tab) = open_tab {
@@ -708,21 +723,22 @@ impl App {
     }
 
     pub(super) fn provider_rows(&self, ui: &mut Ui, thread: &Thread) {
-        let (label, limits) = {
-            let st = self.core.lock();
-            (model_label(&st, &thread.model), plan_limits(&st, thread.provider))
-        };
-        ui.horizontal(|ui| {
-            ui.add(provider_logo(thread.provider, 14.0));
-            ui.label(RichText::new(thread.provider.name()).font(medium(TEXT)).color(p().text));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(egui::Label::new(small(&label)).truncate());
-            });
-        });
-        super::thread::plan_rows(ui, limits);
+        let limits = plan_limits(&self.core.lock(), thread.provider);
+        let now = crate::core::unix_now();
+        for (window, remaining, reset) in limits {
+            let Some(remaining) = remaining else { continue };
+            let resets = reset.map_or_else(String::new, |at| format!(" · resets {}", clock(at)));
+            let (bar, response) = meter(ui, plan_label(&window), &format!("{remaining:.0}% left{resets}"));
+            plan_bar(ui, bar, remaining);
+            if let Some(even) = super::thread::even_pace_left(&window, reset, now) {
+                let x = bar.left() + bar.width() * (even / 100.0) as f32;
+                ui.painter().vline(x, bar.center().y - 5.0..=bar.center().y + 5.0, Stroke::new(1.0, p().text));
+                response.on_hover_text("The mark is where an even pace would be.");
+            }
+        }
         let used = 100.0 * thread.context_tokens as f64 / thread.effective_context_window() as f64;
-        let text = format!("{} / {}", compact(thread.context_tokens), compact(thread.effective_context_window()));
-        let (bar, _) = super::thread::usage_row(ui, "Context", &text);
+        let text = format!("{} of {}", compact(thread.context_tokens), compact(thread.effective_context_window()));
+        let (bar, _) = meter(ui, "Context", &text);
         usage_bar(ui, bar, used);
     }
 
@@ -735,23 +751,21 @@ impl App {
             ui.label(small("Reading machine load…"));
             return;
         };
-        let short = |(used, total): (u64, u64), places: usize| format!("{:.places$}/{:.places$} GB", gigabytes(used), gigabytes(total));
         let long = |name: &str, (used, total): (u64, u64)| {
             format!("{name}: {:.1} of {:.0} GB in use, {:.1} GB free", gigabytes(used), gigabytes(total), gigabytes(total.saturating_sub(used)))
         };
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let open = self.side.chart.open;
-        let gauges = [
-            (Metric::Cpu, load.cpu_percent, format!("{cores} cores"), format!("CPU: how busy the {cores} cores were over the last few seconds")),
-            (Metric::Memory, share(load.memory), short(load.memory, 1), long("Memory", load.memory)),
-            (Metric::Disk, share(load.disk), short(load.disk, 0), long("Disk", load.disk)),
+        let stats = [
+            (Metric::Cpu, load.cpu_percent, format!("{:.0}%", load.cpu_percent), format!("CPU: how busy the {cores} cores were over the last few seconds")),
+            (Metric::Memory, share(load.memory), format!("{:.1} GB", gigabytes(load.memory.0)), long("Memory", load.memory)),
+            (Metric::Disk, share(load.disk), format!("{:.0} GB free", gigabytes(load.disk.1.saturating_sub(load.disk.0))), long("Disk", load.disk)),
         ];
         let mut opened = false;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let width = ui.available_width() / 3.0;
-            for (metric, percent, detail, hint) in &gauges {
-                let response = gauge(ui, width, *metric, *percent, detail, hint, open == Some(*metric));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            for (metric, percent, value, hint) in &stats {
+                let response = stat(ui, *metric, *percent, value, hint, open == Some(*metric));
                 self.hot.insert(metric.title(), response.rect);
                 if response.clicked() {
                     self.side.chart.toggle(*metric);
