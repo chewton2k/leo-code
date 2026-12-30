@@ -155,7 +155,7 @@ fn standing(limits: &[(Provider, Vec<Window>)], now: i64) -> (&'static str, egui
     let mut complete = !limits.is_empty();
     for (provider, rows) in limits {
         for (window, left, reset) in rows {
-            let Some(left) = left.filter(|left| left.is_finite() && reset.is_some_and(|at| at > now)) else {
+            let Some(left) = left.filter(|left| left.is_finite() && !expired(*reset, now)) else {
                 complete = false;
                 continue;
             };

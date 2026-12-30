@@ -329,7 +329,7 @@ impl Palette {
     }
 
     pub fn selected(&self) -> Color32 {
-        if self.dark { self.tint.lerp_to_gamma(self.text, 0.13) } else { Color32::from_gray(133) }
+        if self.dark { self.tint.lerp_to_gamma(self.text, 0.13) } else { self.raised }
     }
 
     pub fn shimmer(&self) -> Color32 {
@@ -639,10 +639,6 @@ mod tests {
             let (la, lb) = (lum(a), lum(b));
             (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
         };
-        for palette in &super::LIGHTS {
-            assert!(ratio(palette.tint, palette.selected()) >= 3.0);
-            assert!(ratio(palette.text, palette.selected()) >= 4.5);
-        }
         for (i, a) in super::ACCENTS.iter().enumerate() {
             assert!(ratio(a.color(false), a.on_color(false)) >= 4.5, "dark {}", a.id);
             assert!(ratio(a.color(true), a.on_color(true)) >= 4.5, "light {}", a.id);

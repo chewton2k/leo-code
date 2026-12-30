@@ -214,19 +214,14 @@ impl FileStamp {
 }
 
 impl Cache {
-    fn read(&mut self, path: &Path, stamp: FileStamp, wal: Option<FileStamp>, dirty: &mut bool, parse: impl FnOnce() -> io::Result<CachedData>) -> io::Result<&CachedData> {
+    fn read(&mut self, path: &Path, stamp: FileStamp, wal: Option<FileStamp>, dirty: &mut bool, parse: impl FnOnce() -> io::Result<CachedData>) -> Option<&CachedData> {
         let key = path.to_string_lossy().into_owned();
-        let entry = self.files.entry(key);
-        use std::collections::hash_map::Entry;
-        let file = match entry {
-            Entry::Occupied(file) if file.get().stamp == stamp && file.get().wal == wal => file.into_mut(),
-            entry => {
-                let data = parse()?;
-                *dirty = true;
-                entry.insert_entry(CachedFile { stamp, wal, data }).into_mut()
-            }
-        };
-        Ok(&file.data)
+        let fresh = self.files.get(&key).is_some_and(|file| file.stamp == stamp && file.wal == wal);
+        if !fresh && let Ok(data) = parse() {
+            *dirty = true;
+            self.files.insert(key.clone(), CachedFile { stamp, wal, data });
+        }
+        self.files.get(&key).map(|file| &file.data)
     }
 }
 
@@ -250,15 +245,16 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
 
     let mut dedup: HashMap<u64, (String, i64, String, Tokens)> = HashMap::new();
     for path in &claude_files {
-        let stamp = FileStamp::from_meta(&fs::metadata(path)?);
+        let Ok(meta) = fs::metadata(path) else { continue };
+        let stamp = FileStamp::from_meta(&meta);
         if stamp.mtime_secs < since_unix {
             continue;
         }
         let data = cache.read(path, stamp, None, &mut dirty, || {
             let parent = claude_parent_session(path, &claude_root);
             parse_claude_file(path, parent.as_deref())
-        })?;
-        let CachedData::Claude { sessions, models, entries } = data else { continue };
+        });
+        let Some(CachedData::Claude { sessions, models, entries }) = data else { continue };
         for entry in entries {
             if dedup.get(&entry.k).is_none_or(|(_, _, _, existing)| entry.t.output > existing.output) {
                 let session = sessions.get(entry.s as usize).cloned().unwrap_or_default();
@@ -280,12 +276,13 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
 
     let mut codex = HashMap::new();
     for path in &codex_files {
-        let stamp = FileStamp::from_meta(&fs::metadata(path)?);
+        let Ok(meta) = fs::metadata(path) else { continue };
+        let stamp = FileStamp::from_meta(&meta);
         if stamp.mtime_secs < since_unix {
             continue;
         }
-        let data = cache.read(path, stamp, None, &mut dirty, || parse_codex_file(path, stamp.mtime_secs).map(CachedData::Rows))?;
-        let CachedData::Rows(rows) = data else { continue };
+        let data = cache.read(path, stamp, None, &mut dirty, || parse_codex_file(path, stamp.mtime_secs).map(CachedData::Rows));
+        let Some(CachedData::Rows(rows)) = data else { continue };
         if let Some(first) = rows.first() {
             let rank = (stamp.size, stamp.mtime_secs, stamp.mtime_nanos);
             let chosen = codex.entry(first.session.clone()).or_insert((rank, path));
@@ -303,7 +300,7 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
     }
 
     for path in &agy_files {
-        let (stamp, wal) = sqlite_stamp(path)?;
+        let Ok((stamp, wal)) = sqlite_stamp(path) else { continue };
         let modified = wal.map_or(stamp.mtime_secs, |wal| wal.mtime_secs.max(stamp.mtime_secs));
         if modified < since_unix {
             continue;
@@ -311,12 +308,12 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
         let data = cache.read(path, stamp, wal, &mut dirty, || {
             let immutable = wal.is_none() && sqlite_uses_wal(path)?;
             let rows = parse_agy_file(path, modified, immutable).ok_or_else(|| io::Error::other("Could not read an Antigravity database"))?;
-            if sqlite_stamp(path)? != (stamp, wal) {
+            if immutable && sqlite_stamp(path)? != (stamp, wal) {
                 return Err(io::Error::other("An Antigravity database changed during the scan. Try again."));
             }
             Ok(CachedData::Rows(rows))
-        })?;
-        if let CachedData::Rows(rows) = data {
+        });
+        if let Some(CachedData::Rows(rows)) = data {
             for row in rows {
                 add(row.provider, row.session.clone(), row.at, row.model.clone(), row.tokens);
             }
@@ -376,12 +373,12 @@ fn collect_files(dir: &Path, ext: &str, recursive: bool, out: &mut Vec<PathBuf>)
         Err(error) => return Err(error),
     };
     for entry in entries {
-        let entry = entry?;
-        let ft = entry.file_type()?;
+        let Ok(entry) = entry else { continue };
+        let Ok(ft) = entry.file_type() else { continue };
         let path = entry.path();
         if ft.is_dir() {
             if recursive {
-                collect_files(&path, ext, true, out)?;
+                let _ = collect_files(&path, ext, true, out);
             }
         } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
             out.push(path);
@@ -1287,19 +1284,20 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_query_is_retryable_and_keeps_the_last_good_cache() {
+    fn one_broken_database_keeps_its_last_good_rows_and_the_rest_of_the_scan() {
         let tmp = TempDir::new();
         let store = tmp.store();
         let homes = Homes::resolve(&tmp.0, |_| None);
         let path = tmp.0.join(".gemini/antigravity-cli/conversations/conv.db");
         build_sqlite_fixture(&path, "CREATE TABLE gen_metadata(idx INTEGER, data BLOB);");
-        assert!(scan(&tmp.0, &homes, &store, 0).unwrap().is_empty());
+        build_sqlite_fixture(&tmp.0.join(".gemini/antigravity-cli/conversations/never-read.db"), "CREATE TABLE unrelated(x);");
+        tmp.write(".claude/projects/p/chat.jsonl", br#"{"type":"assistant","timestamp":"2026-12-23T12:00:00Z","message":{"id":"m1","model":"claude-haiku-5-5","usage":{"output_tokens":5}}}"#);
+        let healthy = scan(&tmp.0, &homes, &store, 0).unwrap();
+        assert_eq!(healthy.iter().map(|r| r.tokens.output).collect::<Vec<_>>(), [5]);
         let cached = store.load_usage_cache().unwrap();
         build_sqlite_fixture(&path, "ALTER TABLE gen_metadata RENAME TO broken;");
-        assert!(scan(&tmp.0, &homes, &store, 0).is_err());
+        assert_eq!(scan(&tmp.0, &homes, &store, 0).unwrap(), healthy);
         assert_eq!(store.load_usage_cache(), Some(cached));
-        build_sqlite_fixture(&path, "ALTER TABLE broken RENAME TO gen_metadata;");
-        assert!(scan(&tmp.0, &homes, &store, 0).unwrap().is_empty());
     }
 
     #[test]

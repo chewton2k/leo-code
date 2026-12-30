@@ -42,8 +42,7 @@ pub struct Server {
     closed: AtomicBool,
     /// codex threads loaded in this server process (resumed or started), with the walls and fix each was opened for
     loaded: Mutex<HashMap<String, (Vec<std::path::PathBuf>, bool)>>,
-    hook_command: Option<String>,
-    shell_hook: OnceLock<Option<Value>>,
+    shell_hook: OnceLock<Value>,
     models: OnceLock<HashMap<&'static str, String>>,
     pub(crate) pid: u32,
     last_used: Mutex<std::time::Instant>,
@@ -168,7 +167,6 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         turns: Mutex::new(HashMap::new()),
         closed: AtomicBool::new(false),
         loaded: Mutex::new(HashMap::new()),
-        hook_command: hook,
         shell_hook: OnceLock::new(),
         models: OnceLock::new(),
         pid,
@@ -198,6 +196,12 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         // The reader thread reaps the child once it exits; never leave a half-started server running.
         crate::core::kill_group(pid);
         return Err(e);
+    }
+    if let Some(command) = hook
+        && let Ok(list) = server.request("hooks/list", json!({"cwds": [home]}), Duration::from_secs(3))
+        && let Some(config) = trusted_shell_hook(&list, &command)
+    {
+        let _ = server.shell_hook.set(config);
     }
     let mut slot = core.codex.lock().unwrap();
     if server.closed.load(Ordering::Relaxed) {
@@ -280,7 +284,7 @@ fn record_limits(core: &Core, snapshot: &Value) -> bool {
 }
 
 pub fn read_usage(core: &Arc<Core>) -> bool {
-    let Ok(server) = ensure(core, false) else { return false };
+    let Ok(server) = ensure(core, true) else { return false };
     let Ok(reply) = server.request("account/rateLimits/read", Value::Null, Duration::from_secs(20)) else { return false };
     record_limits(core, &reply["rateLimits"])
 }
@@ -421,12 +425,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     }
     set_reply_style(&mut params, core.lock().settings.terse_replies, t.is_worker());
     if !t.scout
-        && let Some(command) = &srv.hook_command
-        && let Some(hook) = srv.shell_hook.get_or_init(|| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-            let list = srv.request("hooks/list", json!({"cwds": [home]}), Duration::from_secs(3)).ok()?;
-            trusted_shell_hook(&list, command)
-        })
+        && let Some(hook) = srv.shell_hook.get()
     {
         params["config"]["hooks"] = hook.clone();
     }
@@ -1788,7 +1787,6 @@ mod tests {
             turns: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             loaded: Mutex::new(HashMap::new()),
-            hook_command: None,
             shell_hook: OnceLock::new(),
             models: OnceLock::new(),
             pid: 0,
