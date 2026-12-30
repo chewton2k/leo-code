@@ -1323,10 +1323,9 @@ impl App {
                             });
                         };
                         let two_cols = ui.available_width() >= 600.0;
-                        let fit_h = if two_cols { 596.0_f32 } else { 944.0 }.min(max_h);
                         egui::ScrollArea::vertical()
                             .id_salt("shortcut-keys-scroll")
-                            .min_scrolled_height(fit_h)
+                            .min_scrolled_height(max_h)
                             .max_height(max_h)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
