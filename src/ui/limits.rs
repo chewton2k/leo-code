@@ -110,14 +110,17 @@ fn limit_card(ui: &mut Ui, provider: Provider, window: &str, left: f64, reset: O
         let color = if low { p().bad } else { provider_color(provider) };
         paint.rect_filled(fill, 7, color.lerp_to_gamma(p().page, 0.3));
     }
-    if let Some(pace) = pace {
-        let x = bar.left() + bar.width() * (pace / 100.0) as f32;
+    let marker = pace.map(|pace| bar.left() + bar.width() * (pace / 100.0) as f32);
+    if let Some(x) = marker {
         paint.vline(x, bar.y_range().expand(3.0), Stroke::new(2.0, p().text));
     }
     if let Some(wait) = reset.map(|at| at - now).filter(|wait| *wait > 0) {
         let label = paint.layout_no_wrap(countdown(wait), egui::FontId::proportional(11.5), p().text);
         let size = egui::vec2(label.size().x + 34.0, 22.0);
-        let badge = egui::Rect::from_min_size(egui::pos2(bar.right() - size.x - 5.0, bar.center().y - 11.0), size);
+        let mut badge = egui::Rect::from_min_size(egui::pos2(bar.right() - size.x - 5.0, bar.center().y - 11.0), size);
+        if let Some(x) = marker.filter(|x| badge.x_range().expand(4.0).contains(*x)) {
+            badge = badge.translate(egui::vec2(x - 6.0 - badge.right(), 0.0));
+        }
         paint.rect(badge, 6, p().page, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
         paint.text(egui::pos2(badge.left() + 8.0, badge.center().y), egui::Align2::LEFT_CENTER, icon::ARROW_CLOCKWISE, icon_font(12.0), p().muted);
         paint.galley(egui::pos2(badge.left() + 26.0, badge.center().y - label.size().y / 2.0), label, p().text);
