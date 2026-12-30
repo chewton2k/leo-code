@@ -899,7 +899,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
     let Some(remote) = core.remote.get() else { return answer(401, json!({})) };
     if request.method == "POST" && parts == ["api", "pair"] {
         return match remote.claim(core, &request.token, &request.agent, machine) {
-            Ok(Some((key, level))) => answer(200, json!({"key": key, "level": level})),
+            Ok(Some((key, level))) => answer(200, json!({"key": key, "level": level, "name": crate::machine::name()})),
             Ok(None) => answer(401, json!({})),
             Err(why) => answer(500, json!({"error": why})),
         };
@@ -1006,7 +1006,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             envs::forward(core, remote, mac_id, method, rest, &request.query, &request.body, level, ip)
         }
         ("GET", ["api", "threads"]) => {
-            let mut out = listing(&core.lock());
+            let mut out = listing(&core.lock(), level);
             out["alerts"] = remote.push.recent();
             out["level"] = json!(level);
             out["terminal"] = json!(remote.may_terminal(&request.token, machine));
@@ -1047,7 +1047,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             }
             None => answer(404, json!({})),
         },
-        ("GET", ["api", "threads", id, "changes"]) => match thread_changes_json(core, remote, id) {
+        ("GET", ["api", "threads", id, "changes"]) => match thread_changes_json(core, remote, id, request.query == "scope=all") {
             Ok(out) => answer(200, out),
             Err((code, msg)) => answer(code, json!({"error": msg})),
         },
@@ -1115,6 +1115,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
                     ["threads", id, "undo"] => git_undo(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "pr", "create"] => pr_create(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "pr", "fix"] => pr_fix(core, remote, id, &body, &request.token, peer).map(|()| (202, json!({}))),
+                    ["threads", id, "pr", "watch"] => pr_watch(core, remote, id, &body, &request.token, peer).map(|()| (200, json!({}))),
                     ["threads", id, "pr", "merge"] => pr_merge(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "pr", "ask"] => pr_ask(core, remote, id, &body, &request.token, peer).map(|out| (202, out)),
                     ["threads", id, "pr", "preview"] => pr_preview(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
@@ -2045,7 +2046,7 @@ fn undo_rule_api(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, toke
     Ok(json!({"undone": true}))
 }
 
-fn listing(state: &State) -> Value {
+fn listing(state: &State, level: Level) -> Value {
     let held = crate::core::still_working(state);
     // Whether to alert is this Mac's call; a linked Mac watching this list cannot work these out.
     let row = |t: &Thread| {
@@ -2053,10 +2054,18 @@ fn listing(state: &State) -> Value {
         row["muted"] = json!(state.muted(t));
         row["stopped"] = json!(push::ended_by_person(t));
         row["held"] = json!(held.contains(t.id.as_str()));
+        row["canRetry"] = json!(phone_retryable(t) && state.settings.prefs(t.provider).enabled);
+        if level == Level::Approve && t.status == Status::WaitingApproval
+            && let Some(i) = t.items.iter().rev().find(|i| waiting(i))
+            && matches!(i.text.as_str(), "Run a command" | "Run command")
+            && !i.detail.is_empty()
+        {
+            row["approval"] = json!({"id": i.id, "text": i.text, "detail": i.detail, "waiting": true});
+        }
         row
     };
     let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(row).collect();
-    let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": p.name})).collect();
+    let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": p.name, "worktree": p.overrides.worktree.unwrap_or(false)})).collect();
     json!({
         "api": 1,
         "threads": threads,
@@ -3078,6 +3087,7 @@ fn pr_json(pr: &crate::git::Pr) -> Value {
         "title": pr.title,
         "url": pr.url,
         "head": pr.head,
+        "branch": pr.branch,
         "base": pr.base,
         "state": pr.state,
         "draft": pr.draft,
@@ -3087,11 +3097,12 @@ fn pr_json(pr: &crate::git::Pr) -> Value {
     })
 }
 
-fn diff_file_json(file: &crate::git::FileChange, staged: bool, budget: &mut usize) -> Value {
+fn diff_file_json(file: &crate::git::FileChange, staged: bool, budget: &mut usize, redact: bool) -> Value {
     let mut lines = Vec::new();
     let mut note = file.note.map(str::to_string);
     if *budget > 0 {
-        for raw in file.lines.iter().take(DIFF_LINES_CAP) {
+        let redacted = redact.then(|| redact_secret_lines(file.lines.iter().take(DIFF_LINES_CAP).map(String::as_str).collect()).0);
+        for (index, raw) in file.lines.iter().take(DIFF_LINES_CAP).enumerate() {
             let (kind, body) = if let Some(rest) = raw.strip_prefix('+') {
                 ("p", rest)
             } else if let Some(rest) = raw.strip_prefix('-') {
@@ -3101,6 +3112,7 @@ fn diff_file_json(file: &crate::git::FileChange, staged: bool, budget: &mut usiz
             } else {
                 ("c", raw.strip_prefix(' ').unwrap_or(raw.as_str()))
             };
+            let body = redacted.as_ref().map_or(body, |rows| if &rows[index] == raw { body } else { rows[index].as_str() });
             let text = truncate(body, DIFF_LINE_BYTES);
             let cost = text.len() + 8;
             if cost > *budget {
@@ -3138,7 +3150,7 @@ fn turn_is_pr_fix(t: &Thread) -> bool {
             .is_some_and(|i| i.text.contains(PR_FIX_MARKER))
 }
 
-fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str) -> Result<Value, (u16, String)> {
+fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -> Result<Value, (u16, String)> {
     {
         let state = core.lock();
         if readable(&state, id).is_none() {
@@ -3200,23 +3212,44 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str) -> Result<Va
     let mut version = Value::Null;
     let mut to_commit = 0;
     let diff_res = thread_view(&cwd, &trees, base.as_deref(), &paths);
+    let mut counts = (0, 0);
     let (files, files_more, totals, diff_error) = match diff_res {
         Ok(view) => {
             version = json!(change_version(&view));
             to_commit = if view.staged.is_empty() { view.files.iter().filter(|f| view.committable.contains(&f.path)).count() } else { view.staged.len() };
             let (file_count, added, removed) = view.totals();
             let mut budget = DIFF_BUDGET;
-            let total_rows = view.staged.len() + view.files.len();
-            let mut rows = Vec::with_capacity(total_rows.min(DIFF_FILES_CAP));
-            for (f, staged) in view
+            counts = (file_count, view.all_files);
+            let all_view = all.then(|| crate::git::review_view(&cwd, None)).transpose().map_err(|e| (409, e))?;
+            let shown = all_view.as_ref().unwrap_or(&view);
+            let folder = all.then(|| thread_folder(core, id)).transpose()?;
+            let root = Path::new(&shown.root);
+            let root = folder.as_ref().and_then(|_| root.canonicalize().ok()).unwrap_or_else(|| root.to_path_buf());
+            let visible: Vec<_> = shown
                 .staged
                 .iter()
                 .map(|f| (f, true))
-                .chain(view.files.iter().map(|f| (f, false)))
-                .take(DIFF_FILES_CAP)
-            {
-                let mut row = diff_file_json(f, staged, &mut budget);
-                row["discard"] = json!(!staged && view.committable.contains(&f.path));
+                .chain(shown.files.iter().map(|f| (f, false)))
+                .filter(|(f, _)| folder.as_ref().is_none_or(|folder| {
+                    let visible_path = |path: &str| clean_rel_path(path).is_ok_and(|rel| {
+                        let target = root.join(&rel);
+                        !is_secret_rel_path(&rel) && target.starts_with(&folder.cwd) && !in_walls(&target, &folder.walls)
+                            && target.canonicalize().map_or_else(
+                                |error| error.kind() == std::io::ErrorKind::NotFound && !target.is_symlink(),
+                                |real| real.strip_prefix(&folder.cwd).is_ok_and(|path| !is_secret_rel_path(path)) && !in_walls(&real, &folder.walls),
+                            )
+                    });
+                    visible_path(&f.path) && f.renamed_from.as_deref().is_none_or(visible_path)
+                }))
+                .collect();
+            if all {
+                counts.1 = visible.iter().map(|(f, _)| &f.path).collect::<HashSet<_>>().len();
+            }
+            let total_rows = visible.len();
+            let mut rows = Vec::with_capacity(total_rows.min(DIFF_FILES_CAP));
+            for (f, staged) in visible.into_iter().take(DIFF_FILES_CAP) {
+                let mut row = diff_file_json(f, staged, &mut budget, all);
+                row["discard"] = json!(!all && !staged && view.committable.contains(&f.path));
                 rows.push(row);
             }
             let more = total_rows.saturating_sub(rows.len());
@@ -3248,6 +3281,9 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str) -> Result<Va
         "fixing": fixing,
         "readonly": archived || closed,
         "totals": totals,
+        "threadFiles": counts.0,
+        "allFiles": counts.1,
+        "scope": if all { "all" } else { "thread" },
         "files": files,
         "filesMore": files_more,
         "pr": pr,
@@ -3649,6 +3685,49 @@ fn pr_fix(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str
     Ok(())
 }
 
+fn pr_watch(core: &Core, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<(), Reply> {
+    let err = |code, msg: &str| answer(code, json!({"error": msg}));
+    let action = body["action"].as_str().filter(|a| matches!(*a, "fix" | "merge")).ok_or_else(|| err(400, "Choose a pull request action."))?;
+    let enabled = body["enabled"].as_bool().ok_or_else(|| err(400, "Choose whether to turn this action on."))?;
+    if action == "merge" && enabled && body["confirm"].as_bool() != Some(true) {
+        return Err(err(400, "Confirm before turning on automatic merging."));
+    }
+    let (cwd, _) = pr_thread_cwd(core, id, false).map_err(refused)?;
+    let pr = gh_pr_status(remote, &cwd).map_err(|e| err(502, &e))?.ok_or_else(|| err(404, "No pull request found for this branch."))?;
+    if pr.state != "OPEN" || body["number"].as_u64() != Some(pr.number)
+        || body["head"].as_str() != Some(pr.head.as_str()) || body["base"].as_str() != Some(pr.base.as_str())
+    {
+        return Err(err(409, "The pull request changed. Refresh and try again."));
+    }
+    ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
+    core.update(|st| {
+        if visible(st, id).is_none_or(|t| t.worktree_pending || crate::state::thread_dir(st, t) != cwd) {
+            return Err(err(409, "The thread's folder changed. Refresh and try again."));
+        }
+        let t = st.thread_mut_if(id, crate::core::pulls::may_watch)
+            .ok_or_else(|| err(403, "This thread cannot watch a pull request."))?;
+        let mut watch = t.harness.pull.of(pr.number);
+        if action == "fix" {
+            if enabled && !crate::core::pulls::may_fix_alone(t, &pr) {
+                return Err(err(409, "This thread cannot fix this pull request automatically."));
+            }
+            if watch.fix != enabled {
+                (watch.fix, watch.tried_head, watch.tried_comments, watch.committed) = (enabled, String::new(), vec![], String::new());
+            }
+        } else {
+            if enabled && (pr.conflicting || t.fix_pending()) {
+                return Err(err(409, "Resolve conflicts or finish the current fix before turning on merging."));
+            }
+            (watch.merge, watch.merge_head, watch.merge_base) = (enabled, pr.head, pr.base);
+        }
+        t.harness.pull = watch;
+        core.store.save_meta(st);
+        Ok(())
+    })?;
+    core.log_event("remote", id, json!({"action": "pr watch", "mode": action, "enabled": enabled, "peer": peer.ip.to_string()}));
+    Ok(())
+}
+
 fn pr_merge(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<Value, Reply> {
     let err = |code: u16, msg: &str| answer(code, json!({"error": msg}));
     let (cwd, _) = pr_thread_cwd(core, id, false).map_err(|(c, m)| err(c, &m))?;
@@ -3894,14 +3973,22 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
     let use_cache = query_param(query, "cached").as_deref() == Some("1");
     let (project, walled, guarded, settings) = {
         let st = core.lock();
-        let t = visible(&st, id).ok_or((404, "Thread not found.".into()))?;
+        let t = visible(&st, id).ok_or_else(|| (404, "Thread not found.".to_string()))?;
         (t.project.clone(), t.walled, t.walled || t.fixing(), st.settings.clone())
     };
     let pull = cached_pull_view(remote, &project, &cwd, number, use_cache).map_err(|e| (502, e))?;
-    let active_fix = {
+    let this_branch = !walled && pr_is_this_branch(remote, &cwd, &pull);
+    let (active_fix, watch) = {
         let st = core.lock();
-        visible(&st, id).and_then(|t| crate::core::pr_helper::active_fix_turn(&st, t, pull.pr.number))
+        let t = visible(&st, id).ok_or((404, "Thread not found.".into()))?;
+        let watch = (this_branch && pull.pr.state == "OPEN" && crate::core::pulls::may_watch(t)).then(|| {
+            let watch = t.harness.pull.of(pull.pr.number);
+            json!({"fix": watch.fix, "merge": watch.merge, "canFix": crate::core::pulls::may_fix_alone(t, &pull.pr), "canMerge": !pull.pr.conflicting && !t.fix_pending()})
+        });
+        (crate::core::pr_helper::active_fix_turn(&st, t, pull.pr.number), watch)
     };
+    let local_head = watch.as_ref().and_then(|_| crate::git::head_commit(&cwd));
+    let dirty = watch.is_some() && crate::git::is_dirty(&cwd);
     let active_ref = active_fix.as_ref().map(|(tid, turn)| (tid.as_str(), *turn));
     let (can_fix, fix_tip) = match pr_fix_eligibility(core, id, &cwd, &pull) {
         Ok(tip) => (true, tip),
@@ -4026,6 +4113,9 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
         "canPost": !walled && repo.is_some(),
         "canFix": can_fix,
         "fixTip": fix_tip,
+        "watch": watch,
+        "localHead": local_head,
+        "dirty": dirty,
     }))
 }
 
@@ -4552,6 +4642,22 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
         (t.provider, state.settings.prefs(t.provider).enabled, t.busy(), t.walled)
     };
     let name = match action {
+        ["messages"] if body.get("retryTurn").is_some() => {
+            let turn = body["retryTurn"].as_u64().ok_or(400u16)?;
+            if !provider_on || busy {
+                return Err(409);
+            }
+            core.ensure_loaded(id);
+            let (text, images) = {
+                let state = core.lock();
+                let t = visible(&state, id).filter(|t| t.turn == turn && phone_retryable(t)).ok_or(409u16)?;
+                crate::core::unfinished_request(t).filter(|(text, _)| !text.trim_start().starts_with("/leo:")).ok_or(409u16)?
+            };
+            if remote.first_time(format!("phone retry {id} {turn}")) {
+                core.send_with(id, &text, images.into_iter().map(PathBuf::from).collect());
+            }
+            "retry"
+        }
         ["messages"] => {
             let steer = match body.get("mode") {
                 None | Some(Value::Null) => false,
@@ -4790,6 +4896,11 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
     Ok(())
 }
 
+fn phone_retryable(t: &Thread) -> bool {
+    t.status == Status::Failed && t.parent.is_none() && !t.fixing()
+        && crate::core::last_request(&t.items).is_some_and(|i| !i.text.contains(PR_FIX_MARKER))
+}
+
 fn decide(core: &Arc<Core>, id: &str, item: &str, body: &Value) -> Result<(), u16> {
     core.ensure_loaded(id);
     let questions = {
@@ -4839,9 +4950,14 @@ fn compose_message(body: &Value, file_refs: &[String], has_images: bool) -> Resu
 fn begin(core: &Arc<Core>, remote: &Remote, project: &str, body: &Value, peer: IpAddr) -> Result<Value, u16> {
     let (images, refs) = resolve_attachments(core, remote, body)?;
     let text = compose_message(body, &refs, !images.is_empty())?;
-    let (provider, model, effort) = {
+    let (provider, model, effort, worktree) = {
         let state = core.lock();
-        state.project(project).filter(|p| !p.archived).ok_or(404u16)?;
+        let project = state.project(project).filter(|p| !p.archived).ok_or(404u16)?;
+        let worktree = match body.get("worktree") {
+            None => project.overrides.worktree.unwrap_or(false),
+            Some(Value::Bool(worktree)) => *worktree,
+            Some(_) => return Err(400),
+        };
         let provider: Provider = serde_json::from_value(body["provider"].clone()).map_err(|_| 400u16)?;
         let model_opt = match body.get("model") {
             None | Some(Value::Null) => None,
@@ -4849,14 +4965,13 @@ fn begin(core: &Arc<Core>, remote: &Remote, project: &str, body: &Value, peer: I
             Some(_) => return Err(400),
         };
         let (model, effort) = validate_choice(&state, provider, model_opt, body.get("effort"), false)?;
-        (provider, model, effort)
+        (provider, model, effort, worktree)
     };
     if remote.repeated(&format!("new {project}"), body) {
         return Ok(json!({}));
     }
     mark_uploads_sent(remote, body);
     let id = core.new_thread(project, provider, &model, None);
-    let worktree = core.lock().project(project).is_some_and(|p| p.overrides.worktree == Some(true));
     core.edit(&id, |t| (t.effort, t.worktree_pending) = (effort, worktree));
     core.send_with(&id, &text, images);
     core.log_event("remote", &id, json!({"action": "new thread", "peer": peer.to_string()}));
@@ -5304,6 +5419,13 @@ mod tests {
             }
         }
         r.post("message", json!({"text": "hi", "schedules": [body]}));
+        let settings = r.get("/api/settings").1;
+        let schedules = settings["groups"].as_array().unwrap().iter()
+            .flat_map(|g| g["screens"].as_array().unwrap())
+            .find(|s| s["id"] == "schedules").unwrap();
+        assert_eq!(schedules["rows"][0]["label"], "n");
+        assert!(schedules["rows"][0].get("prompt").is_none());
+        assert!(schedules["rows"][0].get("only_if").is_none());
         assert_eq!(r.core.lock().schedules, [kept]);
     }
 
@@ -5882,6 +6004,91 @@ mod tests {
     }
 
     #[test]
+    fn phone_folder_choice_overrides_the_default_and_creates_a_real_worktree() {
+        let r = Running::new();
+        let repo = r._dir.0.join("phone-worktrees");
+        init_git_repo(&repo);
+        let project = r.core.open_project(repo.to_str().unwrap());
+        r.core.update(|st| st.settings.claude.path = "/usr/bin/false".into());
+        let path = format!("/api/projects/{project}/threads");
+        let remote = r.core.remote.get().unwrap();
+        let look = remote.add_device(&r.core, Level::Look).0;
+        let send = remote.add_device(&r.core, Level::Send).0;
+        let body = json!({"provider": "claude", "text": "check the folder", "worktree": true});
+        assert_eq!(r.request("POST", &path, &look, &body.to_string()).0, 403);
+        assert_eq!(r.send(&path, json!({"provider": "claude", "text": "hi", "worktree": "true"})).0, 400);
+        assert_eq!(r.core.lock().threads.len(), 1);
+
+        for (default, choice, separate) in [(false, Some(true), true), (true, Some(false), false), (true, None, true)] {
+            r.core.set_project_overrides(&project, Overrides { worktree: Some(default), ..Default::default() });
+            let listing = r.get("/api/threads").1;
+            let listed = listing["projects"].as_array().unwrap().iter().find(|p| p["id"] == project).unwrap();
+            assert_eq!(listed["worktree"], default);
+            let mut body = json!({"provider": "claude", "text": "check the folder"});
+            if let Some(choice) = choice {
+                body["worktree"] = json!(choice);
+            }
+            let (code, made) = r.request("POST", &path, &send, &body.to_string());
+            assert_eq!(code, 200);
+            let made: Value = serde_json::from_str(&made).unwrap();
+            let id = made["thread"].as_str().unwrap();
+            assert!(r.core.wait_until(Duration::from_secs(10), |st| st.thread(id).is_some_and(|t| !t.worktree_pending)));
+            r.core.cancel(id);
+            let state = r.core.lock();
+            let t = state.thread(id).unwrap();
+            if separate {
+                let cwd = Path::new(t.cwd.as_deref().unwrap());
+                assert!(cwd.canonicalize().unwrap().starts_with(repo.canonicalize().unwrap().join(".leo/worktrees")));
+                assert!(cwd.join(".git").is_file());
+                assert_eq!(std::fs::read_to_string(cwd.join("app.txt")).unwrap(), "one\ntwo\n");
+            } else {
+                assert!(t.cwd.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn the_listing_shows_an_unabridged_command_only_to_an_approving_phone() {
+        let r = Running::new();
+        let mut item = Item::new(Kind::Approval { request: "approve".into(), answer: None }, "Run a command");
+        item.detail = format!("printf '%s' <{}>\nsecond line", "x".repeat(DETAIL_CAP + 1));
+        let id = r.ask(item.clone());
+        let list = r.get("/api/threads").1;
+        let pending = &list["threads"][0]["approval"];
+        assert_eq!(pending["id"], id);
+        assert_eq!(pending["detail"], item.detail);
+
+        let token = r.core.remote.get().unwrap().add_device(&r.core, Level::Send).0;
+        let (code, reply) = r.request("GET", "/api/threads", &token, "");
+        assert_eq!(code, 200);
+        let list: Value = serde_json::from_str(&reply).unwrap();
+        assert!(list["threads"][0].get("approval").is_none());
+        assert_eq!(r.request("POST", &format!("/api/threads/{}/approvals/{id}", r.id), &token, r#"{"allow": true}"#).0, 403);
+    }
+
+    #[test]
+    fn phone_retry_only_replays_the_current_failed_request() {
+        let r = Running::new();
+        r.core.update(|st| st.settings.codex.path = "/usr/bin/false".into());
+        r.core.edit(&r.id, |t| {
+            t.turn = 7;
+            t.status = Status::Failed;
+            t.items.push(Item::new(Kind::User, "Check the parser"));
+        });
+        let path = format!("/api/threads/{}/messages", r.id);
+        let look = r.core.remote.get().unwrap().add_device(&r.core, Level::Look).0;
+        assert_eq!(r.request("POST", &path, &look, r#"{"retryTurn":7}"#).0, 403);
+        assert_eq!(r.post("messages", json!({"retryTurn": 6})), 409);
+        assert_eq!(r.post("messages", json!({"retryTurn": "7"})), 400);
+        assert_eq!(r.post("messages", json!({"retryTurn": 7})), 202);
+        assert_eq!(r.post("messages", json!({"retryTurn": 7})), 409);
+        assert!(r.core.wait_until(Duration::from_secs(5), |st| st.thread(&r.id).is_some_and(|t| !t.busy())));
+        let st = r.core.lock();
+        let t = st.thread(&r.id).unwrap();
+        assert_eq!(t.items.iter().filter(|i| i.kind == Kind::User && i.text == "Check the parser").count(), 2);
+    }
+
+    #[test]
     fn folders_and_new_projects_never_leave_home() {
         use std::os::unix::fs::symlink;
         let r = Running::new();
@@ -6123,8 +6330,10 @@ mod tests {
         let agy = providers.iter().find(|p| p["id"] == "agy").unwrap();
         assert_eq!(agy["limits"][0]["label"], "Session");
         assert_eq!(agy["limits"][0]["remaining"], 90.0);
+        assert!(agy["limits"][0]["paceLeft"].as_f64().is_some());
         assert_eq!(agy["limits"][1]["label"], "Weekly");
         assert_eq!(agy["limits"][1]["remaining"], 60.0);
+        assert!(agy["limits"][1]["paceLeft"].as_f64().is_some());
     }
 
     #[test]
@@ -6725,6 +6934,68 @@ mod tests {
         assert_eq!(detail["thread"]["changes"]["removed"], 1);
 
         let _ = project;
+    }
+
+    #[test]
+    fn all_changes_include_other_files_without_changing_thread_commit_scope() {
+        let r = Running::new();
+        let repo = r._dir.0.join("repo-scope");
+        init_git_repo(&repo);
+        std::fs::write(repo.join("other.txt"), "outside this thread\n").unwrap();
+        std::fs::write(repo.join(".env.test"), "ONLY_IN_LOCAL_FILE=hidden\n").unwrap();
+        let base = crate::git::head_commit(repo.to_str().unwrap()).unwrap();
+        r.core.edit(&r.id, |t| {
+            t.cwd = Some(repo.to_string_lossy().into_owned());
+            t.touched_paths = vec!["app.txt".into()];
+            let mut opening = Item::new(Kind::User, "Edit app.txt");
+            opening.snapshot = Some(base);
+            t.items.push(opening);
+        });
+        *r.core.remote.get().unwrap().gh_mock.lock().unwrap() = Some(Arc::new(|_, _| Ok(GhReply::Status(None))));
+        let path = format!("/api/threads/{}/changes", r.id);
+        let (_, own) = r.get(&path);
+        let (status, all) = r.get(&format!("{path}?scope=all"));
+        assert_eq!(status, 200);
+        assert_eq!(own["threadFiles"], 1);
+        assert_eq!(all["allFiles"], 2);
+        assert_eq!(all["scope"], "all");
+        assert!(all["files"].as_array().unwrap().iter().any(|f| f["path"] == "other.txt" && f["discard"] == false));
+        assert!(!all.to_string().contains("ONLY_IN_LOCAL_FILE") && !all.to_string().contains(".env.test"));
+        assert_eq!(all["version"], own["version"]);
+        assert_eq!(all["toCommit"], own["toCommit"]);
+    }
+
+    #[test]
+    fn pull_watch_requires_approval_confirmation_and_current_pr() {
+        let r = Running::new();
+        let repo = r._dir.0.join("repo-watch");
+        init_git_repo(&repo);
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().into_owned()));
+        let remote = r.core.remote.get().unwrap();
+        *remote.gh_mock.lock().unwrap() = Some(Arc::new(|_, call| match call {
+            GhCall::Status => Ok(GhReply::Status(Some(sample_pr("abcdef123456", "OPEN", vec![])))),
+            _ => Err("unexpected".into()),
+        }));
+        let path = format!("/api/threads/{}/pr/watch", r.id);
+        let send = remote.add_device(&r.core, Level::Send).0;
+        let mut body = json!({"action": "merge", "enabled": true, "number": 42, "head": "abcdef123456", "base": "main"});
+        assert_eq!(r.request("POST", &path, &send, &body.to_string()).0, 403);
+        assert_eq!(r.send(&path, body.clone()).0, 400);
+        body["confirm"] = json!(true);
+        body["head"] = json!("aabbcc");
+        assert_eq!(r.send(&path, body.clone()).0, 409);
+        body["head"] = json!("abcdef123456");
+        assert!(!r.core.lock().thread(&r.id).unwrap().harness.pull.merge);
+        assert_eq!(r.send(&path, body.clone()).0, 200);
+        {
+            let st = r.core.lock();
+            let watch = &st.thread(&r.id).unwrap().harness.pull;
+            assert!(watch.merge);
+            assert_eq!((&*watch.merge_head, &*watch.merge_base), ("abcdef123456", "main"));
+        }
+        body["enabled"] = json!(false);
+        assert_eq!(r.send(&path, body).0, 200);
+        assert!(!r.core.lock().thread(&r.id).unwrap().harness.pull.merge);
     }
 
     #[test]
@@ -8472,7 +8743,7 @@ mod tests {
         let project = core.open_project(&dir.0.to_string_lossy());
         let id = core.new_thread(&project, Provider::Codex, "default", None);
         let flags = || {
-            let out = listing(&core.lock());
+            let out = listing(&core.lock(), Level::Look);
             let row = &out["threads"][0];
             (row["muted"].clone(), row["stopped"].clone(), row["held"].clone())
         };

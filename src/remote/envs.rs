@@ -375,6 +375,11 @@ impl MacCache {
             if let Some(fields) = listing.as_object_mut() {
                 fields.remove("level");
             }
+            if let Some(threads) = listing.get_mut("threads").and_then(Value::as_array_mut) {
+                for thread in threads.iter_mut().filter_map(Value::as_object_mut) {
+                    thread.remove("approval");
+                }
+            }
             self.listing = Some((now, listing));
             self.listing_ver = self.listing_ver.wrapping_add(1);
         }
@@ -731,7 +736,7 @@ fn sanitize_forward_body(spec: &ForwardSpec, raw: &[u8]) -> Result<Option<String
         Message(_) => {
             let v = parse_obj()?;
             reject_attachments(&v)?;
-            Ok(Some(copy_fields(&v, &["text", "id", "mode"])))
+            Ok(Some(copy_fields(&v, &["text", "id", "mode", "retryTurn"])))
         }
         Model(_) => {
             let v = parse_obj()?;
@@ -744,7 +749,7 @@ fn sanitize_forward_body(spec: &ForwardSpec, raw: &[u8]) -> Result<Option<String
         NewThread(_) => {
             let v = parse_obj()?;
             reject_attachments(&v)?;
-            Ok(Some(copy_fields(&v, &["provider", "model", "effort", "text", "id"])))
+            Ok(Some(copy_fields(&v, &["provider", "model", "effort", "text", "id", "worktree"])))
         }
     }
 }
@@ -2198,6 +2203,11 @@ pub(super) mod tests {
         assert_eq!(val, json!({"text": "hi", "id": "msg-1", "mode": "queue"}));
         assert!(sanitize_forward_body(&spec, br#"{"text":"hi","attachments":["a1"]}"#).is_err());
 
+        let new = forward_spec("POST", &["projects", "p1", "threads"]).unwrap();
+        let body = br#"{"text":"hi","provider":"agy","worktree":true,"cwd":"/tmp"}"#;
+        let forwarded = sanitize_forward_body(&new, body).unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&forwarded).unwrap(), json!({"text": "hi", "provider": "agy", "worktree": true}));
+
         let tspec = forward_spec("GET", &["threads", "t1"]).unwrap();
         assert_eq!(filter_forward_query(&tspec, "rev=abc-123&extra=evil"), "?rev=abc-123");
         assert_eq!(filter_forward_query(&tspec, "rev=../evil"), "");
@@ -2346,9 +2356,9 @@ pub(super) mod tests {
         cache.store_listing(10, &big_listing);
         assert!(cache.listing.is_none(), "oversized listing is rejected");
 
-        let ok_listing = json!({"projects": [{"id": "p1", "name": "app"}], "threads": [{"id": "t1", "title": "ok"}]});
+        let ok_listing = json!({"projects": [{"id": "p1", "name": "app"}], "threads": [{"id": "t1", "title": "ok", "approval": {"detail": "a command"}}]});
         cache.store_listing(20, &ok_listing);
-        assert!(cache.listing.is_some());
+        assert!(cache.listing.as_ref().unwrap().1["threads"][0].get("approval").is_none());
         assert_eq!(cache.listing_ver, 1);
 
         let huge_tr = json!({"rev": "r", "items": [{"id": "i", "kind": "assistant", "text": "x".repeat(MAX_CACHE_TRANSCRIPTS_BYTES)}]});
