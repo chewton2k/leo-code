@@ -1669,7 +1669,7 @@ impl App {
                                         });
                                     }
                                     if rich {
-                                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, writing(15.0));
+                                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, writing(14.0));
                                         markdown(ui, &mut self.md, &item.id, &hard_breaks(&item.text), ink, hovered);
                                     } else if !item.text.is_empty() {
                                         ui.add(egui::Label::new(galley));
@@ -1732,7 +1732,7 @@ impl App {
                     let message = ui.scope(|ui| {
                         ui.set_max_width(width);
                         // The agents speak in the serif, as Felix does in leo notes.
-                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, voice(15.5));
+                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, voice(14.0));
                         let parts = super::media::parts(&item.text, !item.done);
                         let cwd = crate::state::thread_dir(&self.core.lock(), t);
                         let gallery: Vec<_> = parts.iter().filter_map(|part| match part {
@@ -4049,7 +4049,8 @@ pub(super) fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache
     let width = ui.available_width();
     ui.visuals_mut().widgets.inactive.fg_stroke.color = if hovered { p().faint } else { Color32::TRANSPARENT };
     // Markdown rows must be text height, or list bullets sit above their line.
-    ui.spacing_mut().interact_size.y = 20.0;
+    let body_font = egui::TextStyle::Body.resolve(ui.style());
+    ui.spacing_mut().interact_size.y = ui.fonts_mut(|f| f.row_height(&body_font)).max(20.0);
     ui.spacing_mut().item_spacing.y = 12.0;
     ui.visuals_mut().widgets.noninteractive.fg_stroke.color = ink;
     ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0, p().line);
@@ -4059,7 +4060,7 @@ pub(super) fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache
     let body = egui::TextStyle::Body.resolve(ui.style()).size;
     let heading = if body < 14.0 { body + 1.5 } else { 18.0 };
     ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(heading));
-    ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, prose_code(body - 1.5));
+    ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, prose_code(body - 2.0));
     let chips = ui.painter().add(egui::Shape::Noop);
     ui.push_id(id, |ui| markdown_content(ui, cache, text, (width - 32.0).max(0.0)));
     pad_code(ui, chips);
@@ -4089,9 +4090,9 @@ fn code_chips(clipped: &egui::epaint::ClippedShape) -> Vec<egui::Shape> {
     let mut chips = Vec::new();
     for row in &text.galley.rows {
         let area = row.glyphs.iter().fold(egui::Rect::NOTHING, |area, glyph| area.union(glyph.logical_rect()));
-        let area = area.translate(text.pos.to_vec2() + row.pos.to_vec2()).expand2(egui::vec2(3.5, -0.5)).intersect(clipped.clip_rect);
+        let area = area.translate(text.pos.to_vec2() + row.pos.to_vec2()).expand2(egui::vec2(3.5, -2.0)).intersect(clipped.clip_rect);
         if area.is_positive() {
-            chips.push(egui::Shape::rect_filled(area, 5.0, p().code_bg));
+            chips.push(egui::Shape::rect_filled(area, 4.0, p().text.gamma_multiply(0.1)));
         }
     }
     chips

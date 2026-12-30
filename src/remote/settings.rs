@@ -89,7 +89,7 @@ fn groups(state: &State, facts: &Facts) -> Value {
         json!({"label": "Pairing token", "note": "Never shown on your phone", "value": "Hidden", "lock": true}),
     ];
 
-    let font = TRANSCRIPT_FONTS.iter().find(|(key, _)| *key == settings.transcript_font).map_or("Inter", |(_, label)| label);
+    let font = TRANSCRIPT_FONTS.iter().find(|(key, _)| *key == settings.transcript_font).map_or("SF Pro", |(_, label)| label);
     let reading = vec![
         choice("ui_zoom", "Interface zoom", "", vec![(json!(0.9_f32), "90%"), (json!(1.0_f32), "100%"), (json!(1.1_f32), "110%"), (json!(1.25_f32), "125%")]),
         choice("transcript_font", "Transcript font", "", TRANSCRIPT_FONTS.iter().map(|&(key, label)| (json!(key), label)).collect()),

@@ -1,0 +1,18 @@
+[package]
+name = "egui_commonmark_backend"
+version = "0.24.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/lampsitter/egui_commonmark"
+publish = false
+
+[features]
+better_syntax_highlighting = ["dep:syntect"]
+embedded_image = ["dep:data-url"]
+
+[dependencies]
+data-url = { version = "0.3.1", optional = true }
+egui = { version = "0.35.0", default-features = false }
+egui_extras = { version = "0.35.0", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false }
+syntect = { version = "5.0.0", default-features = false, features = ["default-fancy"], optional = true }
