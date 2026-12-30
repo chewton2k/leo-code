@@ -9,9 +9,10 @@ pub(super) struct Listed<'a> {
 impl Core {
     /// Ask every enabled provider for its plan windows.
     pub fn load_usage(self: &Arc<Self>) {
+        let signed = self.signed_in();
         let [claude_on, codex_on, agy_on] = {
             let st = self.lock();
-            Provider::ALL.map(|provider| st.settings.prefs(provider).enabled)
+            std::array::from_fn(|n| signed[n] || st.settings.prefs(Provider::ALL[n]).enabled)
         };
         if claude_on && self.plan_fetching(Provider::Claude) != Some(false) {
             claude::load_usage(self);

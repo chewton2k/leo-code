@@ -19,7 +19,6 @@ fn shown_limits(st: &State, signed_in: [bool; 3]) -> Vec<(Provider, Vec<Window>)
     Provider::ALL
         .into_iter()
         .zip(signed_in)
-        .filter(|(provider, _)| st.settings.prefs(*provider).enabled)
         .map(|(provider, signed)| (provider, signed, plan_limits(st, provider)))
         .filter(|(_, signed, rows)| *signed || rows.iter().any(|(_, left, _)| left.is_some()))
         .map(|(provider, _, rows)| (provider, rows))
@@ -375,6 +374,8 @@ mod tests {
         assert_eq!(countdown(6 * 86_400 + 17 * 3600), "6d 17h");
         assert_eq!(countdown(4 * 3600 + 57 * 60), "4h 57m");
         assert_eq!(countdown(20), "1m");
+        let shown = shown_limits(&State::default(), [false, false, true]);
+        assert_eq!(shown.iter().map(|(provider, _)| *provider).collect::<Vec<_>>(), [Provider::Agy]);
         let limits = vec![(Provider::Codex, vec![("5h".to_string(), Some(6.0), Some(3600)), ("7d".to_string(), Some(90.0), None)])];
         assert_eq!(standing(&limits, 0).2, "Codex session has 6% left, resets in 1h 0m");
         assert_eq!(standing(&[], 0).2, "Every limit is on track");

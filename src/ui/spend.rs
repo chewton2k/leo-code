@@ -220,7 +220,7 @@ fn section(ui: &mut Ui, title: &str) {
     ui.add_space(10.0);
 }
 
-fn headline(ui: &mut Ui, sum: &Summary, money_view: bool) {
+fn headline(ui: &mut Ui, sum: &Summary, money_view: bool, signed: [bool; 3]) {
     let total = if money_view { money(sum.cost.total()) } else { compact(sum.tokens.total()) };
     ui.label(RichText::new(total).font(medium(34.0)).color(p().text));
     let sessions = format!("{} {}", grouped(sum.sessions as u64), if sum.sessions == 1 { "session" } else { "sessions" });
@@ -241,10 +241,10 @@ fn headline(ui: &mut Ui, sum: &Summary, money_view: bool) {
     let whole = if money_view { sum.cost.total() } else { sum.tokens.total() as f64 };
     for (n, provider) in Provider::ALL.into_iter().enumerate() {
         let (part, count) = sum.providers[n];
-        if count == 0 {
+        if count == 0 && !signed[n] {
             continue;
         }
-        let priced = sum.models.iter().any(|model| model.provider == n && model.cost.is_some());
+        let priced = count == 0 || sum.models.iter().any(|model| model.provider == n && model.cost.is_some());
         let spent = if priced { money(part.cost) } else { "—".to_string() };
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -262,6 +262,7 @@ fn headline(ui: &mut Ui, sum: &Summary, money_view: bool) {
             });
             let share = if whole > 0.0 { 100.0 * part.value(money_view) / whole } else { 0.0 };
             let about = match (money_view, priced) {
+                _ if count == 0 => "No use in this range".to_string(),
                 (true, true) => format!("{share:.1}% of cost · {} tokens", compact(part.tokens)),
                 (true, false) => format!("No public price · {} tokens", compact(part.tokens)),
                 (false, true) => format!("{share:.1}% of tokens · {spent}"),
@@ -502,6 +503,9 @@ impl App {
             empty_state(ui, icon::CHART_BAR, "Nothing in this range", "No Claude, Codex or Antigravity use was found on this Mac.", None);
             return;
         }
+        let only = self.spend.only;
+        let signed = self.signed_in();
+        let signed: [bool; 3] = std::array::from_fn(|n| signed[n] && only.is_none_or(|p| p == Provider::ALL[n]));
         let name = move |n: usize| if hourly { hour_name(first + n as i64) } else { day_name(first + n as i64) };
         let title = match (hourly, money_view) {
             (true, true) => "Hourly cost",
@@ -519,13 +523,13 @@ impl App {
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(vec2(280.0, 0.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(280.0);
-                    headline(ui, &sum, money_view);
+                    headline(ui, &sum, money_view, signed);
                 });
                 ui.add_space(32.0);
                 ui.allocate_ui_with_layout(vec2(width - 312.0 - ui.spacing().item_spacing.x * 2.0, 0.0), Layout::top_down(Align::Min), graph);
             });
         } else {
-            headline(ui, &sum, money_view);
+            headline(ui, &sum, money_view, signed);
             ui.add_space(8.0);
             graph(ui);
         }
