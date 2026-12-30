@@ -59,8 +59,6 @@ fn pace_copy(left: f64, pace: f64) -> &'static str {
     }
 }
 
-const LIMIT_LABELS: f32 = 190.0;
-
 fn limit_card(ui: &mut Ui, provider: Provider, window: &str, left: f64, reset: Option<i64>, now: i64) {
     let low = left <= LOW_PLAN_PERCENT;
     let pace = super::even_pace_left(window, reset, now);
@@ -71,53 +69,35 @@ fn limit_card(ui: &mut Ui, provider: Provider, window: &str, left: f64, reset: O
         said.push_str(" · ");
         said.push_str(more);
     }
-    Frame::new().stroke(Stroke::new(1.0, p().line)).corner_radius(10).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), Sense::hover());
-        let paint = ui.painter();
-        let ink = if low { p().bad } else { p().text };
-        paint.text(rect.left_top(), egui::Align2::LEFT_TOP, plan_label(window), egui::FontId::proportional(13.0), p().text);
-        let mut at = rect.left_bottom();
-        at.x = paint.text(at, egui::Align2::LEFT_BOTTOM, format!("{left:.0}%"), medium(28.0), ink).right() + 8.0;
-        at.x = paint.text(at - egui::vec2(0.0, 4.0), egui::Align2::LEFT_BOTTOM, "left", egui::FontId::proportional(12.0), p().muted).right() + 8.0;
-        if let Some(words) = words {
-            let glyph = match words {
-                "Ahead of pace" => icon::TREND_UP,
-                "Under pace" => icon::TREND_DOWN,
-                _ => icon::GAUGE,
-            };
-            paint.text(egui::pos2(at.x, rect.bottom() - 4.0), egui::Align2::LEFT_BOTTOM, glyph, icon_font(14.0), p().muted);
-        }
-
-        let track = egui::Rect::from_min_max(egui::pos2(rect.left() + LIMIT_LABELS.min(rect.width() / 2.0), rect.center().y - 16.0), egui::pos2(rect.right(), rect.center().y + 16.0));
-        let hatch = paint.with_clip_rect(track.intersect(paint.clip_rect()));
-        hatch.rect_filled(track, 6, p().wash);
-        let mut x = track.left() - track.height();
-        while x < track.right() {
-            hatch.line_segment([egui::pos2(x, track.bottom()), egui::pos2(x + track.height(), track.top())], Stroke::new(1.0, p().faint.gamma_multiply(0.3)));
-            x += 8.0;
-        }
-        if left > 0.0 {
-            let fill = track.with_max_x(track.left() + track.width() * (left.min(100.0) / 100.0) as f32);
-            paint.rect_filled(fill, 6, if low { p().bad } else { provider_color(provider) }.gamma_multiply(0.6));
-        }
-        if let Some(pace) = pace {
-            let x = track.left() + track.width() * (pace / 100.0) as f32;
-            paint.vline(x, track.y_range(), Stroke::new(2.0, p().text));
-        }
-        if let Some(wait) = reset.map(|at| at - now).filter(|wait| *wait > 0) {
-            let glyph = paint.layout_no_wrap(icon::ARROW_CLOCKWISE.into(), icon_font(11.0), p().muted);
-            let time = paint.layout_no_wrap(countdown(wait), egui::FontId::proportional(11.0), p().text);
-            let size = egui::vec2(glyph.size().x + time.size().x + 18.0, 20.0);
-            let chip = egui::Rect::from_min_size(egui::pos2(track.right() - size.x - 6.0, track.center().y - 10.0), size);
-            paint.rect_filled(chip, 5, p().page);
-            let glyph_at = egui::pos2(chip.left() + 6.0, chip.center().y - glyph.size().y / 2.0);
-            let time_at = egui::pos2(glyph_at.x + glyph.size().x + 6.0, chip.center().y - time.size().y / 2.0);
-            paint.galley(glyph_at, glyph, p().muted);
-            paint.galley(time_at, time, p().text);
-        }
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said));
-        response.on_hover_text(said.replace(" · ", "\n"));
-    });
+    ui.add_space(8.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
+    let paint = ui.painter();
+    paint.text(rect.left_top(), egui::Align2::LEFT_TOP, plan_label(window), egui::FontId::proportional(13.0), p().text);
+    let figure = match reset.map(|at| at - now).filter(|wait| *wait > 0) {
+        Some(wait) => format!("{left:.0}% left · {}", countdown(wait)),
+        None => format!("{left:.0}% left"),
+    };
+    let shown = paint.text(rect.right_top(), egui::Align2::RIGHT_TOP, figure, egui::FontId::proportional(12.0), if low { p().bad } else { p().muted });
+    if let Some(words) = words {
+        let glyph = match words {
+            "Ahead of pace" => icon::TREND_UP,
+            "Under pace" => icon::TREND_DOWN,
+            _ => icon::GAUGE,
+        };
+        paint.text(shown.left_center() - egui::vec2(6.0, 0.0), egui::Align2::RIGHT_CENTER, glyph, icon_font(13.0), p().muted);
+    }
+    let track = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 5.0), rect.max);
+    paint.rect_filled(track, 3, p().line);
+    if left > 0.0 {
+        let fill = track.with_max_x(track.left() + track.width() * (left.min(100.0) / 100.0) as f32);
+        paint.rect_filled(fill, 3, if low { p().bad } else { provider_color(provider) });
+    }
+    if let Some(pace) = pace {
+        let x = track.left() + track.width() * (pace / 100.0) as f32;
+        paint.vline(x, track.y_range().expand(2.0), Stroke::new(2.0, p().text));
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said));
+    response.on_hover_text(said.replace(" · ", "\n"));
 }
 
 fn provider_limits(ui: &mut Ui, provider: Provider, rows: &[Window], now: i64) {
@@ -130,7 +110,6 @@ fn provider_limits(ui: &mut Ui, provider: Provider, rows: &[Window], now: i64) {
     }
     for (window, left, reset) in rows {
         let Some(left) = *left else { continue };
-        ui.add_space(4.0);
         limit_card(ui, provider, window, left, *reset, now);
     }
 }
@@ -242,7 +221,11 @@ impl App {
             ui.add(egui::Label::new(RichText::new("Sign in to a provider in Settings to see its limits.").color(p().muted)).wrap());
         }
         let now = crate::core::unix_now();
-        for (provider, rows) in limits {
+        for (index, (provider, rows)) in limits.into_iter().enumerate() {
+            if index > 0 {
+                ui.separator();
+                ui.add_space(4.0);
+            }
             provider_limits(ui, provider, &rows, now);
             ui.add_space(8.0);
         }
