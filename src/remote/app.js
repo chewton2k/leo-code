@@ -1413,7 +1413,9 @@ if (typeof ResizeObserver === "function") {
 function tile(name) {
   let hash = 2166136261;
   for (const byte of new TextEncoder().encode(name)) hash = Math.imul(hash ^ byte, 16777619) >>> 0;
-  return el("span", "tile tile" + (hash % 6), (name.match(/[\p{L}\p{N}]/u)?.[0] || "?").toUpperCase());
+  const mark = el("span", "tile tile" + (hash % 6), (name.match(/[\p{L}\p{N}]/u)?.[0] || "?").toUpperCase());
+  mark.setAttribute("aria-hidden", "true");
+  return mark;
 }
 
 function projectMark(project) {
