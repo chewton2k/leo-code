@@ -162,12 +162,13 @@ fn session_rules(saved: Option<&str>, t: &Thread) -> Value {
     json!({"permissions": rules})
 }
 
-const READER_BLOCKED: &str = "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|search_web|read_url_content|generate_image|browser.*|invoke_subagent|define_subagent|manage_subagents|manage_task|run_workflow|schedule|send_message|swarm|ask_question";
+const READER_BLOCKED: &str = "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|search_web|read_url_content|generate_image|browser.*|invoke_subagent|define_subagent|manage_subagents|manage_task|run_workflow|schedule|send_message|swarm|ask_question|list_resources|read_resource";
 
-pub(crate) fn reader_dir(data: &Path) -> Result<PathBuf, String> {
-    let dir = data.join("reader");
+pub(crate) fn reader_dir(data: &Path, may_read: bool) -> Result<PathBuf, String> {
+    let (name, blocked) = if may_read { ("reader", READER_BLOCKED) } else { ("drafter", ".*") };
+    let dir = data.join(name);
     let block = json!({"type": "command", "command": r#"echo '{"decision":"deny","reason":"leo lets this agent only read"}'"#});
-    let hooks = json!({"leo-read-only": {"PreToolUse": [{"matcher": READER_BLOCKED, "hooks": [block]}]}});
+    let hooks = json!({"leo-read-only": {"PreToolUse": [{"matcher": blocked, "hooks": [block]}]}});
     let fail = |e: std::io::Error| format!("leo could not set up a read-only folder: {e}");
     std::fs::create_dir_all(dir.join(".agents")).map_err(fail)?;
     std::fs::write(dir.join(".agents/hooks.json"), hooks.to_string()).map_err(fail)?;
@@ -178,6 +179,9 @@ pub(crate) fn reader_args(readable: &[PathBuf], hidden: &[PathBuf]) -> Vec<Strin
     let read = |path: &PathBuf| format!("read_file({})", path.display());
     let mut deny: Vec<String> = ["write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"].map(String::from).into();
     deny.extend(hidden.iter().map(read));
+    if readable.is_empty() {
+        deny.push("read_file(*)".into());
+    }
     let rules = json!({"permissions": {"allow": readable.iter().map(read).collect::<Vec<_>>(), "deny": deny}});
     ["--output-format", "json", "--sandbox", "--disable-slash-commands", "--settings", &rules.to_string()].map(String::from).into()
 }

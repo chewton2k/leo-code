@@ -1783,8 +1783,7 @@ fn set_cached_totals(remote: &Remote, cwd: &str, found: Option<(usize, usize)>) 
 fn plan_offer_json(state: &State, signed: [bool; 3], t: &Thread) -> Value {
     let Some(steps) = crate::core::opinion::plan_offer(t) else { return Value::Null };
     let reviewers = crate::core::pr_helper::available(&state.settings, signed, false);
-    let other = crate::core::auto_reviewer(state, t.provider);
-    let Some(by) = reviewers.iter().copied().find(|p| *p == other).or_else(|| reviewers.first().copied()) else {
+    let Some(by) = crate::core::auto_reviewer(state, t.provider, |p| reviewers.contains(&p)) else {
         return Value::Null;
     };
     json!({

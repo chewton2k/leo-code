@@ -2723,7 +2723,7 @@ impl App {
                 });
             }
             Reviewed::Failed => {
-                let instead = if by == reviewer.own { auto_reviewer(&self.core.lock(), reviewer.own) } else { reviewer.own };
+                let instead = if by == reviewer.own { self.picked_reviewer(reviewer) } else { reviewer.own };
                 let offered = instead != by && self.unready(instead, reviewer.walled).is_none();
                 Frame::new()
                     .fill(p().bad.gamma_multiply(0.12))
@@ -2747,12 +2747,16 @@ impl App {
         }
     }
 
+    fn picked_reviewer(&self, reviewer: &Reviewer) -> Provider {
+        auto_reviewer(&self.core.lock(), reviewer.own, |p| !reviewer.walled || p == Provider::Claude).unwrap_or(reviewer.own)
+    }
+
     fn review_action(&mut self, ui: &mut Ui, reviewer: &Reviewer, view: &crate::git::ChangeView) -> Option<String> {
         let running = reviewer.last.as_ref().and_then(|(card, _)| match card.kind {
             Kind::Review { by, state: Reviewed::Running } if self.core.reviewing(&card.id) => Some(by),
             _ => None,
         });
-        let by = running.unwrap_or_else(|| auto_reviewer(&self.core.lock(), reviewer.own));
+        let by = running.unwrap_or_else(|| self.picked_reviewer(reviewer));
         let unready = self.unready(by, reviewer.walled);
         let empty = view.files.is_empty() && view.staged.is_empty();
         let label = if running.is_some() { "Reviewing…" } else { "Second opinion" };

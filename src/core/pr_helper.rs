@@ -1215,7 +1215,8 @@ mod tests {
         assert_eq!(first(&st, Action::Explain, Codex, &[Claude, Codex]), Ok(Claude));
         assert_eq!(first(&st, Action::Explain, Codex, &[Codex]), Ok(Codex));
         assert_eq!(providers(&st, Action::Explain, Claude, Some(Codex), &[Claude, Codex]), Ok(vec![Codex]));
-        assert_eq!(super::super::auto_reviewer(&st, Claude), Claude);
+        assert_eq!(super::super::auto_reviewer(&st, Claude, |_| true), Some(Claude));
+        assert_eq!(super::super::auto_reviewer(&st, Agy, |p| p != Claude), Some(Agy));
     }
 
     #[test]

@@ -14,7 +14,7 @@ pub(super) fn plan(st: &State, t: &Thread) -> Option<Checks> {
 fn reviewer(st: &State, by: ReviewBy, author: Provider) -> Option<Provider> {
     match by {
         ReviewBy::Off => None,
-        ReviewBy::Auto => Some(super::auto_reviewer(st, author)),
+        ReviewBy::Auto => super::auto_reviewer(st, author, |_| true).or(Some(super::review::reviewer_for(author))),
         ReviewBy::Claude => Some(Provider::Claude),
         ReviewBy::Codex => Some(Provider::Codex),
         ReviewBy::Agy => Some(Provider::Agy),

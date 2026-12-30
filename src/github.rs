@@ -61,7 +61,7 @@ pub fn clean_text(text: &str, cap: usize) -> String {
 }
 
 fn outside_code(text: &str, mut change: impl FnMut(&str, &mut String)) -> String {
-    let (mut out, mut prose, mut fenced) = (String::new(), String::new(), false);
+    let (mut out, mut prose, mut fence) = (String::new(), String::new(), None);
     let mut flush = |prose: &mut String, out: &mut String| {
         let balanced = prose.split('`').count() % 2 == 1;
         for (index, part) in prose.split('`').enumerate() {
@@ -78,10 +78,8 @@ fn outside_code(text: &str, mut change: impl FnMut(&str, &mut String)) -> String
     };
     for line in text.split_inclusive('\n') {
         let start = line.trim_start();
-        let fence = start.starts_with("```") || start.starts_with("~~~");
-        if fence || fenced {
+        if crate::ui::code_fence(line, &mut fence) {
             flush(&mut prose, &mut out);
-            fenced ^= fence;
             out.push_str(line);
         } else {
             prose.push_str(if start.starts_with('<') { start } else { line });
@@ -810,6 +808,7 @@ mod tests {
 
     #[test]
     fn a_models_links_are_shown_but_cannot_be_followed() {
+        assert_eq!(without_links("```x```\n[a](u)"), "```x```\n\\[a](u)");
         let shown = without_links("[safe](https://evil.example) ![p](u) <https://x.dev> \\[a](u) `[code](u)` a ` [lone](u)");
         assert!(shown.starts_with(r"\[safe](https://evil.example) !\[p](u) \<https://x.dev>"), "{shown}");
         assert!(shown.contains(r"\\\[a](u)") && shown.contains(r"\[lone](u)"), "{shown}");

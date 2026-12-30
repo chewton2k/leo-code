@@ -3655,9 +3655,8 @@ pub(crate) fn auto_order(st: &State, wanted: [Provider; 2], allows: impl Fn(Prov
     order
 }
 
-pub(crate) fn auto_reviewer(st: &State, own: Provider) -> Provider {
-    let other = reviewer_for(own);
-    auto_order(st, [other, own], |p| st.settings.prefs(p).enabled).first().copied().unwrap_or(other)
+pub(crate) fn auto_reviewer(st: &State, own: Provider, allows: impl Fn(Provider) -> bool) -> Option<Provider> {
+    auto_order(st, [reviewer_for(own), own], |p| st.settings.prefs(p).enabled && allows(p)).first().copied()
 }
 
 /// The first provider Auto may use that has room, else the first it may use at all.

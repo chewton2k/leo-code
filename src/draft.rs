@@ -77,7 +77,7 @@ fn small_model(core: &Core, provider: Provider, prompt: &str) -> Result<String, 
             command.arg(format!("--print={prompt}"));
         }
     }
-    let dir = if provider == Provider::Agy { crate::agy::reader_dir(core.store.dir())? } else { std::env::temp_dir() };
+    let dir = if provider == Provider::Agy { crate::agy::reader_dir(core.store.dir(), false)? } else { std::env::temp_dir() };
     command.env("PATH", crate::env::login_path()).current_dir(dir);
     let (status, out, err) = crate::env::run_fed(&mut command, prompt.as_bytes(), LIMIT, 64 * 1024).map_err(|e| e.to_string())?;
     if !status.success() {
@@ -125,7 +125,7 @@ mod tests {
         };
         let claude = fake("claude", "case \"$*\" in *--tools*) ;; *) exit 1;; esac\ngrep -q 'evil; rm' || exit 1\necho '{\"result\":\"Retry uploads\"}'");
         let codex = fake("codex", "case \"$*\" in *read-only*'--disable shell_tool'*) ;; *) exit 1;; esac\ngrep -q 'evil; rm' || exit 1\necho 'Retry uploads.'");
-        let agy = fake("agy", "case \"$*\" in *--sandbox*'command(*)'*'--print='*'evil; rm'*) ;; *) exit 1;; esac\ntest -f .agents/hooks.json || exit 1\necho '{\"status\":\"SUCCESS\",\"response\":\"Retry uploads\"}'");
+        let agy = fake("agy", "case \"$*\" in *--sandbox*'command(*)'*'read_file(*)'*'--print='*'evil; rm'*) ;; *) exit 1;; esac\ngrep -qF '\"matcher\":\".*\"' .agents/hooks.json || exit 1\necho '{\"status\":\"SUCCESS\",\"response\":\"Retry uploads\"}'");
         core.update(|st| (st.settings.claude.path, st.settings.codex.path, st.settings.agy.path) = (claude, codex, agy));
         for provider in Provider::ALL {
             assert_eq!(commit(&core, provider, "evil; rm").as_deref(), Ok("Retry uploads"), "{provider:?}");

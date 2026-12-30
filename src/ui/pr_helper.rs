@@ -505,6 +505,7 @@ impl Detail {
         };
         if edited {
             app.toast_as(Tone::Good, "Saved to GitHub");
+            self.loading = None;
             self.checked = None;
         }
         if edit_error.is_some() {
@@ -1440,7 +1441,7 @@ impl Detail {
         if !answer.question.is_empty() {
             ui.add(egui::Label::new(RichText::new(&answer.question).font(medium(13.0))).wrap());
         }
-        rich(ui, &mut app.side_md, &format!("pull-answer-{index}"), &github::without_links(&github::clean_text(&answer.text, 32_000)));
+        inert(ui, &mut app.side_md, &format!("pull-answer-{index}"), &github::without_links(&github::clean_text(&answer.text, 32_000)));
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if answer.action == Action::Describe && ui.button("Copy").clicked() {
@@ -1604,6 +1605,15 @@ pub(super) fn rich(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id
     ui.scope(|ui| super::thread::markdown(ui, cache, id, text, p().text, false));
     ui.ctx().output_mut(|out| {
         out.commands.retain(|command| !matches!(command, egui::OutputCommand::OpenUrl(open) if !(open.url.starts_with("https://") || open.url.starts_with("http://"))));
+    });
+}
+
+fn inert(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str) {
+    let before = ui.ctx().output(|out| out.commands.len());
+    rich(ui, cache, id, text);
+    ui.ctx().output_mut(|out| {
+        let added = out.commands.split_off(before.min(out.commands.len()));
+        out.commands.extend(added.into_iter().filter(|command| !matches!(command, egui::OutputCommand::OpenUrl(_))));
     });
 }
 

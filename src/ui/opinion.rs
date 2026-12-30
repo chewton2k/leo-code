@@ -166,8 +166,7 @@ impl App {
         }
         let Some(steps) = plan_offer(t) else { return };
         let reviewers = self.reviewers();
-        let other = crate::core::auto_reviewer(&self.core.lock(), t.provider);
-        let Some(by) = reviewers.iter().copied().find(|p| *p == other).or_else(|| reviewers.first().copied()) else { return };
+        let Some(by) = crate::core::auto_reviewer(&self.core.lock(), t.provider, |p| reviewers.contains(&p)) else { return };
         let opinion = Opinion { steps, ..Default::default() };
         let check = PlanCheck { by, state: None, running: false, opinion: &opinion, reviewers: &reviewers, act: true };
         match show(ui, egui::Id::new(("plan-offer", &t.id)), check) {

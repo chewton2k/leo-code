@@ -139,8 +139,12 @@ impl Core {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let hidden = off_limits(home.as_deref(), Path::new(cwd), Some(&self.store.dir().join("mcp")));
         let (program, args) = command(by, settings, Path::new(cwd), walls, &hidden, prompt)?;
-        let reader = if by == Provider::Agy { Some(crate::agy::reader_dir(self.store.dir())?) } else { None };
-        let (out, err) = self.run_reviewer(program, &args, reader.as_deref().and_then(Path::to_str).unwrap_or(cwd), wanted)?;
+        let reader = if by == Provider::Agy { Some(crate::agy::reader_dir(self.store.dir(), true)?) } else { None };
+        let run_in = match &reader {
+            Some(dir) => dir.to_str().ok_or("leo could not set up a read-only folder")?,
+            None => cwd,
+        };
+        let (out, err) = self.run_reviewer(program, &args, run_in, wanted)?;
         reply(by, &out, &err)
     }
 
