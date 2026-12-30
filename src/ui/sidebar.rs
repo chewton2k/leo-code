@@ -308,9 +308,9 @@ impl App {
         t.unread || (!t.busy() && t.status != Status::Cancelled && t.turn > self.seen_turn.get(&t.id).copied().unwrap_or_default())
     }
 
-    fn needs_you(&self, t: &Thread) -> bool {
+    fn needs_you(&self, t: &Thread, waiting: usize) -> bool {
         t.parent.is_none() && !t.archived && !t.settled && !t.worktree_pending
-            && (t.status == Status::WaitingApproval || (t.status == Status::Idle && self.thread_unread(t) && (t.unread || t.final_text.is_some())))
+            && (waiting > 0 || t.status == Status::WaitingApproval || (t.status == Status::Idle && self.thread_unread(t) && (t.unread || t.final_text.is_some())))
     }
 
     fn view_menu(&mut self, ui: &mut Ui) {
@@ -545,7 +545,7 @@ impl App {
         let collapsed_id = egui::Id::new(COLLAPSED);
         let mut collapsed = ui.data(|data| data.get_temp::<HashSet<String>>(collapsed_id)).unwrap_or_default();
         let has_remote_macs = self.has_linked_macs();
-        let (needs, rest): (Vec<_>, Vec<_>) = scope.into_iter().partition(|t| !filtering && self.needs_you(t));
+        let (needs, rest): (Vec<_>, Vec<_>) = scope.into_iter().partition(|t| !filtering && self.needs_you(t, listed.agents(&t.id).1));
         let list = |ui: &mut Ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             let show_local = if has_remote_macs { self.this_mac_header(ui) } else { true };
@@ -807,7 +807,7 @@ impl App {
             let leads = project_threads.into_iter().filter(|t| t.parent.is_none() && !t.is_side_chat() && visible.contains(t.id.as_str())).rev().collect();
             let sort = self.core.lock().settings.sidebar_sort;
             let leads = arrange(leads, sort, |t| list.agents(&t.id).1 > 0, |t| self.thread_unread(t));
-            if leads.is_empty() && !list.threads.iter().any(|t| t.project == proj.id && self.needs_you(t)) {
+            if leads.is_empty() && !list.threads.iter().any(|t| t.project == proj.id && self.needs_you(t, list.agents(&t.id).1)) {
                 let empty_msg = if archived_leads > 0 && !filtering {
                     format!("No active threads · {archived_leads} in History")
                 } else {
@@ -895,7 +895,7 @@ impl App {
         let edit_id = rename_id.with(&t.id);
         let mut draft = ui.data(|data| data.get_temp::<(String, String)>(rename_id)).filter(|(id, _)| id == &t.id).map(|(_, title)| title);
         // "Needs you" gets a line of its own, so asking never costs the title its room.
-        let asks = self.needs_you(t) && draft.is_none();
+        let asks = self.needs_you(t, list.agents(&t.id).1) && draft.is_none();
         let card = !t.archived && !asks && (t.busy() || t.worktree_pending) && draft.is_none() && !self.compact_sidebar;
         let height = if asks { 39.0 } else if card { 75.0 } else if t.settled { 25.0 } else { self.thread_row_height() };
         let slot = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), height));
@@ -931,9 +931,15 @@ impl App {
         let project = list.projects.iter().find(|project| project.id == t.project);
         let dir = t.cwd.as_deref().or_else(|| project.map(|p| p.path.as_str()));
         let current = active && dir.is_some() && dir == self.side.dir.as_deref();
-        let pr = (current && !card).then(|| self.branch_pr()).flatten();
-        let pull = [t.harness.pull.number, t.harness.from.as_ref().and_then(|from| from.pull).unwrap_or_default(), t.settled_pull, pr.as_ref().map_or(0, |pr| pr.number)]
+        let seen_id = egui::Id::new(("thread-pull", &t.id));
+        let own = current && project.is_some_and(|project| dir != Some(project.path.as_str()));
+        if own && let Some(pr) = self.branch_pr() {
+            ui.data_mut(|data| data.insert_temp(seen_id, (pr.number, pr.state == "MERGED")));
+        }
+        let seen: (u64, bool) = ui.data(|data| data.get_temp(seen_id)).unwrap_or_default();
+        let pull = [t.harness.pull.number, t.harness.from.as_ref().and_then(|from| from.pull).unwrap_or_default(), t.settled_pull, seen.0]
             .into_iter().find(|&n| n > 0);
+        let merged = pull.is_some_and(|n| (t.merged && n == t.settled_pull) || (seen.1 && n == seen.0));
         let mut open_pull = None;
         let now = crate::core::unix_now();
         let since = if t.busy() || t.worktree_pending { t.asked_at } else { t.last_active };
@@ -972,7 +978,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = if wide { 6.0 } else { 3.0 };
             ui.spacing_mut().interact_size.y = 18.0;
             if asks && wide {
-                if t.status == Status::WaitingApproval {
+                if t.status == Status::WaitingApproval || waiting > 0 {
                     ui.label(ico(icon::CHAT_TEXT).size(15.0).color(p().agent));
                 } else {
                     dot(ui, p().agent).on_hover_text("Unread");
@@ -998,7 +1004,7 @@ impl App {
                 let x = ui.cursor().left();
                 let line = |y| egui::Rect::from_min_max(egui::pos2(x, area.top() + y), egui::pos2(area.right(), area.top() + y + 19.0));
                 let mut state = ui.new_child(egui::UiBuilder::new().max_rect(line(28.0)).layout(Layout::left_to_right(Align::Center)));
-                state.add(egui::Spinner::new().size(16.0).color(p().agent));
+                blot(&mut state, 12.0, p().agent);
                 let label = word.map_or("Working", |w| w.0);
                 let status = if !show_status { age.clone() } else if age.is_empty() { label.into() } else { format!("{label} · {age}") };
                 state.add(egui::Label::new(RichText::new(status).size(12.0).color(p().agent)).truncate()).on_hover_text(label);
@@ -1018,8 +1024,8 @@ impl App {
                     let age_text = if t.archived { "archived" } else { &age };
                     let pr_number = pull.filter(|_| !asks && !card && !t.archived && !t.busy());
                     if let Some(n) = pr_number {
-                        let button = ui.add(egui::Button::new(RichText::new(format!("PR #{n}")).size(12.0).color(p().good)).frame(false).small());
-                        if button.on_hover_text("Open pull request").clicked() {
+                        let button = ui.add(egui::Button::new(RichText::new(format!("PR #{n}")).size(12.0).color(if merged { p().merged } else { p().good })).frame(false).small());
+                        if button.on_hover_text(if merged { "Open merged pull request" } else { "Open pull request" }).clicked() {
                             open_pull = Some(n);
                         }
                     }
@@ -1102,6 +1108,8 @@ impl App {
                                     "Question"
                                 } else if t.status == Status::WaitingApproval {
                                     "Approval"
+                                } else if waiting > 0 {
+                                    "Agent needs you"
                                 } else if wide {
                                     "Unread reply"
                                 } else {
@@ -1263,13 +1271,16 @@ mod tests {
         for (status, unread, needs) in [(Status::Idle, false, false), (Status::WaitingApproval, false, true), (Status::Running, true, false), (Status::Failed, true, false), (Status::Idle, true, true)] {
             t.status = status;
             t.unread = unread;
-            assert_eq!(app.needs_you(&t), needs);
+            assert_eq!(app.needs_you(&t, 0), needs);
         }
+        t.status = Status::Running;
+        t.unread = false;
+        assert!(app.needs_you(&t, 1));
         t.settled = true;
-        assert!(!app.needs_you(&t));
+        assert!(!app.needs_you(&t, 1));
         t.settled = false;
         t.parent = Some("lead".into());
-        assert!(!app.needs_you(&t));
+        assert!(!app.needs_you(&t, 1));
         app.core.edit(&id, |t| {
             t.title = "Reply".into();
             t.unread = true;
