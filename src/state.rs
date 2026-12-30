@@ -502,6 +502,8 @@ pub struct Until {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Harness {
     #[serde(default)]
+    pub runs: Vec<ScheduledRun>,
+    #[serde(default)]
     pub plan: Vec<Step>,
     #[serde(default)]
     pub goal: Option<Goal>,
@@ -945,6 +947,19 @@ impl Thread {
     pub fn busy(&self) -> bool {
         matches!(self.status, Status::Running | Status::WaitingApproval | Status::Stopping)
     }
+    pub fn did_not_finish(&self) -> bool {
+        matches!(self.status, Status::Failed | Status::Cancelled) || self.last_turn_stopped
+    }
+    pub(crate) fn take_over_runs(&mut self, request: &str) {
+        let failed = self.did_not_finish();
+        for run in &mut self.harness.runs {
+            match run.phase {
+                RunPhase::Active => run.phase = RunPhase::Ended { failed },
+                RunPhase::Waiting if run.prompt == request => run.phase = RunPhase::Active,
+                _ => {}
+            }
+        }
+    }
     pub fn mid_step(&self) -> bool {
         let asked = self.items.iter().rposition(|i| i.kind == Kind::User && i.detail != crate::core::STEER_DETAIL).map_or(0, |n| n + 1);
         self.items[asked..].iter().any(|i| i.kind == Kind::Tool && !i.done)
@@ -1095,10 +1110,21 @@ pub struct Schedule {
     pub max_minutes: Option<u32>,
     #[serde(default)]
     pub failures: u8,
-    #[serde(skip)]
-    pub run_turn: Option<u64>,
-    #[serde(skip)]
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScheduledRun {
+    pub schedule: String,
+    pub prompt: String,
     pub ran: u64,
+    pub phase: RunPhase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum RunPhase {
+    Waiting,
+    Active,
+    Ended { failed: bool },
 }
 
 impl Schedule {

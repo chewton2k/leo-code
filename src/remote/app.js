@@ -3182,6 +3182,7 @@ function threadStatusMeta(thread, statusOverride) {
   const status = statusOverride || thread.status;
   if (thread.archived) return { word: "Archived", tone: "idle" };
   if (status === "WaitingApproval") return { word: "Needs you", tone: "needs" };
+  if (status === "Running" && thread.statusLabel === "Quiet") return { word: "Quiet", tone: "needs" };
   if (status === "Running") return { word: thread.statusLabel === "Checking goal" ? "Checking goal" : "Working", tone: "working" };
   if (status === "Stopping") return { word: "Stopping", tone: "working" };
   if (status === "Failed") return { word: "Failed", tone: "failed" };

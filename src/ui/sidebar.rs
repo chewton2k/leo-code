@@ -974,7 +974,10 @@ impl App {
             row_pull(t, ui.data(|d| d.get_temp(egui::Id::new(("thread-pull", &t.id)))))
         } else { None };
         let branch = (running || show_branch).then(|| worktree_branch(&self.core.lock(), t)).flatten();
-        let quiet = running.then(|| self.core.lock().quiet_minutes(t)).flatten();
+        let quiet = running.then(|| {
+            let st = self.core.lock();
+            st.thread(&t.id).and_then(|live| st.quiet_minutes(live))
+        }).flatten();
         let (working, waiting) = list.agents(&t.id);
         let word = match t.status {
             _ if t.archived => None,

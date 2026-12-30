@@ -1,5 +1,5 @@
 use super::*;
-use crate::state::{Cadence, Schedule};
+use crate::state::{Cadence, RunPhase, Schedule, ScheduledRun};
 
 const HORIZON: i64 = 8 * 86_400;
 const ASLEEP: i64 = 60;
@@ -20,7 +20,7 @@ pub fn start(core: &Arc<Core>) {
             std::thread::sleep(TICK);
             let Some(core) = weak.upgrade() else { return };
             core.run_schedules(unix_now());
-            core.stop_overdue(TICK.as_secs());
+            core.tend_runs(TICK.as_secs());
         }
     });
 }
@@ -80,6 +80,12 @@ fn unqueue_prompt(st: &mut State, s: &Schedule) {
     }
 }
 
+fn await_run(t: &mut Thread, s: &Schedule) {
+    if !t.harness.runs.iter().any(|r| r.schedule == s.id && r.phase == RunPhase::Waiting) {
+        t.harness.runs.push(ScheduledRun { schedule: s.id.clone(), prompt: s.prompt.clone(), ran: 0, phase: RunPhase::Waiting });
+    }
+}
+
 impl Core {
     pub(crate) fn run_schedules(self: &Arc<Self>, now: i64) {
         for (id, slot) in self.claim_saved(now) {
@@ -118,67 +124,111 @@ impl Core {
 
     fn fire(self: &Arc<Self>, id: &str, slot: Option<i64>, now: i64) -> Option<(String, TurnStart)> {
         let (s, folder, _) = self.ready(id).filter(|(s, ..)| s.checking == slot)?;
+        if !self.plan_left(&s) {
+            return None;
+        }
         if let Some(command) = &s.only_if
             && !self.check_passes(&s, command, &folder)
         {
             return None;
         }
-        if !self.safe_to_run(&s) {
-            return None;
-        }
         self.dispatch(id, now)
     }
 
-    fn safe_to_run(&self, s: &Schedule) -> bool {
-        let (held, failed) = {
+    fn plan_left(&self, s: &Schedule) -> bool {
+        let held = {
             let st = self.lock();
             let target = s.target.as_ref().and_then(|t| st.thread(t));
             let provider = target.map_or(s.provider, |t| t.provider);
-            let moves = target.map_or(s.model == AUTO, |t| t.auto);
-            let held = !moves && !matches!(s.cadence, Cadence::Once { .. });
-            let held = running_out(&st, provider).filter(|_| held).map(|(left, _)| {
-                format!("Skipped a run: {} has {left:.0}% of its plan left.", provider.short_label())
+            let moves = target.map_or(s.model == AUTO, |t| {
+                let replaced = t.provider == s.provider && (s.model == AUTO || t.model != s.model);
+                if replaced { s.model == AUTO } else { t.auto }
             });
-            let last = s.last_thread_id.as_ref().and_then(|t| st.thread(t));
-            (held, last.is_some_and(|t| t.status == Status::Failed || t.last_turn_stopped))
+            running_out(&st, provider)
+                .filter(|_| !moves && !matches!(s.cadence, Cadence::Once { .. }))
+                .map(|(left, _)| format!("Skipped a run: {} has {left:.0}% of its plan left.", provider.short_label()))
         };
-        let failures = if failed { s.failures.saturating_add(1) } else { 0 };
-        if held.is_none() && failures >= MOST_FAILURES {
-            self.pause_schedule(&s.id, GAVE_UP.into());
-            return false;
-        }
-        let run = held.is_none();
+        let Some(why) = held else { return true };
         self.update(|st| {
             let Some(found) = st.schedules.iter_mut().find(|x| x.id == s.id) else { return };
-            match held {
-                Some(why) => (found.note, found.missed_at) = (why, None),
-                None => found.failures = failures,
-            }
+            (found.note, found.missed_at) = (why, None);
             self.store.save_meta(st);
         });
-        run
+        false
     }
 
-    pub(crate) fn stop_overdue(self: &Arc<Self>, elapsed: u64) {
-        let mut over = vec![];
+    pub(crate) fn tend_runs(self: &Arc<Self>, elapsed: u64) {
+        let (mut over, mut done) = (vec![], false);
         {
-            let mut guard = self.lock();
-            let State { schedules, threads, .. } = &mut *guard;
-            for s in schedules {
-                let Some(most) = s.max_minutes else { continue };
-                let run = |t: &&Thread| Some(&t.id) == s.last_thread_id.as_ref() && t.status == Status::Running && Some(t.turn) == s.run_turn;
-                let Some(t) = threads.iter().find(run) else { continue };
-                s.ran += elapsed;
-                if s.ran >= u64::from(most) * 60 {
-                    s.run_turn = None;
-                    over.push((t.id.clone(), most));
+            let mut st = self.lock();
+            let watched: Vec<_> = st
+                .threads
+                .iter()
+                .filter(|t| !t.harness.runs.is_empty())
+                .map(|t| {
+                    let running = |id: &String| st.thread(id).is_some_and(|c| c.status == Status::Running);
+                    let going = t.status == Status::Running || st.descendants(&t.id).iter().any(running);
+                    let h = &t.harness;
+                    let settled = !t.busy() && t.resume_at.is_none() && !h.measuring && h.checking.is_none() && h.awaiting.is_empty() && h.jobs.is_empty();
+                    (t.id.clone(), going, settled)
+                })
+                .collect();
+            let State { schedules, threads, .. } = &mut *st;
+            for (id, going, settled) in watched {
+                let Some(t) = threads.iter_mut().find(|t| t.id == id) else { continue };
+                let (turn, failed) = (t.turn, t.did_not_finish());
+                let waiting_for = |prompt: &String| t.queue.contains(prompt) || t.resume_text.as_ref() == Some(prompt);
+                let runs = &mut t.harness.runs;
+                runs.retain(|r| schedules.iter().any(|s| s.id == r.schedule) && (r.phase != RunPhase::Waiting || waiting_for(&r.prompt)));
+                for run in runs {
+                    if run.phase == RunPhase::Active && settled {
+                        run.phase = RunPhase::Ended { failed };
+                    } else if run.phase == RunPhase::Active && going {
+                        run.ran += elapsed;
+                        let most = schedules.iter().find(|s| s.id == run.schedule).and_then(|s| s.max_minutes);
+                        if let Some(most) = most.filter(|&most| run.ran >= u64::from(most) * 60) {
+                            over.push((id.clone(), turn, run.schedule.clone(), most));
+                        }
+                    }
+                    done |= matches!(run.phase, RunPhase::Ended { .. });
                 }
             }
         }
-        for (thread, most) in over {
-            self.stop(&thread);
-            self.edit(&thread, |t| t.items.push(Item::new(Kind::Notice, format!("Stopped: this scheduled run passed its {most} minute limit"))));
+        for (thread, turn, schedule, most) in over {
+            self.end_measuring(&thread);
+            if !self.stop_threads(&thread, true, false, &|t| t.turn == turn && t.status != Status::WaitingApproval) {
+                continue;
+            }
+            self.edit(&thread, |t| {
+                t.items.push(Item::new(Kind::Notice, format!("Stopped: this scheduled run passed its {most} minute limit")));
+                for run in t.harness.runs.iter_mut().filter(|r| r.schedule == schedule && r.phase == RunPhase::Active) {
+                    run.phase = RunPhase::Ended { failed: true };
+                }
+            });
+            done = true;
         }
+        if done {
+            self.record_runs();
+        }
+    }
+
+    fn record_runs(&self) {
+        self.update(|st| {
+            let State { schedules, threads, .. } = st;
+            for t in threads {
+                t.harness.runs.retain(|run| {
+                    let RunPhase::Ended { failed } = run.phase else { return true };
+                    if let Some(s) = schedules.iter_mut().find(|s| s.id == run.schedule) {
+                        s.failures = if failed { s.failures.saturating_add(1) } else { 0 };
+                        if s.failures >= MOST_FAILURES && s.enabled {
+                            (s.enabled, s.note, s.missed_at, s.checking) = (false, GAVE_UP.into(), None, None);
+                        }
+                    }
+                    false
+                });
+            }
+            self.store.save_meta(st);
+        });
     }
 
     fn check_passes(&self, s: &Schedule, command: &str, folder: &str) -> bool {
@@ -350,6 +400,9 @@ impl Core {
             if !t.queue.contains(&s.prompt) && t.resume_text.as_deref() != Some(s.prompt.as_str()) {
                 t.queue_insert(t.queue.len(), s.prompt.clone(), vec![]);
             }
+            if t.queue.contains(&s.prompt) {
+                await_run(t, &s);
+            }
             true
         });
         if !queued {
@@ -362,7 +415,6 @@ impl Core {
             if let Some(found) = st.schedules.iter_mut().find(|x| x.id == id) {
                 found.last_run_at = Some(now);
                 found.last_thread_id = Some(thread.clone());
-                (found.run_turn, found.ran) = (None, 0);
                 if found.target.is_some() {
                     found.target = Some(thread.clone());
                 }
@@ -373,14 +425,17 @@ impl Core {
         if queued {
             return None;
         }
-        let start = self.prepare_send(&thread, &s.prompt, vec![])?;
-        let turn = self.lock().thread(&thread).map(|t| t.turn);
+        let start = self.prepare_send(&thread, &s.prompt, vec![]);
         self.update(|st| {
-            if let Some(found) = st.schedules.iter_mut().find(|x| x.id == id) {
-                found.run_turn = turn;
+            let Some(t) = st.thread_mut(&thread) else { return };
+            if start.is_some() {
+                t.harness.runs.push(ScheduledRun { schedule: s.id.clone(), prompt: s.prompt.clone(), ran: 0, phase: RunPhase::Active });
+            } else if t.queue.contains(&s.prompt) {
+                await_run(t, &s);
             }
+            self.store.save_meta(st);
         });
-        Some((thread, start))
+        Some((thread, start?))
     }
 
     pub fn run_schedule(self: &Arc<Self>, id: &str) {
@@ -443,9 +498,6 @@ impl Core {
             }
             s.next_at = upcoming(s.cadence, now, s.last_slot);
             s.failures = 0;
-            if let Some(at) = old {
-                (s.run_turn, s.ran) = (st.schedules[at].run_turn, st.schedules[at].ran);
-            }
             match old {
                 Some(at) => st.schedules[at] = s.clone(),
                 None => st.schedules.push(s.clone()),
@@ -552,8 +604,6 @@ mod tests {
             checking: None,
             max_minutes: None,
             failures: 0,
-            run_turn: None,
-            ran: 0,
         }
     }
 
@@ -578,6 +628,11 @@ mod tests {
 
     fn end_turns(core: &Core) {
         core.update(|st| st.threads.iter_mut().for_each(|t| t.status = Status::Idle));
+    }
+
+    fn settle(core: &Arc<Core>, id: &str, status: Status) {
+        core.edit(id, |t| t.status = status);
+        core.tend_runs(0);
     }
 
     #[test]
@@ -672,15 +727,60 @@ mod tests {
         let dir = TestDir::new();
         let (core, project) = setup(&dir);
         let slot = create(&core, schedule(&project, Cadence::Hours(1), None), 1_800_000_000);
-        for run in 0..3 {
-            assert_eq!(core.fire_due(slot + run * 3600).len(), 1);
-            let id = get(&core).last_thread_id.unwrap();
-            core.edit(&id, |t| t.status = Status::Failed);
-        }
-        assert!(core.fire_due(slot + 3 * 3600).is_empty());
+        let run = |at: i64, status: Status| {
+            assert_eq!(core.fire_due(slot + at * 3600).len(), 1);
+            settle(&core, &get(&core).last_thread_id.unwrap(), status);
+        };
+        run(0, Status::Failed);
+        run(1, Status::Failed);
+        run(2, Status::Idle);
+        assert_eq!(get(&core).failures, 0, "one that finished starts the count again");
+        run(3, Status::Failed);
+        run(4, Status::Cancelled);
+        run(5, Status::Failed);
         assert_eq!((get(&core).enabled, get(&core).note.as_str()), (false, GAVE_UP));
-        core.enable_schedule("s", true, slot + 4 * 3600);
-        assert_eq!(core.fire_due(slot + 6 * 3600).len(), 1);
+        core.enable_schedule("s", true, slot + 6 * 3600);
+        core.tend_runs(0);
+        assert_eq!(get(&core).failures, 0);
+        assert_eq!(core.fire_due(slot + 8 * 3600).len(), 1);
+    }
+
+    #[test]
+    fn what_the_person_does_in_the_thread_later_is_not_the_run() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let slot = create(&core, schedule(&project, Cadence::Hours(1), None), 1_800_000_000);
+        assert_eq!(core.fire_due(slot).len(), 1);
+        let id = get(&core).last_thread_id.unwrap();
+        core.edit(&id, |t| t.status = Status::Idle);
+        assert!(core.prepare_send(&id, "something of mine", vec![]).is_some());
+        settle(&core, &id, Status::Failed);
+        assert_eq!(get(&core).failures, 0);
+        assert!(core.lock().thread(&id).unwrap().harness.runs.is_empty());
+    }
+
+    #[test]
+    fn a_queued_run_is_timed_and_counted_once_it_starts() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let id = core.new_thread(&project, Provider::Claude, "claude-sonnet-5-6", None);
+        core.edit(&id, |t| t.status = Status::Running);
+        let slot = create(&core, Schedule { max_minutes: Some(30), ..schedule(&project, Cadence::Hours(1), Some(&id)) }, 1_800_000_000);
+        assert!(core.fire_due(slot).is_empty());
+        core.tend_runs(3600);
+        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Running, "the turn before it is not timed");
+        core.edit(&id, |t| {
+            t.status = Status::Idle;
+            let (text, _) = t.queue_take(0);
+            t.take_over_runs(&text);
+            t.status = Status::Running;
+            t.turn += 1;
+        });
+        core.tend_runs(29 * 60);
+        core.edit(&id, |t| t.turn += 1);
+        core.tend_runs(60);
+        assert_ne!(core.lock().thread(&id).unwrap().status, Status::Running, "the limit outlives a new turn of the same run");
+        assert_eq!(get(&core).failures, 1);
     }
 
     #[test]
@@ -702,9 +802,12 @@ mod tests {
         assert_eq!(core.fire_due(slot).len(), 1);
         let id = get(&core).last_thread_id.unwrap();
         let status = || core.lock().thread(&id).unwrap().status;
-        core.stop_overdue(29 * 60);
+        core.edit(&id, |t| t.status = Status::WaitingApproval);
+        core.tend_runs(3600);
+        core.edit(&id, |t| t.status = Status::Running);
+        core.tend_runs(29 * 60);
         assert_eq!(status(), Status::Running);
-        core.stop_overdue(60);
+        core.tend_runs(60);
         assert_ne!(status(), Status::Running);
         assert!(core.lock().thread(&id).unwrap().items.iter().any(|i| i.text == "Stopped: this scheduled run passed its 30 minute limit"));
     }

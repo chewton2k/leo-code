@@ -1766,6 +1766,7 @@ impl Core {
         if t.auto && !t.is_worker() {
             t.effort = None;
         }
+        t.take_over_runs(&text);
         let start = begin_turn_with(t, text, images);
         if t.auto && !t.is_worker() {
             let dispatch = Dispatch { provider: t.provider, model: t.model.clone(), why: String::new() };

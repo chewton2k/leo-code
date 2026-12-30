@@ -460,8 +460,6 @@ impl Form {
             checking: None,
             max_minutes: self.max_minutes,
             failures: 0,
-            run_turn: None,
-            ran: 0,
         })
     }
 }
