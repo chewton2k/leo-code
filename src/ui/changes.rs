@@ -1941,7 +1941,7 @@ impl App {
         const ROW: f32 = 40.0;
         const HEADING: f32 = 18.0;
         const GAP: f32 = 18.0;
-        const PAD: f32 = 32.0;
+        const PAD: f32 = 8.0;
         const GROUPS: [(&str, &[RightTab]); 3] = [
             ("This thread", &[RightTab::SideChat, RightTab::Agents, RightTab::Overview]),
             ("Code", &[RightTab::Code, RightTab::Changes, RightTab::GitHistory, RightTab::Pulls]),
