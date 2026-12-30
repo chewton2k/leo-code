@@ -432,7 +432,7 @@ impl App {
         let body = rect.shrink2(egui::vec2(2.0, 2.5));
         let response = ui.interact(body, ui.id().with(("open-past", &past.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let when = age(now, past.last_active);
-        let (badge_icon, badge_label, badge_color) = status_badge(past);
+        let (_, badge_label, badge_color) = status_badge(past);
         let detail = if when.is_empty() { past.detail.clone() } else { format!("{when} · {}", past.detail) };
         let label = format!("{}, {badge_label}, {detail}", past.title);
         let on = *selected == past.id;
@@ -458,7 +458,7 @@ impl App {
         let line2 = egui::Rect::from_min_max(egui::pos2(text_left, inner.top() + 22.0), egui::pos2(inner.right(), inner.top() + 41.0));
         let mut title_max_x = line1.right();
         if !when.is_empty() {
-            let age_galley = ui.painter().layout_no_wrap(when.clone(), egui::FontId::proportional(11.5), p().faint);
+            let age_galley = ui.painter().layout_no_wrap(compact_age(now, past.last_active), egui::FontId::proportional(11.5), p().faint);
             let age_x = line1.right() - age_galley.size().x;
             let age_y = line1.center().y - age_galley.mesh_bounds.center().y;
             ui.painter().galley(egui::pos2(age_x, age_y), age_galley, p().faint);
@@ -467,13 +467,12 @@ impl App {
         let mut title_ui = ui.new_child(egui::UiBuilder::new().id_salt((&past.id, "title")).max_rect(line1.with_max_x(title_max_x)).layout(Layout::left_to_right(Align::Center)));
         let title_color = if on || !past.archived { p().text } else { p().muted };
         title_ui.add(egui::Label::new(RichText::new(&past.title).font(medium(13.0)).color(title_color)).truncate().selectable(false));
-        let pill = layout_status_pill(ui, badge_icon, badge_label, badge_color, true);
-        let pill_rect = egui::Rect::from_min_size(
-            egui::pos2(line2.right() - pill.width, line2.center().y - pill.height / 2.0),
-            egui::vec2(pill.width, pill.height),
-        );
-        paint_status_pill(ui, pill_rect, pill);
-        let left_max_x = (pill_rect.left() - 8.0).max(line2.left());
+        let mut left_max_x = line2.right();
+        if !matches!(badge_label, "Finished" | "Idle") {
+            let color = if badge_color == p().faint { p().muted } else { badge_color };
+            let state = ui.painter().text(line2.right_center(), egui::Align2::RIGHT_CENTER, badge_label, medium(12.0), color);
+            left_max_x = (state.left() - 8.0).max(line2.left());
+        }
         let icon_rect = egui::Rect::from_center_size(egui::pos2(line2.left() + 6.5, line2.center().y), egui::Vec2::splat(13.0));
         let mut icon_clicked = false;
         let mut icon_double_clicked = false;

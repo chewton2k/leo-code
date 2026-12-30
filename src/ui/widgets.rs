@@ -1415,15 +1415,6 @@ pub(super) fn toggle_button(ui: &mut Ui, glyph: &str, text: &str, badge: impl In
     toggle(ui, ico(glyph).color(p().muted).into(), text, badge.into(), on).response
 }
 
-pub(super) fn helpers_button(ui: &mut Ui, text: &str, badge: String, on: bool) -> egui::Response {
-    let id = egui::Id::new("helpers-chick");
-    let button = toggle(ui, egui::Atom::custom(id, egui::Vec2::splat(18.0)), text, badge.into(), on);
-    if let Some(rect) = button.rect(id) {
-        super::sprites::paint(ui, rect, "chick", super::sprites::Pose::Still);
-    }
-    button.response
-}
-
 fn toggle(ui: &mut Ui, icon: egui::Atom<'static>, text: &str, badge: egui::WidgetText, on: bool) -> egui::AtomLayoutResponse {
     let b = if badge.is_empty() { egui::Button::new(icon) } else { egui::Button::new((icon, badge)) };
     let b = b
