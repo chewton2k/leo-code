@@ -705,7 +705,7 @@ fn parse_codex_file(path: &Path, fallback_ts: i64) -> std::io::Result<Vec<Row>> 
                 let delta = match total {
                     Some(t) => {
                         let d = match prev_total {
-                            None => t,
+                            None => last.unwrap_or(t),
                             Some(prev) if t.went_down_from(&prev) => last.unwrap_or_default(),
                             Some(prev) => t.delta_from(&prev),
                         };

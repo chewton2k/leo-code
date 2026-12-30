@@ -240,7 +240,7 @@ fn detail_meta(ui: &mut Ui, pull: &PullInfo) {
         person(ui, &pull.author, login_face(&pull.author).as_deref(), 16.0);
         ui.label(RichText::new(github::one_line(&pull.author, 40)).size(12.0).color(p().muted));
         if let Some(age) = age {
-            let text = if age == "now" { "updated just now".to_string() } else { format!("updated {age} ago") };
+            let text = format!("updated {}", age.to_lowercase());
             ui.label(RichText::new(text).size(12.0).color(p().faint));
         }
     });
