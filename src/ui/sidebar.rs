@@ -344,7 +344,8 @@ impl App {
             if ids.is_empty() {
                 self.toast_as(Tone::Good, "No finished threads to settle");
             } else {
-                self.toast_with_action(format!("Settled {} threads", ids.len()), "Undo", ToastAction::Unsettle(ids));
+                let threads = if ids.len() == 1 { "thread" } else { "threads" };
+                self.toast_with_action(format!("Settled {} {threads}", ids.len()), "Undo", ToastAction::Unsettle(ids));
             }
         }
         let open = !self.sidebar_hidden;
@@ -635,6 +636,7 @@ impl App {
         let here = selected_project && self.thread.is_none() && !self.page_open() && !self.show_settings;
         let mut header = None;
         let mut settle = false;
+        let can_settle = !proj.archived && list.threads.iter().any(|t| t.project == proj.id && !t.settled && !t.pinned && t.can_fold() && !self.thread_unread(t));
         let fold_id = egui::Id::new(("project-fold", &proj.id));
         let openness = disclosure_openness(ui.ctx(), fold_id, !folded);
         let row = row_of(ui, if self.compact_sidebar { 26.0 } else { 30.0 }, &proj.name, here, 0.0, |ui| {
@@ -656,7 +658,7 @@ impl App {
                 ))
             } else {
                 let full = ui.available_width() >= 180.0;
-                let reserve = if proj.archived { 27.0 } else if full { 125.0 } else { 53.0 };
+                let reserve = if !can_settle { 27.0 } else if full { 125.0 } else { 53.0 };
                 let size = egui::vec2((ui.available_width() - reserve).max(0.0), 24.0);
                 ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                     ui.set_min_size(size);
@@ -671,7 +673,7 @@ impl App {
                         ui.add(name);
                     }
                 });
-                if !proj.archived {
+                if can_settle {
                     let text = if full { RichText::new("Settle finished").size(12.0) } else { ico(icon::CHECK) };
                     settle = ui.add_enabled(self.settle_job.is_none(), egui::Button::new(text.color(p().link)).small().frame(false)).on_hover_text("Settle finished").clicked();
                 }

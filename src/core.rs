@@ -4936,7 +4936,6 @@ pub(crate) mod tests {
             |t| t.resume_at = Some(1),
             |t| t.resume_text = Some("later".into()),
             |t| t.captain = Some(Captain::default()),
-            |t| t.final_text = Some("Which one?".into()),
             |t| t.phone_seen = Some(Instant::now()),
             |t| t.worktree_pending = true,
             |t| t.harness.measuring = true,
@@ -4974,6 +4973,8 @@ pub(crate) mod tests {
         let repo = dir.0.join("repo");
         core.edit(&id, |t| t.last_active = 1);
         std::fs::write(repo.join("dirty"), "change").unwrap();
+        std::fs::write(repo.join("elsewhere"), "the person's own work").unwrap();
+        core.edit(&id, |t| t.touched_paths = vec!["dirty".into()]);
         assert!(core.settle_finished(None).is_empty());
         std::fs::remove_file(repo.join("dirty")).unwrap();
         assert_eq!(core.settle_finished(None), std::slice::from_ref(&id));

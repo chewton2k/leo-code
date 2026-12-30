@@ -1,5 +1,7 @@
 use super::*;
 
+const RECHECK: Duration = Duration::from_secs(600);
+
 impl Thread {
     pub fn mark_read(&mut self) {
         self.unread = false;
@@ -49,44 +51,65 @@ impl Core {
             return false;
         }
         let focus = self.focus.lock().unwrap().clone();
+        let shared = st.project(&t.project).map_or("", |p| p.path.as_str());
         st.family_ids(&t.id).iter().all(|id| {
             st.thread(id).is_some_and(|x| {
-                !x.busy() && !asks(&x.items) && !x.final_text.as_deref().is_some_and(|s| s.trim_end().ends_with('?'))
+                !x.busy() && !asks(&x.items)
                     && !x.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. }))
                     && !st.settling.contains(id) && !x.unread && !x.uncommitted() && !x.worktree_pending
                     && x.queue.is_empty() && x.resume_at.is_none() && x.resume_text.is_none() && !x.harness.measuring
                     && !x.has_running_helpers() && !self.checking.lock().unwrap().contains_key(id)
                     && focus.as_ref() != Some(id) && !x.phone_seen.is_some_and(|at| at.elapsed() < Duration::from_secs(30))
                     && !self.script_run(id).is_some_and(|r| r.running())
-                    && !terminals.iter().any(|(_, path)| *path == thread_dir(st, x))
+                    && (thread_dir(st, x) == shared || !terminals.iter().any(|(_, path)| *path == thread_dir(st, x)))
             })
         })
     }
 
     pub fn settle_finished(&self, project: Option<&str>) -> Vec<String> {
+        self.settle_where(project, |_| true)
+    }
+
+    pub(super) fn settle_scan(&self, checked: &mut HashMap<String, Instant>) {
+        self.settle_where(None, |id| {
+            let fresh = checked.get(id).is_some_and(|at| at.elapsed() < RECHECK);
+            if !fresh {
+                checked.insert(id.to_string(), Instant::now());
+            }
+            !fresh
+        });
+    }
+
+    fn settle_where(&self, project: Option<&str>, mut may_check: impl FnMut(&str) -> bool) -> Vec<String> {
         let terminals = self.terminals.list();
         let candidates: Vec<_> = {
             let st = self.lock();
             st.threads.iter().filter(|t| project.is_none_or(|p| t.project == p) && self.eligible(&st, t, &terminals))
                 .map(|t| (t.id.clone(), t.turn, thread_dir(&st, t), t.harness.pull.number)).collect()
         };
-        let mut checked = HashMap::new();
         let mut folded = Vec::new();
         for (id, turn, dir, number) in candidates {
             if self.closing.load(Ordering::Acquire) { break; }
-            let Some(pull) = *checked.entry((dir.clone(), number)).or_insert_with(|| clean(&dir, number)) else { continue };
-            if project.is_none() {
-                let st = self.lock();
-                if !st.thread(&id).is_some_and(|t| pull.is_some_and(|(n, _)| n != t.settled_pull) || t.due(unix_now(), st.settings.settle_days)) {
-                    continue;
-                }
-            }
+            let Some((own, touched, due)) = self.tree_of(&id, &dir) else { continue };
+            if project.is_none() && (!(due || number != 0) || !may_check(&id)) { continue; }
+            let Some(pull) = clean(&dir, number, own, &touched) else { continue };
             if self.unlanded(std::slice::from_ref(&id)).is_err() { continue; }
             if self.apply_settle(&id, turn, &dir, number, pull, project.is_some()) {
                 folded.push(id);
             }
         }
         folded
+    }
+
+    fn tree_of(&self, id: &str, dir: &str) -> Option<(bool, Vec<String>, bool)> {
+        let st = self.lock();
+        let t = st.thread(id)?;
+        let own = st.project(&t.project)?.path != dir;
+        let touched = st.family_ids(id).iter().filter_map(|id| st.thread(id))
+            .filter(|x| thread_dir(&st, x) == dir)
+            .flat_map(|x| x.touched_paths.iter().filter(|p| !Path::new(p).is_absolute() && !p.starts_with("..")).cloned())
+            .collect();
+        Some((own, touched, t.due(unix_now(), st.settings.settle_days)))
     }
 
     pub(super) fn watched_settle(&self, id: &str, dir: &str, pr: &crate::git::Pr, merged: bool) {
@@ -96,8 +119,9 @@ impl Core {
             t.turn
         };
         self.set_pull_watch(id, pr.number, |w| (w.fix, w.merge) = (false, false));
-        if crate::git::head_commit(dir).as_ref() != Some(&pr.head)
-            || !crate::git::git_timed(dir, &["status", "--porcelain", "--untracked-files=all"], Duration::from_secs(5)).is_ok_and(|s| s.is_empty())
+        let Some((own, touched, _)) = self.tree_of(id, dir) else { return };
+        if own && crate::git::head_commit(dir).as_ref() != Some(&pr.head)
+            || !committed(dir, own, &touched)
             || self.unlanded(&[id.into()]).is_err() {
             return;
         }
@@ -125,25 +149,39 @@ impl Core {
     }
 }
 
-fn clean(dir: &str, number: u64) -> Option<Option<(u64, bool)>> {
+fn committed(dir: &str, own: bool, touched: &[String]) -> bool {
+    if !own && touched.is_empty() {
+        return true;
+    }
+    let mut args = vec!["--literal-pathspecs", "status", "--porcelain", "--untracked-files=all", "--"];
+    if !own {
+        args.extend(touched.iter().map(String::as_str));
+    }
+    crate::git::git_timed(dir, &args, Duration::from_secs(5)).is_ok_and(|s| s.is_empty())
+}
+
+fn clean(dir: &str, number: u64, own: bool, touched: &[String]) -> Option<Option<(u64, bool)>> {
     let path = Path::new(dir);
     if !path.is_dir() { return None; }
     if !path.ancestors().any(|p| p.join(".git").exists()) {
         return (number == 0).then_some(None);
     }
+    if !committed(dir, own, touched) { return None; }
+    if !own && number == 0 { return Some(None); }
     let git = |args: &[&str]| crate::git::git_timed(dir, args, Duration::from_secs(5)).ok();
-    if !git(&["status", "--porcelain", "--untracked-files=all"])?.is_empty() { return None; }
     let remote = !git(&["remote"])?.trim().is_empty();
     let mut closed = None;
     if number != 0 || remote && crate::git::repo_url(dir).is_some_and(|url| url.starts_with("https://github.com/")) {
-        match crate::git::pr_status(dir, (number != 0).then_some(number)).ok()? {
-            Some(pr) if pr.state == "MERGED" && crate::git::head_commit(dir).as_ref() == Some(&pr.head) => return Some(Some((pr.number, true))),
+        let status = crate::git::pr_status(dir, (number != 0).then_some(number));
+        match if number == 0 { status.ok().flatten() } else { status.ok()? } {
+            Some(pr) if pr.state == "MERGED" && (!own || crate::git::head_commit(dir).as_ref() == Some(&pr.head)) => return Some(Some((pr.number, true))),
             Some(pr) if pr.state == "CLOSED" => closed = Some((pr.number, false)),
             Some(_) => return None,
             None if number != 0 => return None,
             None => {}
         }
     }
+    if !own { return Some(closed); }
     if let Some(base) = crate::git::default_branch(dir) {
         let base = if remote { format!("origin/{base}") } else { base };
         if !git(&["rev-list", "-1", &format!("{base}..HEAD")])?.trim().is_empty() { return None; }

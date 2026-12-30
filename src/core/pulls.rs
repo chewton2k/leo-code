@@ -116,10 +116,11 @@ fn ready(pr: &Pr) -> bool {
 pub fn start(core: &Arc<Core>) {
     let scan = Arc::downgrade(core);
     std::thread::spawn(move || {
+        let mut checked = HashMap::new();
         loop {
             std::thread::sleep(Duration::from_secs(60));
             let Some(core) = scan.upgrade() else { return };
-            core.settle_finished(None);
+            core.settle_scan(&mut checked);
         }
     });
     let weak = Arc::downgrade(core);
