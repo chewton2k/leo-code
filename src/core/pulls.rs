@@ -808,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_when_ready_is_off_until_a_fix_is_committed_and_returns_only_if_nothing_changed() {
+    fn merge_when_ready_is_off_until_a_fix_is_committed_and_returns_when_nothing_changed() {
         let begin = |rig: &Rig| {
             rig.core.edit(&rig.id, |t| (t.harness.pull.fixing, t.harness.pull.merge) = (None, true));
             rig.core.begin_fix(&rig.id, &rig.pr, "fix it".into(), false, false).unwrap();
