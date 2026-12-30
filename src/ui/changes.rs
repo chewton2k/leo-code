@@ -2434,12 +2434,21 @@ impl App {
             (st.settings.prefs(current.provider).enabled, self.git_job.is_none() && !current.busy())
         };
         Frame::new().inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut expanded, false, "Files");
-                let checkpoints = ui.selectable_value(&mut expanded, true, "Checkpoints");
-                self.hot.insert("checkpoints", checkpoints.rect);
+            let width = ui.available_rect_before_wrap().x_range();
+            let mut tabs = [egui::Rect::NOTHING; 2];
+            let nav = ui.horizontal_wrapped(|ui| {
+                for (active, label) in [(false, "Files"), (true, "Checkpoints")] {
+                    let color = if expanded == active { p().text } else { p().muted };
+                    let tab = ui.add(egui::Button::new(RichText::new(label).color(color)).frame_when_inactive(false));
+                    if tab.clicked() {
+                        expanded = active;
+                    }
+                    tab.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, expanded == active, label));
+                    tabs[usize::from(active)] = tab.rect;
+                }
+                self.hot.insert("checkpoints", tabs[1]);
                 ui.data_mut(|d| d.insert_temp(open, expanded));
-                let review = ui.add_enabled(available && enabled, egui::Button::new(("Review", ico(icon::CARET_DOWN).color(p().faint))).frame(false))
+                let review = ui.add_enabled(available && enabled, egui::Button::new((RichText::new("Review").color(p().muted), ico(icon::CARET_DOWN).color(p().faint))).frame_when_inactive(false))
                     .on_disabled_hover_text(if enabled { "Wait for the current operation to finish" } else { "Enable this provider in Settings" });
                 egui::Popup::menu(&review).show(|ui| {
                     let last = crate::core::last_request(&t.items).is_some_and(|i| i.snapshot.is_some());
@@ -2453,6 +2462,9 @@ impl App {
                     }
                 });
             });
+            ui.painter().hline(width, nav.response.rect.bottom(), Stroke::new(1.0, p().line));
+            let selected = tabs[usize::from(expanded)];
+            ui.painter().hline(selected.x_range(), selected.bottom(), Stroke::new(2.0, p().accent));
             if !expanded {
                 return;
             }

@@ -118,6 +118,7 @@ fn group_style(group: agents::AgentGroup) -> (&'static str, Color32) {
         agents::AgentGroup::Finished => (icon::CHECK_CIRCLE, p().good),
         agents::AgentGroup::Cancelled => (icon::STOP, p().warn),
         agents::AgentGroup::Idle => (icon::CIRCLE, p().faint),
+        agents::AgentGroup::Captains => (icon::ANCHOR, p().faint),
     }
 }
 
@@ -619,78 +620,37 @@ impl App {
                 let (divider, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
                 ui.painter().hline(divider.x_range(), divider.center().y, Stroke::new(1.0, p().line));
                 if let Some(asked) = asked {
+                    ui.add_space(16.0);
+                    ui.label(RichText::new("You asked").font(medium(12.5)).color(p().faint));
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(RichText::new(asked).font(writing(14.0)).color(p().text)).wrap().selectable(true));
                     ui.add_space(20.0);
-                    Frame::new()
-                        .fill(p().prompt)
-                        .stroke(Stroke::new(1.0, p().line))
-                        .corner_radius(14)
-                        .inner_margin(Margin::symmetric(18, 16))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.spacing_mut().item_spacing.y = 10.0;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let (slot, _) = ui.allocate_exact_size(egui::Vec2::splat(24.0), Sense::hover());
-                                ui.painter().circle(slot.center(), 12.0, p().raised, Stroke::new(1.0, p().line));
-                                ui.painter().text(slot.center(), egui::Align2::CENTER_CENTER, icon::USER, icon_font(12.5), p().muted);
-                                ui.label(RichText::new("You asked").font(medium(12.5)).color(p().muted));
-                            });
-                            ui.add(egui::Label::new(RichText::new(asked).font(writing(14.0)).color(p().text)).wrap().selectable(true));
-                        });
+                    let (divider, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().hline(divider.x_range(), divider.center().y, Stroke::new(1.0, p().line));
                 }
                 ui.add_space(16.0);
-                Frame::new()
-                    .fill(p().raised)
-                    .stroke(Stroke::new(1.0, p().line))
-                    .shadow(lift())
-                    .corner_radius(14)
-                    .inner_margin(Margin::symmetric(18, 16))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 12.0;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let (slot, _) = ui.allocate_exact_size(egui::Vec2::splat(24.0), Sense::hover());
-                            ui.painter().rect_filled(slot, 7, p().tint);
-                            ui.painter().rect_stroke(slot, 7, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
-                            if sprites::has(&past.face.0) {
-                                let art_rect = slot.shrink(4.0);
-                                let mut art_ui = ui.new_child(egui::UiBuilder::new().max_rect(art_rect));
-                                if past.archived {
-                                    art_ui.multiply_opacity(0.65);
-                                }
-                                sprites::paint(&art_ui, art_rect, &past.face.0, sprites::Pose::Still);
-                            } else {
-                                provider_logo(past.provider, 13.0).paint_at(ui, slot.shrink(5.5));
-                            }
-                            ui.label(RichText::new("Last reply").font(medium(12.5)).color(p().muted));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                let attribution = if past.face.1.is_empty() {
-                                    past.provider.short_label().to_string()
-                                } else {
-                                    format!("{} · {}", past.face.1, past.provider.short_label())
-                                };
-                                ui.label(RichText::new(attribution).size(11.5).color(p().faint));
-                                let (logo_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(12.0), Sense::hover());
-                                provider_logo(past.provider, 12.0).paint_at(ui, logo_rect);
-                            });
-                        });
-                        match reply.filter(|r| !r.trim().is_empty()) {
-                            Some(reply) => {
-                                ui.scope(|ui| {
-                                    super::thread::markdown(ui, &mut self.md, &format!("history-{}", past.id), &reply, p().text, false);
-                                });
-                            }
-                            None => {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.label(ico(icon::CHAT_CIRCLE_TEXT).size(14.5).color(p().faint));
-                                    ui.label(RichText::new("No reply was saved for this thread").color(p().muted));
-                                });
-                            }
-                        }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Last reply").font(medium(12.5)).color(p().faint));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let attribution = if past.face.1.is_empty() {
+                            past.provider.short_label().to_string()
+                        } else {
+                            format!("{} · {}", past.face.1, past.provider.short_label())
+                        };
+                        ui.add(egui::Label::new(RichText::new(attribution).size(12.0).color(p().faint)).truncate());
                     });
+                });
+                ui.add_space(8.0);
+                match reply.filter(|r| !r.trim().is_empty()) {
+                    Some(reply) => {
+                        ui.scope(|ui| {
+                            super::thread::markdown(ui, &mut self.md, &format!("history-{}", past.id), &reply, p().text, false);
+                        });
+                    }
+                    None => {
+                        ui.label(RichText::new("No reply was saved for this thread").color(p().muted));
+                    }
+                }
                 ui.add_space(24.0);
             });
         });

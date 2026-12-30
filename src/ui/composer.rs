@@ -2134,7 +2134,7 @@ pub(super) fn shown_failure<'a>(ui: &Ui, t: &'a Thread) -> Option<&'a Item> {
     if t.status != Status::Failed || ui.data(|d| d.get_temp::<u64>(dismissed_failure(t))) == Some(t.turn) {
         return None;
     }
-    t.items.iter().rev().find(|item| item.kind == Kind::Notice)
+    t.items.iter().rev().find(|item| item.kind == Kind::Notice && !super::thread::model_switch_notice(&item.text))
 }
 
 #[cfg(test)]

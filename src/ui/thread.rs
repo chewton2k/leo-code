@@ -659,11 +659,19 @@ impl App {
             ui.add_space(12.0);
             if let Some(c) = &captain {
                 ui.label(RichText::new(format!("What should {} do?", c.name)).font(medium(22.0)).color(p().text));
+                let role = [&c.role, &c.job].into_iter().filter(|s| !s.trim().is_empty()).map(String::as_str).collect::<Vec<_>>().join(" · ");
+                if !role.is_empty() {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(role.lines().collect::<Vec<_>>().join(" ")).size(13.0).color(p().muted)).truncate())
+                        .on_hover_text(role);
+                }
                 if !project_name.is_empty() {
                     ui.add_space(4.0);
                     ui.add(egui::Label::new(RichText::new(&project_name).color(p().muted)).truncate())
                         .on_hover_text(&shown);
                 }
+                ui.add_space(24.0);
+                self.captain_starters(ui);
                 return;
             }
             if is_new_thread && !project_name.is_empty() {
@@ -690,57 +698,80 @@ impl App {
             if !is_new_thread {
                 return;
             }
-            let width = ui.available_width().min(600.0);
+            let width = ui.available_width().min(480.0);
             ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = 0.0;
                 if !attention.is_empty() {
                     ui.add_space(22.0);
                     ui.label(RichText::new("Pick up where you left off").font(medium(11.5)).color(p().faint));
                     ui.add_space(8.0);
-                    let columns = if width >= 460.0 { 2 } else { 1 };
-                    let gap = 8.0;
-                    let card_w = ((width - gap * (columns - 1) as f32) / columns as f32).max(160.0);
-                    for row in attention.chunks(columns) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for item in row {
-                                if attention_card(ui, card_w, item).clicked() {
-                                    action = Some(StartAction::Thread(item.project.clone(), item.id.clone()));
-                                }
-                            }
-                        });
-                        ui.add_space(gap);
+                    for item in &attention {
+                        let (glyph, color) = if item.waiting { (icon::WARNING, p().warn) } else { (icon::X_CIRCLE, p().bad) };
+                        let label = format!("{}: {}", item.title, item.subtitle);
+                        if start_row(ui, glyph, color, &item.title, &item.subtitle, &label).clicked() {
+                            action = Some(StartAction::Thread(item.project.clone(), item.id.clone()));
+                        }
                     }
                 }
-                ui.add_space(if attention.is_empty() { 22.0 } else { 10.0 });
-                ui.label(RichText::new("Or start from").font(medium(11.5)).color(p().faint));
+                ui.add_space(22.0);
+                ui.label(RichText::new("Start from").font(medium(11.5)).color(p().faint));
                 ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-                    if let Some(id) = &project_id && !full_path.is_empty() {
-                        let resp = icon_pill_button(ui, icon::GITHUB_LOGO, "An issue or PR", "Start from a GitHub issue or pull request");
-                        self.hot.insert("start-issues", resp.rect);
-                        if resp.clicked() {
-                            action = Some(StartAction::Issues(id.clone(), full_path.clone()));
-                        }
-                    }
-                    if let Some(count) = uncommitted {
-                        let label = format!("Review {count} uncommitted file{}", if count == 1 { "" } else { "s" });
-                        let resp = icon_pill_button(ui, icon::GIT_DIFF, &label, &label);
-                        self.hot.insert("start-review", resp.rect);
-                        if resp.clicked() {
-                            action = Some(StartAction::Changes);
-                        }
-                    }
-                    let resp = icon_pill_button(ui, icon::CLOCK, "A scheduled task", "Open scheduled tasks");
-                    self.hot.insert("start-schedules", resp.rect);
+                if let Some(id) = &project_id && !full_path.is_empty() {
+                    let resp = start_row(ui, icon::GITHUB_LOGO, p().muted, "An issue or pull request", "", "Start from a GitHub issue or pull request");
+                    self.hot.insert("start-issues", resp.rect);
                     if resp.clicked() {
-                        action = Some(StartAction::Schedules);
+                        action = Some(StartAction::Issues(id.clone(), full_path.clone()));
                     }
-                });
+                }
+                if let Some(count) = uncommitted {
+                    let label = format!("Review {count} uncommitted file{}", if count == 1 { "" } else { "s" });
+                    let resp = start_row(ui, icon::GIT_DIFF, p().muted, &label, "", &label);
+                    self.hot.insert("start-review", resp.rect);
+                    if resp.clicked() {
+                        action = Some(StartAction::Changes);
+                    }
+                }
+                let resp = start_row(ui, icon::CLOCK, p().muted, "A scheduled task", "", "Open scheduled tasks");
+                self.hot.insert("start-schedules", resp.rect);
+                if resp.clicked() {
+                    action = Some(StartAction::Schedules);
+                }
             });
         });
         action
+    }
+
+    fn captain_starters(&mut self, ui: &mut Ui) {
+        let width = ui.available_width().min(600.0);
+        let columns = if width >= 400.0 { 3 } else { 1 };
+        let gap = 12.0;
+        let tile_width = (width - gap * (columns - 1) as f32) / columns as f32;
+        ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = gap;
+            for tiles in CAPTAIN_STARTERS.chunks(columns) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for &(glyph, title, subtitle, prompt) in tiles {
+                        let (rect, response) = ui.allocate_exact_size(egui::vec2(tile_width, 110.0), Sense::click());
+                        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+                        ui.painter().rect_filled(rect, 12, row_fill(ui, &response, false));
+                        let stroke = if response.has_focus() { Stroke::new(2.0, p().text) } else { Stroke::new(1.0, p().line) };
+                        ui.painter().rect_stroke(rect, 12, stroke, egui::StrokeKind::Inside);
+                        let mut tile = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(12.0)).layout(Layout::top_down(Align::Min)));
+                        tile.style_mut().interaction.selectable_labels = false;
+                        tile.label(ico(glyph).size(17.0).color(p().muted));
+                        tile.add_space(4.0);
+                        tile.add(egui::Label::new(RichText::new(title).font(medium(14.0)).color(p().text)).wrap());
+                        tile.add(egui::Label::new(RichText::new(subtitle).size(12.0).color(p().faint)).wrap());
+                        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            self.recall(prompt);
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                });
+            }
+        });
     }
 
     /// Drawn at the window's top right by whichever bar is there, so they never move when toggled.
@@ -1405,6 +1436,7 @@ impl App {
         let mut msg_rects: Vec<egui::Rect> = Vec::new();
         // Hidden thinking is dropped first so it neither leaves a gap nor splits a run of tool calls.
         let docked = (!self.in_side_chat).then(|| composer::pending_approval(t).map(|i| i.id.as_str())).flatten();
+        let failure = (!self.in_side_chat).then(|| composer::shown_failure(ui, t).map(|i| i.id.as_str())).flatten();
         let shown: Vec<&Item> = t.items.iter().filter(|i| {
             (self.details || i.kind != Kind::Thinking) && docked != Some(i.id.as_str())
         }).collect();
@@ -1711,7 +1743,11 @@ impl App {
                         });
                     }
                 }
-                Kind::Notice if !self.in_side_chat && t.items.last().is_some_and(|last| last.id == item.id) && super::composer::shown_failure(ui, t).is_some() => {}
+                Kind::Notice if model_switch_notice(&item.text) => {
+                    let ink = arrive(ui, item, p().faint, old);
+                    switch_divider(ui, &item.text, ink);
+                }
+                Kind::Notice if failure == Some(item.id.as_str()) => {}
                 Kind::Notice => {
                     let ink = arrive(ui, item, p().muted, old);
                     ui.horizontal_top(|ui| {
@@ -2244,13 +2280,16 @@ impl App {
     }
 
     fn overload_notice(&mut self, ui: &mut Ui, t: &Thread, item: &Item, old: bool) {
-        let ink = arrive(ui, item, p().muted, old);
-        let swapped = item.detail == crate::core::BACKUP_NOTE;
-        ui.horizontal_top(|ui| {
-            let (glyph, color) = if swapped { (icon::ARROWS_CLOCKWISE, p().muted) } else { (icon::CLOCK, p().warn) };
-            ui.label(ico(glyph).color(color));
-            ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
-        });
+        if item.detail == crate::core::BACKUP_NOTE {
+            let ink = arrive(ui, item, p().faint, old);
+            switch_divider(ui, &item.text, ink);
+        } else {
+            let ink = arrive(ui, item, p().muted, old);
+            ui.horizontal_top(|ui| {
+                ui.label(ico(icon::CLOCK).color(p().warn));
+                ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
+            });
+        }
         let last = t.items.iter().rev().find(|i| i.detail == item.detail).is_some_and(|i| i.id == item.id);
         if last && t.overload.waiting == Some(OverloadWait::Both) {
             ui.horizontal(|ui| {
@@ -2535,8 +2574,7 @@ impl App {
             return false;
         }
         let waiting = answer.is_none();
-        let frame = card(if waiting { p().raised } else { p().tint });
-        let frame = if waiting { frame.stroke(Stroke::new(1.0, p().agent)).shadow(lift()) } else { frame };
+        let frame = if waiting { card(p().page).stroke(Stroke::new(1.0, p().line)) } else { card(p().tint) };
         let max_height = (ui.available_height() * 0.28).clamp(52.0, 166.0);
         let mut whole = true;
         frame.show(ui, |ui| {
@@ -2544,8 +2582,12 @@ impl App {
             ui.spacing_mut().item_spacing.y = 8.0;
             let (reason, command) = split_reason(&item.detail);
             ui.horizontal_wrapped(|ui| {
-                ui.label(ico(if waiting { icon::WARNING } else { icon::SHIELD_CHECK }).color(if waiting { p().agent } else { p().muted }));
-                let title = if waiting && !item.text.ends_with('?') { format!("{}?", item.text) } else { item.text.clone() };
+                ui.label(ico(if waiting { icon::WARNING } else { icon::SHIELD_CHECK }).color(if waiting { p().warn } else { p().muted }));
+                let title = match (waiting, item.text.as_str()) {
+                    (true, "Run a command" | "Run a command?") => "Run this command?".into(),
+                    (true, text) if !text.ends_with('?') => format!("{text}?"),
+                    _ => item.text.clone(),
+                };
                 ui.add(egui::Label::new(RichText::new(title).font(medium(14.0)).color(p().text)).wrap());
             });
             let body = |ui: &mut Ui| {
@@ -2596,7 +2638,7 @@ impl App {
                             if allow.clicked() {
                                 self.core.answer(&t.id, &item.id, true);
                             }
-                            if ui.button(if keys { "Deny   esc" } else { "Deny" }).clicked() {
+                            if ui.add(egui::Button::new(if keys { "Deny   esc" } else { "Deny" }).frame_when_inactive(false)).clicked() {
                                 self.core.answer(&t.id, &item.id, false);
                             }
                         });
@@ -3488,27 +3530,57 @@ fn tool_path(text: &str) -> Option<String> {
     (matches!(tool, "Read" | "NotebookRead" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit") && path.contains('/')).then(|| path.to_string())
 }
 
-fn attention_card(ui: &mut Ui, width: f32, item: &AttentionThread) -> egui::Response {
-    let id = ui.make_persistent_id(("attention-card", &item.id));
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 54.0), Sense::click());
-    let accessible = format!("{}: {}", item.title, item.subtitle);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &accessible));
-    let bg = if resp.is_pointer_button_down_on() || resp.hovered() { p().tint } else { p().raised };
-    let stroke = if resp.has_focus() { Stroke::new(2.0, p().text) } else { Stroke::new(1.0, p().line) };
-    ui.painter().rect_filled(rect, 12, bg);
-    ui.painter().rect_stroke(rect, 12, stroke, egui::StrokeKind::Inside);
-    let inner = rect.shrink2(egui::vec2(12.0, 8.0));
-    let (glyph, color) = if item.waiting { (icon::WARNING, p().agent) } else { (icon::X_CIRCLE, p().bad) };
-    let mut row_ui = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(inner).layout(Layout::left_to_right(Align::Center)));
-    row_ui.spacing_mut().item_spacing.x = 10.0;
-    row_ui.label(ico(glyph).color(color));
-    row_ui.with_layout(Layout::top_down(Align::Min), |ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
-        ui.add(egui::Label::new(RichText::new(&item.title).color(p().text)).truncate().selectable(false));
-        ui.add(egui::Label::new(RichText::new(&item.subtitle).size(12.0).color(p().faint)).truncate().selectable(false));
-    });
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+pub(super) fn model_switch_notice(text: &str) -> bool {
+    matches!(text.strip_prefix("Continuing with "), Some("Claude" | "Codex" | "Antigravity"))
+        || text.strip_prefix("Next turn uses ").is_some_and(|settings| settings.contains(" · "))
+        || text.split_once(" hit its usage limit, so this task moved to ").is_some_and(|(from, to)| {
+            Provider::ALL.iter().any(|p| p.short_label() == from)
+                && Provider::ALL.iter().any(|p| p.short_label() == to)
+        })
 }
+
+fn switch_divider(ui: &mut Ui, text: &str, ink: Color32) {
+    let available = ui.available_rect_before_wrap();
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = (available.width() - 44.0).max(1.0);
+    job.halign = Align::Center;
+    job.append(icon::SHUFFLE, 0.0, egui::TextFormat::simple(icon_font(13.0), ink));
+    job.append(text, 6.0, egui::TextFormat::simple(medium(12.0), ink));
+    let galley = ui.painter().layout_job(job);
+    let response = ui.vertical_centered(|ui| ui.add(egui::Label::new(galley))).inner;
+    let line_y = response.rect.center().y;
+    for range in [available.left()..=(response.rect.left() - 8.0), (response.rect.right() + 8.0)..=available.right()] {
+        if !range.is_empty() {
+            ui.painter().hline(range, line_y, Stroke::new(1.0, p().line));
+        }
+    }
+}
+
+fn start_row(ui: &mut Ui, glyph: &str, color: Color32, title: &str, subtitle: &str, hint: &str) -> egui::Response {
+    let response = row_of(ui, 44.0, hint, false, 0.0, |ui| {
+        ui.label(ico(glyph).color(color));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(ico(icon::ARROW_RIGHT).size(14.0).color(p().faint));
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let mut text = egui::text::LayoutJob::default();
+                let font = if subtitle.is_empty() { egui::TextStyle::Body.resolve(ui.style()) } else { medium(14.0) };
+                text.append(title, 0.0, egui::TextFormat::simple(font, p().text));
+                if !subtitle.is_empty() {
+                    text.append(subtitle, 7.0, egui::TextFormat::simple(medium(12.0), p().faint));
+                }
+                ui.add(egui::Label::new(text).truncate().selectable(false));
+            });
+        });
+    });
+    ui.painter().hline(response.rect.x_range(), response.rect.top(), Stroke::new(1.0, p().line));
+    response.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+const CAPTAIN_STARTERS: [(&str, &str, &str, &str); 3] = [
+    (icon::LIST_CHECKS, "Catch me up", "What changed across projects", "Catch me up on what changed across my projects."),
+    (icon::WARNING, "What needs me", "Approvals and failed runs", "Show me which approvals and failed runs need my attention."),
+    (icon::USERS_THREE, "Split up a task", "Plan it and send workers", "Help me plan this task and split it among workers:"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FirstRunEffect {
@@ -3938,6 +4010,78 @@ pub(super) fn hard_breaks(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_switches_are_distinguished_from_other_notices() {
+        for notice in [
+            "Continuing with Claude",
+            "Continuing with Codex",
+            "Continuing with Antigravity",
+            "Next turn uses sonnet · default effort",
+            "Claude hit its usage limit, so this task moved to AGY",
+        ] {
+            assert!(model_switch_notice(notice), "{notice}");
+        }
+        for notice in ["Continuing with more context", "Codex hit its usage limit", "Stopped"] {
+            assert!(!model_switch_notice(notice), "{notice}");
+        }
+        let mut thread: Thread = serde_json::from_value(serde_json::json!({
+            "id": "failed", "project": "project", "title": "Failed task", "provider": "claude", "model": "sonnet", "status": "Failed",
+        })).unwrap();
+        thread.items = vec![
+            Item::new(Kind::Notice, "Provider disconnected"),
+            Item::new(Kind::Notice, "Next turn uses sonnet · default effort"),
+        ];
+        let _ = egui::Context::default().run_ui(Default::default(), |ui| {
+            assert_eq!(composer::shown_failure(ui, &thread).map(|i| i.text.as_str()), Some("Provider disconnected"));
+        });
+    }
+
+    #[test]
+    fn empty_captain_starter_prefills_the_draft_without_sending() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let captain = Captain { name: "Leo".into(), role: "Chief".into(), job: "Keep projects moving.".into(), sprite: "leo".into(), ..Default::default() };
+        let id = app.core.new_captain("", Provider::Claude, "default", None, captain);
+        {
+            let state = app.core.lock();
+            let thread = state.thread(&id).unwrap();
+            crate::skills::seed(&thread_dir(&state, thread), thread.provider, &[]);
+        }
+        app.open_thread(String::new(), id.clone());
+        app.draft = "Focus on recent changes.".into();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let frame = |app: &mut App, events| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.main(ui, false));
+            })
+        };
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        let locate = |label| output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing {label}"));
+        locate("Chief · Keep projects moving.");
+        let pos = locate("Catch me up");
+        assert!(pos.x < locate("What needs me").x);
+        assert!(locate("What needs me").x < locate("Split up a task").x);
+        frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(&mut app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+        assert_eq!(app.draft, "Catch me up on what changed across my projects.\n\nFocus on recent changes.");
+        frame(&mut app, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(composer::draft_id().with(&id))));
+        let state = app.core.lock();
+        let thread = state.thread(&id).unwrap();
+        assert_eq!(thread.status, Status::Idle);
+        assert!(thread.items.is_empty());
+    }
 
     #[test]
     fn github_pull_links_get_the_logo_and_code_is_left_alone() {
@@ -4963,7 +5107,8 @@ mod tests {
         let mut app = App::new(Core::new(store, || {}), lock, Default::default());
         let project = app.core.open_project(&dir.0.to_string_lossy());
         let id = app.core.new_thread(&project, Provider::Claude, "default", None);
-        let req = Item::new(Kind::Approval { request: "r1".into(), answer: None }, "Run a command");
+        let mut req = Item::new(Kind::Approval { request: "r1".into(), answer: None }, "Run a command");
+        req.detail = "git status".into();
         let req_id = req.id.clone();
         app.core.edit(&id, |t| {
             t.status = Status::WaitingApproval;
@@ -4980,11 +5125,15 @@ mod tests {
         };
         let out = run(&mut app);
         let titles: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text().starts_with("Run a command") => Some(t.galley.text().to_owned()),
+            egui::Shape::Text(t) if t.galley.text() == "Run this command?" => Some(t.galley.text().to_owned()),
             _ => None,
         }).collect();
-        assert_eq!(titles.len(), 1);
-        assert_eq!(titles[0], "Run a command?");
+        assert_eq!(titles, ["Run this command?"]);
+        let command = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "git status" => Some(t.galley.rect.translate(t.pos.to_vec2())),
+            _ => None,
+        }).expect("command is drawn in the approval");
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == p().code_bg && r.rect.contains_rect(command))));
         assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("Waiting for your approval"))));
 
         app.core.edit(&id, |t| {

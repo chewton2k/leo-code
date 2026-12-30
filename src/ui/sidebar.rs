@@ -283,6 +283,11 @@ fn menu_heading(ui: &mut Ui, text: &str) {
     Frame::new().inner_margin(Margin { left: 10, right: 10, top: 4, bottom: 0 }).show(ui, |ui| ui.label(tag(text)));
 }
 
+fn sidebar_divider(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), Sense::hover());
+    ui.painter().hline(rect.shrink2(egui::vec2(8.0, 0.0)).x_range(), rect.center().y, Stroke::new(1.0, p().line));
+}
+
 fn menu_check(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
     let response = ui.add(egui::Button::new(label).right_text(ico(if on { icon::CHECK } else { "" }).color(p().text)));
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, label));
@@ -483,7 +488,10 @@ impl App {
     fn sidebar_menu(&mut self, ui: &mut Ui) {
         if row(ui, "New thread", false, 0.0, |ui| {
             ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::PLUS).color(p().faint)));
-            ui.label(RichText::new("New thread").color(p().muted));
+            ui.label(RichText::new("New thread").font(medium(14.0)).color(p().text));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                keycap(ui, &self.keys.label(keys::Action::NewThread));
+            });
         })
         .clicked()
         {
@@ -519,7 +527,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if live_agents > 0 {
                     let badge = if waiting_agents > 0 { format!("{waiting_agents}!") } else { live_agents.to_string() };
-                    ui.label(RichText::new(badge).font(medium(11.5)).color(p().agent));
+                    ui.label(RichText::new(badge).font(medium(11.5)).color(if waiting_agents > 0 { p().warn } else { p().agent }));
                 }
             });
         });
@@ -544,7 +552,7 @@ impl App {
         let whole = ui.clip_rect();
         ui.add_space(4.0);
         self.sidebar_menu(ui);
-        ui.add_space(4.0);
+        sidebar_divider(ui);
         let filter_id = egui::Id::new(FILTER);
         let rename_id = egui::Id::new(RENAME);
         let delete_id = egui::Id::new(DELETE);
@@ -627,6 +635,9 @@ impl App {
             if show_local {
                 if !filtering {
                     self.captain_rows(ui, &captains, threads);
+                    if !shown_projects.is_empty() {
+                        sidebar_divider(ui);
+                    }
                 }
                 for proj in shown_projects {
                     if !filtering || proj.name.to_lowercase().contains(&query)
@@ -925,11 +936,9 @@ impl App {
         let rename_id = egui::Id::new(RENAME);
         let edit_id = rename_id.with(&t.id);
         let mut draft = ui.data(|data| data.get_temp::<(String, String)>(rename_id)).filter(|(id, _)| id == &t.id).map(|(_, title)| title);
-        // "Needs you" gets a line of its own, so asking never costs the title its room.
-        let asks = t.status == Status::WaitingApproval && !t.archived && draft.is_none();
         let settled = t.settled && ui.data(|d| d.get_temp::<String>(egui::Id::new(FILTER))).is_none_or(|q| q.is_empty());
         let running = self.row_fields.0 && matches!(t.status, Status::Running | Status::Stopping) && !t.archived && draft.is_none();
-        let height = if settled { SETTLED_HEIGHT } else if running { 52.0 } else if asks { 46.0 } else { self.thread_row_height() };
+        let height = if settled { SETTLED_HEIGHT } else if running { 52.0 } else { self.thread_row_height() };
         let slot = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), height));
         if settled {
             let key = egui::Id::new(SETTLED).with("reveal");
@@ -968,10 +977,12 @@ impl App {
         let (working, waiting) = list.agents(&t.id);
         let word = match t.status {
             _ if t.archived => None,
+            Status::WaitingApproval => Some(("Needs you", p().warn)),
             Status::Running | Status::Stopping if !running => Some(("Working", p().muted)),
-            Status::Failed => Some(("Failed", p().muted)),
+            Status::Failed => Some(("Failed", p().bad)),
             _ => None,
         };
+        let shown_word = word.filter(|_| t.status == Status::WaitingApproval || show_status);
         let color = if t.archived || t.settled {
             p().faint
         } else if selected || unread {
@@ -979,8 +990,6 @@ impl App {
         } else {
             p().muted
         };
-        // The word is for wide rows only; narrower rows keep the dot and a tooltip.
-        let wide = ui.available_width() >= 240.0;
         let opacity = ui.opacity();
         if let Some((_, at)) = self.pinned_at.as_ref().filter(|(id, _)| id == &t.id) {
             ui.multiply_opacity(0.25 + 0.75 * reveal(ui.ctx(), *at, BASE));
@@ -1000,16 +1009,12 @@ impl App {
                 }
             } else {
                 let mark = if t.busy() {
-                    blot(ui, 10.0, if t.archived { p().faint } else { p().agent })
+                    blot(ui, 10.0, if t.archived { p().faint } else if t.status == Status::WaitingApproval { p().warn } else { p().agent })
                 } else {
                     dot(ui, if t.archived { p().faint } else { status_color(t) })
                 };
-                if let Some((word, color)) = word {
-                    if show_status && wide {
-                        ui.label(RichText::new(word).size(12.0).color(color));
-                    } else {
-                        mark.on_hover_text(word);
-                    }
+                if let Some((word, _)) = word {
+                    mark.on_hover_text(word);
                 }
             }
             ui.scope(|ui| {
@@ -1022,6 +1027,8 @@ impl App {
                 if draft.is_none() {
                     let age_text = if let Some((n, _)) = pull {
                         format!("PR #{n}")
+                    } else if let Some((word, _)) = shown_word {
+                        word.to_string()
                     } else if running {
                         String::new()
                     } else if t.archived {
@@ -1029,9 +1036,10 @@ impl App {
                     } else {
                         compact_age(crate::core::unix_now(), t.last_active)
                     };
-                    let slot_w = if pull.is_some() {
-                        ui.painter().layout_no_wrap(age_text.clone(), medium(12.0), p().good).size().x.max(28.0)
-                    } else if t.archived || t.settled { 52.0 } else { 28.0 };
+                    let min_slot = if t.archived || t.settled { 52.0 } else { 28.0 };
+                    let slot_w = if pull.is_some() || shown_word.is_some() {
+                        ui.painter().layout_no_wrap(age_text.clone(), medium(12.0), p().text).size().x.max(min_slot)
+                    } else { min_slot };
                     let can_fold = t.can_fold() && working + waiting == 0;
                     let slot_id = ui.id().with(("thread-end", &t.id));
                     row_end_slot(
@@ -1043,6 +1051,9 @@ impl App {
                         |ui| {
                             if let Some((_, merged)) = pull {
                                 ui.label(RichText::new(&age_text).font(medium(12.0)).color(if merged { p().merged } else { p().good }));
+                            } else if let Some((word, color)) = shown_word {
+                                ui.label(RichText::new(word).font(medium(12.0)).color(color))
+                                    .on_hover_text(compact_age(crate::core::unix_now(), t.last_active));
                             } else if settled {
                                 if dim { ui.multiply_opacity(0.49); }
                                 ui.label(RichText::new(&age_text).size(12.0).color(p().muted));
@@ -1120,14 +1131,6 @@ impl App {
                                         ui.add(egui::Label::new(RichText::new(branch).size(12.0).color(p().muted)).truncate()).on_hover_text(branch);
                                     }
                                 });
-                            });
-                        } else if asks {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                let lines = ui.text_style_height(&egui::TextStyle::Body) + ui.text_style_height(&egui::TextStyle::Small);
-                                ui.add_space((height - lines) / 2.0);
-                                title_rect = Some(ui.add(title).rect);
-                                ui.label(RichText::new("Needs you").size(12.0).color(p().agent));
                             });
                         } else {
                             title_rect = Some(ui.add(title).rect);
@@ -1444,7 +1447,7 @@ mod tests {
     }
 
     #[test]
-    fn working_rows_and_pull_states() {
+    fn sidebar_shows_working_rows_status_words_pull_states_and_the_configured_shortcut() {
         assert_eq!(working_time(Duration::from_millis(59500)), ("59s".into(), Duration::from_millis(500)));
         assert_eq!(working_time(Duration::from_secs(245)), ("4m".into(), Duration::from_secs(55)));
         let dir = crate::core::tests::TestDir::new();
@@ -1452,6 +1455,7 @@ mod tests {
         let lock = store.lock().unwrap();
         let core = crate::core::Core::new(store, || {});
         let mut app = App::new(core.clone(), lock, Default::default());
+        app.keys = Keys::new(&[("NewThread".into(), "cmd+shift+N".into())].into());
         let project = core.open_project(&dir.0.to_string_lossy());
         let id = core.new_thread(&project, Provider::Claude, "default", None);
         core.edit(&id, |t| {
@@ -1471,6 +1475,7 @@ mod tests {
             }).collect::<Vec<_>>()
         };
         assert!(labels().iter().any(|s| s == "PR #84"));
+        assert!(labels().iter().any(|s| s == "⇧⌘N"));
         core.edit(&id, |t| {
             t.harness.pull.number = 0;
             assert_eq!(row_pull(t, Some((84, Some(false)))), Some((84, false)));
@@ -1486,7 +1491,13 @@ mod tests {
             assert_eq!(shown.iter().filter(|s| s.ends_with("checkout")).count(), 1, "{shown:?}");
             assert!(!shown.iter().any(|s| s == "PR #84"));
         }
+        for (status, word) in [(Status::WaitingApproval, "Needs you"), (Status::Failed, "Failed")] {
+            core.edit(&id, |t| t.status = status);
+            assert!(labels().iter().any(|s| s == word));
+        }
         core.update(|st| st.settings.row_status = false);
+        assert!(!labels().iter().any(|s| s == "Failed"));
+        core.edit(&id, |t| t.status = Status::Running);
         assert!(!labels().iter().any(|s| s.starts_with("Working") || s.ends_with("checkout")));
     }
 
