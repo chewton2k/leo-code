@@ -1,0 +1,40 @@
+[package]
+name = "egui_commonmark"
+version = "0.24.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/lampsitter/egui_commonmark"
+publish = false
+
+[features]
+better_syntax_highlighting = ["egui_commonmark_backend/better_syntax_highlighting"]
+default = [
+    "load-images",
+    "pulldown_cmark",
+]
+dump-macro = ["egui_commonmark_macros/dump-macro"]
+embedded_image = ["egui_commonmark_backend/embedded_image"]
+fetch = ["egui_extras/http"]
+load-images = [
+    "egui_extras/image",
+    "egui_extras/file",
+]
+macros = ["dep:egui_commonmark_macros"]
+nightly = [
+    "macros",
+    "egui_commonmark_macros/nightly",
+]
+pulldown_cmark = []
+svg = ["egui_extras/svg"]
+
+[lints.rust]
+dead_code = "allow"
+unused_imports = "allow"
+
+[dependencies]
+document-features = { version = "0.2", optional = true }
+egui = { version = "0.35.0", default-features = false }
+egui_commonmark_backend = { version = "0.24.0", default-features = false }
+egui_commonmark_macros = { version = "0.24.0", optional = true, default-features = false }
+egui_extras = { version = "0.35.0", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false }

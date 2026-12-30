@@ -209,7 +209,7 @@ fn bare_command(command: &str) -> &str {
 }
 
 fn make_alert(t: &Thread, kind: AlertKind) -> AlertEvent {
-    let name = t.captain.as_ref().map_or_else(|| clip(&t.title), |c| clip(&c.name));
+    let name = t.captain.as_ref().map_or_else(|| clip(&t.title), |c| if c.home.is_none() { clip(&c.name) } else { String::new() });
     let title = if name.is_empty() { call_sign(&t.name) } else { name };
     let asked = (kind == AlertKind::Approval)
         .then(|| t.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. })))
@@ -863,6 +863,12 @@ mod tests {
         ask(&core, &id, "Run a command", "cat private".into());
         let walled = observe().remove(0);
         assert_eq!((walled.detail.as_str(), walled.payload()["body"].as_str()), ("", Some("Add CSV export")));
+
+        core.edit(&id, |t| (t.status, t.captain) = (Status::Running, Some(crate::state::Captain { name: "Pinch".into(), home: Some("global".into()), ..Default::default() })));
+        observe();
+        ask(&core, &id, "Run a command", "cat private".into());
+        let job = observe().remove(0);
+        assert_eq!(job.title, crate::state::call_sign(&core.lock().thread(&id).unwrap().name));
 
         assert_eq!(clip(&format!("{} ghp_1234567890abcdef", "x".repeat(120))), "");
         assert_eq!(clip(&"a".repeat(200)).chars().count(), DETAIL_CHARS);

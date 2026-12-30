@@ -238,7 +238,7 @@ impl App {
             let entry = Entry {
                 cmd: Cmd::Thread(t.project.clone(), t.id.clone()),
                 group,
-                icon: EntryIcon::Thread { face: face(t), provider: t.provider, captain: t.captain.is_some() },
+                icon: EntryIcon::Thread { face: face(t), provider: t.provider, captain: State::persona(t).is_some() },
                 status,
                 label: t.title.clone(),
                 detail,

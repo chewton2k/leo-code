@@ -1647,6 +1647,9 @@ impl State {
         }
         out
     }
+    pub fn persona(t: &Thread) -> Option<&Captain> {
+        t.captain.as_ref().filter(|c| c.home.is_none())
+    }
     pub fn is_captain_lead(t: &Thread) -> bool {
         !t.is_worker() && t.captain.as_ref().is_some_and(|c| c.home.is_none())
     }
