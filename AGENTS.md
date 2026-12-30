@@ -89,6 +89,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/toast.rs` | toasts |
 | `src/ui/palette.rs` | ⌘K command palette |
 | `src/theme.rs` | the only place colors, fonts and widget styles are defined |
+| `vendor/egui_commonmark_backend/` | upstream 0.24.0, patched so bold text and headings in Markdown use a bold weight |
 | `tests/fixtures/` | captured provider streams the parsers are tested against |
 
 ## Rules

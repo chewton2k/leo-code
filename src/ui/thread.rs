@@ -4049,7 +4049,8 @@ pub(super) fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache
     let width = ui.available_width();
     ui.visuals_mut().widgets.inactive.fg_stroke.color = if hovered { p().faint } else { Color32::TRANSPARENT };
     // Markdown rows must be text height, or list bullets sit above their line.
-    ui.spacing_mut().interact_size.y = 20.0;
+    let body_font = egui::TextStyle::Body.resolve(ui.style());
+    ui.spacing_mut().interact_size.y = ui.fonts_mut(|f| f.row_height(&body_font)).max(20.0);
     ui.spacing_mut().item_spacing.y = 12.0;
     ui.visuals_mut().widgets.noninteractive.fg_stroke.color = ink;
     ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0, p().line);
