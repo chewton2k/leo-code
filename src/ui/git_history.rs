@@ -17,7 +17,9 @@ const HASH: f32 = 72.0;
 const LISTED: usize = 6;
 
 type Read = (Result<Arc<Graph>, Trouble>, usize);
-type PullsJob = (String, Job<Result<Vec<Pull>, String>>);
+type PullsJob = (String, Job<(Result<Vec<Pull>, String>, Vec<(String, String)>)>);
+/// Author picture links by the name git records.
+type Names = Arc<HashMap<String, String>>;
 /// A view and what it was drawn for: the graph, and whether it is default-branch only, folded and has uncommitted files.
 type Drawn = (Arc<Graph>, (bool, bool, bool), View);
 
@@ -326,6 +328,10 @@ fn chip_strip(ui: &mut Ui, chips: Vec<Chip>, room: f32) {
 }
 
 fn avatar(ui: &mut Ui, commit: &Commit, size: f32) {
+    let url = ui.ctx().data(|d| d.get_temp::<Names>(egui::Id::NULL)).and_then(|names| names.get(&commit.author).cloned());
+    if url.is_some() {
+        return person(ui, &commit.author, url.as_deref(), size);
+    }
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::hover());
     let ink = author_ink(commit);
     ui.painter().circle_filled(rect.center(), size / 2.0, ink.gamma_multiply(0.22));
@@ -441,8 +447,9 @@ impl GitHistory {
                 }
             }
         }
-        if let Some((owner, result)) = self.pulls_job.as_ref().and_then(|(owner, job)| details::take(job).map(|r| (owner.clone(), r))) {
+        if let Some((owner, (result, faces))) = self.pulls_job.as_ref().and_then(|(owner, job)| details::take(job).map(|r| (owner.clone(), r))) {
             self.pulls_job = None;
+            ctx.data_mut(|d| Arc::make_mut(d.get_temp_mut_or_default::<Names>(egui::Id::NULL)).extend(faces));
             let known = self.pulls.get(&owner).map(|(_, pulls)| pulls.clone()).unwrap_or_default();
             let pulls = match result {
                 Ok(pulls) if pulls != *known => Arc::new(pulls),
@@ -479,7 +486,7 @@ impl GitHistory {
         let due = self.pulls.get(&project).is_none_or(|(at, _)| !away && at.elapsed() > PULLS_EVERY);
         if due && self.pulls_job.as_ref().is_none_or(|(owner, _)| *owner != project) && self.graph.as_ref().is_some_and(|g| g.log.refs.remote()) {
             let dir = self.dir.clone().unwrap_or_default();
-            self.pulls_job = Some((project, spawn_job(ctx, move || crate::git::pulls(&dir))));
+            self.pulls_job = Some((project, spawn_job(ctx, move || (crate::git::pulls(&dir), crate::git::faces(&dir).unwrap_or_default()))));
         }
         let wanted = self.open.as_ref().or(self.diff.as_ref()).filter(|hash| !self.details.contains_key(*hash));
         if let Some(hash) = wanted

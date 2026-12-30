@@ -561,7 +561,7 @@ fn read_json(cwd: &str, args: &[&str]) -> Result<Value, String> {
 }
 
 pub const PULL_DIFF_CAP: usize = 90_000;
-const PULL_FIELDS: &str = "number,title,url,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,state,headRefOid,headRefName,baseRefName,author,additions,deletions,closedAt,isCrossRepository";
+const PULL_FIELDS: &str = "number,title,url,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,state,headRefOid,headRefName,baseRefName,author,additions,deletions,closedAt,isCrossRepository,createdAt,updatedAt,changedFiles";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PullComment {
@@ -580,6 +580,59 @@ pub struct PullInfo {
     pub discussion: String,
     pub comments: Vec<PullComment>,
     pub mine: bool,
+    pub created: Option<i64>,
+    pub updated: Option<i64>,
+    pub files: u64,
+    pub reviewers: Vec<Reviewer>,
+    pub commits: Vec<PullCommit>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reviewer {
+    pub login: String,
+    /// GitHub's review state, or `REQUESTED` while they have not answered.
+    pub state: String,
+    pub at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PullCommit {
+    pub oid: String,
+    pub subject: String,
+    pub author: String,
+    pub at: Option<i64>,
+}
+
+fn reviewers(v: &Value) -> Vec<Reviewer> {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let login = |v: &Value| v["login"].as_str().or(v["name"].as_str()).map(|name| one_line(name, 80));
+    let mut out: Vec<Reviewer> = list(&v["latestReviews"])
+        .iter()
+        .filter_map(|r| Some(Reviewer { login: login(&r["author"])?, state: one_line(r["state"].as_str()?, 32), at: r["submittedAt"].as_str().and_then(parse_iso_utc) }))
+        .collect();
+    for name in list(&v["reviewRequests"]).iter().filter_map(login) {
+        out.retain(|r| r.login != name);
+        out.push(Reviewer { login: name, state: "REQUESTED".into(), at: None });
+    }
+    out.truncate(MAX_COMMENTS);
+    out
+}
+
+fn commits(v: &Value) -> Vec<PullCommit> {
+    v["commits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let author = &c["authors"][0];
+            Some(PullCommit {
+                oid: c["oid"].as_str().filter(|oid| oid.len() >= 7 && oid.chars().all(|c| c.is_ascii_hexdigit()))?.into(),
+                subject: one_line(c["messageHeadline"].as_str().unwrap_or_default(), 120),
+                author: one_line(author["login"].as_str().filter(|l| !l.is_empty()).or(author["name"].as_str()).unwrap_or("ghost"), 80),
+                at: c["committedDate"].as_str().and_then(parse_iso_utc),
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn parse_iso_utc(raw: &str) -> Option<i64> {
@@ -627,6 +680,11 @@ fn pull_info(v: &Value) -> Result<PullInfo, String> {
         discussion,
         comments,
         mine: false,
+        created: v["createdAt"].as_str().and_then(parse_iso_utc),
+        updated: v["updatedAt"].as_str().and_then(parse_iso_utc),
+        files: v["changedFiles"].as_u64().unwrap_or_default(),
+        reviewers: reviewers(v),
+        commits: commits(v),
     })
 }
 
@@ -650,7 +708,7 @@ pub fn pull_list(cwd: &str, limit: usize) -> Result<Vec<PullInfo>, String> {
 
 pub fn pull_view(cwd: &str, number: Option<u64>) -> Result<PullInfo, String> {
     let number = number.map(|n| n.to_string());
-    let fields = format!("{PULL_FIELDS},body,comments");
+    let fields = format!("{PULL_FIELDS},body,comments,latestReviews,reviewRequests,commits");
     let args: Vec<_> = ["pr", "view"].into_iter().chain(number.as_deref()).chain(["--json", &fields]).collect();
     let v = read_json(cwd, &args)?;
     let mut pull = pull_info(&v)?;
@@ -661,8 +719,16 @@ pub fn pull_view(cwd: &str, number: Option<u64>) -> Result<PullInfo, String> {
     Ok(pull)
 }
 
-pub fn pull_diff(cwd: &str, pr: &Pr) -> Result<(String, bool), String> {
-    let mut diff = read(cwd, &["pr", "diff", &pr.url, "--color", "never"]).map_err(plainly)?;
+/// The whole pull request's diff, or only what one of its commits changed.
+pub fn pull_diff(cwd: &str, pr: &Pr, commit: Option<&str>) -> Result<(String, bool), String> {
+    let mut diff = match commit {
+        None => read(cwd, &["pr", "diff", &pr.url, "--color", "never"]),
+        Some(oid) => {
+            let (host, owner, repo) = repo_of(&pr.url).ok_or("Unreadable pull request link.")?;
+            read(cwd, &["api", "--hostname", host, &format!("repos/{owner}/{repo}/commits/{oid}"), "-H", "Accept: application/vnd.github.diff"])
+        }
+    }
+    .map_err(plainly)?;
     let head = read(cwd, &["pr", "view", &pr.url, "--json", "headRefOid", "--jq", ".headRefOid"]).map_err(plainly)?;
     if head.trim() != pr.head {
         return Err("This pull request has new commits. Refresh and try again.".into());

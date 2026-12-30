@@ -434,12 +434,11 @@ pub(super) fn code_box(ui: &mut Ui, id: egui::Id, lines: &[(&str, Color32, Optio
 }
 
 /// A person's initial on their own color.
-pub(super) fn letter(ui: &mut Ui, name: &str, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::hover());
+pub(super) fn initial(ui: &Ui, rect: egui::Rect, name: &str) {
     let ink = crate::theme::author_color(name);
-    ui.painter().circle_filled(rect.center(), size / 2.0, ink.gamma_multiply(0.22));
+    ui.painter().circle_filled(rect.center(), rect.width() / 2.0, ink.gamma_multiply(0.22));
     let initial: String = name.chars().next().map_or("?".into(), |c| c.to_uppercase().collect());
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, initial, medium(size * 0.55), ink);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, initial, medium(rect.width() * 0.55), ink);
 }
 
 /// Local clock time of a unix timestamp, e.g. "3:10 pm", with a weekday when it is over 18 hours away.

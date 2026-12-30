@@ -82,15 +82,17 @@ fn unmarked(line: &str) -> String {
 
 pub(super) fn insert_cite(draft: &mut String, pastes: &mut HashMap<String, String>, text: &str) -> Option<String> {
     let full = super::thread::quoted_all(text);
-    if full.is_empty() {
-        return None;
-    }
+    (!full.is_empty()).then(|| insert_chip(draft, pastes, text, full))
+}
+
+/// A chip named after `text` that sends `full` in its place.
+pub(super) fn insert_chip(draft: &mut String, pastes: &mut HashMap<String, String>, text: &str, full: String) -> String {
     let chip = cite_chip(text, pastes);
     pastes.insert(chip.clone(), full);
     let before = draft.trim_end();
     let gap = if before.is_empty() { "" } else { "\n\n" };
     *draft = format!("{before}{gap}{chip}\n\n");
-    Some(chip)
+    chip
 }
 
 pub(super) fn cited(draft: &str, pastes: &HashMap<String, String>, chip: &str) -> Option<usize> {

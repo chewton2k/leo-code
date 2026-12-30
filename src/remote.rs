@@ -8565,6 +8565,7 @@ mod tests {
             discussion: String::new(),
             mine: true,
             comments: vec![],
+            ..Default::default()
         };
         let remote = r.core.remote.get().unwrap();
         let info_list = info.clone();
@@ -8654,6 +8655,7 @@ mod tests {
             discussion: String::new(),
             mine: true,
             comments: vec![],
+            ..Default::default()
         };
         let remote = r.core.remote.get().unwrap();
         let info_view = info.clone();
@@ -8769,6 +8771,7 @@ mod tests {
             discussion: String::new(),
             mine: true,
             comments: vec![],
+            ..Default::default()
         };
         let remote = r.core.remote.get().unwrap();
         let info_view = info.clone();

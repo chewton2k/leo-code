@@ -818,7 +818,7 @@ impl Core {
                         .collect();
                     (tries, walls)
                 };
-                let (diff, cut) = github::pull_diff(&target.cwd, &pull.pr)?;
+                let (diff, cut) = github::pull_diff(&target.cwd, &pull.pr, None)?;
                 let prompt = prompt(action, &pull, &diff, cut, &history, &question);
                 let (by, result) = past_limits(tries, |by, settings| {
                     let result = core.read_only_reply(by, settings, &walls, &target.cwd, prompt.clone(), &|| true);
