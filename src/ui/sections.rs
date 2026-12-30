@@ -60,6 +60,13 @@ fn drop_place(order: &[Section], centres: &[(Section, f32)], dragged: Section, c
     passed.max_by_key(|at| at.abs_diff(from))
 }
 
+fn provider_name(provider: crate::state::Provider) -> &'static str {
+    match provider {
+        crate::state::Provider::Agy => provider.label(),
+        _ => provider.short_label(),
+    }
+}
+
 impl App {
     fn agent_heading(&self) -> Option<(crate::state::Provider, String)> {
         let thread = &self.focused.as_ref()?.1;
@@ -106,7 +113,7 @@ impl App {
                     } else if section == Section::Agent && let Some((provider, label)) = self.agent_heading() {
                         ui.put(egui::Rect::from_center_size(start + egui::vec2(7.0, 0.0), egui::Vec2::splat(14.0)), provider_logo(provider, 14.0));
                         let room = (header.width() - 60.0).max(1.0);
-                        let galley = egui::WidgetText::from(RichText::new(format!("{} · {label}", provider.name())).font(medium(12.0)).color(p().muted))
+                        let galley = egui::WidgetText::from(RichText::new(format!("{} · {label}", provider_name(provider))).font(medium(12.0)).color(p().muted))
                             .into_galley(ui, Some(egui::TextWrapMode::Truncate), room, medium(12.0));
                         ui.painter().galley(start + egui::vec2(21.0, -galley.size().y / 2.0), galley, p().muted);
                     }

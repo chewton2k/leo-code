@@ -3975,30 +3975,12 @@ summary.check-line {
 
 /* Changes and PR */
 
-.changes-pill {
-  width: auto;
-  padding: 0 11px;
-  gap: 6px;
-  font-size: 13px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.changes-pill .add,
 .diff-counts .add {
   color: var(--good);
 }
 
-.changes-pill .del,
 .diff-counts .del {
   color: var(--bad);
-}
-
-.changes-pill svg {
-  width: 17px;
-  height: 17px;
-  color: var(--muted);
 }
 
 .diff-counts {
@@ -5983,21 +5965,6 @@ main.sub {
   color: var(--bad);
 }
 
-.run-btn {
-  position: relative;
-}
-
-.run-btn.is-running::after {
-  content: "";
-  position: absolute;
-  top: 10px;
-  right: 9px;
-  width: 8px;
-  height: 8px;
-  background: var(--good);
-  border-radius: 999px;
-}
-
 .run-stop {
   padding: 0 18px;
   font-weight: 600;
@@ -6043,11 +6010,6 @@ main.sub {
   overflow-wrap: anywhere;
   user-select: text;
   -webkit-user-select: text;
-}
-
-header[data-mode="chat"]:has(#run-btn:not([hidden])) .header-pill .pill-btn {
-  min-width: 38px;
-  padding: 0 7px;
 }
 
 .port-row {

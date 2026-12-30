@@ -31,11 +31,8 @@ function setLevel(value) {
   lastPickerSig = "";
   updateComposerControls(false);
 }
-const filesBtn = byId("files-btn");
-const changesBtn = byId("changes-btn");
 const stopBtn = byId("stop");
 const pillDivider = byId("pill-divider");
-const chatNewBtn = byId("chat-new-btn");
 const threadMoreBtn = byId("thread-more-btn");
 const jumpLatestBtn = byId("jump-latest");
 const composer = byId("composer");
@@ -51,7 +48,6 @@ const changesBarBtn = byId("changes-bar-btn");
 const changesBarAlt = byId("changes-bar-alt");
 const commitMessage = byId("commit-message");
 const undoBtn = byId("undo-btn");
-const runBtn = byId("run-btn");
 const runStop = byId("run-stop");
 const termMoreBtn = byId("term-more-btn");
 const headingEl = byId("heading");
@@ -6419,10 +6415,6 @@ function threadHeaderCapabilities(thread) {
 function syncThreadHeaderActions(thread) {
   const caps = threadHeaderCapabilities(thread);
   const hasMore = Boolean(caps.showFiles || caps.showChanges || caps.showRun || caps.showNew || caps.showModel);
-  filesBtn.hidden = true;
-  changesBtn.hidden = true;
-  runBtn.hidden = true;
-  chatNewBtn.hidden = true;
   stopBtn.hidden = !caps.showStop;
   stopBtn.disabled = sending.has("stop" + current);
   threadMoreBtn.hidden = !hasMore;
@@ -6464,7 +6456,12 @@ function openThreadActionsSheet() {
   }
 
   if (caps.showRun) {
-    const row = button("", "row", () => openRunSheet());
+    const row = button("", "row", () => {
+      if (thread.scriptRunning && !terminalAllowed) {
+        closeActionSheet(false);
+        go("run=" + current);
+      } else openRunSheet();
+    });
     const label = el("span", "label");
     label.append(el("span", "name", "Run"), el("span", "meta", thread.scriptRunning ? "Running script" : "Terminal and scripts"));
     row.append(icon("play", "glyph"), label, icon("chevron", "row-chevron"));
@@ -6505,28 +6502,6 @@ function openThreadActionsSheet() {
 
   if (!card.childElementCount) return;
   openActionSheet(thread.captain?.name || thread.title || "Thread", [card]);
-}
-
-function renderChangesPill(thread) {
-  const show = Boolean(thread?.hasRepo);
-  changesBtn.hidden = !show;
-  if (!show) return;
-  const counts = thread.changes;
-  const added = counts?.added || 0;
-  const removed = counts?.removed || 0;
-  const sig = counts ? `${added}:${removed}` : "none";
-  if (changesBtn.dataset.sig === sig) return;
-  changesBtn.dataset.sig = sig;
-  if (counts && (added > 0 || removed > 0)) {
-    changesBtn.replaceChildren(
-      el("span", "add", `+${added}`),
-      el("span", "del", `\u2212${removed}`),
-    );
-    changesBtn.setAttribute("aria-label", `Changes and pull request, plus ${added}, minus ${removed}`);
-  } else {
-    changesBtn.replaceChildren(icon("diff"));
-    changesBtn.setAttribute("aria-label", "Changes and pull request");
-  }
 }
 
 function localSyncWarning(data) {
@@ -10973,18 +10948,13 @@ function route() {
   subtitle("");
   addProjectBtn.hidden = !(view.name === "home" && token && may("approve"));
   addMacBtn.hidden = !(view.name === "setting" && view.arg === "environments" && token && may("approve"));
-  filesBtn.hidden = true;
-  changesBtn.hidden = true;
-  changesBtn.dataset.sig = "";
   undoBtn.hidden = true;
-  runBtn.hidden = true;
   runStop.hidden = true;
   runStop.disabled = false;
   termMoreBtn.hidden = !termView;
   threadMoreBtn.hidden = true;
   stopBtn.hidden = true;
   pillDivider.hidden = true;
-  chatNewBtn.hidden = true;
   headerActions.hidden = !((view.name === "home" || (view.name === "setting" && view.arg === "environments")) && token && may("approve")) && !(termView && token);
   byId("title").textContent = {
     home: "Threads",
@@ -11314,10 +11284,6 @@ for (const btn of tabbar.querySelectorAll(".tab-btn")) {
 composeFab.addEventListener("click", () => openProjectSheet());
 addProjectBtn.addEventListener("click", () => go("add", 1));
 addMacBtn.addEventListener("click", () => openAddMacSheet());
-chatNewBtn.addEventListener("click", () => {
-  if (activeThread?.project) go(newHash(activeThread.project, activeMac()));
-  else openProjectSheet();
-});
 
 // A redraw under a finger or a held mouse button drops the tap.
 window.addEventListener("pointerdown", () => (held = true), true);
@@ -11458,10 +11424,6 @@ if (mediaViewerStage) {
     panning = false;
   }, { passive: true });
 }
-runBtn.addEventListener("click", () => {
-  if (activeThread?.scriptRunning && !terminalAllowed) go("run=" + current);
-  else openRunSheet();
-});
 termMoreBtn.addEventListener("click", () => {
   if (view.name === "terminal" && !termState.disabled) openTerminalsSheet();
 });
@@ -11473,12 +11435,6 @@ headingEl.addEventListener("keydown", (event) => {
     event.preventDefault();
     openTerminalsSheet();
   }
-});
-filesBtn.addEventListener("click", () => {
-  if (current) go(filesHash(current, ""));
-});
-changesBtn.addEventListener("click", () => {
-  if (current) go("changes=" + decodeURIComponent(current));
 });
 threadMoreBtn.addEventListener("click", () => openThreadActionsSheet());
 byId("action-close").addEventListener("click", () => closeActionSheet(true));
