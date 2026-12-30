@@ -524,63 +524,24 @@ impl App {
                 sprites::sprite(ui, "leo", 48.0, sprites::Pose::Still);
                 ui.add_space(10.0);
                 ui.label(RichText::new("Welcome to Leo").font(medium(18.0)).color(p().text));
+                ui.add_space(8.0);
+                ui.label(RichText::new("Set up any one agent to start.").color(p().muted));
                 ui.add_space(16.0);
                 ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(width);
                     ui.spacing_mut().item_spacing.y = 8.0;
-                    for step in &steps {
-                        let resp_rect = Frame::new()
-                            .fill(p().raised)
-                            .stroke(Stroke::new(1.0, p().line))
-                            .corner_radius(12)
-                            .inner_margin(Margin::symmetric(12, 10))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 10.0;
-                                    ui.allocate_ui_with_layout(egui::vec2(24.0, 24.0), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                                        if step.ready {
-                                            ui.label(ico(icon::CHECK).color(p().good));
-                                        } else {
-                                            chip(ui, step.number, p().faint, p().tint);
-                                        }
-                                    });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let hot_rect = match &step.action {
-                                            StepAction::Ready => {
-                                                chip(ui, "ready", p().good, p().good.gamma_multiply(0.14));
-                                                None
-                                            }
-                                            StepAction::Checking => {
-                                                ui.label(RichText::new("Checking…").size(12.0).color(p().faint));
-                                                None
-                                            }
-                                            StepAction::Button { label, accessible, primary, effect } => {
-                                                let button = if *primary { primary_button(label) } else { secondary_button(label) };
-                                                let resp = ui.add(button);
-                                                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, accessible));
-                                                if resp.has_focus() {
-                                                    ui.painter().rect_stroke(resp.rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
-                                                }
-                                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                                if resp.clicked() {
-                                                    clicked = Some(*effect);
-                                                }
-                                                Some(resp.rect)
-                                            }
-                                        };
-                                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                            ui.spacing_mut().item_spacing.y = 1.0;
-                                            ui.add(egui::Label::new(RichText::new(step.title).font(medium(13.0)).color(p().text)).truncate());
-                                            ui.add(egui::Label::new(RichText::new(step.detail).size(12.0).color(p().muted)).wrap());
-                                        });
-                                        hot_rect
-                                    }).inner
-                                }).inner
-                            }).inner;
-                        if let Some(rect) = resp_rect {
-                            self.hot.insert(step.hot_key, rect);
-                        }
+                    for group in [&steps[..3], &steps[3..]] {
+                        card(p().raised).stroke(Stroke::new(1.0, p().line)).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for (at, step) in group.iter().enumerate() {
+                                if at > 0 {
+                                    ui.separator();
+                                }
+                                if let Some(effect) = self.first_run_row(ui, step) {
+                                    clicked = Some(effect);
+                                }
+                            }
+                        });
                     }
                 });
                 ui.add_space(24.0);
@@ -591,7 +552,11 @@ impl App {
                 let (binary, path) = info
                     .as_ref()
                     .map(|all| {
-                        let idx = usize::from(provider == Provider::Codex);
+                        let idx = match provider {
+                            Provider::Claude => 0,
+                            Provider::Codex => 1,
+                            Provider::Agy => 2,
+                        };
                         (all[idx].binary.as_deref(), all[idx].path.as_str())
                     })
                     .unwrap_or((None, ""));
@@ -601,6 +566,58 @@ impl App {
             Some(FirstRunEffect::OpenProject) => self.open_project(),
             None => {}
         }
+    }
+
+    fn first_run_row(&mut self, ui: &mut Ui, step: &FirstRunStep) -> Option<FirstRunEffect> {
+        let mut clicked = None;
+        let rect = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.allocate_ui_with_layout(egui::vec2(24.0, 24.0), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| match step.provider {
+                Some(provider) => {
+                    ui.add(provider_logo(provider, 16.0));
+                }
+                None => {
+                    ui.label(ico(icon::FOLDER).color(p().muted));
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let hot = match &step.action {
+                    StepAction::Ready => {
+                        chip(ui, "ready", p().good, p().good.gamma_multiply(0.14));
+                        None
+                    }
+                    StepAction::Checking => {
+                        ui.label(RichText::new("Checking…").size(12.0).color(p().faint));
+                        None
+                    }
+                    StepAction::Button { label, accessible, primary, effect } => {
+                        let button = if *primary { primary_button(label) } else { secondary_button(label) };
+                        let resp = ui.add(button);
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *accessible));
+                        if resp.has_focus() {
+                            ui.painter().rect_stroke(resp.rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                        }
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            clicked = Some(*effect);
+                        }
+                        Some(resp.rect)
+                    }
+                };
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add(egui::Label::new(RichText::new(step.title).font(medium(13.0)).color(p().text)).truncate());
+                    ui.add(egui::Label::new(RichText::new(step.detail).size(12.0).color(p().muted)).wrap());
+                });
+                hot
+            })
+            .inner
+        })
+        .inner;
+        if let Some(rect) = rect {
+            self.hot.insert(step.hot_key, rect);
+        }
+        clicked
     }
 
     fn empty_state(&mut self, ui: &mut Ui) -> Option<StartAction> {
@@ -1762,6 +1779,7 @@ impl App {
         }
         rows.known = shown.len();
         ui.data_mut(|d| d.insert_temp(cache_id, rows));
+        self.changed_card(ui, t);
         self.ran_card(ui, t);
         self.plan_offer_card(ui, t);
         self.working_row(ui, t);
@@ -3489,7 +3507,7 @@ enum StepAction {
 
 #[derive(Clone, Debug, PartialEq)]
 struct FirstRunStep {
-    number: &'static str,
+    provider: Option<Provider>,
     title: &'static str,
     detail: &'static str,
     ready: bool,
@@ -3497,101 +3515,29 @@ struct FirstRunStep {
     action: StepAction,
 }
 
-fn first_run_steps(info: Option<&[ProviderInfo; 3]>) -> [FirstRunStep; 3] {
-    let claude = info.map(|all| &all[0]);
-    let codex = info.map(|all| &all[1]);
-    let claude_ready = claude.is_some_and(|i| i.installed && i.signed_in);
-    let claude_needs_action = claude.is_some_and(|i| !i.installed || !i.signed_in);
-    let step1 = match claude {
-        None => FirstRunStep {
-            number: "1",
-            title: "Claude Code",
-            detail: "Checking CLI…",
-            ready: false,
-            hot_key: "first-run-claude",
-            action: StepAction::Checking,
-        },
-        Some(i) if i.installed && i.signed_in => FirstRunStep {
-            number: "1",
-            title: "Claude Code",
-            detail: "Signed in",
-            ready: true,
-            hot_key: "first-run-claude",
-            action: StepAction::Ready,
-        },
-        Some(i) if i.installed => FirstRunStep {
-            number: "1",
-            title: "Claude Code",
-            detail: "Not signed in",
-            ready: false,
-            hot_key: "first-run-claude",
-            action: StepAction::Button {
-                label: "Sign in",
-                accessible: "Sign in to Claude Code",
-                primary: true,
-                effect: FirstRunEffect::SignIn(Provider::Claude),
-            },
-        },
-        Some(_) => FirstRunStep {
-            number: "1",
-            title: "Claude Code",
-            detail: "Not installed. Set up in Settings",
-            ready: false,
-            hot_key: "first-run-claude",
-            action: StepAction::Button {
-                label: "Settings",
-                accessible: "Set up Claude Code in Settings",
-                primary: true,
-                effect: FirstRunEffect::Settings,
-            },
-        },
+fn first_run_steps(info: Option<&[ProviderInfo; 3]>) -> [FirstRunStep; 4] {
+    let agent = |at: usize, provider: Provider, title, hot_key, sign_in, settings| {
+        let (detail, ready, action) = match info.map(|all| &all[at]) {
+            None => ("Checking CLI…", false, StepAction::Checking),
+            Some(i) if i.installed && i.signed_in => ("Signed in", true, StepAction::Ready),
+            Some(i) if i.installed => (
+                "Not signed in",
+                false,
+                StepAction::Button { label: "Sign in", accessible: sign_in, primary: false, effect: FirstRunEffect::SignIn(provider) },
+            ),
+            Some(_) => (
+                "Not installed",
+                false,
+                StepAction::Button { label: "Settings", accessible: settings, primary: false, effect: FirstRunEffect::Settings },
+            ),
+        };
+        FirstRunStep { provider: Some(provider), title, detail, ready, hot_key, action }
     };
-    let step2 = match codex {
-        None => FirstRunStep {
-            number: "2",
-            title: "Codex",
-            detail: "Optional. Adds a second reviewer",
-            ready: false,
-            hot_key: "first-run-codex",
-            action: StepAction::Checking,
-        },
-        Some(i) if i.installed && i.signed_in => FirstRunStep {
-            number: "2",
-            title: "Codex",
-            detail: "Signed in",
-            ready: true,
-            hot_key: "first-run-codex",
-            action: StepAction::Ready,
-        },
-        Some(i) if i.installed => FirstRunStep {
-            number: "2",
-            title: "Codex",
-            detail: "Optional. Adds a second reviewer",
-            ready: false,
-            hot_key: "first-run-codex",
-            action: StepAction::Button {
-                label: "Sign in",
-                accessible: "Sign in to Codex",
-                primary: false,
-                effect: FirstRunEffect::SignIn(Provider::Codex),
-            },
-        },
-        Some(_) => FirstRunStep {
-            number: "2",
-            title: "Codex",
-            detail: "Optional. Install Codex for a second reviewer",
-            ready: false,
-            hot_key: "first-run-codex",
-            action: StepAction::Button {
-                label: "Settings",
-                accessible: "Set up Codex in Settings",
-                primary: false,
-                effect: FirstRunEffect::Settings,
-            },
-        },
-    };
-    let step3 = FirstRunStep {
-        number: "3",
+    let claude = agent(0, Provider::Claude, "Claude Code", "first-run-claude", "Sign in to Claude Code", "Set up Claude Code in Settings");
+    let codex = agent(1, Provider::Codex, "Codex", "first-run-codex", "Sign in to Codex", "Set up Codex in Settings");
+    let agy = agent(2, Provider::Agy, "Antigravity", "first-run-antigravity", "Sign in to Antigravity", "Set up Antigravity in Settings");
+    let open = FirstRunStep {
+        provider: None,
         title: "Open a project",
         detail: "A folder, a Git URL or a past terminal chat",
         ready: false,
@@ -3599,11 +3545,11 @@ fn first_run_steps(info: Option<&[ProviderInfo; 3]>) -> [FirstRunStep; 3] {
         action: StepAction::Button {
             label: "Open",
             accessible: "Open a project",
-            primary: claude_ready || !claude_needs_action,
+            primary: info.is_none() || [&claude, &codex, &agy].iter().any(|step| step.ready),
             effect: FirstRunEffect::OpenProject,
         },
     };
-    [step1, step2, step3]
+    [claude, codex, agy, open]
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -5066,28 +5012,22 @@ mod tests {
     #[test]
     fn first_run_steps_reflect_real_provider_states() {
         let checking = first_run_steps(None);
-        assert!(matches!(checking[0].action, StepAction::Checking));
-        assert!(matches!(checking[1].action, StepAction::Checking));
-        assert!(matches!(checking[2].action, StepAction::Button { primary: true, effect: FirstRunEffect::OpenProject, .. }));
+        assert!(checking[..3].iter().all(|step| matches!(step.action, StepAction::Checking)));
+        assert!(matches!(checking[3].action, StepAction::Button { primary: true, effect: FirstRunEffect::OpenProject, .. }));
 
         let ready = provider_info(true, true, None, "");
         let signed_out = provider_info(true, false, None, "");
         let missing = provider_info(false, false, None, "");
 
-        let s1 = first_run_steps(Some(&[ready.clone(), signed_out.clone(), missing.clone()]));
-        assert!(s1[0].ready && matches!(s1[0].action, StepAction::Ready));
-        assert_eq!(s1[0].detail, "Signed in");
-        assert!(!s1[1].ready && matches!(s1[1].action, StepAction::Button { label: "Sign in", primary: false, effect: FirstRunEffect::SignIn(Provider::Codex), .. }));
-        assert!(matches!(s1[2].action, StepAction::Button { label: "Open", primary: true, effect: FirstRunEffect::OpenProject, .. }));
+        let only_agy = first_run_steps(Some(&[signed_out.clone(), missing.clone(), ready]));
+        assert!(matches!(only_agy[0].action, StepAction::Button { label: "Sign in", primary: false, effect: FirstRunEffect::SignIn(Provider::Claude), .. }));
+        assert!(matches!(only_agy[1].action, StepAction::Button { label: "Settings", effect: FirstRunEffect::Settings, .. }));
+        assert!(only_agy[2].ready && only_agy[2].provider == Some(Provider::Agy));
+        assert!(matches!(only_agy[3].action, StepAction::Button { label: "Open", primary: true, .. }));
 
-        let need_claude = first_run_steps(Some(&[signed_out, ready.clone(), missing.clone()]));
-        assert!(matches!(need_claude[0].action, StepAction::Button { label: "Sign in", primary: true, effect: FirstRunEffect::SignIn(Provider::Claude), .. }));
-        assert!(need_claude[1].ready && matches!(need_claude[1].action, StepAction::Ready));
-        assert!(matches!(need_claude[2].action, StepAction::Button { label: "Open", primary: false, effect: FirstRunEffect::OpenProject, .. }));
-
-        let no_claude = first_run_steps(Some(&[missing.clone(), missing.clone(), missing]));
-        assert!(matches!(no_claude[0].action, StepAction::Button { label: "Settings", primary: true, effect: FirstRunEffect::Settings, .. }));
-        assert!(matches!(no_claude[1].action, StepAction::Button { label: "Settings", primary: false, effect: FirstRunEffect::Settings, .. }));
+        let none = first_run_steps(Some(&[signed_out.clone(), missing, signed_out]));
+        assert!(matches!(none[2].action, StepAction::Button { effect: FirstRunEffect::SignIn(Provider::Agy), .. }));
+        assert!(matches!(none[3].action, StepAction::Button { primary: false, .. }));
     }
 
     #[test]

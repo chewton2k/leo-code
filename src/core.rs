@@ -2568,8 +2568,8 @@ impl Core {
     fn save_turn_changes(&self, thread: &str, turn: u64, dir: &str, before: &str) {
         let deadline = Instant::now() + Duration::from_secs(3);
         let result = crate::git::snapshot(dir, deadline.saturating_duration_since(Instant::now())).and_then(|after| {
-            let paths = crate::git::edited_paths(dir, before, &after, deadline.saturating_duration_since(Instant::now()))?;
-            Ok((after, paths))
+            let files = crate::git::line_counts(dir, before, &after, deadline.saturating_duration_since(Instant::now()))?;
+            Ok((after, files))
         });
         self.update(|st| {
             let mut windows = self.change_turns.lock().unwrap();
@@ -2577,11 +2577,16 @@ impl Core {
                 return;
             }
             let window = windows.remove(thread).unwrap();
-            if let (Ok((after, paths)), Some(t)) = (result, st.thread_mut_if(thread, |t| t.active_turn(turn))) {
+            if let (Ok((after, files)), Some(t)) = (result, st.thread_mut_if(thread, |t| t.active_turn(turn))) {
+                let mut changed = TurnChanged { turn, ..Default::default() };
                 // shortcut: concurrent turns in one checkout can only claim paths their provider reported.
-                for path in paths.into_iter().filter(|p| !window.shared || window.reported.contains(p)) {
+                for (path, added, removed) in files.into_iter().filter(|(p, ..)| !window.shared || window.reported.contains(p)) {
                     t.change_trees.entry(path).or_insert_with(|| (before.to_owned(), String::new())).1 = after.clone();
+                    changed.files += 1;
+                    changed.added += added;
+                    changed.removed += removed;
                 }
+                t.harness.changed = (changed.files > 0).then_some(changed);
             }
         });
     }
@@ -4831,6 +4836,8 @@ pub(crate) mod tests {
         git_in(&repo, &["add", "shell.txt"]);
         git_in(&repo, &["commit", "-qm", "via shell"]);
         capture(&first, 1);
+        let changed = |id: &str| core.lock().thread(id).unwrap().harness.changed;
+        assert_eq!(changed(&first), Some(crate::state::TurnChanged { turn: 1, files: 1, added: 1, removed: 0 }));
 
         start(&first, 2);
         start(&second, 1);
@@ -4840,6 +4847,7 @@ pub(crate) mod tests {
         core.change_turns.lock().unwrap().get_mut(&second).unwrap().reported.insert("second.txt".into());
         capture(&first, 2);
         capture(&second, 1);
+        assert_eq!(changed(&first), Some(crate::state::TurnChanged { turn: 2, files: 1, added: 1, removed: 0 }));
         std::fs::write(repo.join("shell.txt"), "later change\n").unwrap();
 
         let read = |id| {

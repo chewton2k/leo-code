@@ -1585,7 +1585,7 @@ impl App {
                     });
                 },
                 |ui| {
-                    let control = ui.scope(|ui| choice(ui, &mut mode, &[(None, "Global"), (Some(false), "Local"), (Some(true), "Worktree")]));
+                    let control = ui.scope(|ui| choice(ui, &mut mode, &[(None, "Global"), (Some(false), "This folder"), (Some(true), "Separate copy")]));
                     self.hot.insert("project-worktree", control.response.rect);
                 },
             );
@@ -2976,7 +2976,7 @@ mod tests {
                                 override_lead(ui, "Where new threads start", ("test", "test"), false, |ui| quiet(ui, "Project folder or separate worktree", p().faint));
                             },
                             |ui| {
-                                choice(ui, &mut picked, &[(0, "Global"), (1, "Local"), (2, "Worktree")]);
+                                choice(ui, &mut picked, &[(0, "Global"), (1, "This folder"), (2, "Separate copy")]);
                             },
                         );
                     });

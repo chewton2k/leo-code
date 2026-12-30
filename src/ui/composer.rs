@@ -1697,7 +1697,7 @@ impl App {
             self.model_picker(ui);
             let both = self.second.is_some();
             let worktree = self.worktree || both;
-            let (mode_icon, mode_label) = if worktree { (icon::GIT_BRANCH, "Worktree") } else { (icon::FOLDER, "Local") };
+            let (mode_icon, mode_label) = if worktree { (icon::GIT_BRANCH, "Separate copy") } else { (icon::FOLDER, "This folder") };
             let mode_resp = ui.add_enabled(
                 !both,
                 egui::Button::new((
@@ -1715,11 +1715,11 @@ impl App {
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
                     menu_rows(ui);
-                    if ui.selectable_label(!self.worktree, (ico(icon::FOLDER).size(14.0).color(p().muted), "Local")).on_hover_text("Run directly in the project folder").clicked() {
+                    if ui.selectable_label(!self.worktree, (ico(icon::FOLDER).size(14.0).color(p().muted), "This folder")).on_hover_text("Run directly in the project folder").clicked() {
                         self.worktree = false;
                         ui.close();
                     }
-                    if ui.selectable_label(self.worktree, (ico(icon::GIT_BRANCH).size(14.0).color(p().muted), "Worktree")).on_hover_text("Run in its own git worktree and branch").clicked() {
+                    if ui.selectable_label(self.worktree, (ico(icon::GIT_BRANCH).size(14.0).color(p().muted), "Separate copy")).on_hover_text("Run in its own git worktree and branch").clicked() {
                         self.worktree = true;
                         ui.close();
                     }
