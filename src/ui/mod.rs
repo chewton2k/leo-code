@@ -1593,7 +1593,7 @@ impl eframe::App for App {
         self.settings_modal(&ctx);
         self.removal_modal(&ctx);
         self.usage_ui(&ctx);
-        for id in ["usage-window", "issues", "import-project", "schedule-form", "pair-device", "add-mac", "remove-mac", sidebar::REMOVE] {
+        for id in ["usage-window", "issues", "import-project", "schedule-form", "pair-device", "add-mac", "remove-mac", "allow-terminal", "remove-device", "keep-attempt", "keep-conflicts", "comment-pull", "post-pull", sidebar::REMOVE] {
             linger(&ctx, egui::Id::new(id));
         }
         if let Some(text) = self.diag.take_copy() {

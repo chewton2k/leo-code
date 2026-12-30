@@ -1038,32 +1038,7 @@ impl App {
         if chip.on_hover_text(&name).clicked() {
             ui.data_mut(|d| d.insert_temp(id, true));
         }
-        if ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
-            let modal = egui::Modal::new(id).show(ui.ctx(), |ui| {
-                if let Some(source) = texture {
-                    let max = ui.ctx().content_rect().size() * 0.8;
-                    ui.add(egui::Image::from_texture(source).max_size(max));
-                } else if matches!(preview, ImagePreview::Loading(_)) {
-                    blot(ui, 18.0, p().agent);
-                } else {
-                    ui.label("Preview unavailable");
-                }
-                ui.horizontal(|ui| {
-                    ui.label(&name);
-                    if cfg!(target_os = "macos") && ui.button("Open in Preview").clicked() {
-                        let path = path.to_owned();
-                        std::thread::spawn(move || { let _ = std::process::Command::new("open").args(["-a", "Preview"]).arg(path).status(); });
-                    }
-                    if ui.button("Close").clicked() {
-                        ui.close();
-                    }
-                });
-            });
-            if modal.should_close() {
-                ui.data_mut(|d| d.remove::<bool>(id));
-            }
-        }
-        linger(ui.ctx(), id);
+        image_preview(ui, id, &name, path, texture, matches!(preview, ImagePreview::Loading(_)));
         removed
     }
 
@@ -1097,32 +1072,7 @@ impl App {
         if resp.clicked() {
             ui.data_mut(|d| d.insert_temp(id, true));
         }
-        if ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
-            let modal = egui::Modal::new(id).show(ui.ctx(), |ui| {
-                if let Some(source) = texture {
-                    let max = ui.ctx().content_rect().size() * 0.8;
-                    ui.add(egui::Image::from_texture(source).max_size(max));
-                } else if matches!(preview, ImagePreview::Loading(_)) {
-                    blot(ui, 18.0, p().agent);
-                } else {
-                    ui.label("Preview unavailable");
-                }
-                ui.horizontal(|ui| {
-                    ui.label(name.as_ref());
-                    if cfg!(target_os = "macos") && ui.button("Open in Preview").clicked() {
-                        let path = path.to_owned();
-                        std::thread::spawn(move || { let _ = std::process::Command::new("open").args(["-a", "Preview"]).arg(path).status(); });
-                    }
-                    if ui.button("Close").clicked() {
-                        ui.close();
-                    }
-                });
-            });
-            if modal.should_close() {
-                ui.data_mut(|d| d.remove::<bool>(id));
-            }
-        }
-        linger(ui.ctx(), id);
+        image_preview(ui, id, &name, path, texture, matches!(preview, ImagePreview::Loading(_)));
         if !removable {
             return false;
         }
@@ -2144,6 +2094,35 @@ impl App {
             });
         });
     }
+}
+
+fn image_preview(ui: &mut Ui, id: egui::Id, name: &str, path: &Path, texture: Option<egui::load::SizedTexture>, loading: bool) {
+    if ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
+        let modal = egui::Modal::new(id).show(ui.ctx(), |ui| {
+            if let Some(source) = texture {
+                let max = ui.ctx().content_rect().size() * 0.8;
+                ui.add(egui::Image::from_texture(source).max_size(max));
+            } else if loading {
+                blot(ui, 18.0, p().agent);
+            } else {
+                ui.label("Preview unavailable");
+            }
+            ui.horizontal(|ui| {
+                ui.label(name);
+                if cfg!(target_os = "macos") && ui.button("Open in Preview").clicked() {
+                    let path = path.to_owned();
+                    std::thread::spawn(move || { let _ = std::process::Command::new("open").args(["-a", "Preview"]).arg(path).status(); });
+                }
+                if ui.button("Close").clicked() {
+                    ui.close();
+                }
+            });
+        });
+        if modal.should_close() {
+            ui.data_mut(|d| d.remove::<bool>(id));
+        }
+    }
+    linger(ui.ctx(), id);
 }
 
 fn dismissed_failure(t: &Thread) -> egui::Id {

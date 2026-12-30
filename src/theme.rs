@@ -6,6 +6,10 @@ use eframe::egui::epaint::text::VariationCoords;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
+pub const FAST: f32 = 0.12;
+pub const BASE: f32 = 0.18;
+pub const SLOW: f32 = 0.24;
+
 pub const TILES: [Color32; 6] = [
     Color32::from_rgb(0x3b, 0x6f, 0xd8),
     Color32::from_rgb(0x2e, 0x8b, 0x57),
@@ -535,7 +539,7 @@ pub fn follow_system(ctx: &egui::Context, choice: &str, reduce_motion: bool) {
     if light != IS_LIGHT.load(Ordering::Relaxed) || accent != APPLIED_ACCENT.load(Ordering::Relaxed) {
         apply(ctx, light);
     }
-    let duration = if reduce_motion { 0.0 } else { 0.15 };
+    let duration = if reduce_motion { 0.0 } else { BASE };
     if ctx.global_style().animation_time != duration {
         ctx.all_styles_mut(|s| s.animation_time = duration);
     }
@@ -558,7 +562,7 @@ fn apply(ctx: &egui::Context, light: bool) {
         s.spacing.item_spacing = egui::vec2(8.0, 8.0);
         s.spacing.button_padding = egui::vec2(10.0, 4.0);
         s.spacing.interact_size.y = 28.0;
-        s.animation_time = 0.15;
+        s.animation_time = BASE;
         // A selectable label senses clicks for text selection and sits above the row it is drawn in,
         // so clicking a row's text did nothing. The transcript turns selection back on for itself.
         s.interaction.selectable_labels = false;

@@ -302,49 +302,23 @@ fn option(ui: &mut Ui, on: bool, label: &str) -> bool {
 }
 
 fn segments(ui: &mut Ui, role: egui::WidgetType, cells: &[(&str, &str, bool)]) -> Option<usize> {
-    let (track, track_resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::hover());
+    let (track, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::hover());
     ui.painter().rect_filled(track, 10, p().tint);
     let inner = track.shrink(3.0);
     let width = inner.width() / cells.len().max(1) as f32;
     let mut clicked = None;
-    let sel = cells.iter().position(|(_, _, on)| *on);
-    if let Some(sel) = sel {
-        let target_x = inner.left() + width * sel as f32 + 1.5;
-        let target_w = (width - 3.0).max(4.0);
-        let (mut px, mut pw) = (target_x, target_w);
-        if ui.style().animation_time > 0.0 {
-            let now = ui.input(|i| i.time);
-            let key = track_resp.id.with("seg-pill");
-            let state: (usize, f32, f32, f32, f32, f64) = ui.ctx().data_mut(|d| {
-                let entry = d.get_temp_mut_or_insert_with(key, || (sel, target_x, target_w, target_x, target_w, now - f64::from(MOTION_SEGMENT)));
-                if entry.0 != sel {
-                    let progress = egui::emath::easing::cubic_out(((now - entry.5) as f32 / MOTION_SEGMENT).clamp(0.0, 1.0));
-                    let cur_x = egui::lerp(entry.1..=entry.3, progress);
-                    let cur_w = egui::lerp(entry.2..=entry.4, progress);
-                    *entry = (sel, cur_x, cur_w, target_x, target_w, now);
-                } else if (entry.3 - target_x).abs() > 1.0 || (entry.4 - target_w).abs() > 1.0 {
-                    *entry = (sel, target_x, target_w, target_x, target_w, now - f64::from(MOTION_SEGMENT));
-                }
-                *entry
-            });
-            let elapsed = (now - state.5) as f32;
-            if elapsed < MOTION_SEGMENT {
-                let eased = egui::emath::easing::cubic_out((elapsed / MOTION_SEGMENT).clamp(0.0, 1.0));
-                px = egui::lerp(state.1..=state.3, eased);
-                pw = egui::lerp(state.2..=state.4, eased);
-                ui.ctx().request_repaint();
-            }
-        }
-        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, inner.top()), egui::vec2(pw, inner.height())), 7, p().link);
-    }
     for (at, (label, name, on)) in cells.iter().enumerate() {
         let rect = egui::Rect::from_min_size(inner.min + egui::vec2(width * at as f32, 0.0), egui::vec2(width, inner.height()));
         let hit = ui.interact(rect, ui.id().with((cells[0].1, at)), Sense::click());
         hit.widget_info(|| egui::WidgetInfo::selected(role, hit.enabled(), *on, *name));
-        let on_t = motion_linear(ui.ctx(), hit.id.with("on"), *on, MOTION_SEGMENT);
-        let hov_t = motion_linear(ui.ctx(), hit.id.with("hov"), hit.hovered(), MOTION_HOVER);
+        let on_t = motion_linear(ui.ctx(), hit.id.with("on"), *on, BASE);
+        let hov_t = motion_linear(ui.ctx(), hit.id.with("hov"), hit.hovered(), FAST);
+        let cell = rect.shrink2(egui::vec2(1.5, 0.0));
         if !*on && hov_t > 0.0 {
-            ui.painter().rect_filled(rect.shrink2(egui::vec2(1.5, 0.0)), 7, p().pill().gamma_multiply(hov_t));
+            ui.painter().rect_filled(cell, 7, p().pill().gamma_multiply(hov_t));
+        }
+        if on_t > 0.0 {
+            ui.painter().rect_filled(cell, 7, p().link.gamma_multiply(on_t));
         }
         let color = p().muted.lerp_to_gamma(p().text, hov_t).lerp_to_gamma(p().page, on_t);
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *label, medium(13.0), color);
@@ -623,7 +597,7 @@ impl App {
     fn schedule_card(&mut self, ui: &mut Ui, found: &Card) {
         let s = &found.s;
         let entered = match &self.schedules_page_state.fresh {
-            Some((id, at)) if *id == s.id => reveal(ui.ctx(), *at, 220),
+            Some((id, at)) if *id == s.id => reveal(ui.ctx(), *at, SLOW),
             _ => 1.0,
         };
         ui.add_space(8.0 * (1.0 - entered));
@@ -820,7 +794,7 @@ impl App {
             form.target = None;
         }
         let screen = ctx.content_rect().size();
-        let grown = reveal(ctx, form.opened, 180);
+        let grown = reveal(ctx, form.opened, BASE);
         let now = crate::core::unix_now();
         let (mut save, mut cancel) = (false, false);
         let frame = Frame::popup(&ctx.global_style()).inner_margin(0);

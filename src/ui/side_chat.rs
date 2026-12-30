@@ -162,7 +162,7 @@ impl App {
         self.sync_side_draft();
         let ctx = ui.ctx().clone();
         let opened = *self.side_opened_at.get_or_insert_with(Instant::now);
-        let progress = reveal(&ctx, opened, 140);
+        let progress = reveal(&ctx, opened, BASE);
         ui.set_opacity(progress);
 
         let Some(source_id) = self.thread.clone() else {

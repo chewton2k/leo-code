@@ -1,14 +1,5 @@
 use super::*;
 
-pub(super) const MOTION_TOGGLE: f32 = 0.18;
-pub(super) const MOTION_SEGMENT: f32 = 0.20;
-pub(super) const MOTION_HOVER: f32 = 0.12;
-pub(super) const MOTION_DISCLOSURE: f32 = 0.22;
-pub(super) const MOTION_PRESS: f32 = 0.08;
-pub(super) const MOTION_REMOVE: f32 = 0.22;
-pub(super) const MOTION_REMOVE_FADE: f32 = 0.18;
-pub(super) const MOTION_TOAST_IN: u64 = 220;
-pub(super) const MOTION_TOAST_OUT: u64 = 200;
 const SKELETON_DELAY: f64 = 0.20;
 const SKELETON_PERIOD: f64 = 1.2;
 
@@ -28,20 +19,20 @@ pub(super) fn motion_linear(ctx: &egui::Context, id: egui::Id, target: bool, dur
 }
 
 /// Opacity/motion progress (0..=1) for a short entrance animation; respects `reduce_motion` and stops repainting once settled.
-pub fn reveal(ctx: &egui::Context, started: Instant, duration_ms: u64) -> f32 {
-    if ctx.global_style().animation_time == 0.0 || duration_ms == 0 {
+pub fn reveal(ctx: &egui::Context, started: Instant, duration: f32) -> f32 {
+    if ctx.global_style().animation_time == 0.0 || duration <= 0.0 {
         return 1.0;
     }
-    let t = (started.elapsed().as_secs_f32() / (duration_ms as f32 / 1000.0)).clamp(0.0, 1.0);
+    let t = (started.elapsed().as_secs_f32() / duration).clamp(0.0, 1.0);
     if t < 1.0 {
         ctx.request_repaint();
     }
     egui::emath::easing::cubic_out(t)
 }
 
-/// How far an overlay has faded in: 140 ms to open, 120 ms to leave, then 0. Call it every frame, open or not.
+/// How far an overlay has faded in: `BASE` to open, `FAST` to leave, then 0. Call it every frame, open or not.
 pub(super) fn presence(ctx: &egui::Context, id: egui::Id, open: bool) -> f32 {
-    let duration = if ctx.global_style().animation_time == 0.0 { 0.0 } else if open { 0.14 } else { 0.12 };
+    let duration = if ctx.global_style().animation_time == 0.0 { 0.0 } else if open { BASE } else { FAST };
     let shown = ctx.animate_bool_with_time(id.with("presence"), open, duration);
     if !open
         && shown > 0.0
@@ -484,8 +475,8 @@ pub(super) fn tag(s: &str) -> RichText {
 pub(super) fn row_fill(ui: &Ui, resp: &egui::Response, selected: bool) -> Color32 {
     let active = selected || resp.is_pointer_button_down_on();
     let hover = resp.hovered() || resp.has_focus();
-    let wash = motion_linear(ui.ctx(), resp.id.with("hover"), hover, MOTION_HOVER);
-    let selection = motion_linear(ui.ctx(), resp.id.with("selection"), active, MOTION_HOVER);
+    let wash = motion_linear(ui.ctx(), resp.id.with("hover"), hover, FAST);
+    let selection = motion_linear(ui.ctx(), resp.id.with("selection"), active, FAST);
     p().wash.gamma_multiply(wash).lerp_to_gamma(p().soft(), selection)
 }
 
@@ -498,7 +489,7 @@ pub(super) fn row_end_slot(
     when: impl FnOnce(&mut Ui),
     actions: impl FnOnce(&mut Ui),
 ) {
-    let t = motion_linear(ui.ctx(), id.with("end-slot"), hovered, MOTION_HOVER);
+    let t = motion_linear(ui.ctx(), id.with("end-slot"), hovered, FAST);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
     if t < 0.99 {
         let mut when_ui = ui.new_child(egui::UiBuilder::new().id_salt(id.with("when")).max_rect(rect).layout(Layout::right_to_left(Align::Center)));
@@ -518,8 +509,8 @@ pub(super) fn row_end_slot(
 pub(super) fn close_button(ui: &mut Ui, label: &str, destructive: bool, size: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, resp.enabled(), label));
-    let hov = motion_linear(ui.ctx(), resp.id.with("hov"), resp.hovered() || resp.has_focus(), MOTION_HOVER);
-    let prs = motion_t(ui.ctx(), resp.id.with("prs"), resp.is_pointer_button_down_on(), MOTION_PRESS);
+    let hov = motion_linear(ui.ctx(), resp.id.with("hov"), resp.hovered() || resp.has_focus(), FAST);
+    let prs = motion_t(ui.ctx(), resp.id.with("prs"), resp.is_pointer_button_down_on(), FAST);
     let scale = 1.0 - 0.04 * prs;
     let painted = egui::Rect::from_center_size(rect.center(), rect.size() * scale);
     let (bg, ink) = if destructive {
@@ -541,7 +532,7 @@ pub(super) fn close_button(ui: &mut Ui, label: &str, destructive: bool, size: f3
 }
 
 pub(super) fn disclosure_openness(ctx: &egui::Context, id: egui::Id, open: bool) -> f32 {
-    motion_t(ctx, id.with("disclosure"), open, MOTION_DISCLOSURE)
+    motion_t(ctx, id.with("disclosure"), open, SLOW)
 }
 
 pub(super) fn disclosure_caret(ui: &mut Ui, rect: egui::Rect, openness: f32, color: Color32, size: f32) {
@@ -627,7 +618,7 @@ fn draw_leaving_matching<T: Clone + Send + Sync + 'static>(
     let mut need_repaint = false;
     for entry in entries {
         let elapsed = (now - entry.started).max(0.0) as f32;
-        if reduce || elapsed >= MOTION_REMOVE {
+        if reduce || elapsed >= SLOW {
             continue;
         }
         keep.push(entry.clone());
@@ -635,8 +626,8 @@ fn draw_leaving_matching<T: Clone + Send + Sync + 'static>(
         if !predicate(entry.index) {
             continue;
         }
-        let h_t = egui::emath::easing::cubic_out((elapsed / MOTION_REMOVE).clamp(0.0, 1.0));
-        let o_t = (elapsed / MOTION_REMOVE_FADE).clamp(0.0, 1.0);
+        let h_t = egui::emath::easing::cubic_out((elapsed / SLOW).clamp(0.0, 1.0));
+        let o_t = (elapsed / BASE).clamp(0.0, 1.0);
         let cur_h = (entry.height * (1.0 - h_t)).max(0.0);
         let start = ui.cursor().min;
         let width = ui.available_width();
@@ -688,8 +679,8 @@ pub(super) fn switch(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
         *on = !*on;
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, resp.enabled(), *on, label));
-    let t = motion_t(ui.ctx(), resp.id, *on, MOTION_TOGGLE);
-    let hover = motion_linear(ui.ctx(), resp.id.with("hov"), resp.hovered(), MOTION_HOVER);
+    let t = motion_t(ui.ctx(), resp.id, *on, BASE);
+    let hover = motion_linear(ui.ctx(), resp.id.with("hov"), resp.hovered(), FAST);
     let base_track = p().faint.gamma_multiply(0.55).lerp_to_gamma(p().good, t);
     let track = p().brighten(base_track, hover * 0.6);
     ui.painter().rect_filled(rect, 11, track);
@@ -771,32 +762,8 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
         }
     }
     if let Some(sel) = options.iter().position(|(v, _)| *v == *value) {
-        let (target_x, target_w) = (segs[sel].left(), widths[sel]);
-        let (mut px, mut pw) = (target_x, target_w);
-        if ui.style().animation_time > 0.0 {
-            let now = ui.input(|i| i.time);
-            let key = resp.id.with("seg-pill");
-            let state: (usize, f32, f32, f32, f32, f64) = ui.ctx().data_mut(|d| {
-                let entry = d.get_temp_mut_or_insert_with(key, || (sel, target_x, target_w, target_x, target_w, now - f64::from(MOTION_SEGMENT)));
-                if entry.0 != sel {
-                    let progress = egui::emath::easing::cubic_out(((now - entry.5) as f32 / MOTION_SEGMENT).clamp(0.0, 1.0));
-                    let cur_x = egui::lerp(entry.1..=entry.3, progress);
-                    let cur_w = egui::lerp(entry.2..=entry.4, progress);
-                    *entry = (sel, cur_x, cur_w, target_x, target_w, now);
-                } else if (entry.3 - target_x).abs() > 1.0 || (entry.4 - target_w).abs() > 1.0 {
-                    *entry = (sel, target_x, target_w, target_x, target_w, now - f64::from(MOTION_SEGMENT));
-                }
-                *entry
-            });
-            let elapsed = (now - state.5) as f32;
-            if elapsed < MOTION_SEGMENT {
-                let eased = egui::emath::easing::cubic_out((elapsed / MOTION_SEGMENT).clamp(0.0, 1.0));
-                px = egui::lerp(state.1..=state.3, eased);
-                pw = egui::lerp(state.2..=state.4, eased);
-                ui.ctx().request_repaint();
-            }
-        }
-        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(px, segs[sel].top()), egui::vec2(pw, line)), 8, p().link);
+        let pill = glide(ui, resp.id.with("seg-pill"), sel, segs[sel]);
+        ui.painter().rect_filled(pill, 8, p().link);
     }
     for (i, (v, label)) in options.iter().enumerate() {
         let name = names.get(i).copied();
@@ -805,8 +772,8 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
         if let Some(name) = name {
             hits[i].clone().on_hover_text(name);
         }
-        let on_t = motion_linear(ui.ctx(), hits[i].id.with("on"), active, MOTION_SEGMENT);
-        let hov_t = motion_linear(ui.ctx(), hits[i].id.with("hov"), hits[i].hovered(), MOTION_HOVER);
+        let on_t = motion_linear(ui.ctx(), hits[i].id.with("on"), active, BASE);
+        let hov_t = motion_linear(ui.ctx(), hits[i].id.with("hov"), hits[i].hovered(), FAST);
         let color = p().muted.lerp_to_gamma(p().text, hov_t).lerp_to_gamma(p().page, on_t);
         ui.painter().text(segs[i].center(), egui::Align2::CENTER_CENTER, *label, medium(13.0), color);
         if hits[i].has_focus() {
@@ -814,6 +781,30 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
         }
     }
     changed
+}
+
+/// Where a segmented control's highlight is now, on its way to the chosen option at `to`.
+pub(super) fn glide(ui: &Ui, id: egui::Id, sel: usize, to: egui::Rect) -> egui::Rect {
+    if ui.style().animation_time == 0.0 {
+        return to;
+    }
+    let now = ui.input(|i| i.time);
+    let rest = (sel, to, to, now - f64::from(BASE));
+    let eased = |since: f64| egui::emath::easing::cubic_out(((now - since) as f32 / BASE).clamp(0.0, 1.0));
+    let between = |from: egui::Rect, to: egui::Rect, t: f32| egui::Rect::from_min_max(from.min.lerp(to.min, t), from.max.lerp(to.max, t));
+    let (_, from, to, since) = ui.ctx().data_mut(|d| {
+        let entry: &mut (usize, egui::Rect, egui::Rect, f64) = d.get_temp_mut_or_insert_with(id, || rest);
+        if entry.0 != sel {
+            *entry = (sel, between(entry.1, entry.2, eased(entry.3)), to, now);
+        } else if (entry.2.min - to.min).length() > 1.0 || (entry.2.max - to.max).length() > 1.0 {
+            *entry = rest;
+        }
+        *entry
+    });
+    if now - since < f64::from(BASE) {
+        ui.ctx().request_repaint();
+    }
+    between(from, to, eased(since))
 }
 
 /// A titled group of settings: one lifted panel, rows split by hairlines.
@@ -1270,8 +1261,8 @@ pub(super) fn search_bar(ui: &mut Ui, search_id: egui::Id, query: &mut String, h
 
 pub(super) fn press_fx(ui: &Ui, resp: &egui::Response, base_fill: Color32) -> (Color32, f32) {
     let enabled = resp.enabled();
-    let hov = motion_linear(ui.ctx(), resp.id.with("hov"), enabled && resp.hovered(), MOTION_HOVER);
-    let prs = motion_t(ui.ctx(), resp.id.with("prs"), enabled && resp.is_pointer_button_down_on(), MOTION_PRESS);
+    let hov = motion_linear(ui.ctx(), resp.id.with("hov"), enabled && resp.hovered(), FAST);
+    let prs = motion_t(ui.ctx(), resp.id.with("prs"), enabled && resp.is_pointer_button_down_on(), FAST);
     let scale = if ui.style().animation_time == 0.0 { 1.0 } else { 1.0 - 0.04 * prs };
     (p().brighten(base_fill, hov), scale)
 }
@@ -1438,8 +1429,8 @@ pub(super) fn icon_button(ui: &mut Ui, glyph: &str, label: &str, primary: bool, 
     let base_fill = if primary { p().accent } else { p().tint };
     let base_ink = if primary { p().on_accent } else { p().muted };
     let (fill, ink) = if enabled { (base_fill, base_ink) } else { (base_fill.gamma_multiply(0.5), base_ink.gamma_multiply(0.5)) };
-    let hov = motion_linear(ui.ctx(), resp.id.with("hov"), enabled && resp.hovered(), MOTION_HOVER);
-    let prs = motion_t(ui.ctx(), resp.id.with("prs"), enabled && resp.is_pointer_button_down_on(), MOTION_PRESS);
+    let hov = motion_linear(ui.ctx(), resp.id.with("hov"), enabled && resp.hovered(), FAST);
+    let prs = motion_t(ui.ctx(), resp.id.with("prs"), enabled && resp.is_pointer_button_down_on(), FAST);
     let scale = if ui.style().animation_time == 0.0 { 1.0 } else { 1.0 - 0.04 * prs };
     let painted = egui::Rect::from_center_size(rect.center(), rect.size() * scale);
     let bg = if primary || !enabled {
@@ -1540,10 +1531,10 @@ mod tests {
         assert_eq!(breathe(&ctx), 1.0);
         crate::theme::follow_system(&ctx, "system", false);
         assert!(ctx.global_style().animation_time > 0.0);
-        let p0 = reveal(&ctx, Instant::now(), 150);
+        let p0 = reveal(&ctx, Instant::now(), BASE);
         assert!((0.0..=1.0).contains(&p0));
         crate::theme::follow_system(&ctx, "system", true);
-        assert_eq!(reveal(&ctx, Instant::now(), 150), 1.0);
+        assert_eq!(reveal(&ctx, Instant::now(), BASE), 1.0);
     }
 
     #[test]

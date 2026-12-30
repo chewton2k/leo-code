@@ -178,9 +178,11 @@ fn status(pr: &Pr) -> (&'static str, Color32, &'static str) {
 }
 
 fn chip(ui: &mut Ui, color: Color32, text: &str) {
-    Frame::new().corner_radius(6).fill(color.gamma_multiply(0.12)).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
-        ui.label(RichText::new(text).font(medium(11.0)).color(color));
-    });
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), medium(11.0), color);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + egui::vec2(12.0, 4.0), Sense::hover());
+    ui.painter().rect_filled(rect, 6, color.gamma_multiply(0.12));
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
 }
 
 fn meta(ui: &mut Ui, pull: &PullInfo) {
@@ -636,17 +638,18 @@ impl Detail {
         );
         let font = medium(if compact { 11.5 } else { 12.5 });
         let tabs = [DetailTab::Overview, DetailTab::Changes, DetailTab::Checks];
-        let job_for = |tab: DetailTab, active: bool| -> egui::text::LayoutJob {
+        let job_for = |tab: DetailTab, on: f32| -> egui::text::LayoutJob {
             let mut job = egui::text::LayoutJob::default();
-            let base = if active { p().page } else { p().muted };
+            let ink = |color: Color32| color.lerp_to_gamma(p().page, on);
+            let base = ink(p().muted);
             let fmt = |color: Color32, f: egui::FontId| egui::text::TextFormat::simple(f, color);
             match tab {
                 DetailTab::Overview => job.append("Overview", 0.0, fmt(base, font.clone())),
                 DetailTab::Changes => {
                     job.append("Changes", 0.0, fmt(base, font.clone()));
                     if !compact {
-                        job.append(&format!(" +{}", pull.added), 0.0, fmt(if active { p().page } else { p().good }, mono(11.0)));
-                        job.append(&format!(" −{}", pull.removed), 0.0, fmt(if active { p().page } else { p().bad }, mono(11.0)));
+                        job.append(&format!(" +{}", pull.added), 0.0, fmt(ink(p().good), mono(11.0)));
+                        job.append(&format!(" −{}", pull.removed), 0.0, fmt(ink(p().bad), mono(11.0)));
                     }
                 }
                 DetailTab::Checks => {
@@ -659,9 +662,8 @@ impl Detail {
                         } else {
                             (passed, icon::CHECK, p().good)
                         };
-                        let ink = if active { p().page } else { color };
-                        job.append(&format!(" {count}"), 0.0, fmt(ink, font.clone()));
-                        job.append(glyph, 2.0, fmt(ink, icon_font(11.0)));
+                        job.append(&format!(" {count}"), 0.0, fmt(ink(color), font.clone()));
+                        job.append(glyph, 2.0, fmt(ink(color), icon_font(11.0)));
                     }
                 }
             }
@@ -671,24 +673,27 @@ impl Detail {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
-                for tab in tabs {
+                let highlight = ui.painter().add(egui::Shape::Noop);
+                for (at, tab) in tabs.into_iter().enumerate() {
                     let active = self.tab == tab;
-                    let galley = ui.painter().layout_job(job_for(tab, active));
-                    let pad = if compact { egui::vec2(7.0, 4.0) } else { egui::vec2(10.0, 4.0) };
-                    let (rect, resp) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::click());
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if active {
-                        ui.painter().rect_filled(rect, 7, p().link);
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(rect, 7, p().wash);
-                    }
-                    let pos = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0);
-                    ui.painter().galley(pos, galley, if active { p().page } else { p().muted });
                     let name = match tab {
                         DetailTab::Overview => "Overview",
                         DetailTab::Changes => "Changes",
                         DetailTab::Checks => "Checks",
                     };
+                    let on = motion_linear(ui.ctx(), ui.id().with(("pull-tab", name)), active, BASE);
+                    let galley = ui.painter().layout_job(job_for(tab, on));
+                    let pad = if compact { egui::vec2(7.0, 4.0) } else { egui::vec2(10.0, 4.0) };
+                    let (rect, resp) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if active {
+                        let pill = glide(ui, ui.id().with("pull-tab-pill"), at, rect);
+                        ui.painter().set(highlight, egui::Shape::rect_filled(pill, 7, p().link));
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(rect, 7, p().wash);
+                    }
+                    let pos = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0);
+                    ui.painter().galley(pos, galley, p().muted);
                     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, active, name));
                     if resp.clicked() {
                         self.tab = tab;
@@ -1568,7 +1573,7 @@ fn comment_dialog(ctx: &egui::Context, pull: &PullInfo, text: &mut String, previ
     let (mut cancel, mut send) = (false, false);
     let pr = &pull.pr;
     let (_, owner, repo) = github::repo_of(&pr.url).unwrap();
-    let modal = dialog(ctx, egui::Id::new(("comment-pull", &pr.url))).show(ctx, |ui| {
+    let modal = dialog(ctx, egui::Id::new("comment-pull")).show(ctx, |ui| {
         ui.set_width((ctx.content_rect().width() - 80.0).clamp(240.0, 500.0));
         ui.label(RichText::new(format!("{owner}/{repo} #{}", pr.number)).font(medium(16.0)));
         if *previewing {
@@ -1627,7 +1632,7 @@ fn confirm(ctx: &egui::Context, preview: &mut Preview, answer: &Answer, cleaned:
     let pull = preview.pull.clone();
     let pr = &pull.pr;
     let (_, owner, repo) = github::repo_of(&pr.url).unwrap();
-    let modal = dialog(ctx, egui::Id::new(("post-pull", &pr.url, preview.index))).show(ctx, |ui| {
+    let modal = dialog(ctx, egui::Id::new("post-pull")).show(ctx, |ui| {
         ui.set_width((ctx.content_rect().width() - 80.0).clamp(240.0, 500.0));
         ui.label(RichText::new(format!("{owner}/{repo} #{}", pr.number)).font(medium(16.0)));
         let verb = if preview.title.is_some() {

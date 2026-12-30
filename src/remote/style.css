@@ -42,6 +42,9 @@
   --shadow-lg: rgba(60, 50, 35, 0.2);
   --sky-opacity: 0.22;
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --fast: 120ms;
+  --base: 180ms;
+  --slow: 240ms;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
   --radius-card: 20px;
@@ -167,7 +170,7 @@ body {
   pointer-events: none;
   z-index: 0;
   opacity: var(--sky-opacity);
-  transition: opacity 320ms ease;
+  transition: opacity var(--slow) ease;
 }
 
 header,
@@ -195,7 +198,7 @@ button {
   border-radius: var(--radius-control);
   font-weight: 500;
   cursor: pointer;
-  transition: transform 140ms var(--ease-out), background-color 160ms ease, color 160ms ease, opacity 160ms ease;
+  transition: transform var(--fast) var(--ease-out), background-color var(--fast) ease, color var(--fast) ease, opacity var(--fast) ease;
 }
 
 button:active:not(:disabled) {
@@ -232,7 +235,7 @@ header {
   gap: 10px;
   padding: calc(10px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 10px max(16px, env(safe-area-inset-left));
   background: transparent;
-  transition: background-color 220ms ease, border-color 220ms ease, backdrop-filter 220ms ease;
+  transition: background-color var(--base) ease, border-color var(--base) ease, backdrop-filter var(--base) ease;
   border-bottom: 1px solid transparent;
 }
 
@@ -404,7 +407,7 @@ main {
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
   padding: calc(86px + var(--note-h, 0px) + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right), (100% - 680px) / 2) calc(104px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left), (100% - 680px) / 2);
-  transition: padding-top 220ms var(--ease-spring);
+  transition: padding-top var(--base) var(--ease-spring);
 }
 
 main.has-subtitle {
@@ -428,19 +431,19 @@ main > * {
 }
 
 main.nav-forward {
-  animation: slideFromRight 280ms var(--ease-spring);
+  animation: slideFromRight var(--slow) var(--ease-spring);
 }
 
 main.nav-back {
-  animation: slideFromLeft 280ms var(--ease-spring);
+  animation: slideFromLeft var(--slow) var(--ease-spring);
 }
 
 main.nav-tab-next {
-  animation: tabFromRight 220ms var(--ease-out);
+  animation: tabFromRight var(--base) var(--ease-out);
 }
 
 main.nav-tab-prev {
-  animation: tabFromLeft 220ms var(--ease-out);
+  animation: tabFromLeft var(--base) var(--ease-out);
 }
 
 @keyframes slideFromRight {
@@ -488,7 +491,7 @@ main.nav-tab-prev {
 }
 
 .msg-enter {
-  animation: msgIn 220ms var(--ease-out);
+  animation: msgIn var(--base) var(--ease-out);
 }
 
 @keyframes msgIn {
@@ -529,7 +532,7 @@ main.nav-tab-prev {
   transform: translateY(-10px);
   visibility: hidden;
   pointer-events: none;
-  transition: opacity 200ms ease, transform 240ms var(--ease-spring), visibility 200ms ease;
+  transition: opacity var(--base) ease, transform var(--slow) var(--ease-spring), visibility var(--base) ease;
 }
 
 #note.is-visible {
@@ -1119,7 +1122,7 @@ small {
 .usage-fill {
   height: 100%;
   border-radius: 999px;
-  transition: width 320ms var(--ease-out);
+  transition: width var(--slow) var(--ease-out);
 }
 
 .usage-fill.claude { background: var(--bar-claude); }
@@ -1210,7 +1213,7 @@ small {
   opacity: 0;
   pointer-events: none;
   transform: translate(-50%, -44px) scale(0.75);
-  transition: transform 280ms var(--ease-spring), opacity 200ms ease;
+  transition: transform var(--slow) var(--ease-spring), opacity var(--base) ease;
   will-change: transform, opacity;
 }
 
@@ -1267,7 +1270,7 @@ main.is-ptr-pulling {
 }
 
 main.is-ptr-settling {
-  transition: transform 280ms var(--ease-spring);
+  transition: transform var(--slow) var(--ease-spring);
 }
 
 /* Floating translucent bottom tab bar */
@@ -1287,7 +1290,7 @@ main.is-ptr-settling {
   opacity: 0;
   transform: translateY(20px);
   visibility: hidden;
-  transition: transform 280ms var(--ease-spring), opacity 200ms ease, visibility 200ms ease;
+  transition: transform var(--slow) var(--ease-spring), opacity var(--base) ease, visibility var(--base) ease;
 }
 
 .tabbar.is-visible {
@@ -1325,7 +1328,7 @@ main.is-ptr-settling {
   background: var(--tab-active);
   box-shadow: 0 2px 8px var(--tab-active-shadow);
   transform: translateX(calc(var(--tab-index) * 100%));
-  transition: transform 320ms var(--ease-spring);
+  transition: transform var(--slow) var(--ease-spring);
   pointer-events: none;
 }
 
@@ -1446,7 +1449,7 @@ input,
   border: 1px solid var(--line);
   border-radius: var(--radius-control);
   font-size: 16px;
-  transition: border-color 140ms ease, background-color 140ms ease;
+  transition: border-color var(--fast) ease, background-color var(--fast) ease;
 }
 
 input:focus,
@@ -1569,7 +1572,7 @@ input:focus,
   height: 100%;
   object-fit: cover;
   opacity: 0;
-  transition: opacity 220ms ease;
+  transition: opacity var(--base) ease;
 }
 
 .media-thumb img.is-loaded {
@@ -1607,7 +1610,7 @@ input:focus,
   height: 100%;
   object-fit: cover;
   opacity: 0;
-  transition: opacity 220ms ease;
+  transition: opacity var(--base) ease;
 }
 
 .media-card-frame img.is-loaded {
@@ -1704,7 +1707,7 @@ input:focus,
   color: #eef0f6;
   touch-action: none;
   opacity: 0;
-  transition: opacity 180ms ease;
+  transition: opacity var(--base) ease;
 }
 
 .media-viewer.is-open {
@@ -1811,7 +1814,7 @@ input:focus,
 }
 
 .media-viewer-stage img.is-settling {
-  transition: transform 200ms var(--ease-out);
+  transition: transform var(--base) var(--ease-out);
 }
 
 .media-fit {
@@ -1978,7 +1981,7 @@ pre code {
   font-size: 13.5px;
   font-weight: 500;
   line-height: 1.35;
-  transition: color 140ms ease, background-color 140ms ease;
+  transition: color var(--fast) ease, background-color var(--fast) ease;
 }
 
 .tool-group > summary:active,
@@ -2018,7 +2021,7 @@ pre code {
   stroke: currentColor;
   stroke-width: 2;
   opacity: 0.6;
-  transition: transform 200ms var(--ease-out);
+  transition: transform var(--base) var(--ease-out);
 }
 
 .tool-group[data-open="true"] > summary .tool-chevron,
@@ -2036,7 +2039,7 @@ pre code {
   display: grid;
   grid-template-rows: 0fr;
   opacity: 0;
-  transition: grid-template-rows 240ms var(--ease-out), opacity 180ms ease;
+  transition: grid-template-rows var(--slow) var(--ease-out), opacity var(--base) ease;
 }
 
 .tool-collapse-inner {
@@ -2631,7 +2634,7 @@ summary.check-line {
   transform: translate(-50%, 10px);
   visibility: hidden;
   pointer-events: none;
-  transition: opacity 180ms ease, transform 240ms var(--ease-spring), visibility 180ms ease;
+  transition: opacity var(--base) ease, transform var(--slow) var(--ease-spring), visibility var(--base) ease;
 }
 
 .jump-latest.is-visible {
@@ -2663,7 +2666,7 @@ summary.check-line {
   opacity: 0;
   transform: translateY(24px);
   visibility: hidden;
-  transition: transform 280ms var(--ease-spring), opacity 200ms ease, visibility 200ms ease;
+  transition: transform var(--slow) var(--ease-spring), opacity var(--base) ease, visibility var(--base) ease;
 }
 
 #composer.is-visible {
@@ -2721,15 +2724,15 @@ summary.check-line {
   border-radius: 14px;
   font-size: 13px;
   box-shadow: 0 3px 12px var(--shadow);
-  transition: opacity 160ms ease, transform 160ms var(--ease-out);
+  transition: opacity var(--fast) ease, transform var(--fast) var(--ease-out);
 }
 
 .pending-chip.is-entering {
-  animation: msgIn 180ms var(--ease-out);
+  animation: msgIn var(--base) var(--ease-out);
 }
 
 .pending-chip.is-removing {
-  animation: chipOut 160ms var(--ease-out) forwards;
+  animation: chipOut var(--fast) var(--ease-out) forwards;
   pointer-events: none;
 }
 
@@ -2826,7 +2829,7 @@ summary.check-line {
   box-shadow: 0 6px 24px var(--shadow-lg);
   -webkit-backdrop-filter: blur(24px) saturate(170%);
   backdrop-filter: blur(24px) saturate(170%);
-  transition: border-color 180ms ease, border-radius 220ms var(--ease-out), padding 220ms var(--ease-out), height 200ms var(--ease-out), box-shadow 180ms ease;
+  transition: border-color var(--base) ease, border-radius var(--base) var(--ease-out), padding var(--base) var(--ease-out), height var(--base) var(--ease-out), box-shadow var(--base) ease;
 }
 
 .box:has(textarea:focus) {
@@ -2946,7 +2949,7 @@ summary.check-line {
   border-radius: 999px;
   font-size: 14px;
   font-weight: 500;
-  transition: background-color 160ms ease, padding 180ms var(--ease-out);
+  transition: background-color var(--fast) ease, padding var(--base) var(--ease-out);
 }
 
 #model-chip:active:not(:disabled) {
@@ -2979,7 +2982,7 @@ summary.check-line {
   border-right: 1.6px solid var(--muted);
   border-bottom: 1.6px solid var(--muted);
   transform: rotate(45deg);
-  transition: transform 200ms var(--ease-out);
+  transition: transform var(--base) var(--ease-out);
 }
 
 #model-chip[aria-expanded="true"] .caret {
@@ -3025,7 +3028,7 @@ summary.check-line {
   opacity: 0;
   pointer-events: none;
   visibility: hidden;
-  transition: opacity 240ms ease, visibility 240ms ease;
+  transition: opacity var(--slow) ease, visibility var(--slow) ease;
 }
 
 .sheet-backdrop.is-open {
@@ -3052,14 +3055,14 @@ summary.check-line {
   transform: translateY(104%);
   pointer-events: none;
   visibility: hidden;
-  transition: transform 320ms var(--ease-spring), visibility 320ms ease;
+  transition: transform var(--slow) var(--ease-spring), visibility var(--slow) ease;
 }
 
 .sheet.is-open {
   transform: translateY(0);
   pointer-events: auto;
   visibility: visible;
-  transition: transform 320ms var(--ease-spring);
+  transition: transform var(--slow) var(--ease-spring);
 }
 
 .sheet.is-dragging {
@@ -3245,7 +3248,7 @@ summary.check-line {
   gap: 2px;
   min-height: 50px;
   border-radius: 14px;
-  transition: background-color 140ms ease;
+  transition: background-color var(--fast) ease;
 }
 
 .picker-model-row.is-selected {
@@ -3811,7 +3814,7 @@ summary.check-line {
 }
 
 .fold-turn {
-  transition: transform 200ms var(--ease-out);
+  transition: transform var(--base) var(--ease-out);
 }
 
 .fold-turn.is-open {
@@ -3823,7 +3826,7 @@ summary.check-line {
   grid-template-rows: 0fr;
   opacity: 0;
   visibility: hidden;
-  transition: grid-template-rows 260ms var(--ease-out), opacity 180ms ease, visibility 260ms;
+  transition: grid-template-rows var(--slow) var(--ease-out), opacity var(--base) ease, visibility var(--slow);
 }
 
 .disclosure-fold.is-open {
@@ -4005,7 +4008,7 @@ main.sub.barred {
   background: var(--tint);
   border: 1.5px solid transparent;
   cursor: pointer;
-  transition: background-color 160ms ease, border-color 160ms ease;
+  transition: background-color var(--fast) ease, border-color var(--fast) ease;
 }
 
 .sheet-stack .choice[aria-checked="true"] {
@@ -4215,7 +4218,7 @@ button.row.setting:disabled {
   border-radius: 999px;
   background: var(--tint);
   box-shadow: inset 0 0 0 1px var(--line);
-  transition: background-color 200ms ease;
+  transition: background-color var(--base) ease;
 }
 
 .switch::after {
@@ -4227,7 +4230,7 @@ button.row.setting:disabled {
   height: 25px;
   border-radius: 50%;
   background: var(--muted);
-  transition: transform 260ms var(--ease-spring), background-color 200ms ease;
+  transition: transform var(--slow) var(--ease-spring), background-color var(--base) ease;
 }
 
 [aria-checked="true"] > .switch {
@@ -4283,7 +4286,7 @@ button.row.setting:disabled {
   transform: translateY(calc(-100% - 24px));
   visibility: hidden;
   pointer-events: none;
-  transition: transform 320ms var(--ease-spring), opacity 320ms ease, visibility 320ms;
+  transition: transform var(--slow) var(--ease-spring), opacity var(--slow) ease, visibility var(--slow);
 }
 
 .notify-banner.is-visible {
@@ -4496,7 +4499,7 @@ button.row.setting:disabled {
   height: 30px;
   border-radius: 999px;
   background: var(--tint);
-  transition: background-color 200ms ease;
+  transition: background-color var(--base) ease;
 }
 
 .notify-switch::after {
@@ -4509,7 +4512,7 @@ button.row.setting:disabled {
   border-radius: 999px;
   background: #fff;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
-  transition: transform 240ms var(--ease-spring);
+  transition: transform var(--slow) var(--ease-spring);
 }
 
 .notify-toggle[aria-checked="true"] .notify-switch {
@@ -4636,7 +4639,7 @@ pre {
 }
 
 button.s-row {
-  transition: background-color 150ms ease;
+  transition: background-color var(--fast) ease;
 }
 
 button.s-row:active:not(:disabled) {
@@ -4814,7 +4817,7 @@ button.s-row:disabled {
   border-radius: 10px;
   background: var(--pill);
   box-shadow: 0 1px 3px var(--shadow);
-  transition: transform 250ms var(--ease-out);
+  transition: transform var(--slow) var(--ease-out);
 }
 
 .s-seg > button {
@@ -4831,7 +4834,7 @@ button.s-row:disabled {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  transition: color 150ms ease;
+  transition: color var(--fast) ease;
 }
 
 .s-seg > button:active:not(:disabled) {
@@ -4851,7 +4854,7 @@ button.s-row:disabled {
   border-radius: 16px;
   background: var(--tint);
   box-shadow: inset 0 0 0 1px var(--card-line);
-  transition: background-color 220ms ease;
+  transition: background-color var(--base) ease;
 }
 
 .s-switch > i {
@@ -4862,7 +4865,7 @@ button.s-row:disabled {
   height: 24px;
   border-radius: 50%;
   background: var(--faint);
-  transition: transform 240ms var(--ease-out), background-color 200ms ease;
+  transition: transform var(--slow) var(--ease-out), background-color var(--base) ease;
 }
 
 [aria-checked="true"] > .s-switch {
@@ -4888,7 +4891,7 @@ button.s-row:disabled {
   place-items: center;
   flex: none;
   color: transparent;
-  transition: background-color 200ms ease, box-shadow 200ms ease, color 150ms ease;
+  transition: background-color var(--base) ease, box-shadow var(--base) ease, color var(--fast) ease;
 }
 
 .s-tick svg {
@@ -4897,7 +4900,7 @@ button.s-row:disabled {
   fill: none;
   stroke: transparent;
   stroke-width: 2.6;
-  transition: stroke 150ms ease;
+  transition: stroke var(--fast) ease;
 }
 
 [aria-checked="true"] > .s-tick,
@@ -4988,7 +4991,7 @@ main.sub {
   border: 2.5px solid var(--accent);
   opacity: 0;
   transform: scale(1.03);
-  transition: opacity 220ms ease, transform 220ms var(--ease-out);
+  transition: opacity var(--base) ease, transform var(--base) var(--ease-out);
   pointer-events: none;
 }
 
@@ -5156,7 +5159,7 @@ main.sub {
   border: 2.5px solid var(--text);
   opacity: 0;
   transform: scale(0.86);
-  transition: opacity 200ms ease, transform 220ms var(--ease-out);
+  transition: opacity var(--base) ease, transform var(--base) var(--ease-out);
 }
 
 .s-swatches button[aria-checked="true"]::after {
@@ -5223,7 +5226,7 @@ main.sub {
   padding: 14px 0;
   overflow: hidden;
   font-size: var(--cs, 13px);
-  transition: font-size 220ms var(--ease-out);
+  transition: font-size var(--base) var(--ease-out);
 }
 
 .s-codebox > div {
@@ -5574,7 +5577,7 @@ main.sub {
   font-weight: 600;
   background: var(--bad);
   opacity: 0;
-  transition: opacity 120ms ease;
+  transition: opacity var(--fast) ease;
 }
 
 .swipe-action.is-stop {
@@ -5589,7 +5592,7 @@ main.sub {
 .swipe-wrap > .row {
   position: relative;
   background: var(--raised);
-  transition: transform 220ms var(--ease-out);
+  transition: transform var(--base) var(--ease-out);
   touch-action: pan-y;
 }
 
@@ -5901,14 +5904,14 @@ header[data-mode="chat"]:has(#run-btn:not([hidden])) .header-pill .pill-btn {
   display: grid;
   grid-template-rows: 0fr;
   position: relative;
-  transition: grid-template-rows var(--d-med) var(--out);
+  transition: grid-template-rows var(--slow) var(--ease-out);
 }
 
 .s-acc > div {
   overflow: hidden;
   min-height: 0;
   visibility: hidden;
-  transition: visibility 0s var(--d-med);
+  transition: visibility 0s var(--slow);
 }
 
 .s-acc.is-open {
@@ -5938,7 +5941,7 @@ header[data-mode="chat"]:has(#run-btn:not([hidden])) .header-pill .pill-btn {
   font: 500 30px var(--mono);
   letter-spacing: .12em;
   text-transform: uppercase;
-  transition: border-color var(--d-quick);
+  transition: border-color var(--fast);
 }
 
 .s-codein:focus {
@@ -6713,7 +6716,7 @@ main.terminal.is-kb .term-tools {
   border-radius: 99px;
   color: var(--text);
   font: 500 16px var(--mono);
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color var(--fast) ease, color var(--fast) ease;
 }
 
 .term-key:active:not(:disabled) {
