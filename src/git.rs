@@ -755,6 +755,13 @@ pub fn unpushed(cwd: &str) -> Option<usize> {
     git_timed(cwd, &["rev-list", "--count", "HEAD", "--not", "--remotes=origin"], READ_TIMEOUT).ok()?.trim().parse().ok()
 }
 
+pub fn pull_rebase(cwd: &str) -> Result<(), String> {
+    let branch = current_branch(cwd).ok_or("This folder is not on a branch")?;
+    git(cwd, &["pull", "--rebase", "origin", &branch]).map(drop).inspect_err(|_| {
+        let _ = git(cwd, &["rebase", "--abort"]);
+    })
+}
+
 pub fn push_head(cwd: &str) -> Result<(), String> {
     git(cwd, &["push", "-u", "origin", "HEAD"]).map(drop)
 }
@@ -2441,6 +2448,53 @@ pub(crate) mod pull_worktree_tests {
         for url in ["https://github.com/notorbit/web", "https://github.com/x/orbit/web", "https://evil.example/orbit/web", "https://github.com.evil.example/orbit/web", "https://github.com@evil.example/orbit/web", "git@evil.example:orbit/web.git", "/tmp/orbit/web.git", "http://github.com/orbit/web", "https://localhost/orbit/web", "file:///orbit/web"] {
             assert!(!points_at(url, web), "{url}");
         }
+    }
+
+    #[test]
+    fn pulling_replays_local_commits_and_leaves_a_conflict_untouched() {
+        let dir = crate::core::tests::TestDir::new();
+        let at = |p: &str| dir.0.join(p).to_string_lossy().into_owned();
+        let run = |cwd: &str, args: &[&str]| {
+            let out = Command::new("git").args(args).current_dir(cwd).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let (bare, mine, theirs) = (at("web.git"), at("mine"), at("theirs"));
+        std::fs::create_dir_all(at("")).unwrap();
+        run(&at(""), &["init", "-q", "--bare", "-b", "main", &bare]);
+        let commit = |repo: &str, file: &str, text: &str| {
+            std::fs::write(format!("{repo}/{file}"), text).unwrap();
+            run(repo, &["add", file]);
+            run(repo, &["commit", "-q", "-m", text]);
+        };
+        for repo in [&mine, &theirs] {
+            run(&at(""), &["clone", "-q", &bare, repo]);
+            for pair in [["user.name", "t"], ["user.email", "t@t"], ["commit.gpgsign", "false"]] {
+                run(repo, &["config", pair[0], pair[1]]);
+            }
+            if repo == &mine {
+                commit(repo, "a", "first");
+                run(repo, &["push", "-q", "origin", "HEAD:main"]);
+            }
+        }
+        commit(&theirs, "b", "theirs");
+        run(&theirs, &["push", "-q", "origin", "HEAD:main"]);
+        commit(&mine, "c", "mine");
+        assert!(push_head(&mine).unwrap_err().contains("rejected"));
+        pull_rebase(&mine).unwrap();
+        push_head(&mine).unwrap();
+
+        commit(&theirs, "d", "one side");
+        assert!(push_head(&theirs).is_err());
+        run(&theirs, &["pull", "-q", "--rebase", "origin", "main"]);
+        run(&theirs, &["push", "-q", "origin", "HEAD:main"]);
+        commit(&theirs, "a", "their edit");
+        run(&theirs, &["push", "-q", "origin", "HEAD:main"]);
+        commit(&mine, "a", "my edit");
+        let before = run(&mine, &["rev-parse", "HEAD"]);
+        assert!(pull_rebase(&mine).is_err());
+        assert_eq!(run(&mine, &["rev-parse", "HEAD"]), before);
+        assert_eq!(run(&mine, &["status", "--porcelain"]), "");
     }
 
     #[test]

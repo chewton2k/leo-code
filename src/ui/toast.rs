@@ -40,6 +40,7 @@ pub(super) enum ToastAction {
     Unsettle(Vec<String>),
     OpenProject(String),
     ShowImport,
+    Pull(String),
     UndoDiscard(Box<diff::Undo>),
 }
 
@@ -176,7 +177,7 @@ impl App {
             .constrain_to(content)
             .fade_in(false)
             .show(ctx, |ui| {
-                ui.set_max_width(max_width);
+                ui.set_width(max_width);
                 ui.spacing_mut().item_spacing.y = 8.0;
                 for (index, toast) in self.toasts.iter().enumerate() {
                     let (progress, lift_y) = toast.alpha(ctx, now);
@@ -190,6 +191,7 @@ impl App {
                             .outer_margin(Margin { top: lift_y, bottom: 0, ..Margin::ZERO })
                             .shadow(pop())
                             .show(ui, |ui| {
+                                ui.set_width(max_width - 26.0);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     ui.set_min_height(24.0);
@@ -203,16 +205,14 @@ impl App {
                                     let (title, detail) = toast.text.split_once(" — ").unwrap_or((&toast.text, ""));
                                     let text_max = (ui.available_width() - controls_w).max(40.0);
                                     ui.vertical(|ui| {
-                                        ui.set_max_width(text_max);
-                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.set_width(text_max);
+                                        ui.spacing_mut().item_spacing.y = 2.0;
                                         if detail.is_empty() {
                                             ui.add_space(7.0);
                                         }
-                                        ui.add(egui::Label::new(RichText::new(title).font(medium(13.0)).color(p().text)).truncate())
-                                            .on_hover_text(&toast.text);
+                                        wrapped(ui, title, medium(13.0), p().text, 3).on_hover_text(&toast.text);
                                         if !detail.is_empty() {
-                                            ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(p().faint)).truncate())
-                                                .on_hover_text(&toast.text);
+                                            wrapped(ui, detail, egui::FontId::proportional(12.0), p().faint, 4).on_hover_text(&toast.text);
                                         }
                                     });
                                     if let Some((label, action)) = &toast.action {
@@ -247,6 +247,7 @@ impl App {
                 Some((_, ToastAction::Unarchive(id))) => self.core.set_archived(&id, false),
                 Some((_, ToastAction::OpenProject(id))) => self.select_project(id),
                 Some((_, ToastAction::ShowImport)) => self.open_project(),
+                Some((_, ToastAction::Pull(path))) => self.start_pull(ctx, path),
                 Some((label, ToastAction::UndoDiscard(undo))) if !self.start_review(ctx, diff::Work::Undo((*undo).clone())) => {
                     let text = format!("Git is busy — {} is still discarded", undo.request.target.path);
                     self.toast_with_action(text, label, ToastAction::UndoDiscard(undo));
@@ -276,6 +277,12 @@ fn badge(ui: &mut Ui, provider: Option<Provider>, glyph: &str, color: egui::Colo
     let corner = rect.right_bottom() - egui::vec2(4.0, 4.0);
     ui.painter().circle_filled(corner, 5.5, p().raised);
     ui.painter().circle_filled(corner, 3.5, color);
+}
+
+fn wrapped(ui: &mut Ui, text: &str, font: egui::FontId, color: egui::Color32, rows: usize) -> egui::Response {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, ui.available_width());
+    job.wrap.max_rows = rows;
+    ui.add(egui::Label::new(job))
 }
 
 /// Width and offsets from the bottom right: the empty margin beside the composer when a toast fits there, else above it.

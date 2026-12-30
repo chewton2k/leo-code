@@ -61,6 +61,11 @@ fn drop_place(order: &[Section], centres: &[(Section, f32)], dragged: Section, c
 }
 
 impl App {
+    fn agent_heading(&self) -> Option<(crate::state::Provider, String)> {
+        let thread = &self.focused.as_ref()?.1;
+        Some((thread.provider, model_label(&self.core.lock(), &thread.model)))
+    }
+
     pub(super) fn panel_sections(&mut self, ui: &mut Ui) {
         let mut order = self.side.order.clone().unwrap_or_else(|| ordered(&self.core.lock().settings.panel_order));
         let mut centres = Vec::new();
@@ -93,13 +98,24 @@ impl App {
             let mut body = |ui: &mut Ui| card.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    let (header, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
-                    ui.painter().text(header.left_center() + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, section.title(), medium(12.0), p().faint);
+                    let titled = matches!(section, Section::Git | Section::Agent);
+                    let (header, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), if titled { 18.0 } else { 10.0 }), Sense::hover());
+                    let start = header.left_center() + egui::vec2(8.0, 0.0);
+                    if section == Section::Git {
+                        ui.painter().text(start, egui::Align2::LEFT_CENTER, section.title(), medium(12.0), p().faint);
+                    } else if section == Section::Agent && let Some((provider, label)) = self.agent_heading() {
+                        ui.put(egui::Rect::from_center_size(start + egui::vec2(7.0, 0.0), egui::Vec2::splat(14.0)), provider_logo(provider, 14.0));
+                        let room = (header.width() - 60.0).max(1.0);
+                        let galley = egui::WidgetText::from(RichText::new(format!("{} · {label}", provider.name())).font(medium(12.0)).color(p().muted))
+                            .into_galley(ui, Some(egui::TextWrapMode::Truncate), room, medium(12.0));
+                        ui.painter().galley(start + egui::vec2(21.0, -galley.size().y / 2.0), galley, p().muted);
+                    }
                     if !first && !lifted {
                         ui.painter().hline(header.x_range().shrink(8.0), header.top() - 8.0, Stroke::new(1.0, p().line));
                     }
-                    grip = egui::Rect::from_center_size(header.right_center() - egui::vec2(16.0, 0.0), egui::vec2(24.0, 18.0));
-                    ui.add_space(6.0);
+                    let at = if titled { header.right_center() - egui::vec2(16.0, 0.0) } else { header.center() };
+                    grip = egui::Rect::from_center_size(at, egui::vec2(24.0, header.height()));
+                    ui.add_space(if titled { 6.0 } else { 0.0 });
                     match section {
                         Section::Workspace => self.folder_rows(ui),
                         Section::Git => self.git_rows(ui),
@@ -124,7 +140,8 @@ impl App {
             handle.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Move the {title} section")));
             if ui.rect_contains_pointer(rect) || lifted || handle.has_focus() {
                 let ink = if handle.hovered() || lifted || handle.has_focus() { p().text } else { p().muted };
-                ui.painter().text(grip.center(), egui::Align2::CENTER_CENTER, icon::DOTS_SIX_VERTICAL, icon_font(17.0), ink);
+                let (glyph, size) = if grip.height() < 14.0 { (icon::DOTS_SIX, 14.0) } else { (icon::DOTS_SIX_VERTICAL, 17.0) };
+                ui.painter().text(grip.center(), egui::Align2::CENTER_CENTER, glyph, icon_font(size), ink);
             }
             if handle.drag_started()
                 && let Some(at) = pointer

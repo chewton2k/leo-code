@@ -1,10 +1,9 @@
 use super::*;
 use egui::{AtomExt as _, Button, Label, Modifiers};
 
-const WIDTH: f32 = 540.0;
-const HEIGHT: f32 = 288.0;
+const WIDTH: f32 = 400.0;
+const HEIGHT: f32 = 264.0;
 const RAIL: f32 = 36.0;
-const EFFORTS: f32 = 160.0;
 const KEYS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
 
 type Model = (Provider, String, String);
@@ -113,7 +112,6 @@ impl App {
         let mut view: View = ui.data(|d| d.get_temp(id)).unwrap_or_default();
         menu_rows(ui);
         let width = (ui.ctx().content_rect().width() - 48.0).clamp(240.0, WIDTH);
-        let narrow = width < 450.0;
         ui.set_width(width);
         ui.horizontal_top(|ui| {
             ui.set_height(HEIGHT);
@@ -122,55 +120,44 @@ impl App {
                 self.picker_rail(ui, &settings, &mut view);
             });
             ui.separator();
-            let efforts = self.efforts_for(&view);
-            let list = width - RAIL - if !narrow && efforts.is_some() { EFFORTS + 40.0 } else { 24.0 };
             ui.vertical(|ui| {
-                ui.set_width(list);
+                ui.set_width(width - RAIL - 24.0);
                 self.picker_list(ui, &models, &settings, &mut view);
             });
-            if let Some(provider) = efforts.filter(|_| !narrow) {
-                ui.separator();
-                ui.vertical(|ui| {
-                    ui.set_width(EFFORTS);
-                    self.picker_efforts(ui, &models, &settings, provider);
-                });
-            }
         });
-        if let Some(provider) = self.efforts_for(&view).filter(|_| narrow) {
+        if let Some(provider) = self.efforts_for(&view) {
             ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(tag("Reasoning"));
-                let shown = if self.model == AUTO { "Choose".into() } else { effort_label(&self.effort) };
-                ui.menu_button(shown, |ui| {
-                    ui.set_width(EFFORTS);
-                    self.picker_efforts(ui, &models, &settings, provider);
-                });
-            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| self.picker_efforts(ui, &models, &settings, provider));
         }
         if approvals {
             ui.separator();
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.add(text("Approvals · all threads", p().muted));
-                let mut autonomous = settings.autonomous;
-                let area = ui.scope(|ui| segmented(ui, &mut autonomous, &[(false, "Ask first"), (true, "Run freely")], Some("Approvals for all threads")));
-                self.hot.insert("picker-approvals", area.response.rect);
-                if area.inner {
-                    self.change_settings(|s| s.autonomous = autonomous);
-                }
-                let project = self.project.as_ref().filter(|_| !self.show_settings && !walled).and_then(|id| self.core.lock().project(id)?.overrides.autonomous);
-                let note = match project {
-                    Some(true) => "This project runs freely",
-                    Some(false) => "This project asks first",
-                    None if autonomous && !walled => "Destructive commands are refused",
-                    None => "Risky commands wait for you",
-                };
-                if project.is_some() {
-                    ui.label(tag(note));
-                } else {
+            ui.add_space(2.0);
+            let mut autonomous = settings.autonomous;
+            let project = self.project.as_ref().filter(|_| !self.show_settings && !walled).and_then(|id| self.core.lock().project(id)?.overrides.autonomous);
+            let note = match project {
+                Some(true) => "This project runs freely",
+                Some(false) => "This project asks first",
+                None if autonomous && !walled => "Destructive commands are refused",
+                None => "Risky commands wait for you",
+            };
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.add(text("Approvals, all threads", p().muted));
+                if project.is_none() {
                     info(ui, note);
                 }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let area = ui.scope(|ui| segmented(ui, &mut autonomous, &[(false, "Ask first"), (true, "Run freely")], Some("Approvals for all threads")));
+                    self.hot.insert("picker-approvals", area.response.rect);
+                    if area.inner {
+                        self.change_settings(|s| s.autonomous = autonomous);
+                    }
+                });
             });
+            if project.is_some() {
+                ui.label(tag(note));
+            }
         }
         ui.data_mut(|d| d.insert_temp(id, view));
     }
@@ -246,8 +233,12 @@ impl App {
     }
 
     fn picker_list(&mut self, ui: &mut Ui, models: &[Model], settings: &crate::state::Settings, view: &mut View) {
-        let search = ui.add(text_field(egui::TextEdit::singleline(&mut view.query)).hint_text("Search models").desired_width(f32::INFINITY));
-        ui.add_space(4.0);
+        let search = ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.add(Label::new(ico(icon::MAGNIFYING_GLASS).color(p().muted)).selectable(false));
+            ui.add(egui::TextEdit::singleline(&mut view.query).frame(Frame::NONE).hint_text("Search models").desired_width(f32::INFINITY))
+        }).inner;
+        ui.separator();
         if std::mem::take(&mut view.focus) {
             search.request_focus();
         }
@@ -349,36 +340,32 @@ impl App {
     }
 
     fn picker_efforts(&mut self, ui: &mut Ui, models: &[Model], settings: &crate::state::Settings, provider: Provider) {
-        let heading = ui.add(text("Reasoning", p().muted));
-        self.hot.insert("picker-efforts", heading.rect);
         let own = &settings.prefs(provider).effort;
         let default = if own.is_empty() && provider == settings.provider() { &settings.effort } else { own };
-        for &effort in provider.efforts() {
-            let selected = self.model != AUTO && self.effort == effort;
-            let row = row_of(ui, 30.0, &effort_label(effort), selected, 0.0, |ui| {
-                ui.add(text(&effort_label(effort), p().text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if selected {
-                        ui.add(Label::new(ico(icon::CHECK).color(p().muted)).selectable(false));
-                    } else if default == effort {
-                        ui.add(text("Default", p().faint));
-                    }
-                });
-            });
-            if effort == "high" {
-                self.hot.insert("picker-effort-high", row.rect);
-            }
-            if row.clicked() {
-                if self.model == AUTO {
-                    let preferred = &settings.prefs(provider).model;
-                    let mut own = models.iter().filter(|model| model.0 == provider);
-                    let Some(model) = own.clone().find(|model| model.1 == *preferred).or_else(|| own.next()) else { return };
-                    self.pick_model(model);
-                }
-                self.effort = effort.to_string();
-                ui.close();
-            }
+        let labels: Vec<String> = provider.efforts().iter().map(|effort| effort_label(effort)).collect();
+        let options: Vec<(&str, &str)> = provider.efforts().iter().copied().zip(labels.iter().map(String::as_str)).collect();
+        let mut chosen = provider.efforts().iter().copied().find(|&effort| self.model != AUTO && self.effort == effort).unwrap_or("");
+        ui.add_space(8.0);
+        let heading = ui.add(text("Reasoning", p().muted));
+        if !default.is_empty() {
+            heading.on_hover_text(format!("Default: {}", effort_label(default)));
         }
+        let changed = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let area = ui.scope(|ui| segmented(ui, &mut chosen, &options, Some("Reasoning")));
+            self.hot.insert("picker-efforts", area.response.rect);
+            area.inner
+        }).inner;
+        if !changed {
+            return;
+        }
+        if self.model == AUTO {
+            let preferred = &settings.prefs(provider).model;
+            let mut own = models.iter().filter(|model| model.0 == provider);
+            let Some(model) = own.clone().find(|model| model.1 == *preferred).or_else(|| own.next()) else { return };
+            self.pick_model(model);
+        }
+        self.effort = chosen.to_string();
+        ui.close();
     }
 
     fn pick_model(&mut self, (provider, id, _): &Model) {
@@ -492,7 +479,7 @@ mod tests {
         picker.click("model-chip");
         picker.click("picker-claude");
         assert!(picker.reasoning_shown(), "browsing Claude while on Auto");
-        picker.click("picker-effort-high");
+        picker.click("picker-efforts");
         assert!(picker.app.model.starts_with("claude"), "{}", picker.app.model);
         assert_eq!((picker.app.provider, picker.app.effort.as_str()), (Provider::Claude, "high"));
     }

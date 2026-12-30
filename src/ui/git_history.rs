@@ -534,17 +534,23 @@ impl GitHistory {
             if let Some(default) = default {
                 let only = format!("{} only", default.name);
                 let name = if self.only_default { only.as_str() } else { "All branches" };
-                let scope = egui::ComboBox::from_id_salt("git-history-branch")
-                    .width(112.0)
-                    .truncate()
-                    .selected_text(name)
-                    .show_ui(ui, |ui| {
-                        for (value, label) in [(false, "All branches"), (true, only.as_str())] {
-                            if ui.selectable_value(&mut self.only_default, value, label).clicked() {
-                                ui.close();
+                let scope = ui.scope(|ui| {
+                    let widgets = &mut ui.visuals_mut().widgets;
+                    widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                    widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                    egui::ComboBox::from_id_salt("git-history-branch")
+                        .width(112.0)
+                        .truncate()
+                        .selected_text(RichText::new(name).color(p().muted))
+                        .show_ui(ui, |ui| {
+                            for (value, label) in [(false, "All branches"), (true, only.as_str())] {
+                                if ui.selectable_value(&mut self.only_default, value, label).clicked() {
+                                    ui.close();
+                                }
                             }
-                        }
-                    });
+                        })
+                })
+                .inner;
                 hot.insert("git-history-scope", scope.response.on_hover_text(name).rect);
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {

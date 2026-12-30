@@ -408,25 +408,32 @@ struct Hit {
     hint: String,
     tag: &'static str,
     insert: String,
+    tip: String,
 }
+
+const ROW_HEIGHT: f32 = 36.0;
 
 fn slash_group(name: &str, source: &str) -> (&'static str, u8) {
     match name {
         "clear" | "compact" | "leo:btw" => ("Conversation", 0),
+        _ if name.starts_with("leo:pr-") => ("Pull request", 2),
         _ if matches!(source, "built-in" | "leo") => ("Work", 1),
-        _ => ("Your skills", 2),
+        _ => ("Your skills", 3),
     }
 }
 
 fn slash_icon(name: &str) -> &'static str {
     match name {
-        "clear" => icon::TRASH,
-        "compact" => icon::ARCHIVE,
+        "clear" => icon::ERASER,
+        "compact" => icon::ARROWS_IN,
         "leo:btw" => icon::CHAT_CIRCLE,
         "leo:review" => icon::EYE,
         "leo:until" => icon::CLOCK,
-        "leo:goal" => icon::CHART_BAR,
-        n if n.starts_with("leo:pr-") => icon::GIT_PULL_REQUEST,
+        "leo:goal" => icon::TARGET,
+        "leo:pr-review" => icon::GIT_PULL_REQUEST,
+        "leo:pr-ask" => icon::QUESTION,
+        "leo:pr-explain" => icon::ARTICLE,
+        "leo:pr-describe" => icon::PENCIL_SIMPLE,
         _ => icon::LIGHTNING,
     }
 }
@@ -639,10 +646,45 @@ fn ime_composing(ui: &Ui) -> bool {
     ime_composing_for(ui, egui::Id::new("composer-ime"))
 }
 
+fn short_hint(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "clear" => "Start over",
+        "compact" => "Summarize to free up space",
+        "leo:btw" => "Ask on the side without changing this thread",
+        "leo:goal" => "Keep improving until a number is reached",
+        "leo:review" => "Review your changes or this branch",
+        "leo:until" => "Keep working until a set time",
+        "leo:pr-review" => "Review it",
+        "leo:pr-ask" => "Ask a question about it",
+        "leo:pr-explain" => "Explain what it does",
+        "leo:pr-describe" => "Write the title and description",
+        _ => return None,
+    })
+}
+
+fn skill_hit(s: &skills::Skill, list: &[skills::Skill], provider: Provider) -> Hit {
+    let short = s.name.strip_prefix("leo:").filter(|short| !list.iter().any(|other| other.name == *short));
+    let builtin = matches!(s.source, "built-in" | "leo");
+    let hint = short_hint(&s.name).filter(|_| builtin);
+    Hit {
+        group: Some(slash_group(&s.name, s.source).0),
+        glyph: slash_icon(&s.name),
+        name: format!("/{}", short.unwrap_or(&s.name)),
+        hint: hint.map_or_else(|| s.description.clone(), str::to_string),
+        tag: slash_source(provider, s.source),
+        insert: format!("/{} ", s.name),
+        tip: hint.map_or_else(String::new, |_| s.description.clone()),
+    }
+}
+
 fn skill_rows(list: &[skills::Skill], q: &str, provider: Provider) -> Vec<Hit> {
     let mut v: Vec<(u8, u8, &skills::Skill)> = list
         .iter()
-        .filter_map(|s| Some((slash_group(&s.name, s.source).1, skills::rank(&s.name, q)?, s)))
+        .filter_map(|s| {
+            let short = s.name.strip_prefix("leo:").unwrap_or(&s.name);
+            let rank = [skills::rank(short, q), skills::rank(&s.name, q)].into_iter().flatten().min()?;
+            Some((slash_group(&s.name, s.source).1, rank, s))
+        })
         .collect();
     if q.is_empty() {
         v.sort_by_key(|(g, _, s)| (*g, s.name.as_str()));
@@ -652,16 +694,7 @@ fn skill_rows(list: &[skills::Skill], q: &str, provider: Provider) -> Vec<Hit> {
         v.truncate(MENU_ROWS);
         v.sort_by_key(|(g, r, s)| (*g, *r, s.name.len()));
     }
-    v.into_iter()
-        .map(|(_, _, s)| Hit {
-            group: Some(slash_group(&s.name, s.source).0),
-            glyph: slash_icon(&s.name),
-            name: format!("/{}", s.name),
-            hint: s.description.clone(),
-            tag: slash_source(provider, s.source),
-            insert: format!("/{} ", s.name),
-        })
-        .collect()
+    v.into_iter().map(|(_, _, s)| skill_hit(s, list, provider)).collect()
 }
 
 pub(super) fn matching_files<'a>(list: &'a [String], q: &str, limit: usize) -> impl Iterator<Item = &'a str> {
@@ -685,7 +718,7 @@ fn file_rows(list: &[String], q: &str) -> Vec<Hit> {
     matching_files(list, q, MENU_ROWS)
         .map(|f| {
             let (dir, name) = f.rsplit_once('/').unwrap_or(("", f));
-            Hit { group: None, glyph: icon::FILE, name: name.into(), hint: dir.into(), tag: "", insert: file_reference(f) }
+            Hit { group: None, glyph: icon::FILE, name: name.into(), hint: dir.into(), tag: "", insert: file_reference(f), tip: String::new() }
         })
         .collect()
 }
@@ -769,17 +802,7 @@ impl App {
                 None => {
                     let rows: Vec<Hit> = skills::plain_word_suggestions(&list, &self.draft, end, 4)
                         .map(|(_, _, found)| {
-                            found
-                                .into_iter()
-                                .map(|s| Hit {
-                                    group: Some(slash_group(&s.name, s.source).0),
-                                    glyph: slash_icon(&s.name),
-                                    name: format!("/{}", s.name),
-                                    hint: s.description.clone(),
-                                    tag: slash_source(provider, s.source),
-                                    insert: format!("/{} ", s.name),
-                                })
-                                .collect()
+                            found.into_iter().map(|s| skill_hit(s, &list, provider)).collect()
                         })
                         .unwrap_or_default();
                     ui.data_mut(|d| d.insert_temp(memo, (key, rows.clone())));
@@ -1104,8 +1127,13 @@ impl App {
             }
             count
         };
-        let footer = 33.0;
-        let height = m.rows.len() as f32 * 34.0 + groups as f32 * 22.0 + footer + 10.0;
+        let commands = m.rows.first().is_some_and(|h| h.group.is_some());
+        let footer = if commands { 0.0 } else { 33.0 };
+        let height = m.rows.len() as f32 * ROW_HEIGHT + groups as f32 * 22.0 + footer + 10.0;
+        let column = m.rows.iter().filter(|h| h.group.is_some())
+            .map(|h| ctx.fonts_mut(|f| f.layout_no_wrap(h.name.clone(), medium(13.0), p().text).size().x))
+            .fold(110.0_f32, f32::max)
+            .min(240.0);
         let pos = egui::pos2(above.left(), (above.top() - 8.0 - height).max(8.0));
         egui::Area::new(egui::Id::new("composer-menu"))
             .order(egui::Order::Foreground)
@@ -1122,19 +1150,21 @@ impl App {
                                 ui.label(RichText::new(g).font(medium(11.0)).color(p().faint));
                             });
                         }
-                        let resp = row_of(ui, 34.0, &h.name, i == m.sel, 0.0, |ui| {
-                            ui.label(ico(h.glyph).size(14.0).color(p().muted));
+                        let resp = row_of(ui, ROW_HEIGHT, &h.name, i == m.sel, 0.0, |ui| {
+                            ui.label(ico(h.glyph).size(15.0).color(p().muted));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if !h.tag.is_empty() {
                                     ui.add(egui::Label::new(RichText::new(h.tag).size(12.0).color(p().faint)));
                                 }
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    let name_text = if h.group.is_some() {
-                                        RichText::new(&h.name).font(mono(12.5)).color(p().text)
+                                    if h.group.is_some() {
+                                        ui.allocate_ui_with_layout(egui::vec2(column + 16.0, ROW_HEIGHT), Layout::left_to_right(Align::Center), |ui| {
+                                            ui.set_min_width(column + 16.0);
+                                            ui.add(egui::Label::new(RichText::new(&h.name).font(medium(13.0)).color(p().text)).truncate());
+                                        });
                                     } else {
-                                        RichText::new(&h.name).color(p().text)
-                                    };
-                                    ui.add(egui::Label::new(name_text).truncate());
+                                        ui.add(egui::Label::new(RichText::new(&h.name).color(p().text)).truncate());
+                                    }
                                     ui.add(egui::Label::new(RichText::new(&h.hint).size(12.0).color(p().muted)).truncate());
                                 });
                             });
@@ -1142,6 +1172,12 @@ impl App {
                         if resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
                             picked = Some(i);
                         }
+                        if !h.tip.is_empty() {
+                            resp.on_hover_text(&h.tip);
+                        }
+                    }
+                    if commands {
+                        return;
                     }
                     ui.add_space(4.0);
                     let r = ui.cursor();
@@ -2712,11 +2748,16 @@ mod tests {
         assert_eq!(groups, [
             (Some("Conversation"), "/clear"),
             (Some("Conversation"), "/compact"),
-            (Some("Conversation"), "/leo:btw"),
-            (Some("Work"), "/leo:goal"),
-            (Some("Work"), "/leo:review"),
+            (Some("Conversation"), "/btw"),
+            (Some("Work"), "/goal"),
+            (Some("Work"), "/review"),
             (Some("Your skills"), "/tdd"),
         ]);
+        assert_eq!(all[2].insert, "/leo:btw ", "what gets typed is unchanged");
+        let mut shadowed = list.clone();
+        shadowed.push(skills::Skill { name: "review".into(), description: "Project review".into(), source: "project" });
+        let names: Vec<_> = skill_rows(&shadowed, "review", Provider::Claude).into_iter().map(|h| h.name).collect();
+        assert_eq!(names, ["/leo:review", "/review"], "a project skill keeps its name to itself");
         let filtered = skill_rows(&list, "tdd", Provider::Claude);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name, "/tdd");
