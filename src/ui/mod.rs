@@ -223,6 +223,7 @@ pub struct App {
     signed_in: [bool; 3],
     terminal_cmd: Option<String>,
     recheck_on_terminal_exit: bool,
+    auth_shells: HashSet<u64>,
     recheck_providers_due: bool,
     focus_composer: bool,
     escape_text_edit: Option<egui::Id>,
@@ -232,7 +233,6 @@ pub struct App {
     side: details::Side,
     show_changes: bool,
     show_terminal: bool,
-    terminal_wants_focus: bool,
     expanded: HashSet<String>,
     tools_open: bool,
     tool_toggles: HashMap<String, bool>,
@@ -257,9 +257,7 @@ pub struct App {
     draft_error: Option<(egui::Id, String)>,
     pr_forms: HashMap<egui::Id, changes::PrForm>,
     git_note: Option<(egui::Id, Result<String, String>)>,
-    terminal: Option<crate::terminal::Terminal>,
-    parked_terminals: HashMap<String, crate::terminal::Terminal>,
-    terminal_job: Option<(String, Job<crate::terminal::Terminal>)>,
+    drawer_shells: shells::Shells,
     shells: shells::Shells,
     pulls: activity::Pulls,
     pull_browser: pr_helper::Browser,
@@ -487,6 +485,7 @@ impl App {
             signed_in: [false; 3],
             terminal_cmd: None,
             recheck_on_terminal_exit: false,
+            auth_shells: Default::default(),
             recheck_providers_due: false,
             focus_composer: true,
             escape_text_edit: None,
@@ -496,7 +495,6 @@ impl App {
             side: Default::default(),
             show_changes: false,
             show_terminal: false,
-            terminal_wants_focus: true,
             expanded: HashSet::new(),
             tools_open: settings.tools_open,
             tool_toggles: HashMap::new(),
@@ -516,9 +514,7 @@ impl App {
             draft_error: None,
             pr_forms: HashMap::new(),
             git_note: None,
-            terminal: None,
-            parked_terminals: HashMap::new(),
-            terminal_job: None,
+            drawer_shells: Default::default(),
             shells: Default::default(),
             pulls: Default::default(),
             pull_browser: Default::default(),
@@ -556,7 +552,7 @@ impl App {
         self.editor.expanded = false;
         self.shells.wants_focus = false;
         if self.project.as_deref() != Some(&id) {
-            self.terminal = None;
+            self.drawer_shells.discard_shown();
         }
         self.show_agents = false;
         self.show_settings = false;
@@ -697,7 +693,7 @@ impl App {
         let st = self.core.lock();
         if self.project.as_ref().is_some_and(|id| st.project(id).is_none_or(|p| p.archived)) {
             self.project = st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone());
-            self.terminal = None;
+            self.drawer_shells.discard_shown();
         }
         drop(st);
         self.unseed();
@@ -1548,11 +1544,10 @@ impl eframe::App for App {
         }
         self.check_quit_shortcut(ctx);
         self.core.terminals.attach(ctx);
-        self.reap_terminal();
+        self.reap_shells();
         if std::mem::take(&mut self.recheck_providers_due) {
             self.recheck_providers(ctx);
         }
-        self.reap_shells();
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             crate::mac::hide_app();
@@ -1784,8 +1779,7 @@ impl eframe::App for App {
         self.stop_cloning();
         self.editor.flush_sync();
         self.save_editor_recovery();
-        self.terminal = None;
-        self.parked_terminals.clear();
+        self.drawer_shells.clear();
         self.shells.clear();
         self.core.shutdown();
     }

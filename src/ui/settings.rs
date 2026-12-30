@@ -702,10 +702,10 @@ impl App {
         self.show_settings = false;
         self.show_agents = false;
         (self.compare, self.captain_form) = (None, None);
-        if !self.show_terminal {
+        if self.show_terminal {
+            self.open_terminal_drawer();
+        } else {
             self.toggle_terminal();
-        } else if self.terminal.as_ref().is_some_and(|t| t.failed_to_start()) {
-            self.terminal = None;
         }
     }
 

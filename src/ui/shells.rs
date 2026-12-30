@@ -134,7 +134,20 @@ impl Shells {
         self.starting.remove(&id);
     }
 
-    pub(super) fn reap(&mut self, keep: impl Fn(&str) -> bool) -> Option<String> {
+    fn discard_folder(&mut self, path: &str) {
+        for id in self.folders.remove(path).into_iter().flat_map(|f| f.groups).flat_map(|g| g.ids()) {
+            self.live.remove(&id);
+            self.starting.remove(&id);
+        }
+    }
+
+    pub(super) fn discard_shown(&mut self) {
+        let (_, path) = std::mem::take(&mut self.shown);
+        self.discard_folder(&path);
+        self.wants_focus = false;
+    }
+
+    fn reap(&mut self, keep: impl Fn(&str) -> bool) -> Vec<Terminal> {
         let ready: Vec<(u64, Terminal)> = self.starting.iter()
             .filter_map(|(id, job)| job.lock().unwrap_or_else(|e| e.into_inner()).take().map(|t| (*id, t)))
             .collect();
@@ -143,26 +156,27 @@ impl Shells {
             self.live.insert(id, terminal);
         }
         let exited: Vec<u64> = self.live.iter_mut().filter_map(|(id, t)| t.exited().then_some(*id)).collect();
-        let mut error = None;
+        let mut ended = Vec::new();
         for id in exited {
-            error = self.live.remove(&id).and_then(|t| t.startup_error().map(str::to_string)).or(error);
+            ended.extend(self.live.remove(&id));
             self.folders.values_mut().for_each(|f| f.remove(id));
         }
         let gone: Vec<String> = self.folders.keys().filter(|path| !keep(path)).cloned().collect();
         for path in gone {
-            for id in self.folders.remove(&path).into_iter().flat_map(|f| f.groups).flat_map(|g| g.ids()) {
-                self.live.remove(&id);
-                self.starting.remove(&id);
-            }
+            self.discard_folder(&path);
         }
-        error
+        ended
     }
 
     pub(super) fn clear(&mut self) {
         *self = Self::default();
     }
 
-    fn draw(&mut self, ui: &mut Ui, path: &str, split: &Split, rect: egui::Rect, allow_keyboard: bool, divided: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw(&mut self, ui: &mut Ui, path: &str, split: &Split, rect: egui::Rect, allow_keyboard: bool, inset: bool, divided: bool) {
+        if rect.width() <= 16.0 || rect.height() <= 12.0 {
+            return;
+        }
         match split {
             Split::Two(beside, first, second) => {
                 let (a, b) = halves(rect, *beside);
@@ -170,8 +184,8 @@ impl Shells {
                     if *beside { [a.right_top(), a.right_bottom()] } else { [a.left_bottom(), a.right_bottom()] },
                     Stroke::new(1.0, p().line),
                 );
-                self.draw(ui, path, first, a, allow_keyboard, true);
-                self.draw(ui, path, second, b, allow_keyboard, true);
+                self.draw(ui, path, first, a, allow_keyboard, true, true);
+                self.draw(ui, path, second, b, allow_keyboard, true, true);
             }
             Split::One(id) => {
                 let Some(folder) = self.folders.get_mut(path) else { return };
@@ -182,7 +196,7 @@ impl Shells {
                 if divided && active {
                     ui.painter().hline(rect.x_range(), rect.top() + 1.0, Stroke::new(2.0, p().muted));
                 }
-                let inner = rect.shrink2(egui::vec2(8.0, 6.0));
+                let inner = if inset { rect.shrink2(egui::vec2(8.0, 6.0)) } else { rect };
                 let mut pane = ui.new_child(egui::UiBuilder::new().id_salt(("shell", *id)).max_rect(inner));
                 pane.set_clip_rect(inner.intersect(ui.clip_rect()));
                 match self.live.get_mut(id) {
@@ -210,14 +224,51 @@ fn halves(rect: egui::Rect, beside: bool) -> (egui::Rect, egui::Rect) {
     }
 }
 
+fn home() -> String {
+    std::env::var("HOME").ok().filter(|home| !home.is_empty()).unwrap_or_else(|| "/".into())
+}
+
 impl App {
+    pub(super) fn terminal_path(&self) -> Option<String> {
+        if self.project.is_some() || self.thread.is_some() {
+            self.git_dir()
+        } else {
+            Some(home())
+        }
+    }
+
+    pub(super) fn open_terminal_drawer(&mut self) {
+        self.show_terminal = true;
+        self.drawer_shells.grab = true;
+        self.shells.wants_focus = false;
+        if let Some(path) = self.terminal_path()
+            && let Some(folder) = self.drawer_shells.folders.get(&path)
+        {
+            let active = folder.active;
+            if self.drawer_shells.live.get(&active).is_some_and(Terminal::failed_to_start) {
+                self.drawer_shells.kill(&path, active);
+            }
+            if self.drawer_shells.folders[&path].groups.is_empty() {
+                self.drawer_shells.discard_folder(&path);
+            }
+        }
+    }
+
+    pub(super) fn hide_terminal_drawer(&mut self) {
+        self.show_terminal = false;
+        self.drawer_shells.wants_focus = false;
+        self.drawer_shells.grab = false;
+        self.focus_composer = true;
+    }
+
     pub(super) fn side_terminal_focused(&self) -> bool {
         !self.page_open() && self.show_changes && self.editor.tab == changes::RightTab::Terminal
             && self.shells.wants_focus && self.shells.shown.0 == self.thread && self.shells.has_shell()
     }
 
     pub(super) fn terminal_focused(&self) -> bool {
-        (!self.page_open() && self.show_terminal && self.terminal.as_ref().is_some_and(|t| t.focused))
+        (!self.page_open() && !self.remote_open() && self.show_terminal && self.drawer_shells.wants_focus
+            && self.drawer_shells.shown.0 == self.thread && self.drawer_shells.has_shell())
             || self.side_terminal_focused()
     }
 
@@ -227,16 +278,40 @@ impl App {
                 self.shells.adopt(terminal);
             }
         }
-        if self.shells.folders.is_empty() {
+        if self.shells.folders.is_empty() && self.drawer_shells.folders.is_empty() && self.auth_shells.is_empty() {
             return;
         }
-        let error = {
+        let (side_exits, drawer_exits) = {
+            let home = home();
             let st = self.core.lock();
-            self.shells.reap(|path| st.projects.iter().any(|p| p.path == path) || st.threads.iter().any(|t| t.cwd.as_deref() == Some(path)) || std::env::var("HOME").is_ok_and(|home| home == path))
+            let keep = |path: &str| path == home || st.projects.iter().any(|p| p.path == path)
+                || st.threads.iter().any(|t| t.cwd.as_deref() == Some(path));
+            (self.shells.reap(keep), self.drawer_shells.reap(keep))
         };
-        if let Some(error) = error {
-            self.toast_as(Tone::Bad, &error);
+        if let Some(error) = side_exits.iter().rev().find_map(Terminal::startup_error) {
+            self.toast_as(Tone::Bad, error);
         }
+        for terminal in drawer_exits {
+            let empty = self.drawer_shells.folders.get(&terminal.cwd).is_some_and(|f| f.groups.is_empty());
+            if empty {
+                self.drawer_shells.discard_folder(&terminal.cwd);
+            }
+            if self.show_terminal && self.terminal_path().as_ref() == Some(&terminal.cwd) {
+                if let Some(error) = terminal.startup_error() {
+                    self.toast_as(Tone::Bad, error);
+                }
+                if empty {
+                    if self.terminal_cmd.take().is_some() && terminal.startup_error().is_none() {
+                        self.toast_as(Tone::Bad, "The shell exited before running the command. Try again.");
+                    }
+                    self.recheck_on_terminal_exit = false;
+                    self.hide_terminal_drawer();
+                }
+            }
+        }
+        let watching = self.auth_shells.len();
+        self.auth_shells.retain(|id| self.drawer_shells.live.contains_key(id));
+        self.recheck_providers_due |= self.auth_shells.len() != watching;
         if self.shells.wants_focus && !self.shells.has_shell() {
             self.shells.wants_focus = false;
             self.focus_composer = true;
@@ -244,81 +319,164 @@ impl App {
     }
 
     pub(super) fn terminals_content(&mut self, ui: &mut Ui) {
-        if ui.input(|i| i.pointer.any_pressed()) {
+        let path = self.terminal_path();
+        self.show_shells(ui, path.as_deref(), false);
+    }
+
+    pub(super) fn show_shells(&mut self, ui: &mut Ui, path: Option<&str>, drawer: bool) {
+        let open = if drawer { self.show_terminal } else { self.show_changes };
+        let (shells, other) = if drawer { (&mut self.drawer_shells, &mut self.shells) } else { (&mut self.shells, &mut self.drawer_shells) };
+        if open && ui.input(|i| i.pointer.any_pressed()) {
             if ui.rect_contains_pointer(ui.max_rect()) {
-                self.shells.grab = true;
+                shells.grab = true;
             } else {
-                self.shells.wants_focus = false;
+                shells.wants_focus = false;
             }
         }
-        let Some(path) = self.terminal_path() else {
-            self.shells.wants_focus = false;
-            ui.vertical_centered(|ui| ui.label(RichText::new("Terminal unavailable until the worktree is ready.").color(p().faint)));
-            return;
-        };
+        if path.is_none() {
+            shells.wants_focus = false;
+            if !drawer {
+                ui.vertical_centered(|ui| ui.label(RichText::new("Terminal unavailable until the worktree is ready.").color(p().faint)));
+                return;
+            }
+        }
         let ctx = ui.ctx().clone();
         let keyboard = ctx.memory(|m| m.focused());
-        if self.shells.follow((self.thread.clone(), path.clone()), keyboard)
-            && let Some(id) = keyboard
-            && Some(id) != self.shells.focus_id
-        {
-            ctx.memory_mut(|m| m.surrender_focus(id));
+        if let Some(path) = path.filter(|_| open) {
+            if shells.follow((self.thread.clone(), path.to_owned()), keyboard)
+                && let Some(id) = keyboard
+                && Some(id) != shells.focus_id
+            {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            if shells.wants_focus {
+                other.wants_focus = false;
+            }
+            if !shells.folders.contains_key(path) {
+                let id = shells.start(&ctx, path, &self.core.terminals);
+                shells.folders.entry(path.to_owned()).or_default().add(id);
+            }
         }
-        if self.shells.wants_focus {
-            self.terminal_wants_focus = false;
-        }
-        if !self.shells.folders.contains_key(&path) {
-            let id = self.shells.start(&ctx, &path, &self.core.terminals);
-            self.shells.folders.entry(path.clone()).or_default().add(id);
-        }
-        let (groups, group, active) = self.shells.folders.get(&path).map(|f| (f.groups.clone(), f.group, f.active)).unwrap_or_default();
-        let (mut show, mut divide, mut add, mut trash) = (None, None, false, false);
+        let (groups, group, active) = path.and_then(|path| shells.folders.get(path)).map(|f| (f.groups.clone(), f.group, f.active)).unwrap_or_default();
+        let (mut show, mut divide, mut add, mut trash, mut close, mut first) = (None, None, false, false, false, None);
         let shell = std::env::var("SHELL").ok().and_then(|path| path.rsplit('/').next().map(str::to_string)).unwrap_or_else(|| "shell".into());
-        Frame::new().inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
+        let margin = if drawer { Margin::ZERO } else { Margin::symmetric(12, 4) };
+        Frame::new().inner_margin(margin).show(ui, |ui| {
+            let compact = drawer && path.is_some() && ui.available_width() < 190.0;
+            let folder_label = |ui: &mut Ui| {
+                if let Some(path) = path {
+                    let short = tilde(path, &std::env::var("HOME").unwrap_or_default());
+                    ui.add(egui::Label::new(RichText::new(short).size(12.0).color(p().faint)).truncate().show_tooltip_when_elided(false))
+                        .on_hover_text(path);
+                }
+            };
             ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let mut tool = |ui: &mut Ui, glyph: &str, label: &str, hot: &'static str| {
+                ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(compact), |ui| {
+                    let mut tool = |ui: &mut Ui, glyph: &str, label: &str, hot: [&'static str; 2]| {
                         let response = toggle_button(ui, glyph, label, "", false);
-                        self.hot.insert(hot, response.rect);
+                        self.hot.insert(hot[usize::from(drawer)], response.rect);
                         response.clicked()
                     };
                     ui.spacing_mut().item_spacing.x = 2.0;
+                    if drawer {
+                        ui.spacing_mut().button_padding.x = 5.0;
+                        close = tool(ui, icon::X, "Hide terminal drawer", ["", "drawer-term-hide"]);
+                    }
                     if !groups.is_empty() {
-                        trash = tool(ui, icon::TRASH, "Kill this terminal", "term-trash");
-                        if tool(ui, icon::ROWS, "Split down", "term-split-down") {
+                        trash = tool(ui, icon::TRASH, "Kill this terminal", ["term-trash", "drawer-term-trash"]);
+                        if tool(ui, icon::ROWS, "Split down", ["term-split-down", "drawer-term-split-down"]) {
                             divide = Some(false);
                         }
-                        if tool(ui, icon::COLUMNS, "Split right", "term-split-right") {
+                        if tool(ui, icon::COLUMNS, "Split right", ["term-split-right", "drawer-term-split-right"]) {
                             divide = Some(true);
                         }
                     }
-                    add = tool(ui, icon::PLUS, "New terminal", "term-new");
+                    if !drawer || compact {
+                        add = tool(ui, icon::PLUS, "New terminal", ["term-new", "drawer-term-new"]);
+                    }
+                    if compact {
+                        ui.end_row();
+                    }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        egui::ScrollArea::horizontal().id_salt("term-tabs").show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                        if !groups.is_empty() {
+                            let mut strip = ui.available_width();
+                            if drawer && !compact {
+                                let after_add = (strip - 44.0).max(1.0);
+                                let path_space = (strip * 0.4).min(240.0).min((after_add - 80.0).max(0.0));
+                                strip = after_add - path_space;
+                            }
+                            egui::ScrollArea::horizontal().id_salt("term-tabs").max_width(strip).min_scrolled_width(0.0).show(ui, |ui| {
                                 for at in 0..groups.len() {
                                     let name = if at == 0 { shell.clone() } else { format!("{shell} {}", at + 1) };
-                                    let tab = ui.selectable_label(at == group, name);
+                                    let selected = at == group;
+                                    let tab = if drawer && selected {
+                                        ui.selectable_label(true, (ico(icon::TERMINAL_WINDOW).color(p().muted), name))
+                                    } else {
+                                        ui.selectable_label(selected, name)
+                                    };
                                     if at == 0 {
-                                        self.hot.insert("term-first", tab.rect);
+                                        first = Some(tab.rect);
+                                    }
+                                    if drawer && selected {
+                                        let id = ui.id().with("selected");
+                                        let shown = (egui::Id::new(path), group, groups.len(), strip.round() as i32);
+                                        if ui.data(|data| data.get_temp::<(egui::Id, usize, usize, i32)>(id)) != Some(shown) {
+                                            ui.data_mut(|data| data.insert_temp(id, shown));
+                                            tab.scroll_to_me(None);
+                                        }
                                     }
                                     if tab.clicked() {
                                         show = Some(at);
                                     }
                                 }
                             });
-                        });
+                        }
+                        if drawer && !compact && path.is_some() {
+                            add = tool(ui, icon::PLUS, "New terminal", ["term-new", "drawer-term-new"]);
+                            ui.add_space(8.0);
+                            folder_label(ui);
+                        }
                     });
                 });
             });
+            if compact {
+                folder_label(ui);
+            }
         });
+        if let Some(rect) = first {
+            self.hot.insert(if drawer { "drawer-term-first" } else { "term-first" }, rect);
+        }
+        let Some(path) = path else {
+            ui.label(RichText::new("Terminal unavailable until the worktree is ready.").color(p().faint));
+            if close {
+                self.hide_terminal_drawer();
+            }
+            return;
+        };
+        let mut command_failed = false;
+        if drawer && open && !close
+            && let Some(terminal) = shells.live.get_mut(&active)
+            && let Some(command) = self.terminal_cmd.take()
+        {
+            let recheck = std::mem::take(&mut self.recheck_on_terminal_exit);
+            if terminal.failed_to_start() {
+                command_failed = true;
+            } else {
+                terminal.run(&command);
+                if recheck {
+                    self.auth_shells.insert(active);
+                }
+            }
+        }
         let rect = ui.available_rect_before_wrap();
-        ui.painter().rect_filled(rect, 0, p().terminal_bg);
-        ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p().line));
-        let allow_keyboard = self.show_changes && self.palette.is_none() && !self.show_shortcuts;
+        if !drawer {
+            ui.painter().rect_filled(rect, 0, p().terminal_bg);
+            ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p().line));
+        }
+        let allow_keyboard = open && !close && self.palette.is_none() && !self.show_shortcuts;
         match groups.get(group) {
             Some(split) => {
-                self.shells.draw(ui, &path, split, rect, allow_keyboard, false);
+                shells.draw(ui, path, split, rect, allow_keyboard, !drawer, false);
                 ui.allocate_rect(rect, Sense::hover());
             }
             None => {
@@ -328,24 +486,34 @@ impl App {
                 });
             }
         }
-        if add {
-            self.shells.grab = true;
-            let id = self.shells.start(&ctx, &path, &self.core.terminals);
-            self.shells.folders.entry(path.clone()).or_default().add(id);
+        if open && !close {
+            if add || divide.is_some() {
+                shells.grab = true;
+                let id = shells.start(&ctx, path, &self.core.terminals);
+                let folder = shells.folders.entry(path.to_owned()).or_default();
+                if let Some(beside) = divide {
+                    folder.divide(id, beside);
+                } else {
+                    folder.add(id);
+                }
+            }
+            if let Some(at) = show && let Some(folder) = shells.folders.get_mut(path) {
+                folder.show_group(at);
+                shells.grab = true;
+            }
+            if trash {
+                shells.kill(path, active);
+                if drawer && !shells.has_shell() {
+                    shells.wants_focus = false;
+                    self.focus_composer = true;
+                }
+            }
         }
-        if let Some(beside) = divide {
-            self.shells.grab = true;
-            let id = self.shells.start(&ctx, &path, &self.core.terminals);
-            self.shells.folders.entry(path.clone()).or_default().divide(id, beside);
+        if close {
+            self.hide_terminal_drawer();
         }
-        if let Some(at) = show
-            && let Some(folder) = self.shells.folders.get_mut(&path)
-        {
-            folder.show_group(at);
-            self.shells.grab = true;
-        }
-        if trash {
-            self.shells.kill(&path, active);
+        if command_failed {
+            self.toast_as(Tone::Bad, "The shell could not start. Try the command again after reopening Terminal.");
         }
     }
 }
@@ -388,9 +556,62 @@ mod tests {
             shells.starting.insert(id, Job::default());
         }
         shells.kill("/kept", 2);
-        assert!(shells.reap(|path| path == "/kept").is_none());
+        assert!(shells.reap(|path| path == "/kept").is_empty());
         assert_eq!(shells.starting.keys().collect::<Vec<_>>(), [&1]);
         assert_eq!(shells.folders.keys().collect::<Vec<_>>(), ["/kept"]);
+    }
+
+    #[test]
+    fn narrow_drawer_can_hide_without_killing_its_shell_and_trash_leaves_the_side_shell_running() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let path = format!("{}/{}", home(), "a-long-worktree-directory/".repeat(8));
+        app.project = Some(app.core.open_project(&path));
+        let shared = app.core.terminals.clone();
+        let mut drawer_shell = crate::terminal::scripted(&ctx, "exec cat");
+        drawer_shell.cwd = path.clone();
+        app.drawer_shells.adopt(shared.add(drawer_shell));
+        let drawer_id = shared.list()[0].0;
+        let mut side_shell = crate::terminal::scripted(&ctx, "exec cat");
+        side_shell.cwd = path;
+        app.shells.adopt(shared.add(side_shell));
+        let side_shell = shared.list()[1].clone();
+        app.open_terminal_drawer();
+
+        let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 360.0));
+        let narrow = wide.with_max_x(160.0);
+        let frame = |app: &mut App, screen, events| {
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                app.terminal_drawer(ui);
+            });
+        };
+        let click = |app: &mut App, target| {
+            let pos = app.hot[target].center();
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                frame(app, wide, vec![egui::Event::PointerMoved(pos), button]);
+            }
+        };
+        for screen in [narrow, wide] {
+            frame(&mut app, screen, vec![]);
+            for key in ["drawer-term-new", "drawer-term-split-right", "drawer-term-split-down", "drawer-term-trash", "drawer-term-hide"] {
+                assert!(screen.contains_rect(app.hot[key]), "{key} clipped at {} points", screen.width());
+            }
+        }
+        click(&mut app, "drawer-term-hide");
+        assert!(!app.show_terminal);
+        assert_eq!(shared.list()[0].0, drawer_id);
+
+        app.open_terminal_drawer();
+        frame(&mut app, wide, vec![]);
+        click(&mut app, "drawer-term-trash");
+        assert!(app.show_terminal);
+        assert_eq!(shared.list(), [side_shell]);
     }
 
     #[test]

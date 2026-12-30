@@ -841,7 +841,7 @@ impl App {
                         self.project = self.core.lock().projects.iter().find(|p| !p.archived).map(|p| p.id.clone());
                         self.thread = None;
                         self.compare = None;
-                        self.terminal = None;
+                        self.drawer_shells.discard_shown();
                     }
                     ui.close();
                 }
