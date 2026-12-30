@@ -29,6 +29,8 @@ pub(crate) struct Session {
     /// The text, the review comment it answered, and why GitHub did not take it.
     pub comment_error: Option<(String, Option<u64>, String)>,
     pub unsent: Option<String>,
+    pub edited: bool,
+    pub edit_error: Option<(String, String, String)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1019,7 +1021,51 @@ fn comment_request(pr: &crate::git::Pr, current: &PullInfo, body: &str, reply_to
     Ok(("POST", path, json!({"body": body})))
 }
 
+fn edit_request(shown: &PullInfo, current: &PullInfo, title: &str, body: &str) -> Result<(String, Value), String> {
+    let pr = &shown.pr;
+    let (_, owner, repo) = github::repo_of(&pr.url).ok_or("Invalid pull request link.")?;
+    if current.pr.number != pr.number || current.pr.url != pr.url || !current.mine {
+        return Err("Only the author can edit this description.".into());
+    }
+    if current.pr.title != pr.title || current.body != shown.body {
+        return Err("It changed on GitHub since you opened it. Copy your text, refresh and edit again.".into());
+    }
+    if title.trim().is_empty() || title.chars().count() > 256 || body.len() > 65_536 {
+        return Err("Use a title up to 256 characters and a shorter description.".into());
+    }
+    Ok((format!("repos/{owner}/{repo}/pulls/{}", pr.number), json!({"title": title.trim(), "body": body})))
+}
+
 impl Core {
+    pub(crate) fn post_pull_edit(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, title: String, body: String) -> bool {
+        let session = self.pull_session(&target.project, &pull.pr.url);
+        {
+            let mut s = session.lock().unwrap();
+            if s.posting {
+                return false;
+            }
+            s.posting = true;
+            s.edit_error = None;
+        }
+        let core = self.clone();
+        std::thread::spawn(move || {
+            let result = github::pull_view(&target.cwd, Some(pull.pr.number)).and_then(|current| {
+                let (path, data) = edit_request(&pull, &current, &title, &body)?;
+                let host = github::repo_of(&pull.pr.url).ok_or("Invalid pull request link.")?.0;
+                github::submit(&target.cwd, host, "PATCH", &path, &data)
+            });
+            let mut s = session.lock().unwrap();
+            s.posting = false;
+            match result {
+                Ok(_) => s.edited = true,
+                Err(error) => s.edit_error = Some((title, body, error)),
+            }
+            drop(s);
+            (core.repaint)();
+        });
+        true
+    }
+
     pub(crate) fn post_pull(self: &Arc<Self>, target: Target, preview: Preview) -> bool {
         let session = self.pull_session(&target.project, &preview.pull.pr.url);
         let Some(answer) = session.lock().unwrap().begin_post(preview.index) else { return false };
@@ -1183,6 +1229,18 @@ mod tests {
         assert_eq!((got, asked.len()), (Ok((Provider::Claude, Ok("fine".into()))), 2));
         let other = past_limits(tries(), |_, _| Err("no network".into()));
         assert_eq!(other, Ok((Provider::Codex, Err("no network".into()))));
+    }
+
+    #[test]
+    fn a_description_is_saved_only_by_its_author_over_the_text_they_saw() {
+        let shown = PullInfo { mine: true, ..pull() };
+        let (path, data) = edit_request(&shown, &shown, " New ", "Body @sam <!-- keep -->").unwrap();
+        assert!(path.ends_with("/pulls/42"), "{path}");
+        assert_eq!(data, json!({"title": "New", "body": "Body @sam <!-- keep -->"}));
+        let moved = PullInfo { body: "someone else".into(), ..shown.clone() };
+        assert!(edit_request(&shown, &moved, "New", "Body").is_err());
+        assert!(edit_request(&shown, &PullInfo { mine: false, ..shown.clone() }, "New", "Body").is_err());
+        assert!(edit_request(&shown, &shown, "  ", "Body").is_err());
     }
 
     #[test]

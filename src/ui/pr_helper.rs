@@ -61,6 +61,7 @@ struct Detail {
     preview: Option<Preview>,
     cleaned: bool,
     comment_draft: Option<(String, bool, bool)>,
+    edit: Option<(String, String, String)>,
     confirm_merge: Option<(u64, String)>,
     merge_job: Option<MergeJob>,
     merge_error: Option<String>,
@@ -470,6 +471,7 @@ impl Detail {
         }
         if self.preview.is_none()
             && self.comment_draft.is_none()
+            && self.edit.is_none()
             && self.loading.is_none()
             && self.checked.is_none_or(|at| self.error.is_none() && at.elapsed() > Duration::from_secs(60))
         {
@@ -497,10 +499,17 @@ impl Detail {
         };
         let signed = app.signed_in();
         let session = app.core.pull_session(&target.project, &pull.pr.url);
-        let (posted_comment, unsent) = {
+        let (posted_comment, unsent, edited, edit_error) = {
             let mut s = session.lock().unwrap();
-            (s.comment_posted.take(), s.unsent.take())
+            (s.comment_posted.take(), s.unsent.take(), std::mem::take(&mut s.edited), s.edit_error.take())
         };
+        if edited {
+            app.toast_as(Tone::Good, "Saved to GitHub");
+            self.checked = None;
+        }
+        if edit_error.is_some() {
+            self.edit = edit_error;
+        }
         if let Some(question) = unsent
             && self.question.is_empty()
         {
@@ -596,6 +605,16 @@ impl Detail {
             if close || send {
                 self.preview = None;
                 self.cleaned = false;
+            }
+        }
+        if let Some((mut title, mut body, error)) = self.edit.take() {
+            let (close, save) = edit_dialog(ui.ctx(), pull, &mut title, &mut body, &error);
+            if save {
+                if !app.core.post_pull_edit(target.clone(), pull.clone(), title.clone(), body.clone()) {
+                    self.edit = Some((title, body, error));
+                }
+            } else if !close {
+                self.edit = Some((title, body, error));
             }
         }
         if let Some((mut text, mut previewing, mut cleaned)) = self.comment_draft.take() {
@@ -717,17 +736,29 @@ impl Detail {
         start: &mut Option<(Action, String)>,
     ) -> bool {
         let mut focus = false;
-        let body = github::clean_text(&pull.body, 16_000);
+        let body = github::readable(&pull.body, 16_000);
         Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            if pull.mine {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Description").size(12.0).color(p().muted));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let edit = ui.add_enabled(!busy, egui::Button::new(ico(icon::PENCIL_SIMPLE).size(13.0).color(p().muted)).frame_when_inactive(false));
+                        edit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !busy, "Edit description"));
+                        if edit.on_hover_text("Edit description").clicked() {
+                            self.edit = Some((pull.pr.title.clone(), pull.body.clone(), String::new()));
+                        }
+                    });
+                });
+            }
             if body.is_empty() {
                 ui.label(RichText::new("No description.").color(p().muted));
             } else {
-                ui.add(egui::Label::new(RichText::new(&body).color(p().text)).wrap());
+                rich(ui, &mut app.side_md, "pull-body", &body);
             }
         });
         let now = crate::core::unix_now();
-        for c in &pull.comments {
+        for (n, c) in pull.comments.iter().enumerate() {
             ui.add_space(6.0);
             Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -741,10 +772,10 @@ impl Detail {
                     };
                     ui.label(RichText::new(sub).size(12.0).color(p().muted));
                 });
-                let clean = github::clean_text(&c.body, 4096);
+                let clean = github::readable(&c.body, 4096);
                 if !clean.is_empty() {
                     ui.add_space(3.0);
-                    ui.add(egui::Label::new(RichText::new(clean).color(p().text)).wrap());
+                    rich(ui, &mut app.side_md, &format!("pull-comment-{n}"), &clean);
                 }
             });
         }
@@ -761,11 +792,11 @@ impl Detail {
                         chip(ui, p().faint, "Resolved");
                     }
                 });
-                for (_, _, text) in &c.said {
-                    let clean = github::clean_text(text, 1536);
+                for (n, (_, _, text)) in c.said.iter().enumerate() {
+                    let clean = github::readable(text, 1536);
                     if !clean.is_empty() {
                         ui.add_space(3.0);
-                        ui.add(egui::Label::new(RichText::new(clean).color(p().text)).wrap());
+                        rich(ui, &mut app.side_md, &format!("review-comment-{}-{n}", c.id), &clean);
                     }
                 }
             });
@@ -925,7 +956,7 @@ impl Detail {
                 } else {
                     card(p().raised).inner_margin(12).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        focus |= self.answer(ui, pull, state, index, answer);
+                        focus |= self.answer(ui, app, pull, state, index, answer);
                     });
                 }
             });
@@ -1385,7 +1416,7 @@ impl Detail {
         focus
     }
 
-    fn answer(&mut self, ui: &mut Ui, pull: &Arc<PullInfo>, state: &Session, index: usize, answer: &Answer) -> bool {
+    fn answer(&mut self, ui: &mut Ui, app: &mut App, pull: &Arc<PullInfo>, state: &Session, index: usize, answer: &Answer) -> bool {
         ui.horizontal_wrapped(|ui| {
             let title = match answer.action {
                 Action::Explain => "Explanation",
@@ -1409,7 +1440,7 @@ impl Detail {
         if !answer.question.is_empty() {
             ui.add(egui::Label::new(RichText::new(&answer.question).font(medium(13.0))).wrap());
         }
-        ui.add(egui::Label::new(&answer.text).wrap().selectable(true));
+        rich(ui, &mut app.side_md, &format!("pull-answer-{index}"), &github::without_links(&github::clean_text(&answer.text, 32_000)));
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if answer.action == Action::Describe && ui.button("Copy").clicked() {
@@ -1569,6 +1600,35 @@ fn delta_style(delta: Delta) -> Option<(&'static str, Color32)> {
     }
 }
 
+pub(super) fn rich(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str) {
+    ui.scope(|ui| super::thread::markdown(ui, cache, id, text, p().text, false));
+    ui.ctx().output_mut(|out| {
+        out.commands.retain(|command| !matches!(command, egui::OutputCommand::OpenUrl(open) if !(open.url.starts_with("https://") || open.url.starts_with("http://"))));
+    });
+}
+
+fn edit_dialog(ctx: &egui::Context, pull: &PullInfo, title: &mut String, body: &mut String, error: &str) -> (bool, bool) {
+    let (mut cancel, mut save) = (false, false);
+    let modal = dialog(ctx, egui::Id::new("edit-pull")).show(ctx, |ui| {
+        ui.set_width((ctx.content_rect().width() - 80.0).clamp(240.0, 500.0));
+        ui.label(RichText::new(format!("Edit #{}", pull.pr.number)).font(medium(16.0)));
+        ui.add(egui::TextEdit::singleline(title).hint_text("Title").margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY));
+        egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.45).show(ui, |ui| {
+            ui.add(egui::TextEdit::multiline(body).hint_text("Description").margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY).desired_rows(8));
+        });
+        if !error.is_empty() {
+            ui.colored_label(p().bad, error);
+        }
+        ui.horizontal(|ui| {
+            cancel = ui.button("Cancel").clicked();
+            let primary = ui.add_enabled(!title.trim().is_empty(), primary_button("Save to GitHub"));
+            save = primary.clicked() && !primary.double_clicked();
+        });
+    });
+    let close = cancel || modal.should_close();
+    (close, save && !close)
+}
+
 fn comment_dialog(ctx: &egui::Context, pull: &PullInfo, text: &mut String, previewing: &mut bool, cleaned: &mut bool, reply: bool) -> (bool, bool) {
     let (mut cancel, mut send) = (false, false);
     let pr = &pull.pr;
@@ -1581,7 +1641,7 @@ fn comment_dialog(ctx: &egui::Context, pull: &PullInfo, text: &mut String, previ
             egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.4).show(ui, |ui| {
                 Frame::new().fill(p().page).stroke(Stroke::new(1.0, p().line)).corner_radius(8).inner_margin(10).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(text.as_str()).color(p().text)).wrap());
+                    rich(ui, &mut Default::default(), "comment-preview", &github::readable(text, 32_000));
                 });
             });
             if *cleaned {
@@ -1815,7 +1875,7 @@ mod tests {
             })];
             let detail = draw(&mut app, &mut browser, width);
             assert!(
-                detail.contains("Explain") && detail.contains("new commits") && detail.contains(text) && detail.contains("Ask"),
+                detail.contains("Explain") && detail.contains("new commits") && detail.contains("https://example.org/pixel") && detail.contains("Ask"),
                 "{detail}"
             );
             let review = Arc::new(Answer {

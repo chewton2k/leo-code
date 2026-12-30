@@ -21,6 +21,7 @@ const SETTINGS_NAV: [(&str, &[usize]); 5] = [("", &[0, 5]), ("Agents", &[1, 2, S
 const AGENTS_TAB: usize = 2;
 pub(super) const ENVIRONMENTS_TAB: usize = 7;
 pub(super) const SHORTCUTS_TAB: usize = 3;
+const ABOUT_TAB: usize = 4;
 const PROJECTS_TAB: usize = 6;
 pub(super) const SCHEDULES_TAB: usize = 8;
 const RENAMED: &str = "renamed-profile";
@@ -1876,6 +1877,11 @@ impl App {
                     if i == SCHEDULES_TAB {
                         schedules::badge(ui, attention);
                     }
+                    if i == ABOUT_TAB {
+                        let update = matches!(self.updates.as_ref().map(|watch| &watch.state), Some(UpdateState::Checked(Ok(Outcome::Available(_) | Outcome::Ready(..)))));
+                        let (text, color) = if update { ("Update", p().accent) } else { (concat!("v", env!("CARGO_PKG_VERSION")), p().faint) };
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(text).size(11.5).color(color)));
+                    }
                 });
                 self.hot.insert(hot, r.rect);
                 if r.clicked() {
@@ -2697,25 +2703,29 @@ impl App {
                         Some(UpdateState::Checked(Err(_))) => "Update check failed".into(),
                         Some(UpdateState::Checked(Ok(Outcome::Current))) => "Up to date".into(),
                         Some(UpdateState::Checked(Ok(Outcome::Available(version)))) => format!("Update available · {version}"),
-                        Some(UpdateState::Checked(Ok(Outcome::Ready(version, _)))) => format!("Restart to update to Leo Code {version}"),
+                        Some(UpdateState::Checked(Ok(Outcome::Ready(version, _)))) => format!("Update available · {version}"),
                     };
                     let version = format!("Version {} · {result}", env!("CARGO_PKG_VERSION"));
                     setting(
                         ui,
                         true,
                         |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                label_with_note(ui, "Updates", &version);
-                                if checking_update {
-                                    loading_spinner(ui, 12.0);
-                                }
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(RichText::new("Updates").color(p().text));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(RichText::new(&version).size(12.0).color(p().faint));
+                                    if checking_update {
+                                        loading_spinner(ui, 12.0);
+                                    }
+                                });
                             });
                         },
                         |ui| {
                             if let Some(watch) = &mut self.updates {
                                 if let UpdateState::Checked(Ok(Outcome::Ready(_, bundle))) = &watch.state {
-                                    if ui.add(primary_button("Restart")).clicked() {
+                                    if ui.add(primary_button("Restart to update")).clicked() {
                                         let bundle = bundle.clone();
                                         self.restart_into(ui.ctx(), bundle);
                                     }
