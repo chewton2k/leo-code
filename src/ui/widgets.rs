@@ -215,7 +215,6 @@ pub(super) fn dot(ui: &mut Ui, color: Color32) -> egui::Response {
     resp
 }
 
-/// A thread's portrait and what to call it: its captain's, else its animal. A captain's job in a project has its own.
 pub(super) fn face(t: &Thread) -> (String, String) {
     State::persona(t).map_or_else(|| (t.name.clone(), call_sign(&t.name)), |c| (c.sprite.clone(), c.name.clone()))
 }
