@@ -3,6 +3,7 @@ use super::*;
 /// Where a row's title starts, past the portrait, so the line under it lines up.
 const TITLE_INSET: f32 = 36.0;
 const ROW_HEIGHT: f32 = 52.0;
+const ANSWER_WIDTH: f32 = 132.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AgentGroup {
@@ -123,6 +124,7 @@ struct AgentRow {
     id: String,
     title: String,
     project: String,
+    origin: String,
     detail: String,
     activity: String,
     face: (String, String),
@@ -182,7 +184,8 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
         let provider = if t.provider == Provider::Agy { t.provider.label() } else { t.provider.short_label() };
         let captain = t.captain.as_ref().filter(|_| State::is_captain_lead(t));
         let caption = captain.map(|c| c.role.as_str()).filter(|role| !role.is_empty()).unwrap_or(project_name);
-        let mut detail = format!("{caption} · {provider}");
+        let origin = format!("{caption} · {provider}");
+        let mut detail = origin.clone();
         if t.is_worker() {
             detail.push_str(" worker");
         }
@@ -212,6 +215,7 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
             id: t.id.clone(),
             title: t.title.clone(),
             project: t.project.clone(),
+            origin,
             detail,
             activity: activity(t),
             face: face(t),
@@ -370,14 +374,23 @@ impl App {
                         let state = (agent.label != group.heading() && rect.width() >= 420.0).then_some(agent.label);
                         let width_of = |text: &str, font: egui::FontId| ui.painter().layout_no_wrap(text.to_string(), font, p().faint).size().x + 10.0;
                         let meta_width = width_of(&age, egui::FontId::proportional(11.5)) + state.map_or(0.0, |label| width_of(label, medium(12.0)));
+                        let mut origin = None;
                         let command = agent.approval.as_ref().filter(|a| !a.is_question).map(|a| {
-                            let galley = command_galley(ui, &a.command, rect.width() - 104.0 - 24.0 - TITLE_INSET - meta_width - 10.0, 1);
+                            let budget = rect.width() - ANSWER_WIDTH - 24.0 - TITLE_INSET - meta_width - 10.0;
+                            let from = ui.painter().layout_no_wrap(format!("{} · ", agent.origin), small.clone(), p().faint);
+                            let mut galley = command_galley(ui, &a.command, budget - from.size().x, 1);
+                            let alone = command_galley(ui, &a.command, budget, 1);
+                            if !readable(&a.command, &galley) && readable(&a.command, &alone) {
+                                galley = alone;
+                            } else {
+                                origin = Some(from);
+                            }
                             (readable(&a.command, &galley), galley)
                         });
                         let review = command.as_ref().is_some_and(|(whole, _)| !whole);
                         let right_reserve = match (&agent.approval, agent.running) {
                             (Some(a), _) if a.is_question || review => 76.0,
-                            (Some(_), _) => 104.0,
+                            (Some(_), _) => ANSWER_WIDTH,
                             (None, true) => 38.0,
                             _ => 0.0,
                         };
@@ -397,8 +410,13 @@ impl App {
                         } else {
                             Color32::TRANSPARENT
                         };
-                        ui.painter().rect_filled(rect, 8, bg);
-                        ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p().line));
+                        if agent.approval.is_some() {
+                            let lit = if bg == Color32::TRANSPARENT { 0.08 } else { 0.12 };
+                            ui.painter().rect(rect, 12, p().warn.gamma_multiply(lit), Stroke::new(1.0, p().warn.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+                        } else {
+                            ui.painter().rect_filled(rect, 8, bg);
+                            ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p().line));
+                        }
                         if response.has_focus() {
                             ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
                         }
@@ -427,7 +445,13 @@ impl App {
                             ui.add(egui::Label::new(title).truncate());
                         });
                         if let Some((_, galley)) = &command {
-                            content.add(egui::Label::new(galley.clone()));
+                            content.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                if let Some(from) = origin {
+                                    ui.add(egui::Label::new(from));
+                                }
+                                ui.add(egui::Label::new(galley.clone()));
+                            });
                         } else {
                             let mut line = egui::text::LayoutJob::default();
                             line.append(&agent.detail, 0.0, egui::TextFormat::simple(small.clone(), p().faint));
@@ -447,11 +471,6 @@ impl App {
                                         pending_action = Some(AgentAction::Open(agent.project.clone(), agent.id.clone()));
                                     }
                                 } else {
-                                    let deny = act_ui.add(egui::Button::new(ico(icon::X).size(13.0).color(p().muted)).frame_when_inactive(false).corner_radius(CornerRadius::same(7)).min_size(egui::Vec2::splat(26.0)));
-                                    deny.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Deny"));
-                                    if deny.on_hover_text("Deny").clicked() {
-                                        pending_action = Some(AgentAction::Deny(agent.id.clone(), approval.item_id.clone()));
-                                    }
                                     let allow = act_ui.add(primary_button("Allow").min_size(egui::vec2(0.0, 26.0)));
                                     let allow = match &approval.reason {
                                         Some(reason) => allow.on_hover_text(reason),
@@ -459,6 +478,9 @@ impl App {
                                     };
                                     if allow.clicked() {
                                         pending_action = Some(AgentAction::Allow(agent.id.clone(), approval.item_id.clone()));
+                                    }
+                                    if act_ui.add(egui::Button::new(RichText::new("Deny").size(12.0).color(p().text)).fill(p().tint).corner_radius(CornerRadius::same(7)).min_size(egui::vec2(0.0, 26.0))).clicked() {
+                                        pending_action = Some(AgentAction::Deny(agent.id.clone(), approval.item_id.clone()));
                                     }
                                 }
                             } else if agent.running {
@@ -504,9 +526,14 @@ impl App {
                                 ui.label(RichText::new(rows.len().to_string()).size(12.0).color(p().faint));
                             });
                             for agent in rows {
+                                let (fill, edge) = if agent.approval.is_some() {
+                                    (p().raised.blend(p().warn.gamma_multiply(0.08)), p().warn.gamma_multiply(0.45))
+                                } else {
+                                    (p().raised, p().line)
+                                };
                                 let card_frame = Frame::new()
-                                    .fill(p().raised)
-                                    .stroke(Stroke::new(1.0, p().line))
+                                    .fill(fill)
+                                    .stroke(Stroke::new(1.0, edge))
                                     .corner_radius(12)
                                     .inner_margin(Margin::symmetric(10, 10))
                                     .show(ui, |ui| {
@@ -552,6 +579,9 @@ impl App {
                                                         pending_action = Some(AgentAction::Open(agent.project.clone(), agent.id.clone()));
                                                     }
                                                 } else {
+                                                    if ui.add(egui::Button::new(RichText::new("Deny").size(12.0).color(p().text)).fill(p().tint).corner_radius(CornerRadius::same(7)).min_size(egui::vec2(0.0, 26.0))).clicked() {
+                                                        pending_action = Some(AgentAction::Deny(agent.id.clone(), approval.item_id.clone()));
+                                                    }
                                                     let allow = ui.add(primary_button("Allow").min_size(egui::vec2(0.0, 26.0)));
                                                     let allow = match &approval.reason {
                                                         Some(reason) => allow.on_hover_text(reason),
@@ -559,9 +589,6 @@ impl App {
                                                     };
                                                     if allow.clicked() {
                                                         pending_action = Some(AgentAction::Allow(agent.id.clone(), approval.item_id.clone()));
-                                                    }
-                                                    if ui.add(egui::Button::new(RichText::new("Deny").size(12.0).color(p().text)).fill(p().tint).corner_radius(CornerRadius::same(7)).min_size(egui::vec2(0.0, 26.0))).clicked() {
-                                                        pending_action = Some(AgentAction::Deny(agent.id.clone(), approval.item_id.clone()));
                                                     }
                                                 }
                                             });

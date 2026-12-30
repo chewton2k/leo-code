@@ -1215,25 +1215,35 @@ impl Core {
         if matches!(brought, crate::git::Brought::Conflicts(_)) {
             return Ok((brought, None));
         }
-        let family = self.lock().family_ids(&loser);
-        let pids = self.agent_pids(&family);
-        for id in &family {
-            self.stop_only(id);
-        }
-        let stopped = self.wait_until(STOP_LIMIT, |st| st.family_ids(&loser).iter().all(|id| !st.thread(id).is_some_and(Thread::busy)));
-        self.cancel(&loser);
         self.update(|st| {
             if let Some(t) = st.thread_mut(winner) {
                 t.pair = None;
             }
-            if let Some(t) = st.thread_mut(&loser) {
+        });
+        Ok((brought, self.drop_attempt(&loser)))
+    }
+
+    pub fn discard_pair(self: &Arc<Self>, pair: &str) -> Vec<String> {
+        let ids: Vec<String> = self.lock().threads.iter().filter(|t| t.pair.as_deref() == Some(pair)).map(|t| t.id.clone()).collect();
+        ids.iter().filter_map(|id| self.drop_attempt(id)).collect()
+    }
+
+    fn drop_attempt(self: &Arc<Self>, attempt: &str) -> Option<String> {
+        let family = self.lock().family_ids(attempt);
+        let pids = self.agent_pids(&family);
+        for id in &family {
+            self.stop_only(id);
+        }
+        let stopped = self.wait_until(STOP_LIMIT, |st| st.family_ids(attempt).iter().all(|id| !st.thread(id).is_some_and(Thread::busy)));
+        self.cancel(attempt);
+        self.update(|st| {
+            if let Some(t) = st.thread_mut(attempt) {
                 (t.pair, t.resume_at, t.resume_text) = (None, None, None);
             }
             self.store.save_meta(st);
         });
-        self.set_archived(&loser, true);
-        let kept_folder = if stopped { self.shelve_worktree(&loser, pids).err() } else { Some("its agent did not stop in time".into()) };
-        Ok((brought, kept_folder))
+        self.set_archived(attempt, true);
+        if stopped { self.shelve_worktree(attempt, pids).err() } else { Some("its agent did not stop in time".into()) }
     }
 
     fn shelve_worktree(&self, thread: &str, pids: Vec<u32>) -> Result<(), String> {
@@ -3582,6 +3592,7 @@ fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provider, model:
         depth,
         final_text: None,
         last_turn_stopped: false,
+        turn_ms: 0,
         usage: Default::default(),
         turn: 0,
         archived: false,
@@ -5187,6 +5198,22 @@ pub(crate) mod tests {
         }
         core.restore_thread_worktree(&loser).unwrap();
         assert_eq!(std::fs::read_to_string(Path::new(&other).join("work")).unwrap(), "loser");
+    }
+
+    #[test]
+    fn discarding_a_pair_archives_both_attempts_and_keeps_their_work() {
+        let dir = TestDir::new();
+        let (core, repo, ids, paths) = two_attempts(&dir);
+        let pair = core.lock().thread(&ids[0]).unwrap().pair.clone().unwrap();
+        assert_eq!(core.discard_pair(&pair), Vec::<String>::new());
+        {
+            let st = core.lock();
+            assert!(st.threads.iter().all(|t| t.archived && t.pair.is_none()));
+        }
+        assert!(paths.iter().all(|path| !Path::new(path).exists()));
+        assert!(!repo.join("work").exists());
+        core.restore_thread_worktree(&ids[1]).unwrap();
+        assert_eq!(std::fs::read_to_string(Path::new(&paths[1]).join("work")).unwrap(), "loser");
     }
 
     #[test]

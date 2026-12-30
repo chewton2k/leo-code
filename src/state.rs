@@ -667,6 +667,8 @@ pub struct Thread {
     #[serde(default)]
     pub last_turn_stopped: bool,
     #[serde(default)]
+    pub turn_ms: u64,
+    #[serde(default)]
     pub usage: Usage,
     /// Bumped when a message starts a turn.
     #[serde(default)]
@@ -997,6 +999,7 @@ impl Thread {
             depth: self.depth,
             final_text: None,
             last_turn_stopped: self.last_turn_stopped,
+            turn_ms: self.turn_ms,
             usage: self.usage.clone(),
             turn: self.turn,
             archived: self.archived,
@@ -2015,6 +2018,7 @@ mod tests {
             depth: 0,
             final_text: None,
             last_turn_stopped: false,
+            turn_ms: 0,
             usage: Default::default(),
             turn: 0,
             archived,
@@ -2140,6 +2144,7 @@ mod tests {
                 depth: 0,
                 final_text: None,
                 last_turn_stopped: false,
+                turn_ms: 0,
                 usage: Usage { input: n, claude_cache_writes: n - 1, cached: n * 2, output: n * 3, turns: 1, ..Default::default() },
                 turn: 0,
                 archived: false,

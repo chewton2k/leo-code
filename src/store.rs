@@ -1299,6 +1299,7 @@ mod tests {
             depth: 0,
             final_text: None,
             last_turn_stopped: false,
+            turn_ms: 0,
             usage: Default::default(),
             turn: 0,
             archived: false,

@@ -1,33 +1,35 @@
 use super::*;
 use crate::git::Brought;
+use crate::state::Checked;
 
 const UNCOMMITTED_REFRESH: Duration = Duration::from_secs(5);
 const CHANGES_REFRESH: Duration = Duration::from_secs(2);
 const IDLE_CHANGES_REFRESH: Duration = Duration::from_secs(10);
 
 type Loaded = HashMap<String, Result<Vec<FileChange>, String>>;
-type Picked = (String, String);
 
 #[derive(Default)]
 pub(super) struct Compare {
     pub(super) pair: String,
-    selected: Option<Picked>,
+    selected: HashMap<String, String>,
     changes: Loaded,
     loading: Option<Job<Loaded>>,
     loaded_at: Option<Instant>,
     asking: Option<String>,
+    discarding: bool,
     conflicts: Option<(String, Vec<String>)>,
 }
 
 impl Compare {
     pub(super) fn dialog_open(&self) -> bool {
-        self.asking.is_some() || self.conflicts.is_some()
+        self.asking.is_some() || self.discarding || self.conflicts.is_some()
     }
 }
 
 enum Done {
     Kept(Result<(Brought, Option<String>), String>),
     Resolved(Result<bool, String>),
+    Discarded(Vec<String>),
 }
 
 pub(super) struct Keeping {
@@ -97,20 +99,23 @@ struct Attempt {
     provider: Provider,
     model: String,
     busy: bool,
-    output: u64,
     say: String,
+    took: u64,
+    checks: Option<Checked>,
     status: &'static str,
     color: Color32,
     dirs: Option<(String, String)>,
 }
 
 enum Action {
-    Pick(Picked),
+    Pick(String, String),
     Ask(String),
     Keep(String),
     Resolve(String),
     Stop(String),
     Open(String, String),
+    Side(String, String),
+    Discard,
 }
 
 fn finished<T>(job: &Job<T>) -> Option<T> {
@@ -159,8 +164,12 @@ fn attempts(st: &State, pair: &str) -> Vec<Attempt> {
                 None => model_label(st, &t.model),
             },
             busy: t.busy(),
-            output: t.usage.output,
             say,
+            took: if t.busy() { 0 } else { t.turn_ms },
+            checks: t.items.iter().rev().find_map(|i| match i.kind {
+                Kind::Check { state, .. } => Some(state),
+                _ => None,
+            }),
             status,
             color,
             dirs,
@@ -168,76 +177,135 @@ fn attempts(st: &State, pair: &str) -> Vec<Attempt> {
     }).collect()
 }
 
-fn attempt_card(ui: &mut Ui, a: &Attempt, changes: Option<&Result<Vec<FileChange>, String>>, shown: Option<&Picked>, keeping: bool, action: &mut Option<Action>) {
-    let chosen = shown.is_some_and(|(id, _)| *id == a.id);
-    let fill = if chosen { p().raised } else { Color32::TRANSPARENT };
-    Frame::new().fill(fill).corner_radius(12).inner_margin(Margin::same(16)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 10.0;
-        ui.horizontal(|ui| {
-            ui.add(provider_logo(a.provider, 14.0));
-            ui.label(RichText::new(&a.model).font(medium(14.0)).color(p().text));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(a.status).size(12.0).color(a.color));
-                if a.busy {
-                    blot(ui, 10.0, p().agent);
-                }
-            });
-        });
-        let files = changes.and_then(|c| c.as_ref().ok()).map_or(&[][..], Vec::as_slice);
-        let added = files.iter().map(|f| f.added).sum::<usize>();
-        let removed = files.iter().map(|f| f.removed).sum::<usize>();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{} file{}", files.len(), plural(files.len()))).size(13.0).color(p().text));
-            ui.label(line_counts(added, removed));
-            if a.output > 0 {
-                ui.label(tag(&format!("{} out", compact(a.output))));
-            }
-        });
-        if let Some(Err(error)) = changes {
-            ui.add(egui::Label::new(RichText::new(error).size(12.0).color(p().bad)).wrap());
-        }
-        if !a.say.is_empty() {
-            ui.add(egui::Label::new(RichText::new(&a.say).size(13.0).color(p().muted)).wrap());
-        }
-        if !files.is_empty() {
-            egui::ScrollArea::vertical().id_salt(("compare-files", &a.id)).max_height(220.0).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for file in files {
-                    let line = ui.cursor();
-                    ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
-                    let picked = shown.is_some_and(|(id, path)| *id == a.id && *path == file.path);
-                    let resp = row_of(ui, 36.0, &file.path, picked, 0.0, |ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(line_counts(file.added, file.removed));
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                let ink = if picked { p().text } else { p().muted };
-                                ui.add(egui::Label::new(RichText::new(&file.path).font(mono(12.0)).color(ink)).truncate().selectable(false));
-                            });
-                        });
-                    });
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        *action = Some(Action::Pick((a.id.clone(), file.path.clone())));
-                    }
-                }
-            });
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let ready = !a.busy && !keeping && matches!(changes, Some(Ok(_)));
-            let why = if a.busy { "Wait for the agent to finish" } else if keeping { "Working on it" } else { "Its changes haven't loaded" };
-            let keep_btn = if chosen { primary_button("Keep this one") } else { secondary_button("Keep this one") };
-            if ui.add_enabled(ready, keep_btn).on_disabled_hover_text(why).clicked() {
-                *action = Some(Action::Ask(a.id.clone()));
-            }
-            if a.busy && ui.add(secondary_button("Stop")).clicked() {
-                *action = Some(Action::Stop(a.id.clone()));
-            }
-            if ui.add(secondary_button("Open thread")).clicked() {
-                *action = Some(Action::Open(a.project.clone(), a.id.clone()));
+fn took(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs < 60 { format!("{secs}s") } else { format!("{}m", secs / 60) }
+}
+
+fn checked(state: Checked) -> (&'static str, Color32) {
+    match state {
+        Checked::Running => ("running", p().orange),
+        Checked::Passed => ("passed", p().good),
+        Checked::Failed => ("failed", p().bad),
+        Checked::Stopped => ("stopped", p().muted),
+    }
+}
+
+fn totals(files: &[FileChange]) -> (usize, usize) {
+    (files.iter().map(|f| f.added).sum(), files.iter().map(|f| f.removed).sum())
+}
+
+fn attempt_column(ui: &mut Ui, a: &Attempt, changes: Option<&Result<Vec<FileChange>, String>>, picked: Option<&String>, keeping: bool, action: &mut Option<Action>) {
+    ui.set_width(ui.available_width());
+    ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+    ui.horizontal(|ui| {
+        ui.add(provider_logo(a.provider, 14.0));
+        ui.label(RichText::new(&a.model).font(medium(14.0)).color(p().text));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let status = if a.took > 0 { format!("{} · {}", a.status, took(a.took)) } else { a.status.to_string() };
+            ui.label(RichText::new(status).size(12.0).color(a.color));
+            if a.busy {
+                blot(ui, 10.0, p().agent);
             }
         });
     });
+    let files = changes.and_then(|c| c.as_ref().ok()).map_or(&[][..], Vec::as_slice);
+    if let Some(Err(error)) = changes {
+        ui.add(egui::Label::new(RichText::new(error).size(12.0).color(p().bad)).wrap());
+    }
+    if !a.say.is_empty() {
+        ui.add(egui::Label::new(RichText::new(&a.say).size(13.0).color(p().muted)).wrap());
+    }
+    let shown = picked.and_then(|path| files.iter().find(|f| f.path == *path)).or_else(|| files.first());
+    if !files.is_empty() {
+        egui::ScrollArea::vertical().id_salt(("compare-files", &a.id)).max_height(150.0).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for file in files {
+                let line = ui.cursor();
+                ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
+                let picked = files.len() > 1 && shown.is_some_and(|s| s.path == file.path);
+                let resp = row_of(ui, 34.0, &file.path, picked, 0.0, |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(line_counts(file.added, file.removed));
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let ink = if picked { p().text } else { p().muted };
+                            ui.add(egui::Label::new(RichText::new(&file.path).font(mono(12.0)).color(ink)).truncate().selectable(false));
+                        });
+                    });
+                });
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    *action = Some(Action::Pick(a.id.clone(), file.path.clone()));
+                }
+            }
+        });
+    }
+    if let Some(file) = shown {
+        if file.lines.is_empty() {
+            ui.label(RichText::new("No text diff to show: the file is binary, empty or the diff is too large.").color(p().muted));
+        } else {
+            egui::ScrollArea::vertical().id_salt(("compare-lines", &a.id, &file.path)).max_height(360.0).show(ui, |ui| {
+                diff::file_diff(ui, file, egui::Id::new(("compare-diff", &a.id)), false);
+            });
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let ready = !a.busy && !keeping && matches!(changes, Some(Ok(_)));
+        let why = if a.busy { "Wait for the agent to finish" } else if keeping { "Working on it" } else { "Its changes haven't loaded" };
+        if ui.add_enabled(ready, primary_button("Keep this one")).on_disabled_hover_text(why).clicked() {
+            *action = Some(Action::Ask(a.id.clone()));
+        }
+        if a.busy && ui.add(secondary_button("Stop")).clicked() {
+            *action = Some(Action::Stop(a.id.clone()));
+        }
+        if ui.add(secondary_button("Open thread")).clicked() {
+            *action = Some(Action::Open(a.project.clone(), a.id.clone()));
+        }
+        if ui.add(secondary_button("Ask it something")).on_hover_text("Ask on the side, without changing this attempt").clicked() {
+            *action = Some(Action::Side(a.project.clone(), a.id.clone()));
+        }
+    });
+}
+
+fn what_differs(ui: &mut Ui, attempts: &[Attempt], changes: &Loaded) {
+    let [first, second] = attempts else { return };
+    let files = |a: &Attempt| changes.get(&a.id).and_then(|c| c.as_ref().ok());
+    let (Some(left), Some(right)) = (files(first), files(second)) else { return };
+    let width = ui.available_width();
+    let value = (width / 3.0).min(240.0);
+    let row = |ui: &mut Ui, name: &str, cells: [egui::WidgetText; 2]| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 38.0), Sense::hover());
+        ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p().line));
+        let cell = |ui: &mut Ui, from: f32, wide: f32, text: egui::WidgetText| {
+            let area = egui::Rect::from_min_size(egui::pos2(from, rect.top()), egui::vec2(wide, rect.height()));
+            ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::left_to_right(Align::Center))).add(egui::Label::new(text).truncate());
+        };
+        cell(ui, rect.left(), width - 2.0 * value, RichText::new(name).color(p().muted).into());
+        let [a, b] = cells;
+        cell(ui, rect.right() - 2.0 * value, value, a);
+        cell(ui, rect.right() - value, value, b);
+    };
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.label(RichText::new("What differs").font(medium(13.0)).color(p().text));
+    ui.add_space(6.0);
+    let count = |f: &[FileChange]| egui::WidgetText::from(f.len().to_string());
+    row(ui, "Files touched", [count(left), count(right)]);
+    let lines = |f: &[FileChange]| {
+        let (added, removed) = totals(f);
+        egui::WidgetText::from(line_counts(added, removed))
+    };
+    row(ui, "Lines changed", [lines(left), lines(right)]);
+    let time = |a: &Attempt| egui::WidgetText::from(if a.took > 0 { took(a.took) } else { "—".into() });
+    if first.took > 0 || second.took > 0 {
+        row(ui, "Time", [time(first), time(second)]);
+    }
+    let check = |a: &Attempt| {
+        let (word, color) = a.checks.map_or(("not run", p().muted), checked);
+        egui::WidgetText::from(RichText::new(word).color(color))
+    };
+    if first.checks.is_some() || second.checks.is_some() {
+        row(ui, "Checks", [check(first), check(second)]);
+    }
 }
 
 impl App {
@@ -261,11 +329,16 @@ impl App {
     }
 
     pub(super) fn send_both(&mut self, project: &str, second: (Provider, String, String), text: &str, images: Vec<PathBuf>) {
+        let picked = self.picked.remove(project);
+        let text = picked.as_ref().map_or_else(|| text.to_string(), |p| format!("{}\n\n{text}", p.block));
         let first = (self.provider, self.model.as_str(), self.effort.as_str());
         let ids = self.core.new_pair(project, [first, (second.0, second.1.as_str(), second.2.as_str())]);
         let pair = self.core.lock().thread(&ids[0]).and_then(|t| t.pair.clone());
         for id in &ids {
-            self.core.send_with(id, text, images.clone());
+            if let Some(picked) = &picked {
+                self.core.edit(id, |t| t.title = picked.title.clone());
+            }
+            self.core.send_with(id, &text, images.clone());
         }
         self.second = None;
         self.clear_draft();
@@ -281,6 +354,15 @@ impl App {
         let (core, id) = (self.core.clone(), winner.clone());
         let done = spawn_job(ctx, move || if resolve { Done::Resolved(core.resolve_bring(&id)) } else { Done::Kept(core.keep(&id)) });
         self.keeping = Some(Keeping { pair, winner, done });
+    }
+
+    fn start_discard(&mut self, ctx: &egui::Context, pair: String) {
+        if self.keeping.is_some() {
+            return;
+        }
+        let (core, id) = (self.core.clone(), pair.clone());
+        let done = spawn_job(ctx, move || Done::Discarded(core.discard_pair(&id)));
+        self.keeping = Some(Keeping { pair, winner: String::new(), done });
     }
 
     pub(super) fn poll_keep(&mut self) {
@@ -315,6 +397,15 @@ impl App {
             }
             Done::Resolved(Ok(false)) => self.toast("No conflict any more. Choose Keep this one again."),
             Done::Kept(Err(error)) | Done::Resolved(Err(error)) => self.toast_as(Tone::Bad, error),
+            Done::Discarded(kept) => {
+                self.toast("Both attempts discarded. Your folder is unchanged.");
+                for why in kept {
+                    self.toast_as(Tone::Warn, format!("An attempt's folder was kept: {why}"));
+                }
+                if watching {
+                    self.compare = None;
+                }
+            }
         }
     }
 
@@ -355,60 +446,47 @@ impl App {
         }
         self.load_changes(ui.ctx(), &mut compare, &attempts);
         let keeping = self.keeping.is_some();
-        let files_of = |id: &str| compare.changes.get(id).and_then(|c| c.as_ref().ok()).map_or(&[][..], Vec::as_slice);
-        let shown = compare
-            .selected
-            .clone()
-            .filter(|(id, path)| files_of(id).iter().any(|f| f.path == *path))
-            .or_else(|| attempts.iter().find_map(|a| Some((a.id.clone(), files_of(&a.id).first()?.path.clone()))));
         let mut action = None;
+        let discard_asked = compare.discarding;
         let title = attempts.first().map(|a| a.title.clone()).unwrap_or_default();
         Frame::new().inner_margin(Margin::symmetric(24, 0)).show(ui, |ui| {
             ui.set_height(52.0);
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(title).font(medium(14.0)).color(p().text)).truncate());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if attempts.len() == 2 && ui.add_enabled(!keeping, secondary_button("Discard both")).clicked() {
+                    action = Some(Action::Discard);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(title).font(medium(14.0)).color(p().text)).truncate());
+                    ui.add(egui::Label::new(RichText::new("two attempts").color(p().muted)).truncate());
+                });
             });
         });
+        let top = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0, p().line));
         egui::ScrollArea::vertical().id_salt(("compare", &compare.pair)).auto_shrink(false).show(ui, |ui| {
-            Frame::new().inner_margin(Margin::symmetric(24, 8)).show(ui, |ui| {
+            Frame::new().inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
+                let column = |ui: &mut Ui, a: &Attempt, action: &mut Option<Action>| {
+                    ui.push_id(&a.id, |ui| attempt_column(ui, a, compare.changes.get(&a.id), compare.selected.get(&a.id), keeping, action));
+                };
                 if ui.available_width() >= 620.0 {
                     ui.scope(|ui| {
-                        ui.spacing_mut().item_spacing.x = 16.0;
+                        ui.spacing_mut().item_spacing.x = 32.0;
                         ui.columns(2, |columns| {
                             for (ui, a) in columns.iter_mut().zip(&attempts) {
-                                attempt_card(ui, a, compare.changes.get(&a.id), shown.as_ref(), keeping, &mut action);
+                                column(ui, a, &mut action);
                             }
                         });
                     });
+                    let split = ui.min_rect();
+                    ui.painter().vline(split.center().x, split.y_range(), Stroke::new(1.0, p().line));
                 } else {
-                    ui.spacing_mut().item_spacing.y = 12.0;
+                    ui.spacing_mut().item_spacing.y = 24.0;
                     for a in &attempts {
-                        attempt_card(ui, a, compare.changes.get(&a.id), shown.as_ref(), keeping, &mut action);
+                        column(ui, a, &mut action);
                     }
                 }
-                if let Some((id, path)) = &shown
-                    && let Some(a) = attempts.iter().find(|a| a.id == *id)
-                    && let Some(file) = files_of(id).iter().find(|f| f.path == *path)
-                {
-                    ui.add_space(20.0);
-                    let head_w = ui.available_width();
-                    let (head_rect, _) = ui.allocate_exact_size(egui::vec2(head_w, 36.0), Sense::hover());
-                    let mut hui = ui.new_child(egui::UiBuilder::new().max_rect(head_rect).layout(Layout::left_to_right(Align::Center)));
-                    hui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(line_counts(file.added, file.removed));
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let name = format!("{} · {}", file.path, a.model);
-                            ui.add(egui::Label::new(RichText::new(name).font(mono(12.5)).color(p().text)).truncate());
-                        });
-                    });
-                    ui.painter().hline(head_rect.x_range(), head_rect.bottom(), Stroke::new(1.0, p().line));
-                    ui.add_space(6.0);
-                    if file.lines.is_empty() {
-                        ui.label(RichText::new("No text diff to show: the file is binary, empty or the diff is too large.").color(p().muted));
-                    } else {
-                        diff::file_diff(ui, file, egui::Id::new(("compare-diff", id)), false);
-                    }
-                }
+                ui.add_space(24.0);
+                what_differs(ui, &attempts, &compare.changes);
             });
         });
         if let Some(winner) = compare.asking.clone()
@@ -430,6 +508,22 @@ impl App {
                 compare.asking = None;
             }
         }
+        if compare.discarding {
+            let modal = dialog(ui.ctx(), egui::Id::new("discard-attempts")).show(ui.ctx(), |ui| {
+                ui.set_max_width(360.0);
+                ui.label(RichText::new("Discard both attempts?").font(medium(15.0)).color(p().text));
+                ui.label("Both are stopped and archived. Nothing is added to your folder.");
+                ui.label(RichText::new("Their work is saved on their branches and their folders are removed, including ignored files such as build output.").color(p().muted));
+                ui.horizontal(|ui| (ui.add(primary_button("Discard both")).clicked(), ui.button("Cancel").clicked())).inner
+            });
+            let (discard, cancel) = modal.inner;
+            if discard {
+                action = Some(Action::Discard);
+            }
+            if discard || cancel || modal.should_close() {
+                compare.discarding = false;
+            }
+        }
         if let Some((winner, files)) = compare.conflicts.clone() {
             let modal = dialog(ui.ctx(), egui::Id::new("keep-conflicts")).show(ui.ctx(), |ui| {
                 ui.set_max_width(360.0);
@@ -449,12 +543,17 @@ impl App {
                 compare.conflicts = None;
             }
         }
-        if let Some(Action::Pick(picked)) = &action {
-            compare.selected = Some(picked.clone());
+        if let Some(Action::Pick(id, path)) = &action {
+            compare.selected.insert(id.clone(), path.clone());
             ui.ctx().request_repaint();
         }
         if let Some(Action::Ask(id)) = &action {
             compare.asking = Some(id.clone());
+            ui.ctx().request_repaint();
+        }
+        let confirmed = matches!(action, Some(Action::Discard)) && !compare.discarding && discard_asked;
+        if matches!(action, Some(Action::Discard)) && !discard_asked {
+            compare.discarding = true;
             ui.ctx().request_repaint();
         }
         let pair = compare.pair.clone();
@@ -464,7 +563,12 @@ impl App {
             Some(Action::Resolve(id)) => self.start_keep(ui.ctx(), pair, id, true),
             Some(Action::Stop(id)) => self.core.stop(&id),
             Some(Action::Open(project, id)) => self.open_thread(project, id),
-            Some(Action::Pick(_) | Action::Ask(_)) | None => {}
+            Some(Action::Side(project, id)) => {
+                self.open_thread(project, id);
+                self.show_side_chat();
+            }
+            Some(Action::Discard) if confirmed => self.start_discard(ui.ctx(), pair),
+            Some(Action::Pick(..) | Action::Ask(_) | Action::Discard) | None => {}
         }
     }
 }

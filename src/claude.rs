@@ -1695,6 +1695,7 @@ pub(crate) mod tests {
             depth: 1,
             final_text: None,
             last_turn_stopped: false,
+            turn_ms: 0,
             usage: Default::default(),
             turn: 0,
             archived: false,
