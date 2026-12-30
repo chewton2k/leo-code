@@ -1213,7 +1213,7 @@ impl App {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         if ui.available_width() > 74.0 {
-                            if let Some(c) = t.and_then(|t| t.captain.as_ref()) {
+                            if let Some(c) = t.and_then(State::persona) {
                                 sprites::sprite(ui, &c.sprite, 22.0, if t.is_some_and(Thread::busy) { sprites::Pose::Working } else { sprites::Pose::Still });
                             } else if let Some(t) = t.filter(|t| !t.name.is_empty()) {
                                 agent_mark(ui, &face(t), t.provider, None);

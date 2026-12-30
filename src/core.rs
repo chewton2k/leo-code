@@ -3928,7 +3928,9 @@ fn apply_captain(st: &mut State, thread: &str, captain: Captain) {
     }
     let working = st.working(thread);
     let Some(t) = st.thread_mut(thread) else { return };
-    t.title = captain.name.clone();
+    if captain.home.is_none() {
+        t.title = captain.name.clone();
+    }
     t.ask_push = !captain.push || working && t.ask_push;
     if !captain.resume {
         (t.resume_at, t.resume_text) = (None, None);
@@ -4222,7 +4224,7 @@ impl Drop for Core {
     }
 }
 
-fn title_from(text: &str) -> String {
+pub(crate) fn title_from(text: &str) -> String {
     let line = text.lines().next().unwrap_or("").trim();
     let mut t: String = line.chars().take(48).collect();
     if line.chars().count() > 48 {

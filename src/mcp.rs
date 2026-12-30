@@ -562,6 +562,9 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
             let name = core.lock().thread(&worker).map(|t| t.title.clone()).ok_or("that captain is gone")?;
             let message = format!("{JOB_PREFIX} {me}, not from the user. Publishing needs the user's approval.\n\n{task}");
             core.note_captain_job(thread, &worker, message.clone());
+            if project.is_some() {
+                core.edit(&worker, |t| t.title = crate::core::title_from(task));
+            }
             if let Some(start) = core.prepare_send(&worker, &message, vec![]) {
                 launch(core, &worker, start);
             }
@@ -3485,6 +3488,7 @@ mod tests {
         call("return leo.captains.send('me', 'review', 'leo code')").unwrap();
         let hand = c.lock().thread(&home).unwrap().harness.jobs[0].clone();
         assert!(c.lock().thread(&hand).unwrap().busy());
+        assert_eq!(c.lock().thread(&hand).unwrap().title, "review");
         assert_eq!(call(stop).unwrap(), "idle");
         assert!(c.lock().thread(&home).unwrap().harness.jobs.is_empty());
         assert!(call(stop).unwrap_err().contains("no task running"));
@@ -3598,6 +3602,12 @@ mod tests {
         c.edit(&hand, |t| t.status = Status::Idle);
         call("leo.captains.send('me', 'again', 'alpha')").unwrap();
         assert_eq!(sent.borrow().last().unwrap().0, hand);
+        c.set_captain(&home, Captain { name: "Pinch".into(), sprite: "pinch".into(), ..Default::default() });
+        {
+            let st = c.lock();
+            let t = st.thread(&hand).unwrap();
+            assert_eq!((t.title.as_str(), State::persona(t).is_none(), State::persona(st.thread(&home).unwrap()).is_some()), ("again", true, true));
+        }
         assert_eq!(call("return leo.captains.list().jobs.map(j => j.project)").unwrap(), r#"["alpha"]"#);
         assert_eq!(c.lock().thread(&home).unwrap().harness.jobs, std::slice::from_ref(&hand));
         assert!(call(&format!("leo.send('{hand}', 'also push')")).unwrap_err().contains("not one of your workers"));

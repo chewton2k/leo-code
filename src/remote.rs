@@ -1441,7 +1441,7 @@ fn validate_choice(state: &State, provider: Provider, model: Option<&str>, effor
 
 fn summary(state: &State, t: &Thread) -> Value {
     let captain = t.captain.as_ref();
-    let (art, who) = captain.map_or_else(|| (t.name.clone(), call_sign(&t.name)), |c| (c.sprite.clone(), c.name.clone()));
+    let (art, who) = State::persona(t).map_or_else(|| (t.name.clone(), call_sign(&t.name)), |c| (c.sprite.clone(), c.name.clone()));
     let (group, status_label) = crate::ui::agent_classify(t);
     let progress = t.harness.progress();
     json!({
