@@ -9592,17 +9592,29 @@ function syncPrBar(data, latestReview, openCount, busy, allowed) {
 
 async function runPrFindingAction(data, ans, findingIdx, actionName, control) {
   if (control) control.disabled = true;
-  const path = `/api/threads/${current}/pr/${actionName === "fix" ? "fix-finding" : "dismiss"}`;
-  const body = { number: prNumber, index: ans.index, finding: findingIdx };
+  const thread = current;
+  const num = prNumber;
+  const sameView = () => thread === current && view.name === "pr" && num === prNumber;
+  const path = `/api/threads/${thread}/pr/${actionName === "fix" ? "fix-finding" : "dismiss"}`;
+  const issue = Array.isArray(ans.issues) ? ans.issues[findingIdx] : null;
+  const body = { number: num, index: ans.index, finding: findingIdx };
+  if (issue) {
+    body.file = String(issue.file || "");
+    body.line = Number(issue.line) || 0;
+    body.deleted = Boolean(issue.deleted);
+    body.comment = String(issue.comment || "");
+  }
   try {
     await apiAction(path, body, 15000);
     if (actionName === "fix") {
+      if (!sameView()) return;
       note("Starting the fix", "good");
       poll();
-      setTimeout(poll, 400);
+      setTimeout(() => { if (sameView()) poll(); }, 400);
     } else {
       if (!Array.isArray(ans.dismissed)) ans.dismissed = [];
       if (!ans.dismissed.includes(findingIdx)) ans.dismissed.push(findingIdx);
+      if (!sameView()) return;
       note("");
       shown = "";
       if (prData) showPrDetail(prData);
@@ -9610,8 +9622,10 @@ async function runPrFindingAction(data, ans, findingIdx, actionName, control) {
     }
   } catch (error) {
     if (error?.status === 401) return signedOut();
+    if (!sameView()) return;
     note(error?.message || "That did not go through. Try again.", "error");
     if (control) control.disabled = false;
+    if (error?.status === 409) poll();
   }
 }
 

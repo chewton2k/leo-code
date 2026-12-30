@@ -21,7 +21,7 @@ pub(crate) struct Session {
     pub answers: Vec<Arc<Answer>>,
     pub review_extras: HashMap<usize, Arc<ReviewExtra>>,
     pub dismissed: HashMap<usize, HashSet<usize>>,
-    pub sent_fixes: HashMap<usize, HashSet<usize>>,
+    pub sent_fixes: HashMap<usize, HashMap<usize, (String, u64)>>,
     pub posting: bool,
     pub posted: HashMap<usize, String>,
     pub failed_post: Option<(Preview, String)>,
@@ -164,6 +164,8 @@ struct SavedReview {
     summary: String,
     #[serde(default)]
     files: Vec<ReviewFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dismissed: Vec<usize>,
     issues: Vec<SavedIssue>,
 }
 
@@ -409,7 +411,7 @@ fn load_project_findings(store: &Store, project: &str) -> ProjectFindings {
         .unwrap_or_default()
 }
 
-fn answer_from_history(reviews: &[SavedReview]) -> Option<(Answer, ReviewExtra)> {
+fn answer_from_history(reviews: &[SavedReview]) -> Option<(Answer, ReviewExtra, Vec<usize>)> {
     let last = reviews.last()?;
     let prior: Vec<Vec<MatchItem>> = reviews[..reviews.len() - 1]
         .iter()
@@ -445,6 +447,7 @@ fn answer_from_history(reviews: &[SavedReview]) -> Option<(Answer, ReviewExtra)>
     apply_outcome(&mut issues, &outcome);
     let files = if last.files.is_empty() { legacy_files(&issues) } else { last.files.clone() };
     let text = truncate(&format_review_text(&issues), 32_000);
+    let dismissed: Vec<usize> = last.dismissed.iter().copied().filter(|&i| i < issues.len()).collect();
     let answer = Answer {
         action: Action::Review,
         by: last.by,
@@ -458,7 +461,7 @@ fn answer_from_history(reviews: &[SavedReview]) -> Option<(Answer, ReviewExtra)>
         fixed: if last.cut { vec![] } else { outcome.fixed },
     };
     let extra = ReviewExtra { summary: last.summary.clone(), files, issues: issue_extras };
-    Some((answer, extra))
+    Some((answer, extra, dismissed))
 }
 
 fn parse_review(reply: &str, diff: &str) -> Result<(Vec<Issue>, ReviewExtra, usize), String> {
@@ -608,6 +611,14 @@ pub(crate) struct Target {
     pub cwd: String,
 }
 
+pub(crate) fn active_fix_turn(st: &State, t: &Thread, pr_number: u64) -> Option<(String, u64)> {
+    if t.harness.pull.number != pr_number {
+        return None;
+    }
+    let fixing = t.harness.pull.fixing.as_ref()?;
+    (t.uncommitted() || st.working(&t.id) && t.turn == fixing.turn).then(|| (t.id.clone(), fixing.turn))
+}
+
 impl Core {
     pub(crate) fn pull_session(&self, project: &str, url: &str) -> Arc<Mutex<Session>> {
         let mut sessions = self.pr_helpers.lock().unwrap();
@@ -621,14 +632,56 @@ impl Core {
         }
         let mut session = Session::default();
         if let Some(history) = sessions.saved.get(project).and_then(|p| p.pulls.iter().find(|h| h.url == url))
-            && let Some((answer, extra)) = answer_from_history(&history.reviews)
+            && let Some((answer, extra, dismissed)) = answer_from_history(&history.reviews)
         {
-            session.review_extras.insert(session.answers.len(), Arc::new(extra));
+            let idx = session.answers.len();
+            session.review_extras.insert(idx, Arc::new(extra));
+            if !dismissed.is_empty() {
+                session.dismissed.insert(idx, dismissed.into_iter().collect());
+            }
             session.answers.push(Arc::new(answer));
         }
         let arc = Arc::new(Mutex::new(session));
         sessions.live.insert(key, arc.clone());
         arc
+    }
+
+    pub(crate) fn dismiss_pr_finding(&self, project: &str, url: &str, index: usize, finding: usize) {
+        let session = self.pull_session(project, url);
+        let head = {
+            let mut s = session.lock().unwrap();
+            let Some((head, is_last_review)) = s.answers.get(index).and_then(|answer| {
+                (answer.action == Action::Review && finding < answer.issues.len()).then(|| {
+                    let last = s.answers.iter().rposition(|a| a.action == Action::Review);
+                    (answer.head.clone(), last == Some(index))
+                })
+            }) else {
+                return;
+            };
+            s.dismissed.entry(index).or_default().insert(finding);
+            is_last_review.then_some(head)
+        };
+        if let Some(head) = head {
+            self.persist_pr_dismissal(project, url, &head, finding);
+        }
+    }
+
+    pub(crate) fn persist_pr_dismissal(&self, project: &str, url: &str, head: &str, finding: usize) {
+        let mut sessions = self.pr_helpers.lock().unwrap();
+        if !sessions.saved.contains_key(project) {
+            let loaded = load_project_findings(&self.store, project);
+            sessions.saved.insert(project.to_string(), loaded);
+        }
+        let Some(findings) = sessions.saved.get_mut(project) else { return };
+        let Some(pull_history) = findings.pulls.iter_mut().find(|h| h.url == url) else { return };
+        let Some(last) = pull_history.reviews.last_mut().filter(|r| r.head == head) else { return };
+        if finding < last.issues.len() && !last.dismissed.contains(&finding) {
+            last.dismissed.push(finding);
+            last.dismissed.sort_unstable();
+            if let Ok(bytes) = serde_json::to_vec(findings) {
+                self.store.save_pr_findings(project, bytes);
+            }
+        }
     }
 
     pub(crate) fn forget_pr_findings(&self, project: &str) {
@@ -682,6 +735,7 @@ impl Core {
             skipped: answer.skipped,
             summary: extra.map(|e| e.summary.clone()).unwrap_or_default(),
             files: extra.map(|e| e.files.clone()).unwrap_or_default(),
+            dismissed: vec![],
             issues: saved_issues,
         });
         if pull_history.reviews.len() > MAX_REVIEWS_PER_PULL {
@@ -895,6 +949,29 @@ impl Preview {
 }
 
 impl Session {
+    pub(crate) fn record_sent_fix(&mut self, index: usize, finding: usize, thread: String, turn: u64) {
+        self.sent_fixes.entry(index).or_default().insert(finding, (thread, turn));
+    }
+
+    pub(crate) fn sent_fix(&self, index: usize, finding: usize, active: Option<(&str, u64)>) -> bool {
+        let Some((thread, turn)) = active else { return false };
+        self.sent_fixes
+            .get(&index)
+            .and_then(|map| map.get(&finding))
+            .is_some_and(|(t, n)| t == thread && *n == turn)
+    }
+
+    pub(crate) fn active_sent_fixes(&self, index: usize, active: Option<(&str, u64)>) -> Vec<usize> {
+        let Some((thread, turn)) = active else { return vec![] };
+        let mut out: Vec<usize> = self
+            .sent_fixes
+            .get(&index)
+            .map(|map| map.iter().filter(|(_, (t, n))| t == thread && *n == turn).map(|(&f, _)| f).collect())
+            .unwrap_or_default();
+        out.sort_unstable();
+        out
+    }
+
     fn begin_post(&mut self, index: usize) -> Option<Arc<Answer>> {
         if self.posting || self.posted.contains_key(&index) {
             return None;
@@ -975,6 +1052,13 @@ impl Core {
             (core.repaint)();
         });
         true
+    }
+}
+
+#[cfg(test)]
+impl Core {
+    pub(crate) fn set_pull_preparing(&self, thread: &str, preparing: bool) {
+        self.pulls.lock().unwrap().entry(thread.to_string()).or_default().preparing = preparing;
     }
 }
 
@@ -1390,6 +1474,138 @@ mod tests {
     }
 
     #[test]
+    fn dismissed_findings_persist_across_restart_and_stay_unchecked_in_preview() {
+        let dir = crate::core::tests::TestDir::new();
+        let url = "https://github.com/team/repo/pull/42";
+        let project = {
+            let core = dir.core();
+            let project = core.open_project(dir.0.to_str().unwrap());
+            let mut r = answer(Action::Review);
+            r.head = "h1".into();
+            r.issues = vec![
+                Issue {
+                    severity: Severity::Bug,
+                    file: "a.rs".into(),
+                    line: 1,
+                    comment: "first".into(),
+                    deleted: false,
+                    lines: vec![],
+                    code_line: "a".into(),
+                    delta: Delta::Plain,
+                    moved_from: None,
+                },
+                Issue {
+                    severity: Severity::Risk,
+                    file: "a.rs".into(),
+                    line: 2,
+                    comment: "second".into(),
+                    deleted: false,
+                    lines: vec![],
+                    code_line: "b".into(),
+                    delta: Delta::Plain,
+                    moved_from: None,
+                },
+            ];
+            core.record_review(&project, url, &mut r, None);
+            let _session = core.pull_session(&project, url);
+            core.dismiss_pr_finding(&project, url, 0, 0);
+            core.store.flush();
+            project
+        };
+
+        let restarted = dir.core();
+        let session = restarted.pull_session(&project, url);
+        let s = session.lock().unwrap();
+        let dismissed = s.dismissed.get(&0).expect("dismissed restored");
+        assert!(dismissed.contains(&0));
+        assert!(!dismissed.contains(&1));
+        let mut preview = Preview::new(Arc::new(pull()), 0, &s.answers[0]);
+        for &d in dismissed {
+            if let Some(slot) = preview.comments.get_mut(d) {
+                slot.0 = false;
+            }
+        }
+        assert!(!preview.comments[0].0);
+        assert!(preview.comments[1].0);
+    }
+
+    #[test]
+    fn sent_fixes_are_scoped_to_their_thread_and_turn() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let project = core.open_project(dir.0.to_str().unwrap());
+        let tid = core.new_thread(&project, Provider::Claude, "default", None);
+        let mut session = Session::default();
+        session.record_sent_fix(0, 0, tid.clone(), 1);
+        session.record_sent_fix(0, 1, tid.clone(), 2);
+
+        core.edit(&tid, |t| {
+            t.turn = 1;
+            t.status = Status::Running;
+            t.harness.pull.number = 42;
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: Some("h1".into()), ..Default::default() });
+        });
+        let active = {
+            let st = core.lock();
+            active_fix_turn(&st, st.thread(&tid).unwrap(), 42)
+        };
+        assert_eq!(active, Some((tid.clone(), 1)));
+        assert!(session.sent_fix(0, 0, active.as_ref().map(|(id, n)| (id.as_str(), *n))));
+        assert!(!session.sent_fix(0, 1, active.as_ref().map(|(id, n)| (id.as_str(), *n))));
+        assert_eq!(session.active_sent_fixes(0, active.as_ref().map(|(id, n)| (id.as_str(), *n))), vec![0]);
+
+        core.edit(&tid, |t| t.status = Status::Idle);
+        let waiting = {
+            let st = core.lock();
+            assert!(st.thread(&tid).unwrap().uncommitted());
+            active_fix_turn(&st, st.thread(&tid).unwrap(), 42)
+        };
+        assert_eq!(waiting, Some((tid.clone(), 1)));
+        assert!(session.sent_fix(0, 0, waiting.as_ref().map(|(id, n)| (id.as_str(), *n))));
+
+        core.edit(&tid, |t| t.status = Status::Failed);
+        assert_eq!(
+            {
+                let st = core.lock();
+                active_fix_turn(&st, st.thread(&tid).unwrap(), 42)
+            },
+            None
+        );
+        assert!(!session.sent_fix(0, 0, None));
+
+        core.edit(&tid, |t| {
+            t.status = Status::Running;
+            t.turn = 2;
+        });
+        assert_eq!(
+            {
+                let st = core.lock();
+                active_fix_turn(&st, st.thread(&tid).unwrap(), 42)
+            },
+            None
+        );
+
+        core.edit(&tid, |t| {
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 2, from: None, ..Default::default() });
+        });
+        let next = {
+            let st = core.lock();
+            active_fix_turn(&st, st.thread(&tid).unwrap(), 42)
+        };
+        assert_eq!(next, Some((tid.clone(), 2)));
+        assert!(!session.sent_fix(0, 0, next.as_ref().map(|(id, n)| (id.as_str(), *n))));
+        assert!(session.sent_fix(0, 1, next.as_ref().map(|(id, n)| (id.as_str(), *n))));
+        assert_eq!(
+            {
+                let st = core.lock();
+                active_fix_turn(&st, st.thread(&tid).unwrap(), 99)
+            },
+            None
+        );
+        assert!(!session.sent_fix(0, 1, Some(("other-thread", 2))));
+    }
+
+    #[test]
     fn structured_pr_reviews_sanitize_keep_hunks_and_load_legacy_history() {
         let reply = r#"```json
 {"summary":"One bug.\u001b[31m<!--hide-->","files":[{"file":"a.rs","summary":"Swaps old value\u200b"}],"comments":[{"severity":"bug","file":"a.rs","line":8,"deleted":false,"title":"Bad value<!--x-->","comment":"Check @org/team.","suggestion":"let x = 2;\u001b[0m"}]}
@@ -1413,8 +1629,9 @@ mod tests {
 
         let legacy_json = r#"{"pulls":[{"url":"https://github.com/team/repo/pull/42","reviews":[{"head":"abc","by":"codex","issues":[{"severity":"bug","file":"a.rs","line":8,"comment":"Old finding","code_line":"new","lines":[[7," keep"],[8,"-old"],[8,"+new"]]}]}]}]}"#;
         let loaded: ProjectFindings = serde_json::from_str(legacy_json).unwrap();
-        let (ans, extra) = answer_from_history(&loaded.pulls[0].reviews).unwrap();
+        let (ans, extra, dismissed) = answer_from_history(&loaded.pulls[0].reviews).unwrap();
         assert_eq!(ans.issues.len(), 1);
+        assert!(dismissed.is_empty());
         assert_eq!(extra.summary, "");
         assert_eq!(extra.issues[0].title, "");
         assert_eq!(extra.issues[0].suggestion, None);

@@ -3800,12 +3800,17 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
         _ => None,
     };
     let use_cache = query_param(query, "cached").as_deref() == Some("1");
-    let (project, walled, guarded, fixing, settings) = {
+    let (project, walled, guarded, settings) = {
         let st = core.lock();
         let t = visible(&st, id).ok_or((404, "Thread not found.".into()))?;
-        (t.project.clone(), t.walled, t.walled || t.fixing(), t.uncommitted() || st.working(&t.id), st.settings.clone())
+        (t.project.clone(), t.walled, t.walled || t.fixing(), st.settings.clone())
     };
     let pull = cached_pull_view(remote, &project, &cwd, number, use_cache).map_err(|e| (502, e))?;
+    let active_fix = {
+        let st = core.lock();
+        visible(&st, id).and_then(|t| crate::core::pr_helper::active_fix_turn(&st, t, pull.pr.number))
+    };
+    let active_ref = active_fix.as_ref().map(|(tid, turn)| (tid.as_str(), *turn));
     let (can_fix, fix_tip) = match pr_fix_eligibility(core, id, &cwd, &pull) {
         Ok(tip) => (true, tip),
         Err((_, why)) => (false, why),
@@ -3896,9 +3901,7 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                     .collect();
                 let mut dismissed: Vec<usize> = s.dismissed.get(&index).map(|set| set.iter().copied().collect()).unwrap_or_default();
                 dismissed.sort_unstable();
-                let mut sent_fixes: Vec<usize> = s.sent_fixes.get(&index).map(|set| set.iter().copied().collect()).unwrap_or_default();
-                sent_fixes.sort_unstable();
-                sent_fixes.retain(|_| fixing);
+                let sent_fixes = s.active_sent_fixes(index, active_ref);
                 out["summary"] = json!(extra.map(|e| e.summary.as_str()).unwrap_or(""));
                 out["files"] = json!(files);
                 out["dismissed"] = json!(dismissed);
@@ -4191,6 +4194,37 @@ fn preview_matches_request(preview: &crate::core::pr_helper::Preview, body: &Val
     })
 }
 
+fn finding_matches(issue: &crate::core::pr_helper::Issue, body: &Value) -> bool {
+    let Some(file) = body.get("file").and_then(Value::as_str) else { return false };
+    let Some(line) = body.get("line").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()) else { return false };
+    let Some(deleted) = body.get("deleted").and_then(Value::as_bool) else { return false };
+    let Some(comment) = body.get("comment").and_then(Value::as_str) else { return false };
+    issue.file == file && issue.line == line && issue.deleted == deleted && issue.comment == comment
+}
+
+fn check_review_finding<'a>(
+    s: &'a crate::core::pr_helper::Session,
+    head: &str,
+    index: usize,
+    finding: usize,
+    body: &Value,
+    bad_action_msg: &'static str,
+    stale_msg: &'static str,
+) -> Result<(&'a crate::core::pr_helper::Answer, &'a crate::core::pr_helper::Issue), (u16, &'static str)> {
+    let answer = s.answers.get(index).ok_or((404, "Answer not found."))?;
+    if answer.action != crate::core::pr_helper::Action::Review {
+        return Err((400, bad_action_msg));
+    }
+    if answer.head != head {
+        return Err((409, stale_msg));
+    }
+    let issue = answer.issues.get(finding).ok_or((404, "Finding not found."))?;
+    if !finding_matches(issue, body) {
+        return Err((409, "These review findings changed. Reloading."));
+    }
+    Ok((answer, issue))
+}
+
 fn pr_dismiss(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<Value, Reply> {
     let err = |code: u16, msg: &str| answer(code, json!({"error": msg}));
     let number = body["number"].as_u64().filter(|n| *n > 0).ok_or_else(|| err(400, "Missing pull request number."))?;
@@ -4213,31 +4247,37 @@ fn pr_dismiss(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: 
     let session = core.pull_session(&project, &pull.pr.url);
     {
         let s = session.lock().unwrap();
-        let answer = s.answers.get(index).ok_or_else(|| err(404, "Answer not found."))?;
-        if answer.action != crate::core::pr_helper::Action::Review {
-            return Err(err(400, "Only review findings can be dismissed."));
-        }
-        if answer.head != pull.pr.head {
-            return Err(err(409, "This PR has new commits. Review it again before dismissing findings."));
-        }
-        if answer.issues.get(finding).is_none() {
-            return Err(err(404, "Finding not found."));
-        }
+        check_review_finding(
+            &s,
+            &pull.pr.head,
+            index,
+            finding,
+            body,
+            "Only review findings can be dismissed.",
+            "This PR has new commits. Review it again before dismissing findings.",
+        )
+        .map_err(|(c, m)| err(c, m))?;
     }
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Send)?;
-    {
+    let persist_head = {
         let mut s = session.lock().unwrap();
-        let answer = s.answers.get(index).ok_or_else(|| err(404, "Answer not found."))?;
-        if answer.action != crate::core::pr_helper::Action::Review {
-            return Err(err(400, "Only review findings can be dismissed."));
-        }
-        if answer.head != pull.pr.head {
-            return Err(err(409, "This PR has new commits. Review it again before dismissing findings."));
-        }
-        if answer.issues.get(finding).is_none() {
-            return Err(err(404, "Finding not found."));
-        }
+        let (answer, _) = check_review_finding(
+            &s,
+            &pull.pr.head,
+            index,
+            finding,
+            body,
+            "Only review findings can be dismissed.",
+            "This PR has new commits. Review it again before dismissing findings.",
+        )
+        .map_err(|(c, m)| err(c, m))?;
+        let head = answer.head.clone();
         s.dismissed.entry(index).or_default().insert(finding);
+        let last_review = s.answers.iter().rposition(|a| a.action == crate::core::pr_helper::Action::Review);
+        (last_review == Some(index)).then_some(head)
+    };
+    if let Some(head) = persist_head {
+        core.persist_pr_dismissal(&project, &pull.pr.url, &head, finding);
     }
     core.update(|_| {});
     core.log_event("remote", id, json!({"action": "pr dismiss", "number": number, "index": index, "finding": finding, "peer": peer.ip.to_string()}));
@@ -4269,14 +4309,16 @@ fn pr_fix_finding(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, tok
     let session = core.pull_session(&project, &pull.pr.url);
     let fix_text = {
         let s = session.lock().unwrap();
-        let answer = s.answers.get(index).ok_or_else(|| err(404, "Answer not found."))?;
-        if answer.action != crate::core::pr_helper::Action::Review {
-            return Err(err(400, "Only review findings can be fixed."));
-        }
-        if answer.head != pull.pr.head {
-            return Err(err(409, "This PR has new commits. Review it again before fixing."));
-        }
-        let issue = answer.issues.get(finding).ok_or_else(|| err(404, "Finding not found."))?;
+        let (_, issue) = check_review_finding(
+            &s,
+            &pull.pr.head,
+            index,
+            finding,
+            body,
+            "Only review findings can be fixed.",
+            "This PR has new commits. Review it again before fixing.",
+        )
+        .map_err(|(c, m)| err(c, m))?;
         let extra_issue = s.review_extras.get(&index).and_then(|e| e.issues.get(finding));
         crate::core::pr_helper::pr_fix_text(issue, extra_issue)
     };
@@ -4287,8 +4329,15 @@ fn pr_fix_finding(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, tok
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
     let session_cb = session.clone();
     let core_cb = core.clone();
+    let thread_cb = id.to_string();
     core.fix_pull_finding(id, &cwd, &pull.pr, &fix_text, move || {
-        session_cb.lock().unwrap().sent_fixes.entry(index).or_default().insert(finding);
+        let turn = core_cb
+            .lock()
+            .thread(&thread_cb)
+            .and_then(|t| t.harness.pull.fixing.as_ref().map(|f| f.turn));
+        if let Some(turn) = turn {
+            session_cb.lock().unwrap().record_sent_fix(index, finding, thread_cb, turn);
+        }
         core_cb.update(|_| {});
     });
     core.log_event("remote", id, json!({"action": "pr fix-finding", "number": number, "index": index, "finding": finding, "peer": peer.ip.to_string()}));
@@ -8704,7 +8753,7 @@ mod tests {
                 repeat: false,
                 fixed: vec![],
             }));
-            s.sent_fixes.entry(1).or_default().insert(1);
+            s.record_sent_fix(1, 1, r.id.clone(), 1);
         }
 
         let look = remote.add_device(&r.core, Level::Look).0;
@@ -8716,7 +8765,15 @@ mod tests {
 
         let dismiss_path = format!("/api/threads/{}/pr/dismiss", r.id);
         let fix_path = format!("/api/threads/{}/pr/fix-finding", r.id);
-        let valid_body = json!({"number": 42, "index": 1, "finding": 0}).to_string();
+        let valid_body = json!({
+            "number": 42,
+            "index": 1,
+            "finding": 0,
+            "file": "app.txt",
+            "line": 2,
+            "deleted": false,
+            "comment": "Check edge case",
+        }).to_string();
 
         assert_eq!(r.request("POST", &dismiss_path, "", &valid_body).0, 401);
         assert_eq!(r.request("POST", &fix_path, "", &valid_body).0, 401);
@@ -8759,9 +8816,13 @@ mod tests {
         assert_eq!(r.request("POST", &dismiss_path, &send, &json!({"number": 42, "index": 0, "finding": 0}).to_string()).0, 400);
         assert_eq!(r.request("POST", &dismiss_path, &send, &json!({"number": 42, "index": 9, "finding": 0}).to_string()).0, 404);
         assert_eq!(r.request("POST", &dismiss_path, &send, &json!({"number": 42, "index": 1, "finding": 9}).to_string()).0, 404);
+        assert_eq!(r.request("POST", &dismiss_path, &send, &json!({"number": 42, "index": 1, "finding": 0}).to_string()).0, 409);
+        assert_eq!(r.request("POST", &dismiss_path, &send, &json!({"number": 42, "index": 1, "finding": 0, "file": "other.txt", "line": 2, "deleted": false, "comment": "Check edge case"}).to_string()).0, 409);
         assert_eq!(r.request("POST", &fix_path, &approve, &json!({"number": 42, "index": 0, "finding": 0}).to_string()).0, 400);
         assert_eq!(r.request("POST", &fix_path, &approve, &json!({"number": 42, "index": 9, "finding": 0}).to_string()).0, 404);
         assert_eq!(r.request("POST", &fix_path, &approve, &json!({"number": 42, "index": 1, "finding": 9}).to_string()).0, 404);
+        assert_eq!(r.request("POST", &fix_path, &approve, &json!({"number": 42, "index": 1, "finding": 0}).to_string()).0, 409);
+        assert_eq!(r.request("POST", &fix_path, &approve, &json!({"number": 42, "index": 1, "finding": 0, "file": "app.txt", "line": 99, "deleted": false, "comment": "Check edge case"}).to_string()).0, 409);
 
         let (code, ok) = r.request("POST", &dismiss_path, &send, &valid_body);
         assert_eq!(code, 200, "{ok}");

@@ -282,6 +282,18 @@ pub(super) fn matching(app: &App, pull: &PullInfo) -> Option<Thread> {
     app.pull_thread().filter(|_| branch_matches)
 }
 
+pub(super) fn merge_fix_warning(app: &App, t: &Thread, number: u64) -> Option<&'static str> {
+    if t.uncommitted() {
+        Some("A fix is not committed yet, so merging now leaves it out.")
+    } else if app.core.pull_run(&t.id).preparing
+        || app.core.lock().working(&t.id) && t.harness.pull.number == number && t.harness.pull.fixing.is_some()
+    {
+        Some("A fix is running, so merging now leaves it out.")
+    } else {
+        None
+    }
+}
+
 /// Sends the failures and open comments in `only` to this branch's thread.
 pub(super) fn fix_button(ui: &mut Ui, app: &mut App, pull: &PullInfo, only: &Pr, target: &Target, primary: bool) {
     let label = "Fix with an agent";

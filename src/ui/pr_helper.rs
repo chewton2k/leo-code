@@ -7,7 +7,7 @@ use activity::heading;
 use details::take;
 use sprites::{Pose, sprite};
 use std::collections::{HashMap, HashSet};
-use views::{IssueView, Sub, check_mark, fix_button, fix_retry, matching};
+use views::{IssueView, Sub, check_mark, fix_button, fix_retry, matching, merge_fix_warning};
 
 mod views;
 
@@ -32,6 +32,14 @@ pub(super) struct Browser {
 
 type MergeJob = (u64, String, Job<Result<(), String>>);
 type DiffJob = (String, Job<Result<(String, bool), String>>);
+type ParsedDiff = Arc<(Vec<FileChange>, bool)>;
+
+struct MergedFiles {
+    answer: Arc<Answer>,
+    extra: Option<Arc<helper::ReviewExtra>>,
+    diff: Option<ParsedDiff>,
+    files: Arc<Vec<ReviewFile>>,
+}
 
 #[derive(Default)]
 struct Detail {
@@ -58,7 +66,8 @@ struct Detail {
     merge_error: Option<String>,
     diff_head: Option<String>,
     diff_job: Option<DiffJob>,
-    diff: Option<Result<(Vec<FileChange>, bool), String>>,
+    diff: Option<Result<ParsedDiff, String>>,
+    merged_files: HashMap<usize, MergedFiles>,
     toggled_files: HashSet<String>,
     sub: Option<Sub>,
     scrolled: bool,
@@ -393,6 +402,7 @@ impl Detail {
                         self.diff_head = None;
                         self.diff = None;
                         self.diff_job = None;
+                        self.merged_files.clear();
                         self.check_logs.clear();
                         self.check_log_jobs.clear();
                         self.check_logs_head = None;
@@ -841,8 +851,10 @@ impl Detail {
                 } else {
                     ui.add(egui::Label::new(RichText::new(format!("Merge #{number} into {} at {short}?", github::one_line(&pull.pr.base, 40))).color(p().warn)).wrap());
                 }
-                if !moved && matching(app, pull).is_some_and(|t| t.uncommitted()) {
-                    ui.add(egui::Label::new(RichText::new("A fix is not committed yet, so merging now leaves it out.").color(p().warn)).wrap());
+                if !moved
+                    && let Some(warning) = matching(app, pull).and_then(|t| merge_fix_warning(app, &t, pull.pr.number))
+                {
+                    ui.add(egui::Label::new(RichText::new(warning).color(p().warn)).wrap());
                 }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
@@ -921,18 +933,56 @@ impl Detail {
             self.diff_head = Some(pull.pr.head.clone());
             self.diff = None;
             self.diff_job = None;
+            self.merged_files.clear();
             self.toggled_files.clear();
         }
         if let Some((head, result)) = self.diff_job.as_ref().and_then(|(h, j)| take(j).map(|r| (h.clone(), r))) {
             self.diff_job = None;
             if head == pull.pr.head {
-                self.diff = Some(result.map(|(raw, cut)| (crate::git::parse_diff(&raw), cut)));
+                self.diff = Some(result.map(|(raw, cut)| Arc::new((crate::git::parse_diff(&raw), cut))));
+                self.merged_files.clear();
             }
         }
         if self.diff.is_none() && self.diff_job.is_none() {
             let (cwd, pr, head) = (target.cwd.clone(), pull.pr.clone(), pull.pr.head.clone());
             self.diff_job = Some((head, spawn_job(ui.ctx(), move || github::pull_diff(&cwd, &pr))));
         }
+    }
+
+    fn cached_merged_files(
+        &mut self,
+        index: usize,
+        answer: &Arc<Answer>,
+        extra: Option<&Arc<helper::ReviewExtra>>,
+    ) -> Arc<Vec<ReviewFile>> {
+        let diff = self.diff.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+        let hit = self.merged_files.get(&index).is_some_and(|cached| {
+            Arc::ptr_eq(&cached.answer, answer)
+                && match (&cached.extra, extra) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && match (&cached.diff, &diff) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        });
+        if !hit {
+            let loaded_diff = diff.as_ref().map(|d| d.0.as_slice());
+            let files = Arc::new(merge_review_files(extra.map(Arc::as_ref), &answer.issues, loaded_diff));
+            self.merged_files.insert(
+                index,
+                MergedFiles {
+                    answer: answer.clone(),
+                    extra: extra.cloned(),
+                    diff,
+                    files,
+                },
+            );
+        }
+        self.merged_files.get(&index).unwrap().files.clone()
     }
 
     fn changes_tab(&mut self, ui: &mut Ui, target: &Target, pull: &Arc<PullInfo>, state: &Session) -> bool {
@@ -943,16 +993,18 @@ impl Detail {
             skeleton_lines(ui, ui.id().with("pr-diff-loading"), &[0.80, 0.55, 0.68, 0.45]);
             return false;
         };
-        let (files, cut) = match diff {
+        let data = match diff {
             Ok(data) => data,
             Err(error) => {
                 if error_state(ui, "Could not read changes", &error, Some("Try again")) {
                     self.diff = None;
                     self.diff_job = None;
+                    self.merged_files.clear();
                 }
                 return false;
             }
         };
+        let (files, cut) = (&data.0, data.1);
         if files.is_empty() {
             ui.add_space(12.0);
             ui.label(RichText::new("No changed files.").color(p().muted));
@@ -1137,10 +1189,11 @@ impl Detail {
             ui.label(RichText::new(format!("Findings left out: {}", answer.skipped)).size(12.0).color(p().muted));
             ui.add_space(4.0);
         }
-        let extra = call.state.review_extras.get(&index).map(Arc::as_ref);
+        let answer_arc = &call.state.answers[index];
+        let extra_arc = call.state.review_extras.get(&index);
+        let extra = extra_arc.map(Arc::as_ref);
         let dismissed = call.state.dismissed.get(&index);
-        let loaded_diff = self.diff.as_ref().and_then(|r| r.as_ref().ok()).map(|(files, _)| files.as_slice());
-        let files = merge_review_files(extra, &answer.issues, loaded_diff);
+        let files = self.cached_merged_files(index, answer_arc, extra_arc);
         let visible_entries: Vec<(usize, Finding, review::FindingStatus)> = answer
             .issues
             .iter()
@@ -1186,8 +1239,10 @@ impl Detail {
         };
         let summary_text = extra.map(|e| e.summary.as_str()).unwrap_or_default();
         let fix_target = matching(call.app, call.pull);
-        let fixing = fix_target.as_ref().is_some_and(|t| t.uncommitted() || call.app.core.lock().working(&t.id));
-        let sent_fixes = call.state.sent_fixes.get(&index).filter(|_| fixing);
+        let active_fix = fix_target
+            .as_ref()
+            .and_then(|t| helper::active_fix_turn(&call.app.core.lock(), t, call.pull.pr.number));
+        let active_ref = active_fix.as_ref().map(|(id, turn)| (id.as_str(), *turn));
         let (fix_enabled, fix_tip) = match &fix_target {
             None => (false, "Open this pull request's branch thread to fix it."),
             _ if call.pull.pr.state != "OPEN" => (false, "This pull request is no longer open."),
@@ -1232,7 +1287,7 @@ impl Detail {
                         status: status.clone(),
                         fix_enabled,
                         fix_tip,
-                        sent: sent_fixes.is_some_and(|s| s.contains(cid)),
+                        sent: call.state.sent_fix(index, *cid, active_ref),
                     })
                     .collect();
                 if file.lines.is_empty() && items.is_empty() {
@@ -1292,9 +1347,12 @@ impl Detail {
                         && let Some(issue) = answer.issues.get(idx)
                     {
                         let extra_issue = extra.and_then(|e| e.issues.get(idx));
-                        let (session, ctx) = (call.session.clone(), ui.ctx().clone());
+                        let (session, core, thread_id, ctx) = (call.session.clone(), call.app.core.clone(), t.id.clone(), ui.ctx().clone());
                         call.app.core.fix_pull_finding(&t.id, &call.target.cwd, &call.pull.pr, &helper::pr_fix_text(issue, extra_issue), move || {
-                            session.lock().unwrap().sent_fixes.entry(index).or_default().insert(idx);
+                            let turn = core.lock().thread(&thread_id).and_then(|t| t.harness.pull.fixing.as_ref().map(|f| f.turn));
+                            if let Some(turn) = turn {
+                                session.lock().unwrap().record_sent_fix(index, idx, thread_id, turn);
+                            }
                             ctx.request_repaint();
                         });
                     }
@@ -1307,7 +1365,7 @@ impl Detail {
                     }
                 }
                 review::CardAction::Dismiss(idx) => {
-                    call.session.lock().unwrap().dismissed.entry(index).or_default().insert(idx);
+                    call.app.core.dismiss_pr_finding(&call.target.project, &call.pull.pr.url, index, idx);
                 }
                 review::CardAction::Copy(text) => {
                     ui.ctx().copy_text(text);
@@ -1735,7 +1793,7 @@ mod tests {
                 url: Some(info.pr.url.clone()),
                 checked: Some(Instant::now()),
                 diff_head: Some(info.pr.head.clone()),
-                diff: Some(Ok((vec![], false))),
+                diff: Some(Ok(Arc::new((vec![], false)))),
                 ..Default::default()
             });
             session.lock().unwrap().answers = vec![Arc::new(Answer {
@@ -1876,7 +1934,7 @@ mod tests {
             pull: Some(info.clone()),
             checked: Some(Instant::now()),
             diff_head: Some(info.pr.head.clone()),
-            diff: Some(Ok((crate::git::parse_diff(diff_raw), false))),
+            diff: Some(Ok(Arc::new((crate::git::parse_diff(diff_raw), false)))),
             check_logs_head: Some(info.pr.head.clone()),
             check_logs: HashMap::from([("test\n".into(), Ok(CheckLog { log: "running 2 tests\nassertion failed: retries == 3".into(), seconds: Some(130), failed_steps: 1, ..Default::default() }))]),
             confirm_merge: Some((42, "abc".into())),
@@ -2142,5 +2200,85 @@ mod tests {
         let legacy_merged = merge_review_files(None, &legacy_issues, None);
         assert_eq!(legacy_merged.len(), 1);
         assert_eq!(legacy_merged[0].nums, vec![(0, 4), (0, 5), (12, 0)]);
+    }
+
+    #[test]
+    fn merge_warning_shows_while_fix_is_preparing_running_or_uncommitted() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let project = core.open_project(dir.0.to_str().unwrap());
+        let tid = core.new_thread(&project, Provider::Claude, "default", None);
+        let app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
+
+        let t = core.lock().thread(&tid).unwrap().clone();
+        assert_eq!(merge_fix_warning(&app, &t, 42), None);
+
+        core.set_pull_preparing(&tid, true);
+        let t = core.lock().thread(&tid).unwrap().clone();
+        assert!(merge_fix_warning(&app, &t, 42).is_some_and(|w| w.contains("running")));
+        core.set_pull_preparing(&tid, false);
+
+        core.edit(&tid, |t| {
+            t.status = Status::Running;
+            t.turn = 3;
+            t.harness.pull.number = 42;
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 3, from: None, ..Default::default() });
+        });
+        let t = core.lock().thread(&tid).unwrap().clone();
+        assert!(merge_fix_warning(&app, &t, 42).is_some_and(|w| w.contains("running")));
+        assert_eq!(merge_fix_warning(&app, &t, 99), None);
+
+        core.edit(&tid, |t| {
+            t.status = Status::Idle;
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 3, from: Some("abc".into()), ..Default::default() });
+        });
+        let t = core.lock().thread(&tid).unwrap().clone();
+        assert!(merge_fix_warning(&app, &t, 42).is_some_and(|w| w.contains("not committed")));
+    }
+
+    #[test]
+    fn merged_files_cache_reuses_entries_until_inputs_change() {
+        let answer = Arc::new(Answer {
+            action: Action::Review,
+            by: Provider::Codex,
+            head: "abc".into(),
+            cut: false,
+            question: String::new(),
+            text: String::new(),
+            issues: vec![],
+            skipped: 0,
+            repeat: false,
+            fixed: vec![],
+        });
+        let diff1 = Arc::new((
+            vec![FileChange {
+                path: "a.rs".into(),
+                added: 1,
+                removed: 0,
+                lines: vec!["@@ -1,0 +1,1 @@".into(), "+one".into()],
+                nums: vec![(0, 0), (0, 1)],
+                ..Default::default()
+            }],
+            false,
+        ));
+        let mut detail = Detail { diff: Some(Ok(diff1)), ..Default::default() };
+        let first = detail.cached_merged_files(0, &answer, None);
+        let second = detail.cached_merged_files(0, &answer, None);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let diff2 = Arc::new((
+            vec![FileChange {
+                path: "b.rs".into(),
+                added: 1,
+                removed: 0,
+                lines: vec!["@@ -1,0 +1,1 @@".into(), "+two".into()],
+                nums: vec![(0, 0), (0, 1)],
+                ..Default::default()
+            }],
+            false,
+        ));
+        detail.diff = Some(Ok(diff2));
+        let updated = detail.cached_merged_files(0, &answer, None);
+        assert_eq!(updated[0].path, "b.rs");
     }
 }

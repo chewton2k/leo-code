@@ -670,9 +670,16 @@ pub(super) fn file_diff_card(
                 let mut matched = vec![false; primary.len()];
 
                 if !file.lines.is_empty() {
+                    let all_id = id.with("all-lines");
+                    let limit = if ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false) {
+                        usize::MAX
+                    } else {
+                        diff::LINE_LIMIT
+                    };
                     let line_count = file.lines.len().min(file.nums.len());
-                    let gutter = diff::gutter_width(&file.nums[..line_count]);
-                    let chunks = diff::chunks(&file.lines[..line_count]);
+                    let shown = line_count.min(limit);
+                    let gutter = diff::gutter_width(&file.nums[..shown]);
+                    let chunks = diff::chunks(&file.lines[..shown]);
                     for (chunk_idx, range) in chunks.into_iter().enumerate() {
                         let header = file.lines[range.start].starts_with("@@");
                         if header {
@@ -683,8 +690,8 @@ pub(super) fn file_diff_card(
                             ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().min.y, Stroke::new(1.0, p().line));
                         }
                         let body = range.start + usize::from(header)..range.end;
-                        let pairs = diff::pairs(&file.lines[..line_count], body.clone());
-                        let marks = diff::highlights(&file.lines[..line_count], &pairs);
+                        let pairs = diff::pairs(&file.lines[..shown], body.clone());
+                        let marks = diff::highlights(&file.lines[..shown], &pairs);
                         for idx in body {
                             let line = &file.lines[idx];
                             let nums = file.nums[idx];
@@ -730,6 +737,20 @@ pub(super) fn file_diff_card(
                                 ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().min.y, Stroke::new(1.0, p().line));
                             }
                         }
+                    }
+                    if line_count > shown {
+                        let more = line_count - shown;
+                        let label = format!("Show {more} more line{}", plural(more));
+                        Frame::new().fill(p().page).inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
+                            let btn = egui::Button::new(RichText::new(label).size(12.0).color(p().text))
+                                .fill(p().raised)
+                                .stroke(Stroke::new(1.0, p().line))
+                                .corner_radius(8)
+                                .min_size(vec2(0.0, 24.0));
+                            if ui.add(btn).clicked() {
+                                ui.data_mut(|d| d.insert_temp(all_id, true));
+                            }
+                        });
                     }
                 }
 
@@ -977,5 +998,80 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_review_diff_caps_at_line_limit_and_keeps_late_findings_visible() {
+        let mut lines = vec!["@@ -1,700 +1,700 @@".to_string()];
+        let mut nums = vec![(0, 0)];
+        for n in 1..=700 {
+            lines.push(format!("+line-{n}"));
+            nums.push((0, n));
+        }
+        let file = ReviewFile {
+            path: "big.rs".into(),
+            summary: String::new(),
+            added: 700,
+            removed: 0,
+            lines,
+            nums,
+        };
+        let finding = Finding {
+            path: "big.rs".into(),
+            line: 650,
+            new_side: true,
+            text: "line-650".into(),
+            note: "Late finding on line 650".into(),
+            severity: Severity::Bug,
+            title: "Late bug".into(),
+            suggestion: None,
+        };
+        let items = vec![CommentItem {
+            id: 0,
+            finding: &finding,
+            status: None,
+            fix_enabled: false,
+            fix_tip: "",
+            sent: false,
+        }];
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let id = egui::Id::new("big-review-card");
+        let draw = |ctx: &egui::Context| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 20000.0))),
+                ..Default::default()
+            };
+            let mut state = FileCardState { open: true, notes_open: false };
+            let mut actions = Vec::new();
+            let out = ctx.run_ui(input, |ui| {
+                file_diff_card(ui, id, Provider::Codex, &file, &items, &mut state, &mut actions);
+            });
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let capped = draw(&ctx);
+        assert!(capped.contains("Show 101 more lines"), "missing expand button in capped diff");
+        assert!(capped.contains("Late finding on line 650"), "late finding should stay visible");
+        assert!(!capped.contains("+line-650"), "lines past limit should stay hidden until expanded");
+
+        ctx.data_mut(|d| d.insert_temp(id.with("all-lines"), true));
+        let expanded = draw(&ctx);
+        assert!(!expanded.contains("Show 101 more lines"));
+        assert!(expanded.contains("+line-650"));
+        assert!(expanded.contains("Late finding on line 650"));
     }
 }

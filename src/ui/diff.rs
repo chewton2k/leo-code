@@ -5,7 +5,7 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Rect, pos2, vec2};
 use std::ops::Range;
 
-const LINE_LIMIT: usize = 600;
+pub(super) const LINE_LIMIT: usize = 600;
 const SPLIT_MIN: f32 = 560.0;
 pub(super) const SPLIT_EXPANDS_BELOW: f32 = 700.0;
 const COLLAPSE: Duration = Duration::from_millis(260);
