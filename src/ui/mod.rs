@@ -1190,15 +1190,22 @@ impl App {
             .filter(|t| &t.project == project && (!query.is_empty() || !(closed || t.archived)))
             .collect();
         let visible = sidebar::matching_threads(&scope, &st.projects, &query);
-        let leads = scope.iter().copied().filter(|t| t.parent.is_none() && !t.is_side_chat() && visible.contains(t.id.as_str())).collect();
+        let leads: Vec<_> = scope.iter().copied().filter(|t| t.parent.is_none() && !t.is_side_chat() && visible.contains(t.id.as_str())).collect();
         let agents = sidebar::agent_counts(&st.threads);
-        let threads = sidebar::arrange(leads, st.settings.sidebar_sort, |t| agents.get(t.id.as_str()).is_some_and(|c| c.1 > 0), |t| self.thread_unread(t));
+        let (settled, leads): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| query.is_empty() && t.settled);
+        let mut threads = sidebar::arrange(leads, st.settings.sidebar_sort, |t| agents.get(t.id.as_str()).is_some_and(|c| c.1 > 0), |t| self.thread_unread(t));
+        if ui.data(|d| d.get_temp::<bool>(egui::Id::new(sidebar::SETTLED))).unwrap_or(false) {
+            threads.extend(sidebar::settled_order(settled));
+        }
         let len = threads.len();
         if len == 0 {
             return;
         }
         let current = threads.iter().position(|t| Some(&t.id) == self.thread.as_ref());
         let next = if previous { current.map_or(len - 1, |i| (i + len - 1) % len) } else { current.map_or(0, |i| (i + 1) % len) };
+        if threads[next].settled && query.is_empty() {
+            ui.data_mut(|d| d.insert_temp(egui::Id::new(sidebar::SETTLED).with("reveal"), threads[next].id.clone()));
+        }
         self.thread = Some(threads[next].id.clone());
         self.show_agents = false;
     }
