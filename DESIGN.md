@@ -14,7 +14,7 @@ The goal: a developer tool that a first-time user understands at a glance. Calm,
 ## Color
 
 - Monotone: black, white and grays. Never a blue or warm tint.
-- Color only carries meaning: `good`, `bad`, `warn`, `merged`, `link` for state, `agent` for running work and approvals. Provider colors only identify a provider in data.
+- Color only carries meaning. Blue (`running`) is work in progress, amber (`warn`) needs you, checks are `orange` while running and then `good` or `bad`, and `merged` and `link` mark those states. Provider colors only identify a provider in data.
 - Color should guide the eye quietly. If everything pops, nothing does.
 - All values come from `src/theme.rs`.
 
@@ -24,6 +24,7 @@ The goal: a developer tool that a first-time user understands at a glance. Calm,
 - One primary (white) button per screen. Everything else is a gray button, a text button or a row.
 - Never show two buttons that do the same thing.
 - Status is a colored word where the eye already looks, such as the time slot of a row.
+- In a row, the icon, title, detail and status sit on one centered line. Text never rides higher or lower than its icon.
 - Group related things; give groups more space than the rows inside them.
 - Fewer words. An icon replaces a label when the meaning is still obvious.
 
@@ -53,7 +54,7 @@ Do not turn a centered, side-by-side layout into a vertical list just to make it
 
 - Actions, captains and projects are separated by hairlines.
 - A working thread keeps its second line.
-- Plan limits stay in reach.
+- Plan limits stay in reach, in the Usage window beside Settings. The side panel does not repeat them.
 
 ## Motion
 
