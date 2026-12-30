@@ -624,7 +624,7 @@ pub struct Core {
     /// Thread -> (rev, last line) for threads whose transcript is not in memory.
     lines: Mutex<HashMap<String, (u64, String)>>,
     /// Thread -> (turn, start time, usage at its start) for the run ledger. Locked innermost.
-    started: Mutex<HashMap<String, (u64, Instant, Usage)>>,
+    started: Mutex<HashMap<String, (u64, Instant, Usage, i64)>>,
     /// Thread -> its latest turn's cache-read share of the prompt, in percent. Locked innermost.
     cache_hit: Mutex<HashMap<String, u64>>,
     last_turn: Mutex<HashMap<String, (u64, u64, u64)>>,
@@ -935,7 +935,11 @@ impl Core {
     fn log_turn_start(&self, t: &Thread, compact: bool) {
         let extra = json!({"turn": t.turn, "provider": t.provider.name(), "model": t.model, "worker": t.is_worker(), "compact": compact});
         self.log_event("turn_start", &t.id, extra);
-        self.started.lock().unwrap().insert(t.id.clone(), (t.turn, Instant::now(), t.usage.clone()));
+        self.started.lock().unwrap().insert(t.id.clone(), (t.turn, Instant::now(), t.usage.clone(), unix_now()));
+    }
+
+    pub(crate) fn turn_started_at(&self, thread: &str, turn: u64) -> Option<(Instant, i64)> {
+        self.started.lock().unwrap().get(thread).filter(|(n, ..)| *n == turn).map(|(_, at, _, wall)| (*at, *wall))
     }
 
     /// Last `limit` worker `turn_end` events from today's and yesterday's logs, newest first.

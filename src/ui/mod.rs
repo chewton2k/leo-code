@@ -55,7 +55,7 @@ mod sprites;
 pub(crate) use sprites::web_art;
 mod syntax;
 mod thread;
-pub(crate) use thread::even_pace_left;
+pub(crate) use thread::{JOB_CARD, even_pace_left, job_fix_prompt, job_helpers, job_verdict};
 mod toast;
 mod usage;
 mod widgets;

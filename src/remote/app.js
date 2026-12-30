@@ -105,6 +105,7 @@ const noteRetry = byId("note-retry");
 const picked = new Map();
 const typed = new Map();
 const unfolded = new Set();
+const openJobReports = new Set();
 const foldedTools = new Set();
 const promotedGroups = new Set();
 const sending = new Set();
@@ -6133,6 +6134,7 @@ function entry(item) {
   if (item.kind === "opinion") return planItemCard(item, item.canSend);
   if (item.kind === "tool") return toolNode(item, false);
   if (item.kind === "child") {
+    if (isJobCard(item)) return jobCard(item);
     const child = button("", "child", () => go(threadHash(item.thread, activeMac())));
     const agent = item.agent;
     child.append(agent ? mark(agent, agent.status) : el("span", "status-dot"), el("span", "name", item.text));
@@ -6592,12 +6594,161 @@ async function stopPreview(thread) {
   }
 }
 
+function isJobCard(item) {
+  return typeof item?.detail === "string" && item.detail.startsWith("job · ");
+}
+
+function fmtJobElapsed(startedAt) {
+  const secs = Math.max(0, Math.floor(Date.now() / 1000) - Number(startedAt || 0));
+  if (secs < 60) return `${secs}s`;
+  if (secs < 3600) return `${Math.floor(secs / 60)} min`;
+  const hours = Math.floor(secs / 3600);
+  const mins = Math.floor((secs % 3600) / 60);
+  return mins === 0 ? `${hours} hr` : `${hours} hr ${mins} min`;
+}
+
+function refreshJobClocks() {
+  if (view.name !== "thread") return;
+  for (const node of content.querySelectorAll(".job-elapsed[data-started]")) {
+    node.textContent = fmtJobElapsed(node.dataset.started);
+  }
+}
+
+setInterval(refreshJobClocks, 15000);
+
+function jobDot(tone, pulse) {
+  const dot = el("span", "job-dot");
+  if (tone) dot.classList.add(tone);
+  if (pulse) dot.classList.add("is-pulse");
+  dot.setAttribute("aria-hidden", "true");
+  return dot;
+}
+
+function prefillJobFix(text) {
+  if (!text) return;
+  const key = draftKey();
+  const next = message.value.trim() ? `${message.value}\n\n${text}` : text;
+  message.value = next;
+  unsent.set(key, next);
+  updateComposerControls(true);
+  message.focus();
+}
+
+async function stopCaptainJob(captainId, workerId) {
+  const key = "jobstop" + workerId;
+  if (sending.has(key)) return;
+  sending.add(key);
+  if (viewCache.has(viewKey(view))) showThread(viewCache.get(viewKey(view)));
+  try {
+    await apiAction(`/api/threads/${encodeURIComponent(captainId)}/jobs/${encodeURIComponent(workerId)}/stop`, {});
+    shown = "";
+    poll();
+  } catch (error) {
+    if (error?.status === 401) return signedOut();
+    note(error?.message || "Could not stop that job.", "error");
+  } finally {
+    sending.delete(key);
+    if (viewCache.has(viewKey(view))) showThread(viewCache.get(viewKey(view)));
+  }
+}
+
+function jobCard(item) {
+  const project = item.detail.slice("job · ".length).trim();
+  const job = item.job;
+  const openWorker = () => go(threadHash(item.thread, activeMac()));
+  if (!job || !item.isLatestJob) {
+    const card = el("div", "job-card is-compact");
+    const top = el("div", "job-top");
+    top.append(jobDot("muted", false), el("span", "job-title is-clip is-muted", item.text));
+    if (project) top.append(el("span", "job-chip", project));
+    const open = button("Open", "job-btn is-small", openWorker);
+    top.append(open);
+    card.append(top);
+    return card;
+  }
+  const waiting = job.status === "waiting";
+  const running = job.status === "running";
+  const stopping = job.status === "stopping" || Boolean(item.stopping);
+  const dotTone = job.busy ? "agent" : job.status === "failed" ? "bad" : job.status === "done" ? "good" : "muted";
+  const card = el("div", waiting ? "job-card is-waiting" : "job-card");
+  const top = el("div", "job-top");
+  top.append(jobDot(dotTone, running), el("span", "job-title", item.text));
+  if (project) top.append(el("span", "job-chip", project));
+  card.append(top);
+  if (waiting) card.append(el("div", "job-needs", "Needs you"));
+  if (job.busy) {
+    const meta = el("div", "job-meta");
+    const parts = [];
+    if (job.model) parts.push(job.model);
+    if (job.tier) parts.push(job.tier);
+    meta.textContent = parts.join(" · ");
+    if (job.startedAt) {
+      if (parts.length) meta.append(" · ");
+      const clock = el("span", "job-elapsed", fmtJobElapsed(job.startedAt));
+      clock.dataset.started = String(job.startedAt);
+      meta.append(clock);
+    }
+    if (meta.textContent) card.append(meta);
+    if (Array.isArray(job.helpers) && job.helpers.length) {
+      const tree = el("div", "job-tree");
+      for (const helper of job.helpers) {
+        const row = el("div", "job-helper");
+        const hTone = helper.status === "running" ? "agent" : helper.status === "done" ? "good" : helper.status === "failed" ? "bad" : "muted";
+        row.append(jobDot(hTone, helper.status === "running"), el("span", "job-helper-name", helper.name));
+        if (helper.model) row.append(el("span", "job-helper-model", helper.model));
+        tree.append(row);
+      }
+      card.append(tree);
+    }
+    const btns = el("div", "job-btns");
+    btns.append(button("Open", "job-btn", openWorker));
+    if (item.canSend) {
+      const stop = button(stopping ? "Stopping…" : "Stop", "job-btn is-stop", () => stopCaptainJob(current, item.thread));
+      stop.disabled = stopping;
+      btns.append(stop);
+    }
+    card.append(btns);
+    return card;
+  }
+  if (job.report) {
+    const v = el("div", `job-verdict is-${job.verdictTone || "neutral"}`, job.verdict);
+    card.append(v);
+    if (job.verdictDetail) card.append(el("div", "job-meta", job.verdictDetail));
+    if (item.jobOpen) {
+      const box = el("div", "job-report");
+      box.append(markdown(job.report, null));
+      const linkRow = el("div", "job-report-foot");
+      linkRow.append(button("Open thread", "job-open-link", openWorker));
+      box.append(linkRow);
+      card.append(box);
+    }
+    const btns = el("div", "job-btns");
+    btns.append(button(item.jobOpen ? "Hide report" : "Read report", "job-btn", () => {
+      if (openJobReports.has(item.id)) openJobReports.delete(item.id);
+      else openJobReports.add(item.id);
+      if (viewCache.has(viewKey(view))) showThread(viewCache.get(viewKey(view)));
+    }));
+    if (job.hasProblems && item.canSend && job.fixPrompt) {
+      btns.append(button("Fix these", "job-btn", () => prefillJobFix(job.fixPrompt)));
+    }
+    card.append(btns);
+    return card;
+  }
+  const stateLabel = job.status === "failed" ? "Failed" : job.status === "cancelled" ? "Cancelled" : job.status === "stopped" ? "Stopped" : "Done";
+  card.append(el("div", job.status === "failed" ? "job-meta is-bad" : "job-meta", [job.model, stateLabel].filter(Boolean).join(" · ")));
+  const btns = el("div", "job-btns");
+  btns.append(button("Open", "job-btn", openWorker));
+  card.append(btns);
+  return card;
+}
+
 async function openRunSheet() {
   const thread = current;
   const loading = openActionSheet("Run on your Mac", [loadingSkeleton()]);
   const showTerm = terminalAllowed;
+  const canFetchRun = mayOn("approve", activeMac()) && Boolean(activeThread?.canRun);
   const [runRes, termRes] = await Promise.allSettled([
-    apiAction(`/api/threads/${thread}/run`),
+    canFetchRun ? apiAction(`/api/threads/${thread}/run`) : Promise.resolve(null),
     showTerm ? apiAction("/api/terminals") : Promise.resolve(null),
   ]);
   if (runRes.status === "rejected" && runRes.reason?.status === 401) return signedOut();
@@ -6606,14 +6757,6 @@ async function openRunSheet() {
   const data = runRes.status === "fulfilled" ? runRes.value : null;
   const termList = termRes.status === "fulfilled" && Array.isArray(termRes.value?.terminals) ? termRes.value.terminals : null;
   const termAllowedNow = showTerm && !(termRes.status === "rejected" && termRes.reason?.status === 403);
-  if (!data && !termAllowedNow) {
-    closeActionSheet(true);
-    return note(runRes.reason?.message || "Could not load the scripts.", "error");
-  }
-  if (data?.run?.running && !termAllowedNow) {
-    closeActionSheet(false);
-    return go("run=" + thread);
-  }
   const card = el("div", "group flat");
   if (termAllowedNow) {
     const count = termList ? termList.length : 0;
@@ -6624,6 +6767,16 @@ async function openRunSheet() {
     const label = el("span", "label");
     label.append(el("span", "name", "Terminal"), el("span", "meta", count ? `${count} open` : "Open a shell"));
     row.append(icon("term", "glyph term-run-ico"), label, icon("chevron", "row-chevron"));
+    card.append(row);
+  } else {
+    const row = button("", "row term-disabled", () => {});
+    row.disabled = true;
+    const label = el("span", "label");
+    label.append(
+      el("span", "name", "Terminal"),
+      el("span", "meta", "Off for this phone. On your Mac: Settings, Environments, this phone, Terminal."),
+    );
+    row.append(icon("term", "glyph"), label);
     card.append(row);
   }
   if (data) {
@@ -6667,7 +6820,8 @@ async function openRunSheet() {
       card.append(row);
     }
   }
-  const nodes = data?.blocked ? [el("p", "sheet-warn", data.blocked)] : [];
+  const runWarn = data?.blocked || (canFetchRun && runRes.status === "rejected" ? runRes.reason?.message || "Could not load the scripts." : "");
+  const nodes = runWarn ? [el("p", "sheet-warn", runWarn)] : [];
   if (card.childElementCount) nodes.push(card);
   if (data) {
     nodes.push(el("p", "setting-footer", data.scripts.length ? "Add or change scripts on your Mac." : "No saved scripts yet. Add them on your Mac."));
@@ -6801,7 +6955,7 @@ function setTerminalAllowed(value) {
   terminalAllowed = value;
   if (view.name === "thread" && activeThread && !isRemoteMac(activeMac())) {
     const locked = Boolean(activeThread.archived || activeThread.closed);
-    const showRunBtn = !locked && ((mayOn("approve", activeMac()) && Boolean(activeThread.canRun)) || terminalAllowed);
+    const showRunBtn = !locked;
     runBtn.hidden = !showRunBtn;
     const showNewBtn = !chatNewBtn.hidden;
     const hasLeft = !filesBtn.hidden || showRunBtn || !changesBtn.hidden || !stopBtn.hidden;
@@ -8575,7 +8729,7 @@ function showThread(data) {
   filesBtn.hidden = !showFilesBtn;
   if (remote) changesBtn.hidden = true;
   else renderChangesPill(thread);
-  const showRunBtn = !remote && !locked && ((canApproveHere && Boolean(thread.canRun)) || terminalAllowed);
+  const showRunBtn = !remote && !locked;
   runBtn.hidden = !showRunBtn;
   runBtn.classList.toggle("is-running", Boolean(thread.scriptRunning));
   runBtn.setAttribute("aria-label", thread.scriptRunning ? "Running script" : "Run");
@@ -8597,12 +8751,19 @@ function showThread(data) {
   const planOffer = thread.planOffer || null;
   const planBy = planReviewers.get(current) || "";
   const outbound = pendingOutbound.get(current) || [];
-  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.status, thread.queue, thread.crew, thread.model, thread.effort, outbound, ruleKey]);
+  const jobs = thread.jobs || null;
+  const openReports = [...openJobReports];
+  const jobStops = [...sending].filter((k) => k.startsWith("jobstop"));
+  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.status, thread.queue, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, outbound, ruleKey]);
   if (key === shown) return;
   const isInitial = seededThread !== `${macId}:${current}`;
   const atEnd = isInitial || pinnedToBottom;
   shown = key;
   const crew = new Map(thread.crew.map((agent) => [agent.id, agent]));
+  const lastJobItem = new Map();
+  for (const it of items) {
+    if (it.kind === "child" && isJobCard(it) && it.thread) lastJobItem.set(it.thread, it.id);
+  }
   const nodes = [];
   let arrivedNew = false;
   for (let i = 0; i < items.length; ) {
@@ -8634,7 +8795,9 @@ function showThread(data) {
       enriched = { ...item, review, canSend: canSendHere && !locked };
     } else if (item.kind === "opinion") enriched = { ...item, canSend: canSendHere && !locked };
     else if (item.kind === "review") enriched = { ...item, canOpen: !remote };
-    else if (item.kind === "child") enriched = { ...item, agent: crew.get(item.thread) };
+    else if (item.kind === "child") enriched = isJobCard(item)
+      ? { ...item, job: jobs?.[item.thread] || null, isLatestJob: lastJobItem.get(item.thread) === item.id, jobOpen: openJobReports.has(item.id), canSend: canSendHere && !locked, stopping: sending.has("jobstop" + item.thread) }
+      : { ...item, agent: crew.get(item.thread) };
     else if ((locked || !canApproveHere) && item.waiting) enriched = { ...item, locked: true };
     const node = cached(item.id, enriched, () => entry(enriched), isNew);
     const echo = isNew && item.kind === "user" && outbound.find((o) => o.text === stripAttachmentRefs(item.text));
