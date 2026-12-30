@@ -1068,7 +1068,7 @@ impl App {
             .changes
             .as_ref()
             .and_then(|r| r.as_ref().ok())
-            .map(|v| v.files.iter().map(|f| (f.path.clone(), f.status)).collect())
+            .map(|v| v.staged.iter().chain(&v.files).map(|f| (f.path.clone(), f.status)).collect())
             .unwrap_or_default();
         Frame::new().inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1117,6 +1117,9 @@ impl App {
                         let closed = self.editor.collapsed_dirs.contains(full);
                         ui.label(ico(if closed { icon::CARET_RIGHT } else { icon::CARET_DOWN }).size(12.0).color(p().faint));
                         ui.label(ico(icon::FOLDER).size(14.0).color(p().muted));
+                        if self.editor.expanded && git_status.keys().any(|path| path.strip_prefix(full.as_str()).is_some_and(|rest| rest.starts_with('/'))) {
+                            ui.label(RichText::new("●").size(10.0).color(p().orange));
+                        }
                         ui.add(egui::Label::new(RichText::new(name).color(p().text)).truncate());
                     } else {
                         let (glyph, color) = file_mark(name);
@@ -1126,7 +1129,7 @@ impl App {
                             let color = match st {
                                 'A' | '?' => p().good,
                                 'D' => p().bad,
-                                _ => p().text,
+                                _ => if self.editor.expanded { p().orange } else { p().text },
                             };
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(RichText::new(st.to_string()).font(mono(11.0)).color(color));
@@ -1313,12 +1316,30 @@ impl App {
                 "Ln {ln}, Col {col} · {}{status}{large_note}",
                 super::syntax::lang_label(lang)
             );
+            let branch = self.poll_branch(ctx).map(str::to_owned);
+            let files: Vec<_> = self.changes.as_ref().and_then(|r| r.as_ref().ok()).into_iter()
+                .flat_map(|view| view.staged.iter().chain(&view.files)).filter(|file| file.path == open_path).collect();
+            let added: usize = files.iter().map(|file| file.added).sum();
+            let removed: usize = files.iter().map(|file| file.removed).sum();
+            let changed_lines: std::collections::HashSet<usize> = files.iter().flat_map(|file| file.lines.iter().zip(&file.nums))
+                .filter_map(|(line, &(_, new))| (line.starts_with('+') && new > 0).then_some(new)).collect();
             egui::Panel::bottom("code-editor-footer")
                 .show_separator_line(true)
                 .frame(Frame::new().fill(p().ground).inner_margin(Margin::symmetric(12, 4)))
                 .show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(footer_text).font(mono(11.0)).color(if conflict { p().danger } else { p().faint }))
-                        .truncate()).on_hover_text(format!("{line_count} lines · {byte_count} bytes"));
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if expanded {
+                                ui.label(RichText::new(format!("−{removed}")).font(mono(11.0)).color(p().bad));
+                                ui.label(RichText::new(format!("+{added}")).font(mono(11.0)).color(p().good));
+                                if let Some(branch) = &branch {
+                                    ui.add(egui::Label::new(RichText::new(branch).font(mono(11.0)).color(p().faint)).truncate());
+                                }
+                            }
+                            ui.add(egui::Label::new(RichText::new(footer_text).font(mono(11.0)).color(if conflict { p().danger } else { p().faint }))
+                                .truncate()).on_hover_text(format!("{line_count} lines · {byte_count} bytes"));
+                        });
+                    });
                 });
             let matches_snapshot = self.editor.cached_matches.clone();
             let active_match = self.editor.find_idx;
@@ -1359,6 +1380,9 @@ impl App {
                             if starts_line && top + placed.row.size.y >= clip.top() {
                                 let at = egui::pos2(column.right(), top);
                                 ui.painter().text(at, egui::Align2::RIGHT_TOP, number, code_mono(12.5), p().faint);
+                                if expanded && changed_lines.contains(&number) {
+                                    ui.painter().vline(line_x, top..=top + placed.row.size.y, Stroke::new(3.0, p().good));
+                                }
                             }
                             starts_line = placed.ends_with_newline;
                             number += usize::from(starts_line);

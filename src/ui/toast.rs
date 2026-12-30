@@ -193,6 +193,18 @@ impl App {
                             .shadow(pop())
                             .show(ui, |ui| {
                                 ui.set_width(max_width - 26.0);
+                                if matches!(&toast.action, Some((_, ToastAction::Restart(_)))) {
+                                    ui.horizontal(|ui| {
+                                        badge(ui, toast.provider, glyph, color);
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if close_button(ui, "Dismiss", false, 24.0).clicked() { dismissed = Some(index); }
+                                            ui.add(egui::Label::new(RichText::new(&toast.text).font(medium(13.0)).color(p().text)).wrap());
+                                        });
+                                    });
+                                    if let Some((label, _)) = &toast.action {
+                                        if ui.add(primary_button(label).truncate()).clicked() { clicked = Some(index); }
+                                    }
+                                } else {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     ui.set_min_height(24.0);
@@ -230,6 +242,7 @@ impl App {
                                         dismissed = Some(index);
                                     }
                                 });
+                                }
                             });
                     });
                 }

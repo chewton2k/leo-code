@@ -10,6 +10,19 @@ const PREVIEW_BYTES: usize = 64 * 1024 * 1024;
 const CARD_HEIGHT: f32 = 180.0;
 const THUMBNAIL_WAIT: Duration = Duration::from_secs(15);
 
+pub(super) struct Viewer {
+    files: Vec<(String, PathBuf)>,
+    index: usize,
+    preview: ImagePreview,
+}
+
+impl Viewer {
+    fn new(ctx: &egui::Context, files: Vec<(String, PathBuf)>, index: usize) -> Self {
+        let path = files[index].1.clone();
+        Self { files, index, preview: ImagePreview::Loading(spawn_job(ctx, move || picture(&path))) }
+    }
+}
+
 pub(super) struct Card {
     early: bool,
     preview: Option<ImagePreview>,
@@ -185,7 +198,55 @@ pub(super) fn open_file(path: PathBuf) {
 }
 
 impl App {
-    pub(super) fn file_card(&mut self, ui: &mut Ui, item: &str, name: &str, path: &Path, busy: bool) {
+    pub(super) fn media_viewer_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut viewer) = self.media_viewer.take() else { return };
+        if let ImagePreview::Loading(job) = &viewer.preview {
+            let result = job.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(image) = result {
+                viewer.preview = ImagePreview::Ready(image.map(|image| ctx.load_texture("media-viewer", image, egui::TextureOptions::LINEAR)));
+            }
+        }
+        let mut step = 0isize;
+        let mut close = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) { step = -1; }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) { step = 1; }
+        let modal = egui::Modal::new(egui::Id::new("media-viewer"))
+            .frame(Frame::new().fill(p().ground).inner_margin(12))
+            .show(ctx, |ui| {
+                let size = ctx.viewport_rect().size();
+                ui.set_width((size.x - 48.0).clamp(100.0, 1100.0));
+                let (name, path) = &viewer.files[viewer.index];
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close |= close_button(ui, "Close", false, 24.0).clicked();
+                        let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                        ui.add(egui::Label::new(RichText::new(format!("{name} · {file} · {} of {}", viewer.index + 1, viewer.files.len())).color(p().text)).truncate());
+                    });
+                });
+                if ui.add(secondary_button(if is_page(path) == Some(true) { "Open in browser" } else { "Open in Preview" }).truncate()).clicked() { open_file(path.clone()); }
+                ui.horizontal(|ui| {
+                    if ui.button("‹").clicked() { step = -1; }
+                    let available = egui::vec2((ui.available_width() - 40.0).max(1.0), (size.y - 180.0).max(40.0));
+                    ui.allocate_ui_with_layout(available, Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                        match &viewer.preview {
+                            ImagePreview::Loading(_) => { ui.label("Loading…"); }
+                            ImagePreview::Ready(Some(texture)) => { ui.add(egui::Image::from_texture(egui::load::SizedTexture::from_handle(texture)).max_size(available)); }
+                            ImagePreview::Ready(None) => { ui.label("No preview for this file"); }
+                        }
+                    });
+                    if ui.button("›").clicked() { step = 1; }
+                });
+                ui.centered_and_justified(|ui| { ui.add(egui::Label::new(RichText::new("← → to move between pictures · Esc to close").color(p().faint)).wrap()); });
+            });
+        close |= modal.backdrop_response.clicked();
+        if !close {
+            let next = (viewer.index as isize + step).clamp(0, viewer.files.len() as isize - 1) as usize;
+            if next != viewer.index { viewer = Viewer::new(ctx, viewer.files, next); }
+            self.media_viewer = Some(viewer);
+        }
+    }
+
+    pub(super) fn file_card(&mut self, ui: &mut Ui, item: &str, name: &str, path: &Path, busy: bool, gallery: &[(String, PathBuf)]) {
         let key = (item.to_owned(), path.to_owned());
         if !busy && self.shown_files.get(&key).is_some_and(|card| card.early) {
             self.shown_files.remove(&key);
@@ -220,6 +281,7 @@ impl App {
         let label = label.as_str();
         let action = if is_page(path) == Some(true) { "Open in browser" } else { "Open in Preview" };
         let mut previewed = false;
+        let mut enlarge = false;
         card(p().tint).show(ui, |ui| {
             ui.set_width(ui.available_width().min(560.0));
             let mut open = false;
@@ -238,7 +300,7 @@ impl App {
                         .sense(Sense::click());
                     let response = ui.add(image);
                     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-                    open = response.clicked();
+                    enlarge = response.clicked();
                     shown.height = response.rect.height();
                 }
                 Some(ImagePreview::Ready(None)) => {
@@ -260,6 +322,9 @@ impl App {
                 open_file(path.to_owned());
             }
         });
+        if enlarge && let Some(index) = gallery.iter().position(|(_, file)| file == path) {
+            self.media_viewer = Some(Viewer::new(ui.ctx(), gallery.to_vec(), index));
+        }
         if previewed {
             self.preview_file(path.to_owned());
             ui.ctx().request_repaint();

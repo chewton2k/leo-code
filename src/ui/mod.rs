@@ -156,6 +156,7 @@ pub struct App {
     selection_press: Option<egui::Pos2>,
     image_previews: HashMap<PathBuf, composer::ImagePreview>,
     shown_files: HashMap<(String, PathBuf), media::Card>,
+    media_viewer: Option<media::Viewer>,
     provider: Provider,
     model: String,
     effort: String,
@@ -422,6 +423,7 @@ impl App {
             selection_press: None,
             image_previews: Default::default(),
             shown_files: Default::default(),
+            media_viewer: None,
             provider: settings.provider(),
             model: settings.model.clone(),
             effort: settings.effort.clone(),
@@ -966,6 +968,9 @@ impl App {
     }
 
     fn shortcuts(&mut self, ui: &Ui) -> bool {
+        if self.media_viewer.is_some() {
+            return false;
+        }
         use egui::{KeyboardShortcut as K, Modifiers as M};
         let ctx = ui.ctx();
         if let Some(action) = self.recording.filter(|_| self.records_shortcuts()) {
@@ -1528,7 +1533,7 @@ impl eframe::App for App {
             self.core.update(|st| st.update_status = status);
             watch.state = state;
             if let Some((version, bundle)) = ready {
-                self.toast_with_action(format!("Update available: Leo Code {version}"), "Restart to update", ToastAction::Restart(bundle));
+                self.toast_with_action(format!("Leo Code {version} is ready"), "Restart to update", ToastAction::Restart(bundle));
             }
         }
         // AppKit resets the buttons on resize and full screen; re-place them every frame (cheap).
@@ -1719,6 +1724,7 @@ impl eframe::App for App {
         self.selection_bar_ui(&ctx);
         self.shortcuts_overlay(&ctx);
         self.draw_toasts(&ctx);
+        self.media_viewer_ui(&ctx);
         self.preview.settle(&ctx);
         if self.draft_key() != self.draft_owner.as_deref() {
             ctx.request_repaint();
