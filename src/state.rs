@@ -562,6 +562,8 @@ pub struct Fixing {
     pub turn: u64,
     /// The pull request's commit when it began, until leo has committed what the agent changed.
     pub from: Option<String>,
+    /// Merge when ready was on, and was switched off until leo knows whether the fix changes anything.
+    pub merge: bool,
 }
 
 /// What the person asked leo to do about pull request `number` of this thread.

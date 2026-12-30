@@ -1743,7 +1743,7 @@ impl Core {
         }
         // Sent again after its guard was lifted, a fix request still carries what strangers wrote. leo commits nothing for it.
         if !t.fixing() && crate::github::is_fix(&text) {
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: t.turn + 1, from: None });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: t.turn + 1, from: None, ..Default::default() });
         }
         if !t.is_worker() && !t.walled && !t.fixing() && !t.project.is_empty() && t.recall.is_none() && !text.starts_with('/') && !replied(t) {
             let hints = self.memory.context_hints(&self.store, &t.project, &crate::github::shown(&text), &t.id, 1200);
@@ -5250,7 +5250,7 @@ pub(crate) mod tests {
             st.settings.provider_order = vec![Provider::Claude, Provider::Agy, Provider::Codex];
             let t = st.thread_mut(&lead).unwrap();
             t.provider = Provider::Claude;
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None, ..Default::default() });
             begin_turn(t, "fix it".into());
         });
         assert_eq!(core.finish_turn(&lead, 1, TurnEnd::Failed("Usage limit reached".into())).unwrap().0, Provider::Codex);
@@ -6840,7 +6840,7 @@ pub(crate) mod tests {
         };
         let fix = crate::github::fix_request(&pr, &crate::github::no_logs(&pr), false);
         core.edit(&id, |t| {
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 2, from: Some("aaa".into()) });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 2, from: Some("aaa".into()), ..Default::default() });
             t.session = Some("s".into());
             t.items.extend([
                 Item::new(Kind::User, "first ask"),
@@ -6867,7 +6867,7 @@ pub(crate) mod tests {
         let (core2, id2) = thread(&dir);
         let fix2 = crate::github::fix_request(&pr, &crate::github::no_logs(&pr), false);
         core2.edit(&id2, |t| {
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: Some("aaa".into()) });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: Some("aaa".into()), ..Default::default() });
             t.items.extend([Item::new(Kind::User, fix2), Item::new(Kind::Assistant, "fix payload")]);
         });
         let fix_id = core2.lock().thread(&id2).unwrap().items[0].id.clone();
@@ -7207,7 +7207,7 @@ pub(crate) mod tests {
         let raw = crate::github::fix_request(&pr, &[crate::github::block("log", "log", "evil secret payload", 100)], false);
         assert!(!objective(&[Item::new(Kind::User, &raw)]).contains("evil secret payload"));
         core.edit(&id, |t| {
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None, ..Default::default() });
             t.items.push(Item::new(Kind::User, &raw));
         });
         core.set_goal(&id, "min cargo test");
@@ -7336,7 +7336,7 @@ pub(crate) mod tests {
         assert!(!prompt.contains("test-command"), "{prompt}");
 
         let fixing = core.new_thread(&project, Provider::Claude, "default", None);
-        core.edit(&fixing, |t| t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None }));
+        core.edit(&fixing, |t| t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None, ..Default::default() }));
         assert!(core.rule_eligible(&fixing).is_none());
         let (_, _, prompt, _) = core.prepare_send(&fixing, "add retry button", vec![]).unwrap();
         assert!(!prompt.contains("test-command"), "{prompt}");
