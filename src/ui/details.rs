@@ -762,8 +762,8 @@ impl App {
             (Metric::Disk, share(load.disk), format!("{:.0} GB free", gigabytes(load.disk.1.saturating_sub(load.disk.0))), long("Disk", load.disk)),
         ];
         let mut opened = false;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
             for (metric, percent, value, hint) in &stats {
                 let response = stat(ui, *metric, *percent, value, hint, open == Some(*metric));
                 self.hot.insert(metric.title(), response.rect);

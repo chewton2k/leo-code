@@ -1604,7 +1604,11 @@ impl App {
                 let text = "Push failed — The remote has newer commits. Pull, then try again.";
                 self.toast_with_action(text, "Pull", toast::ToastAction::Pull(path.clone())).tone = toast::Tone::Bad;
             }
-            self.git_note = Some((owner, result));
+            match result {
+                Ok(done) if self.pulling => self.toast_as(toast::Tone::Good, &done),
+                Err(error) if self.pulling => self.toast_as(toast::Tone::Bad, &error),
+                result => self.git_note = Some((owner, result)),
+            }
             self.git_job = None;
             self.bringing = false;
             self.pulling = false;
@@ -1842,10 +1846,12 @@ impl App {
                     let id = ui.make_persistent_id(hot);
                     let (body, cross) = if closable { rect.split_left_right_at_x(rect.right() - 22.0) } else { (rect, egui::Rect::NOTHING) };
                     let tab = ui.interact(body, id, Sense::click());
-                    let x = ui.interact(cross, id.with("close"), Sense::click());
+                    let x = ui.interact(cross, id.with("close"), if closable { Sense::click() } else { Sense::hover() });
                     let row = tab.union(x.clone());
                     tab.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, name));
-                    x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Close {name}")));
+                    if closable {
+                        x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Close {name}")));
+                    }
                     ui.painter().rect_filled(rect, 8, row_fill(ui, &row, selected));
                     if tab.has_focus() || x.has_focus() {
                         ui.painter().rect_stroke(if x.has_focus() { cross } else { body }, 6, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
@@ -2639,7 +2645,7 @@ impl App {
             self.start_draft(ui.ctx(), owner, None);
         }
         let writing = self.draft_job.as_ref().is_some_and(|(of, pull, _)| *of == owner && *pull);
-        let creating = self.git_job.as_ref().is_some_and(|(_, of, msg, _)| *of == owner && msg.is_none());
+        let creating = !self.pulling && self.git_job.as_ref().is_some_and(|(_, of, msg, _)| *of == owner && msg.is_none());
         let idle = self.git_job.is_none() && !self.review.busy();
         let Some(form) = self.pr_forms.get_mut(&owner) else { return };
         let heading = form.base.as_ref().map_or("New pull request".into(), |base| format!("New pull request into {base}"));
@@ -2921,7 +2927,7 @@ impl App {
                         let index = (staged > 0).then(|| (view.root.clone(), view.index.clone()));
                         self.start_git_action(ui.ctx(), Some(self.commit_msg.clone()), committable.to_vec(), index);
                     }
-                    let create = if pending == Some(false) && !self.bringing { "Creating…" } else { "PR" };
+                    let create = if pending == Some(false) && !self.bringing && !self.pulling { "Creating…" } else { "PR" };
                     let pr = egui::Button::new((ico(icon::GITHUB_LOGO).size(14.0).color(p().link), create))
                         .corner_radius(8)
                         .min_size(egui::vec2(0.0, 28.0))

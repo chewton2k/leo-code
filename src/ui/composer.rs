@@ -1127,13 +1127,14 @@ impl App {
             }
             count
         };
-        let commands = m.rows.first().is_some_and(|h| h.group.is_some());
+        let commands = m.is_trigger && m.rows.first().is_some_and(|h| h.group.is_some());
         let footer = if commands { 0.0 } else { 33.0 };
         let height = m.rows.len() as f32 * ROW_HEIGHT + groups as f32 * 22.0 + footer + 10.0;
         let column = m.rows.iter().filter(|h| h.group.is_some())
             .map(|h| ctx.fonts_mut(|f| f.layout_no_wrap(h.name.clone(), medium(13.0), p().text).size().x))
             .fold(110.0_f32, f32::max)
-            .min(240.0);
+            .min(240.0)
+            .min((above.width() - 12.0).max(200.0) * 0.55);
         let pos = egui::pos2(above.left(), (above.top() - 8.0 - height).max(8.0));
         egui::Area::new(egui::Id::new("composer-menu"))
             .order(egui::Order::Foreground)

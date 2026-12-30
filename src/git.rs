@@ -756,7 +756,7 @@ pub fn unpushed(cwd: &str) -> Option<usize> {
 }
 
 pub fn pull_rebase(cwd: &str) -> Result<(), String> {
-    let branch = current_branch(cwd).ok_or("This folder is not on a branch")?;
+    let branch = current_branch(cwd).filter(|branch| !branch.starts_with('@')).ok_or("This folder is not on a branch")?;
     git(cwd, &["pull", "--rebase", "origin", &branch]).map(drop).inspect_err(|_| {
         let _ = git(cwd, &["rebase", "--abort"]);
     })
@@ -3602,6 +3602,7 @@ mod tests {
         git(d, &["checkout", "-q", "--detach", "HEAD"]).unwrap();
         let detached = current_branch(d).unwrap();
         assert!(detached.starts_with('@') && detached.len() >= 5, "{detached}");
+        assert_eq!(pull_rebase(d), Err("This folder is not on a branch".to_string()));
     }
 
     #[test]

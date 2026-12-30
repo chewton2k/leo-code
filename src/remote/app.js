@@ -3175,7 +3175,8 @@ function homeRow(thread, depth, name, status, detailPrefix, swipeable, macId, is
   } else {
     const { word, tone } = threadStatusMeta(thread, status);
     const detail = status === "WaitingApproval" ? (thread.activity || shortAge(thread.lastActive)) : shortAge(thread.lastActive);
-    statusLine = { word, tone, rest: [detailPrefix, detail].filter(Boolean).join(" · ") };
+    const model = rowPrefs().model && (thread.modelLabel || thread.provider);
+    statusLine = { word, tone, rest: [detailPrefix, model, detail].filter(Boolean).join(" · ") };
   }
   return agentRow(thread, depth, name, [], status, {
     statusLine,
@@ -6406,7 +6407,7 @@ function threadHeaderCapabilities(thread) {
     showStop: canSendHere && !locked && Boolean(thread.busy || workers),
     showFiles: !remote && Boolean(thread.hasFolder) && !thread.hasRepo,
     showChanges: !remote && Boolean(thread.hasRepo),
-    showRun: !remote && !locked,
+    showRun: !remote && !locked && mayOn("approve", macId),
     showNew: canSendHere && !thread.closed,
     showModel: canSendHere && !locked,
   };
@@ -6414,7 +6415,7 @@ function threadHeaderCapabilities(thread) {
 
 function syncThreadHeaderActions(thread) {
   const caps = threadHeaderCapabilities(thread);
-  const hasMore = Boolean(caps.showFiles || caps.showChanges || caps.showRun || caps.showNew || caps.showModel);
+  const hasMore = Boolean(thread);
   stopBtn.hidden = !caps.showStop;
   stopBtn.disabled = sending.has("stop" + current);
   threadMoreBtn.hidden = !hasMore;
@@ -6500,8 +6501,13 @@ function openThreadActionsSheet() {
     card.append(row);
   }
 
-  if (!card.childElementCount) return;
-  openActionSheet(thread.captain?.name || thread.title || "Thread", [card]);
+  const projects = caps.remote ? (envListings.get(caps.macId)?.data?.projects || []) : projectsCache;
+  const about = [
+    projects.find((p) => p.id === thread.project)?.name,
+    caps.remote ? macInfo(caps.macId)?.name : "",
+    caps.showModel ? "" : [threadProviderTitle(thread), thread.modelLabel].filter(Boolean).join(" · "),
+  ].filter(Boolean).join(" · ");
+  openActionSheet(thread.captain?.name || thread.title || "Thread", [...(about ? [el("p", "hint", about)] : []), card]);
 }
 
 function localSyncWarning(data) {
@@ -10993,6 +10999,7 @@ function route() {
     const preview = (remote ? envRowPreviews.get(previewKey(decodeURIComponent(current), macId)) : rowPreview.get(decodeURIComponent(current))) || viewCache.get(viewKey(view))?.thread;
     if (preview) {
       activeThread = preview;
+      workers = preview.workers || 0;
       headerFromThread(preview);
       syncThreadHeaderActions(preview);
     }
