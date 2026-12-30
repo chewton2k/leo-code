@@ -418,7 +418,7 @@ impl Core {
             self.notice(thread, "Could not save, so the fix was not sent.");
             return None;
         }
-        self.update(|st| {
+        let start = self.update(|st| {
             let idle = st.thread(thread).is_some_and(|t| free(st, t) && t.provider.can_fix());
             let t = st.thread_mut(thread).filter(|_| idle)?;
             (t.harness.pokes, t.archived) = (0, false);
@@ -431,7 +431,11 @@ impl Core {
             self.save_thread(t);
             self.store.save_meta(st);
             Some(start)
-        })
+        });
+        if start.is_none() && !auto {
+            self.notice(thread, "Could not start the fix: something else started in this thread first.");
+        }
+        start
     }
 }
 
@@ -840,6 +844,20 @@ mod tests {
         rig.core.edit(&rig.id, |t| t.status = Status::Idle);
         assert!(rig.commit(&rig.pr).contains("turned off"));
         assert!(!merging(&rig));
+    }
+
+    #[test]
+    fn merging_cannot_be_switched_on_while_a_fix_is_pending() {
+        let rig = Rig::new();
+        let now = |rig: &Rig| rig.core.lock().thread(&rig.id).unwrap().fix_pending();
+        rig.core.edit(&rig.id, |t| t.status = Status::Idle);
+        assert!(now(&rig), "finished but not committed");
+        rig.core.edit(&rig.id, |t| t.status = Status::Running);
+        assert!(now(&rig), "running");
+        rig.core.edit(&rig.id, |t| t.status = Status::Failed);
+        assert!(!now(&rig), "a failed fix is the person's to judge");
+        rig.core.edit(&rig.id, |t| (t.status, t.harness.pull.fixing) = (Status::Running, None));
+        assert!(!now(&rig), "an ordinary turn");
     }
 
     #[test]

@@ -569,9 +569,11 @@ impl App {
             return;
         }
         ui.add_space(10.0);
-        let asking = self.side.confirm_ready == Some(pr.number);
+        let held = t.fix_pending();
+        let asking = !held && self.side.confirm_ready == Some(pr.number);
         let mut merge = watch.merge || asking;
-        let toggled = switch_row(ui, "Merge when ready", "Merges once every check passes, then settles this thread", &mut merge);
+        let note = if held { "Off until the fix is committed" } else { "Merges once every check passes, then settles this thread" };
+        let toggled = ui.add_enabled_ui(!held, |ui| switch_row(ui, "Merge when ready", note, &mut merge)).inner;
         self.hot.insert("pr-ready", toggled.rect);
         match (merge, watch.merge) {
             (true, false) => self.side.confirm_ready = Some(pr.number),

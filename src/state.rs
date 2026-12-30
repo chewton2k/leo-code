@@ -902,6 +902,11 @@ impl Thread {
         self.harness.pull.fixing.as_ref().is_some_and(|f| f.from.is_some()) && self.status == Status::Idle && !self.last_turn_stopped
     }
 
+    /// A fix is running or not committed yet, so merging when ready stays off.
+    pub fn fix_pending(&self) -> bool {
+        self.harness.pull.fixing.is_some() && (self.busy() || self.uncommitted())
+    }
+
     pub fn can_remember_command(&self) -> bool {
         !self.walled && !self.fixing() && !self.scout
     }

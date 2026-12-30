@@ -590,7 +590,7 @@ pub struct Core {
     repaint: Box<dyn Fn() + Send + Sync>,
     pub(crate) store: Store,
     hands: Mutex<()>,
-    captain_jobs: Mutex<Vec<(String, String, String)>>,
+    captain_jobs: Mutex<HashMap<(String, String), Vec<String>>>,
     worktree_cleanup: Mutex<()>,
     closing: AtomicBool,
     process_start: Mutex<()>,
@@ -1348,17 +1348,16 @@ impl Core {
 
     pub(crate) fn note_captain_job(&self, captain: &str, worker: &str, message: String) {
         let mut jobs = self.captain_jobs.lock().unwrap();
-        jobs.push((captain.to_string(), worker.to_string(), message));
-        let spare = jobs.len().saturating_sub(64);
-        jobs.drain(..spare);
+        let sent = jobs.entry((captain.to_string(), worker.to_string())).or_default();
+        sent.push(message);
+        // A captain sends at most eight tasks a message, so this keeps every one still waiting.
+        let spare = sent.len().saturating_sub(16);
+        sent.drain(..spare);
     }
 
     /// Stop `worker` only while the last thing asked of it is a task `captain` sent, checked in the same step as the stop.
     pub(crate) fn stop_captain_job(self: &Arc<Self>, captain: &str, worker: &str) -> bool {
-        let sent: Vec<String> = self.captain_jobs.lock().unwrap().iter()
-            .filter(|(from, to, _)| from == captain && to == worker)
-            .map(|(_, _, message)| message.clone())
-            .collect();
+        let sent = self.captain_jobs.lock().unwrap().get(&(captain.to_string(), worker.to_string())).cloned().unwrap_or_default();
         self.stop_threads(worker, true, false, &|t| {
             let asked = t.items.iter().rev().find(|i| i.kind == Kind::User && i.detail.is_empty());
             asked.is_some_and(|i| sent.contains(&i.text))
