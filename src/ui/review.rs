@@ -335,6 +335,13 @@ pub(super) fn summary_card(ui: &mut Ui, view: &SummaryView<'_>, jump: &mut Optio
 
         let show_overview = matches!(view.state, Reviewed::Found(_))
             && (view.files.len() > 1 || view.files.iter().any(|f| f.lines.is_empty() && view.comments.iter().all(|c| c.path != f.path)));
+        if matches!(view.state, Reviewed::Found(_))
+            && !show_overview
+            && let [file] = view.files
+            && !file.summary.is_empty()
+        {
+            ui.add(egui::Label::new(RichText::new(&file.summary).size(12.5).color(p().muted)).wrap());
+        }
         if show_overview {
             ui.add_space(4.0);
             ui.vertical(|ui| {

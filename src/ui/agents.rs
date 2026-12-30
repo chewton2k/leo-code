@@ -366,8 +366,12 @@ impl App {
                         if !ui.is_rect_visible(rect) {
                             continue;
                         }
+                        let age = short_age(now, agent.last_active);
+                        let state = (agent.label != group.heading() && rect.width() >= 420.0).then_some(agent.label);
+                        let width_of = |text: &str, font: egui::FontId| ui.painter().layout_no_wrap(text.to_string(), font, p().faint).size().x + 10.0;
+                        let meta_width = width_of(&age, egui::FontId::proportional(11.5)) + state.map_or(0.0, |label| width_of(label, medium(12.0)));
                         let command = agent.approval.as_ref().filter(|a| !a.is_question).map(|a| {
-                            let galley = command_galley(ui, &a.command, rect.width() - 104.0 - 24.0 - TITLE_INSET, 1);
+                            let galley = command_galley(ui, &a.command, rect.width() - 104.0 - 24.0 - TITLE_INSET - meta_width - 10.0, 1);
                             (readable(&a.command, &galley), galley)
                         });
                         let review = command.as_ref().is_some_and(|(whole, _)| !whole);
@@ -404,24 +408,23 @@ impl App {
                             .max_rect(portrait).layout(Layout::left_to_right(Align::Center)));
                         agent_mark(&mut portrait_ui, &agent.face, agent.provider, Some(agent.color));
                         let content_rect = content_rect.with_min_x(portrait.right());
+                        let mut meta = ui.new_child(egui::UiBuilder::new().id_salt(("meta", &agent.id)).max_rect(content_rect).layout(Layout::right_to_left(Align::Center)));
+                        meta.spacing_mut().item_spacing.x = 10.0;
+                        if !age.is_empty() {
+                            meta.label(RichText::new(age).size(11.5).color(p().faint));
+                        }
+                        if let Some(label) = state {
+                            meta.label(RichText::new(label).font(medium(12.0)).color(agent.color));
+                        }
+                        let content_rect = content_rect.with_max_x(meta.min_rect().left() - 10.0);
                         let mut content = ui.new_child(egui::UiBuilder::new().id_salt(&agent.id).max_rect(content_rect));
                         content.spacing_mut().item_spacing.y = 2.0;
                         content.spacing_mut().interact_size.y = 20.0;
-                        content.allocate_ui_with_layout(egui::vec2(content_rect.width(), 20.0), Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let age = short_age(now, agent.last_active);
-                            if !age.is_empty() {
-                                ui.label(RichText::new(age).size(11.5).color(p().faint));
-                            }
-                            if agent.label != group.heading() && ui.available_width() >= 180.0 {
-                                ui.label(RichText::new(agent.label).font(medium(12.0)).color(agent.color));
-                            }
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                let title = RichText::new(&agent.title)
-                                    .font(medium(13.5))
-                                    .color(if group.muted_title() && !agent.unread { p().muted } else { p().text });
-                                ui.add(egui::Label::new(title).truncate());
-                            });
+                        content.allocate_ui_with_layout(egui::vec2(content_rect.width(), 20.0), Layout::left_to_right(Align::Center), |ui| {
+                            let title = RichText::new(&agent.title)
+                                .font(medium(13.5))
+                                .color(if group.muted_title() && !agent.unread { p().muted } else { p().text });
+                            ui.add(egui::Label::new(title).truncate());
                         });
                         if let Some((_, galley)) = &command {
                             content.add(egui::Label::new(galley.clone()));
