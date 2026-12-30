@@ -178,6 +178,10 @@ impl Style {
             text = text.variation(b"wght", 680.0);
         }
 
+        if !self.code {
+            text = text.extra_letter_spacing(-0.15);
+        }
+
         if self.emphasis {
             // FIXME: Might want to add some space between the next text
             text = text.italics();

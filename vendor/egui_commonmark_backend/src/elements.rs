@@ -16,7 +16,7 @@ pub fn soft_break(ui: &mut Ui) {
 
 #[inline]
 pub fn newline(ui: &mut Ui) {
-    ui.label("\n");
+    ui.label(RichText::new("\n").size(6.0));
 }
 
 pub fn bullet_point(ui: &mut Ui) {
@@ -26,7 +26,7 @@ pub fn bullet_point(ui: &mut Ui) {
     );
     ui.painter().circle_filled(
         rect.center(),
-        rect.height() / 6.0,
+        rect.height() / 9.0,
         ui.visuals().strong_text_color(),
     );
 }
@@ -38,7 +38,7 @@ pub fn bullet_point_hollow(ui: &mut Ui) {
     );
     ui.painter().circle(
         rect.center(),
-        rect.height() / 6.0,
+        rect.height() / 9.0,
         egui::Color32::TRANSPARENT,
         egui::Stroke::new(0.6, ui.visuals().strong_text_color()),
     );

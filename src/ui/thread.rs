@@ -1669,7 +1669,7 @@ impl App {
                                         });
                                     }
                                     if rich {
-                                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, writing(15.0));
+                                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, writing(14.0));
                                         markdown(ui, &mut self.md, &item.id, &hard_breaks(&item.text), ink, hovered);
                                     } else if !item.text.is_empty() {
                                         ui.add(egui::Label::new(galley));
@@ -1732,7 +1732,7 @@ impl App {
                     let message = ui.scope(|ui| {
                         ui.set_max_width(width);
                         // The agents speak in the serif, as Felix does in leo notes.
-                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, voice(15.5));
+                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, voice(14.0));
                         let parts = super::media::parts(&item.text, !item.done);
                         let cwd = crate::state::thread_dir(&self.core.lock(), t);
                         let gallery: Vec<_> = parts.iter().filter_map(|part| match part {
@@ -4060,7 +4060,7 @@ pub(super) fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache
     let body = egui::TextStyle::Body.resolve(ui.style()).size;
     let heading = if body < 14.0 { body + 1.5 } else { 18.0 };
     ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(heading));
-    ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, prose_code(body - 1.5));
+    ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, prose_code(body - 2.0));
     let chips = ui.painter().add(egui::Shape::Noop);
     ui.push_id(id, |ui| markdown_content(ui, cache, text, (width - 32.0).max(0.0)));
     pad_code(ui, chips);
