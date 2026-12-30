@@ -174,8 +174,10 @@ impl Style {
             text = text.strong();
         }
 
-        if self.strong || self.heading.is_some() {
-            text = text.variation(b"wght", 680.0);
+        if self.strong {
+            text = text.variation(b"wght", 700.0);
+        } else if self.heading.is_some() {
+            text = text.variation(b"wght", 600.0);
         }
 
         if !self.code {

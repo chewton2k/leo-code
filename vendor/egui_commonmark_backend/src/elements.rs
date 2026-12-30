@@ -19,6 +19,14 @@ pub fn newline(ui: &mut Ui) {
     ui.label(RichText::new("\n").size(6.0));
 }
 
+pub fn gap(ui: &mut Ui, height: f32) {
+    let spacing = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.set_row_height(height);
+    ui.end_row();
+    ui.spacing_mut().item_spacing.y = spacing;
+}
+
 pub fn bullet_point(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(width_body_space(ui) * 4.0, height_body(ui)),

@@ -472,7 +472,7 @@ pub fn prose_code(size: f32) -> FontId {
 }
 
 const MONO_PROSE: [(usize, i16); 2] = [(4, 2196), (8, 120)];
-const TEXT_PROSE: [(usize, i16); 2] = [(4, 2361), (6, -813)];
+const TEXT_PROSE: [(usize, i16); 2] = [(4, 2438), (6, -890)];
 
 static SYSTEM_TEXT: LazyLock<Option<[Vec<u8>; 2]>> = LazyLock::new(|| {
     let data = std::fs::read("/System/Library/Fonts/SFNS.ttf").ok()?;
@@ -527,7 +527,7 @@ pub fn install(ctx: &egui::Context) {
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("phosphor".into());
     let system = SYSTEM_TEXT.as_ref();
     if let Some([regular, tall]) = system {
-        for (name, bytes, weight) in [("sf", regular, 460.0), ("sf-medium", regular, 520.0), ("sf-prose", tall, 460.0)] {
+        for (name, bytes, weight) in [("sf", regular, 460.0), ("sf-medium", regular, 520.0), ("sf-prose", tall, 400.0)] {
             let mut face = FontData::from_static(bytes);
             face.tweak.coords = VariationCoords::new([(b"opsz", 17.0), (b"wght", weight)]);
             face.tweak.hinting = Some(false);

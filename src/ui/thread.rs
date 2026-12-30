@@ -4090,9 +4090,9 @@ fn code_chips(clipped: &egui::epaint::ClippedShape) -> Vec<egui::Shape> {
     let mut chips = Vec::new();
     for row in &text.galley.rows {
         let area = row.glyphs.iter().fold(egui::Rect::NOTHING, |area, glyph| area.union(glyph.logical_rect()));
-        let area = area.translate(text.pos.to_vec2() + row.pos.to_vec2()).expand2(egui::vec2(3.5, -0.5)).intersect(clipped.clip_rect);
+        let area = area.translate(text.pos.to_vec2() + row.pos.to_vec2()).expand2(egui::vec2(3.5, -2.0)).intersect(clipped.clip_rect);
         if area.is_positive() {
-            chips.push(egui::Shape::rect_filled(area, 5.0, p().code_bg));
+            chips.push(egui::Shape::rect_filled(area, 4.0, p().text.gamma_multiply(0.1)));
         }
     }
     chips

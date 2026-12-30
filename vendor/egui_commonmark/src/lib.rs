@@ -355,6 +355,7 @@ impl List {
         // To ensure that newlines are only inserted within the list and not before it
         if self.has_list_begun {
             newline(ui);
+            gap(ui, 4.0);
         } else {
             self.has_list_begun = true;
         }
