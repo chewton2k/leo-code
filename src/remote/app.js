@@ -1413,7 +1413,9 @@ if (typeof ResizeObserver === "function") {
 function tile(name) {
   let hash = 2166136261;
   for (const byte of new TextEncoder().encode(name)) hash = Math.imul(hash ^ byte, 16777619) >>> 0;
-  return el("span", "tile tile" + (hash % 6), (name.match(/[\p{L}\p{N}]/u)?.[0] || "?").toUpperCase());
+  const mark = el("span", "tile tile" + (hash % 6), (name.match(/[\p{L}\p{N}]/u)?.[0] || "?").toUpperCase());
+  mark.setAttribute("aria-hidden", "true");
+  return mark;
 }
 
 function projectMark(project) {
@@ -1624,7 +1626,7 @@ function updateComposerControls(animateLayout) {
   if (!inThread) {
     const separate = folderChoice();
     const label = remote && typeof project?.worktree !== "boolean" ? "Mac default" : separate ? "Separate copy" : "This folder";
-    newProject.replaceChildren(icon("folder"), el("span", "", project?.name || "Project"), icon("chevronDown"));
+    newProject.replaceChildren(!project ? icon("folder") : remote ? tile(project.name) : projectMark(project), el("span", "", project?.name || "Project"), icon("chevronDown"));
     newFolder.replaceChildren(icon(separate ? "branch" : "folder"), el("span", "", label), icon("chevronDown"));
     newProject.disabled = sending.has("send" + key);
     newFolder.disabled = newProject.disabled || (remote && typeof project?.worktree !== "boolean");
@@ -2101,7 +2103,7 @@ function openProjectSheet() {
         newProject.focus({ preventScroll: true });
       });
       row.setAttribute("aria-pressed", String(selected));
-      row.append(icon("folder", "glyph"), el("span", "name", project.name));
+      row.append(isRemoteMac(mac.id) ? tile(project.name) : projectMark(project), el("span", "name", project.name));
       if (selected) row.append(icon("check", "glyph"));
       card.append(row);
     }
@@ -3415,7 +3417,7 @@ function showHome(data) {
         });
         fold.setAttribute("aria-expanded", String(open));
         const failed = roots.filter((t) => t.status === "Failed").length;
-        fold.append(icon(open ? "chevronDown" : "chevron", "row-chevron"), el("span", "name", project.name), el("span", failed ? "project-failed" : "meta", failed ? `${failed} failed` : String(roots.length)));
+        fold.append(icon(open ? "chevronDown" : "chevron", "row-chevron"), projectMark(project), el("span", "name", project.name), el("span", failed ? "project-failed" : "meta", failed ? `${failed} failed` : String(roots.length)));
         head.append(fold);
         if (may("send")) head.append(start);
         listEl.append(head);
