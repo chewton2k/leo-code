@@ -7969,6 +7969,10 @@ main.terminal.is-kb .term-tools {
   min-width: 0;
 }
 
+.thread-line:has(> .project-add) > :first-child .row-chevron {
+  display: none;
+}
+
 .thread-line.settled > :first-child {
   opacity: .65;
 }
