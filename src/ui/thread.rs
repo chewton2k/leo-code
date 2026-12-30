@@ -4891,9 +4891,20 @@ mod tests {
             app.side_chat_content(ui);
         });
         assert!(app.hot.contains_key("allow"));
-        assert!(app.hot.contains_key("side-chat-add"));
+        assert!(!app.hot.contains_key("side-chat-add"));
         assert!(app.hot.contains_key("side-chat-trash"));
         assert!(!app.hot.contains_key("side-chat-close"));
+
+        core.edit(&side, |t| {
+            t.status = Status::Idle;
+            t.items.push(Item::new(Kind::Assistant, "It does not cover escaped quotes."));
+        });
+        app.hot.clear();
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            app.side_chat_content(ui);
+        });
+        assert!(app.hot.contains_key("side-chat-add"));
+        core.edit(&side, |t| t.status = Status::WaitingApproval);
 
         let q = Question { id: "q1".into(), question: "Pick one?".into(), options: vec![("yes".into(), String::new())], multi: false };
         let mut q_item = Item::new(Kind::Approval { request: "req-2".into(), answer: None }, QUESTION);

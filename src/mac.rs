@@ -292,6 +292,10 @@ mod imp {
             }
         }
 
+        pub fn zoom(&self, factor: f64) {
+            let _: () = unsafe { objc2::msg_send![&*self.view, setPageZoom: factor] };
+        }
+
         pub fn hide(&mut self) {
             if !std::mem::take(&mut self.shown) {
                 return;
@@ -472,6 +476,7 @@ mod imp {
             None
         }
         pub fn place(&mut self, _: [f32; 4], _: bool) {}
+        pub fn zoom(&self, _: f64) {}
         pub fn hide(&mut self) {}
         pub fn focused(&self) -> bool {
             false
