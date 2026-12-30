@@ -236,34 +236,6 @@ pub(super) fn goal_row(ui: &mut Ui, text: &str, active: Option<GoalSetup<'_>>) -
     true
 }
 
-#[cfg(test)]
-mod goal_tests {
-    use super::*;
-
-    #[test]
-    fn stored_goal_notices_keep_the_command_and_show_each_round_against_its_goal() {
-        let set = Item::new(Kind::Notice, "Goal set: lower `./bench.sh` to 40. leo measures it after each turn");
-        let mut goal = None;
-        GoalSetup::observe(&mut goal, &set);
-        assert_eq!(goal.unwrap().command, "./bench.sh");
-        let baseline = goal_round("Metric 61 · best 61 · iteration 1/10", goal).unwrap();
-        assert_eq!(baseline.title, "Baseline");
-        let better = goal_round("Metric 61 -> 52 · best 52 · iteration 2/10", goal).unwrap();
-        assert_eq!((better.title.as_str(), better.values.as_str(), better.progress.as_str()), ("Round 1 of 10", "61 → 52", "12 to go"));
-        assert_eq!(better.mark, icon::ARROW_DOWN);
-        assert!(better.tone == Tone::Good);
-        let worse = goal_round("Metric 52 -> 55 · best 52 · iteration 3/10", goal).unwrap();
-        assert_eq!(worse.mark, icon::ARROW_UP);
-        assert!(worse.tone == Tone::Bad);
-        let raise = GoalSetup::parse("raise `echo `./bench.sh`` to 60").unwrap();
-        assert_eq!(raise.command, "echo `./bench.sh`");
-        let reached = goal_round("Metric 52 -> 61 · best 61 · iteration 2/10. Stopped: target reached", Some(raise)).unwrap();
-        assert!(reached.tone == Tone::Good);
-        assert_eq!(reached.progress, "Target reached");
-        assert!(goal_round("Metric failed: no result", goal).is_none());
-    }
-}
-
 pub(super) fn show(
     ui: &mut Ui,
     id: egui::Id,
@@ -536,5 +508,33 @@ impl App {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod goal_tests {
+    use super::*;
+
+    #[test]
+    fn stored_goal_notices_keep_the_command_and_show_each_round_against_its_goal() {
+        let set = Item::new(Kind::Notice, "Goal set: lower `./bench.sh` to 40. leo measures it after each turn");
+        let mut goal = None;
+        GoalSetup::observe(&mut goal, &set);
+        assert_eq!(goal.unwrap().command, "./bench.sh");
+        let baseline = goal_round("Metric 61 · best 61 · iteration 1/10", goal).unwrap();
+        assert_eq!(baseline.title, "Baseline");
+        let better = goal_round("Metric 61 -> 52 · best 52 · iteration 2/10", goal).unwrap();
+        assert_eq!((better.title.as_str(), better.values.as_str(), better.progress.as_str()), ("Round 1 of 10", "61 → 52", "12 to go"));
+        assert_eq!(better.mark, icon::ARROW_DOWN);
+        assert!(better.tone == Tone::Good);
+        let worse = goal_round("Metric 52 -> 55 · best 52 · iteration 3/10", goal).unwrap();
+        assert_eq!(worse.mark, icon::ARROW_UP);
+        assert!(worse.tone == Tone::Bad);
+        let raise = GoalSetup::parse("raise `echo `./bench.sh`` to 60").unwrap();
+        assert_eq!(raise.command, "echo `./bench.sh`");
+        let reached = goal_round("Metric 52 -> 61 · best 61 · iteration 2/10. Stopped: target reached", Some(raise)).unwrap();
+        assert!(reached.tone == Tone::Good);
+        assert_eq!(reached.progress, "Target reached");
+        assert!(goal_round("Metric failed: no result", goal).is_none());
     }
 }

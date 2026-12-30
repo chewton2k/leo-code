@@ -2151,36 +2151,38 @@ impl App {
                     self.core.send_with(&t.id, text, attached.iter().map(PathBuf::from).collect());
                 }
             };
-            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                let other = other.filter(|_| spent);
-                let switches = other.is_some();
-                let more = toggle_button(ui, icon::DOTS_THREE, "More actions", "", false);
-                egui::Popup::menu(&more).show(|ui| {
-                    if switches && request.is_some() && ui.button("Retry").clicked() {
-                        retry();
-                    }
-                    if ui.button("Copy error").clicked() {
-                        ui.ctx().copy_text(notice.text.clone());
-                    }
-                });
-                ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
-                    if let Some((provider, name, model, effort, fallback_model, fallback_effort)) = other
-                        && ui.add(primary_button(&format!("Continue with {name}")).logo(provider).wrap()).clicked()
-                    {
-                        let model = if model.is_empty() { fallback_model } else { model.as_str() };
-                        let effort = if effort.is_empty() { fallback_effort } else { Some(effort.as_str()) };
-                        self.core.switch_provider(&t.id, provider, model, effort);
-                    }
-                    if !switches && request.is_some() && ui.add(primary_button("Retry")).clicked() {
-                        retry();
-                    }
-                    if t.resume_at.is_some() && ui.button("Cancel resume").on_hover_text("Do not send again after the reset").clicked() {
-                        self.core.cancel_resume(&t.id);
-                    }
-                    if ui.add(egui::Button::new("Dismiss").frame_when_inactive(false)).clicked() {
-                        ui.data_mut(|d| d.insert_temp(dismiss, t.turn));
-                        ui.ctx().request_repaint();
-                    }
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    let other = other.filter(|_| spent);
+                    let switches = other.is_some();
+                    let more = toggle_button(ui, icon::DOTS_THREE, "More actions", "", false);
+                    egui::Popup::menu(&more).show(|ui| {
+                        if switches && request.is_some() && ui.button("Retry").clicked() {
+                            retry();
+                        }
+                        if ui.button("Copy error").clicked() {
+                            ui.ctx().copy_text(notice.text.clone());
+                        }
+                    });
+                    ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
+                        if let Some((provider, name, model, effort, fallback_model, fallback_effort)) = other
+                            && ui.add(primary_button(&format!("Continue with {name}")).logo(provider).wrap()).clicked()
+                        {
+                            let model = if model.is_empty() { fallback_model } else { model.as_str() };
+                            let effort = if effort.is_empty() { fallback_effort } else { Some(effort.as_str()) };
+                            self.core.switch_provider(&t.id, provider, model, effort);
+                        }
+                        if !switches && request.is_some() && ui.add(primary_button("Retry")).clicked() {
+                            retry();
+                        }
+                        if t.resume_at.is_some() && ui.button("Cancel resume").on_hover_text("Do not send again after the reset").clicked() {
+                            self.core.cancel_resume(&t.id);
+                        }
+                        if ui.add(egui::Button::new("Dismiss").frame_when_inactive(false)).clicked() {
+                            ui.data_mut(|d| d.insert_temp(dismiss, t.turn));
+                            ui.ctx().request_repaint();
+                        }
+                    });
                 });
             });
         });
@@ -2235,12 +2237,42 @@ pub(super) fn shown_failure<'a>(ui: &Ui, t: &'a Thread) -> Option<&'a Item> {
     if t.status != Status::Failed || ui.data(|d| d.get_temp::<u64>(dismissed_failure(t))) == Some(t.turn) {
         return None;
     }
-    t.items.iter().rev().find(|item| item.kind == Kind::Notice && !super::thread::model_switch_notice(&item.text) && !super::thread::legacy_resume_notice(item))
+    t.items.iter().rev().find(|item| item.kind == Kind::Notice && !super::thread::model_switch_notice(&item.text) && !super::thread::resume_notice(item))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failure_banner_is_only_as_tall_as_its_words_and_buttons() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(dir.0.to_str().unwrap());
+        let id = app.core.new_thread(&project, Provider::Claude, "claude-opus-5-6", None);
+        app.core.edit(&id, |t| {
+            t.items.push(Item::new(Kind::User, "Add the tests."));
+            t.items.push(Item::new(Kind::Notice, "You've hit your usage limit"));
+            (t.status, t.resume_at) = (Status::Failed, Some(crate::core::unix_now() + 3600));
+        });
+        app.core.ensure_loaded(&id);
+        let thread = app.core.lock().thread(&id).unwrap().clone();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for width in [360.0, 900.0] {
+            let mut height = 0.0;
+            for _ in 0..3 {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0));
+                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    app.failure_banner(ui, &thread, 200.0);
+                    height = ui.min_rect().height();
+                });
+            }
+            assert!((30.0..180.0).contains(&height), "{width}: {height}");
+        }
+    }
 
     #[test]
     fn failure_copy_explains_a_cut_off_reply_and_keeps_other_details() {

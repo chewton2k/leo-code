@@ -2406,7 +2406,7 @@ impl App {
                         }
                         if waiting {
                             Frame::new().fill(p().warn.gamma_multiply(0.14)).corner_radius(8).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
-                                ui.label(RichText::new("Needs you").font(medium(12.5)).color(p().warn));
+                                ui.horizontal(|ui| ui.label(RichText::new("Needs you").font(medium(12.5)).color(p().warn)));
                             });
                         }
                         let (fill, ink) = if offline { (p().bad.gamma_multiply(0.13), p().danger) } else { (p().tint, p().muted) };
@@ -2437,7 +2437,7 @@ impl App {
     fn remote_find_bar(&mut self, ui: &mut Ui, tr: &RemoteTranscript) {
         let Some(find) = self.remote_ui.find.as_mut() else { return };
         let shown: Vec<&Item> = tr.items.iter().map(|i| &i.item)
-            .filter(|i| (self.details || i.kind != Kind::Thinking) && !thread::legacy_resume_notice(i)).collect();
+            .filter(|i| (self.details || i.kind != Kind::Thinking) && !thread::resume_notice(i)).collect();
         let (close, jump) = find.bar(ui, &shown, FIND_EDIT);
         if let Some(id) = jump {
             self.remote_ui.jump = Some((id, 0));
@@ -2524,7 +2524,7 @@ impl App {
         ui.spacing_mut().item_spacing.y = 16.0;
         let mac_name = snap.mac.name.clone();
         let shown: Vec<&RemoteItem> = tr.items.iter()
-            .filter(|i| (self.details || i.item.kind != Kind::Thinking) && !thread::legacy_resume_notice(&i.item)).collect();
+            .filter(|i| (self.details || i.item.kind != Kind::Thinking) && !thread::resume_notice(&i.item)).collect();
         let view = ui.clip_rect();
         let margin = view.height() * 0.5;
         let heights_for = (ui.available_width().round() as u32, self.details, self.tools_open, crate::theme::code_size(13.0).to_bits());
@@ -2732,21 +2732,23 @@ impl App {
                                     if offline {
                                         ui.add(egui::Label::new(RichText::new(format!("{mac_name} is offline. Reconnect to approve or deny.")).size(12.5).color(p().faint)).wrap());
                                     } else {
-                                        ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
-                                            let allow = ui.add_enabled(!sending, primary_button(&format!("Allow on {mac_name}   ⌘↵")).wrap());
-                                            self.hot.insert("allow", allow.rect);
-                                            if allow.clicked() {
-                                                action = Some(true);
-                                            }
-                                            let deny = ui.add_enabled(!sending, secondary_button("Deny   esc"));
-                                            if deny.clicked() {
-                                                action = Some(false);
-                                            }
-                                            if !sending && ui.clip_rect().contains_rect(allow.rect.union(deny.rect)) {
-                                                let frame = ui.ctx().cumulative_frame_nr();
-                                                let id = egui::Id::new(("remote-approval", &snap.mac.id, &tr.summary.id, &item.id));
-                                                ui.data_mut(|d| d.insert_temp(id, frame));
-                                            }
+                                        ui.horizontal(|ui| {
+                                            ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+                                                let allow = ui.add_enabled(!sending, primary_button(&format!("Allow on {mac_name}   ⌘↵")).wrap());
+                                                self.hot.insert("allow", allow.rect);
+                                                if allow.clicked() {
+                                                    action = Some(true);
+                                                }
+                                                let deny = ui.add_enabled(!sending, secondary_button("Deny   esc"));
+                                                if deny.clicked() {
+                                                    action = Some(false);
+                                                }
+                                                if !sending && ui.clip_rect().contains_rect(allow.rect.union(deny.rect)) {
+                                                    let frame = ui.ctx().cumulative_frame_nr();
+                                                    let id = egui::Id::new(("remote-approval", &snap.mac.id, &tr.summary.id, &item.id));
+                                                    ui.data_mut(|d| d.insert_temp(id, frame));
+                                                }
+                                            });
                                         });
                                     }
                                 } else {

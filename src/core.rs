@@ -6528,7 +6528,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn usage_limit_schedules_a_resume_without_a_separate_notice() {
+    fn usage_limit_stores_a_resume_for_claude_and_codex() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         let now = unix_now();
@@ -6539,7 +6539,8 @@ pub(crate) mod tests {
             let st = core.lock();
             let t = st.thread(&id).unwrap();
             assert_eq!((t.status, t.resume_at, t.resume_text.as_deref()), (Status::Failed, Some(now + 3600), Some("go")));
-            assert!(!t.items.iter().any(|i| i.kind == Kind::Notice && i.text.starts_with("Resumes at ")));
+            let n = t.items.len();
+            assert_eq!(t.items[n - 2].text, format!("Resumes at {}", reset_label(now + 3600)));
             assert!(t.items.last().unwrap().text.contains("usage limit"));
         }
         // Past or missing reset: nothing to resume at.

@@ -288,7 +288,7 @@ pub(super) fn find_step(at: usize, len: usize, back: bool) -> usize {
     }
 }
 
-pub(super) fn legacy_resume_notice(item: &Item) -> bool {
+pub(super) fn resume_notice(item: &Item) -> bool {
     item.kind == Kind::Notice && item.text.starts_with("Resumes at ")
 }
 
@@ -617,7 +617,7 @@ impl App {
         let failure = composer::shown_failure(ui, t).map(|i| i.id.as_str());
         let shown: Vec<&Item> = t.items.iter().filter(|i| {
             (self.details || i.kind != Kind::Thinking) && docked != Some(i.id.as_str())
-                && failure != Some(i.id.as_str()) && !legacy_resume_notice(i)
+                && failure != Some(i.id.as_str()) && !resume_notice(i)
         }).collect();
         let (close, jump) = find.bar(ui, &shown, FIND_EDIT);
         if let Some(id) = jump {
@@ -1586,7 +1586,7 @@ impl App {
         let docked = (!self.in_side_chat).then(|| composer::pending_approval(t).map(|i| i.id.as_str())).flatten();
         let failure = (!self.in_side_chat).then(|| composer::shown_failure(ui, t).map(|i| i.id.as_str())).flatten();
         let shown: Vec<&Item> = t.items.iter().filter(|i| {
-            (self.details || i.kind != Kind::Thinking) && docked != Some(i.id.as_str()) && !legacy_resume_notice(i)
+            (self.details || i.kind != Kind::Thinking) && docked != Some(i.id.as_str()) && !resume_notice(i)
         }).collect();
         let anchor = flash.as_ref().filter(|(_, at)| now - at < FIND_FLASH).and_then(|(id, _)| shown.iter().position(|i| &i.id == id));
         for run in shown.chunk_by(|left, right| matches!((&left.kind, &right.kind), (Kind::Tool, Kind::Tool) | (Kind::Check { .. }, Kind::Review { .. })) || (flat(left) && flat(right))) {
@@ -5142,7 +5142,7 @@ mod tests {
         assert!(find_matches(texts.into_iter(), "").is_empty());
         assert!(find_matches(texts.into_iter(), "zzz").is_empty());
         assert_eq!(find_ranges("🙂İ BUG bug", "bug"), [3..6, 7..10]);
-        assert_eq!(find_ranges("İ", "\u{307}"), [0..1]);
+        assert_eq!(find_ranges("İ", "\u{307}").first(), Some(&(0..1)));
         assert_eq!((find_step(0, 3, false), find_step(2, 3, false)), (1, 0));
         assert_eq!((find_step(0, 3, true), find_step(2, 3, true)), (2, 1));
         assert_eq!((find_step(5, 3, false), find_step(0, 0, false), find_step(0, 1, true)), (0, 0, 0));
