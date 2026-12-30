@@ -2686,8 +2686,14 @@ summary.check-line {
 }
 
 #composer-hint {
+  align-self: center;
   margin: 0;
-  padding: 0 14px;
+  padding: 5px 12px;
+  background: var(--glass-strong);
+  border: 1px solid var(--glass-line);
+  border-radius: 999px;
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  backdrop-filter: blur(20px) saturate(160%);
   color: var(--faint);
   font-size: 12.5px;
   line-height: 1.35;

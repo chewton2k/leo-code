@@ -258,7 +258,8 @@ fn writes_device(segment: &str) -> bool {
     segment.match_indices("/dev/").any(|(i, _)| {
         let before = segment[..i].trim_end();
         let name: String = segment[i + 5..].chars().take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '&' | '|')).collect();
-        before.ends_with('>') && !matches!(name.as_str(), "null" | "stdout" | "stderr" | "tty") && !name.starts_with("fd/")
+        let name = name.trim_end_matches([')', '"', '\'', '`']);
+        before.ends_with('>') && !matches!(name, "null" | "stdout" | "stderr" | "tty") && !name.starts_with("fd/")
     })
 }
 
@@ -535,7 +536,7 @@ fn segment(segment: &str, project: &str, cwd: &mut Option<&Path>, read_only: boo
         .and_then(|i| (i + 1..args.len()).find(|&j| args[j] != "--"))).flatten();
     let shell_script = script_arg.map(|j| args[j]);
     let mut verdict = cleaned.iter().enumerate()
-        .filter(|(i, word)| !((read_only || script_index == Some(*i) && !word.starts_with('-')) && instruction_path(word)))
+        .filter(|(i, word)| !((read_only || *i + 1 == prefix.len() || script_index == Some(*i) && !word.starts_with('-')) && instruction_path(word)))
         .filter(|(i, _)| script_arg.is_none_or(|j| prefix.len() + j != *i))
         .map(|(_, word)| protected(word)).fold(Verdict::Allow, Verdict::max);
     if writes_device(segment) {
@@ -1545,6 +1546,8 @@ mod tests {
             "bash ~/.claude/skills/x/scripts/y.sh", "sh -- ~/.claude/plugins/x/y.sh", "/bin/zsh ~/.agents/skills/x/y.sh",
             "python3 -I ~/.codex/skills/x/y.py", "node ~/.claude/skills/x/y.js",
             "/bin/zsh -lc 'cat ~/.claude/skills/x/SKILL.md'", "bash -c 'bash ~/.claude/skills/x/y.sh'",
+            "~/.claude/skills/x/scripts/y context --target a.rs | head -60; git status -sb",
+            "echo \"$(codex --version 2>/dev/null)\"",
         ] {
             assert_eq!(judge_command(cmd, "/tmp"), Verdict::Allow, "{cmd}");
         }
@@ -1555,6 +1558,9 @@ mod tests {
             "cat ~/.claude/skills/x > out", "bash ~/.claude/skills/x/y.sh > ~/.claude/skills/x/y.sh",
             "python3 -c pass ~/.claude/skills/x/y.py", "node outside.js ~/.claude/skills/x/y.js",
             "/bin/zsh -lc 'cat ~/.ssh/id_rsa'", "zsh -lc 'cat ~/.claude/skills/x > ~/.claude/skills/y'",
+            "~/.claude/x", "~/.claude/skills/x/y ~/.ssh/id_rsa", "~/.claude/skills/x/y>~/.claude/skills/x/y",
+            "~/.claude/skills/../x", "touch ~/.claude/skills/x/y",
+            "echo \"$(cat a > /dev/disk2)\"", "echo x > /dev/null\"disk2\"",
         ] {
             assert!(matches!(judge_command(cmd, "/tmp"), Verdict::Block(_)), "{cmd}");
         }
