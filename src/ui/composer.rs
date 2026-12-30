@@ -2105,28 +2105,42 @@ impl App {
                 (p, p.short_label(), prefs.model.clone(), prefs.effort.clone(), fallback_model, fallback_effort)
             });
             ui.horizontal(|ui| {
-                if let Some((provider, name, model, effort, fallback_model, fallback_effort)) = other.filter(|_| spent)
+                let other = other.filter(|_| spent);
+                let switches = other.is_some();
+                if let Some((provider, name, model, effort, fallback_model, fallback_effort)) = other
                     && ui.add(primary_button(&format!("Continue with {name}"))).clicked()
                 {
                     let model = if model.is_empty() { fallback_model } else { model.as_str() };
                     let effort = if effort.is_empty() { fallback_effort } else { Some(effort.as_str()) };
                     self.core.switch_provider(&t.id, provider, model, effort);
                 }
-                if let Some((text, attached)) = crate::core::unfinished_request(t)
-                    && ui.button("Retry").clicked()
-                {
-                    self.core.send_with(&t.id, &text, attached.iter().map(PathBuf::from).collect());
+                let request = crate::core::unfinished_request(t);
+                let retry = || {
+                    if let Some((text, attached)) = &request {
+                        self.core.send_with(&t.id, text, attached.iter().map(PathBuf::from).collect());
+                    }
+                };
+                if !switches && request.is_some() && ui.add(primary_button("Retry")).clicked() {
+                    retry();
                 }
                 if t.resume_at.is_some() && ui.button("Cancel resume").on_hover_text("Do not send again after the reset").clicked() {
                     self.core.cancel_resume(&t.id);
                 }
-                if ui.small_button("Copy").clicked() {
-                    ui.ctx().copy_text(notice.text.clone());
-                }
-                if ui.small_button("Dismiss").clicked() {
+                if ui.add(egui::Button::new("Dismiss").frame_when_inactive(false)).clicked() {
                     ui.data_mut(|d| d.insert_temp(dismiss, t.turn));
                     ui.ctx().request_repaint();
                 }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let more = toggle_button(ui, icon::DOTS_THREE, "More actions", "", false);
+                    egui::Popup::menu(&more).show(|ui| {
+                        if switches && request.is_some() && ui.button("Retry").clicked() {
+                            retry();
+                        }
+                        if ui.button("Copy error").clicked() {
+                            ui.ctx().copy_text(notice.text.clone());
+                        }
+                    });
+                });
             });
         });
     }

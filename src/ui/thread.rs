@@ -1003,11 +1003,8 @@ impl App {
                         self.thread_menu(ui, t, compact);
                     }
                     if !compact || t.is_none() {
-                        if t.is_none_or(|t| t.loaded) {
+                        if t.is_none() {
                             self.overview_button(ui);
-                        }
-                        if let Some(t) = t.filter(|t| t.loaded) {
-                            self.lineage_header_button(ui, t);
                         }
                         let counts = match &self.changes {
                             Some(Ok(c)) if c.totals().0 > 0 && ui.available_width() > 400.0 => {
@@ -1118,48 +1115,58 @@ impl App {
         Some(ids.iter().filter_map(|id| st.thread(id)).map(Thread::list_entry).collect())
     }
 
-    fn overview_button(&mut self, ui: &mut Ui) -> bool {
-        let settings = self.core.lock().settings.clone();
-        let docked = self.show_changes && self.editor.tab == super::changes::RightTab::Overview;
-        let on = if self.side.fits { settings.details_card && !self.show_changes } else { docked };
-        if !toggle_button(ui, icon::INFO, "Overview", "", on).clicked() {
-            return false;
+    fn overview_on(&self) -> bool {
+        if self.side.fits {
+            self.core.lock().settings.details_card && !self.show_changes
+        } else {
+            self.show_changes && self.editor.tab == super::changes::RightTab::Overview
         }
-        if !self.side.fits {
-            self.show_changes = !docked;
-            self.editor.tab = super::changes::RightTab::Overview;
-            return true;
-        }
-        self.show_changes = false;
-        self.core.save_settings(crate::state::Settings { details_card: !on, ..settings });
-        true
     }
 
-    fn lineage_header_button(&mut self, ui: &mut Ui, t: &Thread) -> bool {
+    fn toggle_details_card(&mut self) {
+        let on = self.overview_on();
+        if !self.side.fits {
+            self.show_changes = !on;
+            self.editor.tab = super::changes::RightTab::Overview;
+            return;
+        }
+        self.show_changes = false;
+        let settings = self.core.lock().settings.clone();
+        self.core.save_settings(crate::state::Settings { details_card: !on, ..settings });
+    }
+
+    fn overview_button(&mut self, ui: &mut Ui) {
+        if toggle_button(ui, icon::INFO, "Overview", "", self.overview_on()).clicked() {
+            self.toggle_details_card();
+        }
+    }
+
+    fn lineage_row(&mut self, ui: &mut Ui, t: &Thread, anchor: egui::Rect) -> bool {
         let Some(agents) = self.lineage_agents(t) else { return false };
         let id = egui::Id::new(("lineage", &agents[0].id));
-        let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-        let attention = agents.iter().skip(1).any(|a| a.status == Status::WaitingApproval);
+        let needs_you = agents.iter().skip(1).any(|a| a.status == Status::WaitingApproval);
         let count = agents.len() - 1;
-        let label = format!("Agents {count}");
-        let mut btn = helpers_button(ui, &label, count.to_string(), open);
-        if attention && !open {
-            btn = btn.on_hover_text("An agent needs your approval");
-        }
-        let anchor_id = egui::Id::new("lineage-anchor");
-        ui.data_mut(|d| d.insert_temp(anchor_id, btn.rect));
-        if btn.clicked() {
-            open = !open;
-            ui.data_mut(|d| {
-                d.insert_temp(id, open);
-                if open {
-                    d.insert_temp(id.with("opened"), Instant::now());
-                    d.insert_temp(egui::Id::new("lineage-open-id"), id);
+        let clicked = row(ui, &format!("Agents {count}"), false, 0.0, |ui| {
+            let (mark, _) = ui.allocate_exact_size(egui::Vec2::splat(14.0), Sense::hover());
+            sprites::paint(ui, mark.expand(2.0), "chick", sprites::Pose::Still);
+            ui.label(RichText::new("Agents").color(p().text));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(tag(&count.to_string()));
+                if needs_you {
+                    ui.label(RichText::new("Needs you").size(12.0).color(p().agent));
                 }
             });
-            return true;
+        })
+        .clicked();
+        if clicked {
+            ui.data_mut(|d| {
+                d.insert_temp(egui::Id::new("lineage-anchor"), anchor);
+                d.insert_temp(id, true);
+                d.insert_temp(id.with("opened"), Instant::now());
+                d.insert_temp(egui::Id::new("lineage-open-id"), id);
+            });
         }
-        false
+        clicked
     }
 
     fn lineage_popover(&mut self, ui: &mut Ui, t: &Thread) {
@@ -1260,10 +1267,10 @@ impl App {
                     }
                 });
             });
-        // Close when clicking outside the popover and header trigger, or on Escape.
+        // Close when clicking outside the popover, or on Escape.
         let esc = ui.input(|i| i.key_pressed(Key::Escape));
         let outside = ui.input(|i| i.pointer.any_pressed())
-            && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| !resp.response.rect.contains(p) && !anchor.contains(p));
+            && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| !resp.response.rect.contains(p));
         if esc || outside {
             expanded = false;
         }
@@ -1290,19 +1297,34 @@ impl App {
                 };
                 ui.set_width(300.0_f32.min(ui.ctx().content_rect().width() - 40.0));
                 ui.spacing_mut().item_spacing.y = 9.0;
-                if compact_header {
-                    ui.horizontal(|ui| {
-                        if toggle_button(ui, icon::GIT_DIFF, "Changes", "", self.show_changes).clicked() {
-                            self.toggle_changes();
-                            ui.close();
-                        }
-                        if t.loaded
-                            && (self.overview_button(ui) || self.lineage_header_button(ui, t))
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if compact_header
+                        && row(ui, "Changes", self.show_changes, 0.0, |ui| {
+                            ui.label(ico(icon::GIT_DIFF).color(p().muted));
+                            ui.label(RichText::new("Changes").color(p().text));
+                        })
+                        .clicked()
+                    {
+                        self.toggle_changes();
+                        ui.close();
+                    }
+                    if t.loaded {
+                        if row(ui, "Overview", self.overview_on(), 0.0, |ui| {
+                            ui.label(ico(icon::INFO).color(p().muted));
+                            ui.label(RichText::new("Overview").color(p().text));
+                        })
+                        .clicked()
                         {
+                            self.toggle_details_card();
                             ui.close();
                         }
-                    });
-                }
+                        if self.lineage_row(ui, t, response.rect) {
+                            ui.close();
+                        }
+                    }
+                });
+                ui.separator();
                 if let Some(branch) = self.poll_branch(ui.ctx()).map(str::to_owned)
                     && ui.add(egui::Button::new((ico(icon::GIT_BRANCH).color(p().muted), tag(&branch))).truncate().frame(false)).on_hover_text("Open Overview").clicked()
                 {
@@ -2525,15 +2547,6 @@ impl App {
                 ui.label(ico(if waiting { icon::WARNING } else { icon::SHIELD_CHECK }).color(if waiting { p().agent } else { p().muted }));
                 let title = if waiting && !item.text.ends_with('?') { format!("{}?", item.text) } else { item.text.clone() };
                 ui.add(egui::Label::new(RichText::new(title).font(medium(14.0)).color(p().text)).wrap());
-                if waiting {
-                    let secs = t.touched.map_or(0, |at| at.elapsed().as_secs());
-                    let name = if t.name.is_empty() { "Agent".to_string() } else { call_sign(&t.name) };
-                    let label = format!("{name} is waiting · {secs}s");
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add(egui::Label::new(tag(&label)).truncate()).on_hover_text(label);
-                    });
-                    ui.ctx().request_repaint_after(Duration::from_secs(1));
-                }
             });
             let body = |ui: &mut Ui| {
                 if let Some(reason) = reason {
@@ -2558,28 +2571,39 @@ impl App {
             }
             match answer {
                 None => {
-                    ui.horizontal_wrapped(|ui| {
-                        let keys = !self.in_side_chat
-                            && self.draft.is_empty()
-                            && !composer::has_images(self.draft_key())
-                            && !composer::menu_open(ui.ctx())
-                            && !egui::Popup::is_any_open(ui.ctx());
-                        let allow = ui.add(primary_button(if keys && whole { "Allow   ⌘↵" } else { "Allow" }));
-                        self.hot.entry("allow").or_insert(allow.rect);
-                        if allow.clicked() {
-                            self.core.answer(&t.id, &item.id, true);
+                    let keys = !self.in_side_chat
+                        && self.draft.is_empty()
+                        && !composer::has_images(self.draft_key())
+                        && !composer::menu_open(ui.ctx())
+                        && !egui::Popup::is_any_open(ui.ctx());
+                    let remember = (t.can_remember_command() && t.context.pending_commands.contains_key(&item.id)).then(|| self.core.clone());
+                    let narrow = ui.available_width() < 340.0;
+                    let always = |ui: &mut Ui| {
+                        let Some(core) = &remember else { return };
+                        let button = egui::Button::new(RichText::new("Always allow here").size(13.0).color(p().muted)).frame_when_inactive(false);
+                        if ui.add(button).on_hover_text("Allow this exact command in this thread, in the same folder and sandbox, until Leo quits").clicked() {
+                            let (core, thread, id) = (core.clone(), t.id.clone(), item.id.clone());
+                            std::thread::spawn(move || core.allow_here(&thread, &id));
                         }
-                        if ui.button(if keys { "Deny   esc" } else { "Deny" }).clicked() {
-                            self.core.answer(&t.id, &item.id, false);
+                    };
+                    ui.horizontal(|ui| {
+                        if !narrow {
+                            always(ui);
                         }
-                        if t.can_remember_command() && t.context.pending_commands.contains_key(&item.id) {
-                            let button = egui::Button::new(RichText::new("Always allow here").size(13.0).color(p().muted)).frame_when_inactive(false);
-                            if ui.add(button).on_hover_text("Allow this exact command in this thread, in the same folder and sandbox, until Leo quits").clicked() {
-                                let (core, thread, id) = (self.core.clone(), t.id.clone(), item.id.clone());
-                                std::thread::spawn(move || core.allow_here(&thread, &id));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let allow = ui.add(primary_button(if keys && whole { "Allow   ⌘↵" } else { "Allow" }));
+                            self.hot.entry("allow").or_insert(allow.rect);
+                            if allow.clicked() {
+                                self.core.answer(&t.id, &item.id, true);
                             }
-                        }
+                            if ui.button(if keys { "Deny   esc" } else { "Deny" }).clicked() {
+                                self.core.answer(&t.id, &item.id, false);
+                            }
+                        });
                     });
+                    if narrow {
+                        always(ui);
+                    }
                 }
                 Some(a) => {
                     ui.horizontal(|ui| {
@@ -4049,7 +4073,8 @@ mod tests {
         let narrow = frame(380.0, vec![]);
         assert!(locate(&narrow, "Default").x < locate(&narrow, icon::ARROW_UP).x);
         for (width, button, expected) in [
-            (1340.0, "1", "Previous agents"),
+            (1340.0, icon::DOTS_THREE, "Agents"),
+            (1340.0, "Agents", "Previous agents"),
             (1340.0, "Previous agents", "Check rendering"),
             (1340.0, icon::EYE, "Preview task"),
             (1340.0, icon::PENCIL_SIMPLE, "- [x] Preview task"),
@@ -4063,11 +4088,13 @@ mod tests {
             frame(width, vec![]);
             locate(&frame(width, vec![]), expected);
         }
-        frame(640.0, vec![]);
-        let pos = locate(&frame(640.0, vec![]), "1");
-        frame(640.0, vec![egui::Event::PointerMoved(pos)]);
-        for pressed in [true, false] {
-            frame(640.0, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        for button in [icon::DOTS_THREE, "Agents"] {
+            frame(640.0, vec![]);
+            let pos = locate(&frame(640.0, vec![]), button);
+            frame(640.0, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(640.0, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+            }
         }
         frame(640.0, vec![]);
         locate(&frame(640.0, vec![]), "Check rendering");
