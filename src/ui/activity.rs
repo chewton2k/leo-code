@@ -1,4 +1,5 @@
 use super::*;
+use super::thread::split_reason;
 use crate::state::{Helper, HelperStatus};
 
 const ENTRY: f32 = 42.0;
@@ -61,7 +62,7 @@ pub(super) fn empty(ui: &mut Ui, title: &str, body: &str) {
     empty_state(ui, icon::TRAY, title, body, None);
 }
 
-fn entry(ui: &mut Ui, (face, provider, color): (&(String, String), Provider, Color32), title: &str, meta: &str, selected: bool, indent: f32) -> egui::Response {
+fn entry(ui: &mut Ui, (face, provider, color): (&(String, String), Provider, Color32), title: &str, meta: impl Into<egui::WidgetText>, selected: bool, indent: f32) -> egui::Response {
     row_of(ui, ENTRY, title, selected, indent, |ui| {
         ui.style_mut().interaction.selectable_labels = false;
         agent_mark(ui, face, provider, Some(color));
@@ -69,7 +70,7 @@ fn entry(ui: &mut Ui, (face, provider, color): (&(String, String), Provider, Col
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(3.0);
             ui.add(egui::Label::new(RichText::new(title).color(p().text)).truncate());
-            ui.add(egui::Label::new(RichText::new(meta).size(12.0).color(p().muted)).truncate());
+            ui.add(egui::Label::new(meta).truncate());
         });
     })
 }
@@ -120,13 +121,37 @@ impl App {
         let tallest = if lists > 1 { (ui.available_height() * 0.45).max(160.0) } else { f32::INFINITY };
         let list = |salt: egui::Id| egui::ScrollArea::vertical().id_salt(salt).max_height(tallest).auto_shrink([false, true]);
         egui::ScrollArea::vertical().id_salt("agents-panel").auto_shrink([false, true]).show(ui, |ui| {
-            if family.len() > 1 {
-                heading(ui, "Threads");
+            if let Some((lead, rest)) = family.split_first().filter(|(_, rest)| !rest.is_empty()) {
+                let mut workers: Vec<&Thread> = rest.iter().collect();
+                workers.sort_by_key(|t| match t.status {
+                    Status::WaitingApproval => 0,
+                    Status::Running | Status::Stopping => 1,
+                    _ => 2,
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let busy = rest.iter().filter(|t| t.busy()).count();
+                        if busy > 0 {
+                            let stop = ui.add(egui::Button::new(RichText::new("Stop all").size(12.0).color(p().muted)).frame_when_inactive(false));
+                            self.hot.insert("agents-stop-all", stop.rect);
+                            if stop.on_hover_text("Stop every working agent below the lead").clicked() {
+                                for t in rest.iter().filter(|t| t.busy()) {
+                                    self.core.stop(&t.id);
+                                }
+                            }
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let title = RichText::new(format!("Under {}", lead.title)).font(medium(12.0)).color(p().muted);
+                            if ui.add(egui::Button::new(title).frame(false).truncate()).on_hover_text("Open the lead thread").clicked() {
+                                open = Some((lead.project.clone(), lead.id.clone()));
+                            }
+                        });
+                    });
+                });
                 list(egui::Id::new("agent-threads")).show(ui, |ui| {
-                    for t in &family {
-                        let model = model_label(&self.core.lock(), &t.model);
-                        let meta = format!("{model} · {} tokens", compact(total(&t.usage)));
-                        if entry(ui, (&face(t), t.provider, status_color(t)), &t.title, &meta, self.thread.as_ref() == Some(&t.id), 0.0).clicked() {
+                    for t in workers {
+                        if self.worker_row(ui, t) {
                             open = Some((t.project.clone(), t.id.clone()));
                         }
                     }
@@ -138,25 +163,107 @@ impl App {
                 } else {
                     heading(ui, "Sub-agents");
                 }
+                let rows = ordered(&t.helpers);
+                let running = |group: &&[(&Helper, bool)]| group.iter().any(|(h, _)| h.status == HelperStatus::Running);
+                let busy = t.helpers.iter().any(|h| h.status == HelperStatus::Running);
+                let (shown, before): (Vec<_>, Vec<_>) = rows.chunk_by(|_, next| next.1).partition(|group| !busy || running(group));
                 list(egui::Id::new(("helpers", &t.id))).show(ui, |ui| {
-                    for (helper, child) in ordered(&t.helpers) {
-                        let color = match helper.status {
-                            HelperStatus::Running => p().running,
-                            HelperStatus::Done => p().good,
-                            HelperStatus::Failed => p().bad,
-                            HelperStatus::Stopped => p().faint,
-                        };
-                        let model = model_label(&self.core.lock(), &helper.model);
-                        let response = entry(ui, (&Default::default(), t.provider, color), &helper.name, &helper_meta(helper, model), false, if child { 16.0 } else { 0.0 });
-                        if !helper.report.is_empty() {
-                            response.on_hover_text(&helper.report);
-                        }
+                    for (helper, child) in shown.concat() {
+                        self.helper_row(ui, t.provider, helper, child);
+                    }
+                    if !before.is_empty() {
+                        let title = format!("Previous agents · {}", before.concat().len());
+                        egui::CollapsingHeader::new(RichText::new(title).size(12.0).color(p().muted)).id_salt(("previous", &t.id)).show(ui, |ui| {
+                            for (helper, child) in before.concat() {
+                                self.helper_row(ui, t.provider, helper, child);
+                            }
+                        });
                     }
                 });
             }
         });
         if let Some((project, id)) = open {
             self.open_thread(project, id);
+        }
+    }
+
+    fn worker_row(&mut self, ui: &mut Ui, t: &Thread) -> bool {
+        let word = match t.status {
+            Status::Running => "Working",
+            Status::WaitingApproval => "Needs you",
+            Status::Stopping => "Stopping",
+            Status::Idle if t.last_turn_stopped => "Stopped",
+            Status::Idle => "Done",
+            Status::Failed => "Failed",
+            Status::Cancelled => "Cancelled",
+        };
+        let color = match t.status {
+            Status::Idle if t.last_turn_stopped => p().faint,
+            Status::Idle => p().good,
+            _ => status_color(t),
+        };
+        let model = model_label(&self.core.lock(), &t.model);
+        let mut meta = egui::text::LayoutJob::default();
+        let font = egui::FontId::proportional(12.0);
+        meta.append(word, 0.0, egui::TextFormat::simple(font.clone(), color));
+        meta.append(&format!(" · {model} · {} tokens", compact(total(&t.usage))), 0.0, egui::TextFormat::simple(font, p().muted));
+        let clicked = entry(ui, (&face(t), t.provider, color), &t.title, meta, self.thread.as_ref() == Some(&t.id), 0.0).clicked();
+        let indented = |ui: &mut Ui, content: &mut dyn FnMut(&mut Ui)| {
+            ui.horizontal(|ui| {
+                ui.add_space(36.0);
+                ui.vertical(|ui| content(ui));
+            });
+        };
+        match t.status {
+            Status::WaitingApproval => {
+                if let Some((id, text, detail)) = self.pending_approval(ui.ctx(), &t.id) {
+                    indented(ui, &mut |ui| {
+                        ui.add(egui::Label::new(RichText::new(&text).size(12.5).color(p().text)).wrap());
+                        let (reason, detail) = split_reason(&detail);
+                        if let Some(reason) = reason {
+                            ui.add(egui::Label::new(RichText::new(reason).size(12.0).color(p().muted)).wrap());
+                        }
+                        // The person approves what will run, so the full command or paths show here too.
+                        if !detail.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(detail).font(code_mono(12.0)).color(p().text)).wrap());
+                        }
+                        ui.horizontal(|ui| {
+                            let deny = ui.button("Deny");
+                            let allow = ui.add(primary_button("Allow"));
+                            self.hot.entry("agents-allow").or_insert(allow.rect);
+                            if allow.clicked() {
+                                self.core.answer(&t.id, &id, true);
+                            } else if deny.clicked() {
+                                self.core.answer(&t.id, &id, false);
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+            }
+            Status::Running => {
+                let line = self.cached_child_line(ui.ctx(), &t.id, t.rev).to_owned();
+                if !line.is_empty() {
+                    indented(ui, &mut |ui| drop(ui.add(egui::Label::new(RichText::new(&line).size(12.0).color(p().faint)).truncate())));
+                }
+            }
+            _ => {}
+        }
+        clicked
+    }
+
+    fn helper_row(&self, ui: &mut Ui, provider: Provider, helper: &Helper, child: bool) {
+        let color = match helper.status {
+            HelperStatus::Running => p().running,
+            HelperStatus::Done => p().good,
+            HelperStatus::Failed => p().bad,
+            HelperStatus::Stopped => p().faint,
+        };
+        let model = model_label(&self.core.lock(), &helper.model);
+        let meta = RichText::new(helper_meta(helper, model)).size(12.0).color(p().muted);
+        let response = entry(ui, (&Default::default(), provider, color), &helper.name, meta, false, if child { 16.0 } else { 0.0 });
+        if !helper.report.is_empty() {
+            response.on_hover_text(&helper.report);
         }
     }
 
@@ -389,6 +496,33 @@ fn note(ui: &mut Ui, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_waiting_worker_is_answered_from_the_agents_panel_with_its_command_in_view() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let core = crate::core::Core::new(store, || {});
+        let project = core.open_project(&dir.0.to_string_lossy());
+        let lead = core.new_thread(&project, Provider::Claude, "default", None);
+        let worker = core.new_thread(&project, Provider::Claude, "default", None);
+        core.edit(&worker, |t| {
+            t.parent = Some(lead.clone());
+            t.status = Status::WaitingApproval;
+            let mut ask = Item::new(Kind::Approval { request: "r1".into(), answer: None }, "Run a command");
+            ask.detail = "cargo fuzz run headers".into();
+            t.items.push(ask);
+        });
+        let mut app = App::new(core, lock, Default::default());
+        app.open_thread(project, lead);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(344.0, 600.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| app.agents_content(ui));
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "cargo fuzz run headers")));
+        assert!(app.hot.contains_key("agents-allow") && app.hot.contains_key("agents-stop-all"));
+    }
 
     #[test]
     fn finds_each_pull_request_once_newest_first() {
