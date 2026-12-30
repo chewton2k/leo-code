@@ -5,6 +5,15 @@ use egui::Modifiers as M;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+fn clone_progress(line: &str) -> Option<(u8, &str)> {
+    let rest = line.strip_prefix("Receiving objects:")?.trim();
+    let (percent, rest) = rest.split_once('%')?;
+    let percent: u8 = percent.trim().parse().ok()?;
+    if percent > 100 { return None; }
+    let (_, details) = rest.split_once("), ")?;
+    Some((percent, details.trim_end_matches('.')))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Then {
     Add,
@@ -387,10 +396,22 @@ impl App {
                 None => {
                     let line = cloning.progress.line();
                     let line = if line.is_empty() { "Starting…".to_string() } else { line };
-                    ui.horizontal(|ui| {
-                        info(ui, "Cloning continues if you close this window.");
-                        ui.add(egui::Label::new(RichText::new(line).font(mono(12.0)).color(p().muted)).truncate());
-                    });
+                    let closing = "Cloning continues if you close this window.";
+                    if let Some((percent, details)) = clone_progress(&line) {
+                        ui.horizontal(|ui| {
+                            info(ui, closing);
+                            ui.label(RichText::new(format!("Downloading · {percent}%")).size(12.0).color(p().muted));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add(egui::Label::new(RichText::new(details.replace(" | ", " · ")).size(12.0).color(p().muted)).truncate());
+                            });
+                        });
+                        ui.add(egui::ProgressBar::new(f32::from(percent) / 100.0).fill(p().running).desired_width(ui.available_width()).desired_height(6.0));
+                    } else {
+                        ui.horizontal(|ui| {
+                            info(ui, closing);
+                            ui.add(egui::Label::new(RichText::new(line).font(mono(12.0)).color(p().muted)).truncate());
+                        });
+                    }
                     ui.ctx().request_repaint_after(Duration::from_millis(250));
                 }
             }
@@ -1026,6 +1047,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_clone_download_progress() {
+        assert_eq!(clone_progress("Receiving objects:  45% (45/100), 3.2 MiB | 1.1 MiB/s"), Some((45, "3.2 MiB | 1.1 MiB/s")));
+        assert_eq!(clone_progress("Receiving objects: 101% (1/1), 3 MiB"), None);
+        assert_eq!(clone_progress("Resolving deltas: 45% (1/2)"), None);
+    }
 
     #[test]
     fn folder_paths_split_expand_and_go_up() {

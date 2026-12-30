@@ -1602,14 +1602,19 @@ impl App {
                         ui.set_max_width(width);
                         // The agents speak in the serif, as Felix does in leo notes.
                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, voice(15.5));
-                        for (n, part) in super::media::parts(&item.text, !item.done).into_iter().enumerate() {
+                        let parts = super::media::parts(&item.text, !item.done);
+                        let cwd = crate::state::thread_dir(&self.core.lock(), t);
+                        let gallery: Vec<_> = parts.iter().filter_map(|part| match part {
+                            super::media::Part::File { name, target } => Some(((*name).to_owned(), super::media::resolve(target, &cwd))),
+                            _ => None,
+                        }).collect();
+                        for (n, part) in parts.into_iter().enumerate() {
                             match part {
                                 super::media::Part::Text(text) => {
                                     ui.scope(|ui| markdown(ui, &mut self.md, &format!("{}:{n}", item.id), text, ink, hovered));
                                 }
                                 super::media::Part::File { name, target } => {
-                                    let cwd = crate::state::thread_dir(&self.core.lock(), t);
-                                    self.file_card(ui, &item.id, name, &super::media::resolve(target, &cwd), t.busy());
+                                    self.file_card(ui, &item.id, name, &super::media::resolve(target, &cwd), t.busy(), &gallery);
                                 }
                             }
                         }
