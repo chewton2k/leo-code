@@ -11,7 +11,7 @@ const CURRENT_BRANCH: &str = "Current branch";
 const NO_REPO: &str = "A new worktree needs a Git repository with at least one commit.";
 const WIDE: f32 = 680.0;
 const FORM_WIDTH: f32 = 580.0;
-const THREE_ACROSS: f32 = 620.0;
+const TEMPLATE_MIN_WIDTH: f32 = 172.0;
 const SIDE_BY_SIDE: f32 = 440.0;
 const MOST_HOURS: u32 = 720;
 const DAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -332,38 +332,30 @@ fn segments(ui: &mut Ui, role: egui::WidgetType, cells: &[(&str, &str, bool)]) -
     clicked
 }
 
-fn outline(margin: impl Into<Margin>) -> Frame {
-    Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).corner_radius(12).inner_margin(margin)
-}
-
-fn card_row(ui: &mut Ui, id: &str, mut content: impl FnMut(&mut Ui, usize)) {
-    let across = if ui.available_width() < THREE_ACROSS { 1 } else { 3 };
-    let width = (ui.available_width() - CARD_GAP * (across - 1) as f32) / across as f32;
-    let key = ui.make_persistent_id((id, across));
+fn template_row(ui: &mut Ui, mut content: impl FnMut(&mut Ui, usize)) {
+    let gaps = CARD_GAP * (TEMPLATES.len() - 1) as f32;
+    let width = ((ui.available_width() - gaps) / TEMPLATES.len() as f32).max(TEMPLATE_MIN_WIDTH);
+    let key = ui.make_persistent_id("template-height");
     let known: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
     let mut tallest = 0.0f32;
-    let mut cell = |ui: &mut Ui, at: usize| {
-        outline(Margin::same(14)).show(ui, |ui| {
-            ui.set_width(width - 30.0);
-            ui.spacing_mut().item_spacing.y = 6.0;
-            if across > 1 {
-                ui.set_min_height(known);
-            }
-            tallest = tallest.max(ui.scope(|ui| content(ui, at)).response.rect.height());
-        });
-    };
-    if across == 1 {
-        for at in 0..3 {
-            cell(ui, at);
-        }
-        return;
-    }
-    ui.horizontal_top(|ui| {
+    let mut row = |ui: &mut Ui| ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = CARD_GAP;
-        for at in 0..3 {
-            ui.vertical(|ui| cell(ui, at));
+        for at in 0..TEMPLATES.len() {
+            ui.vertical(|ui| {
+                Frame::new().stroke(Stroke::new(1.0, p().line)).corner_radius(12).inner_margin(Margin::same(14)).show(ui, |ui| {
+                    ui.set_width(width - 30.0);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.set_min_height(known);
+                    tallest = tallest.max(ui.scope(|ui| content(ui, at)).response.rect.height());
+                });
+            });
         }
     });
+    if width * TEMPLATES.len() as f32 + gaps > ui.available_width() + 0.5 {
+        egui::ScrollArea::horizontal().id_salt("schedule-templates").show(ui, row);
+    } else {
+        row(ui);
+    }
     if (tallest - known).abs() > 0.5 {
         ui.data_mut(|d| d.insert_temp(key, tallest));
         ui.ctx().request_discard("schedule card height");
@@ -501,22 +493,22 @@ impl App {
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(RichText::new("Your tasks").font(medium(14.0)).color(p().text));
+            settings_label(ui, "Your tasks");
             info(ui, "Tasks start at their scheduled time while Leo Code is open. Missed runs start once on next launch.");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let new = ui.add_enabled_ui(any_project, |ui| action(ui, icon::PLUS, "New task")).inner;
-                self.hot.insert("new-schedule", new.rect);
-                if new.on_disabled_hover_text("Open a project first").clicked() {
-                    self.new_schedule(None);
-                }
-            });
+            if !cards.is_empty() || !any_project {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let new = ui.add_enabled(any_project, primary_button("New task"));
+                    self.hot.insert("new-schedule", new.rect);
+                    if new.on_disabled_hover_text("Open a project first").clicked() {
+                        self.new_schedule(None);
+                    }
+                });
+            }
         });
         if cards.is_empty() {
             self.schedules_empty(ui, any_project);
         } else {
-            outline(Margin::ZERO).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 0.0;
+            settings_rows(ui, |ui| {
                 for (at, found) in cards.iter().enumerate() {
                     if at > 0 {
                         ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p().line));
@@ -526,8 +518,8 @@ impl App {
             });
         }
         ui.add_space(20.0);
-        ui.label(RichText::new("Start from an example").font(medium(14.0)).color(p().text));
-        ui.add_enabled_ui(any_project, |ui| card_row(ui, "templates", |ui, at| self.template_card(ui, at)));
+        settings_label(ui, "Start from an example");
+        ui.add_enabled_ui(any_project, |ui| template_row(ui, |ui, at| self.template_card(ui, at)));
         ui.add_space(24.0);
     }
 
@@ -557,18 +549,24 @@ impl App {
     }
 
     fn schedules_empty(&mut self, ui: &mut Ui, any_project: bool) {
-        let action_btn = if any_project {
-            Some((icon::PLUS, "New task"))
-        } else {
-            Some((icon::FOLDER_SIMPLE, "Open a project first"))
-        };
-        if empty_state(ui, icon::CLOCK, "No scheduled tasks", "Run a prompt on a schedule while Leo Code is open.", action_btn) {
+        ui.add_space(42.0);
+        ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(ico(icon::CLOCK).size(26.0).color(p().muted));
+            ui.label(RichText::new("No scheduled tasks").font(medium(16.0)).color(p().text));
+            quiet(ui, "Run a prompt on a schedule while Leo Code is open.", p().faint);
+            ui.add_space(6.0);
             if any_project {
-                self.new_schedule(None);
-            } else {
+                let new = ui.add(primary_button("New task"));
+                self.hot.insert("new-schedule", new.rect);
+                if new.clicked() {
+                    self.new_schedule(None);
+                }
+            } else if ui.add(primary_button("Open a project first")).clicked() {
                 self.open_project();
             }
-        }
+        });
+        ui.add_space(42.0);
     }
 
     fn template_card(&mut self, ui: &mut Ui, at: usize) {
@@ -576,9 +574,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(ico(found.glyph).color(p().muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                Frame::new().fill(p().tint).corner_radius(6).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
-                    ui.label(RichText::new(cadence_label(found.cadence)).font(medium(12.0)).color(p().text));
-                });
+                ui.label(RichText::new(cadence_label(found.cadence)).font(medium(12.0)).color(p().muted));
             });
         });
         ui.label(RichText::new(found.name).font(medium(14.0)).color(p().text));
@@ -1066,6 +1062,24 @@ fn confirm(ctx: &egui::Context, id: &str, title: &str, body: &str, verb: &str, i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn example_cards_stay_in_one_row_at_narrow_and_wide_widths() {
+        for width in [380.0, 760.0] {
+            let ctx = egui::Context::default();
+            let mut positions = [egui::Pos2::ZERO; TEMPLATES.len()];
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 400.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                template_row(ui, |ui, at| {
+                    positions[at] = ui.label(TEMPLATES[at].name).rect.min;
+                });
+            });
+            assert!(positions.windows(2).all(|pair| pair[0].x < pair[1].x && (pair[0].y - pair[1].y).abs() < 1.0), "{positions:?}");
+        }
+    }
 
     #[test]
     fn times_are_read_on_either_clock() {

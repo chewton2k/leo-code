@@ -168,7 +168,6 @@ impl App {
             remote.refresh_mac_statuses(&core);
         }
 
-        ui.add_space(16.0);
         section(ui, "This Mac", |ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), Sense::hover());
             identity(ui, rect, icon::LAPTOP, &crate::machine::name(), &status, Some(dot), rect.right());
@@ -203,7 +202,7 @@ impl App {
         ui.add_space(24.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(RichText::new("Other Macs").font(medium(14.0)).color(p().text));
+            settings_label(ui, "Other Macs");
             info(ui, "Links are one way. Each Mac decides what this Mac may do there.");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let button = ui.add_enabled(ready, action_button(icon::PLUS, "Add a Mac", p().text)).on_disabled_hover_text("Let other devices connect first");
@@ -218,9 +217,12 @@ impl App {
         });
         ui.add_space(8.0);
         if macs.is_empty() {
-                empty_state(ui, icon::LAPTOP, "No Macs linked yet", "Link another Mac on your tailnet to view and drive its threads.", None);
+            ui.horizontal(|ui| {
+                ui.label(ico(icon::LAPTOP).color(p().muted));
+                quiet(ui, "No Macs linked yet. Link another Mac on your tailnet to view and drive its threads.", p().muted);
+            });
         } else {
-            settings_card(ui, |ui| {
+            settings_rows(ui, |ui| {
                 let now = crate::core::unix_now();
                 for (i, (mac, state)) in macs.iter().enumerate() {
                     if i > 0 {
@@ -298,7 +300,7 @@ impl App {
         ui.add_space(24.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(RichText::new("Paired devices").font(medium(14.0)).color(p().text));
+            settings_label(ui, "Paired devices");
             info(ui, "Each device has its own key, so you can remove one without affecting the others.");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let button = ui.add_enabled(ready, action_button(icon::PLUS, "Pair a device", p().text)).on_disabled_hover_text("Let other devices connect first");
@@ -310,9 +312,12 @@ impl App {
         });
         ui.add_space(8.0);
         if devices.is_empty() {
-                empty_state(ui, icon::DEVICE_MOBILE, "No devices paired yet", "Pair a phone or another Mac to stay connected.", None);
+            ui.horizontal(|ui| {
+                ui.label(ico(icon::DEVICE_MOBILE).color(p().muted));
+                quiet(ui, "No devices paired yet. Pair a phone or another Mac to stay connected.", p().muted);
+            });
         } else {
-            settings_card(ui, |ui| {
+            settings_rows(ui, |ui| {
                 let now = crate::core::unix_now();
                 for (i, device) in devices.iter().enumerate() {
                     if i > 0 {
