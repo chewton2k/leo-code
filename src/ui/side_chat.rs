@@ -229,17 +229,6 @@ impl App {
                     self.hot.insert("side-chat-trash", trash_btn.rect);
                     trash = trash_btn.clicked();
 
-                    let add_btn = ui
-                        .add_enabled(
-                            last_answer.is_some(),
-                            egui::Button::new(RichText::new("Add to thread").font(medium(12.0)).color(if last_answer.is_some() { p().text } else { p().faint }))
-                                .min_size(egui::vec2(0.0, 26.0)),
-                        )
-                        .on_hover_text("Cite the last answer in the main composer")
-                        .on_disabled_hover_text("No answer yet");
-                    add_btn.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, last_answer.is_some(), "Add to thread"));
-                    self.hot.insert("side-chat-add", add_btn.rect);
-                    add_to_chat = add_btn.clicked();
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         let title = format!("About: {source_title}");
                         ui.add(egui::Label::new(RichText::new(&title).size(12.0).color(p().faint)).truncate())
@@ -262,10 +251,6 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        if add_to_chat && let Some(answer) = last_answer {
-            self.quote(&ctx, &answer);
-        }
-
         if project.is_empty() || worktree_pending {
             Frame::new().inner_margin(Margin::symmetric(20, 24)).show(ui, |ui| {
                 let msg = if project.is_empty() {
@@ -304,6 +289,17 @@ impl App {
                         self.in_side_chat = false;
                         self.prompt_step = saved_step;
                         std::mem::swap(&mut self.md, &mut self.side_md);
+                        if let Some(answer) = last_answer.as_deref().filter(|_| !t.busy()) {
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                let add = ui.button((ico(icon::ARROW_BEND_UP_LEFT), "Add to thread")).on_hover_text("Cite the last answer in the main composer");
+                                self.hot.insert("side-chat-add", add.rect);
+                                add_to_chat = add.clicked();
+                                if ui.button((ico(icon::COPY), "Copy")).clicked() {
+                                    ui.ctx().copy_text(answer.to_owned());
+                                }
+                            });
+                        }
                     }
                     _ => {
                         ui.add_space(20.0);
@@ -320,6 +316,10 @@ impl App {
                 ui.add_space(8.0);
             });
         });
+
+        if add_to_chat && let Some(answer) = last_answer {
+            self.quote(&ctx, &answer);
+        }
 
         if let Some(t) = side_thread {
             if let Some((shift, shifted)) = ui.data_mut(|d| d.remove_temp::<(f32, bool)>(egui::Id::new(("transcript-scroll-shift", &t.id)))) {

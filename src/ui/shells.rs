@@ -273,7 +273,8 @@ impl App {
         }
         let (groups, group, active) = self.shells.folders.get(&path).map(|f| (f.groups.clone(), f.group, f.active)).unwrap_or_default();
         let (mut show, mut divide, mut add, mut trash) = (None, None, false, false);
-        Frame::new().inner_margin(Margin::symmetric(12, 2)).show(ui, |ui| {
+        let shell = std::env::var("SHELL").ok().and_then(|path| path.rsplit('/').next().map(str::to_string)).unwrap_or_else(|| "shell".into());
+        Frame::new().inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let mut tool = |ui: &mut Ui, glyph: &str, label: &str, hot: &'static str| {
@@ -292,21 +293,24 @@ impl App {
                         }
                     }
                     add = tool(ui, icon::PLUS, "New terminal", "term-new");
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        egui::ScrollArea::horizontal().id_salt("term-tabs").show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for at in 0..groups.len() {
+                                    let name = if at == 0 { shell.clone() } else { format!("{shell} {}", at + 1) };
+                                    let tab = ui.selectable_label(at == group, name);
+                                    if at == 0 {
+                                        self.hot.insert("term-first", tab.rect);
+                                    }
+                                    if tab.clicked() {
+                                        show = Some(at);
+                                    }
+                                }
+                            });
+                        });
+                    });
                 });
             });
-            if groups.len() > 1 {
-                ui.horizontal_wrapped(|ui| {
-                    for at in 0..groups.len() {
-                        let chip = ui.selectable_label(at == group, format!("Shell {}", at + 1));
-                        if at == 0 {
-                            self.hot.insert("term-first", chip.rect);
-                        }
-                        if chip.clicked() {
-                            show = Some(at);
-                        }
-                    }
-                });
-            }
         });
         let rect = ui.available_rect_before_wrap();
         ui.painter().rect_filled(rect, 0, p().terminal_bg);

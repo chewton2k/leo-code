@@ -64,6 +64,8 @@ pub(super) struct Preview {
     ready: bool,
     point: Pointing,
     pick_button: Option<egui::Rect>,
+    width: Option<f32>,
+    page_zoom: f32,
 }
 
 #[derive(Default)]
@@ -242,6 +244,7 @@ impl Preview {
         };
         let zoom = ctx.zoom_factor();
         let loading = !self.ready && view.loading() && self.loading_since.get_or_insert_with(Instant::now).elapsed() < LOAD_HIDDEN_FOR;
+        view.zoom(f64::from(self.page_zoom));
         view.place([spot.min.x, spot.min.y, spot.width(), spot.height()].map(|side| side * zoom), !loading);
         if view.failed() {
             self.drop_view();
@@ -275,29 +278,51 @@ impl Preview {
         let mut go = false;
         let mut reload = false;
         let mut outside = false;
+        self.pick_button = None;
         Frame::new().inner_margin(Margin { left: 16, right: 20, top: 0, bottom: 8 }).show(ui, |ui| {
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
-                let button = |ui: &mut Ui, glyph, name: &str| {
-                    let response = ui.add_enabled(self.target.is_some(), egui::Button::new(ico(glyph).color(p().muted)).frame(false));
-                    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
-                    response.clicked()
-                };
-                outside = button(ui, icon::ARROW_SQUARE_OUT, "Open in browser");
-                reload = button(ui, icon::ARROW_CLOCKWISE, "Reload preview");
-                let on = self.point.on;
-                let about = "Point at something to comment on it";
-                let glyph = ico(icon::CURSOR_CLICK).color(if on { p().text } else { p().muted });
-                let pick = ui.add_enabled(self.view.is_some() && self.ready, egui::Button::new(glyph).selected(on).frame(on)).on_hover_text(about);
-                pick.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, pick.enabled(), on, about));
-                self.pick_button = Some(pick.rect);
-                if pick.clicked() {
-                    self.point.on = !on;
+            let button = |ui: &mut Ui, ready: bool, glyph, name: &str| {
+                let response = ui.add_enabled(ready, egui::Button::new(ico(glyph).color(p().muted)).frame(false)).on_hover_text(name);
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+                response.clicked()
+            };
+            let ready = self.target.is_some();
+            ui.horizontal(|ui| {
+                ui.set_min_height(32.0);
+                reload = button(ui, ready, icon::ARROW_CLOCKWISE, "Reload preview");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    outside = button(ui, ready, icon::ARROW_SQUARE_OUT, "Open in browser");
+                    let field = text_field(egui::TextEdit::singleline(&mut self.address))
+                        .hint_text("localhost:3000 or an .html file")
+                        .desired_width(ui.available_width());
+                    let response = ui.add(field);
+                    go = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                });
+            });
+            if !ready {
+                return;
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (width, glyph, name) in [(Some(390.0), icon::DEVICE_MOBILE, "Phone width"), (Some(768.0), icon::DEVICE_TABLET, "Tablet width"), (None, icon::DESKTOP, "Full width")] {
+                    let on = self.width == width;
+                    let response = ui.add(egui::Button::new(ico(glyph).color(if on { p().text } else { p().muted })).selected(on).frame_when_inactive(on)).on_hover_text(name);
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name));
+                    if response.clicked() {
+                        self.width = width;
+                    }
                 }
-                let field = text_field(egui::TextEdit::singleline(&mut self.address))
-                    .hint_text("localhost:3000 or an .html file")
-                    .desired_width(ui.available_width());
-                let response = ui.add(field);
-                go = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let on = self.point.on;
+                    let about = "Point at something to comment on it";
+                    let ink = if on { p().text } else { p().muted };
+                    let pick = ui.add_enabled(self.view.is_some() && self.ready, egui::Button::new((ico(icon::CURSOR_CLICK).color(ink), RichText::new("Point at something").size(12.0).color(ink))).selected(on)).on_hover_text(about);
+                    pick.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, pick.enabled(), on, about));
+                    self.pick_button = Some(pick.rect);
+                    if pick.clicked() {
+                        self.point.on = !on;
+                    }
+                });
             });
         });
         if go {
@@ -344,6 +369,12 @@ impl Preview {
                 let mut spot = ui.available_rect_before_wrap();
                 spot.min.x += 8.0;
                 ui.allocate_rect(spot, Sense::hover());
+                self.page_zoom = 1.0;
+                if let Some(wide) = self.width {
+                    let shown = spot.width().min(wide);
+                    self.page_zoom = shown / wide;
+                    spot = spot.shrink2(egui::vec2((spot.width() - shown) / 2.0, 0.0));
+                }
                 self.spot = spot.is_positive().then_some(spot);
             }
         }
@@ -566,6 +597,18 @@ mod tests {
     fn invisible_characters_never_reach_the_prompt() {
         let hidden = "\u{e0041}\u{e007f}\u{ad}\u{2060}\u{feff}\u{fe0f}\u{e0100}\u{3164}\u{180e}\u{61c}\u{34f}";
         assert_eq!(plain(&format!("Sa{hidden}ve"), 80), "Save");
+    }
+
+    #[test]
+    fn a_chosen_width_narrows_the_page_and_zooms_it_to_fit() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(344.0, 600.0))), ..Default::default() };
+        let mut preview = Preview { target: Some(Target::Url("http://localhost:3000".into())), width: Some(768.0), ..Default::default() };
+        let _ = ctx.run_ui(input, |ui| preview.content(ui, None));
+        let spot = preview.spot.unwrap();
+        assert!(spot.width() < 344.0 && (preview.page_zoom - spot.width() / 768.0).abs() < 0.001);
+        assert!(preview.pick_button.is_some());
     }
 
     #[test]
