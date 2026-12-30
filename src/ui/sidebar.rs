@@ -983,7 +983,7 @@ impl App {
                 } else {
                     dot(ui, p().agent).on_hover_text("Unread");
                 }
-            } else if !card && let Some((word, color)) = word {
+            } else if !asks && !card && let Some((word, color)) = word {
                 if show_status && wide {
                     ui.label(RichText::new(word).size(12.0).color(color));
                 } else {
@@ -1076,7 +1076,8 @@ impl App {
                 if t.pinned && ui.available_width() > 54.0 {
                     ui.label(ico(icon::PUSH_PIN).size(12.0).color(p().faint)).on_hover_text("Pinned");
                 }
-                for (count, glyph, color, what) in [(waiting, icon::WARNING, p().agent, "need you"), (working, icon::CIRCLE_NOTCH, p().muted, "working")] {
+                let badge_waiting = if asks && !wide { 0 } else { waiting };
+                for (count, glyph, color, what) in [(badge_waiting, icon::WARNING, p().agent, "need you"), (working, icon::CIRCLE_NOTCH, p().muted, "working")] {
                     if count > 0 && ui.available_width() > 68.0 {
                         ui.label(RichText::new(count.to_string()).size(12.0).color(color)).on_hover_text(format!("Agents {what}: {count}"));
                         ui.label(ico(glyph).size(12.0).color(color));
@@ -1115,7 +1116,14 @@ impl App {
                                 } else {
                                     "Unread"
                                 };
-                                let detail = if age.is_empty() { reason.into() } else { format!("{reason} · {age}") };
+                                let mut detail = if !wide && waiting > 0 && t.status != Status::WaitingApproval {
+                                    format!("{waiting} waiting")
+                                } else {
+                                    reason.to_string()
+                                };
+                                if !age.is_empty() {
+                                    detail.push_str(&format!(" · {age}"));
+                                }
                                 ui.add(egui::Label::new(RichText::new(detail).size(11.0).color(p().faint)).truncate()).on_hover_text(reason);
                             });
                         } else {
