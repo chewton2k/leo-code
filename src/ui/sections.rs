@@ -69,6 +69,8 @@ impl App {
         let grab_id = egui::Id::new("panel-section-grab");
         let pointer = ui.input(|i| i.pointer.interact_pos());
         let mut floating = None;
+        let sheet = ui.painter().add(egui::Shape::Noop);
+        let mut covered = egui::Rect::NOTHING;
         // Sections glide within one thread; opening another puts them straight in their places.
         let thread = self.focused.as_ref().map(|(_, t)| t.id.clone());
         for section in order.clone() {
@@ -79,24 +81,23 @@ impl App {
             let id = egui::Id::new(("panel-section", section.key()));
             let lifted = ui.ctx().is_being_dragged(id);
             let mut grip = egui::Rect::NOTHING;
-            let edge = if lifted { p().link } else { p().line };
             let slot = ui.cursor().top() - origin;
             let held = pointer.filter(|_| lifted).map(|at| at.y - origin - ui.data(|d| d.get_temp::<f32>(grab_id)).unwrap_or_default());
             let glide = if held.is_some() { 0.0 } else { ui.style().animation_time };
             let shown = ui.ctx().animate_value_with_time(id.with(("top", &thread)), held.unwrap_or(slot), glide);
             let layer = if lifted { egui::LayerId::new(egui::Order::Tooltip, id.with("layer")) } else { ui.layer_id() };
             let offset = egui::emath::TSTransform::from_translation(egui::vec2(0.0, shown - slot));
-            let card = Frame::new()
-                .fill(p().raised)
-                .stroke(Stroke::new(1.0, edge))
-                .shadow(if lifted { pop() } else { lift() })
-                .corner_radius(14)
-                .inner_margin(Margin::symmetric(6, 4));
+            let first = !covered.is_positive();
+            let card = Frame::new().stroke(Stroke::new(1.0, Color32::TRANSPARENT)).corner_radius(14).inner_margin(Margin::symmetric(6, 4));
+            let card = if lifted { card.fill(p().raised).stroke(Stroke::new(1.0, p().link)).shadow(pop()) } else { card };
             let mut body = |ui: &mut Ui| card.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 1.0;
                     let (header, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
                     ui.painter().text(header.left_center() + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, section.title(), medium(12.0), p().faint);
+                    if !first && !lifted {
+                        ui.painter().hline(header.x_range().shrink(8.0), header.top() - 8.0, Stroke::new(1.0, p().line));
+                    }
                     grip = egui::Rect::from_center_size(header.right_center() - egui::vec2(16.0, 0.0), egui::vec2(24.0, 18.0));
                     ui.add_space(6.0);
                     match section {
@@ -142,6 +143,14 @@ impl App {
                 }
             }
             centres.push((section, rect.center().y));
+            covered = covered.union(rect);
+        }
+        if covered.is_positive() {
+            ui.painter().set(sheet, egui::Shape::Vec(vec![
+                lift().as_shape(covered, 14).into(),
+                egui::Shape::rect_filled(covered, 14, p().raised),
+                egui::Shape::rect_stroke(covered, 14, Stroke::new(1.0, p().line), egui::StrokeKind::Inside),
+            ]));
         }
         if let Some(section) = dragged {
             let place = floating.and_then(|card| drop_place(&order, &centres, section, card));

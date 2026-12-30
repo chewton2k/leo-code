@@ -49,6 +49,10 @@ fn load(root: &Path, path: &Path) -> Option<egui::ColorImage> {
     if real.extension().is_some_and(|extension| extension == "svg") {
         return vector(&bytes);
     }
+    raster(bytes)
+}
+
+fn raster(bytes: Vec<u8>) -> Option<egui::ColorImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(4096);
@@ -57,6 +61,56 @@ fn load(root: &Path, path: &Path) -> Option<egui::ColorImage> {
     reader.limits(limits);
     let small = reader.decode().ok()?.thumbnail(64, 64).to_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw()))
+}
+
+type Faces = Arc<Mutex<HashMap<String, Option<egui::TextureHandle>>>>;
+
+/// GitHub's picture for a login; `app/name` and `name[bot]` are how it names bots.
+pub(super) fn login_face(login: &str) -> Option<String> {
+    let name = login.strip_prefix("app/").unwrap_or(login);
+    let name = name.strip_suffix("[bot]").unwrap_or(name);
+    let plain = (1..=39).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    (plain && name != "ghost").then(|| format!("https://github.com/{name}.png?size=64"))
+}
+
+fn fetch(url: &str) -> Option<egui::ColorImage> {
+    if cfg!(test) {
+        return None;
+    }
+    let mut command = std::process::Command::new("/usr/bin/curl");
+    command.args(["-fsL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "10", "--max-filesize", "1048576", url]);
+    let (status, bytes, _) = crate::env::run_capped(&mut command, Duration::from_secs(12), 1 << 20).ok()?;
+    status.success().then(|| raster(bytes)).flatten()
+}
+
+/// A person's picture from `url`, and their initial until it arrives or when there is none.
+pub(super) fn person(ui: &mut Ui, name: &str, url: Option<&str>, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let texture = url.and_then(|url| {
+        let faces: Faces = ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Faces>(egui::Id::NULL).clone());
+        let mut known = faces.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(texture) = known.get(url) {
+            return texture.clone();
+        }
+        known.insert(url.into(), None);
+        drop(known);
+        let (url, ctx) = (url.to_owned(), ui.ctx().clone());
+        std::thread::spawn(move || {
+            if let Some(pixels) = fetch(&url) {
+                let texture = ctx.load_texture(&url, pixels, egui::TextureOptions::LINEAR);
+                faces.lock().unwrap_or_else(|e| e.into_inner()).insert(url, Some(texture));
+                ctx.request_repaint();
+            }
+        });
+        None
+    });
+    match texture {
+        Some(texture) => egui::Image::from_texture(&texture).corner_radius(CornerRadius::same((size / 2.0) as u8)).paint_at(ui, rect),
+        None => initial(ui, rect, name),
+    }
 }
 
 fn vector(bytes: &[u8]) -> Option<egui::ColorImage> {

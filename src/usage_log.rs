@@ -1,0 +1,1328 @@
+use crate::env::run_capped;
+use crate::github::parse_iso_utc;
+use crate::state::Provider;
+use crate::store::Store;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
+use std::ops::AddAssign;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, UNIX_EPOCH};
+
+const CACHE_VERSION: u32 = 1;
+const SQLITE_BIN: &str = "/usr/bin/sqlite3";
+const SQLITE_TIMEOUT: Duration = Duration::from_secs(10);
+const SQLITE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const SQLITE_PAGE: usize = 200;
+const MAX_LINE_BYTES: u64 = 32 * 1024 * 1024;
+const MIN_TIMESTAMP: i64 = 1_577_836_800;
+const MAX_TIMESTAMP: i64 = 2_524_608_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Tokens {
+    pub input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cache_write_1h: u64,
+    pub output: u64,
+    pub thinking: u64,
+}
+
+impl Tokens {
+    pub fn total(&self) -> u64 {
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+            .saturating_add(self.output)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.input == 0
+            && self.cache_read == 0
+            && self.cache_write == 0
+            && self.cache_write_1h == 0
+            && self.output == 0
+            && self.thinking == 0
+    }
+}
+
+impl AddAssign for Tokens {
+    fn add_assign(&mut self, rhs: Self) {
+        self.input = self.input.saturating_add(rhs.input);
+        self.cache_read = self.cache_read.saturating_add(rhs.cache_read);
+        self.cache_write = self.cache_write.saturating_add(rhs.cache_write);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(rhs.cache_write_1h);
+        self.output = self.output.saturating_add(rhs.output);
+        self.thinking = self.thinking.saturating_add(rhs.thinking);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Row {
+    pub provider: Provider,
+    pub session: String,
+    pub hour: i64,
+    pub model: String,
+    pub tokens: Tokens,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Cost {
+    pub input: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub output: f64,
+}
+
+impl Cost {
+    pub fn total(&self) -> f64 {
+        self.input + self.cache_read + self.cache_write + self.output
+    }
+}
+
+impl AddAssign for Cost {
+    fn add_assign(&mut self, rhs: Self) {
+        self.input += rhs.input;
+        self.cache_read += rhs.cache_read;
+        self.cache_write += rhs.cache_write;
+        self.output += rhs.output;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Price {
+    input: f64,
+    cache_read: f64,
+    cache_write_5m: f64,
+    cache_write_1h: f64,
+    output: f64,
+}
+
+const PRICES: &[(&str, Price)] = &[
+    ("gemini-3.5-flash-lite", Price { input: 0.3, cache_read: 0.03, cache_write_5m: 0.3, cache_write_1h: 0.3, output: 2.5 }),
+    ("claude-sonnet-5-6", Price { input: 2.0, cache_read: 0.1, cache_write_5m: 2.5, cache_write_1h: 4.0, output: 10.0 }),
+    ("claude-sonnet-5-5", Price { input: 2.0, cache_read: 0.1, cache_write_5m: 2.5, cache_write_1h: 4.0, output: 10.0 }),
+    ("claude-mythos-5-2", Price { input: 8.0, cache_read: 0.2, cache_write_5m: 10.0, cache_write_1h: 16.0, output: 40.0 }),
+    ("claude-fable-5-2", Price { input: 8.0, cache_read: 0.2, cache_write_5m: 10.0, cache_write_1h: 16.0, output: 40.0 }),
+    ("claude-haiku-5-5", Price { input: 0.1, cache_read: 0.01, cache_write_5m: 0.125, cache_write_1h: 0.2, output: 0.5 }),
+    ("gemini-3.5-flash", Price { input: 1.5, cache_read: 0.15, cache_write_5m: 1.5, cache_write_1h: 1.5, output: 9.0 }),
+    ("claude-mythos-5", Price { input: 10.0, cache_read: 1.0, cache_write_5m: 12.5, cache_write_1h: 20.0, output: 50.0 }),
+    ("claude-opus-5-6", Price { input: 4.0, cache_read: 0.2, cache_write_5m: 5.0, cache_write_1h: 8.0, output: 20.0 }),
+    ("claude-opus-5-5", Price { input: 4.0, cache_read: 0.2, cache_write_5m: 5.0, cache_write_1h: 8.0, output: 20.0 }),
+    ("claude-sonnet-5", Price { input: 2.0, cache_read: 0.2, cache_write_5m: 2.5, cache_write_1h: 4.0, output: 10.0 }),
+    ("claude-sonnet-4", Price { input: 3.0, cache_read: 0.3, cache_write_5m: 3.75, cache_write_1h: 6.0, output: 15.0 }),
+    ("claude-fable-5", Price { input: 10.0, cache_read: 1.0, cache_write_5m: 12.5, cache_write_1h: 20.0, output: 50.0 }),
+    ("claude-opus-5", Price { input: 5.0, cache_read: 0.5, cache_write_5m: 6.25, cache_write_1h: 10.0, output: 25.0 }),
+    ("claude-opus-4", Price { input: 5.0, cache_read: 0.5, cache_write_5m: 6.25, cache_write_1h: 10.0, output: 25.0 }),
+    ("claude-haiku-4", Price { input: 1.0, cache_read: 0.1, cache_write_5m: 1.25, cache_write_1h: 2.0, output: 5.0 }),
+    ("gpt-6.3-astra", Price { input: 8.0, cache_read: 0.4, cache_write_5m: 10.0, cache_write_1h: 10.0, output: 40.0 }),
+    ("gpt-6.2-astra", Price { input: 8.0, cache_read: 0.4, cache_write_5m: 10.0, cache_write_1h: 10.0, output: 40.0 }),
+    ("gpt-6.1-terra", Price { input: 1.0, cache_read: 0.05, cache_write_5m: 1.25, cache_write_1h: 1.25, output: 5.0 }),
+    ("gpt-6.2-sol", Price { input: 2.0, cache_read: 0.1, cache_write_5m: 2.5, cache_write_1h: 2.5, output: 10.0 }),
+    ("gpt-6.1-sol", Price { input: 2.0, cache_read: 0.1, cache_write_5m: 2.5, cache_write_1h: 2.5, output: 10.0 }),
+    ("gpt-6-astra", Price { input: 10.0, cache_read: 1.0, cache_write_5m: 12.5, cache_write_1h: 12.5, output: 50.0 }),
+    ("gpt-6-luna", Price { input: 0.1, cache_read: 0.01, cache_write_5m: 0.125, cache_write_1h: 0.125, output: 0.5 }),
+    ("gpt-6-sol", Price { input: 2.0, cache_read: 0.2, cache_write_5m: 2.5, cache_write_1h: 2.5, output: 10.0 }),
+];
+
+fn lookup_price(model: &str) -> Option<Price> {
+    PRICES
+        .iter()
+        .filter(|(prefix, _)| {
+            model
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || !rest.as_bytes()[0].is_ascii_digit())
+        })
+        .max_by_key(|(prefix, _)| prefix.len())
+        .map(|(_, price)| *price)
+}
+
+pub fn cost(model: &str, tokens: &Tokens) -> Option<Cost> {
+    let p = lookup_price(model)?;
+    let w1h = tokens.cache_write_1h.min(tokens.cache_write);
+    let w5m = tokens.cache_write.saturating_sub(w1h);
+    Some(Cost {
+        input: tokens.input as f64 * p.input / 1_000_000.0,
+        cache_read: tokens.cache_read as f64 * p.cache_read / 1_000_000.0,
+        cache_write: (w5m as f64 * p.cache_write_5m + w1h as f64 * p.cache_write_1h) / 1_000_000.0,
+        output: tokens.output as f64 * p.output / 1_000_000.0,
+    })
+}
+
+pub fn cache_savings(model: &str, tokens: &Tokens) -> Option<f64> {
+    let p = lookup_price(model)?;
+    Some(tokens.cache_read as f64 * (p.input - p.cache_read) / 1_000_000.0)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Cache {
+    version: u32,
+    files: HashMap<String, CachedFile>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedFile {
+    size: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    data: CachedData,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum CachedData {
+    Claude {
+        sessions: Vec<String>,
+        models: Vec<String>,
+        entries: Vec<ClaudeEntry>,
+    },
+    Rows(Vec<Row>),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ClaudeEntry {
+    k: u64,
+    s: u32,
+    m: u16,
+    h: i64,
+    t: Tokens,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+}
+
+impl FileStamp {
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        let dur = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .unwrap_or_default();
+        Self {
+            size: meta.len(),
+            mtime_secs: dur.as_secs() as i64,
+            mtime_nanos: dur.subsec_nanos(),
+        }
+    }
+
+    fn matches(&self, cached: &CachedFile) -> bool {
+        self.size == cached.size
+            && self.mtime_secs == cached.mtime_secs
+            && self.mtime_nanos == cached.mtime_nanos
+    }
+}
+
+pub fn scan(home: &Path, store: &Store, since_unix: i64) -> Vec<Row> {
+    let mut cache = load_cache(store);
+    let mut dirty = false;
+    let mut seen_paths = HashSet::new();
+
+    let mut claude_files = Vec::new();
+    let claude_root = home.join(".claude").join("projects");
+    collect_files(&claude_root, "jsonl", true, &mut claude_files);
+    claude_files.sort();
+
+    let mut codex_files = Vec::new();
+    collect_files(&home.join(".codex").join("sessions"), "jsonl", true, &mut codex_files);
+    collect_files(&home.join(".codex").join("archived_sessions"), "jsonl", false, &mut codex_files);
+    codex_files.sort();
+
+    let mut agy_files = Vec::new();
+    collect_files(&home.join(".gemini").join("antigravity-cli").join("conversations"), "db", false, &mut agy_files);
+    agy_files.sort();
+
+    let mut claude_active: Vec<String> = Vec::new();
+    for path in claude_files {
+        let key = path.to_string_lossy().into_owned();
+        seen_paths.insert(key.clone());
+        let Ok(meta) = fs::metadata(&path) else { continue };
+        let stamp = FileStamp::from_meta(&meta);
+        if stamp.mtime_secs < since_unix {
+            continue;
+        }
+        let fresh = cache
+            .files
+            .get(&key)
+            .is_some_and(|c| stamp.matches(c) && matches!(c.data, CachedData::Claude { .. }));
+        if !fresh {
+            let parent_session = claude_parent_session(&path, &claude_root);
+            if let Ok(data) = parse_claude_file(&path, parent_session.as_deref()) {
+                cache.files.insert(
+                    key.clone(),
+                    CachedFile {
+                        size: stamp.size,
+                        mtime_secs: stamp.mtime_secs,
+                        mtime_nanos: stamp.mtime_nanos,
+                        data,
+                    },
+                );
+                dirty = true;
+            }
+        }
+        if cache.files.contains_key(&key) {
+            claude_active.push(key);
+        }
+    }
+
+    let mut agg: HashMap<(u8, String, i64, String), Tokens> = HashMap::new();
+
+    let mut dedup: HashMap<u64, (String, i64, String, Tokens)> = HashMap::new();
+    for key in claude_active {
+        let Some(CachedFile { data: CachedData::Claude { sessions, models, entries }, .. }) = cache.files.get(&key) else {
+            continue;
+        };
+        for entry in entries {
+            let replace = match dedup.get(&entry.k) {
+                None => true,
+                Some((_, _, _, existing)) => entry.t.output > existing.output,
+            };
+            if replace {
+                let session = sessions.get(entry.s as usize).cloned().unwrap_or_default();
+                let model = models.get(entry.m as usize).cloned().unwrap_or_default();
+                dedup.insert(entry.k, (session, entry.h, model, entry.t));
+            }
+        }
+    }
+    for (session, hour, model, tokens) in dedup.into_values() {
+        if hour * 3600 >= since_unix && !tokens.is_empty() {
+            *agg.entry((provider_order(Provider::Claude), session, hour, model)).or_default() += tokens;
+        }
+    }
+
+    for path in codex_files {
+        let key = path.to_string_lossy().into_owned();
+        seen_paths.insert(key.clone());
+        let Ok(meta) = fs::metadata(&path) else { continue };
+        let stamp = FileStamp::from_meta(&meta);
+        if stamp.mtime_secs < since_unix {
+            continue;
+        }
+        let fresh = cache
+            .files
+            .get(&key)
+            .is_some_and(|c| stamp.matches(c) && matches!(c.data, CachedData::Rows(_)));
+        if !fresh
+            && let Ok(rows) = parse_codex_file(&path, stamp.mtime_secs)
+        {
+            cache.files.insert(
+                key.clone(),
+                CachedFile {
+                    size: stamp.size,
+                    mtime_secs: stamp.mtime_secs,
+                    mtime_nanos: stamp.mtime_nanos,
+                    data: CachedData::Rows(rows),
+                },
+            );
+            dirty = true;
+        }
+        if let Some(CachedFile { data: CachedData::Rows(rows), .. }) = cache.files.get(&key) {
+            for row in rows {
+                if row.hour * 3600 >= since_unix && !row.tokens.is_empty() {
+                    *agg.entry((provider_order(row.provider), row.session.clone(), row.hour, row.model.clone()))
+                        .or_default() += row.tokens;
+                }
+            }
+        }
+    }
+
+    for path in agy_files {
+        let key = path.to_string_lossy().into_owned();
+        seen_paths.insert(key.clone());
+        let Ok(meta) = fs::metadata(&path) else { continue };
+        let stamp = FileStamp::from_meta(&meta);
+        if stamp.mtime_secs < since_unix {
+            continue;
+        }
+        let fresh = cache
+            .files
+            .get(&key)
+            .is_some_and(|c| stamp.matches(c) && matches!(c.data, CachedData::Rows(_)));
+        if !fresh
+            && let Some(rows) = parse_agy_file(&path, stamp.mtime_secs)
+        {
+            cache.files.insert(
+                key.clone(),
+                CachedFile {
+                    size: stamp.size,
+                    mtime_secs: stamp.mtime_secs,
+                    mtime_nanos: stamp.mtime_nanos,
+                    data: CachedData::Rows(rows),
+                },
+            );
+            dirty = true;
+        }
+        if let Some(CachedFile { data: CachedData::Rows(rows), .. }) = cache.files.get(&key) {
+            for row in rows {
+                if row.hour * 3600 >= since_unix && !row.tokens.is_empty() {
+                    *agg.entry((provider_order(row.provider), row.session.clone(), row.hour, row.model.clone()))
+                        .or_default() += row.tokens;
+                }
+            }
+        }
+    }
+
+    let before_len = cache.files.len();
+    cache.files.retain(|k, _| seen_paths.contains(k));
+    if cache.files.len() != before_len {
+        dirty = true;
+    }
+
+    if dirty {
+        save_cache(store, &cache);
+    }
+
+    let mut rows: Vec<Row> = agg
+        .into_iter()
+        .map(|((p, session, hour, model), tokens)| Row {
+            provider: provider_from_order(p),
+            session,
+            hour,
+            model,
+            tokens,
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        a.hour
+            .cmp(&b.hour)
+            .then_with(|| provider_order(a.provider).cmp(&provider_order(b.provider)))
+            .then_with(|| a.session.cmp(&b.session))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+    rows
+}
+
+fn provider_order(p: Provider) -> u8 {
+    match p {
+        Provider::Claude => 0,
+        Provider::Codex => 1,
+        Provider::Agy => 2,
+    }
+}
+
+fn provider_from_order(v: u8) -> Provider {
+    match v {
+        0 => Provider::Claude,
+        1 => Provider::Codex,
+        _ => Provider::Agy,
+    }
+}
+
+fn load_cache(store: &Store) -> Cache {
+    store
+        .load_usage_cache()
+        .and_then(|bytes| serde_json::from_slice::<Cache>(&bytes).ok())
+        .filter(|c| c.version == CACHE_VERSION)
+        .unwrap_or_else(|| Cache { version: CACHE_VERSION, files: HashMap::new() })
+}
+
+fn save_cache(store: &Store, cache: &Cache) {
+    if let Ok(bytes) = serde_json::to_vec(cache) {
+        store.save_usage_cache(bytes);
+    }
+}
+
+fn collect_files(dir: &Path, ext: &str, recursive: bool, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        let path = entry.path();
+        if ft.is_dir() {
+            if recursive {
+                collect_files(&path, ext, true, out);
+            }
+        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
+            out.push(path);
+        }
+    }
+}
+
+fn for_each_line<F: FnMut(&[u8])>(path: &Path, mut on_line: F) -> std::io::Result<()> {
+    let file = fs::File::open(path)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = (&mut reader).take(MAX_LINE_BYTES).read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if n as u64 == MAX_LINE_BYTES && !buf.ends_with(b"\n") {
+            reader.skip_until(b'\n')?;
+            buf.clear();
+        }
+        if buf.ends_with(b"\n") {
+            buf.pop();
+        }
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+        if !buf.is_empty() {
+            on_line(&buf);
+        }
+        if buf.capacity() > 1024 * 1024 {
+            buf.shrink_to(64 * 1024);
+        }
+    }
+    Ok(())
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else { return true };
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].iter().position(|&b| b == first) {
+        let idx = start + pos;
+        let tail = &haystack[idx + 1..];
+        if tail.len() < rest.len() {
+            return false;
+        }
+        if tail[..rest.len()] == *rest {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn parse_json_line(line: &[u8]) -> Option<Value> {
+    if let Ok(v) = serde_json::from_slice::<Value>(line) {
+        return Some(v);
+    }
+    let lossy = String::from_utf8_lossy(line);
+    serde_json::from_str::<Value>(&lossy).ok()
+}
+
+fn fnv1a_pair(a: &str, b: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for byte in a.bytes().chain(std::iter::once(0)).chain(b.bytes()) {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn intern_u32(list: &mut Vec<String>, map: &mut HashMap<String, u32>, val: &str) -> u32 {
+    if let Some(&idx) = map.get(val) {
+        return idx;
+    }
+    let idx = list.len() as u32;
+    list.push(val.to_string());
+    map.insert(val.to_string(), idx);
+    idx
+}
+
+fn intern_u16(list: &mut Vec<String>, map: &mut HashMap<String, u16>, val: &str) -> u16 {
+    if let Some(&idx) = map.get(val) {
+        return idx;
+    }
+    let idx = list.len().min(u16::MAX as usize) as u16;
+    if list.len() <= u16::MAX as usize {
+        list.push(val.to_string());
+        map.insert(val.to_string(), idx);
+    }
+    idx
+}
+
+fn claude_parent_session(path: &Path, projects_root: &Path) -> Option<String> {
+    let rel = path.strip_prefix(projects_root).ok()?;
+    let comps: Vec<&str> = rel.components().filter_map(|c| c.as_os_str().to_str()).collect();
+    for (i, part) in comps.iter().enumerate() {
+        if *part == "subagents" && i >= 2 {
+            return Some(comps[i - 1].to_string());
+        }
+    }
+    None
+}
+
+fn parse_claude_file(path: &Path, parent_session: Option<&str>) -> std::io::Result<CachedData> {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+    let mut sessions = Vec::new();
+    let mut session_map = HashMap::new();
+    let mut models = Vec::new();
+    let mut model_map = HashMap::new();
+    let mut by_key: HashMap<u64, ClaudeEntry> = HashMap::new();
+    let mut line_no = 0u64;
+
+    for_each_line(path, |line| {
+        line_no += 1;
+        if !contains_bytes(line, b"\"assistant\"") || !contains_bytes(line, b"\"usage\"") {
+            return;
+        }
+        let Some(v) = parse_json_line(line) else { return };
+        if v.get("type").and_then(Value::as_str) != Some("assistant") {
+            return;
+        }
+        let Some(msg) = v.get("message") else { return };
+        let Some(model) = msg.get("model").and_then(Value::as_str) else { return };
+        if model.is_empty() || model == "<synthetic>" {
+            return;
+        }
+        let Some(usage) = msg.get("usage").and_then(Value::as_object) else { return };
+        let Some(ts) = v.get("timestamp").and_then(Value::as_str).and_then(parse_iso_utc) else {
+            return;
+        };
+
+        let tokens = Tokens {
+            input: usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+            cache_read: usage.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0),
+            cache_write: usage.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0),
+            cache_write_1h: usage
+                .get("cache_creation")
+                .and_then(|c| c.get("ephemeral_1h_input_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            output: usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+            thinking: usage
+                .get("output_tokens_details")
+                .and_then(|d| d.get("thinking_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        };
+        if tokens.is_empty() {
+            return;
+        }
+
+        let session = parent_session
+            .or_else(|| v.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .unwrap_or(&stem);
+        let msg_id = msg.get("id").and_then(Value::as_str).unwrap_or("");
+        let req_id = v.get("requestId").and_then(Value::as_str).unwrap_or("");
+        let key = if msg_id.is_empty() && req_id.is_empty() {
+            fnv1a_pair(&format!("{stem}:{line_no}"), model)
+        } else {
+            fnv1a_pair(msg_id, req_id)
+        };
+
+        let replace = match by_key.get(&key) {
+            None => true,
+            Some(existing) => tokens.output > existing.t.output,
+        };
+        if replace {
+            let s = intern_u32(&mut sessions, &mut session_map, session);
+            let m = intern_u16(&mut models, &mut model_map, model);
+            by_key.insert(
+                key,
+                ClaudeEntry {
+                    k: key,
+                    s,
+                    m,
+                    h: ts.div_euclid(3600),
+                    t: tokens,
+                },
+            );
+        }
+    })?;
+
+    let mut entries: Vec<ClaudeEntry> = by_key.into_values().collect();
+    entries.sort_by_key(|e| (e.h, e.k));
+    Ok(CachedData::Claude { sessions, models, entries })
+}
+
+#[derive(Clone, Copy, Default)]
+struct CodexUsage {
+    input: u64,
+    cached: u64,
+    cache_write: u64,
+    output: u64,
+    reasoning: u64,
+}
+
+impl CodexUsage {
+    fn from_value(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        Some(Self {
+            input: obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+            cached: obj.get("cached_input_tokens").and_then(Value::as_u64).unwrap_or(0),
+            cache_write: obj.get("cache_write_input_tokens").and_then(Value::as_u64).unwrap_or(0),
+            output: obj.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+            reasoning: obj.get("reasoning_output_tokens").and_then(Value::as_u64).unwrap_or(0),
+        })
+    }
+
+    fn went_down_from(&self, prev: &Self) -> bool {
+        self.input < prev.input
+            || self.cached < prev.cached
+            || self.cache_write < prev.cache_write
+            || self.output < prev.output
+            || self.reasoning < prev.reasoning
+    }
+
+    fn plus(&self, more: &Self) -> Self {
+        Self {
+            input: self.input.saturating_add(more.input),
+            cached: self.cached.saturating_add(more.cached),
+            cache_write: self.cache_write.saturating_add(more.cache_write),
+            output: self.output.saturating_add(more.output),
+            reasoning: self.reasoning.saturating_add(more.reasoning),
+        }
+    }
+
+    fn delta_from(&self, prev: &Self) -> Self {
+        Self {
+            input: self.input.saturating_sub(prev.input),
+            cached: self.cached.saturating_sub(prev.cached),
+            cache_write: self.cache_write.saturating_sub(prev.cache_write),
+            output: self.output.saturating_sub(prev.output),
+            reasoning: self.reasoning.saturating_sub(prev.reasoning),
+        }
+    }
+
+    fn into_tokens(self) -> Tokens {
+        Tokens {
+            input: self.input.saturating_sub(self.cached.saturating_add(self.cache_write)),
+            cache_read: self.cached,
+            cache_write: self.cache_write,
+            cache_write_1h: 0,
+            output: self.output,
+            thinking: self.reasoning,
+        }
+    }
+}
+
+fn parse_codex_file(path: &Path, fallback_ts: i64) -> std::io::Result<Vec<Row>> {
+    let mut session = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+    let mut model = String::new();
+    let mut prev_total: Option<CodexUsage> = None;
+    let mut agg: HashMap<(String, i64, String), Tokens> = HashMap::new();
+
+    for_each_line(path, |line| {
+        if !contains_bytes(line, b"\"session_meta\"")
+            && !contains_bytes(line, b"\"turn_context\"")
+            && !contains_bytes(line, b"\"token_count\"")
+        {
+            return;
+        }
+        let Some(v) = parse_json_line(line) else { return };
+        let Some(kind) = v.get("type").and_then(Value::as_str) else { return };
+        let Some(payload) = v.get("payload") else { return };
+        match kind {
+            "session_meta" => {
+                if let Some(id) = payload.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    session = id.to_string();
+                }
+            }
+            "turn_context" => {
+                if let Some(m) = payload.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    model = m.to_string();
+                }
+            }
+            "event_msg" => {
+                if payload.get("type").and_then(Value::as_str) != Some("token_count") {
+                    return;
+                }
+                let Some(info) = payload.get("info").and_then(Value::as_object) else { return };
+                let total = info.get("total_token_usage").and_then(CodexUsage::from_value);
+                let last = info.get("last_token_usage").and_then(CodexUsage::from_value);
+                let delta = match total {
+                    Some(t) => {
+                        let d = match prev_total {
+                            None => last.unwrap_or(t),
+                            Some(prev) if t.went_down_from(&prev) => last.unwrap_or_default(),
+                            Some(prev) => t.delta_from(&prev),
+                        };
+                        prev_total = Some(t);
+                        d
+                    }
+                    None => match last {
+                        Some(l) => {
+                            prev_total = prev_total.map(|prev| prev.plus(&l));
+                            l
+                        }
+                        None => return,
+                    },
+                };
+                let tokens = delta.into_tokens();
+                if tokens.is_empty() {
+                    return;
+                }
+                let ts = v
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .and_then(parse_iso_utc)
+                    .unwrap_or(fallback_ts);
+                let hour = ts.div_euclid(3600);
+                *agg.entry((session.clone(), hour, model.clone())).or_default() += tokens;
+            }
+            _ => {}
+        }
+    })?;
+
+    let mut rows: Vec<Row> = agg
+        .into_iter()
+        .map(|((session, hour, model), tokens)| Row {
+            provider: Provider::Codex,
+            session,
+            hour,
+            model,
+            tokens,
+        })
+        .collect();
+    rows.sort_by(|a, b| a.hour.cmp(&b.hour).then_with(|| a.session.cmp(&b.session)).then_with(|| a.model.cmp(&b.model)));
+    Ok(rows)
+}
+
+fn sqlite_ro_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + 16);
+    out.push_str("file:");
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3f"),
+            '#' => out.push_str("%23"),
+            ' ' => out.push_str("%20"),
+            _ => out.push(ch),
+        }
+    }
+    out.push_str("?mode=ro");
+    out
+}
+
+fn run_sqlite(uri: &str, sql: &str) -> Option<String> {
+    let mut cmd = Command::new(SQLITE_BIN);
+    cmd.args(["-readonly", "-separator", "|", uri, sql]);
+    let (status, out, _) = run_capped(&mut cmd, SQLITE_TIMEOUT, SQLITE_MAX_BYTES).ok()?;
+    if !status.success() || out.len() >= SQLITE_MAX_BYTES {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn sqlite_rows(uri: &str, query: &str, mut on_row: impl FnMut(&str)) -> Option<()> {
+    let mut offset = 0;
+    loop {
+        let out = run_sqlite(uri, &format!("{query} LIMIT {SQLITE_PAGE} OFFSET {offset};"))?;
+        out.lines().for_each(&mut on_row);
+        if out.lines().count() < SQLITE_PAGE {
+            return Some(());
+        }
+        offset += SQLITE_PAGE;
+    }
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    for pair in bytes.as_chunks::<2>().0 {
+        out.push((hex_val(pair[0])? << 4) | hex_val(pair[1])?);
+    }
+    Some(out)
+}
+
+fn read_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let byte = *data.get(*pos)?;
+        *pos += 1;
+        val |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+}
+
+enum ProtoVal<'a> {
+    Varint(u64),
+    Bytes(&'a [u8]),
+    Other,
+}
+
+fn for_each_proto_field(data: &[u8], mut f: impl FnMut(u64, ProtoVal<'_>)) {
+    let mut pos = 0;
+    while pos < data.len() {
+        let Some(tag) = read_varint(data, &mut pos) else { break };
+        let field = tag >> 3;
+        let wire = tag & 0x07;
+        if field == 0 {
+            break;
+        }
+        match wire {
+            0 => {
+                let Some(v) = read_varint(data, &mut pos) else { break };
+                f(field, ProtoVal::Varint(v));
+            }
+            1 => {
+                if data.len().saturating_sub(pos) < 8 {
+                    break;
+                }
+                pos += 8;
+                f(field, ProtoVal::Other);
+            }
+            2 => {
+                let Some(len) = read_varint(data, &mut pos) else { break };
+                let Ok(len) = usize::try_from(len) else { break };
+                if data.len().saturating_sub(pos) < len {
+                    break;
+                }
+                let slice = &data[pos..pos + len];
+                pos += len;
+                f(field, ProtoVal::Bytes(slice));
+            }
+            5 => {
+                if data.len().saturating_sub(pos) < 4 {
+                    break;
+                }
+                pos += 4;
+                f(field, ProtoVal::Other);
+            }
+            _ => break,
+        }
+    }
+}
+
+fn parse_agy_usage(blob: &[u8]) -> (String, Tokens) {
+    let mut model = String::new();
+    let mut tokens = Tokens::default();
+    for_each_proto_field(blob, |field, val| {
+        if field == 1
+            && let ProtoVal::Bytes(outer) = val
+        {
+            for_each_proto_field(outer, |inner_field, inner_val| match (inner_field, inner_val) {
+                (4, ProtoVal::Bytes(usage)) => {
+                    for_each_proto_field(usage, |uf, uv| {
+                        if let ProtoVal::Varint(n) = uv {
+                            match uf {
+                                2 => tokens.input = n,
+                                3 => tokens.output = n,
+                                4 => tokens.cache_write = n,
+                                5 => tokens.cache_read = n,
+                                9 => tokens.thinking = n,
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+                (19, ProtoVal::Bytes(m)) => {
+                    model = String::from_utf8_lossy(m).into_owned();
+                }
+                _ => {}
+            });
+        }
+    });
+    (model, tokens)
+}
+
+fn as_proto_timestamp(data: &[u8]) -> Option<i64> {
+    if data.is_empty() {
+        return None;
+    }
+    let mut pos = 0;
+    let mut seconds = None;
+    let mut nanos_ok = true;
+    while pos < data.len() {
+        let tag = read_varint(data, &mut pos)?;
+        let field = tag >> 3;
+        let wire = tag & 0x07;
+        match (field, wire) {
+            (1, 0) => {
+                let v = read_varint(data, &mut pos)? as i64;
+                if !(MIN_TIMESTAMP..=MAX_TIMESTAMP).contains(&v) {
+                    return None;
+                }
+                seconds = Some(v);
+            }
+            (2, 0) => {
+                let v = read_varint(data, &mut pos)?;
+                if v >= 1_000_000_000 {
+                    nanos_ok = false;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if nanos_ok { seconds } else { None }
+}
+
+fn find_proto_timestamp(data: &[u8], depth: u8) -> Option<i64> {
+    if depth > 6 {
+        return None;
+    }
+    if let Some(ts) = as_proto_timestamp(data) {
+        return Some(ts);
+    }
+    let mut found = None;
+    for_each_proto_field(data, |_, val| {
+        if found.is_none()
+            && let ProtoVal::Bytes(sub) = val
+        {
+            found = find_proto_timestamp(sub, depth + 1);
+        }
+    });
+    found
+}
+
+fn query_step_timestamps(uri: &str) -> (HashMap<i64, i64>, Option<i64>) {
+    let mut by_idx = HashMap::new();
+    let mut first = None;
+    let indexed = sqlite_rows(uri, "SELECT idx, hex(metadata) FROM steps WHERE metadata IS NOT NULL ORDER BY idx", |line| {
+        let Some((idx_s, hex)) = line.trim_end().split_once('|') else { return };
+        let Ok(idx) = idx_s.parse::<i64>() else { return };
+        let Some(bytes) = decode_hex(hex) else { return };
+        if let Some(ts) = find_proto_timestamp(&bytes, 0) {
+            first.get_or_insert(ts);
+            by_idx.insert(idx, ts);
+        }
+    });
+    if indexed.is_none() {
+        sqlite_rows(uri, "SELECT hex(metadata) FROM steps WHERE metadata IS NOT NULL", |line| {
+            if first.is_none() {
+                first = decode_hex(line).and_then(|bytes| find_proto_timestamp(&bytes, 0));
+            }
+        });
+    }
+    (by_idx, first)
+}
+
+fn parse_agy_file(path: &Path, fallback_ts: i64) -> Option<Vec<Row>> {
+    let uri = sqlite_ro_uri(path);
+    let (step_ts, first_ts) = query_step_timestamps(&uri);
+    let session = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+    let mut agg: HashMap<(i64, String), Tokens> = HashMap::new();
+
+    sqlite_rows(&uri, "SELECT idx, hex(data) FROM gen_metadata ORDER BY idx", |line| {
+        let Some((idx_s, hex)) = line.trim_end().split_once('|') else { return };
+        let Ok(idx) = idx_s.parse::<i64>() else { return };
+        let Some(blob) = decode_hex(hex) else { return };
+        let (model, tokens) = parse_agy_usage(&blob);
+        if tokens.is_empty() {
+            return;
+        }
+        let ts = step_ts.get(&idx).copied().or(first_ts).unwrap_or(fallback_ts);
+        let hour = ts.div_euclid(3600);
+        *agg.entry((hour, model)).or_default() += tokens;
+    })?;
+
+    let mut rows: Vec<Row> = agg
+        .into_iter()
+        .map(|((hour, model), tokens)| Row {
+            provider: Provider::Agy,
+            session: session.clone(),
+            hour,
+            model,
+            tokens,
+        })
+        .collect();
+    rows.sort_by(|a, b| a.hour.cmp(&b.hour).then_with(|| a.model.cmp(&b.model)));
+    Some(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("leo-usage-log-test-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.0.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            path
+        }
+
+        fn store(&self) -> Store {
+            Store::open(self.0.join("store"))
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn pb_varint(field: u64, v: u64, out: &mut Vec<u8>) {
+        encode_varint(field << 3, out);
+        encode_varint(v, out);
+    }
+
+    fn pb_bytes(field: u64, bytes: &[u8], out: &mut Vec<u8>) {
+        encode_varint((field << 3) | 2, out);
+        encode_varint(bytes.len() as u64, out);
+        out.extend_from_slice(bytes);
+    }
+
+    fn to_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02X}")).collect()
+    }
+
+    fn build_sqlite_fixture(path: &Path, sql: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let status = Command::new(SQLITE_BIN).arg(path).arg(sql).status().unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn tokens_and_cost_math() {
+        let mut t = Tokens {
+            input: 1_000_000,
+            cache_read: 2_000_000,
+            cache_write: 500_000,
+            cache_write_1h: 200_000,
+            output: 100_000,
+            thinking: 40_000,
+        };
+        assert_eq!(t.total(), 3_600_000);
+        t += Tokens { input: 500_000, cache_read: 0, cache_write: 0, cache_write_1h: 0, output: 50_000, thinking: 10_000 };
+        assert_eq!(t.input, 1_500_000);
+        assert_eq!(t.output, 150_000);
+        assert_eq!(t.thinking, 50_000);
+
+        let sample = Tokens {
+            input: 1_000_000,
+            cache_read: 1_000_000,
+            cache_write: 1_000_000,
+            cache_write_1h: 400_000,
+            output: 1_000_000,
+            thinking: 0,
+        };
+        let c = cost("claude-opus-5-6-20260701", &sample).unwrap();
+        assert!((c.input - 4.0).abs() < 1e-9);
+        assert!((c.cache_read - 0.2).abs() < 1e-9);
+        assert!((c.cache_write - (0.6 * 5.0 + 0.4 * 8.0)).abs() < 1e-9);
+        assert!((c.output - 20.0).abs() < 1e-9);
+        assert!((c.total() - 30.4).abs() < 1e-9);
+
+        let savings = cache_savings("claude-opus-5-6-20260701", &sample).unwrap();
+        assert!((savings - 3.8).abs() < 1e-9);
+
+        let flash_lite = cost("gemini-3.5-flash-lite-preview", &sample).unwrap();
+        assert!((flash_lite.input - 0.3).abs() < 1e-9);
+        let flash = cost("gemini-3.5-flash-001", &sample).unwrap();
+        assert!((flash.input - 1.5).abs() < 1e-9);
+        let fable52 = cost("claude-fable-5-2-20260901", &sample).unwrap();
+        assert!((fable52.input - 8.0).abs() < 1e-9);
+        let fable5 = cost("claude-fable-5-20260101", &sample).unwrap();
+        assert!((fable5.input - 10.0).abs() < 1e-9);
+        assert!(cost("claude-opus-5-20260101", &sample).is_some());
+        assert!(cost("gpt-6.3-astra", &sample).is_some());
+        assert!(cost("unknown-model", &sample).is_none());
+        assert!(cache_savings("unknown-model", &sample).is_none());
+    }
+
+    #[test]
+    fn claude_parser_dedups_across_files_and_maps_subagents() {
+        let tmp = TempDir::new();
+        let store = tmp.store();
+        let home = &tmp.0;
+
+        let line_low = r#"{"type":"assistant","timestamp":"2026-12-20T10:15:00Z","requestId":"req-1","sessionId":"sess-a","message":{"id":"msg-1","model":"claude-sonnet-5-6","usage":{"input_tokens":100,"cache_creation_input_tokens":50,"cache_read_input_tokens":200,"output_tokens":40,"output_tokens_details":{"thinking_tokens":10},"cache_creation":{"ephemeral_1h_input_tokens":20}}}}"#;
+        let line_high = r#"{"type":"assistant","timestamp":"2026-12-20T10:15:05Z","requestId":"req-1","sessionId":"sess-a","message":{"id":"msg-1","model":"claude-sonnet-5-6","usage":{"input_tokens":100,"cache_creation_input_tokens":50,"cache_read_input_tokens":200,"output_tokens":120,"output_tokens_details":{"thinking_tokens":30},"cache_creation":{"ephemeral_1h_input_tokens":20}}}}"#;
+        let synthetic = r#"{"type":"assistant","timestamp":"2026-12-20T10:16:00Z","requestId":"req-s","sessionId":"sess-a","message":{"id":"msg-s","model":"<synthetic>","usage":{"input_tokens":999,"output_tokens":999}}}"#;
+        let mut f1 = format!("{line_low}\n{synthetic}\n").into_bytes();
+        f1.extend_from_slice(b"{\"type\":\"assistant\",\"timestamp\":\"2026-12-20T10:20:00Z\",\"requestId\":\"req-bad\",\"sessionId\":\"sess-a\",\"note\":\"");
+        f1.extend_from_slice(&[0xff, 0xfe]);
+        f1.extend_from_slice(b"\",\"message\":{\"id\":\"msg-bad\",\"model\":\"claude-sonnet-5-6\",\"usage\":{\"input_tokens\":5,\"output_tokens\":7}}}\n");
+        tmp.write(".claude/projects/proj/sess-a.jsonl", &f1);
+
+        let sub_line = r#"{"type":"assistant","timestamp":"2026-12-20T10:30:00Z","requestId":"req-sub","sessionId":"child-id","message":{"id":"msg-sub","model":"claude-haiku-5-5","usage":{"input_tokens":20,"output_tokens":10}}}"#;
+        tmp.write(
+            ".claude/projects/proj/sess-a/subagents/agent-1.jsonl",
+            format!("{line_high}\n{sub_line}\n").as_bytes(),
+        );
+
+        let since = parse_iso_utc("2026-12-20T00:00:00Z").unwrap();
+        let rows = scan(home, &store, since);
+        assert_eq!(rows.len(), 2);
+
+        let sonnet = rows.iter().find(|r| r.model == "claude-sonnet-5-6").unwrap();
+        assert_eq!(sonnet.provider, Provider::Claude);
+        assert_eq!(sonnet.session, "sess-a");
+        assert_eq!(sonnet.tokens.input, 105);
+        assert_eq!(sonnet.tokens.cache_read, 200);
+        assert_eq!(sonnet.tokens.cache_write, 50);
+        assert_eq!(sonnet.tokens.cache_write_1h, 20);
+        assert_eq!(sonnet.tokens.output, 127);
+        assert_eq!(sonnet.tokens.thinking, 30);
+
+        let haiku = rows.iter().find(|r| r.model == "claude-haiku-5-5").unwrap();
+        assert_eq!(haiku.session, "sess-a");
+        assert_eq!(haiku.tokens.input, 20);
+        assert_eq!(haiku.tokens.output, 10);
+    }
+
+    #[test]
+    fn codex_parser_counts_growth_ignores_repeats_and_handles_restart() {
+        let tmp = TempDir::new();
+        let store = tmp.store();
+        let home = &tmp.0;
+
+        let lines = [
+            r#"{"type":"session_meta","timestamp":"2026-12-21T08:00:00Z","payload":{"id":"codex-s1"}}"#,
+            r#"{"type":"turn_context","timestamp":"2026-12-21T08:00:01Z","payload":{"model":"gpt-6.2-sol"}}"#,
+            r#"{"type":"event_msg","timestamp":"2026-12-21T08:05:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"cache_write_input_tokens":100,"output_tokens":200,"reasoning_output_tokens":50},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"cache_write_input_tokens":100,"output_tokens":200,"reasoning_output_tokens":50}}}}"#,
+            r#"{"type":"event_msg","timestamp":"2026-12-21T08:05:10Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"cache_write_input_tokens":100,"output_tokens":200,"reasoning_output_tokens":50},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"cache_write_input_tokens":100,"output_tokens":200,"reasoning_output_tokens":50}}}}"#,
+            r#"{"type":"event_msg","timestamp":"2026-12-21T08:10:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1500,"cached_input_tokens":700,"cache_write_input_tokens":100,"output_tokens":350,"reasoning_output_tokens":90},"last_token_usage":{"input_tokens":500,"cached_input_tokens":300,"cache_write_input_tokens":0,"output_tokens":150,"reasoning_output_tokens":40}}}}"#,
+            r#"{"type":"event_msg","timestamp":"2026-12-21T08:20:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300,"cached_input_tokens":100,"cache_write_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":10},"last_token_usage":{"input_tokens":300,"cached_input_tokens":100,"cache_write_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":10}}}}"#,
+        ];
+        tmp.write(".codex/sessions/2026/12/21/rollout.jsonl", format!("{}\n", lines.join("\n")).as_bytes());
+
+        let archived = [
+            r#"{"type":"session_meta","timestamp":"2026-12-21T09:00:00Z","payload":{"id":"codex-arch"}}"#,
+            r#"{"type":"turn_context","timestamp":"2026-12-21T09:00:01Z","payload":{"model":"gpt-6-luna"}}"#,
+            r#"{"type":"event_msg","timestamp":"2026-12-21T09:01:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200,"cached_input_tokens":50,"cache_write_input_tokens":0,"output_tokens":40,"reasoning_output_tokens":5}}}}"#,
+        ];
+        tmp.write(".codex/archived_sessions/arch.jsonl", format!("{}\n", archived.join("\n")).as_bytes());
+
+        let mixed = [
+            r#"{"type":"session_meta","timestamp":"2026-12-21T10:00:00Z","payload":{"id":"codex-mixed"}}"#,
+            r#"{"type":"event_msg","timestamp":"2026-12-21T10:01:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100}}}}"#,
+            r#"{"type":"event_msg","timestamp":"2026-12-21T10:02:00Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":20}}}}"#,
+            r#"{"type":"event_msg","timestamp":"2026-12-21T10:03:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":130}}}}"#,
+        ];
+        tmp.write(".codex/sessions/2026/12/21/mixed.jsonl", format!("{}\n", mixed.join("\n")).as_bytes());
+
+        let since = parse_iso_utc("2026-12-21T00:00:00Z").unwrap();
+        let rows = scan(home, &store, since);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.iter().find(|r| r.session == "codex-mixed").unwrap().tokens.input, 130);
+
+        let s1 = rows.iter().find(|r| r.session == "codex-s1").unwrap();
+        assert_eq!(s1.provider, Provider::Codex);
+        assert_eq!(s1.model, "gpt-6.2-sol");
+        assert_eq!(s1.tokens.input, 900);
+        assert_eq!(s1.tokens.cache_read, 800);
+        assert_eq!(s1.tokens.cache_write, 100);
+        assert_eq!(s1.tokens.output, 400);
+        assert_eq!(s1.tokens.thinking, 100);
+
+        let arch = rows.iter().find(|r| r.session == "codex-arch").unwrap();
+        assert_eq!(arch.tokens.input, 150);
+        assert_eq!(arch.tokens.cache_read, 50);
+        assert_eq!(arch.tokens.output, 40);
+    }
+
+    #[test]
+    fn agy_parser_reads_sqlite_protobuf_and_ignores_field_17() {
+        let tmp = TempDir::new();
+        let store = tmp.store();
+        let home = &tmp.0;
+
+        let mut usage = Vec::new();
+        pb_varint(2, 120, &mut usage);
+        pb_varint(3, 80, &mut usage);
+        pb_varint(4, 30, &mut usage);
+        pb_varint(5, 400, &mut usage);
+        pb_varint(9, 25, &mut usage);
+
+        let mut outer = Vec::new();
+        pb_bytes(4, &usage, &mut outer);
+        pb_bytes(17, &usage, &mut outer);
+        pb_bytes(19, b"gemini-3.5-flash", &mut outer);
+
+        let mut root = Vec::new();
+        pb_bytes(1, &outer, &mut root);
+
+        let ts_secs = parse_iso_utc("2026-12-22T14:30:00Z").unwrap();
+        let mut ts_msg = Vec::new();
+        pb_varint(1, ts_secs as u64, &mut ts_msg);
+        pb_varint(2, 500_000, &mut ts_msg);
+        let mut step_meta = Vec::new();
+        pb_bytes(3, &ts_msg, &mut step_meta);
+
+        let db_path = home.join(".gemini/antigravity-cli/conversations/conv-42.db");
+        let sql = format!(
+            "CREATE TABLE gen_metadata(idx INTEGER, data BLOB); \
+             CREATE TABLE steps(idx INTEGER, metadata BLOB); \
+             INSERT INTO gen_metadata(idx, data) VALUES(0, X'{}'); \
+             INSERT INTO steps(idx, metadata) VALUES(0, X'{}');",
+            to_hex(&root),
+            to_hex(&step_meta)
+        );
+        build_sqlite_fixture(&db_path, &sql);
+
+        let since = parse_iso_utc("2026-12-22T00:00:00Z").unwrap();
+        let rows = scan(home, &store, since);
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!(r.provider, Provider::Agy);
+        assert_eq!(r.session, "conv-42");
+        assert_eq!(r.hour, ts_secs / 3600);
+        assert_eq!(r.model, "gemini-3.5-flash");
+        assert_eq!(r.tokens.input, 120);
+        assert_eq!(r.tokens.output, 80);
+        assert_eq!(r.tokens.cache_write, 30);
+        assert_eq!(r.tokens.cache_read, 400);
+        assert_eq!(r.tokens.thinking, 25);
+    }
+
+    #[test]
+    fn cache_skips_unchanged_file_and_rereads_grown_file() {
+        let tmp = TempDir::new();
+        let store = tmp.store();
+        let home = &tmp.0;
+
+        let line1 = r#"{"type":"assistant","timestamp":"2026-12-23T12:00:00Z","requestId":"r1","sessionId":"sc","message":{"id":"m1","model":"claude-haiku-5-5","usage":{"input_tokens":10,"output_tokens":5}}}"#;
+        let path = tmp.write(".claude/projects/p/sc.jsonl", format!("{line1}\n").as_bytes());
+        let since = parse_iso_utc("2026-12-23T00:00:00Z").unwrap();
+
+        let rows1 = scan(home, &store, since);
+        assert_eq!(rows1.len(), 1);
+        assert_eq!(rows1[0].tokens.input, 10);
+
+        let mut cache = load_cache(&store);
+        let key = path.to_string_lossy().into_owned();
+        if let Some(CachedFile { data: CachedData::Claude { entries, .. }, .. }) = cache.files.get_mut(&key) {
+            entries[0].t.input = 77;
+        }
+        save_cache(&store, &cache);
+
+        let rows_cached = scan(home, &store, since);
+        assert_eq!(rows_cached[0].tokens.input, 77);
+
+        let line2 = r#"{"type":"assistant","timestamp":"2026-12-23T12:05:00Z","requestId":"r2","sessionId":"sc","message":{"id":"m2","model":"claude-haiku-5-5","usage":{"input_tokens":20,"output_tokens":8}}}"#;
+        tmp.write(".claude/projects/p/sc.jsonl", format!("{line1}\n{line2}\n").as_bytes());
+
+        let rows_grown = scan(home, &store, since);
+        assert_eq!(rows_grown.len(), 1);
+        assert_eq!(rows_grown[0].tokens.input, 30);
+        assert_eq!(rows_grown[0].tokens.output, 13);
+    }
+}

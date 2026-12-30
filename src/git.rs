@@ -1770,6 +1770,20 @@ pub fn pulls(cwd: &str) -> Result<Vec<Pull>, String> {
     parse_pulls(&gh(cwd, &["pr", "list", "--state", "all", "--limit", "300", "--json", fields], Duration::from_secs(20))?)
 }
 
+/// Recent commit authors' GitHub pictures, by the name git records.
+pub fn faces(cwd: &str) -> Result<Vec<(String, String)>, String> {
+    let jq = ".[] | select(.author) | [.commit.author.name, .author.avatar_url] | @tsv";
+    Ok(parse_faces(&gh(cwd, &["api", "repos/{owner}/{repo}/commits?per_page=100", "--jq", jq], Duration::from_secs(20))?))
+}
+
+fn parse_faces(rows: &str) -> Vec<(String, String)> {
+    rows.lines()
+        .filter_map(|row| row.split_once('\t'))
+        .filter(|(_, url)| url.starts_with("https://avatars.githubusercontent.com/"))
+        .map(|(name, url)| (name.into(), url.into()))
+        .collect()
+}
+
 /// Pull request `number`, or the current branch's one.
 pub fn pr_status(cwd: &str, number: Option<u64>) -> Result<Option<Pr>, String> {
     const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,headRefOid,headRefName,baseRefName,isCrossRepository,reviewDecision,mergedAt,closedAt";
@@ -1786,11 +1800,11 @@ pub fn pr_status(cwd: &str, number: Option<u64>) -> Result<Option<Pr>, String> {
     Ok(Some(pr))
 }
 
-pub fn merge_pr(cwd: &str, number: u64, head: &str) -> Result<(), String> {
-    if head.is_empty() {
+pub fn merge_pr(cwd: &str, url: &str, head: &str) -> Result<(), String> {
+    if url.is_empty() || head.is_empty() {
         return Err("GitHub did not say which commit passed".into());
     }
-    gh(cwd, &["pr", "merge", &number.to_string(), "--merge", "--match-head-commit", head], ACTION_TIMEOUT).map(drop)
+    gh(cwd, &["pr", "merge", url, "--merge", "--match-head-commit", head], ACTION_TIMEOUT).map(drop)
 }
 
 pub fn branch_totals(cwd: &str) -> Result<(usize, usize), String> {

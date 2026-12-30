@@ -434,12 +434,11 @@ pub(super) fn code_box(ui: &mut Ui, id: egui::Id, lines: &[(&str, Color32, Optio
 }
 
 /// A person's initial on their own color.
-pub(super) fn letter(ui: &mut Ui, name: &str, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::hover());
+pub(super) fn initial(ui: &Ui, rect: egui::Rect, name: &str) {
     let ink = crate::theme::author_color(name);
-    ui.painter().circle_filled(rect.center(), size / 2.0, ink.gamma_multiply(0.22));
+    ui.painter().circle_filled(rect.center(), rect.width() / 2.0, ink.gamma_multiply(0.22));
     let initial: String = name.chars().next().map_or("?".into(), |c| c.to_uppercase().collect());
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, initial, medium(size * 0.55), ink);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, initial, medium(rect.width() * 0.55), ink);
 }
 
 /// Local clock time of a unix timestamp, e.g. "3:10 pm", with a weekday when it is over 18 hours away.
@@ -818,7 +817,9 @@ pub(super) fn section(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
 }
 
 pub(super) fn settings_card(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
-    Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).corner_radius(12).inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
+    let top = ui.cursor();
+    ui.painter().hline(top.x_range(), top.min.y, Stroke::new(1.0, p().line));
+    ui.vertical(|ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
         rows(ui);
@@ -1070,9 +1071,6 @@ pub(super) fn error_state_with(ui: &mut Ui, title: &str, why: &str, actions: imp
 fn state_card(ui: &mut Ui, glyph: &str, icon_color: Color32, title: &str, why: &str, actions: impl FnOnce(&mut Ui)) {
     let width = ui.available_width();
     Frame::new()
-        .fill(p().raised)
-        .stroke(Stroke::new(1.0, p().line))
-        .corner_radius(12)
         .inner_margin(Margin::same(22))
         .show(ui, |ui| {
             ui.set_width((width - 46.0).max(0.0));

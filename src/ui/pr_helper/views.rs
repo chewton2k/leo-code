@@ -190,7 +190,7 @@ impl Detail {
                 }
             }
         };
-        footer(ui, rerun, |ui| fix_button(ui, app, pull, &only, target, true));
+        footer(ui, rerun, |ui| fix_button(ui, app, pull, &only, target, FixLook::Primary));
     }
 
     fn comment_view(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, state: &Session, id: u64) {
@@ -262,7 +262,7 @@ impl Detail {
         let open = pull.pr.state == "OPEN";
         footer(ui, preview, |ui| {
             if open {
-                fix_button(ui, app, pull, &only, target, true);
+                fix_button(ui, app, pull, &only, target, FixLook::Primary);
             }
         });
     }
@@ -294,23 +294,34 @@ pub(super) fn merge_fix_warning(app: &App, t: &Thread, number: u64) -> Option<&'
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum FixLook {
+    Primary,
+    Quiet,
+    Word,
+}
+
 /// Sends the failures and open comments in `only` to this branch's thread.
-pub(super) fn fix_button(ui: &mut Ui, app: &mut App, pull: &PullInfo, only: &Pr, target: &Target, primary: bool) {
-    let label = "Fix with an agent";
-    let button = |ink: Color32| {
+pub(super) fn fix_button(ui: &mut Ui, app: &mut App, pull: &PullInfo, only: &Pr, target: &Target, look: FixLook) {
+    let label = if look == FixLook::Word { "Fix" } else { "Fix with an agent" };
+    let button = |ink: Color32, fill: Color32| {
+        if look == FixLook::Word {
+            return egui::Button::new(RichText::new(label).size(12.0).color(if fill == p().tint { p().faint } else { p().link })).frame(false);
+        }
         egui::Button::new((ico(icon::ROBOT).size(14.0).color(ink), RichText::new(label).size(12.5).color(ink)))
             .corner_radius(8)
             .min_size(egui::vec2(0.0, 32.0))
+            .fill(fill)
     };
     let Some(t) = matching(app, pull) else {
-        ui.add_enabled(false, button(p().muted).fill(p().tint)).on_disabled_hover_text("Open this pull request's branch thread to fix it.");
+        ui.add_enabled(false, button(p().muted, p().tint)).on_disabled_hover_text("Open this pull request's branch thread to fix it.");
         return;
     };
     let run = app.core.pull_run(&t.id);
     let busy = app.core.lock().working(&t.id);
     let committing = t.uncommitted();
     if run.preparing || committing || busy && t.harness.pull.of(pull.pr.number).fixing.is_some() {
-        ui.label(RichText::new(if committing && !busy { "Committing…" } else { "Fixing…" }).color(p().agent));
+        ui.label(RichText::new(if committing && !busy { "Committing…" } else { "Fixing…" }).size(12.0).color(p().agent));
         return;
     }
     let tip = if !t.provider.can_fix() {
@@ -322,7 +333,7 @@ pub(super) fn fix_button(ui: &mut Ui, app: &mut App, pull: &PullInfo, only: &Pr,
     } else {
         "Send this to the branch's thread. leo commits the fix and you push it"
     };
-    let styled = if primary { button(p().on_accent).fill(p().accent) } else { button(p().text).fill(p().tint) };
+    let styled = if look == FixLook::Primary { button(p().on_accent, p().accent) } else { button(p().text, if busy || !t.provider.can_fix() { p().tint } else { Color32::TRANSPARENT }) };
     if ui.add_enabled(!busy && t.provider.can_fix(), styled).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
         app.core.fix_pull(&t.id, &target.cwd, only, true);
     }
@@ -388,26 +399,25 @@ fn quiet(ui: &mut Ui, facts: &[String]) {
 
 fn said(ui: &mut Ui, md: &mut egui_commonmark::CommonMarkCache, n: usize, who: &str, age: Option<String>, text: &str) {
     ui.add_space(8.0);
-    Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            letter(ui, who, 20.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(age) = age.filter(|a| !a.is_empty()) {
-                    ui.label(RichText::new(age).size(12.0).color(p().muted));
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(who).font(medium(12.5)).color(p().text)).truncate());
-                });
+    ui.separator();
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        person(ui, who, login_face(who).as_deref(), 20.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(age) = age.filter(|a| !a.is_empty()) {
+                ui.label(RichText::new(age).size(12.0).color(p().muted));
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(who).font(medium(12.5)).color(p().text)).truncate());
             });
         });
-        let text = github::readable(text, 4096);
-        if !text.is_empty() {
-            ui.add_space(4.0);
-            super::rich(ui, md, &format!("said-{n}"), &text);
-        }
     });
+    let text = github::readable(text, 4096);
+    if !text.is_empty() {
+        ui.add_space(4.0);
+        super::rich(ui, md, &format!("said-{n}"), &text);
+    }
 }
 
 fn accent_button(glyph: &str, label: &str) -> egui::Button<'static> {

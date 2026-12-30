@@ -688,6 +688,15 @@ impl Store {
         }
     }
 
+    pub(crate) fn load_usage_cache(&self) -> Option<Vec<u8>> {
+        fs::read(self.dir.join("usage-cache.json")).ok()
+    }
+
+    pub(crate) fn save_usage_cache(&self, bytes: Vec<u8>) {
+        self.tx.send(Job::Write(self.dir.join("usage-cache.json"), bytes, Durability::Full));
+        self.flush();
+    }
+
     fn memory_path(&self, project: &str) -> Option<PathBuf> {
         self.project_json_path("memory", project)
     }
