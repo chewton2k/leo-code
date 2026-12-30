@@ -185,7 +185,7 @@ impl App {
         }
     }
 
-    fn cached_child_line(&mut self, ctx: &egui::Context, child: &str, rev: u64) -> &str {
+    pub(super) fn cached_child_line(&mut self, ctx: &egui::Context, child: &str, rev: u64) -> &str {
         let entry = self.child_lines.entry(child.to_owned()).or_default();
         if let Some((loaded_rev, line)) = entry.job.as_ref().and_then(|(rev, slot)| slot.lock().unwrap().take().map(|line| (*rev, line))) {
             entry.rev = Some(loaded_rev);
@@ -2702,6 +2702,13 @@ impl App {
         whole
     }
 
+    pub(super) fn pending_approval(&mut self, ctx: &egui::Context, thread: &str) -> Option<(String, String, String)> {
+        self.load_transcript(ctx, thread);
+        self.core.lock().thread(thread).and_then(|w| {
+            w.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. }) && i.text != QUESTION).map(|i| (i.id.clone(), i.text.clone(), i.detail.clone()))
+        })
+    }
+
     pub(super) fn child_card(&mut self, ui: &mut Ui, item: &Item, child: &str) {
         let c = self.core.lock().thread(child).map(|c| (status_color(c), c.status, face(c), c.touched_paths.len(), c.routed_note.clone(), c.rev, c.harness.progress(), c.last_turn_stopped, c.provider));
         let latest = c.as_ref().map_or_else(String::new, |c| self.cached_child_line(ui.ctx(), child, c.5).to_owned());
@@ -2712,14 +2719,7 @@ impl App {
         });
         let edited = c.as_ref().map_or(0, |c| c.3);
         // A worker asking for approval is answered right here, without leaving the lead.
-        let pending = if c.as_ref().is_some_and(|c| c.1 == Status::WaitingApproval) {
-            self.load_transcript(ui.ctx(), child);
-            self.core.lock().thread(child).and_then(|w| {
-                w.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. }) && i.text != QUESTION).map(|i| (i.id.clone(), i.text.clone(), i.detail.clone()))
-            })
-        } else {
-            None
-        };
+        let pending = c.as_ref().is_some_and(|c| c.1 == Status::WaitingApproval).then(|| self.pending_approval(ui.ctx(), child)).flatten();
         let mut buttons = None;
         let mut hover = vec![latest];
         if let Some(c) = &c {
