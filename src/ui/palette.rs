@@ -489,7 +489,7 @@ impl App {
                                     }
                                 }
                                 EntryIcon::Glyph(glyph) => {
-                                    ui.add_sized([28.0, 20.0], egui::Label::new(ico(*glyph).size(15.0).color(p().muted)));
+                                    ui.add_sized([28.0, 20.0], egui::Label::new(ico(glyph).size(15.0).color(p().muted)));
                                 }
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

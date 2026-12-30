@@ -122,6 +122,7 @@ pub(super) enum RightTab {
 }
 
 impl RightTab {
+    #[cfg(test)]
     const SURFACES: [Self; 9] =
         [Self::SideChat, Self::Agents, Self::Overview, Self::Code, Self::Changes, Self::GitHistory, Self::Pulls, Self::Terminal, Self::Preview];
 

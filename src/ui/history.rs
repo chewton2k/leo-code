@@ -632,12 +632,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Last reply").font(medium(12.5)).color(p().faint));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let attribution = if past.face.1.is_empty() {
-                            past.provider.short_label().to_string()
-                        } else {
-                            format!("{} · {}", past.face.1, past.provider.short_label())
-                        };
-                        ui.add(egui::Label::new(RichText::new(attribution).size(12.0).color(p().faint)).truncate());
+                        ui.add(egui::Label::new(RichText::new(past.provider.short_label()).size(12.0).color(p().faint)).truncate());
                     });
                 });
                 ui.add_space(8.0);
