@@ -636,7 +636,7 @@ impl App {
         let here = selected_project && self.thread.is_none() && !self.page_open() && !self.show_settings;
         let mut header = None;
         let mut settle = false;
-        let can_settle = !proj.archived && list.threads.iter().any(|t| t.project == proj.id && !t.settled && !t.pinned && t.can_fold() && !self.thread_unread(t));
+        let can_settle = !proj.archived && list.threads.iter().any(|t| t.project == proj.id && !t.settled && !t.kept && t.can_fold() && !self.thread_unread(t));
         let fold_id = egui::Id::new(("project-fold", &proj.id));
         let openness = disclosure_openness(ui.ctx(), fold_id, !folded);
         let row = row_of(ui, if self.compact_sidebar { 26.0 } else { 30.0 }, &proj.name, here, 0.0, |ui| {

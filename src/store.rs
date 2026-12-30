@@ -1251,7 +1251,7 @@ mod tests {
         let dir = TestDir::new();
         let store = open(&dir);
         fs::write(store.dir.join("state.json"), br#"{"projects":[],"settings":{"compact_cold":true,"auto_compact_pct":60,"auto_compact_workers":true,"codex_fallback":90},"threads":[{
-            "id":"old","project":"p","title":"old","provider":"codex","model":"default","status":"Idle"
+            "id":"old","read_at":123,"project":"p","title":"old","provider":"codex","model":"default","status":"Idle"
         }]}"#).unwrap();
         let st = store.load();
         assert!(st.notice.is_none() && st.settings.agent_context && !st.settings.task_routing);
@@ -1259,6 +1259,9 @@ mod tests {
         for key in ["compact_cold", "auto_compact_pct", "auto_compact_workers", "codex_fallback"] {
             assert!(saved.get(key).is_none());
         }
+        assert_eq!(st.settings.settle_days, 7);
+        assert_eq!(st.threads[0].asked_at, 0);
+        assert!(!st.threads[0].kept);
         assert_eq!(st.threads[0].last_active, 0);
         assert_eq!(st.threads[0].context.start, 0);
         assert!(st.threads[0].context.collapses.is_empty());
@@ -1292,7 +1295,7 @@ mod tests {
             archived: false,
             queue: vec![],
             queue_images: vec![],
-            settled: false, read_at: 0, settled_pull: 0, merged: false, phone_seen: None, pinned: false,
+            settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false,
             muted: false,
             unread: false,
             last_active: 0,

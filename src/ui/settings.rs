@@ -1323,7 +1323,7 @@ impl App {
         });
         section(ui, "Settle finished threads", |ui| {
             ui.add_space(8.0);
-            ui.label(RichText::new("After you've read the reply. Merged and closed pull requests settle at once.").color(p().muted));
+            ui.label(RichText::new("After this long with nothing new. A merged or closed pull request settles at once.").color(p().muted));
             ui.add_space(10.0);
             full_choice(ui, &mut next.settle_days, &[(0, "Never"), (1, "1 day"), (3, "3 days"), (7, "7 days")]);
             ui.add_space(10.0);

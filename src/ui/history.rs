@@ -595,19 +595,24 @@ impl App {
                     if open.clicked() {
                         self.open_thread(past.project.clone(), past.id.clone());
                     }
-                    if past.archived {
-                        let unarchive = ui.add(
+                    if past.archived || past.settled {
+                        let label = if past.archived { "Unarchive" } else { "Unsettle" };
+                        let restore = ui.add(
                             egui::Button::new((
                                 ico(icon::ARROW_COUNTER_CLOCKWISE).size(13.0).color(p().muted),
-                                RichText::new("Unarchive").font(medium(13.0)).color(p().text),
+                                RichText::new(label).font(medium(13.0)).color(p().text),
                             ))
                             .stroke(Stroke::new(1.0, p().line))
                             .corner_radius(CornerRadius::same(8))
                             .min_size(egui::vec2(0.0, 32.0)),
                         );
-                        unarchive.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Unarchive"));
-                        if unarchive.clicked() {
-                            self.core.set_archived(&past.id, false);
+                        restore.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+                        if restore.clicked() {
+                            if past.archived {
+                                self.core.set_archived(&past.id, false);
+                            } else {
+                                self.core.set_settled(&past.id, false);
+                            }
                         }
                     }
                 });

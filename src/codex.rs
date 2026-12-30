@@ -2272,7 +2272,7 @@ mod tests {
             archived: false,
             queue: vec![],
             queue_images: vec![],
-            settled: false, read_at: 0, settled_pull: 0, merged: false, phone_seen: None, pinned: false,
+            settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false,
             muted: false,
             unread: false,
             last_active: 0,
