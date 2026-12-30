@@ -1465,7 +1465,7 @@ fn summary(state: &State, t: &Thread) -> Value {
         "status": t.status,
         "group": group.key(),
         "groupLabel": group.heading(),
-        "statusLabel": status_label,
+        "statusLabel": if t.settled && !t.archived && !t.busy() { "Settled" } else { status_label },
         "activity": crate::ui::agent_activity(t),
         "lastActive": t.last_active,
         "branch": t.cwd.as_deref().filter(|cwd| cwd.contains("/.leo/worktrees/")).map(|cwd| state.branch_of(cwd)),
@@ -5599,6 +5599,7 @@ mod tests {
         assert_eq!(r.post("settle", Value::Null), 202);
         assert_eq!(ids(json!({"shelf": "settled"})), (1, 0));
         assert_eq!(r.read()["thread"]["settled"], true);
+        assert_eq!(r.read()["thread"]["statusLabel"], "Settled");
         assert_eq!(r.post("unsettle", Value::Null), 202);
         assert_eq!(r.read()["thread"]["settled"], false);
         assert_eq!(ids(json!({"shelf": "settled"})), (0, 0));
