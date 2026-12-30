@@ -246,25 +246,29 @@ impl Detail {
             fix_retry(ui, app, &only.url, target);
         });
         if reopen && let Some((text, _, _)) = &state.comment_error {
-            (self.comment_draft, self.reply_to) = (Some((text.clone(), true, false)), Some(id));
+            self.replies.insert(id, text.clone());
         }
-        let preview = |ui: &mut Ui| {
-            let reply = self.replies.get(&id).map(String::as_str).unwrap_or_default();
-            let enabled = !state.posting && !reply.trim().is_empty();
-            if ui.add_enabled(enabled, quiet_button(icon::EYE, "Preview reply")).clicked() {
-                let safe = github::post_text(reply, 32_000);
-                if !safe.is_empty() {
-                    let cleaned = safe != reply;
-                    (self.comment_draft, self.reply_to) = (Some((safe, true, cleaned)), Some(id));
-                }
-            }
+        let mut send = false;
+        let post = |ui: &mut Ui| {
+            let enabled = !state.posting && self.replies.get(&id).is_some_and(|reply| !reply.trim().is_empty());
+            send = ui.add_enabled(enabled, quiet_button(icon::ARROW_UP, "Post reply")).clicked();
         };
         let open = pull.pr.state == "OPEN";
-        footer(ui, preview, |ui| {
+        footer(ui, post, |ui| {
             if open {
                 fix_button(ui, app, pull, &only, target, FixLook::Primary);
             }
         });
+        if send && let Some(reply) = self.replies.get_mut(&id) {
+            let safe = github::post_text(reply, 32_000);
+            let adjusted = safe != *reply;
+            *reply = safe;
+            if adjusted {
+                app.toast_as(Tone::Warn, "Reply adjusted for mentions, hidden comments or length. Check it, then send again.");
+            } else if !reply.is_empty() && app.core.post_pull_comment(target.clone(), pull.clone(), reply.clone(), Some(id)) {
+                self.reply_to = Some(id);
+            }
+        }
     }
 }
 

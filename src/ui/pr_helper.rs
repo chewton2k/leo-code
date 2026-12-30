@@ -73,7 +73,13 @@ struct Detail {
     to_top: bool,
     preview: Option<Preview>,
     cleaned: bool,
-    comment_draft: Option<(String, bool, bool)>,
+    comment: String,
+    asking: bool,
+    adjusted: bool,
+    focus_box: bool,
+    box_height: f32,
+    follow: bool,
+    said_before: Option<usize>,
     edit: Option<(String, String, String)>,
     confirm_merge: Option<(u64, String)>,
     merge_job: Option<MergeJob>,
@@ -205,7 +211,8 @@ fn meta(ui: &mut Ui, pull: &PullInfo) {
 }
 
 /// Height the question box takes at the foot of a pull request.
-const ASK: f32 = 100.0;
+const ASK: f32 = 140.0;
+const BOX_TEXT: f32 = 40.0;
 
 fn resolve_request(base: &str) -> String {
     format!("This branch conflicts with `{base}`. Fetch `origin/{base}`, merge it into this branch and resolve the conflicts, keeping what both sides meant to do. Run the checks that cover the files you touched, then commit the merge. Do not push: I will review it first.")
@@ -260,24 +267,102 @@ fn detail_meta(ui: &mut Ui, pull: &PullInfo) {
     });
 }
 
-fn comment_head(ui: &mut Ui, who: &str, age: Option<String>, actions: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        person(ui, who, login_face(who).as_deref(), 18.0);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            actions(ui);
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.add(egui::Label::new(RichText::new(github::one_line(who, 80)).font(medium(12.5)).color(p().text)).truncate());
-                if let Some(age) = age.filter(|a| !a.is_empty()) {
-                    ui.add(egui::Label::new(RichText::new(age).size(12.0).color(p().faint)).truncate());
-                }
-            });
+fn head_line(ui: &mut Ui, who: &str, age: Option<String>, actions: impl FnOnce(&mut Ui)) {
+    ui.spacing_mut().item_spacing.x = 6.0;
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        actions(ui);
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add(egui::Label::new(RichText::new(github::one_line(who, 80)).font(medium(12.5)).color(p().text)).truncate());
+            if let Some(age) = age.filter(|a| !a.is_empty()) {
+                ui.add(egui::Label::new(RichText::new(age).size(12.0).color(p().faint)).truncate());
+            }
         });
     });
 }
 
+fn comment_head(ui: &mut Ui, who: &str, age: Option<String>, actions: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        person(ui, who, login_face(who).as_deref(), 18.0);
+        head_line(ui, who, age, actions);
+    });
+}
+
+fn on_rail(ui: &mut Ui, who: &str, more: bool, content: impl FnOnce(&mut Ui)) {
+    let rail = ui.painter().add(egui::Shape::Noop);
+    let row = ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        person(ui, who, login_face(who).as_deref(), 18.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            content(ui);
+        });
+    });
+    ui.add_space(12.0);
+    if more {
+        let x = row.response.rect.left() + 9.0;
+        let line = egui::Shape::line_segment([egui::pos2(x, row.response.rect.top() + 22.0), egui::pos2(x, ui.cursor().top() - 2.0)], Stroke::new(1.0, p().line));
+        ui.painter().set(rail, line);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Said {
+    Note(usize),
+    Review(usize),
+    Verdict(usize),
+}
+
+/// Everyone's comments, review comments and review verdicts, oldest first.
+fn conversation(pull: &PullInfo) -> Vec<Said> {
+    let mut said: Vec<(Option<i64>, Said)> = pull.comments.iter().enumerate().map(|(n, c)| (c.created_at, Said::Note(n))).collect();
+    said.extend(pull.pr.comments.iter().enumerate().filter(|(_, c)| !c.said.is_empty()).map(|(n, c)| (c.times.first().copied().flatten(), Said::Review(n))));
+    let wrote = |login: &str| pull.pr.comments.iter().any(|c| c.path.is_empty() && c.said.first().is_some_and(|(who, _, _)| who == login));
+    said.extend(pull.reviewers.iter().enumerate().filter(|(_, r)| matches!(r.state.as_str(), "APPROVED" | "CHANGES_REQUESTED") && !wrote(&r.login)).map(|(n, r)| (r.at, Said::Verdict(n))));
+    said.sort_by_key(|(at, _)| *at);
+    said.into_iter().map(|(_, said)| said).collect()
+}
+
+fn section_head(ui: &mut Ui, glyph: &str, title: &str, count: usize, right: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
+        ui.label(ico(glyph).size(15.0).color(p().muted));
+        ui.label(RichText::new(title).font(medium(14.0)).color(p().text));
+        if count > 0 {
+            Frame::new().fill(p().tint).corner_radius(6).inner_margin(Margin::symmetric(6, 0)).show(ui, |ui| ui.label(RichText::new(count.to_string()).size(11.5).color(p().muted)));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            right(ui);
+        });
+    });
+    ui.add_space(8.0);
+}
+
+fn audience(ui: &mut Ui, glyph: &str, words: &str) {
+    if ui.available_width() > 90.0 {
+        ui.label(RichText::new(words).size(11.5).color(p().faint));
+        ui.label(ico(glyph).size(12.0).color(p().faint));
+    }
+}
+
+fn section_end(ui: &mut Ui) {
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(8.0);
+}
+
+fn bubble(ui: &mut Ui, text: &str) {
+    let width = ui.available_width() * 0.85;
+    ui.with_layout(Layout::top_down(Align::Max), |ui| {
+        Frame::new().fill(p().tint).corner_radius(12).inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
+            ui.set_max_width(width);
+            ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p().text)).wrap());
+        });
+    });
+}
 fn add_to_chat(ui: &mut Ui, app: &mut App, number: u64, who: &str, body: &str) {
     let button = egui::Button::new(RichText::new("Add to chat").size(12.0).color(p().muted)).frame(false);
     if ui.add_enabled(!body.is_empty(), button).on_hover_text("Quote this in the message box").clicked() {
@@ -323,35 +408,23 @@ fn timeline_tab(ui: &mut Ui, pull: &PullInfo) {
     ui.label(RichText::new("Newest first").size(12.0).color(p().faint));
     ui.add_space(8.0);
     for (at, event) in events.iter().enumerate() {
-        let rail = ui.painter().add(egui::Shape::Noop);
-        let row = ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            person(ui, &event.who, login_face(&event.who).as_deref(), 18.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(at) = event.at {
-                            ui.label(RichText::new(history::age(now, at)).size(12.0).color(p().faint));
-                        }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let line = format!("{} {}", github::one_line(&event.who, 40), event.what);
-                            ui.add(egui::Label::new(RichText::new(line).size(12.5).color(p().text)).truncate());
-                        });
+        on_rail(ui, &event.who, at + 1 < events.len(), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(at) = event.at {
+                        ui.label(RichText::new(history::age(now, at)).size(12.0).color(p().faint));
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let line = format!("{} {}", github::one_line(&event.who, 40), event.what);
+                        ui.add(egui::Label::new(RichText::new(line).size(12.5).color(p().text)).truncate());
                     });
                 });
-                if !event.detail.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(&event.detail).size(12.0).color(p().muted)).truncate());
-                }
             });
+            if !event.detail.is_empty() {
+                ui.add(egui::Label::new(RichText::new(&event.detail).size(12.0).color(p().muted)).truncate());
+            }
         });
-        ui.add_space(12.0);
-        if at + 1 < events.len() {
-            let x = row.response.rect.left() + 9.0;
-            let line = egui::Shape::line_segment([egui::pos2(x, row.response.rect.top() + 22.0), egui::pos2(x, ui.cursor().top() - 2.0)], Stroke::new(1.0, p().line));
-            ui.painter().set(rail, line);
-        }
     }
 }
 
@@ -594,7 +667,6 @@ impl Detail {
             }
         }
         if self.preview.is_none()
-            && self.comment_draft.is_none()
             && self.edit.is_none()
             && self.loading.is_none()
             && self.checked.is_none_or(|at| self.error.is_none() && at.elapsed() > Duration::from_secs(60))
@@ -642,7 +714,15 @@ impl Detail {
         }
         if posted_comment.is_some() {
             app.toast_as(Tone::Good, "Comment posted");
-            self.reply_to = None;
+            match self.reply_to.take() {
+                Some(id) => {
+                    self.replies.remove(&id);
+                }
+                None => {
+                    self.comment.clear();
+                    self.said_before = Some(conversation(&pull).len());
+                }
+            }
             self.checked = None;
         }
         let state = session.lock().unwrap().clone();
@@ -654,11 +734,11 @@ impl Detail {
         }
         let mut start = self.command.take();
         if start.is_some() {
-            self.tab = DetailTab::Summary;
+            (self.tab, self.asking, self.follow) = (DetailTab::Summary, true, true);
         }
-        let height = (ui.available_height() - ASK).max(50.0);
+        let height = (ui.available_height() - self.box_height.max(ASK)).max(50.0);
         let mut scroll = egui::ScrollArea::vertical().id_salt(("pull-detail", &pull.pr.url)).max_height(height).auto_shrink([false, false]);
-        if std::mem::take(&mut self.to_top) || start.is_some() {
+        if std::mem::take(&mut self.to_top) {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
         let mut focus = false;
@@ -692,9 +772,15 @@ impl Detail {
             }
             ui.add_space(8.0);
         });
-        self.ask_box(ui, app, &target, &pull, signed, busy, focus, &mut start);
+        let top = ui.cursor().top();
+        self.compose_box(ui, app, &target, &pull, &state, signed, busy, focus, &mut start);
+        let used = ui.cursor().top() - top;
+        if (used - self.box_height).abs() > 0.5 {
+            self.box_height = used;
+            ui.ctx().request_repaint();
+        }
         if let Some((action, question)) = start {
-            self.tab = DetailTab::Summary;
+            (self.tab, self.asking, self.follow) = (DetailTab::Summary, true, true);
             app.core.answer_pull(target.clone(), pull.clone(), action, question, signed);
         }
         self.dialogs(ui, app, target, &pull, &state);
@@ -756,7 +842,7 @@ impl Detail {
                 self.check_log_jobs.clear();
                 self.check_logs_head = None;
             }
-            Some(Menu::Comment) => (self.comment_draft, self.reply_to) = (Some((String::new(), false, false)), None),
+            Some(Menu::Comment) => (self.tab, self.asking, self.focus_box) = (DetailTab::Summary, false, true),
             Some(Menu::Describe) => self.command = Some((Action::Describe, String::new())),
             None => {}
         }
@@ -835,21 +921,6 @@ impl Detail {
                 }
             } else if !close {
                 self.edit = Some((title, body, error));
-            }
-        }
-        if let Some((mut text, mut previewing, mut cleaned)) = self.comment_draft.take() {
-            let (close, send) = comment_dialog(ui.ctx(), pull, &mut text, &mut previewing, &mut cleaned, self.reply_to.is_some());
-            if send {
-                self.to_top = true;
-                if !app.core.post_pull_comment(target, pull.clone(), text.clone(), self.reply_to) {
-                    self.comment_draft = Some((text, previewing, cleaned));
-                } else if let Some(id) = self.reply_to {
-                    self.replies.remove(&id);
-                }
-            } else if !close {
-                self.comment_draft = Some((text, previewing, cleaned));
-            } else if let Some(id) = self.reply_to {
-                self.replies.insert(id, text);
             }
         }
     }
@@ -991,7 +1062,10 @@ impl Detail {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn ask_box(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, signed: [bool; 3], busy: bool, focus: bool, start: &mut Option<(Action, String)>) {
+    fn compose_box(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, state: &Session, signed: [bool; 3], busy: bool, focus: bool, start: &mut Option<(Action, String)>) {
+        if focus {
+            self.asking = true;
+        }
         let (mut settings, walled) = {
             let st = app.core.lock();
             let walled = target.thread.as_deref().and_then(|id| st.thread(id)).is_some_and(|t| t.walled || t.fixing());
@@ -1002,65 +1076,129 @@ impl Detail {
         options.extend(allowed.iter().map(|&by| (Some(by), by.short_label())));
         let mut selected = settings.pr_provider.filter(|p| allowed.contains(p));
         ui.add_space(4.0);
+        if !self.asking
+            && let Some((body, None, error)) = &state.comment_error
+        {
+            ui.add(egui::Label::new(RichText::new(error).color(p().bad)).wrap());
+            if *body != self.comment && ui.button("Reopen comment").clicked() {
+                self.comment = body.clone();
+            }
+        }
         Frame::new().stroke(Stroke::new(1.0, p().line)).fill(p().raised).corner_radius(12).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.question)
-                    .id_salt(("pr-ask", &pull.pr.url))
-                    .hint_text("Ask about this PR…")
-                    .frame(Frame::NONE)
-                    .desired_width(f32::INFINITY),
-            );
-            if self.question.is_empty() {
-                self.finding = None;
-            }
-            if focus {
-                edit.request_focus();
-            }
-            let ready = !busy && !self.question.trim().is_empty();
-            let mut ask = ready && edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for action in [Action::Explain, Action::Review] {
-                    let button = egui::Button::new(RichText::new(action.label()).size(12.0).color(p().muted))
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::new(1.0, p().line))
-                        .corner_radius(13)
-                        .min_size(egui::vec2(0.0, 26.0));
-                    let response = ui.add_enabled(!busy, button);
-                    if response.clicked() && !response.double_clicked() {
-                        *start = Some((action, String::new()));
-                        self.to_top = true;
-                    }
+            choice(ui, &mut self.asking, &[(false, "Comment"), (true, "Ask agent")]);
+            ui.add_space(6.0);
+            if self.asking {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.question)
+                        .id_salt(("pr-ask", &pull.pr.url))
+                        .hint_text("Ask about this PR…")
+                        .frame(Frame::NONE)
+                        .min_size(egui::vec2(0.0, BOX_TEXT))
+                        .desired_width(f32::INFINITY),
+                );
+                if self.question.is_empty() {
+                    self.finding = None;
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ask |= icon_button(ui, icon::ARROW_UP, "Ask", ready, ready).on_hover_text("Ask").clicked();
-                    let chosen = options.iter().find(|(by, _)| *by == selected).map_or("Auto", |(_, label)| *label);
-                    let mut changed = false;
-                    egui::ComboBox::from_id_salt("pr-provider")
-                        .width((ui.available_width() - 4.0).clamp(20.0, 72.0))
-                        .truncate()
-                        .selected_text(RichText::new(chosen).size(12.0).color(p().muted))
-                        .show_ui(ui, |ui| {
-                            for &(by, label) in &options {
-                                changed |= ui.selectable_value(&mut selected, by, label).changed();
-                            }
-                        })
-                        .response
-                        .on_hover_text("Which agent answers");
-                    if changed {
-                        settings.pr_provider = selected;
-                        app.core.save_settings(settings.clone());
+                if focus {
+                    edit.request_focus();
+                }
+                let ready = !busy && !self.question.trim().is_empty();
+                let mut ask = ready && edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for action in [Action::Explain, Action::Review] {
+                        let button = egui::Button::new(RichText::new(action.label()).size(12.0).color(p().muted))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0, p().line))
+                            .corner_radius(13)
+                            .min_size(egui::vec2(0.0, 26.0));
+                        let response = ui.add_enabled(!busy, button);
+                        if response.clicked() && !response.double_clicked() {
+                            *start = Some((action, String::new()));
+                            self.to_top = true;
+                        }
                     }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ask |= icon_button(ui, icon::ARROW_UP, "Ask", ready, ready).on_hover_text("Ask").clicked();
+                        let chosen = options.iter().find(|(by, _)| *by == selected).map_or("Auto", |(_, label)| *label);
+                        let mut changed = false;
+                        egui::ComboBox::from_id_salt("pr-provider")
+                            .width((ui.available_width() - 4.0).clamp(20.0, 72.0))
+                            .truncate()
+                            .selected_text(RichText::new(chosen).size(12.0).color(p().muted))
+                            .show_ui(ui, |ui| {
+                                for &(by, label) in &options {
+                                    changed |= ui.selectable_value(&mut selected, by, label).changed();
+                                }
+                            })
+                            .response
+                            .on_hover_text("Which agent answers");
+                        if changed {
+                            settings.pr_provider = selected;
+                            app.core.save_settings(settings.clone());
+                        }
+                    });
                 });
-            });
-            if ask && ready {
-                *start = Some((Action::Ask(self.finding.take()), std::mem::take(&mut self.question)));
-                self.to_top = true;
+                if ask && ready {
+                    *start = Some((Action::Ask(self.finding.take()), std::mem::take(&mut self.question)));
+                    self.to_top = true;
+                }
+            } else {
+                self.comment_field(ui, app, target, pull, state.posting);
             }
         });
         ui.add_space(8.0);
+    }
+
+    fn comment_field(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, posting: bool) {
+        let id = egui::Id::new(("pr-comment", &pull.pr.url));
+        let ready = !posting && !self.comment.trim().is_empty();
+        let mut send = ready && ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
+        let edit = egui::ScrollArea::vertical().id_salt("pr-comment-scroll").max_height(120.0).show(ui, |ui| {
+            ui.add_enabled(
+                !posting,
+                egui::TextEdit::multiline(&mut self.comment)
+                    .id(id)
+                    .hint_text("Write a comment…")
+                    .frame(Frame::NONE)
+                    .desired_rows(1)
+                    .min_size(egui::vec2(0.0, BOX_TEXT))
+                    .desired_width(f32::INFINITY),
+            )
+        }).inner;
+        if std::mem::take(&mut self.focus_box) {
+            edit.request_focus();
+        }
+        if edit.changed() {
+            self.adjusted = false;
+        }
+        if self.adjusted {
+            ui.add(egui::Label::new(RichText::new("Text adjusted for mentions, hidden comments or length. Check it, then send again.").size(12.0).color(p().warn)).wrap());
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                send |= icon_button(ui, icon::ARROW_UP, "Post comment", ready, ready).on_hover_text("Post comment  ⌘↵").clicked();
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let words = if posting { "Sending to GitHub…" } else { "Posts to GitHub" };
+                    ui.add(egui::Label::new(RichText::new(words).size(12.0).color(p().faint)).truncate());
+                });
+            });
+        });
+        if send {
+            self.send_comment(app, target, pull);
+        }
+    }
+
+    fn send_comment(&mut self, app: &mut App, target: &Target, pull: &Arc<PullInfo>) {
+        let safe = github::post_text(&self.comment, 32_000);
+        self.adjusted = safe != self.comment;
+        self.comment = safe;
+        if !self.adjusted && !self.comment.is_empty() && app.core.post_pull_comment(target.clone(), pull.clone(), self.comment.clone(), None) {
+            self.reply_to = None;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1076,39 +1214,6 @@ impl Detail {
         start: &mut Option<(Action, String)>,
     ) -> bool {
         let mut focus = false;
-        if let Some(action) = state.running {
-            guide(ui, true, &format!("{} · Reading the diff…", action.label()));
-        }
-        if let Some(error) = &state.error {
-            ui.colored_label(p().bad, error);
-        }
-        if state.posting {
-            guide(ui, true, "Sending to GitHub…");
-        }
-        if let Some((preview, error)) = &state.failed_post {
-            ui.colored_label(p().bad, error);
-            if ui.button("Reopen preview").clicked() {
-                self.preview = Some(preview.clone());
-            }
-        }
-        if let Some((body, reply_to, error)) = &state.comment_error {
-            ui.colored_label(p().bad, error);
-            if ui.button(if reply_to.is_some() { "Reopen reply" } else { "Reopen comment" }).clicked() {
-                (self.comment_draft, self.reply_to) = (Some((body.clone(), true, false)), *reply_to);
-            }
-        }
-        for (index, answer) in state.answers.iter().enumerate().rev() {
-            ui.push_id(index, |ui| {
-                if answer.action == Action::Review {
-                    focus |= self.review_answer(ui, ReviewCall { app, target, pull, session, state, index, busy, start });
-                } else {
-                    focus |= self.answer(ui, app, pull, state, index, answer);
-                }
-            });
-            ui.add_space(4.0);
-            ui.separator();
-            ui.add_space(4.0);
-        }
         if !pull.reviewers.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
@@ -1126,16 +1231,13 @@ impl Detail {
             ui.separator();
             ui.add_space(4.0);
         }
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Description").size(12.0).color(p().faint));
+        section_head(ui, icon::TEXT_ALIGN_LEFT, "Description", 0, |ui| {
             if pull.mine {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let edit = ui.add_enabled(!busy, egui::Button::new(ico(icon::PENCIL_SIMPLE).size(13.0).color(p().muted)).frame_when_inactive(false));
-                    edit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !busy, "Edit description"));
-                    if edit.on_hover_text("Edit description").clicked() {
-                        self.edit = Some((pull.pr.title.clone(), pull.body.clone(), String::new()));
-                    }
-                });
+                let edit = ui.add_enabled(!busy, egui::Button::new(ico(icon::PENCIL_SIMPLE).size(13.0).color(p().muted)).frame_when_inactive(false));
+                edit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !busy, "Edit description"));
+                if edit.on_hover_text("Edit description").clicked() {
+                    self.edit = Some((pull.pr.title.clone(), pull.body.clone(), String::new()));
+                }
             }
         });
         let body = github::readable(&pull.body, 16_000);
@@ -1144,50 +1246,104 @@ impl Detail {
         } else {
             rich(ui, &mut app.side_md, "pull-body", &body);
         }
-        let now = crate::core::unix_now();
-        let reviews = pull.pr.comments.iter().filter(|c| !c.said.is_empty()).count();
-        let count = pull.comments.len() + reviews;
-        ui.add_space(6.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            let label = if count == 0 { "Comments".into() } else { format!("Comments · {count}") };
-            ui.label(RichText::new(label).size(12.0).color(p().faint));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let add = egui::Button::new(RichText::new("Add comment").size(12.0).color(p().muted)).frame(false);
-                if ui.add_enabled(!busy, add).clicked() {
-                    (self.comment_draft, self.reply_to) = (Some((String::new(), false, false)), None);
+        section_end(ui);
+        self.comments(ui, app, target, pull);
+        section_end(ui);
+        section_head(ui, icon::SPARKLE, "Agent answers", 0, |ui| audience(ui, icon::LOCK_SIMPLE, "Only you"));
+        for (index, answer) in state.answers.iter().enumerate() {
+            ui.push_id(index, |ui| {
+                bubble(ui, if answer.question.is_empty() { answer.action.label() } else { &answer.question });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add(provider_logo(answer.by, 13.0));
+                    ui.label(RichText::new(answer.by.short_label()).font(medium(12.5)).color(p().text));
+                });
+                ui.add_space(2.0);
+                if answer.action == Action::Review {
+                    focus |= self.review_answer(ui, ReviewCall { app, target, pull, session, state, index, busy, start });
+                } else {
+                    focus |= self.answer(ui, app, pull, state, index, answer);
                 }
             });
-        });
-        for (n, c) in pull.comments.iter().enumerate() {
-            ui.add_space(8.0);
-            let body = github::readable(&c.body, 4096);
-            comment_head(ui, &c.author, c.created_at.map(|at| history::age(now, at)), |ui| {
-                add_to_chat(ui, app, pull.pr.number, &c.author, &body);
-            });
-            if !body.is_empty() {
-                ui.add_space(3.0);
-                rich(ui, &mut app.side_md, &format!("pull-comment-{n}"), &body);
+            ui.add_space(14.0);
+        }
+        if state.answers.is_empty() && state.running.is_none() {
+            ui.add(egui::Label::new(RichText::new("Ask about this pull request below.").color(p().faint)).wrap());
+        }
+        if let Some(action) = state.running {
+            guide(ui, true, &format!("{} · Reading the diff…", action.label()));
+            if std::mem::take(&mut self.follow) {
+                ui.scroll_to_cursor(Some(Align::BOTTOM));
             }
         }
-        for c in &pull.pr.comments {
-            let Some((who, _, _)) = c.said.first() else { continue };
-            ui.add_space(8.0);
-            let texts: Vec<String> = c.said.iter().map(|(_, _, text)| github::readable(text, 1536)).filter(|t| !t.is_empty()).collect();
-            comment_head(ui, who, c.times.first().copied().flatten().map(|at| history::age(now, at)), |ui| {
-                add_to_chat(ui, app, pull.pr.number, who, &format!("{}\n{}", c.place(), texts.join("\n\n")));
-                if !c.answered && pull.pr.state == "OPEN" {
-                    let only = Pr { checks: vec![], comments: vec![c.clone()], ..pull.pr.clone() };
-                    fix_button(ui, app, pull, &only, target, FixLook::Word);
-                }
-            });
-            self.place_link(ui, c);
-            for (n, text) in texts.iter().enumerate() {
-                ui.add_space(3.0);
-                rich(ui, &mut app.side_md, &format!("review-comment-{}-{n}", c.id), text);
+        if let Some(error) = &state.error {
+            ui.colored_label(p().bad, error);
+        }
+        if let Some((preview, error)) = &state.failed_post {
+            ui.colored_label(p().bad, error);
+            if ui.button("Reopen preview").clicked() {
+                self.preview = Some(preview.clone());
             }
         }
         focus
+    }
+
+    fn comments(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>) {
+        let now = crate::core::unix_now();
+        let said = conversation(pull);
+        section_head(ui, icon::CHAT_CIRCLE, "Comments", said.len(), |ui| audience(ui, icon::GITHUB_LOGO, "On GitHub"));
+        if said.is_empty() {
+            ui.label(RichText::new("No comments yet.").color(p().faint));
+        }
+        let age = |at: Option<i64>| at.map(|at| history::age(now, at));
+        for (at, entry) in said.iter().enumerate() {
+            let more = at + 1 < said.len();
+            match *entry {
+                Said::Note(n) => {
+                    let c = &pull.comments[n];
+                    let body = github::readable(&c.body, 4096);
+                    on_rail(ui, &c.author, more, |ui| {
+                        ui.horizontal(|ui| head_line(ui, &c.author, age(c.created_at), |ui| add_to_chat(ui, app, pull.pr.number, &c.author, &body)));
+                        if !body.is_empty() {
+                            rich(ui, &mut app.side_md, &format!("pull-comment-{n}"), &body);
+                        }
+                    });
+                }
+                Said::Review(n) => {
+                    let c = &pull.pr.comments[n];
+                    let Some((who, _, _)) = c.said.first() else { continue };
+                    let texts: Vec<String> = c.said.iter().map(|(_, _, text)| github::readable(text, 1536)).filter(|t| !t.is_empty()).collect();
+                    on_rail(ui, who, more, |ui| {
+                        ui.horizontal(|ui| {
+                            head_line(ui, who, age(c.times.first().copied().flatten()), |ui| {
+                                add_to_chat(ui, app, pull.pr.number, who, &format!("{}\n{}", c.place(), texts.join("\n\n")));
+                                if !c.answered && pull.pr.state == "OPEN" {
+                                    let only = Pr { checks: vec![], comments: vec![c.clone()], ..pull.pr.clone() };
+                                    fix_button(ui, app, pull, &only, target, FixLook::Word);
+                                }
+                            });
+                        });
+                        self.place_link(ui, c);
+                        for (i, text) in texts.iter().enumerate() {
+                            rich(ui, &mut app.side_md, &format!("review-comment-{}-{i}", c.id), text);
+                        }
+                    });
+                }
+                Said::Verdict(n) => {
+                    let r = &pull.reviewers[n];
+                    let (_, color, word) = review_word(&r.state);
+                    on_rail(ui, &r.login, more, |ui| {
+                        ui.horizontal(|ui| head_line(ui, &r.login, age(r.at), |_| {}));
+                        ui.label(RichText::new(word).size(12.0).color(color));
+                    });
+                }
+            }
+        }
+        if self.said_before.is_some_and(|before| said.len() > before) {
+            self.said_before = None;
+            ui.scroll_to_cursor(Some(Align::BOTTOM));
+        }
     }
 
     /// Where a review comment sits in the code, which opens it. A review's own text has no line.
@@ -1667,16 +1823,6 @@ impl Detail {
     }
 
     fn answer(&mut self, ui: &mut Ui, app: &mut App, pull: &Arc<PullInfo>, state: &Session, index: usize, answer: &Answer) -> bool {
-        ui.horizontal_wrapped(|ui| {
-            let title = match answer.action {
-                Action::Explain => "Explanation",
-                Action::Review => "Review",
-                Action::Describe => "Draft",
-                Action::Ask(_) => "Answer",
-            };
-            ui.label(RichText::new(title).font(medium(15.0)).color(p().text));
-            ui.label(RichText::new(answer.by.short_label()).size(12.0).color(p().muted));
-        });
         let stale = answer.head != pull.pr.head;
         if stale {
             ui.colored_label(p().warn, "This PR has new commits since this answer.");
@@ -1687,16 +1833,18 @@ impl Detail {
         if answer.skipped > 0 {
             ui.label(RichText::new(format!("Findings left out: {}", answer.skipped)).size(12.0).color(p().muted));
         }
-        if !answer.question.is_empty() {
-            ui.add(egui::Label::new(RichText::new(&answer.question).font(medium(13.0))).wrap());
-        }
         inert(ui, &mut app.side_md, &format!("pull-answer-{index}"), &github::without_links(&github::clean_text(&answer.text, 32_000)));
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if answer.action == Action::Describe && ui.button("Copy").clicked() {
                 ui.ctx().copy_text(answer.text.clone());
             }
-            if let Some(url) = state.posted.get(&index) {
+            if answer.action != Action::Describe {
+                if ui.button("Use as comment").clicked() {
+                    self.comment = github::post_text(&answer.text, 32_000);
+                    (self.asking, self.focus_box) = (false, true);
+                }
+            } else if let Some(url) = state.posted.get(&index) {
                 ui.hyperlink_to("Posted on GitHub", url);
             } else if !state.posting && ui.button("Preview post…").clicked() {
                 self.preview = Some(Preview::new(pull.clone(), index, answer));
@@ -1887,64 +2035,6 @@ fn edit_dialog(ctx: &egui::Context, pull: &PullInfo, title: &mut String, body: &
     });
     let close = cancel || modal.should_close();
     (close, save && !close, write && !close)
-}
-
-fn comment_dialog(ctx: &egui::Context, pull: &PullInfo, text: &mut String, previewing: &mut bool, cleaned: &mut bool, reply: bool) -> (bool, bool) {
-    let (mut cancel, mut send) = (false, false);
-    let pr = &pull.pr;
-    let (_, owner, repo) = github::repo_of(&pr.url).unwrap();
-    let modal = dialog(ctx, egui::Id::new("comment-pull")).show(ctx, |ui| {
-        ui.set_width((ctx.content_rect().width() - 80.0).clamp(240.0, 500.0));
-        ui.label(RichText::new(format!("{owner}/{repo} #{}", pr.number)).font(medium(16.0)));
-        if *previewing {
-            ui.label(format!("Confirm this {} before posting it as your GitHub account.", if reply { "reply" } else { "comment" }));
-            egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.4).show(ui, |ui| {
-                Frame::new().fill(p().page).stroke(Stroke::new(1.0, p().line)).corner_radius(8).inner_margin(10).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    rich(ui, &mut Default::default(), "comment-preview", &github::readable(text, 32_000));
-                });
-            });
-            if *cleaned {
-                ui.colored_label(p().warn, "Text adjusted for mentions, hidden comments or length. Check the updated preview.");
-            }
-            ui.horizontal_wrapped(|ui| {
-                cancel = ui.button("Cancel").clicked();
-                if ui.button("Edit").clicked() {
-                    *previewing = false;
-                    *cleaned = false;
-                }
-                let post = ui.add_enabled(!text.trim().is_empty(), primary_button(if reply { "Post reply" } else { "Post comment" }));
-                if post.clicked() && !post.double_clicked() {
-                    let safe = github::post_text(text, 32_000);
-                    *cleaned = safe != *text;
-                    *text = safe;
-                    send = !*cleaned && !text.is_empty();
-                }
-            });
-        } else {
-            ui.label(if reply { "Write a reply to preview before posting." } else { "Write a comment to preview before posting." });
-            ui.add(
-                egui::TextEdit::multiline(text)
-                    .hint_text("Write your comment…")
-                    .margin(Margin::symmetric(10, 8))
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(4),
-            );
-            ui.horizontal_wrapped(|ui| {
-                cancel = ui.button("Cancel").clicked();
-                if ui.add_enabled(!text.trim().is_empty(), primary_button("Preview…")).clicked() {
-                    let safe = github::post_text(text, 32_000);
-                    *cleaned = safe != *text;
-                    *text = safe;
-                    if !text.is_empty() {
-                        *previewing = true;
-                    }
-                }
-            });
-        }
-    });
-    let close = cancel || modal.should_close();
-    (close, send && !close)
 }
 
 fn confirm(ctx: &egui::Context, preview: &mut Preview, answer: &Answer, cleaned: &mut bool) -> (bool, bool) {
@@ -2292,7 +2382,12 @@ mod tests {
             browser.detail = Some(detail);
             let summary = draw(&mut app, &mut browser, width);
             assert!(summary.contains("feature/retry") && summary.contains("Uploads retry.") && !summary.contains('\u{1b}') && !summary.contains("<!--"), "{summary}");
-            assert!(["sam", "Add comment", "1 failed", "Add to chat", "Explain", "Review", "Auto"].iter().all(|word| summary.contains(word)), "{summary}");
+            assert!(["sam", "1 failed", "Add to chat", "Description", "Comments", "Agent answers", "Comment", "Ask agent"].iter().all(|word| summary.contains(word)), "{summary}");
+            browser.detail.as_mut().unwrap().asking = true;
+            draw(&mut app, &mut browser, width);
+            let asking = draw(&mut app, &mut browser, width);
+            assert!(["Explain", "Review", "Auto"].iter().all(|word| asking.contains(word)), "{asking}");
+            browser.detail.as_mut().unwrap().asking = false;
             let modal = draw(&mut app, &mut browser, width);
             assert!(modal.contains("Confirm merge"), "{modal}");
             detail = browser.detail.take().unwrap();
@@ -2328,21 +2423,35 @@ mod tests {
             browser.detail = Some(detail);
             draw(&mut app, &mut browser, width);
             let comment = draw(&mut app, &mut browser, width);
-            assert!(comment.contains("#42") && comment.contains("retry();") && comment.contains("Check cancelled state.") && comment.contains("Preview reply"), "{comment}");
+            assert!(comment.contains("#42") && comment.contains("retry();") && comment.contains("Check cancelled state.") && comment.contains("Post reply"), "{comment}");
             detail = browser.detail.take().unwrap();
             detail.sub = None;
         }
         detail.tab = DetailTab::Summary;
-        detail.comment_draft = Some(("hello @team <!--no-->".into(), true, true));
-        detail.reply_to = None;
+        detail.comment = "hello @team <!--no-->".into();
+        let target = helper::Target { project: project.clone(), thread: None, cwd: dir.0.to_str().unwrap().into() };
+        detail.send_comment(&mut app, &target, &info);
+        assert!(detail.adjusted && !detail.comment.contains("<!--") && detail.reply_to.is_none(), "{}", detail.comment);
+        assert!(!core.pull_session(&project, &info.pr.url).lock().unwrap().posting, "changed text is shown before anything is sent");
         browser.detail = Some(detail);
         draw(&mut app, &mut browser, 320.0);
-        let modal = draw(&mut app, &mut browser, 320.0);
-        assert!(modal.contains("Post comment") && modal.contains("Edit") && modal.contains("adjusted"), "{modal}");
+        let box_ = draw(&mut app, &mut browser, 320.0);
+        assert!(box_.contains("adjusted") && box_.contains("Posts to GitHub"), "{box_}");
 
         app.open_pull("https://github.com/team/repo/pull/99".into());
         assert!(app.editor.tab == changes::RightTab::Pulls && app.show_changes);
         assert_eq!(app.pull_browser.detail.unwrap().number, Some(99));
+    }
+
+    #[test]
+    fn a_pull_requests_conversation_holds_everyone_oldest_first() {
+        let mut info = pull();
+        info.comments = vec![github::PullComment { author: "sam".into(), body: "Later".into(), created_at: Some(30) }];
+        let said = |id, path: &str, who: &str, at| github::Comment { id, path: path.into(), line: None, answered: false, said: vec![(who.into(), true, "x".into())], times: vec![Some(at)], hunk: String::new() };
+        info.pr.comments = vec![said(1, "src/a.rs", "mira", 10), said(2, "", "noor", 20)];
+        let verdict = |login: &str, state: &str, at| github::Reviewer { login: login.into(), state: state.into(), at: Some(at) };
+        info.reviewers = vec![verdict("noor", "CHANGES_REQUESTED", 20), verdict("lee", "APPROVED", 40), verdict("kai", "REQUESTED", 50)];
+        assert_eq!(conversation(&info), [Said::Review(0), Said::Review(1), Said::Note(0), Said::Verdict(1)]);
     }
 
     #[test]
