@@ -3912,10 +3912,11 @@ pub(super) fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache
     ui.visuals_mut().widgets.noninteractive.fg_stroke.color = ink;
     ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0, p().line);
     ui.visuals_mut().code_bg_color = CHIP_MARK;
-    ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(18.0));
     // CommonMark centres its copy button at (right - icon_width / 2 - pad.x, top + 2 * pad.y): 8 pt inside the block corner.
     ui.spacing_mut().button_padding = egui::vec2(8.0, 3.5);
     let body = egui::TextStyle::Body.resolve(ui.style()).size;
+    let heading = if body < 14.0 { body + 1.5 } else { 18.0 };
+    ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(heading));
     ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, prose_code(body - 1.5));
     let chips = ui.painter().add(egui::Shape::Noop);
     ui.push_id(id, |ui| markdown_content(ui, cache, text, (width - 32.0).max(0.0)));

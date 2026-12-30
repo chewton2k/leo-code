@@ -173,6 +173,11 @@ impl Detail {
                 fix_retry(ui, app, &only.url, target);
             }
         });
+        let copyable = match log {
+            Some(Ok(log)) => Some(github::clean_text(&log.log, 16_000)),
+            _ => None,
+        };
+        let mut copied = false;
         if retry {
             self.check_logs.remove(&key);
         }
@@ -181,6 +186,12 @@ impl Detail {
         }
         let rerunnable = github::job_of(&check.link, &pull.pr).is_some();
         let rerun = |ui: &mut Ui| {
+            if let Some(text) = &copyable
+                && ui.add(quiet_button(icon::COPY, "Copy log")).clicked()
+            {
+                ui.ctx().copy_text(text.clone());
+                copied = true;
+            }
             if rerunnable {
                 let running = self.rerun.is_some();
                 let button = quiet_button(icon::ARROWS_CLOCKWISE, if running { "Rerunning…" } else { "Rerun" });
@@ -191,6 +202,9 @@ impl Detail {
             }
         };
         footer(ui, rerun, |ui| fix_button(ui, app, pull, &only, target, FixLook::Primary));
+        if copied {
+            app.toast("Copied the check log");
+        }
     }
 
     fn comment_view(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, state: &Session, id: u64) {

@@ -329,7 +329,7 @@ fn section_head(ui: &mut Ui, glyph: &str, title: &str, count: usize, right: impl
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 7.0;
         ui.label(ico(glyph).size(15.0).color(p().muted));
-        ui.label(RichText::new(title).font(medium(14.0)).color(p().text));
+        ui.label(RichText::new(title).font(medium(15.5)).color(p().text));
         if count > 0 {
             Frame::new().fill(p().tint).corner_radius(6).inner_margin(Margin::symmetric(6, 0)).show(ui, |ui| ui.label(RichText::new(count.to_string()).size(11.5).color(p().muted)));
         }
@@ -1999,7 +1999,10 @@ fn delta_style(delta: Delta) -> Option<(&'static str, Color32)> {
 }
 
 pub(super) fn rich(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str) {
-    ui.scope(|ui| super::thread::markdown(ui, cache, id, text, p().text, false));
+    ui.scope(|ui| {
+        ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(13.0));
+        super::thread::markdown(ui, cache, id, text, p().text, false);
+    });
     ui.ctx().output_mut(|out| {
         out.commands.retain(|command| !matches!(command, egui::OutputCommand::OpenUrl(open) if !(open.url.starts_with("https://") || open.url.starts_with("http://"))));
     });
