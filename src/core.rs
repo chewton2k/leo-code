@@ -2571,6 +2571,7 @@ impl Core {
             let paths = crate::git::edited_paths(dir, before, &after, deadline.saturating_duration_since(Instant::now()))?;
             Ok((after, paths))
         });
+        let lines = result.as_ref().ok().and_then(|(after, _)| crate::git::line_counts(dir, before, after, Duration::from_secs(3)).ok());
         self.update(|st| {
             let mut windows = self.change_turns.lock().unwrap();
             if !windows.get(thread).is_some_and(|w| w.turn == turn) {
@@ -2578,10 +2579,17 @@ impl Core {
             }
             let window = windows.remove(thread).unwrap();
             if let (Ok((after, paths)), Some(t)) = (result, st.thread_mut_if(thread, |t| t.active_turn(turn))) {
+                let mut changed = TurnChanged { turn, ..Default::default() };
                 // shortcut: concurrent turns in one checkout can only claim paths their provider reported.
                 for path in paths.into_iter().filter(|p| !window.shared || window.reported.contains(p)) {
+                    if let Some((added, removed)) = lines.as_ref().and_then(|lines| lines.get(&path)) {
+                        changed.files += 1;
+                        changed.added += added;
+                        changed.removed += removed;
+                    }
                     t.change_trees.entry(path).or_insert_with(|| (before.to_owned(), String::new())).1 = after.clone();
                 }
+                t.harness.changed = (changed.files > 0).then_some(changed);
             }
         });
     }
@@ -2631,9 +2639,11 @@ impl Core {
                     notice.detail = expected;
                 }
                 self.edit(thread, |t| {
+                    t.harness.changed = None;
                     t.items.push(notice);
                     self.save_thread(t);
                 });
+                self.update(|st| self.store.save_meta(st));
             }
             Err(e) => self.notice(thread, format!("Could not undo: {e}")),
         }
@@ -4831,6 +4841,8 @@ pub(crate) mod tests {
         git_in(&repo, &["add", "shell.txt"]);
         git_in(&repo, &["commit", "-qm", "via shell"]);
         capture(&first, 1);
+        let changed = |id: &str| core.lock().thread(id).unwrap().harness.changed;
+        assert_eq!(changed(&first), Some(crate::state::TurnChanged { turn: 1, files: 1, added: 1, removed: 0 }));
 
         start(&first, 2);
         start(&second, 1);
@@ -4840,6 +4852,7 @@ pub(crate) mod tests {
         core.change_turns.lock().unwrap().get_mut(&second).unwrap().reported.insert("second.txt".into());
         capture(&first, 2);
         capture(&second, 1);
+        assert_eq!(changed(&first), Some(crate::state::TurnChanged { turn: 2, files: 1, added: 1, removed: 0 }));
         std::fs::write(repo.join("shell.txt"), "later change\n").unwrap();
 
         let read = |id| {
@@ -7869,6 +7882,29 @@ pub(crate) mod tests {
         assert!(core.undo_count(&id, "missing").is_err());
         core.edit(&other, |t| t.archived = true);
         assert!(core.can_undo(&id));
+    }
+
+    #[test]
+    fn undo_drops_the_card_for_the_changes_it_reverted() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let cwd = dir.0.join("repo");
+        std::fs::create_dir(&cwd).unwrap();
+        git_in(&cwd, &["init", "-q"]);
+        let path = cwd.to_string_lossy().into_owned();
+        let tree = crate::git::snapshot(&path, Duration::from_secs(10)).unwrap();
+        std::fs::write(cwd.join("new.txt"), "added\n").unwrap();
+        core.edit(&id, |t| {
+            t.cwd = Some(path.clone());
+            let mut asked = Item::new(Kind::User, "add a file");
+            asked.snapshot = Some(tree.clone());
+            t.items.push(asked);
+            t.harness.changed = Some(TurnChanged { turn: t.turn, files: 1, added: 1, removed: 0 });
+        });
+        let item = core.lock().thread(&id).unwrap().items[0].id.clone();
+        core.undo(&id, &item);
+        assert!(!cwd.join("new.txt").exists());
+        assert_eq!(core.lock().thread(&id).unwrap().harness.changed, None);
     }
 
     #[test]

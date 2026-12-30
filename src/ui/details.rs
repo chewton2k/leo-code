@@ -360,12 +360,9 @@ impl App {
             self.pr_rows(ui, &pr, false);
         }
         let mut open_tab = None;
-        if line(ui, "Commit", icon::GIT_COMMIT, p().muted, |ui| name(ui, "Commit")).clicked() {
-            open_tab = Some(changes::RightTab::Changes);
-        }
         let totals = self.side.git.totals;
         let changed = line(ui, "Changes", icon::GIT_DIFF, p().muted, |ui| {
-            name(ui, "Changes vs main");
+            name(ui, "Changes");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| match totals {
                 Some((added, removed)) => counts(ui, added, removed),
                 None => {

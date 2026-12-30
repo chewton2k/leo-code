@@ -2755,7 +2755,7 @@ impl App {
         let by = running.unwrap_or_else(|| reviewer_for(reviewer.own));
         let unready = self.unready(by, reviewer.walled);
         let empty = view.files.is_empty() && view.staged.is_empty();
-        let label = if running.is_some() { "Reviewing…" } else { "Review" };
+        let label = if running.is_some() { "Reviewing…" } else { "Second opinion" };
         let enabled = running.is_none() && !empty && unready.is_none() && self.git_project.is_some();
         let tip = match &unready {
             Some(why) => why.clone(),

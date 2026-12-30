@@ -544,6 +544,16 @@ pub struct Harness {
     /// The issue or pull request this thread's worktree is made for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<BranchFrom>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<TurnChanged>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnChanged {
+    pub turn: u64,
+    pub files: usize,
+    pub added: usize,
+    pub removed: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

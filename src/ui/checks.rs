@@ -264,6 +264,32 @@ impl App {
         }
     }
 
+    pub(super) fn changed_card(&mut self, ui: &mut Ui, t: &Thread) {
+        let Some(changed) = t.harness.changed.filter(|c| c.turn == t.turn && !t.busy() && !self.in_side_chat) else { return };
+        card(p().raised).shadow(lift()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_min_height(28.0);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(ico(icon::GIT_DIFF).color(p().muted));
+                let files = if changed.files == 1 { "1 file changed".into() } else { format!("{} files changed", changed.files) };
+                ui.label(RichText::new(files).font(medium(13.5)).color(p().text));
+                if changed.added + changed.removed > 0 {
+                    ui.label(RichText::new(format!("+{}", changed.added)).font(mono(12.0)).color(p().good));
+                    ui.label(RichText::new(format!("−{}", changed.removed)).font(mono(12.0)).color(p().bad));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let review = ui.add(secondary_button("Review"));
+                    self.hot.insert("turn-review", review.rect);
+                    if review.clicked() {
+                        self.editor.tab = super::changes::RightTab::Changes;
+                        self.show_changes = true;
+                    }
+                });
+            });
+        });
+    }
+
     pub(super) fn ran_card(&mut self, ui: &mut Ui, t: &Thread) {
         if self.in_side_chat {
             return;

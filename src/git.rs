@@ -1897,6 +1897,18 @@ pub fn edited_paths(cwd: &str, before: &str, after: &str, limit: Duration) -> Re
     tree_changes(cwd, before, after, false, Instant::now() + limit)
 }
 
+pub fn line_counts(cwd: &str, before: &str, after: &str, limit: Duration) -> Result<HashMap<String, (usize, usize)>, String> {
+    let out = git_timed(cwd, &["diff-tree", "-r", "--no-renames", "--numstat", "-z", before, after], limit)?;
+    Ok(out
+        .split_terminator('\0')
+        .filter_map(|row| {
+            let mut parts = row.splitn(3, '\t');
+            let (added, removed, path) = (parts.next()?, parts.next()?, parts.next()?);
+            Some((path.to_owned(), (added.parse().unwrap_or(0), removed.parse().unwrap_or(0))))
+        })
+        .collect())
+}
+
 /// Saved changes and the subset with pending worktree edits that the Commit button can stage.
 pub fn thread_changes(
     cwd: &str,
