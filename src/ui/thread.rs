@@ -3208,7 +3208,6 @@ pub(crate) struct JobHelper {
     pub(crate) status: &'static str,
 }
 
-/// The reply that closes each turn, newest first. A turn still running has none yet.
 fn last_replies(items: &[Item], busy: bool) -> Vec<&str> {
     let mut open = !busy;
     let mut last = Vec::new();
