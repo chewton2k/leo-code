@@ -2222,7 +2222,7 @@ mod tests {
             t.status = Status::Running;
             t.turn = 3;
             t.harness.pull.number = 42;
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 3, from: None });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 3, from: None, ..Default::default() });
         });
         let t = core.lock().thread(&tid).unwrap().clone();
         assert!(merge_fix_warning(&app, &t, 42).is_some_and(|w| w.contains("running")));
@@ -2230,7 +2230,7 @@ mod tests {
 
         core.edit(&tid, |t| {
             t.status = Status::Idle;
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 3, from: Some("abc".into()) });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 3, from: Some("abc".into()), ..Default::default() });
         });
         let t = core.lock().thread(&tid).unwrap().clone();
         assert!(merge_fix_warning(&app, &t, 42).is_some_and(|w| w.contains("not committed")));

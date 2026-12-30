@@ -1543,7 +1543,7 @@ mod tests {
             t.turn = 1;
             t.status = Status::Running;
             t.harness.pull.number = 42;
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: Some("h1".into()) });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: Some("h1".into()), ..Default::default() });
         });
         let active = {
             let st = core.lock();
@@ -1586,7 +1586,7 @@ mod tests {
         );
 
         core.edit(&tid, |t| {
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 2, from: None });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 2, from: None, ..Default::default() });
         });
         let next = {
             let st = core.lock();
