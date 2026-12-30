@@ -628,6 +628,8 @@ pub(super) enum ForwardKind {
     Model(String),
     Archive(String),
     Unarchive(String),
+    Settle(String),
+    Unsettle(String),
     Approval(String, String),
     NewThread(String),
 }
@@ -654,6 +656,8 @@ pub(super) fn forward_spec(method: &str, rest: &[&str]) -> Option<ForwardSpec> {
         ("POST", ["threads", id, "messages"]) if valid_seg(id) => spec(Message((*id).into()), Send, format!("/api/threads/{id}/messages"), "/api/threads/:id/messages"),
         ("POST", ["threads", id, "stop"]) if valid_seg(id) => spec(Stop((*id).into()), Send, format!("/api/threads/{id}/stop"), "/api/threads/:id/stop"),
         ("POST", ["threads", id, "model"]) if valid_seg(id) => spec(Model((*id).into()), Send, format!("/api/threads/{id}/model"), "/api/threads/:id/model"),
+        ("POST", ["threads", id, "settle"]) if valid_seg(id) => spec(Settle((*id).into()), Send, format!("/api/threads/{id}/settle"), "/api/threads/:id/settle"),
+        ("POST", ["threads", id, "unsettle"]) if valid_seg(id) => spec(Unsettle((*id).into()), Send, format!("/api/threads/{id}/unsettle"), "/api/threads/:id/unsettle"),
         ("POST", ["threads", id, "archive"]) if valid_seg(id) => spec(Archive((*id).into()), Send, format!("/api/threads/{id}/archive"), "/api/threads/:id/archive"),
         ("POST", ["threads", id, "unarchive"]) if valid_seg(id) => spec(Unarchive((*id).into()), Send, format!("/api/threads/{id}/unarchive"), "/api/threads/:id/unarchive"),
         ("POST", ["threads", id, "approvals", item]) if valid_seg(id) && valid_seg(item) => {
@@ -719,7 +723,7 @@ fn sanitize_forward_body(spec: &ForwardSpec, raw: &[u8]) -> Result<Option<String
     };
     match &spec.kind {
         Env | Threads | Thread(_) | Usage | Settings => Ok(None),
-        Stop(_) | Archive(_) | Unarchive(_) => Ok(Some("{}".into())),
+        Stop(_) | Archive(_) | Unarchive(_) | Settle(_) | Unsettle(_) => Ok(Some("{}".into())),
         History => {
             let v = parse_obj()?;
             Ok(Some(copy_fields(&v, &["query", "shelf"])))
@@ -2140,7 +2144,9 @@ pub(super) mod tests {
         assert!(forward_spec("GET", &["usage"]).is_some());
         assert!(forward_spec("GET", &["settings"]).is_some());
         assert!(forward_spec("POST", &["history"]).is_some());
-        assert_eq!(forward_needs("POST", &["threads", "t1", "messages"]), Some(Level::Send));
+        for action in ["messages", "settle", "unsettle"] {
+            assert_eq!(forward_needs("POST", &["threads", "t1", action]), Some(Level::Send));
+        }
         assert_eq!(forward_needs("POST", &["threads", "t1", "approvals", "i1"]), Some(Level::Approve));
         assert_eq!(forward_needs("POST", &["projects", "p1", "threads"]), Some(Level::Send));
 

@@ -371,6 +371,7 @@ impl Core {
                     hits.insert(thread.to_string(), pct);
                 }
             }
+            t.unread = t.parent.is_none() && !t.is_side_chat() && !compacted;
             let (trail, spike) = if compacted { Default::default() } else { confidence(&t.items[turn_opening(&t.items).map_or(0, |n| n + 1)..]) };
             let run = json!({
                 "turn": turn, "end": end.kind(), "worker": t.is_worker(), "provider": t.provider.name(), "model": t.run_model(),

@@ -207,6 +207,7 @@ const PATHS = {
   file: ["M6 3.5h8l4.5 4.5v12.5H6z", "M14 3.5V8h4.5", "M9 13h6", "M9 16.5h6"],
   shield: ["M12 3.2l7.5 2.6v5.7c0 4.5-3.1 7.7-7.5 9.3-4.4-1.6-7.5-4.8-7.5-9.3V5.8z", "M8.8 12l2.3 2.3 4.2-4.4"],
   disk: ["M5.5 5.5h13L21 13v4.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5V13z", "M3 13h18", "M7 16.2h.01", "M10 16.2h.01"],
+  unsettle: ["M9 14L4 9l5-5", "M4 9h10a6 6 0 010 12h-3"],
   archive: ["M3.5 4.5h17V9h-17z", "M5 9v9a1.8 1.8 0 0 0 1.8 1.8h10.4A1.8 1.8 0 0 0 19 18V9", "M10 13h4"],
   info: ["M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z", "M12 11v5", "M12 8h.01"],
   copy: ["M8.5 8.5h11v11h-11z", "M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"],
@@ -3110,6 +3111,8 @@ function draw(data, nodes, customKey) {
   return true;
 }
 
+const expandedSettled = new Set();
+
 function showHome(data) {
   viewCache.set("home", data);
   storeCatalog(data);
@@ -3120,7 +3123,7 @@ function showHome(data) {
   const hasMany = macs.length > 1;
   subtitle(hasMany ? `${onlineMacCount()} of ${macs.length} Macs online` : summary(data.threads));
   const prefs = rowPrefs();
-  const listingsSnap = [...envListings.entries()].map(([id, v]) => [id, v.offline, v.cachedAt, v.data?.threads?.length || 0, v.data?.threads?.map((t) => `${t.id}:${t.status}:${t.lastActive}`)]);
+  const listingsSnap = [...envListings.entries()].map(([id, v]) => [id, v.offline, v.cachedAt, v.data?.threads?.length || 0, v.data?.threads?.map((t) => `${t.id}:${t.status}:${t.lastActive}:${t.settled}`)]);
   const key = JSON.stringify([data, macFilter, prefs, envPrefs().show, macs.map((m) => [m.id, m.online, m.name]), listingsSnap]);
   draw(data, () => {
     const nodes = [];
@@ -3134,6 +3137,44 @@ function showHome(data) {
         showHome(data);
       }));
       nodes.push(segWrap);
+    }
+
+    function appendThreads(card, roots, key, mac, offline, render, children) {
+      const appendRoot = (root) => {
+        const row = el("div", root.settled ? "thread-line settled" : "thread-line");
+        row.append(render(root));
+        if (!offline && !root.captain && mayOn("send", mac)) {
+          const action = (glyph, label, run) => {
+            const control = button("", "project-add", run);
+            control.setAttribute("aria-label", label + " “" + root.title + "”");
+            control.append(icon(glyph, "glyph"));
+            row.append(control);
+          };
+          const toggle = (mode) => act(root.id, mode, {}, mode + root.id, { 409: "This thread is still active." }, mac);
+          if (root.settled) action("unsettle", "Unsettle", () => toggle("unsettle"));
+          else if (root.canSettle) action("check", "Settle", async () => {
+            if (await toggle("settle")) note(`Settled “${root.title}”`, "good", () => toggle("unsettle"), "Undo");
+          });
+          if (isRemoteMac(mac)) action("archive", "Archive", () => toggle("archive"));
+          else if (root.settled || prefs.swipe !== "archive") action("archive", "Archive", () => runSwipeAction(root, "archive"));
+        }
+        card.append(row, ...children(root));
+      };
+      roots.filter((t) => !t.settled).forEach(appendRoot);
+      const settled = roots.filter((t) => t.settled);
+      if (settled.length) {
+        const open = expandedSettled.has(key);
+        const fold = button("", "row settled-fold", () => {
+          if (open) expandedSettled.delete(key);
+          else expandedSettled.add(key);
+          shown = "";
+          showHome(data);
+        });
+        fold.setAttribute("aria-expanded", String(open));
+        fold.append(icon(open ? "chevronDown" : "chevron", "row-chevron"), el("span", "", `Settled · ${settled.length}`));
+        card.append(fold);
+        if (open) settled.forEach(appendRoot);
+      }
     }
 
     const showLocal = macFilter === "all" || macFilter === "home";
@@ -3195,9 +3236,7 @@ function showHome(data) {
         if (roots.length) head.append(el("span", "project-count", String(roots.length)));
         if (may("send")) head.append(start);
         card.append(head);
-        for (const root of roots) {
-          card.append(...[[root, 0], ...under(root.id, 1)].map((found) => worker(found)));
-        }
+        appendThreads(card, roots, project.id, "home", false, (t) => worker([t, 0]), (t) => under(t.id, 1).map((found) => worker(found)));
         if (!roots.length) card.append(el("p", "hint", "No threads yet."));
         section.append(card);
       }
@@ -3215,16 +3254,19 @@ function showHome(data) {
       if (rData && Array.isArray(rData.threads) && rData.threads.length) {
         const names = new Map((rData.projects || []).map((p) => [p.id, p.name]));
         const threads = sortThreadsList(rData.threads);
-        for (const t of threads) {
+        const render = (t) => {
           const title = t.captain?.name || t.title;
           const meta = [names.get(t.project), prefs.model && (t.modelLabel || t.provider), isOff ? "Offline" : (t.statusLabel || STATUS_LABELS[t.status])];
-          card.append(agentRow(t, t.parent ? 1 : 0, title, meta, t.status, {
+          return agentRow(t, t.parent ? 1 : 0, title, meta, t.status, {
             showBits: true,
             dim: isOff,
             mac: mac.id,
             trailing: isOff ? "" : (t.statusLabel || STATUS_LABELS[t.status] || ""),
-          }));
-        }
+          });
+        };
+        const ids = new Set(threads.map((t) => t.id));
+        const children = (root) => threads.filter((t) => t.parent === root.id).flatMap((t) => [render(t), ...children(t)]);
+        appendThreads(card, threads.filter((t) => !ids.has(t.parent)), "mac:" + mac.id, mac.id, isOff, render, children);
       } else if (isOff) {
         card.append(el("p", "hint", `${mac.name} did not answer.`));
       } else if (!entry) {
@@ -3558,7 +3600,7 @@ function historyNodes({ threads, more }) {
       : historyShelf === "archived"
         ? ["No archived threads", "Threads you archive will be kept here."]
         : historyShelf === "settled"
-          ? ["No settled threads", "Finished and stopped threads will appear here."]
+          ? ["No settled threads", "Threads folded under Settled will appear here."]
           : ["No history yet", "Finished, stopped and archived threads will appear here."];
     const clear = query && button("Clear search", "plain-action", () => {
       historyQuery = historyParts().input.value = "";
@@ -8629,7 +8671,7 @@ function openMergeSheet(pr, data) {
   sw.setAttribute("role", "switch");
   sw.setAttribute("aria-checked", String(mergeSettle));
   const label = el("span", "label");
-  label.append(el("span", "name", "Settle the thread"), el("span", "meta", "It moves to History"));
+  label.append(el("span", "name", "Settle the thread"), el("span", "meta", "It folds under Settled in the sidebar"));
   sw.append(label, el("span", "switch"));
   card.append(sw);
 

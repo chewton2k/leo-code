@@ -340,6 +340,7 @@ impl App {
         let focused = ui.input(|i| i.focused);
         for a in attempts.iter().filter(|a| focused && !a.busy) {
             self.seen_turn.insert(a.id.clone(), a.turn);
+            self.clear_unread(&a.id);
         }
         self.load_changes(ui.ctx(), &mut compare, &attempts);
         let keeping = self.keeping.is_some();

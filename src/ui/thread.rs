@@ -410,6 +410,7 @@ impl App {
             && self.seen_turn.get(&t.id) != Some(&t.turn)
         {
             self.seen_turn.insert(t.id.clone(), t.turn);
+            self.clear_unread(&t.id);
             ui.ctx().request_repaint();
         }
         if self.focused.is_none() {

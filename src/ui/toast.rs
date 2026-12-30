@@ -37,6 +37,7 @@ pub(super) enum ToastAction {
     OpenThread(String),
     OpenRemoteThread { mac_id: String, thread_id: String },
     Restart(PathBuf), Unarchive(String),
+    Unsettle(Vec<String>),
     OpenProject(String),
     ShowImport,
     UndoDiscard(Box<diff::Undo>),
@@ -103,7 +104,7 @@ impl App {
     pub(super) fn show_settled_pulls(&mut self) {
         for (thread, number) in self.core.take_settled_pulls() {
             self.refresh_side();
-            self.toast_with_action(format!("Merged #{number}. Thread settled."), "Keep open", ToastAction::Unarchive(thread)).tone = Tone::Good;
+            self.toast_with_action(format!("Merged #{number}. Thread settled."), "Keep open", ToastAction::Unsettle(vec![thread])).tone = Tone::Good;
         }
     }
 
@@ -242,6 +243,7 @@ impl App {
                     self.close_palette();
                 }
                 Some((_, ToastAction::Restart(bundle))) => self.restart_into(ctx, bundle),
+                Some((_, ToastAction::Unsettle(ids))) => { for id in ids { self.core.set_settled(&id, false); } }
                 Some((_, ToastAction::Unarchive(id))) => self.core.set_archived(&id, false),
                 Some((_, ToastAction::OpenProject(id))) => self.select_project(id),
                 Some((_, ToastAction::ShowImport)) => self.open_project(),

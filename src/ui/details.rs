@@ -29,7 +29,7 @@ pub(super) struct Side {
     load: Option<Load>,
     chart: super::usage::Chart,
     pub(super) order: Option<Vec<super::sections::Section>>,
-    merge_job: Option<(u64, Job<Result<(), String>>)>,
+    merge_job: Option<(u64, Job<Result<bool, String>>)>,
     confirm_merge: Option<(u64, String)>,
     /// The pull request whose "Merge when ready" waits for a yes.
     confirm_ready: Option<u64>,
@@ -187,7 +187,8 @@ impl App {
             self.side.merge_job = None;
             self.side.git_at = None;
             match result {
-                Ok(()) => self.toast_as(Tone::Good, format!("Merged #{number}")),
+                Ok(true) => {}
+                Ok(false) => self.toast_as(Tone::Good, format!("Merged #{number}")),
                 Err(e) => self.toast_as(Tone::Bad, format!("Could not merge #{number}: {e}")),
             }
         }
@@ -463,7 +464,11 @@ impl App {
                     self.side.confirm_merge = None;
                     if let Some(dir) = self.side.dir.clone() {
                         let (number, head) = (pr.number, pr.head.clone());
-                        self.side.merge_job = Some((number, spawn_job(ui.ctx(), move || crate::git::merge_pr(&dir, number, &head))));
+                        let (core, target) = (self.core.clone(), thread.as_ref().map(|t| t.id.clone()));
+                        self.side.merge_job = Some((number, spawn_job(ui.ctx(), move || {
+                            crate::git::merge_pr(&dir, number, &head)?;
+                            Ok(target.is_some_and(|id| core.settle_pull(&id, number)))
+                        })));
                     }
                 }
                 if ui.button("Cancel").clicked() {

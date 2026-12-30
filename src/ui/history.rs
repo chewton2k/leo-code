@@ -29,6 +29,7 @@ struct Past {
     group: agents::AgentGroup,
     status_label: &'static str,
     archived: bool,
+    settled: bool,
     last_active: i64,
 }
 
@@ -252,6 +253,8 @@ fn past_threads(st: &State, query: &str) -> Vec<Past> {
             }
             if t.archived {
                 detail.push_str(" · Archived");
+            } else if t.settled {
+                detail.push_str(" · Settled");
             }
             let (group, status_label) = agent_classify(t);
             let model_label = if t.model.is_empty() || t.model == "default" { String::new() } else { model_label(st, &t.model) };
@@ -269,6 +272,7 @@ fn past_threads(st: &State, query: &str) -> Vec<Past> {
                 group,
                 status_label,
                 archived: t.archived,
+                settled: t.settled,
                 last_active: t.last_active,
             }
         })
@@ -283,7 +287,7 @@ impl App {
         let mut past = past_threads(&self.core.lock(), &query);
         let total = past.len();
         let archived = past.iter().filter(|p| p.archived).count();
-        let settled = total - archived;
+        let settled = past.iter().filter(|p| p.settled).count();
         let compact = ui.available_width() < if self.sidebar_hidden { 500.0 } else { 420.0 };
         Frame::new().inner_margin(Margin::symmetric(24, 0)).show(ui, |ui| {
             ui.set_height(52.0);
@@ -314,7 +318,7 @@ impl App {
                 self.hot.insert("history-archived", tab.rect);
             }
         });
-        past.retain(|p| shelf == Shelf::All || p.archived == (shelf == Shelf::Archived));
+        past.retain(|p| match shelf { Shelf::All => true, Shelf::Settled => p.settled, Shelf::Archived => p.archived });
         if past.is_empty() {
             let area = ui.available_rect_before_wrap();
             ui.painter().hline(area.x_range(), area.top(), Stroke::new(1.0, p().line));
@@ -333,7 +337,14 @@ impl App {
                         icon::ARCHIVE,
                         "No archived threads",
                         "Threads you archive from the sidebar will be kept here for later.".to_string(),
-                        (settled > 0).then_some((icon::STACK, "View all threads")),
+                        (total > 0).then_some((icon::STACK, "View all threads")),
+                    )
+                } else if shelf == Shelf::Settled {
+                    (
+                        icon::CHECK,
+                        "No settled threads",
+                        "Threads folded under Settled in the sidebar will appear here.".to_string(),
+                        (total > 0).then_some((icon::STACK, "View all threads")),
                     )
                 } else {
                     (
