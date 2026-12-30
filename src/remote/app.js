@@ -27,6 +27,7 @@ function setLevel(value) {
   composeFab.hidden = !may("send");
   if (view.name === "home") addProjectBtn.hidden = headerActions.hidden = !may("approve");
   if (view.name === "setting" && view.arg === "environments") addMacBtn.hidden = headerActions.hidden = !may("approve");
+  if (view.name === "thread" && activeThread) syncThreadHeaderActions(activeThread);
   lastPickerSig = "";
   updateComposerControls(false);
 }
@@ -35,6 +36,7 @@ const changesBtn = byId("changes-btn");
 const stopBtn = byId("stop");
 const pillDivider = byId("pill-divider");
 const chatNewBtn = byId("chat-new-btn");
+const threadMoreBtn = byId("thread-more-btn");
 const jumpLatestBtn = byId("jump-latest");
 const composer = byId("composer");
 const composerBox = byId("composer-box");
@@ -1258,7 +1260,7 @@ const logo = (engine) => el("span", "logo " + engine);
 
 const providerDisplayName = (prov) => (prov?.id === "agy" ? "Antigravity" : prov?.short || prov?.label || prov?.id || "");
 
-function mark(thread, status, group) {
+function mark(thread, status, group, noDot) {
   const node = el("span", "agent");
   node.setAttribute("aria-hidden", "true");
   const portrait = sprite(thread.art);
@@ -1269,15 +1271,20 @@ function mark(thread, status, group) {
   } else {
     node.append(logo(thread.engine));
   }
-  const dot = el("span", "dot");
-  if (group) dot.dataset.group = group;
-  else dot.dataset.status = status;
-  node.append(dot);
+  if (!noDot) {
+    const dot = el("span", "dot");
+    if (group) dot.dataset.group = group;
+    else dot.dataset.status = status;
+    node.append(dot);
+  }
   return node;
 }
 
-function subtitle(text) {
-  byId("subtitle").textContent = text;
+function subtitle(text, tone) {
+  const sub = byId("subtitle");
+  sub.textContent = text;
+  if (tone) sub.dataset.tone = tone;
+  else delete sub.dataset.tone;
   content.classList.toggle("has-subtitle", Boolean(text) && isTabView(view.name));
 }
 
@@ -1529,7 +1536,7 @@ function shouldExpandComposer() {
   if (!text) return false;
   if (text.includes("\n")) return true;
   const boxWidth = composerBox.clientWidth || Math.min(window.innerWidth - 24, 656);
-  const avail = Math.max(80, boxWidth - 166);
+  const avail = Math.max(80, boxWidth - (modelChip.hidden ? 114 : 166));
   if (measureCtx) {
     const cs = getComputedStyle(message);
     measureCtx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
@@ -1581,26 +1588,30 @@ function updateComposerControls(animateLayout) {
   syncReadonly(opened);
   if (!visible) return;
   const busy = Boolean(activeThread?.busy);
-  const choice = currentChoice();
-  const prov = providerInfo(choice.provider);
-  const modelText = labelForModel(choice.provider, choice.model, choice.modelLabel);
-  const effortText = choice.model === "auto" ? "" : labelForEffort(choice.provider, choice.effort, choice.effortLabel);
-  const chipLabel = `Model: ${prov?.short || choice.provider} ${modelText} ${effortText}`.trim();
-  const chipSig = `${macId}|${choice.provider}|${modelText}|${effortText}|${Boolean(current && busy)}|${pickerOpen}`;
-  if (modelChip.dataset.sig !== chipSig) {
-    modelChip.dataset.sig = chipSig;
-    modelChip.replaceChildren();
-    if (choice.provider) modelChip.append(choice.model === "auto" ? icon("shuffle") : logo(choice.provider));
-    modelChip.append(el("span", "chip-model", modelText));
-    if (effortText && choice.provider) modelChip.append(el("span", "chip-effort", effortText));
-    modelChip.append(el("span", "caret"));
-    modelChip.disabled = (Boolean(current) && busy) || (!catalogLoaded && !choice.provider);
-    modelChip.setAttribute("aria-label", chipLabel);
-    modelChip.setAttribute("aria-expanded", String(pickerOpen));
+  const inThread = view.name === "thread";
+  modelChip.hidden = inThread;
+  if (!inThread) {
+    const choice = currentChoice();
+    const prov = providerInfo(choice.provider);
+    const modelText = labelForModel(choice.provider, choice.model, choice.modelLabel);
+    const effortText = choice.model === "auto" ? "" : labelForEffort(choice.provider, choice.effort, choice.effortLabel);
+    const chipLabel = `Model: ${prov?.short || choice.provider} ${modelText} ${effortText}`.trim();
+    const chipSig = `${macId}|${choice.provider}|${modelText}|${effortText}|${Boolean(current && busy)}|${pickerOpen}`;
+    if (modelChip.dataset.sig !== chipSig) {
+      modelChip.dataset.sig = chipSig;
+      modelChip.replaceChildren();
+      if (choice.provider) modelChip.append(choice.model === "auto" ? icon("shuffle") : logo(choice.provider));
+      modelChip.append(el("span", "chip-model", modelText));
+      if (effortText && choice.provider) modelChip.append(el("span", "chip-effort", effortText));
+      modelChip.append(el("span", "caret"));
+      modelChip.disabled = (Boolean(current) && busy) || (!catalogLoaded && !choice.provider);
+      modelChip.setAttribute("aria-label", chipLabel);
+      modelChip.setAttribute("aria-expanded", String(pickerOpen));
+    }
   }
   const list = pendingFiles.get(key) || [];
   const uploading = list.some((f) => f.uploading);
-  const hint = current && busy ? "Change model after this turn" : uploading ? "Uploading attachment…" : "";
+  const hint = uploading ? "Uploading attachment…" : "";
   composerHint.textContent = hint;
   composerHint.hidden = !hint;
   sendBtn.classList.remove("is-sending");
@@ -1915,7 +1926,9 @@ function closePicker(returnFocus) {
   modelChip.setAttribute("aria-expanded", "false");
   setBackgroundInert(projectSheetOpen || actionSheetOpen);
   if (returnFocus) {
-    const target = lastFocusedBeforeSheet?.isConnected ? lastFocusedBeforeSheet : modelChip;
+    const fallback = view.name === "thread" && !threadMoreBtn.hidden ? threadMoreBtn : modelChip;
+    const usable = lastFocusedBeforeSheet?.isConnected && !lastFocusedBeforeSheet.closest("[aria-hidden='true']");
+    const target = usable ? lastFocusedBeforeSheet : fallback;
     target.focus({ preventScroll: true });
   }
   lastFocusedBeforeSheet = null;
@@ -3084,6 +3097,28 @@ function attachSwipe(node, thread) {
   return wrap;
 }
 
+function shortAge(at) {
+  if (!at) return "";
+  const seconds = Math.max(0, Math.floor(Date.now() / 1000) - at);
+  if (seconds < 60) return "just now";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h`;
+  const days = daysAgo(at);
+  return days === 1 ? "yesterday" : `${days}d`;
+}
+
+function threadStatusMeta(thread, statusOverride) {
+  const status = statusOverride || thread.status;
+  if (thread.archived) return { word: "Archived", tone: "idle" };
+  if (status === "WaitingApproval") return { word: "Needs you", tone: "needs" };
+  if (status === "Running") return { word: thread.statusLabel === "Checking goal" ? "Checking goal" : "Working", tone: "working" };
+  if (status === "Stopping") return { word: "Stopping", tone: "working" };
+  if (status === "Failed") return { word: "Failed", tone: "failed" };
+  if (thread.settled) return { word: "Settled", tone: "idle" };
+  if (status === "Cancelled" || thread.statusLabel === "Stopped") return { word: "Stopped", tone: "idle" };
+  return { word: thread.statusLabel || STATUS_LABELS[status] || "Idle", tone: "idle" };
+}
+
 function agentRow(thread, depth, name, meta, status, opts) {
   const macId = opts?.mac || "home";
   const cls = ["row"];
@@ -3096,12 +3131,21 @@ function agentRow(thread, depth, name, meta, status, opts) {
   if (opts?.group) node.dataset.group = opts.group;
   const label = el("span", "label");
   label.append(el("span", "name", name));
-  const metaLine = meta.filter(Boolean).join(" · ");
-  if (metaLine) label.append(el("span", "meta meta-clip", metaLine));
+  if (opts?.statusLine) {
+    const metaEl = el("span", "meta meta-clip");
+    const wordEl = el("span", "status-word", opts.statusLine.word);
+    wordEl.dataset.tone = opts.statusLine.tone;
+    metaEl.append(wordEl);
+    if (opts.statusLine.rest) metaEl.append(" · " + opts.statusLine.rest);
+    label.append(metaEl);
+  } else {
+    const metaLine = meta.filter(Boolean).join(" · ");
+    if (metaLine) label.append(el("span", "meta meta-clip", metaLine));
+  }
   if (opts?.activity) label.append(el("span", "activity-line", opts.activity));
   const bits = opts?.showBits ? rowBits(thread, macId) : null;
   if (bits) label.append(bits);
-  node.append(mark(thread, status, opts?.group), label);
+  node.append(mark(thread, status, opts?.group, opts?.noDot), label);
   const trailing = el("span", "row-trailing");
   if (opts?.trailing) trailing.append(el("span", "row-status", opts.trailing));
   trailing.append(icon("chevron", "row-chevron"));
@@ -3128,6 +3172,25 @@ function draw(data, nodes, customKey) {
 
 const expandedSettled = new Set();
 
+function homeRow(thread, depth, name, status, detailPrefix, swipeable, macId, isOff) {
+  let statusLine;
+  if (isOff) {
+    statusLine = { word: "Offline", tone: "idle", rest: [detailPrefix, shortAge(thread.lastActive)].filter(Boolean).join(" · ") };
+  } else {
+    const { word, tone } = threadStatusMeta(thread, status);
+    const detail = status === "WaitingApproval" ? (thread.activity || shortAge(thread.lastActive)) : shortAge(thread.lastActive);
+    statusLine = { word, tone, rest: [detailPrefix, detail].filter(Boolean).join(" · ") };
+  }
+  return agentRow(thread, depth, name, [], status, {
+    statusLine,
+    noDot: true,
+    showBits: true,
+    swipeable,
+    dim: isOff,
+    mac: macId,
+  });
+}
+
 function showHome(data) {
   viewCache.set("home", data);
   storeCatalog(data);
@@ -3136,7 +3199,7 @@ function showHome(data) {
   if (data.background) syncSky(data.background);
   const macs = allMacs();
   const hasMany = macs.length > 1;
-  subtitle(hasMany ? `${onlineMacCount()} of ${macs.length} Macs online` : summary(data.threads));
+  subtitle(hasMany ? `${onlineMacCount()} of ${macs.length} Macs online` : "");
   const prefs = rowPrefs();
   const listingsSnap = [...envListings.entries()].map(([id, v]) => [id, v.offline, v.cachedAt, v.data?.threads?.length || 0, v.data?.threads?.map((t) => `${t.id}:${t.status}:${t.lastActive}:${t.settled}`)]);
   const key = JSON.stringify([data, macFilter, prefs, envPrefs().show, macs.map((m) => [m.id, m.online, m.name]), listingsSnap]);
@@ -3154,7 +3217,7 @@ function showHome(data) {
       nodes.push(segWrap);
     }
 
-    function appendThreads(card, roots, key, mac, offline, render, children) {
+    function appendThreads(listEl, roots, key, mac, offline, render, children) {
       const appendRoot = (root) => {
         const row = el("div", root.settled ? "thread-line settled" : "thread-line");
         row.append(render(root));
@@ -3173,7 +3236,7 @@ function showHome(data) {
           if (isRemoteMac(mac)) action("archive", "Archive", () => toggle("archive"));
           else if (root.settled || prefs.swipe !== "archive") action("archive", "Archive", () => runSwipeAction(root, "archive"));
         }
-        card.append(row, ...children(root));
+        listEl.append(row, ...children(root));
       };
       roots.filter((t) => !t.settled).forEach(appendRoot);
       const settled = roots.filter((t) => t.settled);
@@ -3187,7 +3250,7 @@ function showHome(data) {
         });
         fold.setAttribute("aria-expanded", String(open));
         fold.append(icon(open ? "chevronDown" : "chevron", "row-chevron"), el("span", "", `Settled · ${settled.length}`));
-        card.append(fold);
+        listEl.append(fold);
         if (open) settled.forEach(appendRoot);
       }
     }
@@ -3200,44 +3263,32 @@ function showHome(data) {
       const names = new Map(projects.map((p) => [p.id, p.name]));
       const under = (id, depth) => threads.filter((t) => leadOf(t) === id).flatMap((t) => [[t, depth], ...under(t.id, depth + 1)]);
       const worker = ([t, depth], where) =>
-        agentRow(
-          t,
-          depth,
-          t.title,
-          [where && names.get(t.project), prefs.model && (t.modelLabel || t.provider), t.statusLabel || STATUS_LABELS[t.status]],
-          t.status,
-          { showBits: true, swipeable: true, mac: "home" },
-        );
+        homeRow(t, depth, t.title, t.status, where ? names.get(t.project) : "", true, "home", false);
 
-      const captains = el("section", "block");
-      captains.append(sectionLabel("Captains"));
       const leads = threads.filter((t) => t.captain).sort((a, b) => b.captain.chief - a.captain.chief);
       if (leads.length) {
+        const captains = el("section", "block");
+        captains.append(sectionLabel("Captains"));
+        const listEl = el("div", "flat-list");
         for (const lead of leads) {
           const status = captainStatus(lead, threads);
-          const card = el("div", "group");
-          card.append(
-            agentRow(lead, 0, lead.captain.name, [lead.captain.role, STATUS_LABELS[status]], status, { mac: "home" }),
+          listEl.append(
+            homeRow(lead, 0, lead.captain.name, status, lead.captain.role, false, "home", false),
             ...under(lead.id, 1).map((found) => worker(found, true)),
           );
-          captains.append(card);
         }
-      } else {
-        const card = el("div", "group");
-        card.append(el("div", "quiet-row", "No captains yet. Create one on your Mac."));
-        captains.append(card);
+        captains.append(listEl);
+        nodes.push(captains);
       }
 
       const section = el("section", "block");
-      section.append(sectionLabel(hasMany ? (envsData?.home?.name || "Projects") : "Projects"));
+      if (hasMany) section.append(sectionLabel(envsData?.home?.name || "This Mac"));
       if (!projects.length) {
-        const card = el("div", "group");
-        card.append(el("p", "hint", may("approve") ? "No projects yet. Tap Add project to start an agent." : "No projects yet. Add one on your Mac."));
-        section.append(card);
+        section.append(el("p", "hint", may("approve") ? "No projects yet. Tap Add project to start an agent." : "No projects yet. Add one on your Mac."));
       }
       for (const project of projects) {
-        const card = el("div", "group");
-        card.dataset.project = project.id;
+        const listEl = el("div", "flat-list");
+        listEl.dataset.project = project.id;
         const head = el("div", "project");
         const roots = sortThreadsList(threads.filter((t) => !t.captain && t.project === project.id && !leadOf(t)));
         const start = button("", "project-add", () => {
@@ -3248,14 +3299,13 @@ function showHome(data) {
         start.append(shape("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }));
         start.lastChild.append(shape("path", { d: "M12 5v14M5 12h14" }));
         head.append(projectMark(project), el("h3", "", project.name));
-        if (roots.length) head.append(el("span", "project-count", String(roots.length)));
         if (may("send")) head.append(start);
-        card.append(head);
-        appendThreads(card, roots, project.id, "home", false, (t) => worker([t, 0]), (t) => under(t.id, 1).map((found) => worker(found)));
-        if (!roots.length) card.append(el("p", "hint", "No threads yet."));
-        section.append(card);
+        listEl.append(head);
+        appendThreads(listEl, roots, project.id, "home", false, (t) => worker([t, 0], false), (t) => under(t.id, 1).map((found) => worker(found, false)));
+        if (!roots.length) listEl.append(el("p", "hint", "No threads yet."));
+        section.append(listEl);
       }
-      nodes.push(captains, section);
+      nodes.push(section);
     }
 
     const remoteMacs = (envsData?.macs || []).filter((m) => isMacShown(m.id) && (macFilter === "all" || macFilter === m.id));
@@ -3265,31 +3315,22 @@ function showHome(data) {
       const isOff = !mac.online || entry?.offline;
       const section = el("section", "block");
       section.append(sectionLabel(isOff ? `${mac.name}, offline` : mac.name));
-      const card = el("div", "group");
+      const listEl = el("div", "flat-list");
       if (rData && Array.isArray(rData.threads) && rData.threads.length) {
         const names = new Map((rData.projects || []).map((p) => [p.id, p.name]));
         const threads = sortThreadsList(rData.threads);
-        const render = (t) => {
-          const title = t.captain?.name || t.title;
-          const meta = [names.get(t.project), prefs.model && (t.modelLabel || t.provider), isOff ? "Offline" : (t.statusLabel || STATUS_LABELS[t.status])];
-          return agentRow(t, t.parent ? 1 : 0, title, meta, t.status, {
-            showBits: true,
-            dim: isOff,
-            mac: mac.id,
-            trailing: isOff ? "" : (t.statusLabel || STATUS_LABELS[t.status] || ""),
-          });
-        };
+        const render = (t) => homeRow(t, t.parent ? 1 : 0, t.captain?.name || t.title, t.status, names.get(t.project), false, mac.id, isOff);
         const ids = new Set(threads.map((t) => t.id));
         const children = (root) => threads.filter((t) => t.parent === root.id).flatMap((t) => [render(t), ...children(t)]);
-        appendThreads(card, threads.filter((t) => !ids.has(t.parent)), "mac:" + mac.id, mac.id, isOff, render, children);
+        appendThreads(listEl, threads.filter((t) => !ids.has(t.parent)), "mac:" + mac.id, mac.id, isOff, render, children);
       } else if (isOff) {
-        card.append(el("p", "hint", `${mac.name} did not answer.`));
+        listEl.append(el("p", "hint", `${mac.name} did not answer.`));
       } else if (!entry) {
-        card.append(el("p", "hint", `Loading threads from ${mac.name}…`));
+        listEl.append(el("p", "hint", `Loading threads from ${mac.name}…`));
       } else {
-        card.append(el("p", "hint", "No threads yet."));
+        listEl.append(el("p", "hint", "No threads yet."));
       }
-      section.append(card);
+      section.append(listEl);
       if (isOff && rData?.threads?.length) {
         section.append(el("p", "env-section-foot", `Showing what ${mac.name} last sent, ${seenAgo(entry.cachedAt || mac.seen)}. You can still read these.`));
       }
@@ -5654,6 +5695,39 @@ function showAdd(found) {
   });
 }
 
+function threadProviderTitle(thread) {
+  if (!thread) return "Agent";
+  if (thread.engine === "claude") return "Claude";
+  if (thread.engine === "codex") return "Codex";
+  if (thread.engine === "agy") return "Antigravity";
+  return thread.provider || "Agent";
+}
+
+function approvalTitle(text, who) {
+  const raw = String(text || "").trim();
+  if (!raw) return `${who} needs your approval`;
+  if (raw.startsWith(who + " ")) return raw;
+  const low = raw.toLowerCase().replace(/\?+$/, "");
+  if (low === "run a command" || low === "run command") return `${who} wants to run a command`;
+  if (low === "edit a file") return `${who} wants to edit a file`;
+  if (low === "edit files") return `${who} wants to edit files`;
+  if (low === "use the web") return `${who} wants to use the web`;
+  if (low === "use an outside tool") return `${who} wants to use an outside tool`;
+  if (/^(run|edit|write|read|use|fetch|search|delete|create|open|access)\b/i.test(raw)) {
+    return `${who} wants to ${raw[0].toLowerCase()}${raw.slice(1).replace(/\?+$/, "")}`;
+  }
+  return `${who} asks: ${raw}`;
+}
+
+function splitApprovalDetail(detail) {
+  const raw = String(detail || "");
+  const nl = raw.indexOf("\n");
+  if (nl > 0 && raw.startsWith("Needs approval because ")) {
+    return { reason: raw.slice(0, nl), command: raw.slice(nl + 1) };
+  }
+  return { reason: "", command: raw };
+}
+
 function approval(item) {
   const card = el("section", item.waiting ? "card approval open" : "card approval");
   const macId = activeMac();
@@ -5667,18 +5741,31 @@ function approval(item) {
     questions(card, item);
     return card;
   }
-  for (const text of item.questions ? item.questions.map((q) => q.question) : [item.text]) card.append(el("strong", "", text));
-  if (item.detail) card.append(el("pre", "", item.detail));
+  const who = item.who || threadProviderTitle(activeThread);
+  if (item.questions) {
+    for (const q of item.questions) card.append(el("strong", "", q.question));
+  } else {
+    const head = el("div", "approval-head");
+    const icoWrap = el("span", "approval-icon");
+    icoWrap.append(icon(item.waiting ? "warning" : "shield", ""));
+    head.append(icoWrap, el("span", "", approvalTitle(item.text, who)));
+    card.append(head);
+  }
+  if (item.detail) {
+    const { reason, command } = splitApprovalDetail(item.detail);
+    if (reason) card.append(el("p", "approval-reason", reason));
+    if (command) card.append(el("pre", "", command));
+  }
   if (item.diff) card.append(el("pre", "", item.diff));
   if (item.locked) {
     const where = isRemoteMac(macId) ? macInfo(macId)?.name || "that Mac" : "your Mac";
     card.append(el("p", "meta", `Answer this on ${where}`));
   } else if (item.waiting) {
-    const row = el("div", "actions");
-    const allow = button("Allow", "primary", () => reply(item, { allow: true }, allow));
+    const row = el("div", "actions approval-actions");
     const deny = button("Deny", "", () => reply(item, { allow: false }, deny));
+    const allow = button("Allow", "primary", () => reply(item, { allow: true }, allow));
     allow.disabled = deny.disabled = sending.has(item.id);
-    row.append(allow, deny);
+    row.append(deny, allow);
     card.append(row);
   } else {
     const [yes, no] = item.question ? ["Answered", "Skipped"] : ["Allowed", "Denied"];
@@ -5716,7 +5803,8 @@ function questions(card, item) {
     own.addEventListener("input", () => typed.set(slot, own.value));
     card.append(choices, own);
   });
-  const row = el("div", "actions");
+  const row = el("div", "actions approval-actions");
+  const skip = button("Skip", "", () => reply(item, { allow: false }, skip));
   const send = button("Send answer", "primary", () => {
     const answers = item.questions.map((question, index) => {
       const own = (typed.get(item.id + index) || "").trim();
@@ -5725,9 +5813,8 @@ function questions(card, item) {
     if (answers.some((a) => !a.length)) note("Answer every question first.", "error");
     else reply(item, { answers }, send);
   });
-  const skip = button("Skip", "", () => reply(item, { allow: false }, skip));
   send.disabled = skip.disabled = sending.has(item.id);
-  row.append(send, skip);
+  row.append(skip, send);
   card.append(row);
 }
 
@@ -6303,20 +6390,121 @@ function syncReadonly(thread) {
 }
 
 function headerFromThread(thread) {
+  byId("title").textContent = thread.captain?.name || thread.title || "";
+  const { word, tone } = threadStatusMeta(thread, thread.status);
+  subtitle(word, tone);
+  byId("agent").hidden = true;
+}
+
+function threadHeaderCapabilities(thread) {
+  if (!thread) return {};
   const macId = activeMac();
   const remote = isRemoteMac(macId);
-  const mac = remote ? macInfo(macId) : null;
-  byId("title").textContent = thread.captain?.name || thread.title || "";
-  const projList = remote ? (envListings.get(macId)?.data?.projects || []) : projectsCache;
-  const projName = projList.find((p) => p.id === thread.project)?.name;
-  const statusText = thread.archived ? "Archived" : thread.statusLabel || STATUS_LABELS[thread.status] || thread.status || "";
-  subtitle([statusText, projName, thread.provider, mac?.name].filter(Boolean).join(" · "));
-  const face = JSON.stringify([macId, current, thread.art, thread.engine, thread.status]);
-  if (byId("agent").dataset.face !== face) {
-    byId("agent").dataset.face = face;
-    byId("agent").replaceChildren(mark(thread, thread.status));
+  const locked = Boolean(thread.archived || thread.closed);
+  const canSendHere = mayOn("send", macId);
+  return {
+    macId,
+    remote,
+    locked,
+    canSendHere,
+    showStop: canSendHere && !locked && Boolean(thread.busy || workers),
+    showFiles: !remote && Boolean(thread.hasFolder) && !thread.hasRepo,
+    showChanges: !remote && Boolean(thread.hasRepo),
+    showRun: !remote && !locked,
+    showNew: canSendHere && !thread.closed,
+    showModel: canSendHere && !locked,
+  };
+}
+
+function syncThreadHeaderActions(thread) {
+  const caps = threadHeaderCapabilities(thread);
+  const hasMore = Boolean(caps.showFiles || caps.showChanges || caps.showRun || caps.showNew || caps.showModel);
+  filesBtn.hidden = true;
+  changesBtn.hidden = true;
+  runBtn.hidden = true;
+  chatNewBtn.hidden = true;
+  stopBtn.hidden = !caps.showStop;
+  stopBtn.disabled = sending.has("stop" + current);
+  threadMoreBtn.hidden = !hasMore;
+  pillDivider.hidden = !(caps.showStop && hasMore);
+  headerActions.hidden = !caps.showStop && !hasMore;
+}
+
+function openThreadActionsSheet() {
+  const thread = activeThread;
+  if (!thread || view.name !== "thread") return;
+  const caps = threadHeaderCapabilities(thread);
+  const card = el("div", "group flat");
+
+  if (caps.showChanges) {
+    const row = button("", "row", () => {
+      closeActionSheet(false);
+      go("changes=" + decodeURIComponent(current));
+    });
+    const added = thread.changes?.added || 0;
+    const removed = thread.changes?.removed || 0;
+    const trailing = el("span", "row-trailing");
+    if (added > 0 || removed > 0) {
+      const counts = el("span", "diff-counts");
+      counts.append(el("span", "add", `+${added}`), el("span", "del", `−${removed}`));
+      trailing.append(counts);
+    }
+    trailing.append(icon("chevron", "row-chevron"));
+    row.append(icon("diff", "glyph"), el("span", "name", "Changes"), trailing);
+    card.append(row);
   }
-  byId("agent").hidden = false;
+
+  if (caps.showFiles) {
+    const row = button("", "row", () => {
+      closeActionSheet(false);
+      go(filesHash(current, ""));
+    });
+    row.append(icon("folder", "glyph"), el("span", "name", "Files"), icon("chevron", "row-chevron"));
+    card.append(row);
+  }
+
+  if (caps.showRun) {
+    const row = button("", "row", () => openRunSheet());
+    const label = el("span", "label");
+    label.append(el("span", "name", "Run"), el("span", "meta", thread.scriptRunning ? "Running script" : "Terminal and scripts"));
+    row.append(icon("play", "glyph"), label, icon("chevron", "row-chevron"));
+    card.append(row);
+  }
+
+  if (caps.showModel) {
+    const choice = currentChoice();
+    const prov = providerInfo(choice.provider);
+    const modelText = labelForModel(choice.provider, choice.model, choice.modelLabel);
+    const effortText = choice.model === "auto" ? "" : labelForEffort(choice.provider, choice.effort, choice.effortLabel);
+    const modelSummary = [prov ? providerDisplayName(prov) : "", modelText, effortText].filter(Boolean).join(" · ");
+    const busy = Boolean(thread.busy);
+    const row = button("", "row", () => {
+      closeActionSheet(false);
+      openPicker();
+    });
+    row.disabled = busy || (!catalogLoaded && !choice.provider);
+    const ico = choice.provider ? (choice.model === "auto" ? icon("shuffle", "glyph") : logo(choice.provider)) : icon("cube", "glyph");
+    const label = el("span", "label");
+    label.append(
+      el("span", "name", "Change model"),
+      el("span", "meta meta-clip", busy ? (modelSummary ? `Available after this turn · ${modelSummary}` : "Available after this turn") : modelSummary),
+    );
+    row.append(ico, label, icon("chevron", "row-chevron"));
+    card.append(row);
+  }
+
+  if (caps.showNew) {
+    const row = button("", "row", () => {
+      closeActionSheet(false);
+      if (thread.project) go(newHash(thread.project, caps.macId));
+      else openProjectSheet();
+    });
+    row.append(icon("compose", "glyph"), el("span", "name", "New thread"), icon("chevron", "row-chevron"));
+    card.append(row);
+  }
+
+  if (!card.childElementCount) return;
+  openActionSheet(thread.captain?.name || thread.title || "Thread", [card]);
 }
 
 function renderChangesPill(thread) {
@@ -7011,13 +7199,7 @@ function setTerminalAllowed(value) {
   if (typeof value !== "boolean" || value === terminalAllowed) return;
   terminalAllowed = value;
   if (view.name === "thread" && activeThread && !isRemoteMac(activeMac())) {
-    const locked = Boolean(activeThread.archived || activeThread.closed);
-    const showRunBtn = !locked;
-    runBtn.hidden = !showRunBtn;
-    const showNewBtn = !chatNewBtn.hidden;
-    const hasLeft = !filesBtn.hidden || showRunBtn || !changesBtn.hidden || !stopBtn.hidden;
-    pillDivider.hidden = !(hasLeft && showNewBtn);
-    headerActions.hidden = !hasLeft && !showNewBtn;
+    syncThreadHeaderActions(activeThread);
   }
 }
 
@@ -8784,26 +8966,11 @@ function showThread(data) {
   const locked = Boolean(thread.archived || thread.closed);
   if (locked && pickerOpen) closePicker(false);
   if (data.background && !remote) syncSky(data.background);
-  headerFromThread(thread);
   workers = thread.workers;
   const canSendHere = mayOn("send", macId);
   const canApproveHere = mayOn("approve", macId);
-  const showStop = canSendHere && !locked && Boolean(thread.busy || workers);
-  stopBtn.hidden = !showStop;
-  stopBtn.disabled = sending.has("stop" + current);
-  const showFilesBtn = !remote && Boolean(thread.hasFolder) && !thread.hasRepo;
-  filesBtn.hidden = !showFilesBtn;
-  if (remote) changesBtn.hidden = true;
-  else renderChangesPill(thread);
-  const showRunBtn = !remote && !locked;
-  runBtn.hidden = !showRunBtn;
-  runBtn.classList.toggle("is-running", Boolean(thread.scriptRunning));
-  runBtn.setAttribute("aria-label", thread.scriptRunning ? "Running script" : "Run");
-  const showChangesBtn = !changesBtn.hidden;
-  const showNewBtn = canSendHere && !thread.closed;
-  chatNewBtn.hidden = !showNewBtn;
-  pillDivider.hidden = !((showFilesBtn || showRunBtn || showChangesBtn || showStop) && showNewBtn);
-  headerActions.hidden = !showFilesBtn && !showRunBtn && !showChangesBtn && !showStop && !showNewBtn;
+  headerFromThread(thread);
+  syncThreadHeaderActions(thread);
   updateComposerControls(false);
   if (pickerOpen) renderPicker();
   if (data.items) {
@@ -8820,7 +8987,7 @@ function showThread(data) {
   const jobs = thread.jobs || null;
   const openReports = [...openJobReports];
   const jobStops = [...sending].filter((k) => k.startsWith("jobstop"));
-  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.status, thread.queue, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, thread.settled, outbound, ruleKey]);
+  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.engine, thread.status, thread.queue, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, thread.settled, outbound, ruleKey]);
   if (key === shown) return;
   const isInitial = seededThread !== `${macId}:${current}`;
   const atEnd = isInitial || pinnedToBottom;
@@ -8864,7 +9031,7 @@ function showThread(data) {
     else if (item.kind === "child") enriched = isJobCard(item)
       ? { ...item, job: jobs?.[item.thread] || null, isLatestJob: lastJobItem.get(item.thread) === item.id, jobOpen: openJobReports.has(item.id), canSend: canSendHere && !locked, stopping: sending.has("jobstop" + item.thread) }
       : { ...item, agent: crew.get(item.thread) };
-    else if ((locked || !canApproveHere) && item.waiting) enriched = { ...item, locked: true };
+    else if (item.kind === "approval") enriched = { ...item, who: threadProviderTitle(thread), ...((locked || !canApproveHere) && item.waiting ? { locked: true } : {}) };
     const node = cached(item.id, enriched, () => entry(enriched), isNew);
     const echo = isNew && item.kind === "user" && outbound.find((o) => o.text === stripAttachmentRefs(item.text));
     if (echo) node.style.animationDelay = `${Math.round(echo.at - performance.now())}ms`;
@@ -10814,6 +10981,7 @@ function route() {
   runStop.hidden = true;
   runStop.disabled = false;
   termMoreBtn.hidden = !termView;
+  threadMoreBtn.hidden = true;
   stopBtn.hidden = true;
   pillDivider.hidden = true;
   chatNewBtn.hidden = true;
@@ -10853,7 +11021,11 @@ function route() {
     const macId = activeMac();
     const remote = isRemoteMac(macId);
     const preview = (remote ? envRowPreviews.get(previewKey(decodeURIComponent(current), macId)) : rowPreview.get(decodeURIComponent(current))) || viewCache.get(viewKey(view))?.thread;
-    if (preview) headerFromThread(preview);
+    if (preview) {
+      activeThread = preview;
+      headerFromThread(preview);
+      syncThreadHeaderActions(preview);
+    }
   } else if (view.name === "setting" && view.arg === "environments") {
     byId("title").textContent = "Environments";
     if (envsData) paintSettings();
@@ -11308,6 +11480,7 @@ filesBtn.addEventListener("click", () => {
 changesBtn.addEventListener("click", () => {
   if (current) go("changes=" + decodeURIComponent(current));
 });
+threadMoreBtn.addEventListener("click", () => openThreadActionsSheet());
 byId("action-close").addEventListener("click", () => closeActionSheet(true));
 actionBackdrop.addEventListener("click", () => closeActionSheet(true));
 bindSheetDrag(actionSheet, actionBackdrop, () => closeActionSheet(true));
