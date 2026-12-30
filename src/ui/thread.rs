@@ -4905,6 +4905,7 @@ mod tests {
         });
         assert!(app.hot.contains_key("question-first"));
         assert!(app.hot.contains_key("question-send"));
+        assert!(app.hot.contains_key("question-stop"), "Side chat has no Esc, so it keeps a Stop button");
 
         let st = core.lock();
         let source_t = st.thread(&source).unwrap();

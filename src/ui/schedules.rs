@@ -983,7 +983,7 @@ impl App {
         }
 
         ui.add_space(22.0);
-        let fold = ui.id().with("schedule-condition");
+        let fold = ui.id().with(("schedule-condition", form.opened));
         let mut open = ui.data(|d| d.get_temp(fold)).unwrap_or(!form.only_if.is_empty());
         let (head, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::click());
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, "Only run if"));

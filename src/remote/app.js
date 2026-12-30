@@ -2345,7 +2345,6 @@ function renderPicker() {
   }
 
   if (pickerTab === "auto" && !searching && providers.length) {
-    const auto = providerInfo(catalog.defaultProvider) || providers[0];
     const selected = choice.model === "auto";
     const wrap = el("div", selected ? "picker-model-row is-selected" : "picker-model-row");
     const pick = button("", "picker-model-pick", pickAuto);
@@ -2397,7 +2396,7 @@ function effortProvider(providers, choice) {
 
 function pickAuto() {
   const providers = allowedProviders();
-  const prov = providerInfo(catalog.defaultProvider) || providers[0];
+  const prov = providers.find((p) => p.id === currentCatalog().defaultProvider) || providers[0];
   if (prov) applyModelChoice(prov.id, "auto", "");
 }
 

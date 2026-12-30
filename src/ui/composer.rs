@@ -1529,8 +1529,15 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
-                let anchor = ui.allocate_response(egui::Vec2::ZERO, Sense::hover());
-                self.stop_prompt(t, &anchor, t.status != Status::Stopping && stop_shortcut);
+                let stopping = t.status == Status::Stopping;
+                let stop = if t.is_side_chat() {
+                    let stop = icon_button(ui, icon::STOP, "Stop", false, !stopping).on_hover_text("Stop");
+                    self.hot.insert("question-stop", stop.rect);
+                    stop
+                } else {
+                    ui.allocate_response(egui::Vec2::ZERO, Sense::hover())
+                };
+                self.stop_prompt(t, &stop, !stopping && stop_shortcut);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let send = ui.add_enabled(ready, primary_button(if last { "Send answer" } else { "Next" }));
                     self.hot.insert("question-send", send.rect);

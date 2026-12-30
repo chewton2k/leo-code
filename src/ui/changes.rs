@@ -1780,8 +1780,8 @@ impl App {
         let mut close = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
-            let width = (ui.available_width() - 32.0).max(1.0);
-            egui::ScrollArea::horizontal().id_salt("panel-tabs").max_width(width).auto_shrink([false, true])
+            let strip = (ui.available_width() - 32.0).max(1.0);
+            egui::ScrollArea::horizontal().id_salt("panel-tabs").max_width(strip).auto_shrink([false, true])
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for &surface in &self.editor.opened {
@@ -1825,8 +1825,8 @@ impl App {
                     self.hot.insert(hot, body);
                     if selected {
                         self.hot.insert("tab-close", cross);
-                        let key = (surface, width.round() as i32);
-                        if ui.data(|d| d.get_temp::<(RightTab, i32)>(shown)) != Some(key) {
+                        let key = (surface, width.round() as i32, strip.round() as i32);
+                        if ui.data(|d| d.get_temp::<(RightTab, i32, i32)>(shown)) != Some(key) {
                             ui.data_mut(|d| d.insert_temp(shown, key));
                             row.scroll_to_me(None);
                         }
@@ -3967,6 +3967,26 @@ END
             assert!(crosses[0].x >= body.right() && crosses[0].x < body.right() + 22.0, "hovered {tab:?}");
             assert_eq!(app.hot[key], body);
         }
+    }
+
+    #[test]
+    fn the_active_panel_tab_stays_in_view_when_the_strip_narrows() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.editor.opened = vec![RightTab::Changes, RightTab::Preview, RightTab::GitHistory, RightTab::Code, RightTab::SideChat];
+        app.editor.tab = RightTab::SideChat;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut out = Default::default();
+        for step in 0..60 {
+            let width = if step == 0 { 290.0 } else { 180.0 };
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 100.0))), time: Some(step as f64 / 30.0), ..Default::default() };
+            out = ctx.run_ui(input, |ui| app.surface_bar(ui));
+            out.textures_delta.clear();
+        }
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Chat" && s.clip_rect.contains_rect(t.visual_bounding_rect()))));
     }
 
     #[test]
