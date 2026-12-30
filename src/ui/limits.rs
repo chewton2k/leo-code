@@ -46,7 +46,7 @@ fn weekly_provider(only: Option<Provider>, current: Option<Provider>, available:
     }
 }
 
-fn countdown(seconds: i64) -> String {
+pub(super) fn countdown(seconds: i64) -> String {
     let (days, hours, minutes) = (seconds / 86_400, seconds % 86_400 / 3600, seconds % 3600 / 60);
     if days > 0 {
         format!("{days}d {hours}h")

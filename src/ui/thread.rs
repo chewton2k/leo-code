@@ -34,6 +34,7 @@ pub(super) struct Find {
     pub(super) query: String,
     pub(super) at: usize,
     pub(super) focused: bool,
+    current: Option<(String, usize)>,
 }
 
 const FIND_EDIT: &str = "thread-find-edit";
@@ -118,13 +119,163 @@ fn quoted(text: &str) -> String {
     quoted_lines(text, Some(QUOTE_LINES))
 }
 
-/// Positions in `texts` that contain `query`, ignoring case; none for an empty query.
-pub(super) fn find_matches<'a>(texts: impl Iterator<Item = &'a str>, query: &str) -> Vec<usize> {
+fn find_matches<'a>(texts: impl Iterator<Item = &'a str>, query: &str) -> Vec<(usize, usize)> {
     let query = query.to_lowercase();
     if query.is_empty() {
         return vec![];
     }
-    texts.enumerate().filter(|(_, text)| text.to_lowercase().contains(&query)).map(|(i, _)| i).collect()
+    texts.enumerate().flat_map(|(i, text)| (0..text.to_lowercase().matches(&query).count()).map(move |n| (i, n))).collect()
+}
+
+fn find_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    if query.is_empty() {
+        return vec![];
+    }
+    let lower = text.to_lowercase();
+    let mut matches = lower.match_indices(query).peekable();
+    if matches.peek().is_none() {
+        return vec![];
+    }
+    let mut byte = 0;
+    let offsets: Vec<usize> = text.chars().map(|ch| {
+        let start = byte;
+        byte += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        start
+    }).collect();
+    matches.map(|(start, word)| {
+        let left = offsets.partition_point(|&at| at <= start).saturating_sub(1);
+        let right = offsets.partition_point(|&at| at < start + word.len());
+        left..right
+    }).collect()
+}
+
+pub(super) struct FindPaint {
+    query: String,
+    current: Option<(String, usize)>,
+}
+
+impl FindPaint {
+    pub(super) fn mark<'a>(&self, ui: &Ui, start: egui::layers::ShapeIdx, items: impl Iterator<Item = &'a Item>) -> Option<egui::Rect> {
+        let current = self.current.as_ref().and_then(|(id, occurrence)| {
+            let mut prior = 0;
+            for item in items {
+                if &item.id == id {
+                    return Some(prior + occurrence);
+                }
+                prior += item.text.to_lowercase().matches(self.query.as_str()).count();
+            }
+            None
+        });
+        let mut occurrence = 0;
+        let mut active = None;
+        let marks = ui.ctx().graphics(|layers| {
+            let mut marks = Vec::new();
+            if let Some(list) = layers.get(ui.layer_id()) {
+                for clipped in list.all_entries().skip(start.0 + 1) {
+                    let egui::Shape::Text(text) = &clipped.shape else { continue };
+                    let mut ranges = find_ranges(text.galley.text(), &self.query).into_iter().peekable();
+                    if ranges.peek().is_none() {
+                        continue;
+                    }
+                    let mut row_start = 0;
+                    for row in &text.galley.rows {
+                        let row_end = row_start + row.glyphs.len();
+                        while let Some(range) = ranges.peek().filter(|range| range.start < row_end) {
+                            let start = range.start.saturating_sub(row_start);
+                            let end = range.end.min(row_end) - row_start;
+                            let rect = row.glyphs[start..end].iter().fold(egui::Rect::NOTHING, |rect, glyph| rect.union(glyph.logical_rect()))
+                                .translate(text.pos.to_vec2() + row.pos.to_vec2()).expand2(egui::vec2(1.0, 0.0));
+                            let selected = current == Some(occurrence);
+                            if selected {
+                                active.get_or_insert(rect);
+                            }
+                            let rect = rect.intersect(clipped.clip_rect);
+                            if rect.is_positive() {
+                                let (fill, stroke) = p().find_highlight(selected);
+                                marks.push(egui::Shape::rect_filled(rect, 3, fill));
+                                if selected {
+                                    marks.push(egui::Shape::rect_stroke(rect, 3, stroke, egui::StrokeKind::Inside));
+                                }
+                            }
+                            if range.end > row_end + usize::from(row.ends_with_newline) {
+                                break;
+                            }
+                            ranges.next();
+                            occurrence += 1;
+                        }
+                        row_start = row_end + usize::from(row.ends_with_newline);
+                    }
+                }
+            }
+            marks
+        });
+        ui.painter().extend(marks);
+        active
+    }
+}
+
+impl Find {
+    pub(super) fn paint(&self) -> Option<FindPaint> {
+        (!self.query.is_empty()).then(|| FindPaint { query: self.query.to_lowercase(), current: self.current.clone() })
+    }
+
+    pub(super) fn bar(&mut self, ui: &mut Ui, shown: &[&Item], edit_id: &'static str) -> (bool, Option<String>) {
+        let mut close = false;
+        let mut jump = None;
+        Frame::new().inner_margin(Margin::symmetric(20, 4)).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(ico(icon::MAGNIFYING_GLASS).color(p().muted));
+                let width = (ui.available_width() - 160.0).clamp(40.0, 220.0);
+                let edit = ui.add(text_field(egui::TextEdit::singleline(&mut self.query)).id(egui::Id::new(edit_id)).hint_text("Find in thread").desired_width(width));
+                if !self.focused {
+                    edit.request_focus();
+                    self.focused = true;
+                }
+                let hits = find_matches(shown.iter().map(|i| i.text.as_str()), &self.query);
+                let (enter, up, down) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
+                let mut step = None;
+                if edit.changed() {
+                    step = Some(0);
+                } else if edit.lost_focus() && enter {
+                    edit.request_focus();
+                    step = Some(find_step(self.at, hits.len(), ui.input(|i| i.modifiers.shift)));
+                } else if edit.has_focus() && (up || down) {
+                    step = Some(find_step(self.at, hits.len(), up));
+                }
+                self.at = step.unwrap_or(self.at).min(hits.len().saturating_sub(1));
+                let label = match (self.query.is_empty(), hits.len()) {
+                    (true, _) => String::new(),
+                    (false, 0) => "No matches".into(),
+                    (false, n) => format!("{}/{n}", self.at + 1),
+                };
+                ui.label(tag(&label));
+                for (back, icon, name) in [(true, icon::CARET_UP, "Previous match"), (false, icon::CARET_DOWN, "Next match")] {
+                    if icon_button(ui, icon, name, false, !hits.is_empty()).on_hover_text(name).clicked() {
+                        edit.request_focus();
+                        step = Some(find_step(self.at, hits.len(), back));
+                    }
+                }
+                if close_button(ui, "Close", false, 24.0).clicked() {
+                    close = true;
+                }
+                if let Some(at) = step {
+                    if at != self.at {
+                        ui.ctx().request_repaint();
+                    }
+                    self.at = at;
+                }
+                self.current = hits.get(self.at).map(|&(hit, occurrence)| (shown[hit].id.clone(), occurrence));
+                if step.is_some() {
+                    jump = self.current.as_ref().map(|(id, _)| id.clone());
+                }
+            });
+        });
+        if ui.input(|i| i.events.iter().any(first_escape)) && !egui::Popup::is_any_open(ui.ctx()) {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+            close = true;
+        }
+        (close, jump)
+    }
 }
 
 /// The match after `at` (before it when `back`) among `len`, wrapping at both ends.
@@ -135,6 +286,14 @@ pub(super) fn find_step(at: usize, len: usize, back: bool) -> usize {
         (_, true) => (at + len - 1) % len,
         (_, false) => (at + 1) % len,
     }
+}
+
+pub(super) fn resume_notice(item: &Item) -> bool {
+    item.kind == Kind::Notice && item.text.starts_with("Resumes at ")
+}
+
+pub(super) fn approval_frame(waiting: bool) -> Frame {
+    if waiting { card(p().raised).stroke(Stroke::new(1.0, p().warn.gamma_multiply(0.45))) } else { card(p().tint) }
 }
 
 fn loading_line(ui: &mut Ui) {
@@ -453,58 +612,28 @@ impl App {
 
     /// The ⇧⌘F bar under the header: the match count, and Enter or ↓ / ↑ to step. A step asks `transcript` to scroll there.
     fn find_bar(&mut self, ui: &mut Ui, t: Option<&Thread>) {
-        let details = self.details;
         let (Some(find), Some(t)) = (self.find.as_mut(), t) else { return };
-        let shown: Vec<&Item> = t.items.iter().filter(|i| details || i.kind != Kind::Thinking).collect();
-        let (mut close, mut step) = (false, None);
-        Frame::new().inner_margin(Margin::symmetric(20, 4)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(ico(icon::MAGNIFYING_GLASS).color(p().muted));
-                let edit = ui.add(text_field(egui::TextEdit::singleline(&mut find.query)).id(egui::Id::new(FIND_EDIT)).hint_text("Find in thread").desired_width(220.0));
-                if !find.focused {
-                    edit.request_focus();
-                    find.focused = true;
-                }
-                let hits = find_matches(shown.iter().map(|i| i.text.as_str()), &find.query);
-                let (enter, up, down) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
-                if edit.changed() {
-                    find.at = 0;
-                    step = Some(0);
-                } else if edit.lost_focus() && enter {
-                    edit.request_focus();
-                    step = Some(find_step(find.at, hits.len(), ui.input(|i| i.modifiers.shift)));
-                } else if edit.has_focus() && (up || down) {
-                    step = Some(find_step(find.at, hits.len(), up));
-                }
-                if let Some(at) = step {
-                    find.at = at;
-                }
-                let label = match (find.query.is_empty(), hits.len()) {
-                    (true, _) => String::new(),
-                    (false, 0) => "No matches".into(),
-                    (false, n) => format!("{}/{n}", find.at.min(n - 1) + 1),
-                };
-                ui.label(tag(&label));
-                if ui.add(egui::Button::new(ico(icon::X).color(p().muted)).frame(false)).on_hover_text("Close").clicked() {
-                    close = true;
-                }
-                // Looked up after the edit, so a changed query is searched this frame.
-                if let (Some(_), Some(&hit)) = (step, hits.get(find.at.min(hits.len().saturating_sub(1)))) {
-                    let now = ui.input(|i| i.time);
-                    ui.data_mut(|d| {
-                        d.insert_temp(egui::Id::new(FIND_JUMP), (shown[hit].id.clone(), 0u8));
-                        d.insert_temp(egui::Id::new(FIND_HIT), (shown[hit].id.clone(), now));
-                    });
-                    ui.ctx().request_repaint();
-                }
+        let docked = composer::pending_approval(t).map(|i| i.id.as_str());
+        let failure = composer::shown_failure(ui, t).map(|i| i.id.as_str());
+        let shown: Vec<&Item> = t.items.iter().filter(|i| {
+            (self.details || i.kind != Kind::Thinking) && docked != Some(i.id.as_str())
+                && failure != Some(i.id.as_str()) && !resume_notice(i)
+        }).collect();
+        let (close, jump) = find.bar(ui, &shown, FIND_EDIT);
+        if let Some(id) = jump {
+            let now = ui.input(|i| i.time);
+            ui.data_mut(|d| {
+                d.insert_temp(egui::Id::new(FIND_JUMP), (id.clone(), 0u8));
+                d.insert_temp(egui::Id::new(FIND_HIT), (id, now));
             });
-        });
-        let escape = ui.input(|i| i.events.iter().any(first_escape)) && !egui::Popup::is_any_open(ui.ctx());
-        if escape {
-            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+            ui.ctx().request_repaint();
         }
-        if close || escape {
+        if close {
             self.find = None;
+            ui.data_mut(|d| {
+                d.remove_temp::<(String, u8)>(egui::Id::new(FIND_JUMP));
+                d.remove_temp::<(String, f64)>(egui::Id::new(FIND_HIT));
+            });
         }
     }
 
@@ -1447,6 +1576,8 @@ impl App {
         let jump = if self.in_side_chat { None } else { ui.data(|d| d.get_temp::<(String, u8)>(egui::Id::new(FIND_JUMP))) };
         let flash = if self.in_side_chat { None } else { ui.data(|d| d.get_temp::<(String, f64)>(egui::Id::new(FIND_HIT))) };
         let now = ui.input(|i| i.time);
+        let find = if self.in_side_chat { None } else { self.find.as_ref().and_then(Find::paint) };
+        let mut goal = None;
         let mut landed = false;
         let step = self.prompt_step.take();
         let mut prompt: Option<&str> = None;
@@ -1455,11 +1586,12 @@ impl App {
         let docked = (!self.in_side_chat).then(|| composer::pending_approval(t).map(|i| i.id.as_str())).flatten();
         let failure = (!self.in_side_chat).then(|| composer::shown_failure(ui, t).map(|i| i.id.as_str())).flatten();
         let shown: Vec<&Item> = t.items.iter().filter(|i| {
-            (self.details || i.kind != Kind::Thinking) && docked != Some(i.id.as_str())
+            (self.details || i.kind != Kind::Thinking) && docked != Some(i.id.as_str()) && !resume_notice(i)
         }).collect();
         let anchor = flash.as_ref().filter(|(_, at)| now - at < FIND_FLASH).and_then(|(id, _)| shown.iter().position(|i| &i.id == id));
         for run in shown.chunk_by(|left, right| matches!((&left.kind, &right.kind), (Kind::Tool, Kind::Tool) | (Kind::Check { .. }, Kind::Review { .. })) || (flat(left) && flat(right))) {
             let item = run[0];
+            checks::GoalSetup::observe(&mut goal, item);
             let first = index;
             index += run.len();
             let estimate = rows.estimate(&item.id);
@@ -1476,13 +1608,12 @@ impl App {
                 }
             }
             let target = jump.as_ref().is_some_and(|(id, _)| run.iter().any(|i| &i.id == id));
-            if target {
-                // Rows above may still be estimates, so this repeats each frame until the row is drawn at the top.
-                ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(view.left(), top), egui::vec2(1.0, 1.0)), Some(Align::TOP));
-            }
             // Half a screen of measured rows on each side keeps scrolling steady; a full screen laid out 3 screens a frame.
             let margin = view.height() * 0.5;
             if top + estimate < view.top() - margin || top > view.bottom() + margin {
+                if target {
+                    ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(view.left(), top), egui::vec2(1.0, 1.0)), Some(Align::TOP));
+                }
                 skipped += estimate;
                 continue;
             }
@@ -1770,6 +1901,7 @@ impl App {
                     switch_divider(ui, &item.text, ink);
                 }
                 Kind::Notice if failure == Some(item.id.as_str()) => {}
+                Kind::Notice if checks::goal_row(ui, &item.text, goal) => {}
                 Kind::Notice => {
                     let ink = arrive(ui, item, p().muted, old);
                     ui.horizontal_top(|ui| {
@@ -1818,8 +1950,13 @@ impl App {
             // makes up for it take effect together.
             let bottom = if hidden { top + estimate - spacing } else { used.bottom() };
             ui.advance_cursor_after_rect(egui::Rect::from_x_y_ranges(rect.x_range(), used.top()..=bottom));
-            landed |= target && (top - view.top()).abs() <= 2.0;
-            if !hidden && let Some((_, at)) = flash.as_ref().filter(|(id, _)| run.iter().any(|i| &i.id == id)) {
+            let matched = (!hidden).then(|| find.as_ref().and_then(|find| find.mark(ui, backdrop, run.iter().copied()))).flatten();
+            if target {
+                let y = matched.map_or(top, |rect| rect.top());
+                landed |= (y - view.top()).abs() <= 2.0;
+                ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(view.left(), y), egui::vec2(1.0, 1.0)), Some(Align::TOP));
+            }
+            if !hidden && find.is_none() && let Some((_, at)) = flash.as_ref().filter(|(id, _)| run.iter().any(|i| &i.id == id)) {
                 let fade = ((now - at) / FIND_FLASH) as f32;
                 if fade < 1.0 {
                     let rect = egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), top - 4.0), egui::pos2(ui.max_rect().right(), top + height + 4.0)).expand2(egui::vec2(10.0, 0.0));
@@ -2622,7 +2759,7 @@ impl App {
             return false;
         }
         let waiting = answer.is_none();
-        let frame = if waiting { card(p().raised).stroke(Stroke::new(1.0, p().warn.gamma_multiply(0.45))) } else { card(p().tint) };
+        let frame = approval_frame(waiting);
         let max_height = (ui.available_height() * 0.28).clamp(52.0, 166.0);
         let mut whole = true;
         frame.show(ui, |ui| {
@@ -4999,11 +5136,13 @@ mod tests {
 
     #[test]
     fn find_ignores_case_and_steps_with_wrap() {
-        let texts = ["Fix the BUG", "all good", "a bug again", ""];
-        assert_eq!(find_matches(texts.into_iter(), "bug"), [0, 2]);
-        assert_eq!(find_matches(texts.into_iter(), "BUG AG"), [2]);
+        let texts = ["Fix the BUG twice: bug", "all good", "a bug again", ""];
+        assert_eq!(find_matches(texts.into_iter(), "bug"), [(0, 0), (0, 1), (2, 0)]);
+        assert_eq!(find_matches(texts.into_iter(), "BUG AG"), [(2, 0)]);
         assert!(find_matches(texts.into_iter(), "").is_empty());
         assert!(find_matches(texts.into_iter(), "zzz").is_empty());
+        assert_eq!(find_ranges("🙂İ BUG bug", "bug"), [3..6, 7..10]);
+        assert_eq!(find_ranges("İ", "\u{307}").first(), Some(&(0..1)));
         assert_eq!((find_step(0, 3, false), find_step(2, 3, false)), (1, 0));
         assert_eq!((find_step(0, 3, true), find_step(2, 3, true)), (2, 1));
         assert_eq!((find_step(5, 3, false), find_step(0, 0, false), find_step(0, 1, true)), (0, 0, 0));

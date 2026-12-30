@@ -144,6 +144,13 @@ pub(super) struct RemoteItem {
     pub(super) child_thread: Option<String>,
 }
 
+impl RemoteItem {
+    fn waits_for_command_approval(&self, status: Status) -> bool {
+        status == Status::WaitingApproval && self.waiting && !self.is_question
+            && matches!(self.item.kind, Kind::Approval { answer: None, .. })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct RemoteTranscript {
     pub(super) summary: RemoteThreadSummary,
@@ -163,8 +170,7 @@ pub(super) struct RemoteUi {
     parsed_transcript: Option<(String, String, u64, Arc<RemoteTranscript>)>,
     heights: HashMap<String, f32>,
     heights_for: (u32, bool, bool, u32),
-    jump: Option<String>,
-    flash: Option<(String, f64)>,
+    jump: Option<(String, u8)>,
     md: egui_commonmark::CommonMarkCache,
     expanded: HashSet<String>,
     pub(super) tool_toggles: HashMap<String, bool>,
@@ -712,7 +718,6 @@ impl App {
         self.remote_ui.parsed_transcript = None;
         self.remote_ui.heights.clear();
         self.remote_ui.jump = None;
-        self.remote_ui.flash = None;
         self.remote_ui.selected = Some(RemoteTarget::Thread { mac_id: mac_id.clone(), thread_id: thread_id.clone() });
         self.remote_ui.last_transcript_poll = Some((mac_id.clone(), thread_id.clone(), Instant::now()));
         self.remote_ui.focus_composer = true;
@@ -1151,6 +1156,38 @@ impl App {
             entry.decided = None;
             entry.error = Some("Remote access is unavailable.".into());
         }
+    }
+
+    pub(super) fn remote_approval_shortcut(&mut self, ui: &Ui) -> bool {
+        let Some((mac, thread)) = self.remote_ui.selected_thread() else { return false };
+        let Some((key, modifiers)) = composer::approval_key(ui) else { return false };
+        let edit = egui::Id::new(("remote-draft", mac, thread));
+        if self.remote_ui.find.is_some() || self.approval_input_blocked(ui, edit)
+            || self.remote_ui.drafts.get(&DraftKey::Thread(mac.into(), thread.into())).is_some_and(|draft| draft.sending || !draft.text.is_empty())
+        {
+            return false;
+        }
+        let Some((m, t, _, tr)) = &self.remote_ui.parsed_transcript else { return false };
+        if m != mac || t != thread || tr.summary.status != Status::WaitingApproval
+            || tr.items.iter().any(|i| i.waiting && i.is_question && i.questions.is_some())
+            || !matches!(self.remote_mac_allows(mac, Level::Approve), Ok((_, false)))
+        {
+            return false;
+        }
+        let frame = ui.ctx().cumulative_frame_nr();
+        let Some(request) = tr.items.iter().find(|entry| {
+            entry.waits_for_command_approval(tr.summary.status)
+                && ui.data(|d| d.get_temp::<u64>(egui::Id::new(("remote-approval", mac, thread, &entry.item.id))))
+                    .is_some_and(|visible| visible + 1 == frame)
+                && self.remote_ui.approvals.get(&(mac.into(), thread.into(), entry.item.id.clone()))
+                    .is_none_or(|state| !state.sending && state.decided.is_none())
+        }) else { return false };
+        if !ui.input_mut(|i| i.consume_key(modifiers, key)) {
+            return false;
+        }
+        let (mac, thread, item) = (mac.to_owned(), thread.to_owned(), request.item.id.clone());
+        self.submit_remote_approval(&mac, &thread, &item, key == Key::Enter);
+        true
     }
 
     fn submit_remote_question(&mut self, mac_id: &str, thread_id: &str, item_id: &str, answers: Option<Vec<Vec<String>>>) {
@@ -1914,7 +1951,6 @@ impl App {
             });
         });
         self.remote_ui.prompt_step = None;
-        self.remote_ui.jump = None;
     }
 
     fn remote_level_bar_loading(&self, ui: &mut Ui, snap: &MacSnapshot) {
@@ -2347,18 +2383,31 @@ impl App {
                         ui.add(egui::Label::new(tag("Details on")).truncate());
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let waiting = meta.is_some_and(|m| m.status == Status::WaitingApproval);
+                        let mac_width = if waiting { (ui.available_width() * 0.35).min(180.0) } else { 180.0 };
+                        let mac_text = ui.painter().layout_no_wrap(snap.mac.name.clone(), medium(12.5), p().muted).size().x.min(mac_width);
+                        let pill = if waiting { ui.painter().layout_no_wrap("Needs you".into(), medium(12.5), p().warn).size().x + 26.0 } else { 0.0 };
+                        let title_width = (ui.available_width() - mac_text - pill - 60.0).max(0.0);
                         if let Some(h) = heading {
                             ui.add(egui::Label::new(RichText::new(h).font(medium(15.0)).color(p().text)).truncate());
                         } else if let Some(m) = meta {
                             let draw_t = to_draw_thread(m, None);
-                            if let Some(c) = &draw_t.captain {
-                                sprites::sprite(ui, &c.sprite, 22.0, if m.busy { sprites::Pose::Working } else { sprites::Pose::Still });
-                            } else {
-                                agent_mark(ui, &face(&draw_t), draw_t.provider, None);
-                            }
-                            ui.add(egui::Label::new(RichText::new(&draw_t.title).font(medium(15.0)).color(p().text)).truncate()).on_hover_text(&draw_t.title);
+                            ui.scope(|ui| {
+                                ui.set_max_width(title_width);
+                                if let Some(c) = &draw_t.captain {
+                                    sprites::sprite(ui, &c.sprite, 22.0, if m.busy { sprites::Pose::Working } else { sprites::Pose::Still });
+                                } else {
+                                    agent_mark(ui, &face(&draw_t), draw_t.provider, None);
+                                }
+                                ui.add(egui::Label::new(RichText::new(&draw_t.title).font(medium(15.0)).color(p().text)).truncate()).on_hover_text(&draw_t.title);
+                            });
                         } else {
                             ui.label(RichText::new("Remote thread").font(medium(15.0)).color(p().text));
+                        }
+                        if waiting {
+                            Frame::new().fill(p().warn.gamma_multiply(0.14)).corner_radius(8).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
+                                ui.horizontal(|ui| ui.label(RichText::new("Needs you").font(medium(12.5)).color(p().warn)));
+                            });
                         }
                         let (fill, ink) = if offline { (p().bad.gamma_multiply(0.13), p().danger) } else { (p().tint, p().muted) };
                         let chip = Frame::new().fill(fill).corner_radius(9).inner_margin(Margin::symmetric(10, 5)).show(ui, |ui| {
@@ -2366,7 +2415,7 @@ impl App {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.label(ico(icon::LAPTOP).size(13.0).color(ink));
                                 ui.scope(|ui| {
-                                    ui.set_max_width(180.0);
+                                    ui.set_max_width(mac_width);
                                     ui.add(egui::Label::new(RichText::new(&snap.mac.name).font(medium(12.5)).color(ink)).truncate());
                                 });
                                 mac_dot(ui, &snap.state, p().danger);
@@ -2387,48 +2436,16 @@ impl App {
 
     fn remote_find_bar(&mut self, ui: &mut Ui, tr: &RemoteTranscript) {
         let Some(find) = self.remote_ui.find.as_mut() else { return };
-        let (mut close, mut step) = (false, None);
-        Frame::new().inner_margin(Margin::symmetric(20, 4)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(ico(icon::MAGNIFYING_GLASS).color(p().muted));
-                let edit = ui.add(text_field(egui::TextEdit::singleline(&mut find.query)).id(egui::Id::new(FIND_EDIT)).hint_text("Find in thread").desired_width(220.0));
-                if !find.focused {
-                    edit.request_focus();
-                    find.focused = true;
-                }
-                let shown: Vec<&RemoteItem> = tr.items.iter().filter(|i| self.details || i.item.kind != Kind::Thinking).collect();
-                let hits = thread::find_matches(shown.iter().map(|i| i.item.text.as_str()), &find.query);
-                let (enter, up, down) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
-                if edit.changed() {
-                    find.at = 0;
-                    step = Some(0);
-                } else if edit.lost_focus() && enter {
-                    edit.request_focus();
-                    step = Some(thread::find_step(find.at, hits.len(), ui.input(|i| i.modifiers.shift)));
-                } else if edit.has_focus() && (up || down) {
-                    step = Some(thread::find_step(find.at, hits.len(), up));
-                }
-                if let Some(at) = step {
-                    find.at = at;
-                    self.remote_ui.jump = hits.get(at).map(|&hit| shown[hit].item.id.clone());
-                }
-                let label = match (find.query.is_empty(), hits.len()) {
-                    (true, _) => String::new(),
-                    (false, 0) => "No matches".into(),
-                    (false, n) => format!("{}/{n}", find.at.min(n - 1) + 1),
-                };
-                ui.label(tag(&label));
-                if close_button(ui, "Close", false, 24.0).clicked() {
-                    close = true;
-                }
-            });
-        });
-        let escape = ui.input(|i| i.events.iter().any(first_escape)) && !egui::Popup::is_any_open(ui.ctx());
-        if escape {
-            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        let shown: Vec<&Item> = tr.items.iter().map(|i| &i.item)
+            .filter(|i| (self.details || i.kind != Kind::Thinking) && !thread::resume_notice(i)).collect();
+        let (close, jump) = find.bar(ui, &shown, FIND_EDIT);
+        if let Some(id) = jump {
+            self.remote_ui.jump = Some((id, 0));
+            ui.ctx().request_repaint();
         }
-        if close || escape {
+        if close {
             self.remote_ui.find = None;
+            self.remote_ui.jump = None;
         }
     }
 
@@ -2506,7 +2523,8 @@ impl App {
         read_regular(ui);
         ui.spacing_mut().item_spacing.y = 16.0;
         let mac_name = snap.mac.name.clone();
-        let shown: Vec<&RemoteItem> = tr.items.iter().filter(|i| self.details || i.item.kind != Kind::Thinking).collect();
+        let shown: Vec<&RemoteItem> = tr.items.iter()
+            .filter(|i| (self.details || i.item.kind != Kind::Thinking) && !thread::resume_notice(&i.item)).collect();
         let view = ui.clip_rect();
         let margin = view.height() * 0.5;
         let heights_for = (ui.available_width().round() as u32, self.details, self.tools_open, crate::theme::code_size(13.0).to_bits());
@@ -2515,20 +2533,18 @@ impl App {
             self.remote_ui.heights_for = heights_for;
         }
         let jump = self.remote_ui.jump.take();
-        let now = ui.input(|i| i.time);
-        if let Some(id) = &jump {
-            self.remote_ui.flash = Some((id.clone(), now));
-        }
+        let find = self.remote_ui.find.as_ref().and_then(thread::Find::paint);
+        let mut goal = None;
+        let mut landed = false;
         let step = self.remote_ui.prompt_step.take();
         let mut prompt = None;
         let scroll_to = |ui: &mut Ui, top: f32| ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(view.left(), top), egui::vec2(1.0, 1.0)), Some(Align::TOP));
         for run in shown.chunk_by(|l, r| l.item.kind == Kind::Tool && r.item.kind == Kind::Tool) {
             let first = run[0];
             let item = &first.item;
+            checks::GoalSetup::observe(&mut goal, item);
             let top = ui.cursor().top();
-            if jump.as_ref().is_some_and(|id| run.iter().any(|r| &r.item.id == id)) {
-                scroll_to(ui, top);
-            }
+            let target = jump.as_ref().is_some_and(|(id, _)| run.iter().any(|r| &r.item.id == id));
             if item.kind == Kind::User {
                 match step {
                     Some(true) if top < view.top() - 4.0 => prompt = Some(top),
@@ -2539,6 +2555,9 @@ impl App {
             if let Some(&height) = self.remote_ui.heights.get(&item.id)
                 && (top + height < view.top() - margin || top > view.bottom() + margin)
             {
+                if target {
+                    scroll_to(ui, top);
+                }
                 ui.add_space(height);
                 continue;
             }
@@ -2638,13 +2657,13 @@ impl App {
                     let decided = answer.or_else(|| pending.as_ref().and_then(|s| s.decided));
                     let sending = pending.as_ref().is_some_and(|s| s.sending);
                     let err = pending.as_ref().and_then(|s| s.error.clone());
-                    let frame = card(if waiting { p().raised } else { p().tint });
-                    let frame = if waiting { frame.shadow(lift()) } else { frame };
+                    let command_approval = first.waits_for_command_approval(tr.summary.status);
+                    let frame = if command_approval { thread::approval_frame(true) } else if waiting { card(p().raised).shadow(lift()) } else { card(p().tint) };
                     let mut action: Option<bool> = None;
                     let mut dismiss_err = false;
                     frame.show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 10.0;
+                        ui.spacing_mut().item_spacing.y = if command_approval { 8.0 } else { 10.0 };
                         let heading = if first.is_question {
                             "Question from the agent"
                         } else if item.text.is_empty() {
@@ -2653,9 +2672,14 @@ impl App {
                             item.text.as_str()
                         };
                         ui.horizontal(|ui| {
-                            ui.label(ico(if first.is_question { icon::QUESTION } else { icon::SHIELD_CHECK }).color(p().muted));
-                            ui.add(egui::Label::new(RichText::new(heading).color(p().text)).wrap());
-                            if waiting && decided.is_none() {
+                            let (mark, ink) = if command_approval { (icon::WARNING, p().warn) } else {
+                                (if first.is_question { icon::QUESTION } else { icon::SHIELD_CHECK }, p().muted)
+                            };
+                            ui.label(ico(mark).color(ink));
+                            let label = RichText::new(heading).color(p().text);
+                            let label = if command_approval { label.font(medium(14.0)) } else { label };
+                            ui.add(egui::Label::new(label).wrap());
+                            if waiting && decided.is_none() && first.is_question {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     ui.label(RichText::new(format!("Waiting on {mac_name}")).size(12.0).color(p().agent));
@@ -2673,7 +2697,8 @@ impl App {
                         }
                         if !command.is_empty() {
                             let fill = if waiting { p().code_bg } else { p().page };
-                            Frame::new().fill(fill).corner_radius(10).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+                            let (radius, margin) = if command_approval { (8u8, Margin::symmetric(10, 8)) } else { (10u8, Margin::symmetric(14, 12)) };
+                            Frame::new().fill(fill).corner_radius(radius).inner_margin(margin).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.add(egui::Label::new(RichText::new(command).font(code_mono(13.0)).color(p().text)).wrap());
                             });
@@ -2702,20 +2727,28 @@ impl App {
                                     ui.label(RichText::new(label).color(p().muted));
                                 });
                             }
-                            None if waiting && !first.is_question => {
+                            None if command_approval => {
                                 if snap.mac.level >= Level::Approve {
                                     if offline {
-                                        ui.label(RichText::new(format!("{mac_name} is offline. Reconnect to approve or deny.")).size(12.5).color(p().faint));
+                                        ui.add(egui::Label::new(RichText::new(format!("{mac_name} is offline. Reconnect to approve or deny.")).size(12.5).color(p().faint)).wrap());
                                     } else {
                                         ui.horizontal(|ui| {
-                                            let allow = ui.add_enabled(!sending, primary_button(&format!("Allow on {mac_name}")));
-                                            self.hot.insert("allow", allow.rect);
-                                            if allow.clicked() {
-                                                action = Some(true);
-                                            }
-                                            if ui.add_enabled(!sending, egui::Button::new("Deny")).clicked() {
-                                                action = Some(false);
-                                            }
+                                            ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+                                                let allow = ui.add_enabled(!sending, primary_button(&format!("Allow on {mac_name}   ⌘↵")).wrap());
+                                                self.hot.insert("allow", allow.rect);
+                                                if allow.clicked() {
+                                                    action = Some(true);
+                                                }
+                                                let deny = ui.add_enabled(!sending, secondary_button("Deny   esc"));
+                                                if deny.clicked() {
+                                                    action = Some(false);
+                                                }
+                                                if !sending && ui.clip_rect().contains_rect(allow.rect.union(deny.rect)) {
+                                                    let frame = ui.ctx().cumulative_frame_nr();
+                                                    let id = egui::Id::new(("remote-approval", &snap.mac.id, &tr.summary.id, &item.id));
+                                                    ui.data_mut(|d| d.insert_temp(id, frame));
+                                                }
+                                            });
                                         });
                                     }
                                 } else {
@@ -2794,6 +2827,7 @@ impl App {
                     let (line, ..) = super::checks::check_state(item, running);
                     super::checks::show(ui, ui.make_persistent_id(("remote-check", &item.id)), &[line], None, false, &[]);
                 }
+                Kind::Notice if checks::goal_row(ui, &item.text, goal) => {}
                 Kind::Notice => {
                     ui.horizontal_top(|ui| {
                         if tr.summary.status == Status::Failed {
@@ -2804,21 +2838,19 @@ impl App {
                 }
             });
             let height = ui.cursor().top() - top;
-            if let Some((id, at)) = &self.remote_ui.flash
-                && run.iter().any(|r| &r.item.id == id)
-            {
-                let fade = ((now - at) / thread::FIND_FLASH) as f32;
-                if fade < 1.0 {
-                    let bottom = ui.cursor().top() - ui.spacing().item_spacing.y + 4.0;
-                    let rect = egui::Rect::from_min_max(egui::pos2(ui.max_rect().left(), top - 4.0), egui::pos2(ui.max_rect().right(), bottom)).expand2(egui::vec2(10.0, 0.0));
-                    ui.painter().set(backdrop, egui::Shape::rect_filled(rect, 8, p().tint.gamma_multiply(1.0 - fade)));
-                    ui.ctx().request_repaint();
-                }
+            let matched = find.as_ref().and_then(|find| find.mark(ui, backdrop, run.iter().map(|i| &i.item)));
+            if target {
+                let y = matched.map_or(top, |rect| rect.top());
+                landed = (y - view.top()).abs() <= 2.0;
+                scroll_to(ui, y);
             }
             self.remote_ui.heights.insert(item.id.clone(), height);
         }
         if let Some(top) = prompt {
             scroll_to(ui, top);
+        } else if let Some((id, frames)) = jump && !landed && frames < 12 {
+            self.remote_ui.jump = Some((id, frames + 1));
+            ui.ctx().request_repaint();
         }
     }
 
@@ -3112,7 +3144,9 @@ mod tests {
                 "thread": {"id": "t1", "status": "WaitingApproval", "queue": queue},
                 "items": [
                     {"id": "q-open", "kind": "approval", "question": true, "waiting": true, "questions": questions},
-                    {"id": "q-closed", "kind": "approval", "question": true, "waiting": false, "answer": false, "questions": questions}
+                    {"id": "q-closed", "kind": "approval", "question": true, "waiting": false, "answer": false, "questions": questions},
+                    {"id": "command", "kind": "approval", "waiting": true},
+                    {"id": "answered", "kind": "approval", "waiting": true, "answer": true}
                 ]
             }),
         )
@@ -3122,6 +3156,10 @@ mod tests {
         assert_eq!(parsed_q.len(), MAX_REMOTE_QUESTIONS);
         assert_eq!(parsed_q[0].options.len(), MAX_REMOTE_OPTIONS);
         assert!(tr.items[1].questions.is_none());
+        assert!(!tr.items[0].waits_for_command_approval(tr.summary.status));
+        assert!(tr.items[2].waits_for_command_approval(tr.summary.status));
+        assert!(!tr.items[2].waits_for_command_approval(Status::Idle));
+        assert!(!tr.items[3].waits_for_command_approval(tr.summary.status));
     }
 
     #[test]
