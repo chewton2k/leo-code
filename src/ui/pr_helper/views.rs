@@ -173,14 +173,25 @@ impl Detail {
                 fix_retry(ui, app, &only.url, target);
             }
         });
+        let copyable = match log {
+            Some(Ok(log)) => Some(github::clean_text(&log.log, 16_000)),
+            _ => None,
+        };
+        let mut copied = false;
         if retry {
             self.check_logs.remove(&key);
         }
-        if !failed || !open {
+        if !failed || !open && copyable.is_none() {
             return;
         }
-        let rerunnable = github::job_of(&check.link, &pull.pr).is_some();
+        let rerunnable = open && github::job_of(&check.link, &pull.pr).is_some();
         let rerun = |ui: &mut Ui| {
+            if let Some(text) = &copyable
+                && ui.add(quiet_button(icon::COPY, "Copy log")).clicked()
+            {
+                ui.ctx().copy_text(text.clone());
+                copied = true;
+            }
             if rerunnable {
                 let running = self.rerun.is_some();
                 let button = quiet_button(icon::ARROWS_CLOCKWISE, if running { "Rerunning…" } else { "Rerun" });
@@ -190,7 +201,14 @@ impl Detail {
                 }
             }
         };
-        footer(ui, rerun, |ui| fix_button(ui, app, pull, &only, target, FixLook::Primary));
+        footer(ui, rerun, |ui| {
+            if open {
+                fix_button(ui, app, pull, &only, target, FixLook::Primary);
+            }
+        });
+        if copied {
+            app.toast("Copied the check log");
+        }
     }
 
     fn comment_view(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, state: &Session, id: u64) {
@@ -236,35 +254,39 @@ impl Detail {
             if state.posting {
                 guide(ui, true, "Sending to GitHub…");
             }
-            if let Some((_, reply_to, error)) = &state.comment_error
+            if let Some((text, reply_to, error)) = &state.comment_error
                 && *reply_to == Some(id)
             {
                 ui.add_space(6.0);
                 ui.colored_label(p().bad, error);
-                reopen = ui.button("Reopen reply").clicked();
+                reopen = !self.replies.get(&id).is_some_and(|reply| reply.contains(text.as_str())) && ui.button("Reopen reply").clicked();
             }
             fix_retry(ui, app, &only.url, target);
         });
         if reopen && let Some((text, _, _)) = &state.comment_error {
-            (self.comment_draft, self.reply_to) = (Some((text.clone(), true, false)), Some(id));
+            add_to_draft(self.replies.entry(id).or_default(), text);
         }
-        let preview = |ui: &mut Ui| {
-            let reply = self.replies.get(&id).map(String::as_str).unwrap_or_default();
-            let enabled = !state.posting && !reply.trim().is_empty();
-            if ui.add_enabled(enabled, quiet_button(icon::EYE, "Preview reply")).clicked() {
-                let safe = github::post_text(reply, 32_000);
-                if !safe.is_empty() {
-                    let cleaned = safe != reply;
-                    (self.comment_draft, self.reply_to) = (Some((safe, true, cleaned)), Some(id));
-                }
-            }
+        let mut send = false;
+        let post = |ui: &mut Ui| {
+            let enabled = !state.posting && self.replies.get(&id).is_some_and(|reply| !reply.trim().is_empty());
+            let button = ui.add_enabled(enabled, quiet_button(icon::ARROW_UP, "Post reply"));
+            send = button.clicked() && !button.double_clicked() && !button.triple_clicked();
         };
         let open = pull.pr.state == "OPEN";
-        footer(ui, preview, |ui| {
+        footer(ui, post, |ui| {
             if open {
                 fix_button(ui, app, pull, &only, target, FixLook::Primary);
             }
         });
+        if send && let Some(reply) = self.replies.get_mut(&id) {
+            match ready_to_post(reply, &mut self.hold_until) {
+                Some(true) => {
+                    app.core.post_pull_comment(target.clone(), pull.clone(), reply.clone(), Some(id));
+                }
+                Some(false) => app.toast_as(Tone::Warn, "Reply adjusted for mentions, hidden comments or length. Check it, then send again."),
+                None => {}
+            }
+        }
     }
 }
 
