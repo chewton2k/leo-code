@@ -29,10 +29,33 @@ impl Group {
     }
 }
 
+enum EntryIcon {
+    Glyph(&'static str),
+    Thread { face: (String, String), provider: Provider, captain: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryStatus {
+    Approval,
+    Failed,
+    Working,
+}
+
+impl EntryStatus {
+    fn display(self) -> (&'static str, Color32) {
+        match self {
+            Self::Approval => ("Approval", p().warn),
+            Self::Failed => ("Failed", p().bad),
+            Self::Working => ("Working", p().running),
+        }
+    }
+}
+
 struct Entry {
     cmd: Cmd,
     group: Group,
-    glyph: &'static str,
+    icon: EntryIcon,
+    status: Option<EntryStatus>,
     label: String,
     detail: String,
     shortcut: Option<Action>,
@@ -45,7 +68,7 @@ enum DisplayRow {
 
 const PALETTE_TOP: f32 = 96.0;
 const PALETTE_REST: f32 = 164.0;
-const ROW_H: f32 = 34.0;
+const ROW_H: f32 = 36.0;
 const HEADER_H: f32 = 24.0;
 
 pub(super) struct Palette {
@@ -106,7 +129,8 @@ fn references(mode: Mode, root: &str, query: &str) -> Vec<Entry> {
                 Entry {
                     cmd: Cmd::Insert(composer::file_reference(path)),
                     group: Group::Results,
-                    glyph: icon::FILE,
+                    icon: EntryIcon::Glyph(icon::FILE),
+                    status: None,
                     label: file.into(),
                     detail: dir.into(),
                     shortcut: None,
@@ -119,7 +143,8 @@ fn references(mode: Mode, root: &str, query: &str) -> Vec<Entry> {
         Entry {
             cmd: Cmd::Insert(text),
             group: Group::Results,
-            glyph: icon::CODE,
+            icon: EntryIcon::Glyph(icon::CODE),
+            status: None,
             label: s.name,
             detail: format!("{}:{}", s.path, s.line),
             shortcut: None,
@@ -164,7 +189,7 @@ impl App {
     fn palette_items(&self, mode: Mode, query: &str) -> Vec<Entry> {
         let remote_open = self.remote_open();
         let actions = [
-            (Cmd::Search(Mode::Threads), icon::CHAT_CIRCLE, "Switch thread", Some(Action::Threads)),
+            (Cmd::Search(Mode::Threads), icon::SWAP, "Switch thread", Some(Action::Threads)),
             (Cmd::NewThread, icon::PLUS, "New thread", Some(Action::NewThread)),
             (Cmd::Search(Mode::Files), icon::FILE, "Add file to draft", Some(Action::Files)),
             (Cmd::Search(Mode::Symbols), icon::BRACKETS_CURLY, "Add symbol to draft", Some(Action::Symbols)),
@@ -203,26 +228,26 @@ impl App {
             if !matches && !(matches_draft && draft) {
                 continue;
             }
-            if t.status == Status::WaitingApproval {
-                let detail = if draft { format!("approval · Draft · {place}") } else { format!("approval · {place}") };
-                needs_you.push(Entry {
-                    cmd: Cmd::Thread(t.project.clone(), t.id.clone()),
-                    group: Group::NeedsYou,
-                    glyph: icon::WARNING,
-                    label: t.title.clone(),
-                    detail,
-                    shortcut: None,
-                });
+            let detail = if draft { format!("Draft · {place}") } else { place.to_string() };
+            let (group, status) = match t.status {
+                Status::WaitingApproval => (Group::NeedsYou, Some(EntryStatus::Approval)),
+                Status::Failed => (Group::Recent, Some(EntryStatus::Failed)),
+                Status::Running => (Group::Recent, Some(EntryStatus::Working)),
+                _ => (Group::Recent, None),
+            };
+            let entry = Entry {
+                cmd: Cmd::Thread(t.project.clone(), t.id.clone()),
+                group,
+                icon: EntryIcon::Thread { face: face(t), provider: t.provider, captain: t.captain.is_some() },
+                status,
+                label: t.title.clone(),
+                detail,
+                shortcut: None,
+            };
+            if group == Group::NeedsYou {
+                needs_you.push(entry);
             } else {
-                let detail = if draft { format!("Draft · {place}") } else { place.to_string() };
-                recent.push(Entry {
-                    cmd: Cmd::Thread(t.project.clone(), t.id.clone()),
-                    group: Group::Recent,
-                    glyph: icon::CHAT_CIRCLE,
-                    label: t.title.clone(),
-                    detail,
-                    shortcut: None,
-                });
+                recent.push(entry);
             }
         }
         drop(st);
@@ -232,7 +257,8 @@ impl App {
             .map(|(mac_id, tid, title, detail)| Entry {
                 cmd: Cmd::RemoteThread(mac_id, tid),
                 group: Group::Recent,
-                glyph: icon::DESKTOP,
+                icon: EntryIcon::Glyph(icon::DESKTOP),
+                status: None,
                 label: title,
                 detail,
                 shortcut: None,
@@ -244,7 +270,8 @@ impl App {
             .map(|(cmd, glyph, label, shortcut)| Entry {
                 cmd,
                 group: Group::Actions,
-                glyph,
+                icon: EntryIcon::Glyph(glyph),
+                status: None,
                 label: label.to_string(),
                 detail: String::new(),
                 shortcut,
@@ -364,8 +391,8 @@ impl App {
             .fade_in(false)
             .show(ctx, |ui| {
                 ui.set_opacity(progress);
-                Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).shadow(pop()).corner_radius(14).inner_margin(12).show(ui, |ui| {
-                    ui.set_width((ctx.content_rect().width() - 56.0).clamp(180.0, 520.0));
+                Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).shadow(pop()).corner_radius(16).inner_margin(12).show(ui, |ui| {
+                    ui.set_width((ctx.content_rect().width() - 56.0).clamp(180.0, 545.0));
                     let (down, up, enter) = ui.ctx().input_mut(|i| {
                         open.then(|| (i.consume_key(M::NONE, Key::ArrowDown), i.consume_key(M::NONE, Key::ArrowUp), i.consume_key(M::NONE, Key::Enter)))
                     }).unwrap_or_default();
@@ -450,17 +477,41 @@ impl App {
                         let entry = &items[i];
                         let key_label = entry.shortcut.map(|a| self.keys.label(a));
                         let r = row_of(ui, ROW_H, &entry.label, i == sel, 0.0, |ui| {
-                            let icon_color = if entry.group == Group::NeedsYou { p().warn } else { p().muted };
-                            ui.add_sized([16.0, 16.0], egui::Label::new(ico(entry.glyph).size(14.0).color(icon_color)));
+                            match &entry.icon {
+                                EntryIcon::Thread { face, provider, captain } => {
+                                    if *captain && sprites::has(&face.0) {
+                                        let (slot, resp) = ui.allocate_exact_size(egui::vec2(28.0, 20.0), Sense::hover());
+                                        let rect = egui::Rect::from_min_size(slot.left_top() + egui::vec2(0.0, 1.0), egui::Vec2::splat(18.0));
+                                        sprites::paint(ui, rect, &face.0, sprites::Pose::Still);
+                                        resp.on_hover_text(format!("{} · Captain", face.1));
+                                    } else {
+                                        agent_mark(ui, face, *provider, None);
+                                    }
+                                }
+                                EntryIcon::Glyph(glyph) => {
+                                    ui.add_sized([28.0, 20.0], egui::Label::new(ico(*glyph).size(15.0).color(p().muted)));
+                                }
+                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 if let Some(ref k) = key_label {
                                     kbd(ui, k);
                                 }
-                                if !entry.detail.is_empty() {
-                                    let max_w = (ui.available_width() * 0.36).max(40.0);
+                                if entry.status.is_some() || !entry.detail.is_empty() {
+                                    let max_w = (ui.available_width() * 0.42).max(40.0);
                                     ui.allocate_ui_with_layout(egui::vec2(max_w, 18.0), Layout::right_to_left(Align::Center), |ui| {
-                                        ui.add(egui::Label::new(RichText::new(&entry.detail).size(12.0).color(p().faint)).truncate());
+                                        let mut job = egui::text::LayoutJob::default();
+                                        let font = egui::FontId::proportional(12.0);
+                                        if let Some(st) = entry.status {
+                                            let (word, color) = st.display();
+                                            job.append(word, 0.0, egui::TextFormat::simple(font.clone(), color));
+                                            if !entry.detail.is_empty() {
+                                                job.append(&format!(" · {}", entry.detail), 0.0, egui::TextFormat::simple(font, p().faint));
+                                            }
+                                        } else {
+                                            job.append(&entry.detail, 0.0, egui::TextFormat::simple(font, p().faint));
+                                        }
+                                        ui.add(egui::Label::new(job).truncate());
                                     });
                                 }
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -474,11 +525,17 @@ impl App {
                         if moved && r.hovered() {
                             *hovered = Some(i);
                         }
-                        let tip = match (entry.detail.is_empty(), &key_label) {
+                        let meta = match (entry.status, entry.detail.is_empty()) {
+                            (Some(st), true) => st.display().0.to_string(),
+                            (Some(st), false) => format!("{} · {}", st.display().0, entry.detail),
+                            (None, true) => String::new(),
+                            (None, false) => entry.detail.clone(),
+                        };
+                        let tip = match (meta.is_empty(), &key_label) {
                             (true, None) => entry.label.clone(),
-                            (false, None) => format!("{}  {}", entry.label, entry.detail),
+                            (false, None) => format!("{}  {meta}", entry.label),
                             (true, Some(k)) => format!("{}  {k}", entry.label),
-                            (false, Some(k)) => format!("{}  {}  {k}", entry.label, entry.detail),
+                            (false, Some(k)) => format!("{}  {meta}  {k}", entry.label),
                         };
                         if r.on_hover_text(tip).clicked() {
                             *pick = Some(i);
@@ -657,7 +714,8 @@ mod tests {
         palette.results = Some((0..500).map(|i| Entry {
             cmd: Cmd::Thread("p".into(), i.to_string()),
             group: Group::Results,
-            glyph: icon::CHAT_CIRCLE,
+            icon: EntryIcon::Glyph(icon::CHAT_CIRCLE),
+            status: None,
             label: format!("Item {i}"),
             detail: "repo".into(),
             shortcut: None,
@@ -710,7 +768,8 @@ mod tests {
         let rows = vec![Entry {
             cmd: Cmd::Insert("@old".into()),
             group: Group::Results,
-            glyph: icon::FILE,
+            icon: EntryIcon::Glyph(icon::FILE),
+            status: None,
             label: "old".into(),
             detail: String::new(),
             shortcut: None,
@@ -719,5 +778,57 @@ mod tests {
         let ctx = egui::Context::default();
         search.search(&ctx, Some("new".into()), false);
         assert!(search.results.is_none() && search.job.is_none());
+    }
+
+    #[test]
+    fn palette_shows_thread_statuses_and_captain_sprites() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let working = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let failed = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let _ = app.core.new_captain("", Provider::Claude, "default", None, Captain {
+            name: "Iris".into(),
+            sprite: "iris".into(),
+            role: "Reviewer".into(),
+            ..Default::default()
+        });
+        app.core.edit(&working, |t| {
+            t.title = "Working thread".into();
+            t.status = Status::Running;
+        });
+        app.core.edit(&failed, |t| {
+            t.title = "Failed thread".into();
+            t.status = Status::Failed;
+        });
+        let rows = app.palette_items(Mode::Commands, "");
+        let find = |label: &str| rows.iter().find(|r| r.label == label).unwrap();
+        assert_eq!(find("Working thread").status, Some(EntryStatus::Working));
+        assert_eq!(find("Failed thread").status, Some(EntryStatus::Failed));
+        let cap = find("Iris");
+        assert_eq!(cap.detail, "Captain");
+        assert!(matches!(&cap.icon, EntryIcon::Thread { captain: true, face, .. } if face.0 == "iris"));
+        app.palette = Some(Palette::new(Mode::Commands));
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 700.0));
+        let mut out = Default::default();
+        for step in 0..8 {
+            out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(step as f64 * 0.1), ..Default::default() }, |ui| app.palette_ui(ui.ctx()));
+            out.textures_delta.clear();
+        }
+        let has_word = |word: &str, color: Color32| {
+            out.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) => t.galley.job.sections.iter().any(|sec| {
+                    let slice = &t.galley.text()[sec.byte_range.start.into()..sec.byte_range.end.into()];
+                    slice == word && sec.format.color == color
+                }),
+                _ => false,
+            })
+        };
+        assert!(has_word("Working", p().running));
+        assert!(has_word("Failed", p().bad));
     }
 }
