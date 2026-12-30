@@ -3485,6 +3485,8 @@ mod tests {
         call("return leo.captains.send('me', 'review', 'leo code')").unwrap();
         let hand = c.lock().thread(&home).unwrap().harness.jobs[0].clone();
         assert!(c.lock().thread(&hand).unwrap().busy());
+        call("return leo.captains.send('me', 'and the docs', 'leo code')").unwrap();
+        assert_eq!(c.lock().thread(&hand).unwrap().title, "review");
         assert_eq!(call(stop).unwrap(), "idle");
         assert!(c.lock().thread(&home).unwrap().harness.jobs.is_empty());
         assert!(call(stop).unwrap_err().contains("no task running"));
@@ -3598,6 +3600,12 @@ mod tests {
         c.edit(&hand, |t| t.status = Status::Idle);
         call("leo.captains.send('me', 'again', 'alpha')").unwrap();
         assert_eq!(sent.borrow().last().unwrap().0, hand);
+        c.set_captain(&home, Captain { name: "Pinch".into(), sprite: "pinch".into(), ..Default::default() });
+        {
+            let st = c.lock();
+            let t = st.thread(&hand).unwrap();
+            assert_eq!((t.title.as_str(), State::persona(t).is_none(), State::persona(st.thread(&home).unwrap()).is_some()), ("again", true, true));
+        }
         assert_eq!(call("return leo.captains.list().jobs.map(j => j.project)").unwrap(), r#"["alpha"]"#);
         assert_eq!(c.lock().thread(&home).unwrap().harness.jobs, std::slice::from_ref(&hand));
         assert!(call(&format!("leo.send('{hand}', 'also push')")).unwrap_err().contains("not one of your workers"));

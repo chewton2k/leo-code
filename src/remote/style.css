@@ -8155,7 +8155,7 @@ main[data-screen="home"] .row.depth2 { padding-left: 32px; }
   display: flex;
   align-items: center;
   flex: 1;
-  gap: 8px;
+  gap: 5px;
   min-width: 0;
   padding: 0;
   text-align: left;
@@ -8164,6 +8164,22 @@ main[data-screen="home"] .row.depth2 { padding-left: 32px; }
 
 .project-fold .name {
   flex: 1;
+}
+
+.chooser-row .tile,
+.chooser-row .project-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+#new-project .tile,
+#new-project .project-icon {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  font-size: 11px;
 }
 
 .project-failed,

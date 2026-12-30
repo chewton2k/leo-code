@@ -40,3 +40,7 @@ epaint = { opt-level = 2 }
 harfrust = { opt-level = 2 }
 read-fonts = { opt-level = 2 }
 skrifa = { opt-level = 2 }
+
+[patch.crates-io]
+egui_commonmark = { path = "vendor/egui_commonmark" }
+egui_commonmark_backend = { path = "vendor/egui_commonmark_backend" }

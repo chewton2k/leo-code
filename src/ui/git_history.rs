@@ -1457,6 +1457,9 @@ mod tests {
         let top = p.app.hot["git-history-first"].top();
         p.click("git-history-second");
         p.wait(|s| s.opened_at.is_some_and(|at| at.elapsed() > Duration::from_millis(800)));
+        for _ in 0..30 {
+            p.frame(vec![]);
+        }
         let row = p.app.hot["git-history-second"].top();
         assert!((row - top).abs() < 8.0, "the row is at {row}, the list starts at {top}");
     }

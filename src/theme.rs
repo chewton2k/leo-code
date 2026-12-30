@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke, TextStyle};
 use eframe::egui::epaint::text::VariationCoords;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 pub const FAST: f32 = 0.12;
@@ -216,7 +216,7 @@ static APPLIED_ACCENT: AtomicU8 = AtomicU8::new(0);
 static CODE_SIZE: AtomicU8 = AtomicU8::new(1);
 static CLOCK_24H: AtomicBool = AtomicBool::new(false);
 
-pub const TRANSCRIPT_FONTS: [(&str, &str); 3] = [("inter", "Inter"), ("instrument", "Instrument"), ("newsreader", "Newsreader")];
+pub const TRANSCRIPT_FONTS: [(&str, &str); 3] = [("inter", "SF Pro"), ("instrument", "Instrument"), ("newsreader", "Newsreader")];
 pub const DEFAULT_CHAT_WIDTH: f32 = 760.0;
 pub const DEFAULT_TRANSCRIPT_SIZE: f32 = 14.0;
 pub const WIDE_CHAT: f32 = 4000.0;
@@ -411,7 +411,7 @@ fn prose(size: f32) -> FontId {
 }
 
 pub fn prose_in(font: &str, size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(if font == "inter" { "reading".into() } else { font.into() }))
+    FontId::new(size, FontFamily::Name(if font == "inter" { "prose".into() } else { font.into() }))
 }
 
 fn reading(size: f32) -> FontId {
@@ -471,15 +471,24 @@ pub fn prose_code(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("prose-code".into()))
 }
 
-fn taller_lines(mut font: Vec<u8>) -> Vec<u8> {
+const MONO_PROSE: [(usize, i16); 2] = [(4, 2196), (8, 120)];
+const TEXT_PROSE: [(usize, i16); 2] = [(4, 2438), (6, -890)];
+
+static SYSTEM_TEXT: LazyLock<Option<[Vec<u8>; 2]>> = LazyLock::new(|| {
+    let data = std::fs::read("/System/Library/Fonts/SFNS.ttf").ok()?;
+    Some([data.clone(), line_metrics(data, &TEXT_PROSE)])
+});
+
+fn line_metrics(mut font: Vec<u8>, fields: &[(usize, i16)]) -> Vec<u8> {
     let read = |font: &[u8], at: usize, len: usize| font.get(at..at + len).map(|bytes| bytes.iter().fold(0usize, |n, &b| n << 8 | usize::from(b)));
     let hhea = (0..read(&font, 4, 2).unwrap_or(0))
         .map(|table| 12 + 16 * table)
         .find(|&record| font.get(record..record + 4) == Some(b"hhea"))
         .and_then(|record| read(&font, record + 8, 4));
     if let Some(hhea) = hhea.filter(|&at| at + 10 <= font.len()) {
-        font[hhea + 4..hhea + 6].copy_from_slice(&2196_i16.to_be_bytes());
-        font[hhea + 8..hhea + 10].copy_from_slice(&120_i16.to_be_bytes());
+        for &(at, value) in fields {
+            font[hhea + at..hhea + at + 2].copy_from_slice(&value.to_be_bytes());
+        }
     }
     font
 }
@@ -502,7 +511,7 @@ pub fn install(ctx: &egui::Context) {
     fonts.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "jbmono".into());
     let mut prose_code = fonts.families[&FontFamily::Monospace].clone();
     if let Ok(data) = std::fs::read("/System/Library/Fonts/SFNSMono.ttf") {
-        for (name, bytes) in [("sf-mono", data.clone()), ("sf-mono-prose", taller_lines(data))] {
+        for (name, bytes) in [("sf-mono", data.clone()), ("sf-mono-prose", line_metrics(data, &MONO_PROSE))] {
             let mut face = FontData::from_owned(bytes);
             face.tweak.coords = VariationCoords::new([(b"wght", 400.0)]);
             fonts.font_data.insert(name.into(), Arc::new(face));
@@ -516,6 +525,21 @@ pub fn install(ctx: &egui::Context) {
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("apple-symbols".into());
     }
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("phosphor".into());
+    let system = SYSTEM_TEXT.as_ref();
+    if let Some([regular, tall]) = system {
+        for (name, bytes, weight) in [("sf", regular, 460.0), ("sf-medium", regular, 520.0), ("sf-prose", tall, 400.0)] {
+            let mut face = FontData::from_static(bytes);
+            face.tweak.coords = VariationCoords::new([(b"opsz", 17.0), (b"wght", weight)]);
+            face.tweak.hinting = Some(false);
+            fonts.font_data.insert(name.into(), Arc::new(face));
+        }
+        fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "sf".into());
+    }
+    let mut prose_text = fonts.families[&FontFamily::Proportional].clone();
+    if system.is_some() {
+        prose_text.insert(0, "sf-prose".into());
+    }
+    fonts.families.insert(FontFamily::Name("prose".into()), prose_text);
     fonts.families.insert(FontFamily::Name("reading".into()), fonts.families[&FontFamily::Proportional].clone());
     for (family, bytes) in [
         ("instrument", &include_bytes!("../assets/fonts/InstrumentSans-Regular.ttf")[..]),
@@ -528,6 +552,9 @@ pub fn install(ctx: &egui::Context) {
     }
     let mut medium = fonts.families[&FontFamily::Proportional].clone();
     medium.insert(0, "inter-medium".into());
+    if system.is_some() {
+        medium.insert(0, "sf-medium".into());
+    }
     fonts.families.insert(FontFamily::Proportional, medium.clone());
     fonts.families.insert(FontFamily::Name("medium".into()), medium);
     ctx.set_fonts(fonts);
@@ -620,13 +647,13 @@ fn apply(ctx: &egui::Context, light: bool) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn taller_lines_changes_only_the_line_metrics() {
+    fn line_metrics_changes_only_the_line_metrics() {
         let font = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").to_vec();
-        let tall = super::taller_lines(font.clone());
+        let tall = super::line_metrics(font.clone(), &super::MONO_PROSE);
         assert_eq!(tall.len(), font.len());
         let changed: Vec<usize> = (0..font.len()).filter(|&i| font[i] != tall[i]).collect();
         assert!(!changed.is_empty() && changed.len() <= 4 && changed[changed.len() - 1] - changed[0] < 6, "{changed:?}");
-        assert_eq!(super::taller_lines(b"not a font".to_vec()), b"not a font");
+        assert_eq!(super::line_metrics(b"not a font".to_vec(), &super::MONO_PROSE), b"not a font");
     }
 
     #[test]

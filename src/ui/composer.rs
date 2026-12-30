@@ -545,7 +545,7 @@ pub(super) fn draft_layout(
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
-    let font = writing(15.0);
+    let font = writing(14.0);
     let icon_f = icon_font(14.0);
     let mut i = 0;
     let mut plain_start = 0;
@@ -588,7 +588,7 @@ fn append_skill_spans(
 pub(super) fn skill_layout(text: &str, names: &HashSet<&str>, allow_leading: bool, ink: Color32, width: f32) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
-    let font = writing(15.0);
+    let font = writing(14.0);
     let mut after_chip = false;
     for part in crate::github::parts(text) {
         match part {
@@ -1375,8 +1375,8 @@ impl App {
                 };
                 let edit = egui::TextEdit::multiline(&mut self.draft)
                     .id(edit_id)
-                    .hint_text(RichText::new("Describe the task, / for skills, @ for files").font(writing(15.0)).color(p().faint))
-                    .font(writing(15.0))
+                    .hint_text(RichText::new("Describe the task, / for skills, @ for files").font(writing(14.0)).color(p().faint))
+                    .font(writing(14.0))
                     .layouter(&mut layouter)
                     .desired_rows(2)
                     .frame(egui::Frame::NONE)
@@ -1390,7 +1390,7 @@ impl App {
                     egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         if self.draft.trim().is_empty() {
-                            ui.label(RichText::new("Nothing to preview").font(writing(15.0)).color(p().faint));
+                            ui.label(RichText::new("Nothing to preview").font(writing(14.0)).color(p().faint));
                         } else {
                             let text = super::thread::hard_breaks(&expand_pastes(&self.draft, &self.pastes));
                             super::thread::markdown(ui, &mut self.md, "draft-preview", &text, p().text, false);
@@ -2382,7 +2382,7 @@ mod tests {
 
         let layout = draft_layout(&draft, &pastes, &HashSet::new(), false, Color32::WHITE, 400.0);
         assert!(layout.sections.iter().any(|s| s.format.color == p().link && s.format.font_id == icon_font(14.0)));
-        assert!(layout.sections.iter().any(|s| s.format.color == p().link && s.format.font_id == writing(15.0)));
+        assert!(layout.sections.iter().any(|s| s.format.color == p().link && s.format.font_id == writing(14.0)));
 
         let mut shorter = first.clone();
         shorter.pop();

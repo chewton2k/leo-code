@@ -1213,7 +1213,7 @@ impl App {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         if ui.available_width() > 74.0 {
-                            if let Some(c) = t.and_then(|t| t.captain.as_ref()) {
+                            if let Some(c) = t.and_then(State::persona) {
                                 sprites::sprite(ui, &c.sprite, 22.0, if t.is_some_and(Thread::busy) { sprites::Pose::Working } else { sprites::Pose::Still });
                             } else if let Some(t) = t.filter(|t| !t.name.is_empty()) {
                                 agent_mark(ui, &face(t), t.provider, None);
@@ -1589,6 +1589,8 @@ impl App {
             (self.details || i.kind != Kind::Thinking) && docked != Some(i.id.as_str()) && !resume_notice(i)
         }).collect();
         let anchor = flash.as_ref().filter(|(_, at)| now - at < FIND_FLASH).and_then(|(id, _)| shown.iter().position(|i| &i.id == id));
+        let replies = last_replies(&t.items, t.busy());
+        let newest = replies.first().copied();
         for run in shown.chunk_by(|left, right| matches!((&left.kind, &right.kind), (Kind::Tool, Kind::Tool) | (Kind::Check { .. }, Kind::Review { .. })) || (flat(left) && flat(right))) {
             let item = run[0];
             checks::GoalSetup::observe(&mut goal, item);
@@ -1669,7 +1671,7 @@ impl App {
                                         });
                                     }
                                     if rich {
-                                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, writing(15.0));
+                                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, writing(14.0));
                                         markdown(ui, &mut self.md, &item.id, &hard_breaks(&item.text), ink, hovered);
                                     } else if !item.text.is_empty() {
                                         ui.add(egui::Label::new(galley));
@@ -1729,10 +1731,12 @@ impl App {
                     // CommonMark draws its copy button inside each code block; it shows only while the message is hovered.
                     let rect_id = ui.make_persistent_id(("message-rect", &item.id));
                     let hovered = ui.data(|d| d.get_temp::<egui::Rect>(rect_id)).is_some_and(|r| ui.rect_contains_pointer(r));
+                    let last_reply = replies.contains(&item.id.as_str());
+                    let (mut quote, mut fork) = (false, false);
                     let message = ui.scope(|ui| {
                         ui.set_max_width(width);
                         // The agents speak in the serif, as Felix does in leo notes.
-                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, voice(15.5));
+                        ui.style_mut().text_styles.insert(egui::TextStyle::Body, voice(14.0));
                         let parts = super::media::parts(&item.text, !item.done);
                         let cwd = crate::state::thread_dir(&self.core.lock(), t);
                         let gallery: Vec<_> = parts.iter().filter_map(|part| match part {
@@ -1749,12 +1753,33 @@ impl App {
                                 }
                             }
                         }
+                        if last_reply {
+                            let copied_id = ui.make_persistent_id(("copied", &item.id));
+                            let copied = ui.input(|i| i.time) - ui.data(|d| d.get_temp::<f64>(copied_id)).unwrap_or(f64::NEG_INFINITY) < 1.2;
+                            ui.add_space(-8.0);
+                            ui.horizontal(|ui| {
+                                if !(hovered || copied || newest == Some(item.id.as_str())) {
+                                    ui.set_invisible();
+                                }
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.add_space(-5.0);
+                                let (glyph, color) = if copied { (icon::CHECK, p().good) } else { (icon::COPY, p().muted) };
+                                if reply_action(ui, glyph, color, if copied { "Copied" } else { "Copy message" }).clicked() {
+                                    ui.ctx().copy_text(item.text.clone());
+                                    ui.data_mut(|d| d.insert_temp(copied_id, ui.input(|i| i.time)));
+                                    ui.ctx().request_repaint_after(Duration::from_secs_f64(1.2));
+                                }
+                                quote = reply_action(ui, icon::QUOTES, p().muted, "Quote in composer").clicked();
+                                if !t.is_worker() && !t.is_side_chat() && !t.project.is_empty() {
+                                    ui.add_enabled_ui(!t.worktree_pending, |ui| fork = reply_action(ui, icon::GIT_FORK, p().muted, "Fork from here").clicked());
+                                }
+                            });
+                        }
                     });
                     ui.data_mut(|d| d.insert_temp(rect_id, message.response.rect));
                     if !self.in_side_chat && !hidden {
                         msg_rects.push(message.response.rect);
                     }
-                    let (mut quote, mut fork) = (false, false);
                     area_menu(ui, rect_id.with("menu"), message.response.rect, |ui| {
                         if ui.button("Copy message").clicked() {
                             ui.ctx().copy_text(item.text.clone());
@@ -1778,7 +1803,7 @@ impl App {
                     } else if quote {
                         self.quote(ui.ctx(), &item.text);
                     }
-                    if !item.text.lines().any(|line| line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~")) {
+                    if !last_reply && !item.text.lines().any(|line| line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~")) {
                         let area = egui::Rect::from_min_size(message.response.rect.min, egui::vec2(width, message.response.rect.height()));
                         copy_button(ui, &item.text, area, "Copy message", ui.make_persistent_id(("copied", &item.id)));
                     }
@@ -3183,6 +3208,30 @@ pub(crate) struct JobHelper {
     pub(crate) status: &'static str,
 }
 
+fn last_replies(items: &[Item], busy: bool) -> Vec<&str> {
+    let mut open = !busy;
+    let mut last = Vec::new();
+    for item in items.iter().rev() {
+        match item.kind {
+            Kind::User => open = true,
+            Kind::Assistant if open => {
+                last.push(item.id.as_str());
+                open = false;
+            }
+            _ => {}
+        }
+    }
+    last
+}
+
+fn reply_action(ui: &mut Ui, glyph: &str, color: Color32, label: &str) -> egui::Response {
+    ui.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
+    let button = egui::Button::new(RichText::new(glyph).font(icon_font(13.0)).color(color)).frame_when_inactive(false).min_size(egui::vec2(24.0, 24.0));
+    let response = ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    response.on_hover_text(label)
+}
+
 fn flat(item: &Item) -> bool {
     match item.kind {
         Kind::Check { .. } => true,
@@ -4049,7 +4098,8 @@ pub(super) fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache
     let width = ui.available_width();
     ui.visuals_mut().widgets.inactive.fg_stroke.color = if hovered { p().faint } else { Color32::TRANSPARENT };
     // Markdown rows must be text height, or list bullets sit above their line.
-    ui.spacing_mut().interact_size.y = 20.0;
+    let body_font = egui::TextStyle::Body.resolve(ui.style());
+    ui.spacing_mut().interact_size.y = ui.fonts_mut(|f| f.row_height(&body_font)).max(20.0);
     ui.spacing_mut().item_spacing.y = 12.0;
     ui.visuals_mut().widgets.noninteractive.fg_stroke.color = ink;
     ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0, p().line);
@@ -4059,7 +4109,7 @@ pub(super) fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache
     let body = egui::TextStyle::Body.resolve(ui.style()).size;
     let heading = if body < 14.0 { body + 1.5 } else { 18.0 };
     ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(heading));
-    ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, prose_code(body - 1.5));
+    ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, prose_code(body - 2.0));
     let chips = ui.painter().add(egui::Shape::Noop);
     ui.push_id(id, |ui| markdown_content(ui, cache, text, (width - 32.0).max(0.0)));
     pad_code(ui, chips);
@@ -4089,9 +4139,9 @@ fn code_chips(clipped: &egui::epaint::ClippedShape) -> Vec<egui::Shape> {
     let mut chips = Vec::new();
     for row in &text.galley.rows {
         let area = row.glyphs.iter().fold(egui::Rect::NOTHING, |area, glyph| area.union(glyph.logical_rect()));
-        let area = area.translate(text.pos.to_vec2() + row.pos.to_vec2()).expand2(egui::vec2(3.5, -0.5)).intersect(clipped.clip_rect);
+        let area = area.translate(text.pos.to_vec2() + row.pos.to_vec2()).expand2(egui::vec2(3.5, -2.0)).intersect(clipped.clip_rect);
         if area.is_positive() {
-            chips.push(egui::Shape::rect_filled(area, 5.0, p().code_bg));
+            chips.push(egui::Shape::rect_filled(area, 4.0, p().text.gamma_multiply(0.1)));
         }
     }
     chips
@@ -4375,9 +4425,10 @@ mod tests {
             _ => None,
         }).collect::<Vec<_>>();
         assert!(labels("🗐").is_empty());
-        let buttons = labels(icon::COPY);
+        let mut buttons = labels(icon::COPY);
+        assert_eq!(buttons.len(), 2, "one for the code, one for the reply");
+        buttons.retain(|button| button.left() > labels(command)[0].right());
         assert_eq!(buttons.len(), 1);
-        assert!(labels(command)[0].right() < buttons[0].left());
         let pos = buttons[0].center();
         frame(vec![egui::Event::PointerMoved(pos)]);
         let click = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
@@ -4885,6 +4936,43 @@ mod tests {
             assert_eq!(count(&app), left, "after {spot}");
         }
         assert_eq!(app.draft, "try the other way");
+    }
+
+    #[test]
+    fn the_reply_that_closes_a_turn_offers_copy_quote_and_fork() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let mut thread = app.core.lock().thread(&id).unwrap().clone();
+        for (kind, text) in [(Kind::User, "one"), (Kind::Assistant, "looking"), (Kind::Assistant, "first answer"), (Kind::User, "two"), (Kind::Assistant, "second answer")] {
+            thread.items.push(Item::new(kind, text));
+        }
+        let ids: Vec<String> = thread.items.iter().map(|i| i.id.clone()).collect();
+        assert_eq!(last_replies(&thread.items, false), [ids[4].as_str(), ids[2].as_str()]);
+        assert_eq!(last_replies(&thread.items, true), [ids[2].as_str()]);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let frame = |app: &mut App, events| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 600.0));
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.transcript(ui, &thread));
+            })
+        };
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        let quotes: Vec<egui::Pos2> = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == icon::QUOTES => Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
+            _ => None,
+        }).collect();
+        assert_eq!(quotes.len(), 1, "older rows wait for the pointer");
+        frame(&mut app, vec![egui::Event::PointerMoved(quotes[0])]);
+        for pressed in [true, false] {
+            frame(&mut app, vec![egui::Event::PointerButton { pos: quotes[0], button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+        assert_eq!(app.pastes.values().collect::<Vec<_>>(), ["> second answer"]);
     }
 
     #[test]

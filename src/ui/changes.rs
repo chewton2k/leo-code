@@ -1933,32 +1933,45 @@ impl App {
     }
 
     fn launcher(&mut self, ui: &mut Ui) {
-        egui::ScrollArea::vertical().id_salt("launcher").auto_shrink([false, true]).show(ui, |ui| self.launcher_rows(ui));
+        let room = ui.available_height();
+        egui::ScrollArea::vertical().id_salt("launcher").auto_shrink([false, true]).show(ui, |ui| self.launcher_rows(ui, room));
     }
 
-    fn launcher_rows(&mut self, ui: &mut Ui) {
+    fn launcher_rows(&mut self, ui: &mut Ui, room: f32) {
+        const ROW: f32 = 40.0;
+        const HEADING: f32 = 18.0;
+        const GAP: f32 = 18.0;
+        const PAD: f32 = 8.0;
         const GROUPS: [(&str, &[RightTab]); 3] = [
             ("This thread", &[RightTab::SideChat, RightTab::Agents, RightTab::Overview]),
             ("Code", &[RightTab::Code, RightTab::Changes, RightTab::GitHistory, RightTab::Pulls]),
             ("Tools", &[RightTab::Terminal, RightTab::Preview]),
         ];
-        ui.add_space(4.0);
-        let width = (ui.available_width() - 40.0).clamp(160.0, 360.0);
+        let height: f32 = GROUPS.iter().map(|(_, surfaces)| HEADING + ROW * surfaces.len() as f32).sum::<f32>() + GAP * (GROUPS.len() - 1) as f32;
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let widest = GROUPS
+            .iter()
+            .flat_map(|(_, surfaces)| surfaces.iter())
+            .map(|surface| ui.painter().layout_no_wrap(surface.describe().0.to_string(), font.clone(), p().text).size().x)
+            .fold(0.0, f32::max);
+        ui.add_space(((room - height) / 2.0).max(PAD));
+        let width = (ui.available_width() - 40.0).clamp(160.0, 240.0);
+        let indent = ((width - widest - 17.0 - 8.0) / 2.0 - 8.0).max(0.0);
         let column = egui::Rect::from_min_size(egui::pos2(ui.max_rect().center().x - width / 2.0, ui.cursor().top()), egui::vec2(width, ui.available_height()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (index, (group, surfaces)) in GROUPS.iter().enumerate() {
                 if index > 0 {
-                    ui.add_space(18.0);
+                    ui.add_space(GAP);
                 }
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 16.0), Layout::left_to_right(Align::Center), |ui| {
-                    ui.add_space(8.0);
+                    ui.add_space(8.0 + indent);
                     ui.label(RichText::new(*group).font(medium(11.5)).color(p().faint));
                 });
                 ui.add_space(2.0);
                 for &surface in *surfaces {
                     let (name, glyph, hot) = surface.describe();
-                    let response = row_of(ui, 40.0, name, false, 0.0, |ui| {
+                    let response = row_of(ui, ROW, name, false, indent, |ui| {
                         ui.label(ico(glyph).size(17.0).color(p().muted));
                         ui.label(RichText::new(name).color(p().text));
                     });
@@ -1975,6 +1988,7 @@ impl App {
                 }
             }
         });
+        ui.add_space(PAD);
     }
 
     pub(super) fn changes_content(&mut self, ui: &mut Ui) {
