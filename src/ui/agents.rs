@@ -13,10 +13,11 @@ pub(crate) enum AgentGroup {
     Finished,
     Cancelled,
     Idle,
+    Captains,
 }
 
 impl AgentGroup {
-    const ALL: [AgentGroup; 7] = [
+    const ALL: [AgentGroup; 8] = [
         AgentGroup::NeedsAttention,
         AgentGroup::Working,
         AgentGroup::Failed,
@@ -24,6 +25,7 @@ impl AgentGroup {
         AgentGroup::Finished,
         AgentGroup::Cancelled,
         AgentGroup::Idle,
+        AgentGroup::Captains,
     ];
 
     fn index(self) -> usize {
@@ -39,6 +41,7 @@ impl AgentGroup {
             AgentGroup::Finished => "finished",
             AgentGroup::Cancelled => "cancelled",
             AgentGroup::Idle => "idle",
+            AgentGroup::Captains => "captains",
         }
     }
 
@@ -51,6 +54,7 @@ impl AgentGroup {
             AgentGroup::Finished => "Finished",
             AgentGroup::Cancelled => "Cancelled",
             AgentGroup::Idle => "Idle",
+            AgentGroup::Captains => "Captains",
         }
     }
 
@@ -63,17 +67,18 @@ impl AgentGroup {
             AgentGroup::Finished => icon::CHECK_CIRCLE,
             AgentGroup::Cancelled => icon::STOP,
             AgentGroup::Idle => icon::CIRCLE,
+            AgentGroup::Captains => icon::ANCHOR,
         }
     }
 
     fn color(self) -> Color32 {
         match self {
             AgentGroup::NeedsAttention => p().warn,
-            AgentGroup::Working => p().agent,
+            AgentGroup::Working => p().running,
             AgentGroup::Failed => p().bad,
             AgentGroup::Stopping | AgentGroup::Cancelled => p().warn,
             AgentGroup::Finished => p().good,
-            AgentGroup::Idle => p().faint,
+            AgentGroup::Idle | AgentGroup::Captains => p().faint,
         }
     }
 
@@ -118,11 +123,11 @@ struct AgentRow {
     id: String,
     title: String,
     project: String,
-    project_name: String,
     detail: String,
     activity: String,
     face: (String, String),
     provider: Provider,
+    status: AgentGroup,
     color: Color32,
     label: &'static str,
     last_active: i64,
@@ -174,12 +179,10 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
     for t in st.threads.iter().filter(|t| !t.archived && !t.is_side_chat()) {
         let Some((project_name, false)) = st.place(t) else { continue };
         let (group, label) = classify(t);
-        let provider = match t.provider {
-            Provider::Claude => "Claude",
-            Provider::Codex => "Codex",
-            Provider::Agy => "AGY",
-        };
-        let mut detail = format!("{project_name} · {provider}");
+        let provider = if t.provider == Provider::Agy { t.provider.label() } else { t.provider.short_label() };
+        let captain = t.captain.as_ref().filter(|_| State::is_captain_lead(t));
+        let caption = captain.map(|c| c.role.as_str()).filter(|role| !role.is_empty()).unwrap_or(project_name);
+        let mut detail = format!("{caption} · {provider}");
         if t.is_worker() {
             detail.push_str(" worker");
         }
@@ -204,15 +207,16 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
                 }
             })
         }).flatten();
-        sections[group.index()].push(AgentRow {
+        let section = if captain.is_some() { AgentGroup::Captains } else { group };
+        sections[section.index()].push(AgentRow {
             id: t.id.clone(),
             title: t.title.clone(),
             project: t.project.clone(),
-            project_name: project_name.to_string(),
             detail,
             activity: activity(t),
             face: face(t),
             provider: t.provider,
+            status: group,
             color: group.color(),
             label,
             last_active: t.last_active,
@@ -304,17 +308,21 @@ impl App {
     fn agents_list(&mut self, ui: &mut Ui, sections: [Vec<AgentRow>; AgentGroup::ALL.len()], now: i64) -> Option<AgentAction> {
         let key = ui.make_persistent_id("agent-section");
         let mut filter = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or_default();
-        if filter > AgentGroup::ALL.len() || (filter > 0 && sections[filter - 1].is_empty()) {
+        let mut counts = [0; AgentGroup::ALL.len()];
+        for agent in sections.iter().flatten() {
+            counts[agent.status.index()] += 1;
+        }
+        if filter > counts.len() || (filter > 0 && counts[filter - 1] == 0) {
             filter = 0;
         }
-        let non_empty = sections.iter().filter(|rows| !rows.is_empty()).count();
+        let non_empty = counts.iter().filter(|&&count| count > 0).count();
         if non_empty > 1 {
             column(ui, |ui| {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut filter, 0, "All");
                     for group in AgentGroup::ALL {
-                        let count = sections[group.index()].len();
+                        let count = counts[group.index()];
                         if count > 0 {
                             ui.selectable_value(&mut filter, group.index() + 1, format!("{}  {count}", group.heading()));
                         }
@@ -332,11 +340,14 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add_space(4.0);
                 let mut first_group = true;
-                for (group, rows) in AgentGroup::ALL.into_iter().zip(sections) {
-                    if rows.is_empty() || (filter > 0 && filter != group.index() + 1) {
+                for (group, mut rows) in AgentGroup::ALL.into_iter().zip(sections) {
+                    if filter > 0 {
+                        rows.retain(|agent| agent.status.index() + 1 == filter);
+                    }
+                    if rows.is_empty() {
                         continue;
                     }
-                    if filter == 0 {
+                    if filter == 0 || group == AgentGroup::Captains {
                         if !first_group {
                             ui.add_space(12.0);
                         }
@@ -349,123 +360,120 @@ impl App {
                         });
                         ui.add_space(4.0);
                     }
-                    let color = group.color();
                     let small = egui::TextStyle::Small.resolve(ui.style());
-                    Frame::new().fill(p().ground).stroke(Stroke::new(1.0, p().line)).corner_radius(12).inner_margin(4).show(ui, |ui| {
-                        for agent in rows {
-                            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
-                            if !ui.is_rect_visible(rect) {
-                                continue;
+                    for agent in rows {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
+                        if !ui.is_rect_visible(rect) {
+                            continue;
+                        }
+                        let age = short_age(now, agent.last_active);
+                        let state = (agent.label != group.heading() && rect.width() >= 420.0).then_some(agent.label);
+                        let width_of = |text: &str, font: egui::FontId| ui.painter().layout_no_wrap(text.to_string(), font, p().faint).size().x + 10.0;
+                        let meta_width = width_of(&age, egui::FontId::proportional(11.5)) + state.map_or(0.0, |label| width_of(label, medium(12.0)));
+                        let command = agent.approval.as_ref().filter(|a| !a.is_question).map(|a| {
+                            let galley = command_galley(ui, &a.command, rect.width() - 104.0 - 24.0 - TITLE_INSET - meta_width - 10.0, 1);
+                            (readable(&a.command, &galley), galley)
+                        });
+                        let review = command.as_ref().is_some_and(|(whole, _)| !whole);
+                        let right_reserve = match (&agent.approval, agent.running) {
+                            (Some(a), _) if a.is_question || review => 76.0,
+                            (Some(_), _) => 104.0,
+                            (None, true) => 38.0,
+                            _ => 0.0,
+                        };
+                        let open_rect = rect.with_max_x((rect.right() - right_reserve).max(rect.left() + 40.0));
+                        let response = ui.interact(open_rect, ui.id().with(("open-agent", &agent.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let label = if agent.activity.is_empty() {
+                            format!("{}{}, {}, {}", agent.title, if agent.unread { ", unread" } else { "" }, agent.label, agent.detail)
+                        } else {
+                            format!("{}{}, {}, {}, {}", agent.title, if agent.unread { ", unread" } else { "" }, agent.label, agent.detail, agent.activity)
+                        };
+                        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_str()));
+                        let hovered_any = rect.contains(ui.input(|i| i.pointer.hover_pos().unwrap_or(egui::Pos2::new(-1.0, -1.0))));
+                        let bg = if response.is_pointer_button_down_on() {
+                            p().soft()
+                        } else if hovered_any || response.has_focus() {
+                            p().wash
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        ui.painter().rect_filled(rect, 8, bg);
+                        ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p().line));
+                        if response.has_focus() {
+                            ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                        }
+                        let content_rect = open_rect.shrink2(egui::vec2(12.0, 7.0));
+                        let portrait = content_rect.with_max_x(content_rect.left() + TITLE_INSET);
+                        let mut portrait_ui = ui.new_child(egui::UiBuilder::new().id_salt(("portrait", &agent.id))
+                            .max_rect(portrait).layout(Layout::left_to_right(Align::Center)));
+                        agent_mark(&mut portrait_ui, &agent.face, agent.provider, Some(agent.color));
+                        let content_rect = content_rect.with_min_x(portrait.right());
+                        let mut meta = ui.new_child(egui::UiBuilder::new().id_salt(("meta", &agent.id)).max_rect(content_rect).layout(Layout::right_to_left(Align::Center)));
+                        meta.spacing_mut().item_spacing.x = 10.0;
+                        if !age.is_empty() {
+                            meta.label(RichText::new(age).size(11.5).color(p().faint));
+                        }
+                        if let Some(label) = state {
+                            meta.label(RichText::new(label).font(medium(12.0)).color(agent.color));
+                        }
+                        let content_rect = content_rect.with_max_x(meta.min_rect().left() - 10.0);
+                        let mut content = ui.new_child(egui::UiBuilder::new().id_salt(&agent.id).max_rect(content_rect));
+                        content.spacing_mut().item_spacing.y = 2.0;
+                        content.spacing_mut().interact_size.y = 20.0;
+                        content.allocate_ui_with_layout(egui::vec2(content_rect.width(), 20.0), Layout::left_to_right(Align::Center), |ui| {
+                            let title = RichText::new(&agent.title)
+                                .font(medium(13.5))
+                                .color(if group.muted_title() && !agent.unread { p().muted } else { p().text });
+                            ui.add(egui::Label::new(title).truncate());
+                        });
+                        if let Some((_, galley)) = &command {
+                            content.add(egui::Label::new(galley.clone()));
+                        } else {
+                            let mut line = egui::text::LayoutJob::default();
+                            line.append(&agent.detail, 0.0, egui::TextFormat::simple(small.clone(), p().faint));
+                            if !agent.activity.is_empty() {
+                                line.append(&format!(" · {}", agent.activity), 0.0, egui::TextFormat::simple(small.clone(), p().muted));
                             }
-                            let command = agent.approval.as_ref().filter(|a| !a.is_question).map(|a| {
-                                let galley = command_galley(ui, &a.command, rect.width() - 104.0 - 24.0 - TITLE_INSET, 1);
-                                (readable(&a.command, &galley), galley)
-                            });
-                            let review = command.as_ref().is_some_and(|(whole, _)| !whole);
-                            let right_reserve = match (&agent.approval, agent.running) {
-                                (Some(a), _) if a.is_question || review => 76.0,
-                                (Some(_), _) => 104.0,
-                                (None, true) => 38.0,
-                                _ => 0.0,
-                            };
-                            let open_rect = rect.with_max_x((rect.right() - right_reserve).max(rect.left() + 40.0));
-                            let response = ui.interact(open_rect, ui.id().with(("open-agent", &agent.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                            let label = if agent.activity.is_empty() {
-                                format!("{}{}, {}, {}", agent.title, if agent.unread { ", unread" } else { "" }, agent.label, agent.detail)
-                            } else {
-                                format!("{}{}, {}, {}, {}", agent.title, if agent.unread { ", unread" } else { "" }, agent.label, agent.detail, agent.activity)
-                            };
-                            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_str()));
-                            let hovered_any = rect.contains(ui.input(|i| i.pointer.hover_pos().unwrap_or(egui::Pos2::new(-1.0, -1.0))));
-                            let bg = if response.is_pointer_button_down_on() {
-                                p().soft()
-                            } else if hovered_any || response.has_focus() {
-                                p().wash
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            ui.painter().rect_filled(rect, 8, bg);
-                            if response.has_focus() {
-                                ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
-                            }
-                            let content_rect = open_rect.shrink2(egui::vec2(12.0, 7.0));
-                            let mut content = ui.new_child(egui::UiBuilder::new().id_salt(&agent.id).max_rect(content_rect));
-                            content.spacing_mut().item_spacing.y = 2.0;
-                            content.spacing_mut().interact_size.y = 20.0;
-                            content.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                agent_mark(ui, &agent.face, agent.provider, Some(agent.color));
-                                ui.add_space(2.0);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let age = short_age(now, agent.last_active);
-                                    if agent.approval.is_none() {
-                                        if !age.is_empty() {
-                                            ui.label(RichText::new(age).size(11.5).color(p().faint));
-                                        }
-                                        if agent.label != group.heading() {
-                                            ui.label(RichText::new(agent.label).font(medium(12.0)).color(color));
-                                        }
+                            content.add(egui::Label::new(line).truncate());
+                        }
+                        if right_reserve > 0.0 {
+                            let act_rect = rect.with_min_x(open_rect.right()).shrink2(egui::vec2(8.0, 0.0));
+                            let mut act_ui = ui.new_child(egui::UiBuilder::new().id_salt(("agent-act", &agent.id)).max_rect(act_rect).layout(Layout::right_to_left(Align::Center)));
+                            act_ui.spacing_mut().item_spacing.x = 6.0;
+                            if let Some(approval) = &agent.approval {
+                                if approval.is_question || review {
+                                    let word = if review { "Review" } else { "Answer" };
+                                    if act_ui.add(egui::Button::new(RichText::new(word).size(12.0).color(p().text)).fill(p().tint).corner_radius(CornerRadius::same(7)).min_size(egui::vec2(0.0, 26.0))).clicked() {
+                                        pending_action = Some(AgentAction::Open(agent.project.clone(), agent.id.clone()));
                                     }
-                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                        let title = RichText::new(&agent.title)
-                                            .font(medium(13.5))
-                                            .color(if group.muted_title() && !agent.unread { p().muted } else { p().text });
-                                        ui.add(egui::Label::new(title).truncate());
-                                    });
-                                });
-                            });
-                            if let Some((_, galley)) = &command {
-                                content.horizontal(|ui| {
-                                    ui.add_space(TITLE_INSET);
-                                    ui.add(egui::Label::new(galley.clone()));
-                                });
-                            } else {
-                                let mut line = egui::text::LayoutJob::default();
-                                line.append(&agent.detail, TITLE_INSET, egui::TextFormat::simple(small.clone(), p().faint));
-                                if !agent.activity.is_empty() {
-                                    line.append(&format!(" · {}", agent.activity), 0.0, egui::TextFormat::simple(small.clone(), p().muted));
-                                }
-                                content.add(egui::Label::new(line).truncate());
-                            }
-                            if right_reserve > 0.0 {
-                                let act_rect = rect.with_min_x(open_rect.right()).shrink2(egui::vec2(8.0, 0.0));
-                                let mut act_ui = ui.new_child(egui::UiBuilder::new().id_salt(("agent-act", &agent.id)).max_rect(act_rect).layout(Layout::right_to_left(Align::Center)));
-                                act_ui.spacing_mut().item_spacing.x = 6.0;
-                                if let Some(approval) = &agent.approval {
-                                    if approval.is_question || review {
-                                        let word = if review { "Review" } else { "Answer" };
-                                        if act_ui.add(egui::Button::new(RichText::new(word).size(12.0).color(p().text)).fill(p().tint).corner_radius(CornerRadius::same(7)).min_size(egui::vec2(0.0, 26.0))).clicked() {
-                                            pending_action = Some(AgentAction::Open(agent.project.clone(), agent.id.clone()));
-                                        }
-                                    } else {
-                                        let deny = act_ui.add(egui::Button::new(ico(icon::X).size(13.0).color(p().muted)).frame_when_inactive(false).corner_radius(CornerRadius::same(7)).min_size(egui::Vec2::splat(26.0)));
-                                        deny.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Deny"));
-                                        if deny.on_hover_text("Deny").clicked() {
-                                            pending_action = Some(AgentAction::Deny(agent.id.clone(), approval.item_id.clone()));
-                                        }
-                                        let allow = act_ui.add(primary_button("Allow").min_size(egui::vec2(0.0, 26.0)));
-                                        let allow = match &approval.reason {
-                                            Some(reason) => allow.on_hover_text(reason),
-                                            None => allow,
-                                        };
-                                        if allow.clicked() {
-                                            pending_action = Some(AgentAction::Allow(agent.id.clone(), approval.item_id.clone()));
-                                        }
+                                } else {
+                                    let deny = act_ui.add(egui::Button::new(ico(icon::X).size(13.0).color(p().muted)).frame_when_inactive(false).corner_radius(CornerRadius::same(7)).min_size(egui::Vec2::splat(26.0)));
+                                    deny.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Deny"));
+                                    if deny.on_hover_text("Deny").clicked() {
+                                        pending_action = Some(AgentAction::Deny(agent.id.clone(), approval.item_id.clone()));
                                     }
-                                } else if agent.running {
-                                    let stop = act_ui.add(egui::Button::new(ico(icon::STOP).size(13.0).color(p().muted)).frame_when_inactive(false).corner_radius(CornerRadius::same(7)).min_size(egui::Vec2::splat(26.0)));
-                                    stop.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Stop"));
-                                    if stop.on_hover_text("Stop").clicked() {
-                                        pending_action = Some(AgentAction::Stop(agent.id.clone()));
+                                    let allow = act_ui.add(primary_button("Allow").min_size(egui::vec2(0.0, 26.0)));
+                                    let allow = match &approval.reason {
+                                        Some(reason) => allow.on_hover_text(reason),
+                                        None => allow,
+                                    };
+                                    if allow.clicked() {
+                                        pending_action = Some(AgentAction::Allow(agent.id.clone(), approval.item_id.clone()));
                                     }
                                 }
-                            }
-                            self.hot.entry("agent-first").or_insert(response.rect);
-                            if response.on_hover_text(label).clicked() {
-                                pending_action = Some(AgentAction::Open(agent.project, agent.id));
+                            } else if agent.running {
+                                let stop = act_ui.add(egui::Button::new(ico(icon::STOP).size(13.0).color(p().muted)).frame_when_inactive(false).corner_radius(CornerRadius::same(7)).min_size(egui::Vec2::splat(26.0)));
+                                stop.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Stop"));
+                                if stop.on_hover_text("Stop").clicked() {
+                                    pending_action = Some(AgentAction::Stop(agent.id.clone()));
+                                }
                             }
                         }
-                    });
+                        self.hot.entry("agent-first").or_insert(response.rect);
+                        if response.on_hover_text(label).clicked() {
+                            pending_action = Some(AgentAction::Open(agent.project, agent.id));
+                        }
+                    }
                 }
                 ui.add_space(16.0);
             });
@@ -522,9 +530,9 @@ impl App {
                                             });
                                             let title_color = if group.muted_title() && !agent.unread { p().muted } else { p().text };
                                             ui.add(egui::Label::new(RichText::new(&agent.title).font(medium(13.0)).color(title_color)).truncate());
-                                            if command.is_none() {
-                                                let sub = if agent.activity.is_empty() { &agent.project_name } else { &agent.activity };
-                                                ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(p().faint)).truncate());
+                                            ui.add(egui::Label::new(RichText::new(&agent.detail).size(12.0).color(p().faint)).truncate());
+                                            if command.is_none() && !agent.activity.is_empty() {
+                                                ui.add(egui::Label::new(RichText::new(&agent.activity).size(12.0).color(p().faint)).truncate());
                                             }
                                         }).response;
                                         let click = ui.interact(open_resp.rect, ui.id().with(("board-open", &agent.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -613,6 +621,7 @@ mod tests {
                 thread("idle", "one", "Idle", None),
                 thread("hidden project", "archive", "Failed", None),
                 thread("hidden thread", "one", "Running", None),
+                thread("chief", "", "Running", None),
             ],
             ..State::default()
         };
@@ -626,8 +635,10 @@ mod tests {
         st.threads[2].harness.measuring = true;
         st.threads[6].last_turn_stopped = true;
         st.threads[10].archived = true;
+        st.threads[8].provider = Provider::Agy;
+        st.threads[11].captain = Some(Captain { role: "Chief".into(), ..Default::default() });
         let sections = agent_sections(&st, &HashMap::from([("stopped".into(), 1)]));
-        let [needs, working, failed, stopping, finished, cancelled, idle] = sections;
+        let [needs, working, failed, stopping, finished, cancelled, idle, captains] = sections;
         assert_eq!(AgentGroup::ALL[..2], [AgentGroup::NeedsAttention, AgentGroup::Working]);
         assert_eq!(needs.iter().map(|r| (r.id.as_str(), r.label, r.project.as_str())).collect::<Vec<_>>(), [("approval", "Approval needed", "two")]);
         assert_eq!(working.iter().map(|r| (r.id.as_str(), r.label)).collect::<Vec<_>>(), [("running", "Working"), ("measuring", "Checking goal")]);
@@ -639,8 +650,13 @@ mod tests {
         assert_eq!(finished[0].activity, "result");
         assert_eq!(cancelled.iter().map(|r| (r.id.as_str(), r.label, r.unread)).collect::<Vec<_>>(), [("stopped", "Stopped", false), ("cancelled", "Cancelled", false)]);
         assert_eq!(idle.iter().map(|r| (r.id.as_str(), r.label)).collect::<Vec<_>>(), [("idle", "Idle")]);
+        assert_eq!(idle[0].detail, "one · Antigravity");
+        assert_eq!(captains.len(), 1);
+        assert_eq!(captains[0].detail, "Chief · Codex");
+        assert_eq!(captains[0].status, AgentGroup::Working);
+        assert!(captains[0].running);
         assert_eq!(needs[0].color, p().warn);
-        assert_eq!(working[0].color, p().agent);
+        assert_eq!(working[0].color, p().running);
         assert_eq!(failed[0].color, p().bad);
         assert_eq!(stopping[0].color, p().warn);
         assert_eq!(finished[0].color, p().good);

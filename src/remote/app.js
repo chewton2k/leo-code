@@ -2140,7 +2140,7 @@ async function openPicker() {
   const choice = currentChoice();
   pickerQuery = "";
   pickerSearch.value = "";
-  pickerTab = providers.some((p) => p.id === choice.provider) ? choice.provider : providers[0].id;
+  pickerTab = choice.model === "auto" ? "auto" : providers.some((p) => p.id === choice.provider) ? choice.provider : providers[0].id;
   lastPickerSig = "";
   pickerOpen = true;
   pickerEl.setAttribute("aria-hidden", "false");
@@ -2274,10 +2274,8 @@ function renderPicker() {
     railButtons.push(tab);
   }
   const autoTab = button("", "rail-btn", () => {
-    pickerTab = "auto";
-    pickerQuery = "";
-    pickerSearch.value = "";
-    renderPicker();
+    pickAuto();
+    closePicker(true);
   });
   autoTab.setAttribute("role", "tab");
   autoTab.setAttribute("aria-label", "Auto");
@@ -2347,10 +2345,9 @@ function renderPicker() {
   }
 
   if (pickerTab === "auto" && !searching && providers.length) {
-    const auto = providerInfo(catalog.defaultProvider) || providers[0];
     const selected = choice.model === "auto";
     const wrap = el("div", selected ? "picker-model-row is-selected" : "picker-model-row");
-    const pick = button("", "picker-model-pick", () => applyModelChoice(auto.id, "auto", ""));
+    const pick = button("", "picker-model-pick", pickAuto);
     pick.setAttribute("aria-pressed", String(selected));
     const name = el("span", "picker-model-name", "Auto");
     name.append(el("small", "", "Leo picks the model for each job"));
@@ -2360,8 +2357,8 @@ function renderPicker() {
     pickerModels.replaceChildren(wrap);
   }
 
-  const activeProv = providerInfo(choice.provider) || providers.find((p) => p.id === pickerTab) || providers[0];
-  if (choice.model === "auto" || pickerTab === "auto" || !activeProv || !activeProv.efforts?.length) {
+  const activeProv = effortProvider(providers, choice);
+  if (!activeProv?.efforts?.length) {
     pickerOptions.hidden = true;
     pickerEffort.replaceChildren();
     return;
@@ -2374,15 +2371,33 @@ function renderPicker() {
       : activeProv.efforts.some((e) => e.id === "high")
         ? "high"
         : activeProv.efforts[0]?.id || "";
-  pickerEffort.replaceChildren(
-    ...activeProv.efforts.map((effort) => {
-      const opt = el("option", "", effort.label);
-      opt.value = effort.id;
-      opt.selected = activeEffort === effort.id;
-      return opt;
-    }),
-  );
-  pickerEffort.value = activeEffort;
+  const opts = activeProv.efforts.map((effort) => {
+    const opt = el("option", "", effort.label);
+    opt.value = effort.id;
+    return opt;
+  });
+  if (choice.model === "auto") {
+    const unset = el("option", "", "Choose");
+    unset.value = "";
+    unset.disabled = true;
+    opts.unshift(unset);
+  }
+  pickerEffort.replaceChildren(...opts);
+  pickerEffort.value = choice.model === "auto" ? "" : activeEffort;
+}
+
+function effortProvider(providers, choice) {
+  const searching = Boolean(pickerQuery.trim());
+  if (pickerTab === "auto" && !searching) return null;
+  const tab = providers.find((p) => p.id === pickerTab);
+  if (choice.model === "auto") return searching ? null : tab;
+  return providerInfo(choice.provider) || tab || providers[0];
+}
+
+function pickAuto() {
+  const providers = allowedProviders();
+  const prov = providers.find((p) => p.id === currentCatalog().defaultProvider) || providers[0];
+  if (prov) applyModelChoice(prov.id, "auto", "");
 }
 
 function safeHref(raw) {
@@ -11348,9 +11363,9 @@ pickerSearch.addEventListener("input", () => {
 pickerEffort.addEventListener("change", () => {
   const providers = allowedProviders();
   const choice = currentChoice();
-  const prov = providerInfo(choice.provider) || providers.find((p) => p.id === pickerTab) || providers[0];
+  const prov = effortProvider(providers, choice);
   if (!prov) return;
-  const model = choice.provider === prov.id && choice.model
+  const model = choice.provider === prov.id && choice.model && choice.model !== "auto"
     ? choice.model
     : prov.defaultModel || prov.models[0]?.id || "default";
   applyModelChoice(prov.id, model, pickerEffort.value);

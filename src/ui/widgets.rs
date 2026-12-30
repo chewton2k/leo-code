@@ -112,9 +112,9 @@ pub fn breathe(ctx: &egui::Context) -> f32 {
 }
 
 /// leo's ink-blot mark (from leo-cli's `leo-mark`), drawn in a square of `size`.
-/// It breathes in agent blue, the busy colour; any other colour stays still so idle screens never repaint.
+/// It breathes in the busy colours; any other colour stays still so idle screens never repaint.
 pub fn blot(ui: &mut Ui, size: f32, color: Color32) -> egui::Response {
-    let color = if color == p().agent { color.gamma_multiply(breathe(ui.ctx())) } else { color };
+    let color = if color == p().agent || color == p().running || color == p().orange { color.gamma_multiply(breathe(ui.ctx())) } else { color };
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(size.max(16.0)), Sense::hover());
     let p = |x: f32, y: f32| rect.center() + egui::vec2(x - 50.0, y - 50.0) * (size / 100.0);
     const C: [[f32; 8]; 12] = [
@@ -246,7 +246,8 @@ pub(super) fn agent_mark(ui: &mut Ui, (art, who): &(String, String), provider: P
 
 pub(super) fn status_color(t: &Thread) -> Color32 {
     match t.status {
-        Status::Running | Status::WaitingApproval => p().agent,
+        Status::Running => p().running,
+        Status::WaitingApproval => p().warn,
         Status::Failed => p().bad,
         Status::Idle if t.is_worker() && t.final_text.is_some() && !t.last_turn_stopped => p().good,
         _ => p().faint,
@@ -808,19 +809,20 @@ pub(super) fn glide(ui: &Ui, id: egui::Id, sel: usize, to: egui::Rect) -> egui::
     between(from, to, eased(since))
 }
 
-/// A titled group of settings: one lifted panel, rows split by hairlines.
+pub(super) fn settings_label(ui: &mut Ui, title: &str) {
+    ui.label(RichText::new(title).font(medium(12.0)).color(p().muted));
+}
+
 pub(super) fn section(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
     ui.add_space(24.0);
     if !title.is_empty() {
-        ui.label(RichText::new(title).font(medium(14.0)).color(p().text));
+        settings_label(ui, title);
         ui.add_space(8.0);
     }
-    settings_card(ui, rows);
+    settings_rows(ui, rows);
 }
 
-pub(super) fn settings_card(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
-    let top = ui.cursor();
-    ui.painter().hline(top.x_range(), top.min.y, Stroke::new(1.0, p().line));
+pub(super) fn settings_rows(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
     ui.vertical(|ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -848,7 +850,7 @@ pub(super) fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), righ
         ui.horizontal_wrapped(right);
         ui.add_space(10.0);
     } else {
-        ui.add_space(12.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             let lead_width = width - controls_width - ui.spacing().item_spacing.x;
             centred(ui, lead_width, Layout::top_down(Align::Min), |ui| {
@@ -861,17 +863,17 @@ pub(super) fn setting(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), righ
                 ui.allocate_ui_with_layout(size, controls_layout, right);
             });
         });
-        ui.add_space(12.0);
+        ui.add_space(8.0);
     }
 }
 
-/// Lay `f` out in a `width` x 56 slot, centred vertically using last frame's measured height.
 fn centred(ui: &mut Ui, width: f32, layout: Layout, f: impl FnOnce(&mut Ui)) {
+    let height = 32.0;
     let id = ui.id().with(("centred", ui.next_auto_id()));
     let known: Option<f32> = ui.data(|d| d.get_temp(id));
-    ui.allocate_ui_with_layout(egui::vec2(width, 56.0), layout, |ui| {
+    ui.allocate_ui_with_layout(egui::vec2(width, height), layout, |ui| {
         ui.set_width(width);
-        ui.add_space(((56.0 - known.unwrap_or(56.0)) / 2.0).max(0.0));
+        ui.add_space(((height - known.unwrap_or(height)) / 2.0).max(0.0));
         let h = ui.scope(f).response.rect.height();
         if known.is_none_or(|k| (k - h).abs() > 0.5) {
             ui.data_mut(|d| d.insert_temp(id, h));

@@ -1262,8 +1262,9 @@ impl App {
         }
         let scrim_rect = ctx.content_rect();
         let mut close = scrim(ctx, "shortcuts-scrim", shown, self.show_shortcuts);
-        let max_h = (scrim_rect.height() - 96.0).max(160.0);
-        let fit_h = (SHORTCUTS.len() as f32 * 34.0).min(max_h);
+        let max_h = (scrim_rect.height() - 140.0).max(160.0);
+        let send_on_enter = self.core.lock().settings.send_on_enter;
+        let groups = keys::overlay_groups();
         egui::Area::new(layer)
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, (1.0 - shown) * 8.0))
@@ -1271,43 +1272,84 @@ impl App {
             .interactable(self.show_shortcuts)
             .show(ctx, |ui| {
                 ui.set_opacity(shown);
-                Frame::new().fill(p().raised).shadow(pop()).corner_radius(14).inner_margin(16).show(ui, |ui| {
-                    ui.set_width((scrim_rect.width() - 56.0).clamp(260.0, 480.0));
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Shortcuts").font(medium(15.0)).color(p().text));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add(egui::Button::new(tag("Close")).frame_when_inactive(false)).clicked() {
-                                close = true;
-                            }
-                        });
-                    });
-                    ui.add_space(10.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("shortcut-keys-scroll")
-                        .min_scrolled_height(fit_h)
-                        .max_height(max_h)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            let send_on_enter = self.core.lock().settings.send_on_enter;
-                            egui::Grid::new("shortcut-keys").spacing([16.0, 6.0]).show(ui, |ui| {
-                                for (bound, description) in SHORTCUTS {
-                                    let description = match bound {
-                                        Bound::Fixed(keys) => {
-                                            let (keys, description) = keys::shown(keys, description, send_on_enter);
-                                            keycap(ui, keys);
-                                            description
-                                        }
-                                        Bound::Set(action, ..) => {
-                                            keycap(ui, &self.keys.label(*action));
-                                            description
-                                        }
-                                    };
-                                    ui.label(RichText::new(description).color(p().text));
-                                    ui.end_row();
+                Frame::new()
+                    .fill(p().raised)
+                    .stroke(Stroke::new(1.0, p().line))
+                    .shadow(pop())
+                    .corner_radius(16)
+                    .inner_margin(Margin { left: 28, right: 28, top: 0, bottom: 20 })
+                    .show(ui, |ui| {
+                        ui.set_width((scrim_rect.width() - 56.0).clamp(280.0, 960.0));
+                        let header = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 60.0), Layout::left_to_right(Align::Center), |ui| {
+                            ui.label(RichText::new("Shortcuts").font(medium(17.0)).color(p().text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                if close_button(ui, "Close", false, 28.0).clicked() {
+                                    close = true;
                                 }
+                                ui.label(RichText::new("Change them in Settings").size(12.0).color(p().faint));
                             });
                         });
-                });
+                        ui.painter().hline(header.response.rect.x_range(), header.response.rect.bottom(), Stroke::new(1.0, p().line));
+                        let draw_group = |ui: &mut Ui, title: &str, list: &[&'static (Bound, &'static str)], top_space: f32| {
+                            ui.add_space(top_space);
+                            ui.label(RichText::new(title).font(medium(11.5)).color(p().faint));
+                            ui.add_space(4.0);
+                            ui.scope(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                for (i, &(bound, description)) in list.iter().enumerate() {
+                                    let (keys_text, description) = match bound {
+                                        Bound::Fixed(keys) => {
+                                            let (keys, description) = keys::shown(keys, description, send_on_enter);
+                                            (keys.to_string(), description)
+                                        }
+                                        Bound::Set(action, ..) => (self.keys.label(*action), *description),
+                                    };
+                                    let row = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::left_to_right(Align::Center), |ui| {
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                            for cap in keys::caps(&keys_text).into_iter().rev() {
+                                                kbd(ui, cap);
+                                            }
+                                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                                ui.add(egui::Label::new(RichText::new(description).size(13.0).color(p().text)).truncate());
+                                            });
+                                        });
+                                    });
+                                    if i > 0 {
+                                        ui.painter().hline(row.response.rect.x_range(), row.response.rect.top(), Stroke::new(1.0, p().line));
+                                    }
+                                }
+                            });
+                        };
+                        let two_cols = ui.available_width() >= 600.0;
+                        egui::ScrollArea::vertical()
+                            .id_salt("shortcut-keys-scroll")
+                            .min_scrolled_height(max_h)
+                            .max_height(max_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                if two_cols {
+                                    let col_w = ((ui.available_width() - 44.0) * 0.5).max(1.0);
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 44.0;
+                                        ui.vertical(|ui| {
+                                            ui.set_width(col_w);
+                                            draw_group(ui, groups[0].0, &groups[0].1, 18.0);
+                                            draw_group(ui, groups[1].0, &groups[1].1, 22.0);
+                                        });
+                                        ui.vertical(|ui| {
+                                            ui.set_width(col_w);
+                                            draw_group(ui, groups[2].0, &groups[2].1, 18.0);
+                                        });
+                                    });
+                                } else {
+                                    draw_group(ui, groups[0].0, &groups[0].1, 18.0);
+                                    draw_group(ui, groups[1].0, &groups[1].1, 22.0);
+                                    draw_group(ui, groups[2].0, &groups[2].1, 22.0);
+                                }
+                            });
+                    });
             });
         if close {
             self.show_shortcuts = false;
@@ -2757,5 +2799,50 @@ mod tests {
         let key = egui::Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers };
         let _ = ctx.run_ui(egui::RawInput { events: vec![key], modifiers, ..Default::default() }, |ui| { app.shortcuts(ui); });
         assert!(app.show_agents && app.palette_leaving.is_some(), "agents");
+    }
+
+    #[test]
+    fn shortcuts_overlay_shows_two_columns_and_custom_bindings() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.rebind(Action::NewThread, keys::chord(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::N));
+        app.show_shortcuts = true;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
+        let mut out = Default::default();
+        for step in 0..8 {
+            out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(step as f64 * 0.1), ..Default::default() }, |ui| {
+                app.shortcuts_overlay(ui.ctx());
+            });
+            out.textures_delta.clear();
+        }
+        let texts: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos, s.clip_rect)),
+            _ => None,
+        }).collect();
+        let pos_of = |text: &str| {
+            texts
+                .iter()
+                .find_map(|(t, pos, _)| (t == text).then_some(*pos))
+                .unwrap_or_else(|| panic!("missing text {text:?} in {texts:?}"))
+        };
+        pos_of("Shortcuts");
+        pos_of("Change them in Settings");
+        pos_of("Hold or press twice to quit");
+        pos_of("Close overlay or settings, or stop the running turn");
+        let threads = pos_of("Threads");
+        let window = pos_of("Window");
+        let in_thread = pos_of("In a thread");
+        assert!(in_thread.x > threads.x + 200.0);
+        assert!(window.y > threads.y);
+        assert!((threads.y - in_thread.y).abs() < 4.0);
+        let new_thread_y = pos_of("New thread").y;
+        assert!(out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text() == "⇧" && (t.pos.y - new_thread_y).abs() < 12.0,
+            _ => false,
+        }));
     }
 }

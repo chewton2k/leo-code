@@ -30,6 +30,46 @@ const SETUP_DRAFT: &str = "settings-project-setup";
 const CHECK_DRAFT: &str = "settings-project-check";
 const RESET_CONFIRM: &str = "settings-project-reset";
 const SAVED_AT: &str = "settings-project-saved";
+const PROVIDER_ROW_HEIGHT: f32 = 56.0;
+const SHORTCUT_GROUPS: [&str; 3] = ["Threads", "In a thread", "Window"];
+
+fn provider_handle(provider: Provider) -> egui::Id {
+    egui::Id::new(("prov-drag", provider.name()))
+}
+
+fn shortcut_group(bound: &Bound) -> usize {
+    match bound {
+        Bound::Set(Action::NewThread | Action::Threads | Action::Waiting | Action::Agents | Action::Filter, ..)
+        | Bound::Fixed("Ctrl+Tab" | "Ctrl+Shift+Tab") => 0,
+        Bound::Set(Action::SendQueued | Action::Files | Action::Symbols | Action::Find | Action::PrevPrompt | Action::NextPrompt | Action::Details, ..)
+        | Bound::Fixed("⌘↵" | "esc") => 1,
+        Bound::Set(Action::OpenProject | Action::Changes | Action::Terminal | Action::Settings | Action::Palette | Action::Sidebar | Action::Shortcuts, ..)
+        | Bound::Fixed(_) => 2,
+    }
+}
+
+struct ShortcutRow {
+    action: Option<Action>,
+    keys: String,
+    label: &'static str,
+}
+
+fn shortcut_rows(keys: &Keys, send_on_enter: bool, query: &str) -> [Vec<ShortcutRow>; 3] {
+    let mut groups = std::array::from_fn(|_| Vec::new());
+    for (bound, label) in SHORTCUTS {
+        let row = match bound {
+            Bound::Fixed(keys) => {
+                let (keys, label) = super::keys::shown(keys, label, send_on_enter);
+                ShortcutRow { action: None, keys: keys.into(), label }
+            }
+            Bound::Set(action, ..) => ShortcutRow { action: Some(*action), keys: keys.label(*action), label },
+        };
+        if row.label.to_lowercase().contains(query) || row.keys.to_lowercase().contains(query) {
+            groups[shortcut_group(bound)].push(row);
+        }
+    }
+    groups
+}
 
 pub(super) fn quiet(ui: &mut Ui, text: &str, color: Color32) {
     ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
@@ -81,10 +121,10 @@ pub(super) fn tip_icon_button(ui: &mut Ui, glyph: &str, label: &str, enabled: bo
     }
 }
 
-pub(super) fn pill_toggle(ui: &mut Ui, label: &str, on: &mut bool, tooltip: &str) -> bool {
+fn pill_toggle(ui: &mut Ui, label: &str, on: &mut bool, mark: bool, tooltip: &str) -> bool {
     let text = ui.painter().layout_no_wrap(label.to_string(), medium(12.5), p().text);
-    let pad = egui::vec2(20.0, 10.0);
-    let size = egui::vec2(text.size().x + pad.x, 28.0);
+    let mark_width = if mark { 16.0 } else { 0.0 };
+    let size = egui::vec2(text.size().x + 20.0 + mark_width, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let clicked = resp.clicked();
     if clicked {
@@ -96,7 +136,7 @@ pub(super) fn pill_toggle(ui: &mut Ui, label: &str, on: &mut bool, tooltip: &str
     let prs = motion_t(ui.ctx(), resp.id.with("prs"), resp.is_pointer_button_down_on(), FAST);
     let scale = if ui.style().animation_time == 0.0 { 1.0 } else { 1.0 - 0.04 * prs };
     let painted = egui::Rect::from_center_size(rect.center(), rect.size() * scale);
-    let bg = p().tint.lerp_to_gamma(p().link, on_t);
+    let bg = p().raised.lerp_to_gamma(p().tint, on_t);
     let bg = p().brighten(bg, hov_t * 0.7);
     ui.painter().rect_filled(painted, 8, bg);
     if !*on {
@@ -105,8 +145,13 @@ pub(super) fn pill_toggle(ui: &mut Ui, label: &str, on: &mut bool, tooltip: &str
     if resp.has_focus() {
         ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
     }
-    let ink = p().muted.lerp_to_gamma(p().text, hov_t).lerp_to_gamma(p().page, on_t);
-    ui.painter().text(painted.center(), egui::Align2::CENTER_CENTER, label, medium(12.5), ink);
+    let ink = p().muted.lerp_to_gamma(p().text, on_t.max(hov_t));
+    let center = painted.center() + egui::vec2(mark_width / 2.0, 0.0);
+    ui.painter().text(center, egui::Align2::CENTER_CENTER, label, medium(12.5), ink);
+    if mark && on_t > 0.0 {
+        let mark_center = egui::pos2(painted.left() + 16.0, center.y);
+        ui.painter().text(mark_center, egui::Align2::CENTER_CENTER, icon::CHECK, icon_font(12.0), ink.gamma_multiply(on_t));
+    }
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if !tooltip.is_empty() {
         resp.on_hover_text(tooltip);
@@ -162,7 +207,7 @@ fn setting_choice(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), control:
     let unwrapped = |ui: &mut Ui, min: egui::Pos2| ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(min, egui::vec2(width, known.y))).layout(Layout::left_to_right(Align::Center)));
     let mut size = known;
     let lead_height;
-    ui.add_space(12.0);
+    ui.add_space(8.0);
     if lead_width >= LEAD_MIN {
         let height = known.y.max(known_lead);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
@@ -185,7 +230,7 @@ fn setting_choice(ui: &mut Ui, first: bool, lead: impl FnOnce(&mut Ui), control:
             ui.horizontal_wrapped(control);
         }
     }
-    ui.add_space(12.0);
+    ui.add_space(8.0);
     if (size - known).length() > 0.5 || (lead_height - known_lead).abs() > 0.5 {
         ui.data_mut(|d| d.insert_temp(id, (size, lead_height)));
         ui.ctx().request_discard("setting_choice size");
@@ -754,12 +799,12 @@ impl App {
         ui.add_space(24.0);
         let mut check_again = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Providers").font(medium(14.0)).color(p().text));
+            settings_label(ui, "Providers");
             info(ui, "Drag to set priority order. Auto and auto-switch follow this order.");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if checks.is_some() {
                     check_again = ui
-                        .add(egui::Button::new((ico(icon::ARROW_COUNTER_CLOCKWISE).size(13.0).color(p().muted), RichText::new("Check again").size(12.5).color(p().text))).corner_radius(8).min_size(egui::vec2(0.0, 28.0)))
+                        .add(egui::Button::new((ico(icon::ARROW_COUNTER_CLOCKWISE).size(13.0).color(p().muted), RichText::new("Check again").size(12.5).color(p().muted))).frame_when_inactive(false).corner_radius(8).min_size(egui::vec2(0.0, 28.0)))
                         .on_hover_text("Re-check CLI versions and sign-in status")
                         .clicked();
                 } else {
@@ -776,29 +821,60 @@ impl App {
         let mut sign = None;
         let order = next.normalized_order();
         let enabled_count = order.iter().filter(|&&p| next.prefs(p).enabled).count();
-        let drag_id = egui::Id::new("provider-order-drag");
-        let dragging = ui.data(|d| d.get_temp::<Provider>(drag_id));
-        let mut row_rects: Vec<(Provider, egui::Rect)> = Vec::with_capacity(order.len());
-        let mut key_move: Option<(usize, usize)> = None;
+        let drag_id = egui::Id::new("provider-order-grab");
+        let lifted_id = drag_id.with("lifted");
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let dragging = order.iter().copied().find(|&provider| ui.ctx().is_being_dragged(provider_handle(provider)));
+        let mut lifted = ui.data(|d| d.get_temp::<Provider>(lifted_id));
+        if let Some(provider) = dragging {
+            lifted = Some(provider);
+            let handle = provider_handle(provider);
+            if ui.ctx().drag_started_id() == Some(handle)
+                && let Some(response) = ui.ctx().read_response(handle)
+                && let Some(press) = ui.input(|i| i.pointer.press_origin())
+            {
+                ui.data_mut(|d| d.insert_temp(drag_id, press.y - response.rect.top()));
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        let grab = ui.data(|d| d.get_temp::<f32>(drag_id)).unwrap_or(PROVIDER_ROW_HEIGHT / 2.0);
+        let mut centers = Vec::with_capacity(order.len());
+        let mut key_move = None;
+        let layout_id = egui::Id::new("provider-order-layout");
 
-        settings_card(ui, |ui| {
-            let mut auto_rank = 0usize;
-            let ranks: [Option<usize>; 3] = std::array::from_fn(|i| {
-                let p = order[i];
-                if next.prefs(p).enabled && !next.auto_skip.contains(&p) {
-                    auto_rank += 1;
-                    Some(auto_rank)
-                } else {
-                    None
-                }
-            });
+        settings_rows(ui, |ui| {
+            let origin = ui.cursor().top();
+            let in_auto = next.auto_providers();
             for (position, &provider) in order.iter().enumerate() {
-                if position > 0 {
-                    let r = ui.cursor();
-                    ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+                let bounds = ui.available_rect_before_wrap();
+                let slot = bounds.top() - origin;
+                centers.push(bounds.top() + PROVIDER_ROW_HEIGHT / 2.0);
+                let handle = provider_handle(provider);
+                let held = pointer.filter(|_| dragging == Some(provider)).map(|pos| pos.y - origin - grab);
+                let duration = if held.is_some() { 0.0 } else { ui.style().animation_time };
+                let target = held.unwrap_or(slot);
+                let animated = ui.ctx().animate_value_with_time(layout_id.with(provider.name()), target, duration);
+                let shown = if duration == 0.0 { target } else { animated };
+                let offset = egui::vec2(0.0, shown - slot);
+                let floating = lifted == Some(provider) && (held.is_some() || offset.y.abs() > 0.5);
+                if lifted == Some(provider) && !floating {
+                    lifted = None;
                 }
-                let (rect, moved_by_key, cmd) = self.provider_row(ui, &mut next, provider, position, order.len(), enabled_count, ranks[position], dragging == Some(provider), checks.as_ref(), &codex_models, &agy_models);
-                row_rects.push((provider, rect));
+                let mut builder = egui::UiBuilder::new().id(handle.with("row")).max_rect(bounds.translate(offset));
+                if floating {
+                    builder = builder.layer_id(egui::LayerId::new(egui::Order::Tooltip, handle.with("floating")));
+                }
+                let mut row = ui.new_child(builder);
+                if position > 0 && !floating {
+                    row.painter().hline(bounds.x_range(), origin + shown, Stroke::new(1.0, p().line));
+                }
+                let surface = floating.then(|| row.painter().add(egui::Shape::Noop));
+                let rank = in_auto.iter().position(|&p| p == provider).map(|i| i + 1);
+                let (moved_by_key, cmd) = self.provider_row(&mut row, &mut next, provider, position, order.len(), enabled_count, rank, floating, checks.as_ref(), &codex_models, &agy_models);
+                if let Some(surface) = surface {
+                    row.painter().set(surface, egui::Shape::rect_filled(row.min_rect(), 8, p().page));
+                }
+                ui.advance_cursor_after_rect(row.min_rect().translate(-offset));
                 if moved_by_key.is_some() {
                     key_move = moved_by_key;
                 }
@@ -807,30 +883,30 @@ impl App {
                 }
             }
         });
+        ui.data_mut(|d| {
+            if let Some(provider) = lifted {
+                d.insert_temp(lifted_id, provider);
+            } else {
+                d.remove::<Provider>(lifted_id);
+            }
+        });
 
         if let Some((from, to)) = key_move {
             let mut reordered = order;
             reordered.swap(from, to);
             next.provider_order = reordered;
-        } else if let Some(dragged) = dragging {
-            let pointer_down = ui.input(|i| i.pointer.primary_down());
-            if !pointer_down {
-                ui.data_mut(|d| d.remove::<Provider>(drag_id));
-            } else if let Some(pointer_y) = ui.input(|i| i.pointer.interact_pos().map(|pos| pos.y))
-                && let Some(from) = row_rects.iter().position(|(p, _)| *p == dragged)
-            {
-                let mut target = from;
-                if from > 0 && pointer_y < row_rects[from - 1].1.center().y {
-                    target = from - 1;
-                } else if from + 1 < row_rects.len() && pointer_y > row_rects[from + 1].1.center().y {
-                    target = from + 1;
-                }
-                if target != from {
-                    let mut reordered = order;
-                    reordered.swap(from, target);
-                    next.provider_order = reordered;
-                    ui.ctx().request_repaint();
-                }
+        } else if let (Some(dragged), Some(pointer)) = (dragging, pointer)
+            && let Some(from) = order.iter().position(|&provider| provider == dragged)
+        {
+            let crossed = centers.iter().enumerate().filter_map(|(i, &center)| {
+                ((i < from && pointer.y < center) || (i > from && pointer.y > center)).then_some(i)
+            });
+            if let Some(to) = crossed.max_by_key(|i| i.abs_diff(from)) {
+                let mut reordered = order;
+                reordered.remove(from);
+                reordered.insert(to, dragged);
+                next.provider_order = reordered;
+                ui.ctx().request_repaint();
             }
         }
 
@@ -869,7 +945,7 @@ impl App {
         info: Option<&[ProviderInfo; 3]>,
         codex_models: &[(String, String)],
         agy_models: &[(String, String)],
-    ) -> (egui::Rect, Option<(usize, usize)>, Option<String>) {
+    ) -> (Option<(usize, usize)>, Option<String>) {
         let index = provider_index(provider);
         let name = PROVIDERS[index].1;
         let fold_id = egui::Id::new(("provider-fold", provider.name()));
@@ -888,15 +964,14 @@ impl App {
             Some(x) => (Some(p().warn), format!("Signed out · {}", x.version)),
         };
 
-        let (row_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), Sense::hover());
+        let (row_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), PROVIDER_ROW_HEIGHT), Sense::hover());
         let handle_rect = egui::Rect::from_min_size(row_rect.min, egui::vec2(26.0, row_rect.height()));
-        let handle_resp = ui.interact(handle_rect, ui.id().with(("prov-drag", provider.name())), Sense::click_and_drag());
+        let handle = provider_handle(provider);
+        let handle_resp = ui.interact(handle_rect, handle, Sense::click_and_drag());
         handle_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Reorder {name}")));
-        if handle_resp.drag_started() {
-            ui.data_mut(|d| d.insert_temp(egui::Id::new("provider-order-drag"), provider));
-        }
         let mut key_move = None;
         if handle_resp.has_focus() {
+            ui.memory_mut(|memory| memory.set_focus_lock_filter(handle, egui::EventFilter { vertical_arrows: true, ..Default::default() }));
             if position > 0 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)) {
                 key_move = Some((position, position - 1));
             } else if position + 1 < total && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)) {
@@ -994,7 +1069,7 @@ impl App {
                 Some(r) => format!("Included in Auto (choice #{r}). Click to exclude."),
                 None => "Excluded from Auto. Click to allow Auto to pick it.".into(),
             };
-            if pill_toggle(&mut ctrl_ui, &auto_label, &mut in_auto, &tip) {
+            if pill_toggle(&mut ctrl_ui, &auto_label, &mut in_auto, false, &tip) {
                 next.auto_skip.retain(|&p| p != provider);
                 if !in_auto {
                     next.auto_skip.push(provider);
@@ -1052,7 +1127,7 @@ impl App {
                                             .is_some_and(|response| response.inner)
                                             .then_some(logout)
                                     } else {
-                                        ui.add(primary_button("Sign in"))
+                                        ui.add(secondary_button("Sign in"))
                                             .on_hover_text("Runs the provider's own sign-in in the terminal")
                                             .clicked()
                                             .then_some(login)
@@ -1106,7 +1181,7 @@ impl App {
             });
         });
 
-        (row_rect, key_move, sign)
+        (key_move, sign)
     }
 
     fn notification_settings(&mut self, ui: &mut Ui, next: &mut crate::state::Settings) {
@@ -1119,25 +1194,17 @@ impl App {
                 let r = ui.cursor();
                 ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
                 ui.add_space(10.0);
-                Frame::new()
-                    .fill(p().warn.gamma_multiply(0.10))
-                    .stroke(Stroke::new(1.0, p().warn.gamma_multiply(0.35)))
-                    .corner_radius(10)
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(ico(icon::WARNING).color(p().warn));
-                            ui.label(RichText::new("macOS notifications are off for Leo Code.").size(12.5).color(p().text));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button("Open System Settings").clicked() {
-                                    std::thread::spawn(|| {
-                                        let _ = Command::new("open").arg("x-apple.systempreferences:com.apple.preference.notifications").status();
-                                    });
-                                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(ico(icon::WARNING).color(p().warn));
+                    ui.label(RichText::new("macOS notifications are off for Leo Code.").size(12.5).color(p().text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Open System Settings").clicked() {
+                            std::thread::spawn(|| {
+                                let _ = Command::new("open").arg("x-apple.systempreferences:com.apple.preference.notifications").status();
                             });
-                        });
+                        }
                     });
+                });
                 ui.add_space(10.0);
             }
             ui.add_enabled_ui(next.notify, |ui| {
@@ -1152,9 +1219,9 @@ impl App {
                     |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            pill_toggle(ui, "Finishes", &mut next.notify_finished, "Turn ended with a reply ready");
-                            pill_toggle(ui, "Needs approval", &mut next.notify_approval, "Agent paused to ask a question or for approval");
-                            pill_toggle(ui, "Agent fails", &mut next.notify_failed, "Error, crash, or limit with no fallback");
+                            pill_toggle(ui, "Finishes", &mut next.notify_finished, true, "Turn ended with a reply ready");
+                            pill_toggle(ui, "Needs approval", &mut next.notify_approval, true, "Agent paused to ask a question or for approval");
+                            pill_toggle(ui, "Agent fails", &mut next.notify_failed, true, "Error, crash, or limit with no fallback");
                         });
                     },
                 );
@@ -1207,7 +1274,7 @@ impl App {
             }
         });
         ui.add_space(8.0);
-        settings_card(ui, |ui| {
+        settings_rows(ui, |ui| {
             setting_choice(ui, true, |ui| label_with_note(ui, "Interface zoom", "Scales the sidebar, panels, and pages"), |ui| {
                 choice(ui, &mut next.ui_zoom, &[(0.9, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")]);
             });
@@ -1386,22 +1453,7 @@ impl App {
             });
             return;
         };
-        let saved = ui.data(|d| d.get_temp::<Instant>(egui::Id::new(SAVED_AT))).filter(|at| at.elapsed() < Duration::from_secs(2));
         ui.add_space(24.0);
-        Frame::new().stroke(Stroke::new(1.0, p().line)).corner_radius(10).inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(ico(icon::LOCK).size(13.0).color(p().faint));
-                ui.label(RichText::new("Stored locally in Leo Code. Nothing is written inside the repository.").size(12.0).color(p().muted));
-                if let Some(at) = saved {
-                    let shown = reveal(ui.ctx(), at, BASE);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("Saved").size(12.0).color(p().good.gamma_multiply(shown)));
-                    });
-                    ui.ctx().request_repaint_after(Duration::from_secs(2).saturating_sub(at.elapsed()));
-                }
-            });
-        });
         let width = ui.available_width();
         if width >= 540.0 {
             let list = if width >= 700.0 { 208.0 } else { 172.0 };
@@ -1413,15 +1465,15 @@ impl App {
                     let top = ui.cursor().top();
                     let height = ui.data(|d| d.get_temp::<f32>(key)).unwrap_or(f32::INFINITY);
                     let stuck = if height < ui.clip_rect().height() { (ui.clip_rect().top() - top).max(0.0) } else { 0.0 };
-                    ui.add_space(stuck + 24.0);
+                    ui.add_space(stuck);
                     let shown = ui.scope(|ui| self.project_list(ui, &projects, &selected.id)).response.rect.height();
-                    ui.data_mut(|d| d.insert_temp(key, shown + 24.0));
+                    ui.data_mut(|d| d.insert_temp(key, shown));
                 });
                 ui.vertical(|ui| self.project_detail(ui, selected));
             });
         } else {
-            ui.add_space(24.0);
             self.project_list(ui, &projects, &selected.id);
+            ui.add_space(24.0);
             self.project_detail(ui, selected);
         }
         ui.add_space(24.0);
@@ -1457,10 +1509,21 @@ impl App {
             }
         }
         ui.add_space(8.0);
-        let add = ui.add(egui::Button::new((ico(icon::PLUS), "Add project")).min_size(egui::vec2(ui.available_width(), 32.0)));
+        let add = ui.add(egui::Button::new((ico(icon::PLUS).color(p().muted), RichText::new("Add project").color(p().muted))).frame_when_inactive(false).min_size(egui::vec2(ui.available_width(), 32.0)));
         self.hot.insert("projects-add", add.rect);
         if add.clicked() {
             self.open_project();
+        }
+        ui.add_space(12.0);
+        ui.horizontal_top(|ui| {
+            ui.label(ico(icon::LOCK).size(13.0).color(p().faint));
+            quiet(ui, "Stored locally in Leo Code. Nothing is written inside the repository.", p().faint);
+        });
+        let saved = ui.data(|d| d.get_temp::<Instant>(egui::Id::new(SAVED_AT))).filter(|at| at.elapsed() < Duration::from_secs(2));
+        if let Some(at) = saved {
+            let shown = reveal(ui.ctx(), at, BASE);
+            ui.label(RichText::new("Saved").size(12.0).color(p().good.gamma_multiply(shown)));
+            ui.ctx().request_repaint_after(Duration::from_secs(2).saturating_sub(at.elapsed()));
         }
     }
 
@@ -1486,36 +1549,32 @@ impl App {
         let mut next = project.overrides.clone();
         let home = std::env::var("HOME").unwrap_or_default();
 
-        section(ui, "", |ui| {
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                self.project_icon(ui, project, 32.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.add(egui::Label::new(RichText::new(&project.name).font(medium(15.0)).color(p().text)).truncate());
-                    ui.add(egui::Label::new(RichText::new(tilde(&project.path, &home)).size(12.0).color(p().faint)).truncate());
+        ui.horizontal(|ui| {
+            self.project_icon(ui, project, 32.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.add(egui::Label::new(RichText::new(&project.name).font(medium(15.0)).color(p().text)).truncate());
+                ui.add(egui::Label::new(RichText::new(tilde(&project.path, &home)).size(12.0).color(p().faint)).truncate());
+            });
+        });
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            if ui.add(primary_button("Open")).clicked() {
+                self.core.set_project_archived(&project.id, false);
+                self.select_project(project.id.clone());
+            }
+            if ui.button("Show in Finder").clicked() {
+                let path = project.path.clone();
+                std::thread::spawn(move || {
+                    let _ = Command::new("open").arg("-R").arg(path).status();
                 });
-            });
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                if ui.button("Open").clicked() {
-                    self.core.set_project_archived(&project.id, false);
-                    self.select_project(project.id.clone());
-                }
-                if ui.button("Show in Finder").clicked() {
-                    let path = project.path.clone();
-                    std::thread::spawn(move || {
-                        let _ = Command::new("open").arg("-R").arg(path).status();
-                    });
-                }
-                let remove = ui.button(RichText::new("Remove project…").color(p().danger));
-                self.hot.insert("projects-remove", remove.rect);
-                if remove.clicked() {
-                    ui.data_mut(|data| data.insert_temp(egui::Id::new(sidebar::REMOVE), project.id.clone()));
-                }
-            });
-            ui.add_space(12.0);
+            }
+            let remove = ui.button(RichText::new("Remove project…").color(p().danger));
+            self.hot.insert("projects-remove", remove.rect);
+            if remove.clicked() {
+                ui.data_mut(|data| data.insert_temp(egui::Id::new(sidebar::REMOVE), project.id.clone()));
+            }
         });
 
         section(ui, "Defaults for new threads", |ui| {
@@ -1775,77 +1834,72 @@ impl App {
         };
         ui.label(note);
         let send_on_enter = self.core.lock().settings.send_on_enter;
-        let shown: Vec<_> = SHORTCUTS
-            .iter()
-            .map(|(bound, what)| match bound {
-                Bound::Fixed(keys) => {
-                    let (keys, what) = super::keys::shown(keys, what, send_on_enter);
-                    (None, keys.to_string(), what)
-                }
-                Bound::Set(action, ..) => (Some(*action), self.keys.label(*action), *what),
-            })
-            .filter(|(_, keys, what)| what.to_lowercase().contains(&needle) || keys.to_lowercase().contains(&needle))
-            .collect();
-        section(ui, "", |ui| {
-            if shown.is_empty() {
-                ui.add_space(10.0);
-                ui.label(RichText::new("No matching shortcuts").color(p().faint));
-                ui.add_space(10.0);
+        let groups = shortcut_rows(&self.keys, send_on_enter, &needle);
+        if groups.iter().all(Vec::is_empty) {
+            ui.add_space(20.0);
+            ui.label(RichText::new("No matching shortcuts").color(p().faint));
+        }
+        for (title, rows) in SHORTCUT_GROUPS.into_iter().zip(groups) {
+            if rows.is_empty() {
+                continue;
             }
-            for (i, (action, keys, what)) in shown.iter().enumerate() {
-                if i > 0 {
-                    let r = ui.cursor();
-                    ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
-                }
-                ui.horizontal(|ui| {
-                    ui.set_min_height(42.0);
-                    ui.label(RichText::new(*what).color(p().text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let caps = |ui: &mut Ui| {
-                            for cap in keycaps(keys).into_iter().rev() {
-                                keycap(ui, cap);
-                            }
-                        };
-                        let Some(action) = *action else {
-                            caps(ui);
-                            return;
-                        };
-                        let waiting = self.recording == Some(action);
-                        let bg_idx = ui.painter().add(egui::Shape::Noop);
-                        let target = ui.scope_builder(egui::UiBuilder::new().id_salt(("rebind", action)).sense(Sense::click()), |ui| {
-                            if waiting {
-                                keycap(ui, "Press keys");
-                            } else {
+            section(ui, title, |ui| {
+                for (i, ShortcutRow { action, keys, label }) in rows.into_iter().enumerate() {
+                    if i > 0 {
+                        let r = ui.cursor();
+                        ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
+                    }
+                    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 40.0), Layout::right_to_left(Align::Center), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let caps = |ui: &mut Ui| {
+                                for cap in keycaps(&keys).into_iter().rev() {
+                                    keycap(ui, cap);
+                                }
+                            };
+                            let Some(action) = action else {
                                 caps(ui);
+                                return;
+                            };
+                            let waiting = self.recording == Some(action);
+                            let bg_idx = ui.painter().add(egui::Shape::Noop);
+                            let target = ui.scope_builder(egui::UiBuilder::new().id_salt(("rebind", action)).sense(Sense::click()), |ui| {
+                                if waiting {
+                                    keycap(ui, "Press keys");
+                                } else {
+                                    caps(ui);
+                                }
+                            });
+                            let bg = row_fill(ui, &target.response, waiting);
+                            if bg != Color32::TRANSPARENT {
+                                ui.painter().set(bg_idx, egui::Shape::rect_filled(target.response.rect.expand2(egui::vec2(4.0, 3.0)), 6, bg));
+                            }
+                            let target = target.response.on_hover_text("Change this shortcut").on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if action == Action::NewThread {
+                                self.hot.insert("rebind-new-thread", target.rect);
+                            }
+                            if target.clicked() {
+                                self.recording = (!waiting).then_some(action);
+                                self.rebind_refused = None;
+                            }
+                            if self.keys.changed(action) {
+                                ui.add_space(8.0);
+                                let reset = ui.add(egui::Button::new(tag("Reset"))).on_hover_text("Reset to default");
+                                if action == Action::NewThread {
+                                    self.hot.insert("reset-new-thread", reset.rect);
+                                }
+                                if reset.clicked() {
+                                    self.rebind(action, Keys::default_chord(action));
+                                }
                             }
                         });
-                        let bg = row_fill(ui, &target.response, waiting);
-                        if bg != Color32::TRANSPARENT {
-                            ui.painter().set(bg_idx, egui::Shape::rect_filled(target.response.rect.expand2(egui::vec2(4.0, 3.0)), 6, bg));
-                        }
-                        let target = target.response.on_hover_text("Change this shortcut").on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if action == Action::NewThread {
-                            self.hot.insert("rebind-new-thread", target.rect);
-                        }
-                        if target.clicked() {
-                            self.recording = (!waiting).then_some(action);
-                            self.rebind_refused = None;
-                        }
-                        if self.keys.changed(action) {
-                            ui.add_space(8.0);
-                            let reset = ui.add(egui::Button::new(tag("Reset"))).on_hover_text("Reset to default");
-                            if action == Action::NewThread {
-                                self.hot.insert("reset-new-thread", reset.rect);
-                            }
-                            if reset.clicked() {
-                                self.rebind(action, Keys::default_chord(action));
-                            }
-                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(label).color(p().text)).wrap());
+                        });
                     });
-                });
-            }
-        });
+                }
+            });
+        }
     }
 
     fn settings_nav(&mut self, ui: &mut Ui) {
@@ -2248,6 +2302,86 @@ impl App {
         ui.data_mut(|d| d.insert_temp(id, runs));
     }
 
+    fn about_page(&mut self, ui: &mut Ui) {
+        let result = match self.updates.as_ref().map(|watch| &watch.state) {
+            None => "Update checks disabled".into(),
+            Some(UpdateState::Checking) => "Checking for updates…".into(),
+            Some(UpdateState::Checked(Err(_))) => "Update check failed".into(),
+            Some(UpdateState::Checked(Ok(Outcome::Current))) => "Up to date".into(),
+            Some(UpdateState::Checked(Ok(Outcome::Available(version) | Outcome::Ready(version, _)))) => format!("Update available · {version}"),
+        };
+        let version = format!("Version {} · {result}", env!("CARGO_PKG_VERSION"));
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            ui.add(egui::Image::new(egui::include_image!("../../assets/icon-mark.svg")).fit_to_exact_size(egui::Vec2::splat(64.0)));
+            ui.label(RichText::new("Leo Code").font(medium(16.0)).color(p().text));
+            ui.label(RichText::new(version).size(12.0).color(p().faint));
+            if matches!(self.updates.as_ref().map(|w| &w.state), Some(UpdateState::Checking)) {
+                loading_spinner(ui, 12.0);
+            }
+        });
+
+        let dir = crate::store::Store::default_dir();
+        section(ui, "Updates", |ui| {
+            let can_check = self.updates.is_some();
+            if can_check {
+                setting(ui, true, |ui| label_with_note(ui, "Updates", ""), |ui| {
+                    let Some(watch) = &mut self.updates else { return };
+                    if let UpdateState::Checked(Ok(Outcome::Ready(_, bundle))) = &watch.state {
+                        if ui.add(primary_button("Restart to update")).clicked() {
+                            let bundle = bundle.clone();
+                            self.restart_into(ui.ctx(), bundle);
+                        }
+                        return;
+                    }
+                    let checked = matches!(&watch.state, UpdateState::Checked(_));
+                    if ui.add_enabled(checked, egui::Button::new("Check now")).clicked() && watch.check.try_send(()).is_ok() {
+                        watch.state = UpdateState::Checking;
+                    }
+                    if matches!(&watch.state, UpdateState::Checked(Ok(Outcome::Available(_)))) {
+                        ui.hyperlink_to("View release", update::RELEASES);
+                    }
+                });
+            }
+            let mut prefs = self.core.lock().settings.clone();
+            let saved = prefs.auto_update;
+            let can_update = update::enabled();
+            setting(ui, !can_check, |ui| label_with_note(ui, "Install updates automatically", ""), |ui| {
+                ui.add_enabled_ui(can_update, |ui| {
+                    if !can_update {
+                        ui.multiply_opacity(0.45);
+                    }
+                    switch(ui, "Install updates automatically", &mut prefs.auto_update);
+                });
+            });
+            if prefs.auto_update != saved {
+                self.core.save_settings(prefs);
+            }
+            let dir_str = dir.to_string_lossy();
+            setting(
+                ui,
+                false,
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new("Data folder").color(p().text));
+                        ui.add(egui::Label::new(RichText::new(dir_str.as_ref()).size(12.0).color(p().faint)).truncate())
+                            .on_hover_text(dir_str.as_ref());
+                    });
+                },
+                |ui| {
+                    if ui.button("Show in Finder").clicked() {
+                        let dir = dir.clone();
+                        std::thread::spawn(move || {
+                            let _ = Command::new("open").arg(dir).status();
+                        });
+                    }
+                },
+            );
+        });
+        self.diagnostics(ui, &dir);
+    }
+
     fn diagnostics(&mut self, ui: &mut Ui, dir: &Path) {
         let providers = self.provider_checks(ui.ctx());
         self.diag.poll(ui.ctx());
@@ -2274,7 +2408,7 @@ impl App {
         section(ui, "Diagnostics", |ui| {
             for (i, (label, value)) in rows.iter().enumerate() {
                 setting(ui, i == 0, |ui| label_with_note(ui, label, ""), |ui| {
-                    ui.label(RichText::new(value).font(mono(12.0)).color(p().muted));
+                    ui.label(RichText::new(value).size(13.0).color(p().muted));
                 });
             }
             setting(ui, false, |ui| label_with_note(ui, "Copy diagnostics", "Versions, counts, and recent log lines; never prompts or tokens"), |ui| {
@@ -2540,7 +2674,7 @@ impl App {
                 ui.add_space(24.0);
                 let mut add_profile = false;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Worker profiles").font(medium(14.0)).color(p().text));
+                    settings_label(ui, "Worker profiles");
                     info(ui, "Reusable presets with custom instructions and permissions for delegated workers.");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         add_profile = ui
@@ -2549,7 +2683,7 @@ impl App {
                     });
                 });
                 ui.add_space(8.0);
-                settings_card(ui, |ui| {
+                settings_rows(ui, |ui| {
                     if add_profile {
                         let name = unused_name("profile", 1, next.profiles.iter().map(|p| p.name.as_str()));
                         let new_idx = next.profiles.len();
@@ -2694,92 +2828,7 @@ impl App {
                         5 => self.appearance_page(ui),
                         6 => self.projects_page(ui),
                         ENVIRONMENTS_TAB => self.environments_page(ui),
-                        _ => {
-                section(ui, "About", |ui| {
-                    let checking_update = matches!(self.updates.as_ref().map(|w| &w.state), Some(UpdateState::Checking));
-                    let result = match self.updates.as_ref().map(|watch| &watch.state) {
-                        None => "Update checks disabled".into(),
-                        Some(UpdateState::Checking) => "Checking for updates…".into(),
-                        Some(UpdateState::Checked(Err(_))) => "Update check failed".into(),
-                        Some(UpdateState::Checked(Ok(Outcome::Current))) => "Up to date".into(),
-                        Some(UpdateState::Checked(Ok(Outcome::Available(version)))) => format!("Update available · {version}"),
-                        Some(UpdateState::Checked(Ok(Outcome::Ready(version, _)))) => format!("Update available · {version}"),
-                    };
-                    let version = format!("Version {} · {result}", env!("CARGO_PKG_VERSION"));
-                    setting(
-                        ui,
-                        true,
-                        |ui| {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.label(RichText::new("Updates").color(p().text));
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.label(RichText::new(&version).size(12.0).color(p().faint));
-                                    if checking_update {
-                                        loading_spinner(ui, 12.0);
-                                    }
-                                });
-                            });
-                        },
-                        |ui| {
-                            if let Some(watch) = &mut self.updates {
-                                if let UpdateState::Checked(Ok(Outcome::Ready(_, bundle))) = &watch.state {
-                                    if ui.add(primary_button("Restart to update")).clicked() {
-                                        let bundle = bundle.clone();
-                                        self.restart_into(ui.ctx(), bundle);
-                                    }
-                                    return;
-                                }
-                                let checked = matches!(&watch.state, UpdateState::Checked(_));
-                                if ui.add_enabled(checked, egui::Button::new("Check now")).clicked() && watch.check.try_send(()).is_ok() {
-                                    watch.state = UpdateState::Checking;
-                                }
-                                if matches!(&watch.state, UpdateState::Checked(Ok(Outcome::Available(_)))) {
-                                    ui.hyperlink_to("View release", update::RELEASES);
-                                }
-                            }
-                        },
-                    );
-                    let mut prefs = self.core.lock().settings.clone();
-                    let saved = prefs.auto_update;
-                    let can_update = update::enabled();
-                    setting(ui, false, |ui| label_with_note(ui, "Install updates automatically", ""), |ui| {
-                        ui.add_enabled_ui(can_update, |ui| {
-                            if !can_update {
-                                ui.multiply_opacity(0.45);
-                            }
-                            switch(ui, "Install updates automatically", &mut prefs.auto_update);
-                        });
-                    });
-                    if prefs.auto_update != saved {
-                        self.core.save_settings(prefs);
-                    }
-                    let dir = crate::store::Store::default_dir();
-                    let dir_str = dir.to_string_lossy().to_string();
-                    setting(
-                        ui,
-                        false,
-                        |ui| {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.label(RichText::new("Data folder").color(p().text));
-                                ui.add(egui::Label::new(RichText::new(&dir_str).size(12.0).color(p().faint)).truncate())
-                                    .on_hover_text(&dir_str);
-                            });
-                        },
-                        |ui| {
-                            if ui.button("Show in Finder").clicked() {
-                                let dir = dir.clone();
-                                std::thread::spawn(move || {
-                                    let _ = Command::new("open").arg(dir).status();
-                                });
-                            }
-                        },
-                    );
-                });
-                self.diagnostics(ui, &crate::store::Store::default_dir());
-                        }
+                        _ => self.about_page(ui),
                     }
                     ui.add_space(24.0);
                 });
@@ -2819,6 +2868,79 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(slot.lock().unwrap().as_ref().unwrap().iter().all(|p| p.path == "/bin/echo"));
+    }
+
+    #[test]
+    fn provider_rows_follow_the_drag_slide_and_save_the_order() {
+        use Provider::{Agy, Claude, Codex};
+
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.providers = Some(Arc::new(Mutex::new(Some(std::array::from_fn(|_| ProviderInfo::default())))));
+        app.models_requested = true;
+        app.settings_tab = 1;
+        let initial = [Agy, Claude, Codex];
+        app.core.update(|state| state.settings.provider_order = initial.to_vec());
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|style| style.animation_time = BASE);
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new("settings-tab-shown"), (1usize, Instant::now() - Duration::from_secs(1))));
+        let mut time = 0.0;
+        let seen = std::cell::RefCell::new(std::collections::HashMap::new());
+        let mut frame = |app: &mut App, events, elapsed| {
+            time += elapsed;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(860.0, 800.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                app.settings_page(ui);
+                for provider in [Agy, Claude, Codex] {
+                    if let Some(row) = ui.ctx().read_response(provider_handle(provider)) {
+                        seen.borrow_mut().insert(provider.name(), row.rect.center());
+                    }
+                }
+            });
+        };
+        let handle = |provider: Provider| seen.borrow()[provider.name()];
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for _ in 0..3 {
+            frame(&mut app, vec![], 0.3);
+        }
+        let origin = handle(Agy);
+        let claude = handle(Claude);
+        frame(&mut app, vec![egui::Event::PointerMoved(origin)], 0.02);
+        let grip = provider_handle(Agy);
+        assert!(ctx.read_response(grip).unwrap().contains_pointer(), "handle at {:?}, pointer at {origin:?}", handle(Agy));
+        frame(&mut app, vec![button(origin, true)], 0.02);
+        let nearby = origin + egui::vec2(0.0, 18.0);
+        frame(&mut app, vec![egui::Event::PointerMoved(nearby)], 0.02);
+        assert_eq!(ctx.dragged_id(), Some(grip));
+        assert!((handle(Agy).y - nearby.y).abs() < 1.0, "handle at {:?}, pointer at {nearby:?}", handle(Agy));
+        assert_eq!(app.core.lock().settings.provider_order, initial);
+
+        let target = handle(Codex) + egui::vec2(0.0, 20.0);
+        frame(&mut app, vec![egui::Event::PointerMoved(target)], 0.02);
+        assert_eq!(app.core.lock().settings.provider_order, [Claude, Codex, Agy]);
+        frame(&mut app, vec![], 0.02);
+        assert!((handle(Agy).y - target.y).abs() < 1.0);
+        frame(&mut app, vec![], 0.06);
+        assert!(handle(Claude).y < claude.y && handle(Claude).y > origin.y);
+        frame(&mut app, vec![button(target, false)], 0.02);
+        assert!((handle(Agy).y - target.y).abs() < 1.0);
+        frame(&mut app, vec![], 0.3);
+        assert!((handle(Agy).y - (origin.y + 2.0 * PROVIDER_ROW_HEIGHT)).abs() < 1.0);
+        assert_eq!(crate::store::Store::open(dir.0.clone()).load().settings.provider_order, [Claude, Codex, Agy]);
+
+        ctx.memory_mut(|memory| memory.request_focus(provider_handle(Agy)));
+        let up = egui::Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        frame(&mut app, vec![up], 0.02);
+        assert_eq!(app.core.lock().settings.provider_order, [Claude, Agy, Codex]);
     }
 
     #[test]
@@ -2877,6 +2999,31 @@ mod tests {
         assert_eq!(keycaps("⌃`"), ["⌃", "`"]);
         assert_eq!(keycaps("Ctrl+Shift+Tab"), ["Ctrl", "Shift", "Tab"]);
         assert_eq!(keycaps("esc"), ["esc"]);
+    }
+
+    #[test]
+    fn shortcut_groups_cover_every_binding_and_search_uses_the_current_keys() {
+        let keys = Keys::new(&[("NewThread".into(), "cmd+shift+N".into())].into());
+        let [threads, in_thread, window] = shortcut_rows(&keys, false, "");
+        let listed = threads.iter().chain(&in_thread).chain(&window).collect::<Vec<_>>();
+        assert_eq!(listed.len(), SHORTCUTS.len());
+        for (bound, label) in SHORTCUTS {
+            let entry = listed.iter().find(|row| row.label == *label).unwrap();
+            let action = match bound {
+                Bound::Set(action, ..) => Some(*action),
+                Bound::Fixed(_) => None,
+            };
+            assert_eq!(entry.action, action);
+        }
+        assert!(threads.iter().any(|row| row.keys == "Ctrl+Shift+Tab"));
+        assert!(in_thread.iter().any(|row| row.action == Some(Action::Find)));
+        assert!(window.iter().any(|row| row.action == Some(Action::Settings)));
+        let [threads, _, _] = shortcut_rows(&keys, false, "⇧⌘n");
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].action, Some(Action::NewThread));
+        let [_, in_thread, _] = shortcut_rows(&keys, true, "new line");
+        assert_eq!(in_thread.len(), 1);
+        assert_eq!(in_thread[0].keys, "↵");
     }
 
     #[test]
@@ -3004,6 +3151,8 @@ mod tests {
         let store = crate::store::Store::open(dir.0.clone());
         let lock = store.lock().unwrap();
         let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.providers = Some(Arc::new(Mutex::new(Some(std::array::from_fn(|_| ProviderInfo::default())))));
+        app.models_requested = true;
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         crate::theme::follow_system(&ctx, "system", true);

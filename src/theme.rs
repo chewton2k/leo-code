@@ -49,6 +49,7 @@ pub struct Palette {
     pub merged: Color32,
     pub warn: Color32,
     pub orange: Color32,
+    pub running: Color32,
     pub shadow: Color32,
     dark: bool,
     pub sky: Color32,
@@ -78,6 +79,7 @@ const NIGHT: Palette = Palette {
     merged: Color32::from_rgb(0xb0, 0x83, 0xff),
     warn: Color32::from_rgb(0xe3, 0xb3, 0x41),
     orange: Color32::from_rgb(0xf0, 0x88, 0x3e),
+    running: Color32::from_rgb(0x58, 0xa6, 0xff),
     shadow: Color32::from_black_alpha(150),
     dark: true,
 };
@@ -106,6 +108,7 @@ const LIGHT: Palette = Palette {
     merged: Color32::from_rgb(0x82, 0x50, 0xdf),
     warn: Color32::from_rgb(0x9a, 0x67, 0x00),
     orange: Color32::from_rgb(0xbc, 0x4c, 0x00),
+    running: Color32::from_rgb(0x09, 0x69, 0xda),
     shadow: Color32::from_black_alpha(46),
     dark: false,
 };
@@ -312,10 +315,6 @@ impl Palette {
     /// The chosen option on a `tint` track: lighter than the track in both appearances.
     pub fn knob(&self) -> Color32 {
         Color32::WHITE
-    }
-
-    pub fn pill(&self) -> Color32 {
-        if self.dark { self.soft() } else { self.raised }
     }
 
     pub fn keyword(&self) -> Color32 {

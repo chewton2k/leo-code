@@ -293,7 +293,7 @@ impl App {
         let running = self.thread.as_deref().and_then(|id| self.core.script_run(id)).filter(|run| run.running());
         if let Some((run, id)) = running.zip(self.thread.clone()) {
             let label = format!("Stop {}", run.script);
-            if line(ui, &label, icon::STOP, p().agent, |ui| name(ui, &label)).clicked() {
+            if line(ui, &label, icon::STOP, p().running, |ui| name(ui, &label)).clicked() {
                 self.core.stop_script(&id);
             }
         }
@@ -408,7 +408,7 @@ impl App {
             |ui| {
                 let tag = |ui: &mut Ui, text: &str, color| ui.label(RichText::new(text).size(SMALL).color(color));
                 if fixing {
-                    tag(ui, if committing && !busy { "Committing…" } else { "Fixing…" }, p().agent);
+                    tag(ui, if committing && !busy { "Committing…" } else { "Fixing…" }, p().running);
                 } else if merging {
                     tag(ui, "Merging…", color);
                 } else if open && pr.conflicting {

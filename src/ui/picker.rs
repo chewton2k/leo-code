@@ -122,27 +122,28 @@ impl App {
                 self.picker_rail(ui, &settings, &mut view);
             });
             ui.separator();
-            let efforts = !narrow && !view.auto && self.model != AUTO;
-            let list = width - RAIL - if efforts { EFFORTS + 40.0 } else { 24.0 };
+            let efforts = self.efforts_for(&view);
+            let list = width - RAIL - if !narrow && efforts.is_some() { EFFORTS + 40.0 } else { 24.0 };
             ui.vertical(|ui| {
                 ui.set_width(list);
                 self.picker_list(ui, &models, &settings, &mut view);
             });
-            if efforts {
+            if let Some(provider) = efforts.filter(|_| !narrow) {
                 ui.separator();
                 ui.vertical(|ui| {
                     ui.set_width(EFFORTS);
-                    self.picker_efforts(ui, &settings);
+                    self.picker_efforts(ui, &models, &settings, provider);
                 });
             }
         });
-        if narrow && !view.auto && self.model != AUTO {
+        if let Some(provider) = self.efforts_for(&view).filter(|_| narrow) {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label(tag("Reasoning"));
-                ui.menu_button(effort_label(&self.effort), |ui| {
+                let shown = if self.model == AUTO { "Choose".into() } else { effort_label(&self.effort) };
+                ui.menu_button(shown, |ui| {
                     ui.set_width(EFFORTS);
-                    self.picker_efforts(ui, &settings);
+                    self.picker_efforts(ui, &models, &settings, provider);
                 });
             });
         }
@@ -174,6 +175,26 @@ impl App {
         ui.data_mut(|d| d.insert_temp(id, view));
     }
 
+    fn efforts_for(&self, view: &View) -> Option<Provider> {
+        let searching = !view.query.trim().is_empty();
+        if view.auto && !searching {
+            None
+        } else if self.model != AUTO {
+            Some(self.provider)
+        } else {
+            view.tab.filter(|_| !view.favorites && !searching)
+        }
+    }
+
+    fn pick_auto(&mut self, settings: &crate::state::Settings) {
+        if let Some(&first) = settings.auto_providers().first() {
+            (self.provider, self.model) = (first, AUTO.into());
+            if !first.efforts().contains(&self.effort.as_str()) {
+                self.effort = "high".into();
+            }
+        }
+    }
+
     fn picker_rail(&mut self, ui: &mut Ui, settings: &crate::state::Settings, view: &mut View) {
         let searching = !view.query.trim().is_empty();
         let star = row_of(ui, RAIL, "Favorites", view.favorites && !view.auto && !searching, 0.0, |ui| {
@@ -191,8 +212,8 @@ impl App {
             });
             self.hot.insert("picker-auto", auto.rect);
             if auto.on_hover_text("Auto").clicked() {
-                (view.favorites, view.auto, view.focus) = (false, true, true);
-                view.query.clear();
+                self.pick_auto(settings);
+                ui.close();
             }
         }
         for provider in Provider::ALL.into_iter().filter(|&provider| settings.prefs(provider).enabled) {
@@ -295,6 +316,10 @@ impl App {
                     });
                 } else if row.clicked() {
                     self.pick_model(model);
+                    (view.auto, view.tab) = (false, Some(*provider));
+                }
+                if index == 0 {
+                    self.hot.insert("picker-model", row.rect);
                 }
             }
         });
@@ -318,22 +343,18 @@ impl App {
         });
         self.hot.insert("picker-auto-row", row.rect);
         if row.clicked() {
-            if let Some(&first) = settings.auto_providers().first() {
-                (self.provider, self.model) = (first, AUTO.into());
-                if !first.efforts().contains(&self.effort.as_str()) {
-                    self.effort = "high".into();
-                }
-            }
+            self.pick_auto(settings);
             ui.close();
         }
     }
 
-    fn picker_efforts(&mut self, ui: &mut Ui, settings: &crate::state::Settings) {
-        ui.add(text("Reasoning", p().muted));
-        let own = &settings.prefs(self.provider).effort;
-        let default = if own.is_empty() && self.provider == settings.provider() { &settings.effort } else { own };
-        for &effort in self.provider.efforts() {
-            let selected = self.effort == effort;
+    fn picker_efforts(&mut self, ui: &mut Ui, models: &[Model], settings: &crate::state::Settings, provider: Provider) {
+        let heading = ui.add(text("Reasoning", p().muted));
+        self.hot.insert("picker-efforts", heading.rect);
+        let own = &settings.prefs(provider).effort;
+        let default = if own.is_empty() && provider == settings.provider() { &settings.effort } else { own };
+        for &effort in provider.efforts() {
+            let selected = self.model != AUTO && self.effort == effort;
             let row = row_of(ui, 30.0, &effort_label(effort), selected, 0.0, |ui| {
                 ui.add(text(&effort_label(effort), p().text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -344,7 +365,16 @@ impl App {
                     }
                 });
             });
+            if effort == "high" {
+                self.hot.insert("picker-effort-high", row.rect);
+            }
             if row.clicked() {
+                if self.model == AUTO {
+                    let preferred = &settings.prefs(provider).model;
+                    let mut own = models.iter().filter(|model| model.0 == provider);
+                    let Some(model) = own.clone().find(|model| model.1 == *preferred).or_else(|| own.next()) else { return };
+                    self.pick_model(model);
+                }
                 self.effort = effort.to_string();
                 ui.close();
             }
@@ -382,4 +412,120 @@ mod tests {
         assert_eq!(ids(View { query: "claude".into(), ..Default::default() }), ["a", "b"]);
         assert!(ids(View::default()).is_empty());
     }
+
+    struct Picker {
+        app: App,
+        ctx: egui::Context,
+        time: f64,
+        _dir: std::sync::Arc<crate::core::tests::TestDir>,
+    }
+
+    impl Picker {
+        fn new() -> Self {
+            let dir = crate::core::tests::TestDir::new();
+            let store = crate::store::Store::open(dir.0.clone());
+            let lock = store.lock().unwrap();
+            let core = Core::new(store, || {});
+            core.update(|st| {
+                for prefs in [&mut st.settings.claude, &mut st.settings.codex, &mut st.settings.agy] {
+                    prefs.path = "/bin/echo".into();
+                }
+            });
+            let folder = dir.0.join("project");
+            std::fs::create_dir_all(&folder).unwrap();
+            let project = core.open_project(&folder.to_string_lossy());
+            let mut app = App::new(core, lock, Default::default());
+            app.signed_in = [true; 3];
+            (app.project, app.composing) = (Some(project), true);
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            Picker { app, ctx, time: 0.0, _dir: dir }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.05;
+            let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1300.0, 900.0)));
+            let input = egui::RawInput { screen_rect: screen, time: Some(self.time), predicted_dt: 0.05, events, focused: true, ..Default::default() };
+            self.app.hot.remove("picker-efforts");
+            let app = &mut self.app;
+            let mut out = self.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()));
+            out.textures_delta.clear();
+        }
+
+        fn settle(&mut self) {
+            for _ in 0..8 {
+                self.frame(vec![]);
+            }
+        }
+
+        fn click(&mut self, name: &str) {
+            let pos = self.app.hot.get(name).unwrap_or_else(|| panic!("{name} is not on screen")).center();
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+            self.settle();
+        }
+
+        fn reasoning_shown(&self) -> bool {
+            self.app.hot.contains_key("picker-efforts")
+        }
+    }
+
+    #[test]
+    fn one_click_on_the_auto_icon_selects_auto() {
+        let mut picker = Picker::new();
+        picker.settle();
+        picker.click("model-chip");
+        assert_ne!(picker.app.model, AUTO);
+        picker.click("picker-auto");
+        assert_eq!(picker.app.model, AUTO);
+        assert!(!egui::Popup::is_any_open(&picker.ctx), "the picker closes");
+    }
+
+    #[test]
+    fn reasoning_levels_come_back_after_leaving_auto() {
+        let mut picker = Picker::new();
+        picker.settle();
+        picker.app.model = AUTO.into();
+        picker.settle();
+        picker.click("model-chip");
+        picker.click("picker-claude");
+        assert!(picker.reasoning_shown(), "browsing Claude while on Auto");
+        picker.click("picker-effort-high");
+        assert!(picker.app.model.starts_with("claude"), "{}", picker.app.model);
+        assert_eq!((picker.app.provider, picker.app.effort.as_str()), (Provider::Claude, "high"));
+    }
+
+    #[test]
+    fn reasoning_levels_follow_a_model_found_by_searching_from_auto() {
+        let mut picker = Picker::new();
+        picker.app.model = AUTO.into();
+        picker.settle();
+        picker.click("model-chip");
+        picker.frame(vec![egui::Event::Text("sonnet".into())]);
+        picker.settle();
+        picker.click("picker-model");
+        assert!(picker.app.model.contains("sonnet"), "{}", picker.app.model);
+        assert!(picker.reasoning_shown());
+    }
+
+    #[test]
+    fn auto_on_a_thread_is_saved_with_one_click_and_left_by_picking_a_model() {
+        let mut picker = Picker::new();
+        let project = picker.app.project.clone().unwrap();
+        let id = picker.app.core.new_thread(&project, Provider::Claude, "claude-opus-5-6", None);
+        (picker.app.thread, picker.app.composing) = (Some(id.clone()), false);
+        picker.settle();
+        picker.click("model-chip");
+        picker.click("picker-auto");
+        assert!(picker.app.core.lock().thread(&id).unwrap().auto);
+        picker.click("model-chip");
+        picker.click("picker-claude");
+        assert!(picker.reasoning_shown());
+        picker.click("picker-model");
+        assert!(!picker.app.core.lock().thread(&id).unwrap().auto);
+        assert!(picker.reasoning_shown());
+    }
+
 }

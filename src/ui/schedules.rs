@@ -6,13 +6,11 @@ use crate::state::{Cadence, Schedule, WEEK, WEEKDAYS};
 use egui::{Button, Label};
 
 const CARD_GAP: f32 = 12.0;
-const FIELD_GAP: f32 = 18.0;
 const CURRENT_BRANCH: &str = "Current branch";
 const NO_REPO: &str = "A new worktree needs a Git repository with at least one commit.";
 const WIDE: f32 = 680.0;
 const FORM_WIDTH: f32 = 580.0;
-const THREE_ACROSS: f32 = 620.0;
-const SIDE_BY_SIDE: f32 = 440.0;
+const TEMPLATE_MIN_WIDTH: f32 = 172.0;
 const MOST_HOURS: u32 = 720;
 const DAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -260,110 +258,95 @@ fn action(ui: &mut Ui, glyph: &str, label: &str) -> egui::Response {
         .min_size(egui::vec2(0.0, 30.0)))
 }
 
-fn field(ui: &mut Ui, label: &str) {
-    ui.label(RichText::new(label).font(medium(13.0)).color(p().text));
-    ui.add_space(6.0);
-}
-
-fn hint(ui: &mut Ui, text: &str) {
-    ui.add_space(6.0);
-    ui.add(Label::new(RichText::new(text).size(12.0).color(p().faint)).wrap());
-}
-
-fn pair(ui: &mut Ui, mut side: impl FnMut(&mut Ui, usize)) {
-    if ui.available_width() < SIDE_BY_SIDE {
-        side(ui, 0);
-        ui.add_space(FIELD_GAP);
-        side(ui, 1);
-    } else {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        ui.columns(2, |sides| {
-            for (at, ui) in sides.iter_mut().enumerate() {
-                side(ui, at);
-            }
-        });
-    }
-}
-
-fn select(ui: &mut Ui, id: &str, chosen: &str, rows: impl FnOnce(&mut Ui)) -> egui::Response {
-    ui.scope(|ui| {
-        ui.spacing_mut().interact_size.y = 34.0;
-        let width = ui.available_width();
-        egui::ComboBox::from_id_salt(id).selected_text(chosen).width(width).truncate().show_ui(ui, |ui| {
-            ui.set_max_width(width);
-            menu_rows(ui);
-            rows(ui);
-        }).response
-    }).inner
-}
-
 fn option(ui: &mut Ui, on: bool, label: &str) -> bool {
     ui.add(Button::selectable(on, label).truncate()).clicked()
 }
 
-fn segments(ui: &mut Ui, role: egui::WidgetType, cells: &[(&str, &str, bool)]) -> Option<usize> {
-    let (track, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::hover());
-    ui.painter().rect_filled(track, 10, p().tint);
-    let inner = track.shrink(3.0);
-    let width = inner.width() / cells.len().max(1) as f32;
-    let mut clicked = None;
-    for (at, (label, name, on)) in cells.iter().enumerate() {
-        let rect = egui::Rect::from_min_size(inner.min + egui::vec2(width * at as f32, 0.0), egui::vec2(width, inner.height()));
-        let hit = ui.interact(rect, ui.id().with((cells[0].1, at)), Sense::click());
-        hit.widget_info(|| egui::WidgetInfo::selected(role, hit.enabled(), *on, *name));
-        let on_t = motion_linear(ui.ctx(), hit.id.with("on"), *on, BASE);
-        let hov_t = motion_linear(ui.ctx(), hit.id.with("hov"), hit.hovered(), FAST);
-        let cell = rect.shrink2(egui::vec2(1.5, 0.0));
-        if !*on && hov_t > 0.0 {
-            ui.painter().rect_filled(cell, 7, p().pill().gamma_multiply(hov_t));
+fn section(ui: &mut Ui, label: &str) -> egui::Response {
+    ui.add_space(22.0);
+    let response = ui.label(RichText::new(label).font(medium(11.5)).color(p().faint));
+    ui.add_space(6.0);
+    response
+}
+
+fn form_row(ui: &mut Ui, first: bool, name: &str, note: &str, control: impl FnOnce(&mut Ui)) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), Sense::hover());
+    if !first {
+        ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p().line));
+    }
+    let label = ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), p().muted);
+    if !note.is_empty() {
+        ui.interact(label, ui.id().with(("form-note", name)), Sense::hover()).on_hover_text(note);
+    }
+    let room = rect.with_min_x(rect.left() + 110.0);
+    control(&mut ui.new_child(egui::UiBuilder::new().max_rect(room).layout(Layout::right_to_left(Align::Center))));
+}
+
+fn dropdown(ui: &mut Ui, name: &str, chosen: &str, rows: impl FnOnce(&mut Ui)) {
+    let button = Button::new((RichText::new(chosen).color(p().text), ico(icon::CARET_DOWN).size(12.0).color(p().faint)))
+        .truncate()
+        .frame_when_inactive(false)
+        .corner_radius(8);
+    let response = ui.add(button);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, format!("{name}: {chosen}")));
+    egui::Popup::menu(&response).show(|ui| {
+        ui.set_max_width(320.0);
+        menu_rows(ui);
+        egui::ScrollArea::vertical().max_height(240.0).show(ui, rows);
+    });
+}
+
+fn day_chips(ui: &mut Ui, days: &mut u8) {
+    let (track, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), Sense::hover());
+    let gap = 6.0;
+    let width = (track.width() - gap * 6.0) / 7.0;
+    for at in 0..7 {
+        let day = (at + 1) % 7;
+        let on = *days & (1 << day) != 0;
+        let rect = egui::Rect::from_min_size(track.min + egui::vec2((width + gap) * at as f32, 0.0), egui::vec2(width, track.height()));
+        let hit = ui.interact(rect, ui.id().with(("day", day)), Sense::click());
+        hit.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, hit.enabled(), on, DAY_NAMES[day]));
+        if on {
+            ui.painter().rect_filled(rect, 8, p().tint);
+            ui.painter().rect_filled(rect, 8, p().selected());
+        } else {
+            ui.painter().rect_stroke(rect, 8, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
         }
-        if on_t > 0.0 {
-            ui.painter().rect_filled(cell, 7, p().link.gamma_multiply(on_t));
-        }
-        let color = p().muted.lerp_to_gamma(p().text, hov_t).lerp_to_gamma(p().page, on_t);
-        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, *label, medium(13.0), color);
         if hit.has_focus() {
-            ui.painter().rect_stroke(rect, 7, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
         }
-        if hit.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(*name).clicked() {
-            clicked = Some(at);
+        let color = if on || hit.hovered() { p().text } else { p().faint };
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, &DAY_NAMES[day][..2], medium(12.5), color);
+        if hit.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(DAY_NAMES[day]).clicked() {
+            *days ^= 1 << day;
         }
     }
-    clicked
 }
 
-fn outline(margin: impl Into<Margin>) -> Frame {
-    Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).corner_radius(12).inner_margin(margin)
-}
-
-fn card_row(ui: &mut Ui, id: &str, mut content: impl FnMut(&mut Ui, usize)) {
-    let across = if ui.available_width() < THREE_ACROSS { 1 } else { 3 };
-    let width = (ui.available_width() - CARD_GAP * (across - 1) as f32) / across as f32;
-    let key = ui.make_persistent_id((id, across));
+fn template_row(ui: &mut Ui, mut content: impl FnMut(&mut Ui, usize)) {
+    let gaps = CARD_GAP * (TEMPLATES.len() - 1) as f32;
+    let width = ((ui.available_width() - gaps) / TEMPLATES.len() as f32).max(TEMPLATE_MIN_WIDTH);
+    let key = ui.make_persistent_id("template-height");
     let known: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
     let mut tallest = 0.0f32;
-    let mut cell = |ui: &mut Ui, at: usize| {
-        outline(Margin::same(14)).show(ui, |ui| {
-            ui.set_width(width - 30.0);
-            ui.spacing_mut().item_spacing.y = 6.0;
-            if across > 1 {
-                ui.set_min_height(known);
-            }
-            tallest = tallest.max(ui.scope(|ui| content(ui, at)).response.rect.height());
-        });
-    };
-    if across == 1 {
-        for at in 0..3 {
-            cell(ui, at);
-        }
-        return;
-    }
-    ui.horizontal_top(|ui| {
+    let mut row = |ui: &mut Ui| ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = CARD_GAP;
-        for at in 0..3 {
-            ui.vertical(|ui| cell(ui, at));
+        for at in 0..TEMPLATES.len() {
+            ui.vertical(|ui| {
+                Frame::new().stroke(Stroke::new(1.0, p().line)).corner_radius(12).inner_margin(Margin::same(14)).show(ui, |ui| {
+                    ui.set_width(width - 30.0);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.set_min_height(known);
+                    tallest = tallest.max(ui.scope(|ui| content(ui, at)).response.rect.height());
+                });
+            });
         }
     });
+    if width * TEMPLATES.len() as f32 + gaps > ui.available_width() + 0.5 {
+        egui::ScrollArea::horizontal().id_salt("schedule-templates").show(ui, row);
+    } else {
+        row(ui);
+    }
     if (tallest - known).abs() > 0.5 {
         ui.data_mut(|d| d.insert_temp(key, tallest));
         ui.ctx().request_discard("schedule card height");
@@ -501,22 +484,22 @@ impl App {
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(RichText::new("Your tasks").font(medium(14.0)).color(p().text));
+            settings_label(ui, "Your tasks");
             info(ui, "Tasks start at their scheduled time while Leo Code is open. Missed runs start once on next launch.");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let new = ui.add_enabled_ui(any_project, |ui| action(ui, icon::PLUS, "New task")).inner;
-                self.hot.insert("new-schedule", new.rect);
-                if new.on_disabled_hover_text("Open a project first").clicked() {
-                    self.new_schedule(None);
-                }
-            });
+            if !cards.is_empty() || !any_project {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let new = ui.add_enabled(any_project, primary_button("New task"));
+                    self.hot.insert("new-schedule", new.rect);
+                    if new.on_disabled_hover_text("Open a project first").clicked() {
+                        self.new_schedule(None);
+                    }
+                });
+            }
         });
         if cards.is_empty() {
             self.schedules_empty(ui, any_project);
         } else {
-            outline(Margin::ZERO).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 0.0;
+            settings_rows(ui, |ui| {
                 for (at, found) in cards.iter().enumerate() {
                     if at > 0 {
                         ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p().line));
@@ -526,8 +509,8 @@ impl App {
             });
         }
         ui.add_space(20.0);
-        ui.label(RichText::new("Start from an example").font(medium(14.0)).color(p().text));
-        ui.add_enabled_ui(any_project, |ui| card_row(ui, "templates", |ui, at| self.template_card(ui, at)));
+        settings_label(ui, "Start from an example");
+        ui.add_enabled_ui(any_project, |ui| template_row(ui, |ui, at| self.template_card(ui, at)));
         ui.add_space(24.0);
     }
 
@@ -557,18 +540,24 @@ impl App {
     }
 
     fn schedules_empty(&mut self, ui: &mut Ui, any_project: bool) {
-        let action_btn = if any_project {
-            Some((icon::PLUS, "New task"))
-        } else {
-            Some((icon::FOLDER_SIMPLE, "Open a project first"))
-        };
-        if empty_state(ui, icon::CLOCK, "No scheduled tasks", "Run a prompt on a schedule while Leo Code is open.", action_btn) {
+        ui.add_space(42.0);
+        ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(ico(icon::CLOCK).size(26.0).color(p().muted));
+            ui.label(RichText::new("No scheduled tasks").font(medium(16.0)).color(p().text));
+            quiet(ui, "Run a prompt on a schedule while Leo Code is open.", p().faint);
+            ui.add_space(6.0);
             if any_project {
-                self.new_schedule(None);
-            } else {
+                let new = ui.add(primary_button("New task"));
+                self.hot.insert("new-schedule", new.rect);
+                if new.clicked() {
+                    self.new_schedule(None);
+                }
+            } else if ui.add(primary_button("Open a project first")).clicked() {
                 self.open_project();
             }
-        }
+        });
+        ui.add_space(42.0);
     }
 
     fn template_card(&mut self, ui: &mut Ui, at: usize) {
@@ -576,9 +565,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(ico(found.glyph).color(p().muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                Frame::new().fill(p().tint).corner_radius(6).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
-                    ui.label(RichText::new(cadence_label(found.cadence)).font(medium(12.0)).color(p().text));
-                });
+                ui.label(RichText::new(cadence_label(found.cadence)).font(medium(12.0)).color(p().muted));
             });
         });
         ui.label(RichText::new(found.name).font(medium(14.0)).color(p().text));
@@ -817,11 +804,9 @@ impl App {
             let footer: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(66.0);
             let room = screen.y - 48.0 - (ui.cursor().top() - top) - footer;
             egui::ScrollArea::vertical().id_salt("schedule-fields").auto_shrink([false, true]).max_height(room.max(80.0)).show(ui, |ui| {
-                Frame::new().inner_margin(Margin { left: 24, right: 24, top: 4, bottom: 20 }).show(ui, |ui| {
+                Frame::new().inner_margin(Margin { left: 24, right: 24, top: 4, bottom: 16 }).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     save |= self.schedule_fields(ui, &mut form, &lists, now);
-                    ui.add_space(FIELD_GAP);
-                    policy_row(ui, autonomous);
                 });
             });
             let shown = Frame::new().inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
@@ -836,6 +821,13 @@ impl App {
                     self.hot.insert("save-schedule", button.rect);
                     save |= button.clicked();
                     cancel |= ui.add(Button::new("Cancel").min_size(egui::vec2(72.0, 34.0))).clicked();
+                    if autonomous {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.label(ico(icon::SHIELD_CHECK).size(14.0).color(p().faint));
+                            ui.add(Label::new(RichText::new("Runs without asking").size(12.0).color(p().faint)).truncate())
+                                .on_hover_text("Your approval setting is Run freely, so a run will not stop to ask.");
+                        });
+                    }
                 });
             }).response.rect;
             ui.painter().hline(shown.x_range(), shown.top(), Stroke::new(1.0, p().line));
@@ -876,174 +868,147 @@ impl App {
             submit |= edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             edit
         };
-        field(ui, "Name");
-        let name = line(ui, &mut form.name, "e.g. Morning PR check", f32::INFINITY);
+        let name = line(ui, &mut form.name, "Name, e.g. Morning PR check", f32::INFINITY);
         self.hot.insert("schedule-name", name.rect);
+        ui.add_space(10.0);
+        let prompt = ui.add(text_field(egui::TextEdit::multiline(&mut form.prompt)).hint_text("What should the agent do each time this runs?").desired_rows(4).desired_width(f32::INFINITY));
+        self.hot.insert("schedule-prompt", prompt.rect);
 
-        ui.add_space(FIELD_GAP);
-        field(ui, "Destination");
-        let chosen = if form.same_thread { "An existing thread" } else { "New thread each run" };
-        select(ui, "schedule-destination", chosen, |ui| {
-            for (same, label) in [(false, "New thread each run"), (true, "An existing thread")] {
-                if option(ui, form.same_thread == same, label) {
-                    form.same_thread = same;
+        section(ui, "Runs in");
+        form_row(ui, true, "Project", "", |ui| {
+            let chosen = lists.projects.iter().find(|(id, _)| *id == form.project).map_or("Choose a project", |(_, name)| name.as_str());
+            dropdown(ui, "Project", chosen, |ui| {
+                for (id, name) in &lists.projects {
+                    if option(ui, *id == form.project, name) && *id != form.project {
+                        (form.project, form.target, form.base) = (id.clone(), None, None);
+                    }
                 }
-            }
+            });
         });
-        hint(ui, if form.same_thread {
-            "Each run is sent to that thread. If it is busy, the run waits in its queue. If it is deleted, a new thread takes its place."
-        } else {
-            "Each run starts a new thread with the workspace and model below."
-        });
-
-        ui.add_space(FIELD_GAP);
-        pair(ui, |ui, side| {
-            if side == 0 {
-                field(ui, "Project");
-                let chosen = lists.projects.iter().find(|(id, _)| *id == form.project).map_or("Choose a project", |(_, name)| name.as_str());
-                select(ui, "schedule-project", chosen, |ui| {
-                    for (id, name) in &lists.projects {
-                        if option(ui, *id == form.project, name) && *id != form.project {
-                            (form.project, form.target, form.base) = (id.clone(), None, None);
-                        }
-                    }
-                });
-            } else if form.same_thread {
-                field(ui, "Thread");
-                let empty = if lists.threads.is_empty() { "No threads in this project yet" } else { "Choose a thread" };
-                let chosen = lists.threads.iter().find(|(id, ..)| Some(id) == form.target.as_ref()).map_or(empty, |(_, title, _)| title.as_str());
-                select(ui, "schedule-thread", chosen, |ui| {
-                    for (id, title, shown) in &lists.threads {
-                        if option(ui, Some(id) == form.target.as_ref(), title) {
-                            (form.target, form.choice) = (Some(id.clone()), shown.clone());
-                        }
-                    }
-                });
-            } else {
-                field(ui, "Workspace");
+        if !form.same_thread {
+            form_row(ui, false, "Workspace", "", |ui| {
                 let chosen = if form.worktree { "Create a new worktree" } else { "Project folder" };
-                select(ui, "schedule-workspace", chosen, |ui| {
+                dropdown(ui, "Workspace", chosen, |ui| {
                     for (worktree, label) in [(false, "Project folder"), (true, "Create a new worktree")] {
                         if option(ui, form.worktree == worktree, label) {
                             form.worktree = worktree;
                         }
                     }
                 });
-            }
-        });
-
-        if form.worktree && !form.same_thread {
-            ui.add_space(FIELD_GAP);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(RichText::new("Base branch").font(medium(13.0)).color(p().text));
-                if lists.branches.is_none() {
-                    skeleton_bar(ui, ui.id().with("schedule-branches-loading"), 96.0, 9.0);
-                }
             });
-            ui.add_space(6.0);
-            let chosen = form.base.clone().unwrap_or_else(|| CURRENT_BRANCH.into());
-            select(ui, "schedule-base", &chosen, |ui| {
-                if option(ui, form.base.is_none(), CURRENT_BRANCH) {
-                    form.base = None;
+            if form.worktree {
+                form_row(ui, false, "Base branch", "", |ui| {
+                    if lists.branches.is_none() {
+                        skeleton_bar(ui, ui.id().with("schedule-branches-loading"), 96.0, 9.0);
+                        return;
+                    }
+                    let chosen = form.base.clone().unwrap_or_else(|| CURRENT_BRANCH.into());
+                    dropdown(ui, "Base branch", &chosen, |ui| {
+                        if option(ui, form.base.is_none(), CURRENT_BRANCH) {
+                            form.base = None;
+                        }
+                        for branch in lists.branches.iter().flatten().flatten() {
+                            if option(ui, form.base.as_ref() == Some(branch), branch) {
+                                form.base = Some(branch.clone());
+                            }
+                        }
+                    });
+                });
+            }
+        }
+        let note = if form.same_thread {
+            "Each run is sent to that thread. If it is busy, the run waits in its queue. If it is deleted, a new thread takes its place."
+        } else {
+            "Each run starts a new thread with the workspace and model here."
+        };
+        form_row(ui, false, "Thread", note, |ui| {
+            let chosen = if form.same_thread {
+                lists.threads.iter().find(|(id, ..)| Some(id) == form.target.as_ref()).map_or("Choose a thread", |(_, title, _)| title.as_str())
+            } else {
+                "New thread each run"
+            };
+            dropdown(ui, "Thread", chosen, |ui| {
+                if option(ui, !form.same_thread, "New thread each run") {
+                    (form.same_thread, form.target) = (false, None);
                 }
-                for branch in lists.branches.iter().flatten().flatten() {
-                    if option(ui, form.base.as_ref() == Some(branch), branch) {
-                        form.base = Some(branch.clone());
+                for (id, title, shown) in &lists.threads {
+                    if option(ui, form.same_thread && Some(id) == form.target.as_ref(), title) {
+                        (form.same_thread, form.target, form.choice) = (true, Some(id.clone()), shown.clone());
                     }
                 }
             });
-            if lists.branches == Some(None) {
-                ui.add_space(6.0);
-                ui.add(Label::new(RichText::new(NO_REPO).size(12.0).color(p().warn)).wrap());
-            }
-        }
-
-        ui.add_space(FIELD_GAP);
-        field(ui, "Prompt");
-        let prompt = ui.add(text_field(egui::TextEdit::multiline(&mut form.prompt)).hint_text("What should the agent do each time this runs?").desired_rows(5).desired_width(f32::INFINITY));
-        self.hot.insert("schedule-prompt", prompt.rect);
-
-        ui.add_space(FIELD_GAP);
-        field(ui, "Model");
-        ui.horizontal(|ui| self.pick_for(ui, &mut form.choice, false));
-        if form.same_thread {
-            hint(ui, "If that thread has moved to another provider, it keeps its own model.");
-        }
-
-        ui.add_space(FIELD_GAP);
-        field(ui, "Schedule");
-        let kinds = [(When::Time, "At a time"), (When::Once, "Once"), (When::Interval, "Every interval")];
-        let when_resp = ui.scope(|ui| choice(ui, &mut form.when, &kinds)).response;
-        self.hot.insert("schedule-when", when_resp.rect);
-        ui.add_space(12.0);
-        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.set_min_height(34.0);
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let word = |ui: &mut Ui, text: &str| ui.label(RichText::new(text).color(p().muted));
-            match form.when {
-                When::Time => {
-                    word(ui, "Run at");
-                    line(ui, &mut form.time, "9:00", 84.0);
-                    word(ui, "on");
-                }
-                When::Once => {
-                    word(ui, "Run on");
-                    line(ui, &mut form.date, "2027-01-31", 110.0);
-                    word(ui, "at");
-                    line(ui, &mut form.time, "9:00", 84.0);
-                }
-                When::Interval => {
-                    word(ui, "Run every");
-                    line(ui, &mut form.hours, "6", 56.0);
-                    word(ui, "hours");
-                }
-            }
         });
-        if form.when == When::Time {
-            ui.add_space(12.0);
-            let days: [usize; 7] = std::array::from_fn(|i| (i + 1) % 7);
-            if let Some(at) = segments(ui, egui::WidgetType::Checkbox, &days.map(|day| (&DAY_NAMES[day][..2], DAY_NAMES[day], form.days & (1 << day) != 0))) {
-                form.days ^= 1 << days[at];
-            }
+        let note = if form.same_thread { "If that thread has moved to another provider, it keeps its own model." } else { "" };
+        form_row(ui, false, "Model", note, |ui| self.pick_for(ui, &mut form.choice, false));
+        if form.worktree && !form.same_thread && lists.branches == Some(None) {
+            ui.add(Label::new(RichText::new(NO_REPO).size(12.0).color(p().warn)).wrap());
         }
 
-        ui.add_space(FIELD_GAP);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Only run if").font(medium(13.0)).color(p().text));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new("optional").size(12.0).color(p().faint)));
-        });
-        ui.add_space(6.0);
-        let check = line(ui, &mut form.only_if, "test -n \"$(git status --porcelain)\"", f32::INFINITY);
-        self.hot.insert("schedule-only-if", check.rect);
-        hint(ui, "A shell command, run as you in the project folder for up to a minute. The task starts only if it exits with 0.");
-
-        ui.add_space(FIELD_GAP);
+        ui.add_space(22.0);
         let preview = match form.cadence(now) {
-            Ok(cadence) => next_runs(cadence, now).into_iter().map(stamp).collect::<Vec<_>>().join(",  "),
+            Ok(cadence) => format!("Next runs: {}", next_runs(cadence, now).into_iter().map(stamp).collect::<Vec<_>>().join(",  ")),
             Err(why) => why.to_string(),
         };
-        field(ui, "Next runs");
-        ui.add(Label::new(RichText::new(preview).size(12.5).color(p().muted)).wrap());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("Schedule").font(medium(11.5)).color(p().faint));
+            info(ui, &preview);
+        });
+        ui.add_space(8.0);
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_height(34.0);
+            let kinds = [(When::Time, "At a time"), (When::Once, "Once"), (When::Interval, "Every interval")];
+            let when = ui.scope(|ui| choice(ui, &mut form.when, &kinds)).response;
+            self.hot.insert("schedule-when", when.rect);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                match form.when {
+                    When::Time => {
+                        line(ui, &mut form.time, "9:00", 56.0);
+                    }
+                    When::Once => {
+                        line(ui, &mut form.time, "9:00", 56.0);
+                        line(ui, &mut form.date, "2027-01-31", 92.0);
+                    }
+                    When::Interval => {
+                        ui.label(RichText::new("hours").color(p().muted));
+                        line(ui, &mut form.hours, "6", 40.0);
+                    }
+                }
+            });
+        });
+        if form.when == When::Time {
+            ui.add_space(10.0);
+            day_chips(ui, &mut form.days);
+        }
+
+        ui.add_space(22.0);
+        let fold = ui.id().with(("schedule-condition", form.opened));
+        let mut open = ui.data(|d| d.get_temp(fold)).unwrap_or(!form.only_if.is_empty());
+        let (head, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::click());
+        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, "Only run if"));
+        if response.clicked() {
+            open = !open;
+            ui.data_mut(|d| d.insert_temp(fold, open));
+        }
+        let caret = egui::Rect::from_center_size(head.left_center() + egui::vec2(6.0, 0.0), egui::Vec2::splat(13.0));
+        disclosure_caret(ui, caret, disclosure_openness(ui.ctx(), fold, open), p().muted, 13.0);
+        ui.painter().text(head.left_center() + egui::vec2(20.0, 0.0), egui::Align2::LEFT_CENTER, "Only run if", egui::FontId::proportional(13.0), p().muted);
+        ui.painter().text(head.right_center(), egui::Align2::RIGHT_CENTER, "optional", egui::FontId::proportional(12.0), p().faint);
+        if response.has_focus() {
+            ui.painter().rect_stroke(head, 6, Stroke::new(2.0, p().text), egui::StrokeKind::Outside);
+        }
+        response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        self.hot.insert("schedule-only-if", head);
+        if open {
+            ui.add_space(8.0);
+            let check = line(ui, &mut form.only_if, "test -n \"$(git status --porcelain)\"", f32::INFINITY);
+            self.hot.insert("schedule-only-if", check.rect);
+            ui.add_space(6.0);
+            ui.add(Label::new(RichText::new("A shell command, run as you in the project folder for up to a minute. The task starts only if it exits with 0.").size(12.0).color(p().faint)).wrap());
+        }
         submit
     }
-}
-
-fn policy_row(ui: &mut Ui, autonomous: bool) {
-    let policy = if autonomous {
-        "Follows your normal approval settings, which are set to Run freely: a run will not stop to ask."
-    } else {
-        "Follows your normal approval settings and never approves anything by itself."
-    };
-    Frame::new().fill(p().tint).corner_radius(10).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            ui.label(ico(icon::SHIELD_CHECK).color(p().muted));
-            let text = format!("{policy} If Leo Code is closed at the scheduled time, it runs once on next launch.");
-            ui.add(Label::new(RichText::new(text).size(12.0).color(p().muted)).wrap());
-        });
-    });
 }
 
 fn confirm(ctx: &egui::Context, id: &str, title: &str, body: &str, verb: &str, ink: Color32) -> Option<bool> {
@@ -1066,6 +1031,57 @@ fn confirm(ctx: &egui::Context, id: &str, title: &str, body: &str, verb: &str, i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn example_cards_stay_in_one_row_at_narrow_and_wide_widths() {
+        for width in [380.0, 760.0] {
+            let ctx = egui::Context::default();
+            let mut positions = [egui::Pos2::ZERO; TEMPLATES.len()];
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 400.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                template_row(ui, |ui, at| {
+                    positions[at] = ui.label(TEMPLATES[at].name).rect.min;
+                });
+            });
+            assert!(positions.windows(2).all(|pair| pair[0].x < pair[1].x && (pair[0].y - pair[1].y).abs() < 1.0), "{positions:?}");
+        }
+    }
+
+    #[test]
+    fn the_task_form_fits_and_folds_the_condition_away() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.core.open_project(&dir.0.to_string_lossy());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 800.0));
+        app.new_schedule(None);
+        let shown = |app: &mut App| {
+            let mut out = Default::default();
+            for step in 0..8 {
+                out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(step as f64 * 0.1), ..Default::default() }, |ui| app.schedule_form(ui.ctx()));
+                out.textures_delta.clear();
+            }
+            out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if s.clip_rect.contains(t.visual_bounding_rect().center()) => Some(t.galley.text().to_string()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let texts = shown(&mut app);
+        for text in ["Project", "Workspace", "Thread", "Model", "Schedule", "Mo", "Su", "Only run if", "Create task"] {
+            assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
+        }
+        assert!(!texts.iter().any(|t| t.starts_with("A shell command")), "{texts:?}");
+        app.schedules_page_state.form.as_mut().unwrap().same_thread = true;
+        let texts = shown(&mut app);
+        assert!(!texts.iter().any(|t| t == "Workspace"), "{texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("Choose a thread")), "{texts:?}");
+    }
 
     #[test]
     fn times_are_read_on_either_clock() {

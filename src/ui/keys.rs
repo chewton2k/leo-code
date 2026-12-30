@@ -33,6 +33,75 @@ pub enum Bound {
 const SHIFT_CMD: M = M::COMMAND.plus(M::SHIFT);
 const ALT_CMD: M = M::COMMAND.plus(M::ALT);
 
+pub fn caps(keys: &str) -> Vec<&str> {
+    if keys.contains('+') {
+        return keys.split('+').collect();
+    }
+    let rest = keys.trim_start_matches(['⌘', '⇧', '⌃', '⌥']);
+    let (modifiers, key) = keys.split_at(keys.len() - rest.len());
+    let mut out: Vec<&str> = modifiers.char_indices().map(|(at, c)| &modifiers[at..at + c.len_utf8()]).collect();
+    if !key.is_empty() {
+        out.push(key);
+    }
+    out
+}
+
+pub fn overlay_groups() -> [(&'static str, Vec<&'static (Bound, &'static str)>); 3] {
+    let find_action = |action: Action| {
+        SHORTCUTS
+            .iter()
+            .find(|(bound, _)| matches!(bound, Bound::Set(a, ..) if *a == action))
+            .expect("every action is listed in SHORTCUTS")
+    };
+    let find_fixed = |keys: &str| {
+        SHORTCUTS
+            .iter()
+            .find(|(bound, _)| matches!(bound, Bound::Fixed(k) if *k == keys))
+            .expect("fixed shortcut is listed in SHORTCUTS")
+    };
+    [
+        (
+            "Threads",
+            vec![
+                find_action(Action::NewThread),
+                find_action(Action::Threads),
+                find_fixed("Ctrl+Tab"),
+                find_fixed("Ctrl+Shift+Tab"),
+                find_action(Action::Waiting),
+                find_action(Action::Agents),
+                find_action(Action::Filter),
+            ],
+        ),
+        (
+            "Window",
+            vec![
+                find_action(Action::OpenProject),
+                find_action(Action::Palette),
+                find_action(Action::Changes),
+                find_action(Action::Terminal),
+                find_action(Action::Sidebar),
+                find_action(Action::Settings),
+                find_action(Action::Shortcuts),
+                find_fixed("⌘Q"),
+            ],
+        ),
+        (
+            "In a thread",
+            vec![
+                find_fixed("⌘↵"),
+                find_action(Action::SendQueued),
+                find_action(Action::Files),
+                find_action(Action::Symbols),
+                find_action(Action::Find),
+                find_action(Action::PrevPrompt),
+                find_action(Action::NextPrompt),
+                find_action(Action::Details),
+                find_fixed("esc"),
+            ],
+        ),
+    ]
+}
+
 pub fn shown(keys: &'static str, what: &'static str, send_on_enter: bool) -> (&'static str, &'static str) {
     if send_on_enter && keys == "⌘↵" { ("↵", "Send; ⇧↵ new line; ⌘↵ swaps queue and send now") } else { (keys, what) }
 }
@@ -249,5 +318,32 @@ mod tests {
             assert!(!keys.consume(ui.ctx(), Action::Filter));
             assert!(keys.consume(ui.ctx(), Action::Find));
         });
+    }
+
+    #[test]
+    fn overlay_groups_cover_every_shortcut_once() {
+        let groups = overlay_groups();
+        assert_eq!(groups.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["Threads", "Window", "In a thread"]);
+        let total: usize = groups.iter().map(|(_, list)| list.len()).sum();
+        assert_eq!(total, SHORTCUTS.len());
+        for (bound, what) in SHORTCUTS {
+            let count = groups
+                .iter()
+                .flat_map(|(_, list)| list.iter())
+                .filter(|(b, w)| {
+                    *w == *what
+                        && match (b, bound) {
+                            (Bound::Fixed(a), Bound::Fixed(b)) => a == b,
+                            (Bound::Set(a, ..), Bound::Set(b, ..)) => a == b,
+                            _ => false,
+                        }
+                })
+                .count();
+            assert_eq!(count, 1, "{what}");
+        }
+        assert_eq!(caps("⇧⌘O"), ["⇧", "⌘", "O"]);
+        assert_eq!(caps("⌃`"), ["⌃", "`"]);
+        assert_eq!(caps("Ctrl+Shift+Tab"), ["Ctrl", "Shift", "Tab"]);
+        assert_eq!(caps("esc"), ["esc"]);
     }
 }

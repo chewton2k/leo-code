@@ -28,6 +28,24 @@ fn starter(pull: bool) -> &'static str {
     if pull { "Pick this up and get it ready to merge." } else { "Find the cause and fix it." }
 }
 
+fn tag_color(entry: &Entry) -> Color32 {
+    if !entry.pull {
+        return p().muted;
+    }
+    let tag = entry.tag.as_str();
+    if tag.ends_with("failed") || tag == "Conflicts" || tag.eq_ignore_ascii_case("checks failing") {
+        p().bad
+    } else if tag == "Changes requested" || tag == "Checks running" || tag.eq_ignore_ascii_case("review requested") {
+        p().warn
+    } else if tag == "Ready to merge" {
+        p().good
+    } else if tag == "Draft" {
+        p().faint
+    } else {
+        p().muted
+    }
+}
+
 impl App {
     /// The pick a new thread in this project starts from.
     pub(super) fn picked(&self) -> Option<&Picked> {
@@ -202,7 +220,7 @@ impl App {
                                 ui.label(RichText::new(format!("#{}", entry.number)).font(mono(12.0)).color(p().muted));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if !entry.tag.is_empty() && ui.available_width() > 200.0 {
-                                        ui.add(egui::Label::new(RichText::new(&entry.tag).size(12.0).color(p().muted)).truncate());
+                                        ui.add(egui::Label::new(RichText::new(&entry.tag).size(12.0).color(tag_color(entry))).truncate());
                                     }
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                         ui.add(egui::Label::new(RichText::new(&entry.title).color(p().text)).truncate());

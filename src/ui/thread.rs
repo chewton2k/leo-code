@@ -529,21 +529,33 @@ impl App {
                 ui.add_space(16.0);
                 ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(width);
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    for group in [&steps[..3], &steps[3..]] {
-                        card(p().raised).stroke(Stroke::new(1.0, p().line)).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            for (at, step) in group.iter().enumerate() {
-                                if at > 0 {
-                                    ui.separator();
-                                }
-                                if let Some(effect) = self.first_run_row(ui, step) {
-                                    clicked = Some(effect);
-                                }
-                            }
-                        });
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    checks::hairline(ui);
+                    for step in &steps[..3] {
+                        if let Some(effect) = self.first_run_row(ui, step) {
+                            clicked = Some(effect);
+                        }
+                        checks::hairline(ui);
                     }
                 });
+                ui.add_space(26.0);
+                let open = &steps[3];
+                if let StepAction::Button { primary, accessible, effect, .. } = &open.action {
+                    let (fill, ink) = if *primary { (p().accent, p().on_accent) } else { (p().tint, p().text) };
+                    let content = (ico(icon::FOLDER).color(ink), RichText::new(*accessible).font(medium(13.0)).color(ink));
+                    let button = egui::Button::new(content).fill(fill).corner_radius(8).min_size(egui::vec2(0.0, 38.0));
+                    let resp = ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *accessible));
+                    if resp.has_focus() {
+                        ui.painter().rect_stroke(resp.rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                    }
+                    self.hot.insert(open.hot_key, resp.rect);
+                    if resp.clicked() {
+                        clicked = Some(*effect);
+                    }
+                }
+                ui.add_space(8.0);
+                ui.label(RichText::new(open.detail).size(12.0).color(p().faint));
                 ui.add_space(24.0);
             });
         });
@@ -570,48 +582,53 @@ impl App {
 
     fn first_run_row(&mut self, ui: &mut Ui, step: &FirstRunStep) -> Option<FirstRunEffect> {
         let mut clicked = None;
-        let rect = ui.horizontal(|ui| {
+        let size = egui::vec2(ui.available_width(), 54.0);
+        let rect = ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+            ui.set_min_size(size);
             ui.spacing_mut().item_spacing.x = 10.0;
-            ui.allocate_ui_with_layout(egui::vec2(24.0, 24.0), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| match step.provider {
-                Some(provider) => {
-                    ui.add(provider_logo(provider, 16.0));
+            let hot = match &step.action {
+                StepAction::Ready => {
+                    ui.label(ico(icon::CHECK).color(p().muted));
+                    None
                 }
-                None => {
-                    ui.label(ico(icon::FOLDER).color(p().muted));
+                StepAction::Checking => {
+                    ui.label(RichText::new("Checking…").size(12.0).color(p().faint));
+                    None
                 }
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let hot = match &step.action {
-                    StepAction::Ready => {
-                        chip(ui, "ready", p().good, p().good.gamma_multiply(0.14));
-                        None
+                StepAction::Button { label, accessible, primary, effect } => {
+                    let button = if *primary { primary_button(label) } else { secondary_button(label) };
+                    let resp = ui.add(button);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *accessible));
+                    if resp.has_focus() {
+                        ui.painter().rect_stroke(resp.rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
                     }
-                    StepAction::Checking => {
-                        ui.label(RichText::new("Checking…").size(12.0).color(p().faint));
-                        None
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        clicked = Some(*effect);
                     }
-                    StepAction::Button { label, accessible, primary, effect } => {
-                        let button = if *primary { primary_button(label) } else { secondary_button(label) };
-                        let resp = ui.add(button);
-                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *accessible));
-                        if resp.has_focus() {
-                            ui.painter().rect_stroke(resp.rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
-                        }
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if resp.clicked() {
-                            clicked = Some(*effect);
-                        }
-                        Some(resp.rect)
+                    Some(resp.rect)
+                }
+            };
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.allocate_ui_with_layout(egui::vec2(24.0, 24.0), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                    if let Some(provider) = step.provider {
+                        ui.add(provider_logo(provider, 16.0));
                     }
-                };
-                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                });
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::top_down(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.add(egui::Label::new(RichText::new(step.title).font(medium(13.0)).color(p().text)).truncate());
-                    ui.add(egui::Label::new(RichText::new(step.detail).size(12.0).color(p().muted)).wrap());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if step.ready {
+                            let (mark, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), Sense::hover());
+                            ui.painter().circle_filled(mark.center(), 3.0, p().good);
+                        }
+                        ui.add(egui::Label::new(RichText::new(step.detail).size(12.0).color(p().faint)).truncate());
+                    });
                 });
-                hot
-            })
-            .inner
+            });
+            hot
         })
         .inner;
         if let Some(rect) = rect {
@@ -659,11 +676,19 @@ impl App {
             ui.add_space(12.0);
             if let Some(c) = &captain {
                 ui.label(RichText::new(format!("What should {} do?", c.name)).font(medium(22.0)).color(p().text));
+                let role = [&c.role, &c.job].into_iter().filter(|s| !s.trim().is_empty()).map(String::as_str).collect::<Vec<_>>().join(" · ");
+                if !role.is_empty() {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(role.lines().collect::<Vec<_>>().join(" ")).size(13.0).color(p().muted)).truncate())
+                        .on_hover_text(role);
+                }
                 if !project_name.is_empty() {
                     ui.add_space(4.0);
                     ui.add(egui::Label::new(RichText::new(&project_name).color(p().muted)).truncate())
                         .on_hover_text(&shown);
                 }
+                ui.add_space(24.0);
+                self.captain_starters(ui);
                 return;
             }
             if is_new_thread && !project_name.is_empty() {
@@ -690,57 +715,80 @@ impl App {
             if !is_new_thread {
                 return;
             }
-            let width = ui.available_width().min(600.0);
+            let width = ui.available_width().min(480.0);
             ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = 0.0;
                 if !attention.is_empty() {
                     ui.add_space(22.0);
                     ui.label(RichText::new("Pick up where you left off").font(medium(11.5)).color(p().faint));
                     ui.add_space(8.0);
-                    let columns = if width >= 460.0 { 2 } else { 1 };
-                    let gap = 8.0;
-                    let card_w = ((width - gap * (columns - 1) as f32) / columns as f32).max(160.0);
-                    for row in attention.chunks(columns) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for item in row {
-                                if attention_card(ui, card_w, item).clicked() {
-                                    action = Some(StartAction::Thread(item.project.clone(), item.id.clone()));
-                                }
-                            }
-                        });
-                        ui.add_space(gap);
+                    for item in &attention {
+                        let (glyph, color) = if item.waiting { (icon::WARNING, p().warn) } else { (icon::X_CIRCLE, p().bad) };
+                        let label = format!("{}: {}", item.title, item.subtitle);
+                        if start_row(ui, glyph, color, &item.title, &item.subtitle, &label).clicked() {
+                            action = Some(StartAction::Thread(item.project.clone(), item.id.clone()));
+                        }
                     }
                 }
-                ui.add_space(if attention.is_empty() { 22.0 } else { 10.0 });
-                ui.label(RichText::new("Or start from").font(medium(11.5)).color(p().faint));
+                ui.add_space(22.0);
+                ui.label(RichText::new("Start from").font(medium(11.5)).color(p().faint));
                 ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-                    if let Some(id) = &project_id && !full_path.is_empty() {
-                        let resp = icon_pill_button(ui, icon::GITHUB_LOGO, "An issue or PR", "Start from a GitHub issue or pull request");
-                        self.hot.insert("start-issues", resp.rect);
-                        if resp.clicked() {
-                            action = Some(StartAction::Issues(id.clone(), full_path.clone()));
-                        }
-                    }
-                    if let Some(count) = uncommitted {
-                        let label = format!("Review {count} uncommitted file{}", if count == 1 { "" } else { "s" });
-                        let resp = icon_pill_button(ui, icon::GIT_DIFF, &label, &label);
-                        self.hot.insert("start-review", resp.rect);
-                        if resp.clicked() {
-                            action = Some(StartAction::Changes);
-                        }
-                    }
-                    let resp = icon_pill_button(ui, icon::CLOCK, "A scheduled task", "Open scheduled tasks");
-                    self.hot.insert("start-schedules", resp.rect);
+                if let Some(id) = &project_id && !full_path.is_empty() {
+                    let resp = start_row(ui, icon::GITHUB_LOGO, p().muted, "An issue or pull request", "", "Start from a GitHub issue or pull request");
+                    self.hot.insert("start-issues", resp.rect);
                     if resp.clicked() {
-                        action = Some(StartAction::Schedules);
+                        action = Some(StartAction::Issues(id.clone(), full_path.clone()));
                     }
-                });
+                }
+                if let Some(count) = uncommitted {
+                    let label = format!("Review {count} uncommitted file{}", if count == 1 { "" } else { "s" });
+                    let resp = start_row(ui, icon::GIT_DIFF, p().muted, &label, "", &label);
+                    self.hot.insert("start-review", resp.rect);
+                    if resp.clicked() {
+                        action = Some(StartAction::Changes);
+                    }
+                }
+                let resp = start_row(ui, icon::CLOCK, p().muted, "A scheduled task", "", "Open scheduled tasks");
+                self.hot.insert("start-schedules", resp.rect);
+                if resp.clicked() {
+                    action = Some(StartAction::Schedules);
+                }
             });
         });
         action
+    }
+
+    fn captain_starters(&mut self, ui: &mut Ui) {
+        let width = ui.available_width().min(600.0);
+        let columns = if width >= 400.0 { 3 } else { 1 };
+        let gap = 12.0;
+        let tile_width = (width - gap * (columns - 1) as f32) / columns as f32;
+        ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = gap;
+            for tiles in CAPTAIN_STARTERS.chunks(columns) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for &(glyph, title, subtitle, prompt) in tiles {
+                        let (rect, response) = ui.allocate_exact_size(egui::vec2(tile_width, 110.0), Sense::click());
+                        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+                        ui.painter().rect_filled(rect, 12, row_fill(ui, &response, false));
+                        let stroke = if response.has_focus() { Stroke::new(2.0, p().text) } else { Stroke::new(1.0, p().line) };
+                        ui.painter().rect_stroke(rect, 12, stroke, egui::StrokeKind::Inside);
+                        let mut tile = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(12.0)).layout(Layout::top_down(Align::Min)));
+                        tile.style_mut().interaction.selectable_labels = false;
+                        tile.label(ico(glyph).size(17.0).color(p().muted));
+                        tile.add_space(4.0);
+                        tile.add(egui::Label::new(RichText::new(title).font(medium(14.0)).color(p().text)).wrap());
+                        tile.add(egui::Label::new(RichText::new(subtitle).size(12.0).color(p().faint)).wrap());
+                        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            self.recall(prompt);
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                });
+            }
+        });
     }
 
     /// Drawn at the window's top right by whichever bar is there, so they never move when toggled.
@@ -1153,7 +1201,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(tag(&count.to_string()));
                 if needs_you {
-                    ui.label(RichText::new("Needs you").size(12.0).color(p().agent));
+                    ui.label(RichText::new("Needs you").size(12.0).color(p().warn));
                 }
             });
         })
@@ -1219,7 +1267,7 @@ impl App {
                         let resp = row(ui, &agent.title, agent.id == t.id, 0.0, |ui| {
                             agent_mark(ui, &face(agent), agent.provider, Some(status_color(agent)));
                             if agent.status == Status::WaitingApproval {
-                                ui.label(RichText::new("Needs you").size(12.0).color(p().agent));
+                                ui.label(RichText::new("Needs you").size(12.0).color(p().warn));
                             }
                             ui.add(egui::Label::new(RichText::new(&agent.title).color(p().text)).truncate());
                         });
@@ -1405,11 +1453,12 @@ impl App {
         let mut msg_rects: Vec<egui::Rect> = Vec::new();
         // Hidden thinking is dropped first so it neither leaves a gap nor splits a run of tool calls.
         let docked = (!self.in_side_chat).then(|| composer::pending_approval(t).map(|i| i.id.as_str())).flatten();
+        let failure = (!self.in_side_chat).then(|| composer::shown_failure(ui, t).map(|i| i.id.as_str())).flatten();
         let shown: Vec<&Item> = t.items.iter().filter(|i| {
             (self.details || i.kind != Kind::Thinking) && docked != Some(i.id.as_str())
         }).collect();
         let anchor = flash.as_ref().filter(|(_, at)| now - at < FIND_FLASH).and_then(|(id, _)| shown.iter().position(|i| &i.id == id));
-        for run in shown.chunk_by(|left, right| matches!((&left.kind, &right.kind), (Kind::Tool, Kind::Tool) | (Kind::Check { .. }, Kind::Review { .. }))) {
+        for run in shown.chunk_by(|left, right| matches!((&left.kind, &right.kind), (Kind::Tool, Kind::Tool) | (Kind::Check { .. }, Kind::Review { .. })) || (flat(left) && flat(right))) {
             let item = run[0];
             let first = index;
             index += run.len();
@@ -1617,7 +1666,7 @@ impl App {
                         } else if all_done {
                             (icon::CHECK, p().good)
                         } else {
-                            (icon::CLOCK, p().agent)
+                            (icon::CLOCK, p().running)
                         };
                         let summary = activity_summary(t.provider, run);
                         let head = ui.horizontal(|ui| {
@@ -1711,7 +1760,11 @@ impl App {
                         });
                     }
                 }
-                Kind::Notice if !self.in_side_chat && t.items.last().is_some_and(|last| last.id == item.id) && super::composer::shown_failure(ui, t).is_some() => {}
+                Kind::Notice if model_switch_notice(&item.text) => {
+                    let ink = arrive(ui, item, p().faint, old);
+                    switch_divider(ui, &item.text, ink);
+                }
+                Kind::Notice if failure == Some(item.id.as_str()) => {}
                 Kind::Notice => {
                     let ink = arrive(ui, item, p().muted, old);
                     ui.horizontal_top(|ui| {
@@ -1721,20 +1774,35 @@ impl App {
                         ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
                     });
                 }
-                Kind::Child { thread } => {
-                    let sent = t.auto.then(|| self.core.lock().thread(thread).map(|c| (c.provider, c.model.clone(), c.status == Status::Running))).flatten();
-                    if let Some((provider, model, running)) = sent {
-                        self.dispatch_line(ui, provider, &model, "", running);
-                    }
-                    if let Some(project) = item.detail.strip_prefix(JOB_CARD) {
-                        let is_latest = t.items.iter().rev().find(|i| matches!(&i.kind, Kind::Child { thread: w } if w == thread) && i.detail.starts_with(JOB_CARD)).is_some_and(|last| last.id == item.id);
-                        self.captain_job_card(ui, t, item, thread, project, is_latest);
-                    } else {
-                        self.child_card(ui, item, thread);
+                Kind::Child { .. } | Kind::Check { .. } if flat(item) => {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    checks::hairline(ui);
+                    let mut rest = run;
+                    while let Some(&next) = rest.first() {
+                        let taken = match &next.kind {
+                            Kind::Child { thread } => {
+                                self.sent_line(ui, t, thread);
+                                self.child_card(ui, next, thread);
+                                1
+                            }
+                            _ => {
+                                let taken = 1 + usize::from(rest.get(1).is_some_and(|i| matches!(i.kind, Kind::Review { .. })));
+                                self.check_card(ui, t, &rest[..taken]);
+                                taken
+                            }
+                        };
+                        rest = &rest[taken..];
+                        checks::hairline(ui);
                     }
                 }
+                Kind::Child { thread } => {
+                    self.sent_line(ui, t, thread);
+                    let project = item.detail.strip_prefix(JOB_CARD).unwrap_or_default();
+                    let is_latest = t.items.iter().rev().find(|i| matches!(&i.kind, Kind::Child { thread: w } if w == thread) && i.detail.starts_with(JOB_CARD)).is_some_and(|last| last.id == item.id);
+                    self.captain_job_card(ui, t, item, thread, project, is_latest);
+                }
                 Kind::Review { by, state } => self.review_card(ui, t, item, *by, *state),
-                Kind::Check { .. } => self.check_card(ui, t, run),
+                Kind::Check { .. } => {}
                 Kind::Opinion { by, state } => self.opinion_card(ui, t, item, *by, *state),
             }
             let used = ui.min_rect();
@@ -2099,6 +2167,13 @@ impl App {
         }
     }
 
+    fn sent_line(&self, ui: &mut Ui, t: &Thread, child: &str) {
+        let sent = t.auto.then(|| self.core.lock().thread(child).map(|c| (c.provider, c.model.clone(), c.status == Status::Running))).flatten();
+        if let Some((provider, model, running)) = sent {
+            self.dispatch_line(ui, provider, &model, "", running);
+        }
+    }
+
     fn tool_row(&mut self, ui: &mut Ui, provider: Provider, item: &Item, old: bool, table_verb: Option<f32>) {
         let key = format!("tool:{}", item.id);
         let failed = item.failed(provider);
@@ -2108,7 +2183,7 @@ impl App {
         let color = if failed {
             p().bad
         } else if !item.done {
-            p().agent
+            p().running
         } else {
             p().muted
         };
@@ -2244,13 +2319,16 @@ impl App {
     }
 
     fn overload_notice(&mut self, ui: &mut Ui, t: &Thread, item: &Item, old: bool) {
-        let ink = arrive(ui, item, p().muted, old);
-        let swapped = item.detail == crate::core::BACKUP_NOTE;
-        ui.horizontal_top(|ui| {
-            let (glyph, color) = if swapped { (icon::ARROWS_CLOCKWISE, p().muted) } else { (icon::CLOCK, p().warn) };
-            ui.label(ico(glyph).color(color));
-            ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
-        });
+        if item.detail == crate::core::BACKUP_NOTE {
+            let ink = arrive(ui, item, p().faint, old);
+            switch_divider(ui, &item.text, ink);
+        } else {
+            let ink = arrive(ui, item, p().muted, old);
+            ui.horizontal_top(|ui| {
+                ui.label(ico(icon::CLOCK).color(p().warn));
+                ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
+            });
+        }
         let last = t.items.iter().rev().find(|i| i.detail == item.detail).is_some_and(|i| i.id == item.id);
         if last && t.overload.waiting == Some(OverloadWait::Both) {
             ui.horizontal(|ui| {
@@ -2295,11 +2373,11 @@ impl App {
                         match state {
                             Reviewed::Running if running => {
                                 let a = breathe(ui.ctx());
-                                let galley = ui.painter().layout_no_wrap("running".to_owned(), medium(11.5), p().agent);
+                                let galley = ui.painter().layout_no_wrap("running".to_owned(), medium(11.5), p().running);
                                 let (rect, response) = ui.allocate_exact_size(galley.size() + egui::vec2(26.0, 6.0), Sense::hover());
-                                ui.painter().rect_filled(rect, 6, p().agent.gamma_multiply(0.14));
-                                ui.painter().circle_filled(egui::pos2(rect.left() + 10.0, rect.center().y), 3.2, p().agent.gamma_multiply(a));
-                                ui.painter().galley(egui::pos2(rect.left() + 19.0, rect.center().y - galley.size().y / 2.0), galley, p().agent);
+                                ui.painter().rect_filled(rect, 6, p().running.gamma_multiply(0.14));
+                                ui.painter().circle_filled(egui::pos2(rect.left() + 10.0, rect.center().y), 3.2, p().running.gamma_multiply(a));
+                                ui.painter().galley(egui::pos2(rect.left() + 19.0, rect.center().y - galley.size().y / 2.0), galley, p().running);
                                 response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "running"));
                             }
                             Reviewed::Running => chip(ui, "stopped", p().muted, p().tint),
@@ -2440,7 +2518,11 @@ impl App {
         };
         let row = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            blot(ui, 12.0, p().agent);
+            if waiting {
+                dot(ui, p().warn);
+            } else {
+                blot(ui, 12.0, p().running);
+            }
             let secs = start.elapsed().as_secs();
             let mut parts = vec![step.clone(), if secs < 60 { format!("{secs}s") } else { format!("{}m {:02}s", secs / 60, secs % 60) }];
             // What else the turn is waiting on, so a long quiet step never reads as a hang.
@@ -2535,8 +2617,7 @@ impl App {
             return false;
         }
         let waiting = answer.is_none();
-        let frame = card(if waiting { p().raised } else { p().tint });
-        let frame = if waiting { frame.stroke(Stroke::new(1.0, p().agent)).shadow(lift()) } else { frame };
+        let frame = if waiting { card(p().raised).stroke(Stroke::new(1.0, p().warn.gamma_multiply(0.45))) } else { card(p().tint) };
         let max_height = (ui.available_height() * 0.28).clamp(52.0, 166.0);
         let mut whole = true;
         frame.show(ui, |ui| {
@@ -2544,8 +2625,12 @@ impl App {
             ui.spacing_mut().item_spacing.y = 8.0;
             let (reason, command) = split_reason(&item.detail);
             ui.horizontal_wrapped(|ui| {
-                ui.label(ico(if waiting { icon::WARNING } else { icon::SHIELD_CHECK }).color(if waiting { p().agent } else { p().muted }));
-                let title = if waiting && !item.text.ends_with('?') { format!("{}?", item.text) } else { item.text.clone() };
+                ui.label(ico(if waiting { icon::WARNING } else { icon::SHIELD_CHECK }).color(if waiting { p().warn } else { p().muted }));
+                let title = match (waiting, item.text.as_str()) {
+                    (true, "Run a command") => format!("{} wants to run a command", t.provider.short_label()),
+                    (true, text) if !text.ends_with('?') => format!("{text}?"),
+                    _ => item.text.clone(),
+                };
                 ui.add(egui::Label::new(RichText::new(title).font(medium(14.0)).color(p().text)).wrap());
             });
             let body = |ui: &mut Ui| {
@@ -2596,7 +2681,7 @@ impl App {
                             if allow.clicked() {
                                 self.core.answer(&t.id, &item.id, true);
                             }
-                            if ui.button(if keys { "Deny   esc" } else { "Deny" }).clicked() {
+                            if ui.add(secondary_button(if keys { "Deny   esc" } else { "Deny" })).clicked() {
                                 self.core.answer(&t.id, &item.id, false);
                             }
                         });
@@ -2626,7 +2711,6 @@ impl App {
             (format!("overlaps {name}: {}", paths[0]), hover.join("\n"))
         });
         let edited = c.as_ref().map_or(0, |c| c.3);
-        let mut overlap_rect = None;
         // A worker asking for approval is answered right here, without leaving the lead.
         let pending = if c.as_ref().is_some_and(|c| c.1 == Status::WaitingApproval) {
             self.load_transcript(ui.ctx(), child);
@@ -2637,82 +2721,90 @@ impl App {
             None
         };
         let mut buttons = None;
-        let resp = card(p().raised).shadow(lift()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
-            ui.spacing_mut().interact_size.y = 20.0;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                // Status on the right first, so a long task line truncates instead of overlapping it.
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some((_, status, _, _, _, _, _, stopped, _)) = &c {
-                        let word = match status {
-                            Status::Running => "running",
-                            Status::WaitingApproval => "needs you",
-                            Status::Stopping => "stopping",
-                            Status::Idle if *stopped => "stopped",
-                            Status::Idle => "done",
-                            Status::Failed => "failed",
-                            Status::Cancelled => "cancelled",
-                        };
-                        ui.label(tag(word));
+        let mut hover = vec![latest];
+        if let Some(c) = &c {
+            hover.extend(c.4.clone());
+            if edited > 0 {
+                hover.push(format!("edited {edited} file{}", if edited == 1 { "" } else { "s" }));
+            }
+        }
+        if let Some((_, shared)) = &overlap {
+            hover.push(shared.clone());
+        }
+        hover.retain(|line| !line.is_empty());
+        let resp = ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            checks::flat_row(
+                ui,
+                |ui| {
+                    let (caret, _) = ui.allocate_exact_size(egui::vec2(14.0, 18.0), Sense::hover());
+                    ui.painter().text(caret.center(), egui::Align2::CENTER_CENTER, icon::CARET_RIGHT, crate::theme::icon_font(13.0), p().faint);
+                    let Some((_, status, mark, _, _, _, progress, stopped, _)) = &c else { return };
+                    let (word, color) = match status {
+                        Status::Running => ("running", p().running),
+                        Status::WaitingApproval => ("needs you", p().warn),
+                        Status::Stopping => ("stopping", p().running),
+                        Status::Idle if *stopped => ("stopped", p().faint),
+                        Status::Idle => ("done", p().good),
+                        Status::Failed => ("failed", p().bad),
+                        Status::Cancelled => ("cancelled", p().faint),
+                    };
+                    ui.label(RichText::new(word).size(12.0).color(color));
+                    if matches!(status, Status::Running | Status::Stopping) {
+                        blot(ui, 12.0, color);
                     }
-                    if let Some((done, total)) = c.as_ref().and_then(|c| c.6) {
+                    if let Some((done, total)) = progress {
                         ui.label(tag(&format!("{done}/{total}")));
                     }
-                    let name = c.as_ref().map_or_else(String::new, |c| c.2.1.clone());
-                    ui.add_space(8.0);
-                    ui.label(tag(&if item.detail.is_empty() { name } else { format!("{name} · {}", item.detail) }));
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        match &c {
-                            Some(c) => agent_mark(ui, &c.2, c.8, Some(c.0)),
-                            None => ui.label(ico(icon::GIT_FORK).color(p().muted)),
-                        };
-                        ui.add(egui::Label::new(RichText::new(&item.text).color(p().text)).truncate());
+                    let name = &mark.1;
+                    ui.label(tag(&if item.detail.is_empty() { name.clone() } else { format!("{name} · {}", item.detail) }));
+                },
+                |ui| {
+                    match &c {
+                        Some(c) => agent_mark(ui, &c.2, c.8, None),
+                        None => ui.label(ico(icon::GIT_FORK).color(p().muted)),
+                    };
+                    ui.add(egui::Label::new(RichText::new(&item.text).color(p().text)).truncate().selectable(false));
+                },
+            );
+            if let Some((text, _)) = &overlap {
+                ui.horizontal(|ui| {
+                    ui.add_space(38.0);
+                    ui.add(egui::Label::new(tag(text).color(p().bad)).truncate());
+                });
+                ui.add_space(8.0);
+            }
+            if let Some((_, text, detail)) = &pending {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.horizontal(|ui| {
+                    ui.add_space(38.0);
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(RichText::new(text).color(p().text)).truncate());
+                        let (reason, detail) = split_reason(detail);
+                        if let Some(reason) = reason {
+                            ui.add(egui::Label::new(RichText::new(reason).size(12.5).color(p().muted)).wrap());
+                        }
+                        // The person approves what will run, so the full command or paths show here too.
+                        if !detail.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(detail).font(code_mono(13.0)).color(p().text)).wrap());
+                        }
+                        ui.horizontal(|ui| {
+                            let allow = ui.add(primary_button("Allow"));
+                            let deny = ui.button("Deny");
+                            buttons = Some((allow, deny));
+                        });
                     });
                 });
-            });
-            if let Some((_, text, detail)) = &pending {
-                ui.add(egui::Label::new(RichText::new(text).color(p().text)).truncate());
-                let (reason, detail) = split_reason(detail);
-                if let Some(reason) = reason {
-                    ui.add(egui::Label::new(RichText::new(reason).size(12.5).color(p().muted)).wrap());
-                }
-                // The person approves what will run, so the full command or paths show here too.
-                if !detail.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(detail).font(code_mono(13.0)).color(p().text)).wrap());
-                }
-                ui.horizontal(|ui| {
-                    let allow = ui.add(primary_button("Allow"));
-                    let deny = ui.button("Deny");
-                    buttons = Some((allow, deny));
-                });
-            } else if !latest.is_empty() {
-                ui.add(egui::Label::new(tag(&latest)).truncate());
-            }
-            if let Some(note) = c.as_ref().and_then(|c| c.4.as_ref()) {
-                ui.label(tag(note));
-            }
-            if edited > 0 {
-                ui.horizontal(|ui| {
-                    ui.label(tag(&format!("edited {edited} file{}", if edited == 1 { "" } else { "s" })));
-                    if let Some((text, _)) = &overlap {
-                        overlap_rect = Some(ui.add(egui::Label::new(tag(text).color(p().bad)).truncate()).rect);
-                    }
-                });
+                ui.add_space(10.0);
             }
         });
         if let Some((allow, _)) = &buttons {
             self.hot.entry("allow").or_insert(allow.rect);
         }
-        // The card is the top click target, so route clicks on its buttons by position.
-        let card = resp.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        // The card is the top hover target, so the tag's tooltip is shown by position.
-        if let (Some(rect), Some((_, hover))) = (overlap_rect, &overlap)
-            && card.hovered()
-            && ui.input(|i| i.pointer.hover_pos()).is_some_and(|at| rect.contains(at))
-        {
-            card.show_tooltip_text(hover.clone());
+        // The row is the top click target, so route clicks on its buttons by position.
+        let mut card = resp.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !hover.is_empty() {
+            card = card.on_hover_text(hover.join("\n"));
         }
         if let (Some((allow, deny)), Some((id, ..))) = (buttons, &pending) {
             let at = card.clicked().then(|| card.interact_pointer_pos()).flatten();
@@ -2778,7 +2870,8 @@ impl App {
         let running = status == Status::Running;
         let stopping = status == Status::Stopping;
         let dot_color = match status {
-            Status::Running | Status::WaitingApproval | Status::Stopping => p().agent,
+            Status::Running | Status::Stopping => p().running,
+            Status::WaitingApproval => p().warn,
             Status::Failed => p().bad,
             Status::Idle if !stopped => p().good,
             _ => p().faint,
@@ -2796,7 +2889,7 @@ impl App {
         let verdict = (!busy && !report.trim().is_empty()).then(|| job_verdict(&report));
         let report_key = format!("job-report:{}", item.id);
         let report_open = self.expanded.contains(&report_key);
-        let border = if waiting { p().agent } else { p().line };
+        let border = if waiting { p().warn } else { p().line };
         card(p().raised).stroke(Stroke::new(if waiting { 1.5 } else { 1.0 }, border)).corner_radius(12).inner_margin(Margin::same(14)).shadow(lift()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -2811,7 +2904,7 @@ impl App {
                 });
             });
             if waiting {
-                ui.label(RichText::new("Needs you").size(12.5).color(p().agent));
+                ui.label(RichText::new("Needs you").size(12.5).color(p().warn));
             }
             if busy {
                 let mut meta = vec![model];
@@ -2832,7 +2925,7 @@ impl App {
                             ui.spacing_mut().item_spacing.y = 6.0;
                             for helper in &helpers {
                                 let (hc, pulse) = match helper.status {
-                                    "running" => (p().agent, true),
+                                    "running" => (p().running, true),
                                     "done" => (p().good, false),
                                     "failed" => (p().bad, false),
                                     _ => (p().faint, false),
@@ -2946,6 +3039,14 @@ pub(crate) struct JobHelper {
     pub(crate) name: String,
     pub(crate) model: String,
     pub(crate) status: &'static str,
+}
+
+fn flat(item: &Item) -> bool {
+    match item.kind {
+        Kind::Check { .. } => true,
+        Kind::Child { .. } => !item.detail.starts_with(JOB_CARD),
+        _ => false,
+    }
 }
 
 fn clean_verdict_line(line: &str) -> String {
@@ -3488,27 +3589,57 @@ fn tool_path(text: &str) -> Option<String> {
     (matches!(tool, "Read" | "NotebookRead" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit") && path.contains('/')).then(|| path.to_string())
 }
 
-fn attention_card(ui: &mut Ui, width: f32, item: &AttentionThread) -> egui::Response {
-    let id = ui.make_persistent_id(("attention-card", &item.id));
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 54.0), Sense::click());
-    let accessible = format!("{}: {}", item.title, item.subtitle);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &accessible));
-    let bg = if resp.is_pointer_button_down_on() || resp.hovered() { p().tint } else { p().raised };
-    let stroke = if resp.has_focus() { Stroke::new(2.0, p().text) } else { Stroke::new(1.0, p().line) };
-    ui.painter().rect_filled(rect, 12, bg);
-    ui.painter().rect_stroke(rect, 12, stroke, egui::StrokeKind::Inside);
-    let inner = rect.shrink2(egui::vec2(12.0, 8.0));
-    let (glyph, color) = if item.waiting { (icon::WARNING, p().agent) } else { (icon::X_CIRCLE, p().bad) };
-    let mut row_ui = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(inner).layout(Layout::left_to_right(Align::Center)));
-    row_ui.spacing_mut().item_spacing.x = 10.0;
-    row_ui.label(ico(glyph).color(color));
-    row_ui.with_layout(Layout::top_down(Align::Min), |ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
-        ui.add(egui::Label::new(RichText::new(&item.title).color(p().text)).truncate().selectable(false));
-        ui.add(egui::Label::new(RichText::new(&item.subtitle).size(12.0).color(p().faint)).truncate().selectable(false));
-    });
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+pub(super) fn model_switch_notice(text: &str) -> bool {
+    matches!(text.strip_prefix("Continuing with "), Some("Claude" | "Codex" | "Antigravity"))
+        || text.strip_prefix("Next turn uses ").is_some_and(|settings| settings.contains(" · "))
+        || text.split_once(" hit its usage limit, so this task moved to ").is_some_and(|(from, to)| {
+            Provider::ALL.iter().any(|p| p.short_label() == from)
+                && Provider::ALL.iter().any(|p| p.short_label() == to)
+        })
 }
+
+fn switch_divider(ui: &mut Ui, text: &str, ink: Color32) {
+    let available = ui.available_rect_before_wrap();
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = (available.width() - 44.0).max(1.0);
+    job.halign = Align::Center;
+    job.append(icon::SHUFFLE, 0.0, egui::TextFormat::simple(icon_font(13.0), ink));
+    job.append(text, 6.0, egui::TextFormat::simple(medium(12.0), ink));
+    let galley = ui.painter().layout_job(job);
+    let response = ui.vertical_centered(|ui| ui.add(egui::Label::new(galley))).inner;
+    let line_y = response.rect.center().y;
+    for range in [available.left()..=(response.rect.left() - 8.0), (response.rect.right() + 8.0)..=available.right()] {
+        if !range.is_empty() {
+            ui.painter().hline(range, line_y, Stroke::new(1.0, p().line));
+        }
+    }
+}
+
+fn start_row(ui: &mut Ui, glyph: &str, color: Color32, title: &str, subtitle: &str, hint: &str) -> egui::Response {
+    let response = row_of(ui, 44.0, hint, false, 0.0, |ui| {
+        ui.label(ico(glyph).color(color));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(ico(icon::ARROW_RIGHT).size(14.0).color(p().faint));
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let mut text = egui::text::LayoutJob::default();
+                let font = if subtitle.is_empty() { egui::TextStyle::Body.resolve(ui.style()) } else { medium(14.0) };
+                text.append(title, 0.0, egui::TextFormat::simple(font, p().text));
+                if !subtitle.is_empty() {
+                    text.append(subtitle, 7.0, egui::TextFormat::simple(medium(12.0), p().faint));
+                }
+                ui.add(egui::Label::new(text).truncate().selectable(false));
+            });
+        });
+    });
+    ui.painter().hline(response.rect.x_range(), response.rect.top(), Stroke::new(1.0, p().line));
+    response.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+const CAPTAIN_STARTERS: [(&str, &str, &str, &str); 3] = [
+    (icon::LIST_CHECKS, "Catch me up", "What changed across projects", "Catch me up on what changed across my projects."),
+    (icon::WARNING, "What needs me", "Approvals and failed runs", "Show me which approvals and failed runs need my attention."),
+    (icon::USERS_THREE, "Split up a task", "Plan it and send workers", "Help me plan this task and split it among workers:"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FirstRunEffect {
@@ -3543,7 +3674,7 @@ fn first_run_steps(info: Option<&[ProviderInfo; 3]>) -> [FirstRunStep; 4] {
     let agent = |at: usize, provider: Provider, title, hot_key, sign_in, settings| {
         let (detail, ready, action) = match info.map(|all| &all[at]) {
             None => ("Checking CLI…", false, StepAction::Checking),
-            Some(i) if i.installed && i.signed_in => ("Signed in", true, StepAction::Ready),
+            Some(i) if i.installed && i.signed_in => ("Ready", true, StepAction::Ready),
             Some(i) if i.installed => (
                 "Not signed in",
                 false,
@@ -3685,7 +3816,7 @@ pub(super) fn activity_summary(provider: Provider, run: &[&Item]) -> String {
 
 fn tool_result(provider: Provider, item: &Item) -> Option<(String, Option<Color32>, bool)> {
     if !item.done {
-        return Some(("running".into(), Some(p().agent), true));
+        return Some(("running".into(), Some(p().running), true));
     }
     if item.failed(provider) {
         return Some(("failed".into(), Some(p().bad), true));
@@ -3938,6 +4069,78 @@ pub(super) fn hard_breaks(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_switches_are_distinguished_from_other_notices() {
+        for notice in [
+            "Continuing with Claude",
+            "Continuing with Codex",
+            "Continuing with Antigravity",
+            "Next turn uses sonnet · default effort",
+            "Claude hit its usage limit, so this task moved to AGY",
+        ] {
+            assert!(model_switch_notice(notice), "{notice}");
+        }
+        for notice in ["Continuing with more context", "Codex hit its usage limit", "Stopped"] {
+            assert!(!model_switch_notice(notice), "{notice}");
+        }
+        let mut thread: Thread = serde_json::from_value(serde_json::json!({
+            "id": "failed", "project": "project", "title": "Failed task", "provider": "claude", "model": "sonnet", "status": "Failed",
+        })).unwrap();
+        thread.items = vec![
+            Item::new(Kind::Notice, "Provider disconnected"),
+            Item::new(Kind::Notice, "Next turn uses sonnet · default effort"),
+        ];
+        let _ = egui::Context::default().run_ui(Default::default(), |ui| {
+            assert_eq!(composer::shown_failure(ui, &thread).map(|i| i.text.as_str()), Some("Provider disconnected"));
+        });
+    }
+
+    #[test]
+    fn empty_captain_starter_prefills_the_draft_without_sending() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let captain = Captain { name: "Leo".into(), role: "Chief".into(), job: "Keep projects moving.".into(), sprite: "leo".into(), ..Default::default() };
+        let id = app.core.new_captain("", Provider::Claude, "default", None, captain);
+        {
+            let state = app.core.lock();
+            let thread = state.thread(&id).unwrap();
+            crate::skills::seed(&thread_dir(&state, thread), thread.provider, &[]);
+        }
+        app.open_thread(String::new(), id.clone());
+        app.draft = "Focus on recent changes.".into();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let frame = |app: &mut App, events| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.main(ui, false));
+            })
+        };
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        let locate = |label| output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing {label}"));
+        locate("Chief · Keep projects moving.");
+        let pos = locate("Catch me up");
+        assert!(pos.x < locate("What needs me").x);
+        assert!(locate("What needs me").x < locate("Split up a task").x);
+        frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(&mut app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+        assert_eq!(app.draft, "Catch me up on what changed across my projects.\n\nFocus on recent changes.");
+        frame(&mut app, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(composer::draft_id().with(&id))));
+        let state = app.core.lock();
+        let thread = state.thread(&id).unwrap();
+        assert_eq!(thread.status, Status::Idle);
+        assert!(thread.items.is_empty());
+    }
 
     #[test]
     fn github_pull_links_get_the_logo_and_code_is_left_alone() {
@@ -4702,6 +4905,7 @@ mod tests {
         });
         assert!(app.hot.contains_key("question-first"));
         assert!(app.hot.contains_key("question-send"));
+        assert!(app.hot.contains_key("question-stop"), "Side chat has no Esc, so it keeps a Stop button");
 
         let st = core.lock();
         let source_t = st.thread(&source).unwrap();
@@ -4952,7 +5156,7 @@ mod tests {
         assert_eq!(tool_result(Provider::Claude, &run), Some(("failed".into(), Some(p().bad), true)));
 
         run.done = false;
-        assert_eq!(tool_result(Provider::Claude, &run), Some(("running".into(), Some(p().agent), true)));
+        assert_eq!(tool_result(Provider::Claude, &run), Some(("running".into(), Some(p().running), true)));
     }
 
     #[test]
@@ -4963,7 +5167,8 @@ mod tests {
         let mut app = App::new(Core::new(store, || {}), lock, Default::default());
         let project = app.core.open_project(&dir.0.to_string_lossy());
         let id = app.core.new_thread(&project, Provider::Claude, "default", None);
-        let req = Item::new(Kind::Approval { request: "r1".into(), answer: None }, "Run a command");
+        let mut req = Item::new(Kind::Approval { request: "r1".into(), answer: None }, "Run a command");
+        req.detail = "git status".into();
         let req_id = req.id.clone();
         app.core.edit(&id, |t| {
             t.status = Status::WaitingApproval;
@@ -4980,11 +5185,15 @@ mod tests {
         };
         let out = run(&mut app);
         let titles: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text().starts_with("Run a command") => Some(t.galley.text().to_owned()),
+            egui::Shape::Text(t) if t.galley.text() == "Claude wants to run a command" => Some(t.galley.text().to_owned()),
             _ => None,
         }).collect();
-        assert_eq!(titles.len(), 1);
-        assert_eq!(titles[0], "Run a command?");
+        assert_eq!(titles, ["Claude wants to run a command"]);
+        let command = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "git status" => Some(t.galley.rect.translate(t.pos.to_vec2())),
+            _ => None,
+        }).expect("command is drawn in the approval");
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == p().code_bg && r.rect.contains_rect(command))));
         assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("Waiting for your approval"))));
 
         app.core.edit(&id, |t| {

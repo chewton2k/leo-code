@@ -314,19 +314,22 @@ impl Preview {
             Some(Target::File(path)) if outside => media::open_file(path.clone()),
             _ => {}
         }
-        let message = self.note.as_deref().or_else(|| self.target.is_none().then_some("Show a local server or an HTML file beside the thread."));
-        match message {
+        match self.note.as_deref() {
             Some(message) => {
                 let mut retry = false;
                 Frame::new().inner_margin(16).show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(message).color(p().muted)).wrap());
-                    if self.note.is_some() && self.target.is_some() {
+                    if self.target.is_some() {
                         retry = ui.button("Try again").clicked();
                     }
                 });
                 if retry && let Some(target) = self.target.clone() {
                     self.open(target);
                 }
+            }
+            None if self.target.is_none() => {
+                ui.add_space((ui.available_height() * 0.22).clamp(16.0, 68.0));
+                empty_state(ui, icon::GLOBE, "Nothing to preview yet", "Enter a local address or an HTML file.", None);
             }
             None => {
                 if !self.ready {
@@ -563,5 +566,27 @@ mod tests {
     fn invisible_characters_never_reach_the_prompt() {
         let hidden = "\u{e0041}\u{e007f}\u{ad}\u{2060}\u{feff}\u{fe0f}\u{e0100}\u{3164}\u{180e}\u{61c}\u{34f}";
         assert_eq!(plain(&format!("Sa{hidden}ve"), 80), "Save");
+    }
+
+    #[test]
+    fn empty_preview_shows_centered_prompt_copy() {
+        let mut preview = Preview::default();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(358.0, 420.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            preview.content(ui, None);
+        });
+        out.textures_delta.clear();
+        let texts: Vec<&str> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"Nothing to preview yet"), "{texts:?}");
+        assert!(texts.contains(&"Enter a local address or an HTML file."), "{texts:?}");
     }
 }

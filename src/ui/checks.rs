@@ -18,7 +18,7 @@ impl Tone {
             Tone::Good => p().good,
             Tone::Bad => p().bad,
             Tone::Warn => p().warn,
-            Tone::Running => p().agent,
+            Tone::Running => p().running,
             Tone::Quiet => p().muted,
         }
     }
@@ -47,20 +47,20 @@ pub(super) enum Press {
     OpenReview,
 }
 
-pub(super) fn check_state(item: &Item, running: bool) -> (Line<'_>, (&'static str, Tone), Option<Provider>) {
+pub(super) fn check_state(item: &Item, running: bool) -> (Line<'_>, Tone, Option<Provider>) {
     let Kind::Check { state, ms, then } = item.kind else {
-        return (Line { tone: Tone::Quiet, command: &item.text, meta: String::new(), log: "" }, ("Stopped", Tone::Quiet), None);
+        return (Line { tone: Tone::Quiet, command: &item.text, meta: String::new(), log: "" }, Tone::Quiet, None);
     };
-    let (chip, tone, meta, log) = match state {
-        Checked::Running if running => ("Running", Tone::Running, "running".into(), ""),
-        Checked::Running | Checked::Stopped => ("Stopped", Tone::Quiet, "stopped".into(), item.detail.as_str()),
-        Checked::Passed => ("Verified", Tone::Good, took(ms), item.detail.as_str()),
+    let (tone, meta, log) = match state {
+        Checked::Running if running => (Tone::Running, "running".into(), ""),
+        Checked::Running | Checked::Stopped => (Tone::Quiet, "stopped".into(), item.detail.as_str()),
+        Checked::Passed => (Tone::Good, took(ms), item.detail.as_str()),
         Checked::Failed => {
             let (why, out) = item.detail.split_once('\n').unwrap_or((item.detail.as_str(), ""));
-            ("Failed", Tone::Bad, why.to_string(), out)
+            (Tone::Bad, why.to_string(), out)
         }
     };
-    (Line { tone, command: &item.text, meta, log }, (chip, tone), then)
+    (Line { tone, command: &item.text, meta, log }, tone, then)
 }
 
 fn took(ms: u64) -> String {
@@ -100,58 +100,70 @@ pub(super) fn verdict<'a>(by: Provider, state: Reviewed, running: bool, note: &'
     Verdict { by, tone, meta, note: if state == Reviewed::Failed { note } else { "" }, openable: data.is_some() }
 }
 
+const ROW_HEIGHT: f32 = 44.0;
+
+pub(super) fn hairline(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p().line));
+}
+
+pub(super) fn flat_row(ui: &mut Ui, right: impl FnOnce(&mut Ui), left: impl FnOnce(&mut Ui)) -> egui::Rect {
+    let size = egui::vec2(ui.available_width(), ROW_HEIGHT);
+    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+        ui.set_min_size(size);
+        ui.spacing_mut().item_spacing.x = 10.0;
+        right(ui);
+        ui.with_layout(Layout::left_to_right(Align::Center), left);
+    })
+    .response
+    .rect
+}
+
+pub(super) fn row_mark(ui: &mut Ui, glyph: &str, color: Color32) {
+    let (slot, _) = ui.allocate_exact_size(egui::vec2(28.0, 20.0), Sense::hover());
+    ui.painter().text(slot.center(), egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(18.0), color);
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     id: egui::Id,
-    (chip_text, tone): (&str, Tone),
     lines: &[Line],
     review: Option<Verdict>,
     rerun: bool,
     buttons: &[(Press, String)],
 ) -> Option<Press> {
     let mut pressed = None;
-    let edge = match tone {
-        Tone::Bad | Tone::Warn => tone.color().gamma_multiply(0.45),
-        _ => Color32::TRANSPARENT,
-    };
-    card(p().raised).shadow(lift()).stroke(Stroke::new(1.0, edge)).show(ui, |ui| {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
         ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 8.0;
-        ui.horizontal(|ui| {
-            ui.set_min_height(28.0);
-            ui.label(RichText::new("Checks").font(medium(13.5)).color(p().text));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                chip(ui, chip_text, tone.color(), tone.color().gamma_multiply(0.14));
-                if rerun {
-                    let again = icon_button(ui, icon::ARROWS_CLOCKWISE, "Run again", false, true).on_hover_text("Run again");
-                    if again.clicked() {
-                        pressed = Some(Press::Rerun);
-                    }
-                }
-            });
-        });
         for (n, line) in lines.iter().enumerate() {
-            row(ui, id.with(n), line);
+            if row(ui, id.with(n), line, rerun && n == 0) {
+                pressed = Some(Press::Rerun);
+            }
         }
         if let Some(review) = review {
-            let rhead = ui.horizontal(|ui| {
-                ui.set_min_height(24.0);
-                ui.add(provider_logo(review.by, 14.0));
-                ui.label(RichText::new(format!("{} review", review.by.short_label())).color(p().text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+            hairline(ui);
+            let rect = flat_row(
+                ui,
+                |ui| {
                     if review.openable {
                         ui.label(ico(icon::ARROW_RIGHT).size(12.0).color(p().link));
                         ui.label(RichText::new("Open review").font(medium(12.0)).color(p().link));
                     }
                     ui.label(RichText::new(&review.meta).size(12.0).color(review.tone.color()));
-                });
-            });
+                },
+                |ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(28.0, 20.0), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                        ui.add(provider_logo(review.by, 16.0));
+                    });
+                    ui.add(egui::Label::new(RichText::new(format!("{} review", review.by.short_label())).color(p().text)).truncate().selectable(false));
+                },
+            );
             if review.openable {
-                let hit = ui.interact(rhead.response.rect.expand2(egui::vec2(4.0, 2.0)), id.with("open-review"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let hit = ui.interact(rect, id.with("open-review"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                 hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Open review"));
                 if hit.hovered() || hit.has_focus() {
-                    ui.painter().rect_filled(rhead.response.rect.expand2(egui::vec2(4.0, 2.0)), 6, p().wash);
+                    ui.painter().rect_filled(rect, 6, p().wash);
                 }
                 if hit.clicked() {
                     pressed = Some(Press::OpenReview);
@@ -159,9 +171,11 @@ pub(super) fn show(
             }
             if !review.note.is_empty() {
                 ui.add(egui::Label::new(RichText::new(review.note).size(12.0).color(p().muted)).wrap());
+                ui.add_space(10.0);
             }
         }
         if !buttons.is_empty() {
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -173,82 +187,99 @@ pub(super) fn show(
                     }
                 });
             });
+            ui.add_space(10.0);
         }
     });
     pressed
 }
 
-fn row(ui: &mut Ui, id: egui::Id, line: &Line) {
+fn row(ui: &mut Ui, id: egui::Id, line: &Line, rerun: bool) -> bool {
     let log = line.log.trim_end();
     let fail = line.tone == Tone::Bad;
     let open = !log.is_empty() && ui.data_mut(|d| *d.get_temp_mut_or(id, fail));
     let openness = disclosure_openness(ui.ctx(), id, open);
-    let head = ui.horizontal(|ui| {
-        ui.set_min_height(24.0);
-        ui.spacing_mut().item_spacing.x = 8.0;
-        match line.tone {
-            Tone::Running => {
-                blot(ui, 12.0, p().agent);
-            }
-            tone => {
-                let mark = match tone {
-                    Tone::Good => icon::CHECK_CIRCLE,
-                    Tone::Bad => icon::X_CIRCLE,
-                    Tone::Warn => icon::WARNING_CIRCLE,
-                    _ => icon::MINUS_CIRCLE,
-                };
-                ui.add(egui::Label::new(ico(mark).color(tone.color())).selectable(false));
-            }
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    let color = if line.tone == Tone::Running { p().orange } else { line.tone.color() };
+    let (title, mark) = match line.tone {
+        Tone::Good => ("Checks passed", icon::CHECK_CIRCLE),
+        Tone::Bad => ("Checks failed", icon::X_CIRCLE),
+        Tone::Warn => ("Checks", icon::WARNING_CIRCLE),
+        Tone::Running => ("Checks", icon::CIRCLE_NOTCH),
+        Tone::Quiet => ("Checks stopped", icon::MINUS_CIRCLE),
+    };
+    let mut again: Option<egui::Response> = None;
+    let rect = flat_row(
+        ui,
+        |ui| {
             let (caret, _) = ui.allocate_exact_size(egui::vec2(14.0, 18.0), Sense::hover());
             if !log.is_empty() {
-                disclosure_caret(ui, caret, openness, p().faint, 12.0);
+                disclosure_caret(ui, caret, openness, p().faint, 13.0);
             }
-            ui.add(egui::Label::new(RichText::new(&line.meta).size(12.0).color(p().muted)).selectable(false));
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(line.command).font(code_mono(12.0)).color(p().text)).truncate().selectable(false));
-            });
-        });
-    });
+            if rerun {
+                again = Some(icon_button(ui, icon::ARROWS_CLOCKWISE, "Run again", false, true).on_hover_text("Run again"));
+            }
+            if line.tone == Tone::Running {
+                ui.add(egui::Label::new(RichText::new(&line.meta).size(12.0).color(color)).selectable(false));
+                blot(ui, 12.0, color);
+            } else if line.tone != Tone::Quiet {
+                let ink = if fail { color } else { p().faint };
+                ui.add(egui::Label::new(RichText::new(&line.meta).size(12.0).color(ink)).selectable(false));
+            }
+        },
+        |ui| {
+            row_mark(ui, mark, color);
+            ui.add(egui::Label::new(RichText::new(title).color(p().text)).selectable(false));
+            ui.add(egui::Label::new(RichText::new(line.command).font(code_mono(12.0)).color(p().faint)).truncate().selectable(false));
+        },
+    );
+    let mut pressed = again.as_ref().is_some_and(|r| r.clicked());
     if !log.is_empty() {
-        let response = ui.interact(head.response.rect, id.with("head"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(line.command);
+        let response = ui.interact(rect, id.with("head"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, line.command));
         if response.has_focus() {
-            ui.painter().rect_stroke(head.response.rect.expand(3.0), 6, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(rect, 6, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
         }
+        let over = |at: Option<egui::Pos2>| at.zip(again.as_ref()).is_some_and(|(at, button)| button.rect.contains(at));
         if response.clicked() {
-            ui.data_mut(|d| d.insert_temp(id, !open));
+            if over(response.interact_pointer_pos()) {
+                pressed = true;
+            } else {
+                ui.data_mut(|d| d.insert_temp(id, !open));
+            }
+        }
+        if !over(response.hover_pos()) {
+            response.on_hover_text(line.command);
         }
         disclosure_body(ui, id, open, |ui| {
             let lines: Vec<(&str, Color32, Option<Color32>)> = log.lines().map(|l| (l, p().muted, None)).collect();
             code_box(ui, id.with("log"), &lines);
+            ui.add_space(10.0);
         });
     }
+    pressed
 }
 
 impl App {
     pub(super) fn check_card(&mut self, ui: &mut Ui, t: &Thread, run: &[&Item]) {
         let item = run[0];
         let running = self.core.checking(&item.id);
-        let (line, chip, then) = check_state(item, running);
+        let (line, tone, then) = check_state(item, running);
         let review_item = run.get(1).copied().filter(|r| matches!(r.kind, Kind::Review { .. }));
         let review_id = review_item.map(|r| r.id.clone());
         let review_data = review_item.map(|r| r.review());
         let review = review_item.and_then(|r| match r.kind {
             Kind::Review { by, state } => Some(verdict(by, state, self.core.reviewing(&r.id), &r.detail, review_data.as_ref())),
             _ => None,
-        }).or_else(|| then.filter(|_| chip.1 != Tone::Good).map(|by| Verdict { by, tone: Tone::Quiet, meta: "Waiting for the check".into(), note: "", openable: false }));
+        }).or_else(|| then.filter(|_| tone != Tone::Good).map(|by| Verdict { by, tone: Tone::Quiet, meta: "Waiting for the check".into(), note: "", openable: false }));
         let idle = !t.busy() && !self.in_side_chat;
         let mut buttons = Vec::new();
         if running {
             buttons.push((Press::Cancel, "Cancel".to_string()));
-        } else if idle && chip.1 == Tone::Bad {
+        } else if idle && tone == Tone::Bad {
             buttons.push((Press::Rerun, "Re-run".to_string()));
             buttons.push((Press::Send, format!("Send to {}", t.provider.short_label())));
         }
-        let rerun = idle && !running && chip.1 != Tone::Bad;
-        match show(ui, ui.make_persistent_id(("check", &item.id)), chip, &[line], review, rerun, &buttons) {
+        let rerun = idle && !running && tone != Tone::Bad;
+        match show(ui, ui.make_persistent_id(("check", &item.id)), &[line], review, rerun, &buttons) {
             Some(Press::Rerun) => self.core.rerun_check(&t.id, &item.id),
             Some(Press::Cancel) => self.core.cancel_check(&t.id),
             Some(Press::Send) => {
@@ -305,7 +336,6 @@ impl App {
         }).collect();
         let failed = ran.iter().any(|r| r.failed && !r.stale);
         let stale = ran.iter().any(|r| r.stale);
-        let chip = if failed { ("Failed", Tone::Bad) } else if stale { ("Unverified", Tone::Warn) } else { ("Verified", Tone::Good) };
         let buttons: Vec<(Press, String)> = if failed {
             vec![(Press::Send, format!("Send to {}", t.provider.short_label()))]
         } else if stale {
@@ -313,7 +343,8 @@ impl App {
         } else {
             vec![]
         };
-        if show(ui, ui.make_persistent_id(("ran", &t.id, t.turn)), chip, &lines, None, false, &buttons).is_some()
+        hairline(ui);
+        if show(ui, ui.make_persistent_id(("ran", &t.id, t.turn)), &lines, None, false, &buttons).is_some()
             && let Some(message) = ran_follow_up(&ran)
         {
             self.core.send(&t.id, &message);
