@@ -347,7 +347,7 @@ impl Core {
                 other => other,
             };
             let (ms, tin, tout, tcached, writes) = match self.started.lock().unwrap().remove(thread).filter(|(n, ..)| *n == turn) {
-                Some((_, at, u)) => (
+                Some((_, at, u, _)) => (
                     at.elapsed().as_millis() as u64,
                     t.usage.input.saturating_sub(u.input),
                     t.usage.output.saturating_sub(u.output),

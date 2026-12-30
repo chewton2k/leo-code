@@ -1118,6 +1118,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
                     ["threads", id, "pr", "fix-finding"] => pr_fix_finding(core, remote, id, &body, &request.token, peer).map(|out| (202, out)),
                     ["threads", id, "rules"] => save_rule_api(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "rules", "undo"] => undo_rule_api(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
+                    ["threads", id, "jobs", worker, "stop"] => stop_job_api(core, id, worker, peer).map(|()| (202, json!({}))),
                     ["keep-working"] => set_keep_working(core, &body, ip).map(|out| (200, out)).map_err(reply_err),
                     ["threads", id, action @ ..] => act(core, remote, id, action, &body, ip).map(|()| (202, json!({}))).map_err(|c| answer(c, json!({}))),
                     ["projects", id, "threads"] => begin(core, remote, id, &body, ip).map(|made| (200, made)).map_err(|c| answer(c, json!({}))),
@@ -1815,8 +1816,92 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, signed: [bool; 3], t
     out["planOffer"] = plan_offer_json(state, signed, t);
     let open = shown(state, t);
     out["crew"] = state.crew(&t.id).filter(|c| if open { shown(state, c) } else { readable(state, &c.id).is_some() }).map(|c| summary(state, c)).collect();
+    let jobs = jobs_json(core, state, t);
+    if !jobs.is_empty() {
+        out["jobs"] = json!(jobs);
+    }
     out["ruleOffer"] = rule_offer_json(t);
     out
+}
+
+fn jobs_json(core: &Core, state: &State, captain: &Thread) -> serde_json::Map<String, Value> {
+    let mut map = serde_json::Map::new();
+    for item in captain.items.iter().rev() {
+        let Kind::Child { thread: worker_id } = &item.kind else { continue };
+        let Some(project) = item.detail.strip_prefix(crate::ui::JOB_CARD) else { continue };
+        if map.contains_key(worker_id) {
+            continue;
+        }
+        let Some(w) = state.thread(worker_id) else { continue };
+        let status = match w.status {
+            Status::Running => "running",
+            Status::WaitingApproval => "waiting",
+            Status::Stopping => "stopping",
+            Status::Failed => "failed",
+            Status::Cancelled => "cancelled",
+            Status::Idle if w.last_turn_stopped => "stopped",
+            Status::Idle => "done",
+        };
+        let busy = w.busy();
+        let started_at = if busy {
+            core.turn_started_at(worker_id, w.turn).map(|(_, wall)| wall)
+        } else {
+            None
+        };
+        let helpers: Vec<Value> = crate::ui::job_helpers(state, w)
+            .into_iter()
+            .map(|h| json!({"name": h.name, "model": h.model, "status": h.status}))
+            .collect();
+        let raw_report = w.final_text.as_deref().filter(|_| !w.fixing()).unwrap_or_default();
+        let report = if !busy && !raw_report.trim().is_empty() {
+            truncate(raw_report.trim(), 12_000)
+        } else {
+            String::new()
+        };
+        let (verdict, verdict_detail, verdict_tone, has_problems, fix_prompt) = if !report.is_empty() {
+            let v = crate::ui::job_verdict(&report);
+            let fp = if v.has_problems {
+                crate::ui::job_fix_prompt(project, &item.text, &v.verdict)
+            } else {
+                String::new()
+            };
+            (v.verdict, v.detail, v.tone, v.has_problems, fp)
+        } else {
+            (String::new(), String::new(), "neutral", false, String::new())
+        };
+        map.insert(
+            worker_id.clone(),
+            json!({
+                "status": status,
+                "busy": busy,
+                "project": project,
+                "model": model_label(state, &w.model),
+                "tier": w.tier.as_deref().unwrap_or_default(),
+                "startedAt": started_at,
+                "helpers": helpers,
+                "verdict": verdict,
+                "verdictDetail": verdict_detail,
+                "verdictTone": verdict_tone,
+                "hasProblems": has_problems,
+                "report": report,
+                "fixPrompt": fix_prompt,
+            }),
+        );
+    }
+    map
+}
+
+fn stop_job_api(core: &Arc<Core>, captain: &str, worker: &str, peer: &Peer) -> Result<(), Reply> {
+    if visible(&core.lock(), captain).is_none() {
+        return Err(answer(404, json!({})));
+    }
+    core.ensure_loaded(worker);
+    if !core.stop_captain_job(captain, worker) {
+        return Err(answer(409, json!({"error": "That job is not running or was started directly."})));
+    }
+    core.edit(captain, |t| t.harness.jobs.retain(|j| j != worker));
+    core.log_event("remote", captain, json!({"action": "job_stop", "worker": worker, "peer": peer.ip.to_string()}));
+    Ok(())
 }
 
 fn rule_offer_json(t: &Thread) -> Value {
@@ -8852,5 +8937,89 @@ mod tests {
             t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None, ..Default::default() });
         });
         assert_eq!(post(&send_tok, &path, json!({"namespace": "patterns", "key": "f", "rule": "No."})).0, 403);
+    }
+
+    #[test]
+    fn captain_job_metadata_and_stop_only_stops_captain_jobs() {
+        let r = Running::new();
+        let remote = r.core.remote.get().unwrap();
+        let look = remote.add_device(&r.core, Level::Look).0;
+        let send_tok = remote.add_device(&r.core, Level::Send).0;
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let captain = r.core.new_captain(
+            "",
+            Provider::Claude,
+            "claude-sonnet-5-6",
+            None,
+            Captain { name: "Skipper".into(), ..Default::default() },
+        );
+        let worker = r.core.new_captain(
+            &project,
+            Provider::Claude,
+            "claude-sonnet-5-6",
+            None,
+            Captain { name: "Skipper".into(), home: Some(captain.clone()), ..Default::default() },
+        );
+        r.core.edit(&captain, |t| {
+            let mut card = Item::new(Kind::Child { thread: worker.clone() }, "Review latest changes");
+            card.detail = format!("{}leo-code", crate::ui::JOB_CARD);
+            t.items.push(card);
+        });
+        r.core.edit(&worker, |w| {
+            w.status = Status::Running;
+            w.items.push(Item::new(Kind::User, "person message"));
+            w.helpers.push(crate::state::Helper {
+                id: "h1".into(),
+                name: "Reading the diff".into(),
+                model: "claude-sonnet-5-6".into(),
+                status: HelperStatus::Running,
+                ..Default::default()
+            });
+        });
+
+        let first = r.get(&format!("/api/threads/{captain}")).1;
+        let job = &first["thread"]["jobs"][&worker];
+        assert_eq!(job["busy"], json!(true));
+        assert_eq!(job["status"], json!("running"));
+        assert_eq!(job["project"], json!("leo-code"));
+        assert_eq!(job["model"], json!("Sonnet 5.6"));
+        assert_eq!(job["helpers"][0]["name"], json!("Reading the diff"));
+        assert_eq!(job["helpers"][0]["model"], json!("Sonnet"));
+
+        let stop_path = format!("/api/threads/{captain}/jobs/{worker}/stop");
+        assert_eq!(r.request("POST", &stop_path, &look, "{}").0, 403);
+        assert_eq!(r.request("POST", &stop_path, &send_tok, "{}").0, 409);
+        assert_eq!(r.core.lock().thread(&worker).unwrap().status, Status::Running);
+
+        let sent = "[leo] A job from captain Skipper.\n\nReview latest changes".to_string();
+        r.core.edit(&worker, |w| {
+            w.items.push(Item::new(Kind::User, sent.clone()));
+            w.final_text = None;
+        });
+        r.core.note_captain_job(&captain, &worker, sent);
+        assert_eq!(r.request("POST", &stop_path, &send_tok, "{}").0, 202);
+        assert_ne!(r.core.lock().thread(&worker).unwrap().status, Status::Running);
+
+        let rev = r.get(&format!("/api/threads/{captain}")).1["rev"].as_str().unwrap().to_string();
+        r.core.edit(&worker, |w| {
+            w.status = Status::Idle;
+            w.last_turn_stopped = false;
+            w.final_text = Some("Not ready · 1 high, 2 low\nMerge guard is missing.".into());
+        });
+        let unchanged = r.get(&format!("/api/threads/{captain}?rev={rev}")).1;
+        assert!(unchanged["items"].is_null());
+        let done = &unchanged["thread"]["jobs"][&worker];
+        assert_eq!(done["status"], json!("done"));
+        assert_eq!(done["verdict"], json!("Not ready · 1 high, 2 low"));
+        assert_eq!(done["verdictDetail"], json!("Merge guard is missing."));
+        assert_eq!(done["verdictTone"], json!("bad"));
+        assert_eq!(done["hasProblems"], json!(true));
+        assert!(done["fixPrompt"].as_str().unwrap().contains("leo-code"));
+
+        r.core.edit(&worker, |w| {
+            w.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None, ..Default::default() });
+        });
+        let fixed = r.get(&format!("/api/threads/{captain}?rev={rev}")).1;
+        assert_eq!(fixed["thread"]["jobs"][&worker]["report"], json!(""));
     }
 }

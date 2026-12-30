@@ -1662,7 +1662,12 @@ impl App {
                     if let Some((provider, model, running)) = sent {
                         self.dispatch_line(ui, provider, &model, "", running);
                     }
-                    self.child_card(ui, item, thread)
+                    if let Some(project) = item.detail.strip_prefix(JOB_CARD) {
+                        let is_latest = t.items.iter().rev().find(|i| matches!(&i.kind, Kind::Child { thread: w } if w == thread) && i.detail.starts_with(JOB_CARD)).is_some_and(|last| last.id == item.id);
+                        self.captain_job_card(ui, t, item, thread, project, is_latest);
+                    } else {
+                        self.child_card(ui, item, thread);
+                    }
                 }
                 Kind::Review { by, state } => self.review_card(ui, t, item, *by, *state),
                 Kind::Check { .. } => self.check_card(ui, t, run),
@@ -2657,6 +2662,438 @@ impl App {
             self.thread = Some(child.to_string());
         }
     }
+
+    pub(super) fn captain_job_card(&mut self, ui: &mut Ui, captain: &Thread, item: &Item, worker: &str, project: &str, is_latest: bool) {
+        let info = {
+            let st = self.core.lock();
+            st.thread(worker).map(|w| {
+                let model = crate::state::model_label(&st, &w.model);
+                let tier = w.tier.clone().unwrap_or_default();
+                let helpers = job_helpers(&st, w);
+                let report = w.final_text.as_deref().filter(|_| !w.fixing()).unwrap_or_default().to_string();
+                let (done, total) = w.harness.progress().unwrap_or((0, 0));
+                (w.status, w.busy(), w.last_turn_stopped, w.turn, model, tier, helpers, report, (done, total))
+            })
+        };
+        let Some((status, busy, stopped, turn, model, tier, helpers, report, _progress)) = info else {
+            card(p().raised).stroke(Stroke::new(1.0, p().line)).corner_radius(12).inner_margin(Margin::same(14)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    job_dot(ui, p().faint, false);
+                    ui.add(egui::Label::new(RichText::new(&item.text).font(medium(14.0)).color(p().muted)).truncate());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        project_chip(ui, project);
+                    });
+                });
+            });
+            return;
+        };
+        if !is_latest {
+            card(p().raised).stroke(Stroke::new(1.0, p().line)).corner_radius(12).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Open").clicked() {
+                            self.thread = Some(worker.to_string());
+                        }
+                        project_chip(ui, project);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            job_dot(ui, p().faint, false);
+                            ui.add(egui::Label::new(RichText::new(&item.text).font(medium(13.5)).color(p().muted)).truncate());
+                        });
+                    });
+                });
+            });
+            return;
+        }
+        let waiting = status == Status::WaitingApproval;
+        let running = status == Status::Running;
+        let stopping = status == Status::Stopping;
+        let dot_color = match status {
+            Status::Running | Status::WaitingApproval | Status::Stopping => p().agent,
+            Status::Failed => p().bad,
+            Status::Idle if !stopped => p().good,
+            _ => p().faint,
+        };
+        let elapsed = if busy {
+            self.core.turn_started_at(worker, turn).map(|(at, _)| at.elapsed().as_secs())
+        } else {
+            None
+        };
+        if let Some(secs) = elapsed
+            && running
+        {
+            ui.ctx().request_repaint_after(Duration::from_secs(if secs < 60 { 1 } else { 15 }));
+        }
+        let verdict = (!busy && !report.trim().is_empty()).then(|| job_verdict(&report));
+        let report_key = format!("job-report:{}", item.id);
+        let report_open = self.expanded.contains(&report_key);
+        let border = if waiting { p().agent } else { p().line };
+        card(p().raised).stroke(Stroke::new(if waiting { 1.5 } else { 1.0 }, border)).corner_radius(12).inner_margin(Margin::same(14)).shadow(lift()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    project_chip(ui, project);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        job_dot(ui, dot_color, running);
+                        ui.add(egui::Label::new(RichText::new(&item.text).font(medium(14.0)).color(p().text)).truncate());
+                    });
+                });
+            });
+            if waiting {
+                ui.label(RichText::new("Needs you").size(12.5).color(p().agent));
+            }
+            if busy {
+                let mut meta = vec![model];
+                if !tier.is_empty() {
+                    meta.push(tier);
+                }
+                if let Some(secs) = elapsed {
+                    meta.push(fmt_job_elapsed(secs));
+                }
+                ui.add(egui::Label::new(RichText::new(meta.join(" · ")).size(12.5).color(p().faint)).truncate());
+                if !helpers.is_empty() {
+                    let tree = ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let line_x = ui.cursor().left() + 3.5;
+                        let top = ui.cursor().top();
+                        ui.add_space(16.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            for helper in &helpers {
+                                let (hc, pulse) = match helper.status {
+                                    "running" => (p().agent, true),
+                                    "done" => (p().good, false),
+                                    "failed" => (p().bad, false),
+                                    _ => (p().faint, false),
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if !helper.model.is_empty() {
+                                            ui.label(RichText::new(&helper.model).size(12.0).color(p().faint));
+                                        }
+                                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                            job_dot(ui, hc, pulse);
+                                            ui.add(egui::Label::new(RichText::new(&helper.name).size(13.0).color(p().muted)).truncate());
+                                        });
+                                    });
+                                });
+                            }
+                        });
+                        (line_x, top)
+                    });
+                    let (line_x, top) = tree.inner;
+                    let bottom = tree.response.rect.bottom();
+                    if bottom > top {
+                        ui.painter().line_segment([egui::pos2(line_x, top + 2.0), egui::pos2(line_x, bottom - 2.0)], Stroke::new(1.0, p().line));
+                    }
+                }
+            } else if let Some(v) = &verdict {
+                let vc = match v.tone {
+                    "bad" => p().bad,
+                    "warn" => p().warn,
+                    "good" => p().good,
+                    _ => p().text,
+                };
+                ui.add(egui::Label::new(RichText::new(&v.verdict).font(medium(13.5)).color(vc)).wrap());
+                if !v.detail.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&v.detail).size(12.5).color(p().faint)).wrap());
+                }
+                if report_open {
+                    Frame::new().fill(p().code_bg).stroke(Stroke::new(1.0, p().line)).corner_radius(8).inner_margin(Margin::same(10)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(report.trim()).size(13.0).color(p().text)).wrap());
+                    });
+                }
+            } else {
+                let state_word = match status {
+                    Status::Failed => "Failed",
+                    Status::Cancelled => "Cancelled",
+                    Status::Idle if stopped => "Stopped",
+                    _ => "Done",
+                };
+                let sc = if status == Status::Failed { p().bad } else { p().faint };
+                ui.label(RichText::new(format!("{model} · {state_word}")).size(12.5).color(sc));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if busy {
+                    if ui.button("Open").clicked() {
+                        self.thread = Some(worker.to_string());
+                    }
+                    let stop_label = if stopping { "Stopping…" } else { "Stop" };
+                    let stop = egui::Button::new(RichText::new(stop_label).color(p().bad));
+                    if ui.add_enabled(!stopping, stop).clicked() {
+                        let (core, cap, w) = (self.core.clone(), captain.id.clone(), worker.to_string());
+                        std::thread::spawn(move || {
+                            core.ensure_loaded(&w);
+                            if core.stop_captain_job(&cap, &w) {
+                                core.edit(&cap, |t| t.harness.jobs.retain(|j| j != &w));
+                            } else {
+                                core.notice(&cap, "That job is not running or was started directly.");
+                            }
+                        });
+                    }
+                } else if let Some(v) = &verdict {
+                    let toggle_label = if report_open { "Hide report" } else { "Read report" };
+                    if ui.button(toggle_label).clicked() {
+                        self.toggle_expanded(&report_key, true);
+                    }
+                    if v.has_problems && ui.button("Fix these").clicked() {
+                        self.prefill_job_fix(project, &item.text, &v.verdict);
+                    }
+                    if ui.add(egui::Button::new(RichText::new("Open").color(p().muted)).frame_when_inactive(false)).clicked() {
+                        self.thread = Some(worker.to_string());
+                    }
+                } else if ui.button("Open").clicked() {
+                    self.thread = Some(worker.to_string());
+                }
+            });
+        });
+    }
+
+    fn prefill_job_fix(&mut self, project: &str, title: &str, verdict: &str) {
+        if self.remote_open() {
+            return;
+        }
+        let text = job_fix_prompt(project, title, verdict);
+        self.draft = if self.draft.trim().is_empty() { text } else { format!("{}\n\n{text}", self.draft) };
+        self.focus_composer = true;
+    }
+}
+
+pub(crate) const JOB_CARD: &str = "job · ";
+
+pub(crate) struct JobVerdict {
+    pub(crate) verdict: String,
+    pub(crate) detail: String,
+    pub(crate) tone: &'static str,
+    pub(crate) has_problems: bool,
+}
+
+pub(crate) struct JobHelper {
+    pub(crate) name: String,
+    pub(crate) model: String,
+    pub(crate) status: &'static str,
+}
+
+fn clean_verdict_line(line: &str) -> String {
+    let trimmed = line.trim().trim_start_matches('#').trim();
+    let trimmed = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")).unwrap_or(trimmed).trim();
+    let trimmed = if trimmed.starts_with("**") && trimmed.ends_with("**") && trimmed.len() >= 4 {
+        trimmed[2..trimmed.len() - 2].trim()
+    } else {
+        trimmed
+    };
+    trimmed.to_string()
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.to_string(),
+    }
+}
+
+fn has_nonzero_issue_count(lower: &str) -> bool {
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let issue_word = |w: &str| {
+        matches!(
+            w,
+            "high"
+                | "medium"
+                | "low"
+                | "critical"
+                | "bug"
+                | "bugs"
+                | "issue"
+                | "issues"
+                | "problem"
+                | "problems"
+                | "error"
+                | "errors"
+                | "warning"
+                | "warnings"
+                | "finding"
+                | "findings"
+                | "regression"
+                | "regressions"
+        )
+    };
+    words.windows(2).any(|pair| {
+        pair[0].parse::<u64>().is_ok_and(|n| n > 0) && issue_word(pair[1])
+    })
+}
+
+fn has_problem_bullet(report: &str) -> bool {
+    report.lines().any(|raw| {
+        let line = raw.trim().to_ascii_lowercase();
+        let rest = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| {
+                let (num, tail) = line.split_once(". ")?;
+                (!num.is_empty() && num.chars().all(|c| c.is_ascii_digit())).then_some(tail)
+            })
+            .unwrap_or("");
+        if rest.is_empty() {
+            return false;
+        }
+        let body = rest.trim_start_matches(['*', '[', ' ']);
+        ["bug:", "bug ", "issue:", "problem:", "error:", "fail:", "warning:", "high:", "high ", "medium:", "medium ", "critical:", "critical ", "fix:"]
+            .iter()
+            .any(|p| body.starts_with(p))
+            || ["[high]", "[medium]", "[critical]", "[bug]", "[error]"]
+                .iter()
+                .any(|p| rest.contains(p))
+    })
+}
+
+pub(crate) fn job_verdict(report: &str) -> JobVerdict {
+    let mut lines = report
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.chars().all(|c| c == '-' || c == '=' || c == '*'));
+    let raw_first = lines.next().unwrap_or_default();
+    let raw_second = lines.next().unwrap_or_default();
+    let verdict = clip_chars(&clean_verdict_line(raw_first), 120);
+    let detail = clip_chars(&clean_verdict_line(raw_second), 160);
+    let vlow = verdict.to_ascii_lowercase();
+    let all_low = report.to_ascii_lowercase();
+    let negated_clean = all_low.contains("no issues")
+        || all_low.contains("no problems")
+        || all_low.contains("no findings")
+        || all_low.contains("none found")
+        || all_low.contains("no bugs");
+    let tone = if ["not ready", "fail", "failed", "broken", "critical", "blocked", "regression", "error"]
+        .iter()
+        .any(|k| vlow.contains(k))
+    {
+        "bad"
+    } else if ["warn", "partial", "caution", "needs fix", "needs attention", "risk"]
+        .iter()
+        .any(|k| vlow.contains(k))
+    {
+        "warn"
+    } else if ["ready", "pass", "passed", "all good", "clean", "lgtm", "fixed", "no issues", "no problems"]
+        .iter()
+        .any(|k| vlow.contains(k))
+    {
+        "good"
+    } else {
+        "neutral"
+    };
+    let nonzero = has_nonzero_issue_count(&all_low);
+    let listed = nonzero || has_problem_bullet(report);
+    let has_problems = tone == "bad" || tone == "warn" || nonzero || (listed && !negated_clean);
+    JobVerdict { verdict, detail, tone, has_problems }
+}
+
+pub(crate) fn job_fix_prompt(project: &str, title: &str, verdict: &str) -> String {
+    let verdict = verdict.trim();
+    if verdict.is_empty() {
+        format!("Fix the problems found in {project} for \"{title}\".")
+    } else {
+        format!("Fix the problems found in {project} for \"{title}\": {verdict}")
+    }
+}
+
+fn fmt_job_elapsed(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{} min", secs / 60)
+    } else {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 { format!("{hours} hr") } else { format!("{hours} hr {mins} min") }
+    }
+}
+
+fn short_helper_model(st: &State, model: &str) -> String {
+    if model.is_empty() {
+        return String::new();
+    }
+    let full = crate::state::model_label(st, model);
+    if full.starts_with("Opus") || full.starts_with("Sonnet") || full.starts_with("Haiku") {
+        full.split_whitespace().next().unwrap_or(&full).to_string()
+    } else {
+        full
+    }
+}
+
+pub(crate) fn job_helpers(st: &State, worker: &Thread) -> Vec<JobHelper> {
+    let mut out = Vec::new();
+    for h in &worker.helpers {
+        let status = match h.status {
+            HelperStatus::Running => "running",
+            HelperStatus::Done => "done",
+            HelperStatus::Failed => "failed",
+            HelperStatus::Stopped => "stopped",
+        };
+        out.push(JobHelper {
+            name: clip_chars(&h.name, 80),
+            model: short_helper_model(st, &h.model),
+            status,
+        });
+    }
+    for sub in st.crew(&worker.id) {
+        let status = match sub.status {
+            Status::Running | Status::WaitingApproval | Status::Stopping => "running",
+            Status::Failed => "failed",
+            Status::Cancelled => "stopped",
+            Status::Idle if sub.last_turn_stopped => "stopped",
+            Status::Idle => "done",
+        };
+        let name = if sub.title.is_empty() { &sub.name } else { &sub.title };
+        out.push(JobHelper {
+            name: clip_chars(name, 80),
+            model: short_helper_model(st, &sub.model),
+            status,
+        });
+    }
+    if out.len() > 8 {
+        let (running, done): (Vec<_>, Vec<_>) = out.into_iter().partition(|h| h.status == "running");
+        let keep_done = 8usize.saturating_sub(running.len());
+        let skip_done = done.len().saturating_sub(keep_done);
+        out = running.into_iter().chain(done.into_iter().skip(skip_done)).collect();
+    }
+    out
+}
+
+fn job_dot(ui: &mut Ui, color: Color32, pulse: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
+    let reduce = ui.ctx().global_style().animation_time == 0.0;
+    let alpha = if pulse && !reduce {
+        let t = ui.input(|i| i.time);
+        ui.ctx().request_repaint_after(Duration::from_millis(80));
+        0.35 + 0.65 * ((t * std::f64::consts::TAU / 1.4).sin() as f32 * 0.5 + 0.5)
+    } else {
+        1.0
+    };
+    ui.painter().circle_filled(rect.center(), 4.0, color.gamma_multiply(alpha));
+}
+
+fn project_chip(ui: &mut Ui, name: &str) {
+    if name.is_empty() {
+        return;
+    }
+    Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::new(1.0, p().line))
+        .corner_radius(99)
+        .inner_margin(Margin::symmetric(9, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(name).size(12.0).color(p().muted));
+        });
 }
 
 /// Two workers of one lead that edited the same files: (id, name) of each and the shared paths.
@@ -4771,5 +5208,76 @@ mod tests {
         assert_eq!(ctx.output(|out| out.commands.len()), 2);
         assert_eq!(taken(), None);
         assert!(take_repo_link(&ctx, 0, None).is_none());
+    }
+
+    #[test]
+    fn captain_job_verdict_and_fix_prompt() {
+        let bad = job_verdict("Not ready · 1 high, 3 medium, 4 low\nMerge when ready can merge without your fix.");
+        assert_eq!(bad.verdict, "Not ready · 1 high, 3 medium, 4 low");
+        assert_eq!(bad.detail, "Merge when ready can merge without your fix.");
+        assert_eq!(bad.tone, "bad");
+        assert!(bad.has_problems);
+        assert_eq!(
+            job_fix_prompt("leo-code", "Review latest changes", &bad.verdict),
+            "Fix the problems found in leo-code for \"Review latest changes\": Not ready · 1 high, 3 medium, 4 low"
+        );
+
+        let good = job_verdict("Ready\nAll checks passed. No issues found.");
+        assert_eq!(good.tone, "good");
+        assert!(!good.has_problems);
+
+        let zero = job_verdict("Summary\nFound 0 high, 0 medium, 0 low issues.");
+        assert!(!zero.has_problems);
+
+        let listed = job_verdict("Review complete\n- Bug: race condition in stop");
+        assert!(listed.has_problems);
+
+        let clean = job_verdict("Summary\n- Updated button padding\n- Verified build");
+        assert!(!clean.has_problems);
+    }
+
+    #[test]
+    fn captain_job_helpers_combine_subagents_and_crew() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let core = Core::new(store, || {});
+        let project = core.open_project(&dir.0.to_string_lossy());
+        let worker = core.new_thread(&project, Provider::Claude, "claude-sonnet-5-6", None);
+        let sub = core.new_thread(&project, Provider::Claude, "claude-haiku-5-5", Some(&worker));
+        core.edit(&worker, |w| {
+            w.helpers.push(Helper {
+                id: "h1".into(),
+                name: "Reading the diff".into(),
+                parent: None,
+                model: "claude-sonnet-5-6".into(),
+                status: HelperStatus::Running,
+                ..Default::default()
+            });
+            for i in 0..9 {
+                w.helpers.push(Helper {
+                    id: format!("d{i}"),
+                    name: format!("Finished {i}"),
+                    parent: None,
+                    model: "haiku".into(),
+                    status: HelperStatus::Done,
+                    ..Default::default()
+                });
+            }
+        });
+        core.edit(&sub, |s| {
+            s.title = "Checked phone routes".into();
+            s.status = Status::Running;
+        });
+        let st = core.lock();
+        let helpers = job_helpers(&st, st.thread(&worker).unwrap());
+        assert_eq!(helpers.len(), 8);
+        assert_eq!(helpers[0].name, "Reading the diff");
+        assert_eq!(helpers[0].model, "Sonnet");
+        assert_eq!(helpers[0].status, "running");
+        assert!(helpers.iter().any(|h| h.name == "Checked phone routes" && h.model == "Haiku" && h.status == "running"));
+        assert_eq!(fmt_job_elapsed(42), "42s");
+        assert_eq!(fmt_job_elapsed(240), "4 min");
+        assert_eq!(fmt_job_elapsed(3600), "1 hr");
+        assert_eq!(fmt_job_elapsed(3900), "1 hr 5 min");
     }
 }
