@@ -284,7 +284,7 @@ pub(super) fn summary_card(ui: &mut Ui, view: &SummaryView<'_>, jump: &mut Optio
             if matches!(view.state, Reviewed::Found(_)) && file_count > 0 {
                 sub.push_str(&format!(" · {file_count} file{}", plural(file_count)));
             }
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.add(provider_logo(view.by, 13.0));
                 ui.label(RichText::new(sub).size(12.5).color(p().faint));
@@ -311,7 +311,7 @@ pub(super) fn summary_card(ui: &mut Ui, view: &SummaryView<'_>, jump: &mut Optio
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let a = breathe(ui.ctx());
                             let (dot, _) = ui.allocate_exact_size(vec2(10.0, 12.0), Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 3.0, p().agent.gamma_multiply(a));
+                            ui.painter().circle_filled(dot.center(), 3.0, p().running.gamma_multiply(a));
                             ui.add(egui::Label::new(RichText::new(&file.path).font(code_mono(12.0)).color(p().text)).truncate());
                         });
                     }
@@ -334,8 +334,7 @@ pub(super) fn summary_card(ui: &mut Ui, view: &SummaryView<'_>, jump: &mut Optio
         }
 
         let show_overview = matches!(view.state, Reviewed::Found(_))
-            && (view.files.len() > 1
-                || view.files.iter().any(|f| !f.summary.is_empty() || (f.lines.is_empty() && view.comments.iter().all(|c| c.path != f.path))));
+            && (view.files.len() > 1 || view.files.iter().any(|f| f.lines.is_empty() && view.comments.iter().all(|c| c.path != f.path)));
         if show_overview {
             ui.add_space(4.0);
             ui.vertical(|ui| {
