@@ -152,7 +152,7 @@ const TAB_INDEX = { home: 0, agents: 1, history: 1, usage: 2, settings: 3, setti
 const SCENES = [["constellation", "Constellation"], ["galaxy", "Galaxy"], ["moonrise", "Moonrise"], ["bamboo", "Bamboo"], ["temple", "Temple"], ["none", "Plain"]];
 const THEMES = [["system", "Auto"], ["light", "Light"], ["dark", "Dark"]];
 const ACCENTS = [
-  ["default", "Default", "#e6e8f0", "#544738"],
+  ["default", "Default", "#e8e8e8", "#2e2e2e"],
   ["blue", "Blue", "#93a8ff", "#1d5fa8"],
   ["green", "Green", "#7fd1a0", "#1f6e43"],
   ["violet", "Violet", "#b79cff", "#6643b5"],

@@ -204,6 +204,10 @@ fn hour_name(hour: i64) -> String {
     crate::theme::format_time(tm.tm_hour, tm.tm_min, false)
 }
 
+fn series(provider: Provider) -> egui::Color32 {
+    if provider == Provider::Codex { p().text } else { provider_color(provider) }
+}
+
 fn words(ui: &mut Ui, text: impl Into<String>, font: FontId, color: egui::Color32) -> egui::Response {
     ui.add(egui::Label::new(RichText::new(text.into()).font(font).color(color)).truncate())
 }
@@ -247,9 +251,10 @@ fn headline(ui: &mut Ui, sum: &Summary, money_view: bool) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let (dot, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 4.0, provider_color(provider));
+                ui.painter().circle_filled(dot.center(), 4.0, series(provider));
                 ui.add(provider_logo(provider, 15.0));
                 ui.label(RichText::new(super::limits::plan_name(provider)).font(medium(13.5)).color(p().text));
+                ui.label(RichText::new(format!("{} {}", grouped(count as u64), if count == 1 { "session" } else { "sessions" })).size(11.5).color(p().faint));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let value = if money_view { spent.clone() } else { compact(part.tokens) };
                     ui.label(RichText::new(value).font(medium(13.5)).color(p().text));
@@ -264,7 +269,7 @@ fn headline(ui: &mut Ui, sum: &Summary, money_view: bool) {
             };
             ui.horizontal(|ui| {
                 ui.add_space(16.0);
-                words(ui, format!("{about} · {} sessions", grouped(count as u64)), FontId::proportional(11.5), p().faint);
+                words(ui, about, FontId::proportional(11.5), p().faint);
             });
         });
         ui.add_space(14.0);
@@ -286,7 +291,7 @@ fn chart(ui: &mut Ui, sum: &Summary, money_view: bool, label: &dyn Fn(usize) -> 
     let y = |value: f64| plot.bottom() - plot.height() * (value / top) as f32;
     let used: Vec<usize> = (0..3).filter(|n| sum.providers[*n].1 > 0).collect();
     for &n in &used {
-        let color = provider_color(Provider::ALL[n]);
+        let color = series(Provider::ALL[n]);
         let points: Vec<Pos2> = sum.buckets.iter().enumerate().map(|(i, b)| pos2(x(i), y(b[n].value(money_view)))).collect();
         let line = smooth(&points);
         let mut fill = egui::Mesh::default();
@@ -310,12 +315,14 @@ fn chart(ui: &mut Ui, sum: &Summary, money_view: bool, label: &dyn Fn(usize) -> 
     let n = (((at.x - plot.left()) / plot.width()) * (count.max(2) - 1) as f32).round().clamp(0.0, (count - 1) as f32) as usize;
     painter.vline(x(n), plot.y_range(), Stroke::new(1.0, p().muted));
     for &provider in &used {
-        painter.circle_filled(pos2(x(n), y(sum.buckets[n][provider].value(money_view))), 3.5, provider_color(Provider::ALL[provider]));
+        painter.circle_filled(pos2(x(n), y(sum.buckets[n][provider].value(money_view))), 3.5, series(Provider::ALL[provider]));
     }
     let tip = egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), response.id, egui::PopupAnchor::Pointer).gap(14.0);
     tip.show(|ui| {
         ui.set_width(200.0);
-        ui.label(RichText::new(label(n)).font(medium(12.5)).color(p().text));
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.spacing_mut().interact_size.y = 18.0;
+        ui.label(RichText::new(label(n)).size(12.0).color(p().faint));
         ui.add_space(4.0);
         let value = |part: f64| if money_view { money(part) } else { compact(part.round() as u64) };
         let line = |ui: &mut Ui, provider: Option<Provider>, name: &str, figure: String| {
@@ -373,7 +380,7 @@ fn by_type(ui: &mut Ui, sum: &Summary, money_view: bool) {
     };
     let whole: f64 = parts.iter().map(|(_, v)| v).sum();
     let shade = |n: usize| p().text.gamma_multiply([0.9, 0.62, 0.42, 0.27, 0.15][n.min(4)]);
-    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width().min(640.0), 8.0), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(bar, 5, p().line);
     let mut left = bar.left();
@@ -389,7 +396,7 @@ fn by_type(ui: &mut Ui, sum: &Summary, money_view: bool) {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for (n, (name, value)) in parts.iter().enumerate() {
             let (dot, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
-            ui.painter().circle_filled(dot.center(), 4.0, shade(n));
+            ui.painter().rect_filled(Rect::from_center_size(dot.center(), vec2(8.0, 8.0)), 2, shade(n));
             ui.label(RichText::new(*name).size(12.0).color(p().muted));
             let figure = if money_view { money(*value) } else { compact(value.round() as u64) };
             ui.label(RichText::new(figure).size(12.0).color(p().text));
@@ -444,8 +451,7 @@ fn table(ui: &mut Ui, first: &str, lines: &[Line], money_view: bool) {
         let galley = painter.layout_job(job);
         painter.galley(pos2(name_left, y - 3.0 - galley.size().y / 2.0), galley, p().text);
         let track = Rect::from_min_size(pos2(name_left, rect.bottom() - 9.0), vec2(room.min(220.0), 3.0));
-        painter.rect_filled(track, 2, p().line);
-        let color = line.provider.map_or(p().muted, provider_color);
+        let color = line.provider.map_or(p().muted, series);
         painter.rect_filled(track.with_max_x(track.left() + track.width() * share as f32), 2, color);
         let cells: &[&str] = if wide { &[&tokens, &share_text, &spent] } else { &[&share_text, if money_view { &spent } else { &tokens }] };
         for (n, cell) in cells.iter().enumerate() {
@@ -511,12 +517,12 @@ impl App {
         if ui.available_width() >= 720.0 {
             let width = ui.available_width();
             ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(vec2(300.0, 0.0), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(300.0);
+                ui.allocate_ui_with_layout(vec2(280.0, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(280.0);
                     headline(ui, &sum, money_view);
                 });
                 ui.add_space(32.0);
-                ui.allocate_ui_with_layout(vec2(width - 332.0 - ui.spacing().item_spacing.x * 2.0, 0.0), Layout::top_down(Align::Min), graph);
+                ui.allocate_ui_with_layout(vec2(width - 312.0 - ui.spacing().item_spacing.x * 2.0, 0.0), Layout::top_down(Align::Min), graph);
             });
         } else {
             headline(ui, &sum, money_view);

@@ -764,7 +764,7 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
     }
     if let Some(sel) = options.iter().position(|(v, _)| *v == *value) {
         let pill = glide(ui, resp.id.with("seg-pill"), sel, segs[sel]);
-        ui.painter().rect_filled(pill, 8, p().link);
+        ui.painter().rect_filled(pill, 8, p().selected());
     }
     for (i, (v, label)) in options.iter().enumerate() {
         let name = names.get(i).copied();
@@ -775,7 +775,7 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
         }
         let on_t = motion_linear(ui.ctx(), hits[i].id.with("on"), active, BASE);
         let hov_t = motion_linear(ui.ctx(), hits[i].id.with("hov"), hits[i].hovered(), FAST);
-        let color = p().muted.lerp_to_gamma(p().text, hov_t).lerp_to_gamma(p().page, on_t);
+        let color = p().muted.lerp_to_gamma(p().text, hov_t.max(on_t));
         ui.painter().text(segs[i].center(), egui::Align2::CENTER_CENTER, *label, medium(13.0), color);
         if hits[i].has_focus() {
             ui.painter().rect_stroke(segs[i], 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
