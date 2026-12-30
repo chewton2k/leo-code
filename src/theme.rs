@@ -317,10 +317,6 @@ impl Palette {
         Color32::WHITE
     }
 
-    pub fn pill(&self) -> Color32 {
-        if self.dark { self.soft() } else { self.raised }
-    }
-
     pub fn keyword(&self) -> Color32 {
         if self.dark { ACCENTS[0].dark } else { ACCENTS[0].light }
     }
