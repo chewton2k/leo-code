@@ -3859,6 +3859,11 @@ fn begin_turn_with(t: &mut Thread, text: String, images: Vec<String>) -> TurnSta
     if t.title == "New thread" && !text.is_empty() {
         t.title = title_from(&crate::github::shown(&text));
     }
+    if t.captain.as_ref().is_some_and(|c| c.home.is_some())
+        && let Some((_, task)) = text.strip_prefix(JOB_PREFIX).and_then(|job| job.split_once("\n\n"))
+    {
+        t.title = title_from(task);
+    }
     let mut item = Item::new(Kind::User, text.clone());
     item.attachments = images.clone();
     t.items.push(item);
@@ -3928,7 +3933,9 @@ fn apply_captain(st: &mut State, thread: &str, captain: Captain) {
     }
     let working = st.working(thread);
     let Some(t) = st.thread_mut(thread) else { return };
-    t.title = captain.name.clone();
+    if captain.home.is_none() {
+        t.title = captain.name.clone();
+    }
     t.ask_push = !captain.push || working && t.ask_push;
     if !captain.resume {
         (t.resume_at, t.resume_text) = (None, None);
