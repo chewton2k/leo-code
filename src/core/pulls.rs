@@ -400,7 +400,6 @@ impl Core {
                     }
                 }
             }
-            // Off until the fix is committed, so one that fails, stops or is refused cannot be merged past.
             let merge = std::mem::take(&mut watch.merge);
             if merge {
                 t.items.push(Item::new(Kind::Notice, format!("Turned merge when ready off, so #{} is not merged without this fix.", pr.number)));

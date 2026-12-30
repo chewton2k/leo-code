@@ -93,7 +93,6 @@ impl Endpoint {
 
     /// Write this thread's Claude MCP config (leo) to a 0600 file and return its path.
     pub fn claude_config_file(&self, thread: &str) -> Result<std::path::PathBuf, String> {
-        // Claude drops an HTTP tool call after five silent minutes unless its server entry allows longer.
         let leo = json!({"type": "http", "url": self.url(), "headers": self.fresh_headers(thread), "timeout": RUN_LIMIT.as_millis() as u64 + 300_000});
         let path = self.dir.join(format!("{thread}.json"));
         write_private(&self.dir, &path, &claude_mcp_json(leo))?;
@@ -410,7 +409,6 @@ fn spans(text: &str, project: &str, loose: bool) -> Vec<std::ops::Range<usize>> 
         .collect()
 }
 
-/// Hyphens, underscores and spaces count as the same, unless that would confuse two open projects.
 /// Words that spell a longer open project name do not also name a shorter one.
 fn names(text: &str, project: &str, open: &[&str]) -> bool {
     let loose = |name: &str| !open.iter().any(|o| *o != name && spaced(o) == spaced(name));
@@ -1126,7 +1124,6 @@ fn wait_to_start(core: &Core, caller: &str, target: &str, deadline: Instant) -> 
     wait_for_room(core, caller, deadline).map_err(|e| e.message)
 }
 
-/// The captain's model, or a cheaper one of its provider for a smaller job.
 fn job_model(core: &Core, captain: &str, size: &str) -> Option<(Provider, String, Option<String>)> {
     let (provider, own, effort) = core.lock().thread(captain).map(|t| (t.provider, t.model.clone(), t.effort.clone()))?;
     let rank = model_rank(core, provider, &own);
@@ -1140,7 +1137,6 @@ fn job_model(core: &Core, captain: &str, size: &str) -> Option<(Provider, String
     Some((provider, model, effort))
 }
 
-/// Puts a project's hand on the model this job needs. A bigger job waits for the hand rather than queue on a smaller model.
 fn size_job(core: &Arc<Core>, captain: &str, hand: &str, size: &str, deadline: Instant) -> Result<(), String> {
     let Some((provider, model, effort)) = job_model(core, captain, size) else { return Ok(()) };
     let (current, busy) = core.lock().thread(hand).map(|t| ((t.provider, t.model.clone(), t.effort.clone()), t.busy())).ok_or("that captain is gone")?;

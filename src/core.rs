@@ -1346,12 +1346,10 @@ impl Core {
         let mut jobs = self.captain_jobs.lock().unwrap();
         let sent = jobs.entry((captain.to_string(), worker.to_string())).or_default();
         sent.push(message);
-        // A captain sends at most eight tasks a message, so this keeps every one still waiting.
         let spare = sent.len().saturating_sub(16);
         sent.drain(..spare);
     }
 
-    /// Stop `worker` only while the last thing asked of it is a task `captain` sent, checked in the same step as the stop.
     pub(crate) fn stop_captain_job(self: &Arc<Self>, captain: &str, worker: &str) -> bool {
         let sent = self.captain_jobs.lock().unwrap().get(&(captain.to_string(), worker.to_string())).cloned().unwrap_or_default();
         self.stop_threads(worker, true, false, &|t| {
@@ -2865,7 +2863,6 @@ impl Core {
         (total > 0).then(|| (st.children(lead).filter(|c| !c.busy()).count(), total))
     }
 
-    /// False when `still` no longer holds for the thread, or nothing was running.
     fn stop_threads(self: &Arc<Self>, thread: &str, cascade: bool, rebuild: bool, still: &dyn Fn(&Thread) -> bool) -> bool {
         let stopping = self.update(|st| {
             if !st.thread(thread).is_some_and(still) {
