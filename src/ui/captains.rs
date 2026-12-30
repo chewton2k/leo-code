@@ -22,10 +22,10 @@ const ROLES: [Role; 5] = [
     Role { name: "Helper", captain: "Mochi", sprite: "mochi", job: "", skills: "" },
 ];
 
-const BLOCK_MIN: f32 = 92.0;
-const BLOCK_HEIGHT: f32 = 38.0;
+const BLOCK_MIN: f32 = 68.0;
+const BLOCK_HEIGHT: f32 = 70.0;
 const GAP: f32 = 4.0;
-const ART: f32 = 24.0;
+const ART: f32 = 28.0;
 
 fn push_skill(skills: &mut Vec<String>, raw: &str) {
     let name = raw.trim();
@@ -121,13 +121,13 @@ fn crew<'a>(captain: &'a str, all: &'a [Thread]) -> impl Iterator<Item = &'a Thr
 fn status(captain: &Thread, all: &[Thread]) -> (&'static str, Color32, Pose) {
     let crew = || crew(&captain.id, all);
     if captain.status == Status::WaitingApproval || crew().any(|t| t.status == Status::WaitingApproval) {
-        ("Needs you", p().warn, Pose::Still)
+        ("needs you", p().warn, Pose::Still)
     } else if captain.busy() || crew().any(Thread::busy) {
-        ("Working", p().agent, Pose::Working)
+        ("working", p().agent, Pose::Working)
     } else if captain.status == Status::Failed {
-        ("Failed", p().bad, Pose::Still)
+        ("failed", p().bad, Pose::Still)
     } else {
-        ("Idle", p().faint, Pose::Asleep)
+        ("idle", p().faint, Pose::Asleep)
     }
 }
 
@@ -777,14 +777,14 @@ impl App {
             ui.data_mut(|d| d.remove::<f64>(start));
         }
         let pose = if hovered && pose == Pose::Asleep { Pose::Still } else { pose };
-        let at = egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y - jump), egui::Vec2::splat(ART));
+        let at = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 21.0 - jump), egui::Vec2::splat(ART));
         sprite(&mut ui.new_child(egui::UiBuilder::new().max_rect(at)), art, ART, pose);
-        let area = rect.with_min_x(rect.left() + 38.0).with_min_y(rect.top() + 4.0).with_max_x(rect.right() - 12.0);
-        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::Min)));
+        let area = rect.shrink2(egui::vec2(4.0, 0.0)).with_min_y(rect.top() + 39.0);
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::Center)));
         inner.spacing_mut().item_spacing.y = 0.0;
         inner.style_mut().interaction.selectable_labels = false;
         inner.add(egui::Label::new(RichText::new(name).font(medium(12.0)).color(p().text)).truncate());
-        inner.add(egui::Label::new(RichText::new(word).size(11.0).color(color)).truncate());
+        inner.label(RichText::new(word).size(11.0).color(color));
         response.on_hover_text(name)
     }
 
@@ -794,11 +794,11 @@ impl App {
         let selected = self.thread.as_deref() == Some(thread.id.as_str()) && !self.show_agents;
         let response = self.block(ui, width, &captain.name, &captain.sprite, word, color, pose, selected);
         if thread.muted {
-            let at = response.rect.left_top() + egui::vec2(6.0, 6.0);
+            let at = response.rect.left_top() + egui::vec2(10.0, 10.0);
             ui.painter().text(at, egui::Align2::CENTER_CENTER, icon::BELL_SLASH, crate::theme::icon_font(10.0), p().faint);
         }
         for (i, _) in crew(&thread.id, all).filter(|t| t.busy()).enumerate().take(3) {
-            let min = egui::pos2(response.rect.right() - 13.0, response.rect.top() + 3.0 + i as f32 * 11.0);
+            let min = egui::pos2(response.rect.right() - 13.0, response.rect.top() + 6.0 + i as f32 * 12.0);
             let at = egui::Rect::from_min_size(min, egui::Vec2::splat(10.0));
             sprite(&mut ui.new_child(egui::UiBuilder::new().max_rect(at)), HANDS[i % HANDS.len()], 10.0, Pose::Working);
         }

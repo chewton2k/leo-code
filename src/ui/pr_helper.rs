@@ -136,15 +136,6 @@ impl App {
         self.set_panel(true);
     }
 
-    pub(super) fn sidebar_pulls(&mut self, number: Option<u64>) {
-        let Some(project) = self.project.clone() else { return };
-        self.pull_browser.sync(project, self.thread.clone());
-        self.pull_browser.detail = number.map(|n| Detail { number: Some(n), ..Default::default() });
-        self.pull_browser.issue = None;
-        self.editor.tab = changes::RightTab::Pulls;
-        self.set_panel(true);
-    }
-
     pub(super) fn open_pull(&mut self, url: String) {
         let Some(project) = self.project.clone() else { return };
         let Some(Ok(entry)) = github::pasted(&url, &url) else { return };
