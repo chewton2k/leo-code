@@ -331,6 +331,14 @@ impl Palette {
         if self.dark { self.tint.lerp_to_gamma(self.text, 0.13) } else { self.raised }
     }
 
+    pub fn find_highlight(&self, current: bool) -> (Color32, Stroke) {
+        if self.dark {
+            (Color32::from_white_alpha(if current { 70 } else { 38 }), if current { Stroke::new(1.0, Color32::from_white_alpha(165)) } else { Stroke::NONE })
+        } else {
+            (Color32::from_black_alpha(if current { 44 } else { 24 }), if current { Stroke::new(1.0, Color32::from_black_alpha(115)) } else { Stroke::NONE })
+        }
+    }
+
     pub fn shimmer(&self) -> Color32 {
         if self.dark {
             self.tint.lerp_to_gamma(self.text, 0.08)

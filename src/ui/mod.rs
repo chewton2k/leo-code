@@ -1022,7 +1022,7 @@ impl App {
             }
             return false;
         }
-        if self.approval_shortcut(ui) {
+        if self.remote_approval_shortcut(ui) || self.approval_shortcut(ui) {
             return false;
         }
         if self.keys.consume(ctx, Action::Sidebar) {

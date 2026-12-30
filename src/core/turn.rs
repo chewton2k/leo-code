@@ -543,7 +543,6 @@ impl Core {
                         && let Some((task, _)) = unfinished_request(t)
                     {
                         (t.resume_at, t.resume_text) = (Some(at), Some(task));
-                        t.items.push(Item::new(Kind::Notice, format!("Resumes at {}", reset_label(at))));
                     }
                     t.items.push(Item::new(Kind::Notice, why));
                     None

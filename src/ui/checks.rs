@@ -124,6 +124,146 @@ pub(super) fn row_mark(ui: &mut Ui, glyph: &str, color: Color32) {
     ui.painter().text(slot.center(), egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(18.0), color);
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct GoalSetup<'a> {
+    command: &'a str,
+    direction: &'a str,
+    target: Option<f64>,
+}
+
+impl<'a> GoalSetup<'a> {
+    fn parse(text: &'a str) -> Option<Self> {
+        let (direction, body) = text.split_once(" `")?;
+        if !matches!(direction, "lower" | "raise") {
+            return None;
+        }
+        let (command, target) = body.rsplit_once('`')?;
+        let target = match target {
+            "" => None,
+            target => Some(target.strip_prefix(" to ")?.parse().ok()?),
+        };
+        Some(Self { command, direction, target })
+    }
+
+    pub(super) fn observe(active: &mut Option<Self>, item: &'a Item) {
+        if item.kind != Kind::Notice {
+            return;
+        }
+        if let Some(text) = item.text.strip_prefix("Goal set: ") {
+            *active = text.strip_suffix(". leo measures it after each turn").and_then(Self::parse);
+        } else if item.text == "Goal off" {
+            *active = None;
+        }
+    }
+}
+
+struct GoalRound<'a> {
+    title: String,
+    values: String,
+    progress: String,
+    mark: &'static str,
+    tone: Tone,
+    stopped: Option<&'a str>,
+}
+
+fn goal_round<'a>(text: &'a str, setup: Option<GoalSetup<'_>>) -> Option<GoalRound<'a>> {
+    let (values, rest) = text.strip_prefix("Metric ")?.split_once(" · best ")?;
+    let (best, iteration) = rest.split_once(" · iteration ")?;
+    let (iteration, stopped) = iteration.split_once(". Stopped: ").map_or((iteration, None), |(n, why)| (n, Some(why)));
+    let (n, total) = iteration.split_once('/')?;
+    let n: usize = n.parse().ok()?;
+    let total: usize = total.parse().ok()?;
+    let (prev, current) = values.split_once(" -> ").map_or((None, values), |(a, b)| (Some(a), b));
+    let value: f64 = current.parse().ok()?;
+    let delta = prev.and_then(|v| v.parse::<f64>().ok()).map(|v| value - v).unwrap_or(0.0);
+    let mark = if delta < 0.0 { icon::ARROW_DOWN } else if delta > 0.0 { icon::ARROW_UP } else { icon::MINUS };
+    let tone = match (setup, delta) {
+        (Some(setup), d) if d != 0.0 => {
+            if (d > 0.0) == (setup.direction == "raise") { Tone::Good } else { Tone::Bad }
+        }
+        _ => Tone::Quiet,
+    };
+    let progress = match setup.and_then(|s| s.target.map(|target| if s.direction == "raise" { target - value } else { value - target })) {
+        Some(left) if left <= 0.0 => "Target reached".into(),
+        Some(left) if left < 0.000001 => format!("{left:.2e} to go"),
+        Some(left) => format!("{} to go", format!("{left:.6}").trim_end_matches('0').trim_end_matches('.')),
+        None => format!("best {best}"),
+    };
+    let title = if prev.is_some() { format!("Round {} of {total}", n.saturating_sub(1)) } else { "Baseline".into() };
+    let values = prev.map_or_else(|| current.to_owned(), |before| format!("{before} → {current}"));
+    Some(GoalRound { title, values, progress, mark, tone, stopped })
+}
+
+pub(super) fn goal_row(ui: &mut Ui, text: &str, active: Option<GoalSetup<'_>>) -> bool {
+    let setup = text.strip_prefix("Goal set: ").and_then(|s| s.strip_suffix(". leo measures it after each turn")).and_then(GoalSetup::parse)
+        .map(|setup| (setup, None))
+        .or_else(|| {
+            let status = text.strip_prefix("Goal: ")?;
+            GoalSetup::parse(status).map(|setup| (setup, None)).or_else(|| {
+                let (setup, reading) = status.rsplit_once(" · now ")?;
+                Some((GoalSetup::parse(setup)?, Some(reading)))
+            })
+        });
+    let row = if let Some((setup, reading)) = setup {
+        let right = setup.target.map_or_else(|| setup.direction.to_owned(), |target| format!("{} to {target}", setup.direction));
+        let command = reading.map_or_else(|| setup.command.to_owned(), |reading| format!("{} · now {reading}", setup.command));
+        ("Goal".into(), command, right, icon::TARGET, Tone::Quiet, None)
+    } else if let Some(round) = goal_round(text, active) {
+        let right = if round.stopped.is_some_and(|why| why != "target reached") { "Stopped".into() } else { round.progress };
+        (round.title, round.values, right, round.mark, round.tone, round.stopped)
+    } else {
+        return false;
+    };
+    let (title, values, progress, mark, tone, stopped) = row;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    hairline(ui);
+    flat_row(ui, |ui| {
+        let width = ui.available_width() * 0.42;
+        ui.scope(|ui| {
+            ui.set_max_width(width);
+            let label = ui.add(egui::Label::new(RichText::new(&progress).size(12.0).color(tone.color())).truncate().selectable(false));
+            if let Some(why) = stopped {
+                label.on_hover_text(format!("{progress} · {why}"));
+            } else if label.rect.width() >= width {
+                label.on_hover_text(progress);
+            }
+        });
+    }, |ui| {
+        row_mark(ui, mark, tone.color());
+        ui.add(egui::Label::new(RichText::new(title).color(p().text)).selectable(false));
+        ui.add(egui::Label::new(RichText::new(&values).font(code_mono(12.0)).color(p().faint)).truncate().selectable(false)).on_hover_text(values);
+    });
+    true
+}
+
+#[cfg(test)]
+mod goal_tests {
+    use super::*;
+
+    #[test]
+    fn stored_goal_notices_keep_the_command_and_show_each_round_against_its_goal() {
+        let set = Item::new(Kind::Notice, "Goal set: lower `./bench.sh` to 40. leo measures it after each turn");
+        let mut goal = None;
+        GoalSetup::observe(&mut goal, &set);
+        assert_eq!(goal.unwrap().command, "./bench.sh");
+        let baseline = goal_round("Metric 61 · best 61 · iteration 1/10", goal).unwrap();
+        assert_eq!(baseline.title, "Baseline");
+        let better = goal_round("Metric 61 -> 52 · best 52 · iteration 2/10", goal).unwrap();
+        assert_eq!((better.title.as_str(), better.values.as_str(), better.progress.as_str()), ("Round 1 of 10", "61 → 52", "12 to go"));
+        assert_eq!(better.mark, icon::ARROW_DOWN);
+        assert!(better.tone == Tone::Good);
+        let worse = goal_round("Metric 52 -> 55 · best 52 · iteration 3/10", goal).unwrap();
+        assert_eq!(worse.mark, icon::ARROW_UP);
+        assert!(worse.tone == Tone::Bad);
+        let raise = GoalSetup::parse("raise `echo `./bench.sh`` to 60").unwrap();
+        assert_eq!(raise.command, "echo `./bench.sh`");
+        let reached = goal_round("Metric 52 -> 61 · best 61 · iteration 2/10. Stopped: target reached", Some(raise)).unwrap();
+        assert!(reached.tone == Tone::Good);
+        assert_eq!(reached.progress, "Target reached");
+        assert!(goal_round("Metric failed: no result", goal).is_none());
+    }
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     id: egui::Id,

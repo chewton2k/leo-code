@@ -304,6 +304,15 @@ pub(super) fn pending_approval(t: &Thread) -> Option<&Item> {
         .flatten()
 }
 
+pub(super) fn approval_key(ui: &Ui) -> Option<(Key, egui::Modifiers)> {
+    ui.input(|i| i.events.iter().find_map(|event| match event {
+        egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. }
+            if modifiers.matches_exact(egui::Modifiers::COMMAND) => Some((Key::Enter, *modifiers)),
+        e if first_escape(e) => Some((Key::Escape, egui::Modifiers::NONE)),
+        _ => None,
+    }))
+}
+
 pub(super) fn pending_question(t: &Thread) -> Option<(&Item, Vec<Question>)> {
     let open = t.items.iter().rev().filter(|i| matches!(i.kind, Kind::Approval { answer: None, .. }));
     open.filter_map(|i| i.questions().filter(|asked| !asked.is_empty()).map(|asked| (i, asked))).next()
@@ -1208,23 +1217,11 @@ impl App {
 
     pub(super) fn approval_shortcut(&self, ui: &Ui) -> bool {
         let ctx = ui.ctx();
-        let Some((key, modifiers)) = ui.input(|i| i.events.iter().find_map(|event| match event {
-            egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. }
-                if modifiers.matches_exact(egui::Modifiers::COMMAND) => Some((Key::Enter, *modifiers)),
-            e if first_escape(e) => Some((Key::Escape, egui::Modifiers::NONE)),
-            _ => None,
-        })) else { return false };
+        let Some((key, modifiers)) = approval_key(ui) else { return false };
         let Some(thread) = self.thread.as_deref() else { return false };
         let edit = draft_id().with(thread);
         if !self.draft.is_empty() || has_images(self.draft_key()) || PASTING.load(Relaxed) > 0
-            || self.page_open() || self.remote_open() || self.show_settings || self.issues.is_some() || self.import.is_some()
-            || self.usage_window.is_some() || self.find.is_some() || self.selection_bar.is_some() || self.review.confirm.is_some()
-            || self.terminal_focused() || self.opening.is_some() || self.editor.expanded && self.show_changes
-            || self.escape_text_edit.is_some_and(|id| id != edit) || ctx.memory(|m| m.focused().is_some_and(|id| id != edit))
-            || egui::Popup::is_any_open(ctx) || menu_open(ctx) || self.sidebar_wants_escape(ctx)
-            || ctx.memory(|m| m.top_modal_layer().is_some()) || self.show_changes && ctx.viewport_rect().width() < changes::OVERLAY_BELOW
-            || ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new("lineage-open-id")).and_then(|id| d.get_temp::<bool>(id)).unwrap_or(false))
-            || ui.input(|i| !i.raw.dropped_files.is_empty() || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::Text(_))))
+            || self.remote_open() || self.find.is_some() || self.approval_input_blocked(ui, edit)
         {
             return false;
         }
@@ -1234,6 +1231,18 @@ impl App {
         }
         self.core.answer(thread, &id, key == Key::Enter);
         true
+    }
+
+    pub(super) fn approval_input_blocked(&self, ui: &Ui, edit: egui::Id) -> bool {
+        let ctx = ui.ctx();
+        self.page_open() || self.show_settings || self.issues.is_some() || self.import.is_some()
+            || self.usage_window.is_some() || self.selection_bar.is_some() || self.review.confirm.is_some()
+            || self.terminal_focused() || self.opening.is_some() || self.editor.expanded && self.show_changes
+            || self.escape_text_edit.is_some_and(|id| id != edit) || ctx.memory(|m| m.focused().is_some_and(|id| id != edit))
+            || egui::Popup::is_any_open(ctx) || menu_open(ctx) || self.sidebar_wants_escape(ctx)
+            || ctx.memory(|m| m.top_modal_layer().is_some()) || self.show_changes && ctx.viewport_rect().width() < changes::OVERLAY_BELOW
+            || ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new("lineage-open-id")).and_then(|id| d.get_temp::<bool>(id)).unwrap_or(false))
+            || ui.input(|i| !i.raw.dropped_files.is_empty() || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::Text(_))))
     }
 
     pub(super) fn composer(&mut self, ui: &mut Ui, t: Option<&Thread>, stop_shortcut: bool) {
@@ -2090,14 +2099,35 @@ impl App {
     fn failure_banner(&self, ui: &mut Ui, t: &Thread, height: f32) {
         let Some(notice) = shown_failure(ui, t) else { return };
         let dismiss = dismissed_failure(t);
+        let spent = crate::core::usage_spent(&notice.text);
+        let (title, detail) = if spent {
+            let detail = t.resume_at.map_or_else(|| notice.text.clone(), |at| {
+                let wait = at.saturating_sub(crate::core::unix_now());
+                ui.ctx().request_repaint_after(Duration::from_secs(60));
+                if wait > 0 {
+                    format!("resumes by itself at {}, in {}", crate::core::clock(at).replace(' ', ""), super::limits::countdown(wait))
+                } else {
+                    "resumes by itself shortly".into()
+                }
+            });
+            (format!("{} is out of usage", super::limits::plan_name(t.provider)), detail)
+        } else {
+            let (title, detail) = failure_copy(&notice.text);
+            (title.into(), detail.into())
+        };
         card(p().raised).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
-                ui.label(ico(icon::WARNING_CIRCLE).color(p().bad));
+                let (glyph, color) = if spent { (icon::CLOCK, p().warn) } else { (icon::WARNING_CIRCLE, p().bad) };
+                ui.label(ico(glyph).color(color));
                 egui::ScrollArea::vertical().id_salt(("failure-text", &t.id, t.turn)).max_height(height).min_scrolled_height(0.0).show(
                     ui,
                     |ui| {
-                        ui.add(egui::Label::new(RichText::new(&notice.text).color(p().text)).wrap());
+                        let mut copy = egui::text::LayoutJob::default();
+                        copy.append(&title, 0.0, egui::TextFormat::simple(medium(14.0), p().text));
+                        copy.append("  ", 0.0, egui::TextFormat::simple(writing(13.0), p().muted));
+                        copy.append(&detail, 0.0, egui::TextFormat::simple(writing(13.0), p().muted));
+                        ui.add(egui::Label::new(copy).wrap());
                     },
                 );
             });
@@ -2105,7 +2135,6 @@ impl App {
                 let st = self.core.lock();
                 (st.settings.clone(), st.codex_models.clone(), st.agy_models.clone())
             };
-            let spent = crate::core::usage_spent(&notice.text);
             let next_provider = settings.fallback_providers(t.provider, &t.tried_providers).into_iter().next();
             let other = next_provider.map(|p| {
                 let prefs = settings.prefs(p);
@@ -2114,44 +2143,44 @@ impl App {
                     Provider::Codex => (codex_models.first().map(|(id, _)| id.as_str()).unwrap_or("default"), None),
                     Provider::Agy => (agy_models.first().map(|(id, _)| id.as_str()).unwrap_or("gemini-helium"), Some("medium")),
                 };
-                (p, p.short_label(), prefs.model.clone(), prefs.effort.clone(), fallback_model, fallback_effort)
+                (p, super::limits::plan_name(p), prefs.model.clone(), prefs.effort.clone(), fallback_model, fallback_effort)
             });
-            ui.horizontal(|ui| {
+            let request = crate::core::unfinished_request(t);
+            let retry = || {
+                if let Some((text, attached)) = &request {
+                    self.core.send_with(&t.id, text, attached.iter().map(PathBuf::from).collect());
+                }
+            };
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 let other = other.filter(|_| spent);
                 let switches = other.is_some();
-                if let Some((provider, name, model, effort, fallback_model, fallback_effort)) = other
-                    && ui.add(primary_button(&format!("Continue with {name}"))).clicked()
-                {
-                    let model = if model.is_empty() { fallback_model } else { model.as_str() };
-                    let effort = if effort.is_empty() { fallback_effort } else { Some(effort.as_str()) };
-                    self.core.switch_provider(&t.id, provider, model, effort);
-                }
-                let request = crate::core::unfinished_request(t);
-                let retry = || {
-                    if let Some((text, attached)) = &request {
-                        self.core.send_with(&t.id, text, attached.iter().map(PathBuf::from).collect());
+                let more = toggle_button(ui, icon::DOTS_THREE, "More actions", "", false);
+                egui::Popup::menu(&more).show(|ui| {
+                    if switches && request.is_some() && ui.button("Retry").clicked() {
+                        retry();
                     }
-                };
-                if !switches && request.is_some() && ui.add(primary_button("Retry")).clicked() {
-                    retry();
-                }
-                if t.resume_at.is_some() && ui.button("Cancel resume").on_hover_text("Do not send again after the reset").clicked() {
-                    self.core.cancel_resume(&t.id);
-                }
-                if ui.add(egui::Button::new("Dismiss").frame_when_inactive(false)).clicked() {
-                    ui.data_mut(|d| d.insert_temp(dismiss, t.turn));
-                    ui.ctx().request_repaint();
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let more = toggle_button(ui, icon::DOTS_THREE, "More actions", "", false);
-                    egui::Popup::menu(&more).show(|ui| {
-                        if switches && request.is_some() && ui.button("Retry").clicked() {
-                            retry();
-                        }
-                        if ui.button("Copy error").clicked() {
-                            ui.ctx().copy_text(notice.text.clone());
-                        }
-                    });
+                    if ui.button("Copy error").clicked() {
+                        ui.ctx().copy_text(notice.text.clone());
+                    }
+                });
+                ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
+                    if let Some((provider, name, model, effort, fallback_model, fallback_effort)) = other
+                        && ui.add(primary_button(&format!("Continue with {name}")).logo(provider).wrap()).clicked()
+                    {
+                        let model = if model.is_empty() { fallback_model } else { model.as_str() };
+                        let effort = if effort.is_empty() { fallback_effort } else { Some(effort.as_str()) };
+                        self.core.switch_provider(&t.id, provider, model, effort);
+                    }
+                    if !switches && request.is_some() && ui.add(primary_button("Retry")).clicked() {
+                        retry();
+                    }
+                    if t.resume_at.is_some() && ui.button("Cancel resume").on_hover_text("Do not send again after the reset").clicked() {
+                        self.core.cancel_resume(&t.id);
+                    }
+                    if ui.add(egui::Button::new("Dismiss").frame_when_inactive(false)).clicked() {
+                        ui.data_mut(|d| d.insert_temp(dismiss, t.turn));
+                        ui.ctx().request_repaint();
+                    }
                 });
             });
         });
@@ -2191,16 +2220,35 @@ fn dismissed_failure(t: &Thread) -> egui::Id {
     egui::Id::new(("dismissed-failure", &t.id))
 }
 
+fn failure_copy(text: &str) -> (&str, &str) {
+    let low = text.to_ascii_lowercase();
+    if ["stream ended", "disconnect", "connection closed", "connection failed", "stopped during this turn", "exited unexpectedly"]
+        .iter().any(|phrase| low.contains(phrase))
+    {
+        ("The reply was cut off", "the connection closed before it finished")
+    } else {
+        ("The request failed", text)
+    }
+}
+
 pub(super) fn shown_failure<'a>(ui: &Ui, t: &'a Thread) -> Option<&'a Item> {
     if t.status != Status::Failed || ui.data(|d| d.get_temp::<u64>(dismissed_failure(t))) == Some(t.turn) {
         return None;
     }
-    t.items.iter().rev().find(|item| item.kind == Kind::Notice && !super::thread::model_switch_notice(&item.text))
+    t.items.iter().rev().find(|item| item.kind == Kind::Notice && !super::thread::model_switch_notice(&item.text) && !super::thread::legacy_resume_notice(item))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_copy_explains_a_cut_off_reply_and_keeps_other_details() {
+        for error in ["Claude stopped during this turn. Send again to continue", "stream ended (connection failed)", "Antigravity exited unexpectedly"] {
+            assert_eq!(failure_copy(error), ("The reply was cut off", "the connection closed before it finished"));
+        }
+        assert_eq!(failure_copy("API Error: 500 broke"), ("The request failed", "API Error: 500 broke"));
+    }
 
     #[test]
     fn only_leos_own_commands_skip_the_agent() {

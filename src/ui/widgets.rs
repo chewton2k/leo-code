@@ -1281,6 +1281,7 @@ pub(super) struct PressButton {
     ink: Color32,
     min_size: egui::Vec2,
     truncate: bool,
+    wrap: bool,
     medium_weight: bool,
     logo: Option<crate::state::Provider>,
     glyph: bool,
@@ -1306,6 +1307,11 @@ impl PressButton {
         self.truncate = true;
         self
     }
+
+    pub(super) fn wrap(mut self) -> Self {
+        self.wrap = true;
+        self
+    }
 }
 
 impl egui::Widget for PressButton {
@@ -1319,16 +1325,20 @@ impl egui::Widget for PressButton {
         let enabled = ui.is_enabled();
         let ink = if enabled { self.ink } else { self.ink.gamma_multiply(0.5) };
         let fill = if enabled { self.fill } else { self.fill.gamma_multiply(0.5) };
-        let max_text_w = if self.truncate {
+        let lead = if self.logo.is_some() { 20.0 } else { 0.0 };
+        let max_text_w = if self.wrap {
+            (ui.max_rect().width() - pad.x * 2.0 - lead).max(16.0)
+        } else if self.truncate {
             (ui.available_width() - pad.x * 2.0).max(16.0)
         } else {
             f32::INFINITY
         };
         let mut job = egui::text::LayoutJob::simple(self.text.clone(), font, ink, max_text_w);
-        job.wrap.max_rows = 1;
+        if !self.wrap {
+            job.wrap.max_rows = 1;
+        }
         job.wrap.break_anywhere = self.truncate;
         let galley = ui.painter().layout_job(job);
-        let lead = if self.logo.is_some() { 20.0 } else { 0.0 };
         let desired = (galley.size() + pad * 2.0 + egui::vec2(lead, 0.0)).max(self.min_size);
         let desired = if self.truncate {
             egui::vec2(desired.x.min(ui.available_width().max(self.min_size.x)), desired.y)
@@ -1369,6 +1379,7 @@ pub(super) fn primary_button(text: &str) -> PressButton {
         ink: p().on_accent,
         min_size: egui::vec2(0.0, 28.0),
         truncate: false,
+        wrap: false,
         medium_weight: true,
         logo: None,
         glyph: false,
@@ -1382,6 +1393,7 @@ pub(super) fn secondary_button(text: &str) -> PressButton {
         ink: p().text,
         min_size: egui::vec2(0.0, 28.0),
         truncate: false,
+        wrap: false,
         medium_weight: false,
         logo: None,
         glyph: false,

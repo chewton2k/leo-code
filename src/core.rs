@@ -6528,7 +6528,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn usage_limit_stores_a_resume_for_claude_and_codex() {
+    fn usage_limit_schedules_a_resume_without_a_separate_notice() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         let now = unix_now();
@@ -6539,9 +6539,8 @@ pub(crate) mod tests {
             let st = core.lock();
             let t = st.thread(&id).unwrap();
             assert_eq!((t.status, t.resume_at, t.resume_text.as_deref()), (Status::Failed, Some(now + 3600), Some("go")));
-            let n = t.items.len();
-            assert_eq!(t.items[n - 2].text, format!("Resumes at {}", reset_label(now + 3600)));
-            assert!(t.items[n - 1].text.contains("usage limit"));
+            assert!(!t.items.iter().any(|i| i.kind == Kind::Notice && i.text.starts_with("Resumes at ")));
+            assert!(t.items.last().unwrap().text.contains("usage limit"));
         }
         // Past or missing reset: nothing to resume at.
         core.update(|st| st.codex_limits = Some(Limits { used_percent: 100.0, window_mins: None, resets_at: Some(now - 5) }));
@@ -6553,6 +6552,9 @@ pub(crate) mod tests {
         core.finish_turn(&id, turn, TurnEnd::Failed("Usage limit reached: You've hit your limit, resets 3pm".into()));
         let at = core.lock().thread(&id).unwrap().resume_at.unwrap();
         assert!(at > now && at <= now + 86_400 + 3600 + 60 && clock(at - 60) == "3:00 pm");
+        let turn = failed_lead(&core, &id, Provider::Agy);
+        core.finish_turn(&id, turn, TurnEnd::Failed("quota exhausted, resets in 1h0m5s".into()));
+        assert!(core.lock().thread(&id).unwrap().resume_at.is_some_and(|at| at >= now + 3605));
         let turn = failed_lead(&core, &id, Provider::Claude);
         core.finish_turn(&id, turn, TurnEnd::Failed("API Error: 500 broke".into()));
         assert_eq!(core.lock().thread(&id).unwrap().resume_at, None);
