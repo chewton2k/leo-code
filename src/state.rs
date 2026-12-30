@@ -562,6 +562,8 @@ pub struct Fixing {
     pub turn: u64,
     /// The pull request's commit when it began, until leo has committed what the agent changed.
     pub from: Option<String>,
+    /// Merge when ready was on, and was switched off until leo knows whether the fix changes anything.
+    pub merge: bool,
 }
 
 /// What the person asked leo to do about pull request `number` of this thread.
@@ -898,6 +900,11 @@ impl Thread {
     /// Whether a finished fix has yet to be committed.
     pub fn uncommitted(&self) -> bool {
         self.harness.pull.fixing.as_ref().is_some_and(|f| f.from.is_some()) && self.status == Status::Idle && !self.last_turn_stopped
+    }
+
+    /// A fix is running or not committed yet, so merging when ready stays off.
+    pub fn fix_pending(&self) -> bool {
+        self.harness.pull.fixing.is_some() && (self.busy() || self.uncommitted())
     }
 
     pub fn can_remember_command(&self) -> bool {

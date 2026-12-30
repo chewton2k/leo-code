@@ -8807,7 +8807,7 @@ mod tests {
 
         r.core.edit(&r.id, |t| {
             t.walled = false;
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None, ..Default::default() });
         });
         assert_eq!(r.request("POST", &dismiss_path, &send, &valid_body).0, 200, "a finished fix leaves findings usable");
     }
@@ -8849,7 +8849,7 @@ mod tests {
         assert_eq!(post(&send_tok, &path, json!({"namespace": "patterns", "key": "w", "rule": "No."})).0, 403);
         r.core.edit(&r.id, |t| {
             t.walled = false;
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None, ..Default::default() });
         });
         assert_eq!(post(&send_tok, &path, json!({"namespace": "patterns", "key": "f", "rule": "No."})).0, 403);
     }

@@ -590,6 +590,7 @@ pub struct Core {
     repaint: Box<dyn Fn() + Send + Sync>,
     pub(crate) store: Store,
     hands: Mutex<()>,
+    captain_jobs: Mutex<HashMap<(String, String), Vec<String>>>,
     worktree_cleanup: Mutex<()>,
     closing: AtomicBool,
     process_start: Mutex<()>,
@@ -740,6 +741,7 @@ impl Core {
             repaint: Box::new(repaint),
             store,
             hands: Mutex::default(),
+            captain_jobs: Mutex::default(),
             worktree_cleanup: Mutex::new(()),
             closing: AtomicBool::new(false),
             process_start: Mutex::new(()),
@@ -1344,6 +1346,24 @@ impl Core {
         Some(id)
     }
 
+    pub(crate) fn note_captain_job(&self, captain: &str, worker: &str, message: String) {
+        let mut jobs = self.captain_jobs.lock().unwrap();
+        let sent = jobs.entry((captain.to_string(), worker.to_string())).or_default();
+        sent.push(message);
+        // A captain sends at most eight tasks a message, so this keeps every one still waiting.
+        let spare = sent.len().saturating_sub(16);
+        sent.drain(..spare);
+    }
+
+    /// Stop `worker` only while the last thing asked of it is a task `captain` sent, checked in the same step as the stop.
+    pub(crate) fn stop_captain_job(self: &Arc<Self>, captain: &str, worker: &str) -> bool {
+        let sent = self.captain_jobs.lock().unwrap().get(&(captain.to_string(), worker.to_string())).cloned().unwrap_or_default();
+        self.stop_threads(worker, true, false, &|t| {
+            let asked = t.items.iter().rev().find(|i| i.kind == Kind::User && i.detail.is_empty());
+            asked.is_some_and(|i| sent.contains(&i.text))
+        })
+    }
+
     pub fn set_captain(&self, thread: &str, captain: Captain) {
         self.update(|st| {
             let hands: Vec<String> = st.threads.iter()
@@ -1722,7 +1742,7 @@ impl Core {
         }
         // Sent again after its guard was lifted, a fix request still carries what strangers wrote. leo commits nothing for it.
         if !t.fixing() && crate::github::is_fix(&text) {
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: t.turn + 1, from: None });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: t.turn + 1, from: None, ..Default::default() });
         }
         if !t.is_worker() && !t.walled && !t.fixing() && !t.project.is_empty() && t.recall.is_none() && !text.starts_with('/') && !replied(t) {
             let hints = self.memory.context_hints(&self.store, &t.project, &crate::github::shown(&text), &t.id, 1200);
@@ -2805,13 +2825,13 @@ impl Core {
     /// Ask a thread and its busy workers to stop; each is confirmed by its provider or timed out.
     pub fn stop(self: &Arc<Self>, thread: &str) {
         self.end_measuring(thread);
-        self.stop_threads(thread, true, false);
+        self.stop_threads(thread, true, false, &|_| true);
     }
 
     /// Like `stop`, but leaves the thread's workers running.
     pub fn stop_only(self: &Arc<Self>, thread: &str) {
         self.end_measuring(thread);
-        self.stop_threads(thread, false, false);
+        self.stop_threads(thread, false, false, &|_| true);
     }
 
     /// Stop also ends a goal loop waiting on its metric; the thread is idle then, so `stop_threads` skips it.
@@ -2838,7 +2858,7 @@ impl Core {
     /// Stop a turn whose agent collapsed part of its context; `finish_turn` then starts it over in a fresh session.
     pub(crate) fn stop_for_rebuild(self: &Arc<Self>, thread: &str) {
         if self.lock().thread(thread).is_some_and(|t| t.context.rebuilding > 0) {
-            self.stop_threads(thread, false, true);
+            self.stop_threads(thread, false, true, &|_| true);
         }
     }
 
@@ -2849,8 +2869,12 @@ impl Core {
         (total > 0).then(|| (st.children(lead).filter(|c| !c.busy()).count(), total))
     }
 
-    fn stop_threads(self: &Arc<Self>, thread: &str, cascade: bool, rebuild: bool) {
+    /// False when `still` no longer holds for the thread, or nothing was running.
+    fn stop_threads(self: &Arc<Self>, thread: &str, cascade: bool, rebuild: bool, still: &dyn Fn(&Thread) -> bool) -> bool {
         let stopping = self.update(|st| {
+            if !st.thread(thread).is_some_and(still) {
+                return vec![];
+            }
             if let Some(t) = st.thread_mut_if(thread, |t| !t.harness.awaiting.is_empty() || !t.harness.jobs.is_empty()) {
                 t.harness.awaiting.clear();
                 if !rebuild {
@@ -2880,6 +2904,7 @@ impl Core {
             }
             stopping
         });
+        let stopped = !stopping.is_empty();
         for (id, provider, turn) in stopping {
             self.interrupt(&id, provider, turn);
             let core = self.clone();
@@ -2891,6 +2916,7 @@ impl Core {
                 }
             });
         }
+        stopped
     }
 
     /// Warn once per turn about a running thread with no provider output for `limit` and no tool step in
@@ -5223,7 +5249,7 @@ pub(crate) mod tests {
             st.settings.provider_order = vec![Provider::Claude, Provider::Agy, Provider::Codex];
             let t = st.thread_mut(&lead).unwrap();
             t.provider = Provider::Claude;
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None, ..Default::default() });
             begin_turn(t, "fix it".into());
         });
         assert_eq!(core.finish_turn(&lead, 1, TurnEnd::Failed("Usage limit reached".into())).unwrap().0, Provider::Codex);
@@ -6813,7 +6839,7 @@ pub(crate) mod tests {
         };
         let fix = crate::github::fix_request(&pr, &crate::github::no_logs(&pr), false);
         core.edit(&id, |t| {
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 2, from: Some("aaa".into()) });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 2, from: Some("aaa".into()), ..Default::default() });
             t.session = Some("s".into());
             t.items.extend([
                 Item::new(Kind::User, "first ask"),
@@ -6840,7 +6866,7 @@ pub(crate) mod tests {
         let (core2, id2) = thread(&dir);
         let fix2 = crate::github::fix_request(&pr, &crate::github::no_logs(&pr), false);
         core2.edit(&id2, |t| {
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: Some("aaa".into()) });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: Some("aaa".into()), ..Default::default() });
             t.items.extend([Item::new(Kind::User, fix2), Item::new(Kind::Assistant, "fix payload")]);
         });
         let fix_id = core2.lock().thread(&id2).unwrap().items[0].id.clone();
@@ -7180,7 +7206,7 @@ pub(crate) mod tests {
         let raw = crate::github::fix_request(&pr, &[crate::github::block("log", "log", "evil secret payload", 100)], false);
         assert!(!objective(&[Item::new(Kind::User, &raw)]).contains("evil secret payload"));
         core.edit(&id, |t| {
-            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None });
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None, ..Default::default() });
             t.items.push(Item::new(Kind::User, &raw));
         });
         core.set_goal(&id, "min cargo test");
@@ -7309,7 +7335,7 @@ pub(crate) mod tests {
         assert!(!prompt.contains("test-command"), "{prompt}");
 
         let fixing = core.new_thread(&project, Provider::Claude, "default", None);
-        core.edit(&fixing, |t| t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None }));
+        core.edit(&fixing, |t| t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None, ..Default::default() }));
         assert!(core.rule_eligible(&fixing).is_none());
         let (_, _, prompt, _) = core.prepare_send(&fixing, "add retry button", vec![]).unwrap();
         assert!(!prompt.contains("test-command"), "{prompt}");

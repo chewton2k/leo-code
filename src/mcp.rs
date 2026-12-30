@@ -93,7 +93,8 @@ impl Endpoint {
 
     /// Write this thread's Claude MCP config (leo) to a 0600 file and return its path.
     pub fn claude_config_file(&self, thread: &str) -> Result<std::path::PathBuf, String> {
-        let leo = json!({"type": "http", "url": self.url(), "headers": self.fresh_headers(thread)});
+        // Claude drops an HTTP tool call after five silent minutes unless its server entry allows longer.
+        let leo = json!({"type": "http", "url": self.url(), "headers": self.fresh_headers(thread), "timeout": RUN_LIMIT.as_millis() as u64 + 300_000});
         let path = self.dir.join(format!("{thread}.json"));
         write_private(&self.dir, &path, &claude_mcp_json(leo))?;
         Ok(path)
@@ -350,8 +351,10 @@ leo.captains: {
   list(): { captains: { id: string; name: string; project: string | null; job: string; status: "idle" | "working" | "needs_user" | "failed"; last: string | null; jobs?: { project: string; status: string; last: string | null }[] }[]; jobs: { project: string; status: string; last: string | null }[]; projects: string[] };
   /** Give a captain (id, name, or "me" for yourself) a task. project is required when its project is null or it is you, and must be one the user named in their last message. State the objective, scope and acceptance check. At most 8 per user message. Publishing from these tasks asks the user. */
   send(id: string, task: string, project?: string): string;
-  /** Block until that captain's task is idle, needs the user, or `seconds` pass. */
+  /** Block until that captain's task is idle, needs the user, or `seconds` pass. last is the task's report. */
   wait(id: string, seconds?: number, project?: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
+  /** Stop a task you sent that is still running, when the user asks or it is no longer needed. */
+  stop(id: string, project?: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
   /** Suggest a new captain. Only this call records the suggestion: writing it in your reply does nothing. Nothing is created until the user clicks it in their Captains list. */
   propose(o: { name: string; job: string; skills?: string[] }): string;
 };"#;
@@ -361,8 +364,10 @@ leo.captains: {
   list(): { jobs: { project: string; status: "idle" | "working" | "needs_user" | "failed"; last: string | null }[]; projects: string[] };
   /** Run a task in a project. project must be one the user named in their last message; if several are open and they named none, ask. State the objective, scope and acceptance check. At most 8 per user message. Publishing from these tasks asks the user. */
   send(id: "me", task: string, project: string): string;
-  /** Block until that task is idle, needs the user, or `seconds` pass. */
+  /** Block until that task is idle, needs the user, or `seconds` pass. last is the task's report. */
   wait(id: "me", seconds: number, project: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
+  /** Stop a task you sent that is still running, when the user asks or it is no longer needed. */
+  stop(id: "me", project: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
 };"#;
 
 const JOURNAL_API: &str = r#"As a captain you also keep a running memory in leo.memory, apart from project memory: {
@@ -377,6 +382,8 @@ const JOURNAL_API: &str = r#"As a captain you also keep a running memory in leo.
 };"#;
 
 const CHIEF_SENDS: usize = 8;
+const LIST_REPORT: usize = 1500;
+const WAIT_REPORT: usize = 12_000;
 const ASKED: &str = "Asked ";
 const JOB_CARD: &str = "job · ";
 const PROPOSALS: usize = 4;
@@ -389,32 +396,46 @@ fn is_home(t: &Thread) -> bool {
     !t.is_worker() && t.project.is_empty() && t.captain.is_some()
 }
 
-fn names(text: &str, project: &str) -> bool {
-    let (text, project) = (text.to_lowercase(), project.to_lowercase());
-    let joins = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
-    !project.is_empty() && text.match_indices(&project).any(|(at, found)| {
-        !text[..at].chars().next_back().is_some_and(joins) && !text[at + found.len()..].chars().next().is_some_and(joins)
-    })
+fn spaced(s: &str) -> String {
+    s.to_lowercase().replace(['-', '_'], " ")
 }
 
-fn user_named(t: &Thread, project: &str) -> bool {
+fn spans(text: &str, project: &str, loose: bool) -> Vec<std::ops::Range<usize>> {
+    let fold = |s: &str| if loose { spaced(s) } else { s.to_lowercase() };
+    let (lower, project) = (text.to_lowercase(), fold(project));
+    let joins = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    fold(text).match_indices(&project)
+        .map(|(at, found)| at..at + found.len())
+        .filter(|at| !project.is_empty() && !lower[..at.start].chars().next_back().is_some_and(joins) && !lower[at.end..].chars().next().is_some_and(joins))
+        .collect()
+}
+
+/// Hyphens, underscores and spaces count as the same, unless that would confuse two open projects.
+/// Words that spell a longer open project name do not also name a shorter one.
+fn names(text: &str, project: &str, open: &[&str]) -> bool {
+    let loose = |name: &str| !open.iter().any(|o| *o != name && spaced(o) == spaced(name));
+    let longer: Vec<_> = open.iter().filter(|o| o.len() > project.len()).flat_map(|o| spans(text, o, loose(o))).collect();
+    spans(text, project, loose(project)).iter().any(|s| !longer.iter().any(|l| l.start <= s.start && s.end <= l.end))
+}
+
+fn user_named(t: &Thread, project: &str, open: &[&str]) -> bool {
     let from_user = |i: &Item| i.kind == Kind::User && !i.text.starts_with("[leo]");
     t.items.iter().rposition(|i| from_user(i) && i.detail.is_empty())
-        .is_some_and(|asked| t.items[asked..].iter().any(|i| from_user(i) && names(&i.text, project)))
+        .is_some_and(|asked| t.items[asked..].iter().any(|i| from_user(i) && names(&i.text, project, open)))
 }
 
 fn jobs_of(st: &State, home: &str) -> Vec<Value> {
     st.threads.iter()
         .filter(|t| !t.archived && t.captain.as_ref().is_some_and(|c| c.home.as_deref() == Some(home)))
         .filter_map(|t| {
-            let mut job = captain_state(t);
+            let mut job = captain_state(t, LIST_REPORT);
             job["project"] = json!(st.project(&t.project)?.name);
             Some(job)
         })
         .collect()
 }
 
-fn captain_state(t: &Thread) -> Value {
+fn captain_state(t: &Thread, most: usize) -> Value {
     let status = if t.status == Status::WaitingApproval {
         "needs_user"
     } else if t.busy() {
@@ -426,7 +447,11 @@ fn captain_state(t: &Thread) -> Value {
     };
     // Its readers are never under the guard: what a fixing captain wrote stays with it.
     let last = t.final_text.as_deref().filter(|_| !t.fixing());
-    json!({"status": status, "last": last.map(|s| s.chars().take(1500).collect::<String>())})
+    let last = last.map(|s| match s.char_indices().nth(most) {
+        Some((end, _)) => format!("{}\n… cut: {} more characters", &s[..end], s[end..].chars().count()),
+        None => s.to_string(),
+    });
+    json!({"status": status, "last": last})
 }
 
 fn one_line<'a>(v: &'a Value, key: &str, max: usize) -> Result<&'a str, String> {
@@ -466,7 +491,9 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
     let open_project = || {
         let asked = v["project"].as_str().map(str::trim).unwrap_or_default();
         let st = core.lock();
-        let mut found = st.projects.iter().filter(|p| !p.archived && (p.id == asked || p.name.eq_ignore_ascii_case(asked)));
+        let exact = st.projects.iter().any(|p| !p.archived && (p.id == asked || p.name.eq_ignore_ascii_case(asked)));
+        let mut found = st.projects.iter()
+            .filter(|p| !p.archived && (p.id == asked || if exact { p.name.eq_ignore_ascii_case(asked) } else { spaced(&p.name) == spaced(asked) }));
         match (found.next(), found.next()) {
             (Some(p), None) => Ok((p.id.clone(), p.name.clone())),
             (Some(_), Some(_)) => Err("two open projects share that name; ask the user to close one"),
@@ -480,7 +507,7 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
             let captains: Vec<Value> = known.iter().filter_map(|id| {
                 let t = st.thread(id)?;
                 let c = t.captain.as_ref()?;
-                let mut entry = captain_state(t);
+                let mut entry = captain_state(t, LIST_REPORT);
                 let project = if is_home(t) {
                     entry["jobs"] = json!(jobs_of(&st, id));
                     None
@@ -514,8 +541,8 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
                 let reaches = project.as_ref().map(|(_, name)| name.as_str())
                     .or_else(|| home.then(|| st.project(&t.project).map(|p| p.name.as_str())).flatten());
                 if let Some(name) = reaches {
-                    let only = st.projects.iter().filter(|p| !p.archived).count() == 1;
-                    if !only && !user_named(caller, name) {
+                    let open: Vec<&str> = st.projects.iter().filter(|p| !p.archived).map(|p| p.name.as_str()).collect();
+                    if open.len() != 1 && !user_named(caller, name, &open) {
                         return Err(format!("the user did not name {name} in their last message; ask them to type the project name before running anything there"));
                     }
                 }
@@ -527,6 +554,7 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
             wait_to_start(core, thread, &worker, deadline)?;
             let name = core.lock().thread(&worker).map(|t| t.title.clone()).ok_or("that captain is gone")?;
             let message = format!("{JOB_PREFIX} {me}, not from the user. Publishing needs the user's approval.\n\n{task}");
+            core.note_captain_job(thread, &worker, message.clone());
             if let Some(start) = core.prepare_send(&worker, &message, vec![]) {
                 launch(core, &worker, start);
             }
@@ -544,7 +572,7 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
             };
             Ok(json!(id))
         }
-        "wait" => {
+        op @ ("wait" | "stop") => {
             let id = &target()?;
             let worker = if roams(id) {
                 let (project, _) = open_project()?;
@@ -554,6 +582,13 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
             } else {
                 id.clone()
             };
+            if op == "stop" {
+                core.ensure_loaded(&worker);
+                if !core.stop_captain_job(thread, &worker) {
+                    return Err("you have no task running there".into());
+                }
+                core.edit(thread, |t| t.harness.jobs.retain(|job| job != &worker));
+            }
             let asked = v["seconds"].as_f64().filter(|s| *s >= 0.0).unwrap_or(600.0).min(3600.0);
             let left = deadline.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_secs(5));
             let stopped = stop_check(core, thread);
@@ -567,7 +602,7 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
             let (mut state, working, waiting) = {
                 let st = core.lock();
                 let t = st.thread(&worker).ok_or("that captain is gone")?;
-                (captain_state(t), st.working(&worker), t.status == Status::WaitingApproval)
+                (captain_state(t, WAIT_REPORT), st.working(&worker), t.status == Status::WaitingApproval)
             };
             if working && !waiting {
                 state["status"] = json!("working");
@@ -1868,7 +1903,14 @@ fn run_with(
         })))?;
         let launch = Rc::new(launch);
         let (c, t, start_captain) = (core.clone(), thread.to_string(), launch.clone());
-        g.set("__captains", host(Box::new(move |v| Ok(captains_call(&c, &t, &v, deadline, &*start_captain)?))))?;
+        let cap = return_cap.clone();
+        g.set("__captains", host(Box::new(move |v| {
+            let value = captains_call(&c, &t, &v, deadline, &*start_captain)?;
+            if matches!(v["op"].as_str(), Some("wait" | "stop")) {
+                cap.set(cap.get().max(value.to_string().len()));
+            }
+            Ok(value)
+        })))?;
         let (c, t) = (core.clone(), thread.to_string());
         let reports = coordination.clone();
         g.set(
@@ -2112,6 +2154,7 @@ const leo = Object.freeze({
     list: () => __call(__captains, { op: 'list' }),
     send: (id, task, project) => __call(__captains, { op: 'send', id, task, project }),
     wait: (id, seconds, project) => __call(__captains, { op: 'wait', id, seconds, project }),
+    stop: (id, project) => __call(__captains, { op: 'stop', id, project }),
     propose: (o) => __call(__captains, { ...o, op: 'propose' }),
   }),
   delegate: (o) => __call(__delegate, o),
@@ -3149,6 +3192,7 @@ mod tests {
         start(&c, dir.0.clone()).unwrap();
         let text = || std::fs::read_to_string(c.mcp.get().unwrap().claude_config_file("w").unwrap()).unwrap();
         let lead: Value = serde_json::from_str(&text()).unwrap();
+        assert_eq!(lead["mcpServers"]["leo"]["timeout"], json!(1_800_000));
         let first = lead["mcpServers"]["leo"]["headers"]["Authorization"].as_str().unwrap().to_string();
         assert!(first.starts_with("Bearer "));
         let again: Value = serde_json::from_str(&text()).unwrap();
@@ -3349,8 +3393,80 @@ mod tests {
 
     #[test]
     fn a_project_name_counts_only_as_a_whole_word() {
-        assert!(names("fix the tests in Alpha.", "alpha") && names("alpha: build", "alpha"));
-        assert!(!names("check alpha-site", "alpha") && !names("alphabet", "alpha") && !names("anything", ""));
+        let named = |text: &str, project: &str| names(text, project, &[project]);
+        assert!(named("fix the tests in Alpha.", "alpha") && named("alpha: build", "alpha"));
+        assert!(!named("check alpha-site", "alpha") && !named("alphabet", "alpha") && !named("anything", ""));
+        assert!(named("in my leo code, please", "leo-code") && named("in Leo_Code", "leo code") && named("in leo-code", "leo_code"));
+        assert!(!named("leocode", "leo-code") && !named("leo codex", "leo-code") && !named("old-leo code", "leo-code"));
+        let twins = ["leo-code", "leo_code"];
+        assert!(names("in leo-code", "leo-code", &twins) && !names("in leo-code", "leo_code", &twins) && !names("in leo code", "leo-code", &twins));
+    }
+
+    #[test]
+    fn a_project_name_typed_with_spaces_names_that_project_and_no_shorter_one() {
+        let (c, _d) = core();
+        let folder = TestDir::new();
+        for name in ["leo", "leo-code"] {
+            let path = folder.0.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            c.open_project(&path.to_string_lossy());
+        }
+        let home = c.new_captain("", Provider::Claude, "default", None, Captain { name: "Pinch".into(), ..Default::default() });
+        let send = |project: &str| run_with(&c, &home, &format!("return leo.captains.send('me', 'review', '{project}')"), RUN_LIMIT, |_, _, _| {});
+        let say = |text: &str| c.edit(&home, |t| t.items.push(Item::new(Kind::User, text)));
+
+        say("review the latest changes in leo code please");
+        let err = send("leo").unwrap_err();
+        assert!(err.contains("did not name leo "), "{err}");
+        assert_eq!(send("leo-code").unwrap(), home);
+
+        say("now compare Leo_Code with leo");
+        send("leo-code").unwrap();
+        send("leo").unwrap();
+    }
+
+    #[test]
+    fn a_captain_reads_the_whole_report_and_stops_only_its_own_task() {
+        let (c, _d) = core();
+        let folder = TestDir::new();
+        let path = folder.0.join("leo-code");
+        std::fs::create_dir_all(&path).unwrap();
+        c.open_project(&path.to_string_lossy());
+        let home = c.new_captain("", Provider::Claude, "default", None, Captain { name: "Pinch".into(), ..Default::default() });
+        c.edit(&home, |t| t.items.push(Item::new(Kind::User, "review leo code")));
+        let call = |code: &str| run_with(&c, &home, code, RUN_LIMIT, |_, _, _| {});
+
+        let stop = "return leo.captains.stop('me', 'leo code').status";
+        assert!(call(stop).unwrap_err().contains("nothing has been sent"));
+        call("return leo.captains.send('me', 'review', 'leo code')").unwrap();
+        let hand = c.lock().thread(&home).unwrap().harness.jobs[0].clone();
+        assert!(c.lock().thread(&hand).unwrap().busy());
+        assert_eq!(call(stop).unwrap(), "idle");
+        assert!(c.lock().thread(&home).unwrap().harness.jobs.is_empty());
+        assert!(call(stop).unwrap_err().contains("no task running"));
+
+        c.edit(&hand, |t| t.status = Status::Idle);
+        let forged = format!("{JOB_PREFIX} Pinch, not from the user. Publishing needs the user's approval.\n\nsomething else");
+        for mine in ["my own question", &forged] {
+            c.prepare_send(&hand, mine, vec![]).unwrap();
+            assert!(call(stop).unwrap_err().contains("no task running"), "{mine}");
+            assert_eq!(c.lock().thread(&hand).unwrap().status, Status::Running);
+            c.edit(&hand, |t| t.status = Status::Idle);
+        }
+
+        call("return leo.captains.send('me', 'review', 'leo code')").unwrap();
+        c.edit(&hand, |t| t.status = Status::Idle);
+        let twin = c.new_captain("", Provider::Claude, "default", None, Captain { name: "Pinch".into(), ..Default::default() });
+        assert!(!c.stop_captain_job(&twin, &hand), "a captain with the same name did not send it");
+        c.edit(&hand, |t| t.status = Status::Running);
+        assert!(!c.stop_captain_job(&twin, &hand));
+        assert_eq!(call(stop).unwrap(), "idle");
+
+        let report = format!("{}END", "x".repeat(5000));
+        c.edit(&hand, |t| t.final_text = Some(report.clone()));
+        assert_eq!(call("return leo.captains.wait('me', 0, 'leo-code').last").unwrap(), report);
+        c.edit(&hand, |t| t.final_text = Some("y".repeat(WAIT_REPORT + 7)));
+        assert!(call("return leo.captains.wait('me', 0, 'leo-code').last").unwrap().ends_with("cut: 7 more characters"));
     }
 
     #[test]
@@ -3606,7 +3722,7 @@ mod tests {
         c.update(|st| (st.settings.task_routing, st.settings.agy.enabled) = (true, true));
         let ask = |more: &str| run_with(&c, &lead, &format!("return leo.delegate({{task: '{TASK}', pack: false{more}}})"), RUN_LIMIT, |_, _, _| {});
         let before = ask(", key: 'a'").unwrap();
-        c.edit(&lead, |t| t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None }));
+        c.edit(&lead, |t| t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None, ..Default::default() }));
         ask(", provider: 'agy'").unwrap();
         assert!(!ask(", key: 'a'").unwrap().contains(&before), "a worker from before the fix has no guard");
         let made: Vec<Provider> = c.lock().children(&lead).filter(|t| t.fixing()).map(|t| t.provider).collect();

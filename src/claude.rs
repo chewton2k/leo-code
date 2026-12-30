@@ -811,7 +811,8 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     }
                     crate::gate::Verdict::Block(why) => {
                         core.log_event("approval", id, json!({"how": "block", "rule": why}));
-                        let msg = format!("leo blocked this because it {why}. It is never allowed here; do the task another way, or say what you need in your reply.");
+                        let way = if why.ends_with("leo cannot read") { "change files with your edit tool instead of a generated script" } else { "do the task another way" };
+                        let msg = format!("leo blocked this because it {why}. It is never allowed here; {way}, or say what you need in your reply.");
                         core.edit_turn(id, turn, |t| t.items.push(Item::new(Kind::Notice, format!("Blocked a command that {why}"))));
                         let _ = proc.write(&deny_response(&request, &msg));
                         continue;
