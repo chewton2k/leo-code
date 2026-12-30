@@ -205,6 +205,11 @@ fn groups(state: &State, facts: &Facts) -> Value {
         })
         .collect();
 
+    let schedules: Vec<Value> = state.schedules.iter().filter_map(|task| {
+        let project = state.project(&task.project).filter(|p| !p.archived)?;
+        Some(info(&task.name, &project.name, on_off(task.enabled)))
+    }).collect();
+
     json!([
         {"label": "Connections", "screens": [
             screen("providers", "Providers", format!("{enabled} of {} on", Provider::ALL.len()), "Change providers on your Mac.", providers),
@@ -220,6 +225,7 @@ fn groups(state: &State, facts: &Facts) -> Value {
         ]},
         {"label": "Code", "screens": [
             screen("projects", "Projects", state.projects.len().to_string(), "Add and configure projects on your Mac.", projects),
+            screen("schedules", "Scheduled tasks", schedules.len().to_string(), "Manage scheduled tasks on your Mac.", schedules),
             screen("rows", "Thread rows", sort, "These change the sidebar on your Mac.", thread_rows),
         ]},
         {"label": "", "screens": [

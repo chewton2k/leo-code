@@ -37,6 +37,12 @@ const threadMoreBtn = byId("thread-more-btn");
 const jumpLatestBtn = byId("jump-latest");
 const composer = byId("composer");
 const composerBox = byId("composer-box");
+const newWhere = byId("new-where");
+const newProject = byId("new-project");
+const newFolder = byId("new-folder");
+const filesSearchBtn = byId("files-search-btn");
+const prLink = byId("pr-link");
+const folderChoices = new Map();
 const message = byId("message");
 const attachInput = byId("attach-input");
 const attachBtn = byId("attach-btn");
@@ -138,7 +144,7 @@ const STATUS_LABELS = {
   Cancelled: "Stopped",
 };
 const AGENT_GROUPS = [
-  { key: "needs", heading: "Needs your attention", muted: false, icon: "warning" },
+  { key: "needs", heading: "Needs you", muted: false, icon: "warning" },
   { key: "working", heading: "Working", muted: false, icon: "working" },
   { key: "failed", heading: "Failed", muted: false, icon: "xcircle" },
   { key: "stopping", heading: "Stopping", muted: false, icon: "stopcircle" },
@@ -168,7 +174,7 @@ const THEME_PRESETS = [
 const STRENGTHS = [["subtle", "Subtle"], ["normal", "Normal"], ["bright", "Bright"]];
 const CODE_SIZES = [["s", "Small", 12], ["m", "Medium", 13], ["l", "Large", 15]];
 const SORTS = [["recent", "Recent"], ["newest", "Newest"], ["az", "A to Z"], ["status", "Status"]];
-const SWIPES = [["archive", "Archive"], ["stop", "Stop"], ["off", "Off"]];
+const SWIPES = [["settle", "Settle"], ["archive", "Archive"], ["stop", "Stop"], ["off", "Off"]];
 const OFFLINE = "Offline. Showing the last synced settings. Edits pause until your Mac reconnects.";
 const SVG = "http://www.w3.org/2000/svg";
 const PATHS = {
@@ -211,6 +217,7 @@ const PATHS = {
   copy: ["M8.5 8.5h11v11h-11z", "M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"],
   branch: ["M7 3.3a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M7 16.3a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M17 6.3a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M7 7.7v8.6", "M17 10.7c0 3.3-4 3.3-10 3.8"],
   pr: ["M6.5 3.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M6.5 15.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M17.5 15.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z", "M6.5 8.2v7.6", "M17.5 15.8V9.5a3 3 0 0 0-3-3H12", "M14 4l-2.5 2.5L14 9"],
+  qr: ["M3 3h6v6H3z", "M15 3h6v6h-6z", "M3 15h6v6H3z", "M15 15h3v3h3v3h-6v-6", "M21 14v1"],
   phone: ["M7 2.8h10a2.4 2.4 0 0 1 2.4 2.4v13.6a2.4 2.4 0 0 1-2.4 2.4H7a2.4 2.4 0 0 1-2.4-2.4V5.2A2.4 2.4 0 0 1 7 2.8z", "M10.8 18.2h2.4"],
   dots: ["M6 12h.01", "M12 12h.01", "M18 12h.01"],
   laptop: ["M5 5h14a1.8 1.8 0 0 1 1.8 1.8v6.4A1.8 1.8 0 0 1 19 15H5a1.8 1.8 0 0 1-1.8-1.8V6.8A1.8 1.8 0 0 1 5 5z", "M2.5 19h19"],
@@ -247,11 +254,10 @@ const WALLED_FILE = "Walled threads cannot read non-image attachments.";
 const darkMedia = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
 const motionMedia = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
 const reducedMotion = () => Boolean(motionMedia?.matches) || Boolean(look().motion);
-const measureCanvas = document.createElement("canvas");
-const measureCtx = measureCanvas.getContext("2d");
 
 let token = stored();
 let pairing = false;
+let pairedMac = "";
 let pairingReq = 0;
 let view = { name: "home", arg: "" };
 let current = "";
@@ -280,11 +286,12 @@ let actionSheetOpen = false;
 let changesData = null;
 let changesThread = "";
 let changesChecksOpen = false;
+let changesScope = "thread";
 let changesChecksToggled = false;
 let changesFixing = false;
 let changesFixingThread = "";
 let changesErrorShown = false;
-const changesOpenFiles = new Set();
+const changesOpenFiles = new Map();
 const changesOpenLogs = new Set();
 const changesCheckLogs = new Map();
 let filesData = null;
@@ -1079,6 +1086,7 @@ async function pairFromHash(candidate) {
     keep(token);
     setLevel(paired.level);
     if (changed) {
+      pairedMac = paired.name || "your Mac";
       pushState.loaded = false;
       pushState.subscribed = false;
       revokeAllMedia();
@@ -1100,23 +1108,48 @@ function pairFailure(error) {
 }
 
 function pairCard(title, message) {
+  const card = el("section", "pair-screen");
+  const logo = el("img", "pair-logo");
+  logo.src = "/icon-180.png";
+  logo.alt = "";
+  card.append(logo, el("h2", "", title), el("p", "", message));
+  const actions = el("div", "pair-actions");
+  const scanText = el("p", "", isStandalone()
+    ? "Open Camera to scan the QR code. To pair in this app, choose Copy link on your Mac and paste it here."
+    : "Open your phone’s Camera, point it at the QR code on your Mac, then tap the link.");
+  scanText.hidden = true;
+  const scan = button("", "primary", () => {
+    scanText.hidden = !scanText.hidden;
+    scan.setAttribute("aria-expanded", String(!scanText.hidden));
+  });
+  scan.setAttribute("aria-expanded", "false");
+  scan.append(icon("qr"), document.createTextNode("Scan the code"));
   const form = el("form", "pair-form");
+  form.hidden = true;
   const input = el("input", "pair-input");
   input.type = "text";
-  input.placeholder = "Paste pairing link or token";
+  input.placeholder = "Pairing code or link";
   input.autocomplete = "off";
   input.autocapitalize = "none";
   input.spellcheck = false;
-  input.setAttribute("aria-label", "Pairing link or token");
+  input.setAttribute("aria-label", "Pairing code or link");
+  const manual = button("Type the code instead", "", () => {
+    form.hidden = !form.hidden;
+    manual.setAttribute("aria-expanded", String(!form.hidden));
+    if (!form.hidden) input.focus();
+  });
+  manual.setAttribute("aria-expanded", "false");
   const submitBtn = el("button", "primary", "Connect");
   submitBtn.type = "submit";
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const candidate = extractToken(input.value);
-    if (!candidate) return note("Paste the full pairing link or token from Leo on your Mac.", "error");
+    if (!candidate) return note("Enter the full pairing code or link from Leo on your Mac.", "error");
     submitBtn.disabled = true;
     try {
       const paired = await exchangePair(candidate);
+      pairedMac = paired.name || "your Mac";
+      pushState.loaded = false;
       token = paired.key;
       keep(token);
       setLevel(paired.level);
@@ -1128,8 +1161,33 @@ function pairCard(title, message) {
     submitBtn.disabled = false;
   });
   form.append(input, submitBtn);
-  const tip = isStandalone() ? " Scanning the code opens your browser instead of this app, so use Copy link and paste it here." : "";
-  return stateCard(title, message + tip, null, form);
+  actions.append(scan, scanText, manual, form);
+  card.append(actions);
+  return card;
+}
+
+function showPaired() {
+  const screen = el("section", "pair-screen");
+  screen.append(icon("okCircle", "paired-check"), el("h2", "", `Connected to ${pairedMac}`), el("p", "", "Set up alerts or add Leo to your Home Screen."));
+  const mode = notifyState();
+  const alerts = el("div", "pair-option");
+  const alertAction = mode === "ready" ? enablePush : mode === "subscribed" ? null : () => openActionSheet("Alerts", notifyBlocks());
+  const alertButton = button(mode === "subscribed" ? "On" : mode === "ready" ? "Turn on" : "How", "", alertAction || (() => {}));
+  alertButton.disabled = pushState.busy || mode === "loading" || !alertAction;
+  alerts.append(icon("bell"), sLabel("Alerts", "When a thread needs you"), alertButton);
+  const install = el("div", "pair-option");
+  install.append(icon("phone"), sLabel("Add to Home Screen", "Opens like an app"), button("How", "", () => {
+    openActionSheet("Add to Home Screen", [el("p", "", isIOS() ? NOTIFY_HINT : "Open your browser’s menu and choose Install app or Add to Home Screen.")]);
+  }));
+  const rows = el("div", "pair-options");
+  rows.append(alerts);
+  if (pushState.error) rows.append(el("p", "notify-error", pushState.error));
+  if (!isStandalone()) rows.append(install);
+  screen.append(rows, button("Open threads", "primary pair-finish", () => {
+    pairedMac = "";
+    replace("");
+  }));
+  content.replaceChildren(screen);
 }
 
 const tooLong = (text) => new TextEncoder().encode(text).length > 32000;
@@ -1524,23 +1582,6 @@ function labelForEffort(providerId, effortId, fallback) {
   return effortId[0].toUpperCase() + effortId.slice(1);
 }
 
-function shouldExpandComposer() {
-  const key = draftKey();
-  const list = key ? pendingFiles.get(key) || [] : [];
-  if (list.length > 0) return true;
-  const text = message.value;
-  if (!text) return false;
-  if (text.includes("\n")) return true;
-  const boxWidth = composerBox.clientWidth || Math.min(window.innerWidth - 24, 656);
-  const avail = Math.max(80, boxWidth - (modelChip.hidden ? 114 : 166));
-  if (measureCtx) {
-    const cs = getComputedStyle(message);
-    measureCtx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
-    return measureCtx.measureText(text).width > avail;
-  }
-  return text.length > Math.floor(avail / 9);
-}
-
 function syncComposerLayout(animate) {
   const wasVisible = composer.classList.contains("is-visible");
   const canAnimate = Boolean(animate && wasVisible && !reducedMotion());
@@ -1548,15 +1589,8 @@ function syncComposerLayout(animate) {
   clearTimeout(boxAnimTimer);
   composerBox.style.height = "";
 
-  const expanded = shouldExpandComposer();
-  composerBox.classList.toggle("is-expanded", expanded);
-  composerBox.classList.toggle("is-pill", !expanded);
-  if (expanded) {
-    message.style.height = "auto";
-    message.style.height = Math.max(44, Math.min(message.scrollHeight, 174)) + "px";
-  } else {
-    message.style.height = "";
-  }
+  message.style.height = "auto";
+  message.style.height = Math.max(44, Math.min(message.scrollHeight, 174)) + "px";
 
   if (canAnimate && prevH > 0) {
     const nextH = composerBox.getBoundingClientRect().height;
@@ -1585,8 +1619,18 @@ function updateComposerControls(animateLayout) {
   if (!visible) return;
   const busy = Boolean(activeThread?.busy);
   const inThread = view.name === "thread";
-  modelChip.hidden = inThread;
+  newWhere.hidden = inThread;
+  const project = !inThread && selectedProject();
   if (!inThread) {
+    const separate = folderChoice();
+    const label = remote && typeof project?.worktree !== "boolean" ? "Mac default" : separate ? "Separate copy" : "This folder";
+    newProject.replaceChildren(icon("folder"), el("span", "", project?.name || "Project"), icon("chevronDown"));
+    newFolder.replaceChildren(icon(separate ? "branch" : "folder"), el("span", "", label), icon("chevronDown"));
+    newProject.disabled = sending.has("send" + key);
+    newFolder.disabled = newProject.disabled || (remote && typeof project?.worktree !== "boolean");
+  }
+  modelChip.hidden = false;
+  {
     const choice = currentChoice();
     const prov = providerInfo(choice.provider);
     const modelText = labelForModel(choice.provider, choice.model, choice.modelLabel);
@@ -1600,7 +1644,7 @@ function updateComposerControls(animateLayout) {
       modelChip.append(el("span", "chip-model", modelText));
       if (effortText && choice.provider) modelChip.append(el("span", "chip-effort", effortText));
       modelChip.append(el("span", "caret"));
-      modelChip.disabled = (Boolean(current) && busy) || (!catalogLoaded && !choice.provider);
+      modelChip.disabled = (inThread && busy) || (!catalogLoaded && !choice.provider);
       modelChip.setAttribute("aria-label", chipLabel);
       modelChip.setAttribute("aria-expanded", String(pickerOpen));
     }
@@ -1611,7 +1655,7 @@ function updateComposerControls(animateLayout) {
   composerHint.textContent = hint;
   composerHint.hidden = !hint;
   sendBtn.classList.remove("is-sending");
-  sendBtn.disabled = uploading;
+  sendBtn.disabled = uploading || (!inThread && sending.has("send" + key));
   attachBtn.hidden = remote;
   attachBtn.disabled = remote || list.length >= MAX_FILES;
   renderPendingFiles(key);
@@ -2007,64 +2051,87 @@ function closeActionSheet(returnFocus = true) {
   lastFocusedBeforeSheet = null;
 }
 
-function openProjectSheet() {
-  const macs = allMacs().filter((m) => m.online && mayOn("send", m.id));
-  const multi = linkedMacCount() > 0 && macs.length > 0;
-  if (!multi) {
-    if (!projectsCache.length) return may("approve") ? go("add", 1) : undefined;
-    if (projectsCache.length === 1) return go("new=" + projectsCache[0].id);
+function projectGroups() {
+  const prefs = envPrefs();
+  const preferred = prefs.start === "last" ? prefs.lastMac : prefs.start;
+  return [macInfo("home"), ...(envsData?.macs || [])]
+    .filter((mac) => mac.online && mayOn("send", mac.id))
+    .map((mac) => ({ mac, projects: isRemoteMac(mac.id) ? envListings.get(mac.id)?.data?.projects || [] : projectsCache }))
+    .filter(({ projects }) => projects.length)
+    .sort((a, b) => Number(b.mac.id === preferred) - Number(a.mac.id === preferred));
+}
+
+function selectedProject() {
+  const macId = activeMac();
+  const projects = isRemoteMac(macId) ? remoteCatalog(macId)?.projects || [] : projectsCache;
+  return projects.find((p) => p.id === view.arg);
+}
+
+function folderChoice() {
+  return folderChoices.get(draftKey()) ?? selectedProject()?.worktree === true;
+}
+
+function startNewThread() {
+  const group = projectGroups()[0];
+  if (!group) {
+    if (!catalogLoaded) return note("Loading projects…");
+    if (may("approve")) go("add", 1);
+    return;
   }
+  setEnvPrefs({ lastMac: group.mac.id });
+  go(newHash(group.projects[0].id, group.mac.id));
+}
+
+function openProjectSheet() {
+  if (view.name !== "new") return startNewThread();
   lastFocusedBeforeSheet = document.activeElement;
+  const groups = projectGroups();
   const nodes = [];
-  if (multi) {
-    const pref = envPrefs().start;
-    const ordered = [...macs].sort((a, b) => {
-      const target = pref === "last" ? envPrefs().lastMac : pref;
-      return (b.id === target ? 1 : 0) - (a.id === target ? 1 : 0);
-    });
-    for (const mac of ordered) {
-      const projects = isRemoteMac(mac.id) ? (envListings.get(mac.id)?.data?.projects || []) : projectsCache;
-      if (!projects.length) continue;
-      const head = sHeading(mac.name);
-      const card = el("div", "group");
-      for (const project of projects) {
-        const row = button("", "row chooser-row", () => {
-          closeProjectSheet(false);
-          setEnvPrefs({ lastMac: mac.id });
-          go(newHash(project.id, mac.id));
-        });
-        row.append(isRemoteMac(mac.id) ? icon(macIconName(mac.name), "glyph") : projectMark(project), el("span", "name", project.name), icon("chevron", "row-chevron"));
-        card.append(row);
-      }
-      nodes.push(head, card);
-    }
-    if (may("approve")) {
-      const card = el("div", "group");
-      const addRow = button("", "row chooser-row", () => {
-        closeProjectSheet(false);
-        go("add", 1);
-      });
-      addRow.append(icon("folderPlus", "glyph"), el("span", "name", "Add project on this Mac"), icon("chevron", "row-chevron"));
-      card.append(addRow);
-      nodes.push(card);
-    }
-  } else {
-    const card = el("div", "group");
-    for (const project of projectsCache) {
+  for (const { mac, projects } of groups) {
+    nodes.push(sHeading(groups.length > 1 ? mac.name : "Project"));
+    const card = el("div", "group flat");
+    for (const project of projects) {
+      const selected = mac.id === activeMac() && project.id === view.arg;
       const row = button("", "row chooser-row", () => {
-        closeProjectSheet(false);
-        go("new=" + project.id);
+        if (selected) return closeProjectSheet();
+        const key = isRemoteMac(mac.id) ? `new:${mac.id}:${project.id}` : `new:${project.id}`;
+        if (message.value && !unsent.has(key)) unsent.set(key, message.value);
+        setEnvPrefs({ lastMac: mac.id });
+        replace(newHash(project.id, mac.id));
+        newProject.focus({ preventScroll: true });
       });
-      row.append(projectMark(project), el("span", "name", project.name), icon("chevron", "row-chevron"));
+      row.setAttribute("aria-pressed", String(selected));
+      row.append(icon("folder", "glyph"), el("span", "name", project.name));
+      if (selected) row.append(icon("check", "glyph"));
       card.append(row);
     }
-    const addRow = button("", "row chooser-row", () => {
+    nodes.push(card);
+  }
+  const folders = el("div", "group flat");
+  for (const [value, title, description] of [
+    [false, "This folder", "Work directly in the project"],
+    [true, "Separate copy", "Its own branch and worktree"],
+  ]) {
+    const selected = folderChoice() === value;
+    const row = button("", "row chooser-row", () => {
+      folderChoices.set(draftKey(), value);
+      updateComposerControls(false);
+      closeProjectSheet();
+    });
+    row.setAttribute("aria-pressed", String(selected));
+    row.disabled = isRemoteMac(activeMac()) && typeof selectedProject()?.worktree !== "boolean";
+    const label = el("span", "label");
+    label.append(el("span", "name", title), el("span", "meta", description));
+    row.append(icon(value ? "branch" : "folder", "glyph"), label);
+    if (selected) row.append(icon("check", "glyph"));
+    folders.append(row);
+  }
+  nodes.push(sHeading("Folder"), folders);
+  if (may("approve")) {
+    nodes.push(sNavRow("folderPlus", "Add project on this Mac", "", () => {
       closeProjectSheet(false);
       go("add", 1);
-    });
-    addRow.append(icon("folderPlus", "glyph"), el("span", "name", "Add project"), icon("chevron", "row-chevron"));
-    if (may("approve")) card.append(addRow);
-    nodes.push(card);
+    }));
   }
   projectList.replaceChildren(...nodes);
   projectSheetOpen = true;
@@ -2205,7 +2272,7 @@ function applyModelChoice(providerId, modelId, effortId) {
         ? "high"
         : prov.efforts[0]?.id || "";
   if (view.name === "new") {
-    newChoices.set(view.arg, { provider: providerId, model: modelId, effort });
+    newChoices.set(isRemoteMac(activeMac()) ? `${activeMac()}:${view.arg}` : view.arg, { provider: providerId, model: modelId, effort });
     updateComposerControls(false);
     renderPicker();
     return;
@@ -2920,9 +2987,11 @@ async function act(thread, action, body, key, refused, macId) {
   return done;
 }
 
-function reply(item, body, control) {
-  for (const other of control.parentElement.children) other.disabled = true;
-  act(current, "approvals/" + encodeURIComponent(item.id), body, item.id, { 409: "That was already answered or has expired." });
+async function reply(item, body, control, thread = current, macId = activeMac()) {
+  const controls = [...control.parentElement.children];
+  for (const other of controls) other.disabled = true;
+  const applied = await act(thread, "approvals/" + encodeURIComponent(item.id), body, item.id, { 409: "That was already answered or has expired." }, macId);
+  if (!applied) for (const other of controls) other.disabled = false;
 }
 
 function sectionLabel(text, opts) {
@@ -2979,7 +3048,12 @@ function rowBits(thread, macId) {
   return wrap;
 }
 
-function runSwipeAction(thread, mode) {
+async function runSwipeAction(thread, mode) {
+  if (mode === "settle") {
+    const action = (next) => act(thread.id, next, {}, next + thread.id, { 409: "This thread is still active." });
+    if (await action("settle")) note("Settled thread", "good", () => action("unsettle"), "Undo");
+    return;
+  }
   if (mode === "stop") {
     if (thread.status !== "Running" && thread.status !== "WaitingApproval") {
       note("That thread is not running.");
@@ -3024,9 +3098,10 @@ function attachSwipe(node, thread) {
   const mode = rowPrefs().swipe;
   if (mode === "off" || !may("send") || thread.archived || thread.closed) return node;
   if (mode === "archive" && (thread.parent || thread.captain)) return node;
+  if (mode === "settle" && (!thread.canSettle || thread.settled || thread.parent || thread.captain)) return node;
   if (mode === "stop" && thread.status !== "Running" && thread.status !== "WaitingApproval") return node;
   const wrap = el("div", "swipe-wrap");
-  const action = el("div", mode === "stop" ? "swipe-action is-stop" : "swipe-action", mode === "stop" ? "Stop" : "Archive");
+  const action = el("div", mode === "stop" ? "swipe-action is-stop" : "swipe-action", SWIPES.find(([id]) => id === mode)?.[1]);
   action.setAttribute("aria-hidden", "true");
   wrap.append(action, node);
   let startX = 0;
@@ -3132,7 +3207,7 @@ function agentRow(thread, depth, name, meta, status, opts) {
     const wordEl = el("span", "status-word", opts.statusLine.word);
     wordEl.dataset.tone = opts.statusLine.tone;
     metaEl.append(wordEl);
-    if (opts.statusLine.rest) metaEl.append(" · " + opts.statusLine.rest);
+    if (opts.statusLine.rest) metaEl.append((opts.statusLine.word ? " · " : "") + opts.statusLine.rest);
     label.append(metaEl);
   } else {
     const metaLine = meta.filter(Boolean).join(" · ");
@@ -3167,10 +3242,22 @@ function draw(data, nodes, customKey) {
 }
 
 const expandedSettled = new Set();
+const projectFolds = new Map();
+let agentFilter = "all";
+let searchingAgents = false;
+const agentsSearch = el("input", "setting-search");
+agentsSearch.type = "search";
+agentsSearch.placeholder = "Find an agent";
+agentsSearch.setAttribute("aria-label", "Find an agent");
+agentsSearch.addEventListener("input", () => {
+  if (viewCache.has("agents")) showAgents(viewCache.get("agents"));
+});
 
-function homeRow(thread, depth, name, status, detailPrefix, swipeable, macId, isOff) {
+function homeRow(thread, depth, name, status, detailPrefix, swipeable, macId, isOff, asks) {
   let statusLine;
-  if (isOff) {
+  if (asks) {
+    statusLine = { word: "", tone: "idle", rest: asks };
+  } else if (isOff) {
     statusLine = { word: "Offline", tone: "idle", rest: [detailPrefix, shortAge(thread.lastActive)].filter(Boolean).join(" · ") };
   } else {
     const { word, tone } = threadStatusMeta(thread, status);
@@ -3188,6 +3275,25 @@ function homeRow(thread, depth, name, status, detailPrefix, swipeable, macId, is
   });
 }
 
+function priorityThreads(list, group, projectNames, macId) {
+  const rows = sortThreadsList(list.filter((t) => t.group === group && !t.settled));
+  if (!rows.length) return null;
+  const section = el("section", "block");
+  section.append(sectionLabel(group === "needs" ? "Needs you" : "Working", { group }));
+  const card = el("div", "flat-list");
+  for (const thread of rows) {
+    const row = el("div", "priority-row");
+    const asks = Boolean(thread.approval) && mayOn("approve", macId);
+    row.append(homeRow(thread, 0, thread.captain?.name || thread.title, thread.status, projectNames.get(thread.project), false, macId, false, asks ? "Wants to run a command" : ""));
+    if (asks) {
+      row.append(approval({ ...thread.approval, who: threadProviderTitle(thread) }, encodeURIComponent(thread.id), macId, true));
+    }
+    card.append(row);
+  }
+  section.append(card);
+  return section;
+}
+
 function showHome(data) {
   viewCache.set("home", data);
   storeCatalog(data);
@@ -3198,8 +3304,8 @@ function showHome(data) {
   const hasMany = macs.length > 1;
   subtitle(hasMany ? `${onlineMacCount()} of ${macs.length} Macs online` : "");
   const prefs = rowPrefs();
-  const listingsSnap = [...envListings.entries()].map(([id, v]) => [id, v.offline, v.cachedAt, v.data?.threads?.length || 0, v.data?.threads?.map((t) => `${t.id}:${t.status}:${t.lastActive}:${t.settled}`)]);
-  const key = JSON.stringify([data, macFilter, prefs, envPrefs().show, macs.map((m) => [m.id, m.online, m.name]), listingsSnap]);
+  const listingsSnap = [...envListings.entries()].map(([id, v]) => [id, v.offline, v.cachedAt, v.data?.threads?.length || 0, v.data?.threads]);
+  const key = JSON.stringify([data, level, macFilter, prefs, envPrefs().show, macs.map((m) => [m.id, m.online, m.name, m.effectiveLevel]), listingsSnap]);
   draw(data, () => {
     const nodes = [];
     if (hasMany) {
@@ -3262,6 +3368,11 @@ function showHome(data) {
       const worker = ([t, depth], where) =>
         homeRow(t, depth, t.title, t.status, where ? names.get(t.project) : "", true, "home", false);
 
+      for (const group of ["needs", "working"]) {
+        const priority = priorityThreads(threads, group, names, "home");
+        if (priority) nodes.push(priority);
+      }
+
       const leads = threads.filter((t) => t.captain).sort((a, b) => b.captain.chief - a.captain.chief);
       if (leads.length) {
         const captains = el("section", "block");
@@ -3279,11 +3390,11 @@ function showHome(data) {
       }
 
       const section = el("section", "block");
-      if (hasMany) section.append(sectionLabel(envsData?.home?.name || "This Mac"));
+      if (projects.length) section.append(sectionLabel(hasMany ? "Projects · " + (envsData?.home?.name || "This Mac") : "Projects"));
       if (!projects.length) {
         section.append(el("p", "hint", may("approve") ? "No projects yet. Tap Add project to start an agent." : "No projects yet. Add one on your Mac."));
       }
-      for (const project of projects) {
+      for (const [index, project] of projects.entries()) {
         const listEl = el("div", "flat-list");
         listEl.dataset.project = project.id;
         const head = el("div", "project");
@@ -3295,11 +3406,23 @@ function showHome(data) {
         start.setAttribute("aria-label", "New thread in " + project.name);
         start.append(shape("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }));
         start.lastChild.append(shape("path", { d: "M12 5v14M5 12h14" }));
-        head.append(projectMark(project), el("h3", "", project.name));
+        const open = reveal === project.id || (projectFolds.get(project.id) ?? index === 0);
+        if (reveal === project.id) projectFolds.set(project.id, true);
+        const fold = button("", "project-fold", () => {
+          projectFolds.set(project.id, !open);
+          shown = "";
+          showHome(data);
+        });
+        fold.setAttribute("aria-expanded", String(open));
+        const failed = roots.filter((t) => t.status === "Failed").length;
+        fold.append(icon(open ? "chevronDown" : "chevron", "row-chevron"), el("span", "name", project.name), el("span", failed ? "project-failed" : "meta", failed ? `${failed} failed` : String(roots.length)));
+        head.append(fold);
         if (may("send")) head.append(start);
         listEl.append(head);
-        appendThreads(listEl, roots, project.id, "home", false, (t) => worker([t, 0], false), (t) => under(t.id, 1).map((found) => worker(found, false)));
-        if (!roots.length) listEl.append(el("p", "hint", "No threads yet."));
+        if (open) {
+          appendThreads(listEl, roots, project.id, "home", false, (t) => worker([t, 0], false), (t) => under(t.id, 1).map((found) => worker(found, false)));
+          if (!roots.length) listEl.append(el("p", "hint", "No threads yet."));
+        }
         section.append(listEl);
       }
       nodes.push(section);
@@ -3315,6 +3438,12 @@ function showHome(data) {
       const listEl = el("div", "flat-list");
       if (rData && Array.isArray(rData.threads) && rData.threads.length) {
         const names = new Map((rData.projects || []).map((p) => [p.id, p.name]));
+        if (!isOff) {
+          for (const group of ["needs", "working"]) {
+            const priority = priorityThreads(rData.threads, group, names, mac.id);
+            if (priority) section.append(priority);
+          }
+        }
         const threads = sortThreadsList(rData.threads);
         const render = (t) => homeRow(t, t.parent ? 1 : 0, t.captain?.name || t.title, t.status, names.get(t.project), false, mac.id, isOff);
         const ids = new Set(threads.map((t) => t.id));
@@ -3505,18 +3634,35 @@ function showAgents(data) {
   }
   const active = itemsList.filter(({ t }) => t.group === "needs" || t.group === "working").length;
   subtitle(itemsList.length ? (active ? `${active} active · ${itemsList.length} total` : `${itemsList.length} total · all quiet`) : "All quiet");
-  const key = JSON.stringify([itemsList.map(({ t, macId }) => [macId, t.id, t.status, t.group, t.lastActive, t.activity]), data.keepWorking, rowPrefs()]);
+  const needle = searchingAgents ? agentsSearch.value.trim().toLowerCase() : "";
+  const results = needle ? itemsList.filter(({ t, projNames }) =>
+    [t.title, t.captain?.name, t.activity, projNames.get(t.project)].some((value) => value?.toLowerCase().includes(needle))
+  ) : itemsList;
+  const key = JSON.stringify([itemsList.map(({ t, macId }) => [macId, effectiveLevelForMac(macId), t]), data.keepWorking, rowPrefs(), agentFilter, searchingAgents, needle]);
+  const focused = document.activeElement === agentsSearch;
   draw(data, () => {
-    const blocks = [agentsSwitch("agents"), keepWorkingBlock(data)];
+    const filters = [["all", "All"], ...["needs", "working", "failed"].map((group) => {
+      const label = AGENT_GROUPS.find((g) => g.key === group).heading;
+      const count = results.filter(({ t }) => t.group === group).length;
+      return [group, count ? `${label} ${count}` : label];
+    })];
+    const filter = segments("agents-filter", "Filter agents", filters, agentFilter, (value) => {
+      agentFilter = value;
+      showAgents(data);
+    });
+    const blocks = [agentsSwitch("agents"), ...(searchingAgents ? [agentsSearch] : []), filter, keepWorkingBlock(data)];
     if (!itemsList.length) {
       blocks.push(stateCard("Quiet desk right now", "Agent activity across your projects will appear here.", stateIcon("cube")));
       return blocks;
     }
+    let found = false;
     for (const def of AGENT_GROUPS) {
-      const rows = itemsList
+      if (agentFilter !== "all" && def.key !== agentFilter) continue;
+      const rows = results
         .filter(({ t }) => (t.group || "idle") === def.key)
         .sort((a, b) => (b.t.lastActive || 0) - (a.t.lastActive || 0));
       if (!rows.length) continue;
+      found = true;
       const section = el("section", "block");
       section.append(sectionLabel(def.heading, { group: def.key, iconName: def.icon, count: rows.length }));
       const card = el("div", "group");
@@ -3529,23 +3675,43 @@ function showAgents(data) {
         const statusWord = (t.statusLabel || STATUS_LABELS[t.status] || "").trim();
         const repeatsGroup = statusWord.toLowerCase() === def.heading.toLowerCase()
           || statusWord.toLowerCase() === (t.groupLabel || "").toLowerCase();
-        card.append(
-          agentRow(t, 0, t.captain?.name || t.title, meta, t.status, {
-            group: def.key,
-            muted: def.muted,
-            activity: t.activity || "",
-            trailing: repeatsGroup ? "" : statusWord,
-            showBits: true,
-            swipeable: !isRemoteMac(macId),
-            mac: macId,
-          }),
-        );
+        const asks = Boolean(t.approval) && mayOn("approve", macId);
+        const entry = el("div", "priority-row");
+        entry.append(agentRow(t, 0, t.captain?.name || t.title, meta, t.status, {
+          group: def.key,
+          muted: def.muted,
+          activity: asks ? "Wants to run a command" : t.activity || "",
+          trailing: asks || repeatsGroup ? "" : statusWord,
+          showBits: true,
+          swipeable: !isRemoteMac(macId),
+          mac: macId,
+        }));
+        const id = encodeURIComponent(t.id);
+        if (asks) {
+          entry.append(approval({ ...t.approval, who: threadProviderTitle(t) }, id, macId, true));
+        } else if (mayOn("send", macId) && (t.status === "Running" || t.canRetry)) {
+          const actions = el("div", "agent-actions");
+          const retry = t.status !== "Running";
+          const control = button(retry ? "Retry" : "Stop", "", async () => {
+            if (!retry && itemsList.some(({ t: child, macId: host }) => host === macId && child.parent === t.id && isBusyStatus(child.status))
+                && !confirm("Stop this agent and its working agents?")) return;
+            control.disabled = true;
+            const action = retry ? "messages" : "stop";
+            await act(id, action, retry ? { retryTurn: t.turn } : {}, macId + action + id, { 409: "This thread has moved on or cannot be retried." }, macId);
+            control.disabled = false;
+          });
+          actions.append(control);
+          entry.append(actions);
+        }
+        card.append(entry);
       }
       section.append(card);
       blocks.push(section);
     }
+    if (!found) blocks.push(el("p", "hint", "No agents match this filter."));
     return blocks;
   }, key);
+  if (focused && agentsSearch.isConnected) agentsSearch.focus({ preventScroll: true });
 }
 
 function segments(cls, label, options, current, pick) {
@@ -3719,6 +3885,12 @@ function paceText(remaining, paceLeft) {
   return "On pace";
 }
 
+function syncUsagePace(node, text) {
+  if (node.textContent === text) return;
+  node.textContent = text;
+  node.dataset.pace = text === "Ahead of pace" ? "ahead" : text === "Under pace" ? "under" : "even";
+}
+
 function usageResetCopy(win, now) {
   const rem = Math.max(0, Math.min(100, Number(win.remaining) || 0));
   const used = Math.max(0, Math.round(100 - rem));
@@ -3756,13 +3928,13 @@ function showUsage(data) {
   usageCache = data;
   viewCache.set("usage", data);
   const providers = Array.isArray(data?.providers) ? data.providers : [];
-  const hasAny = providers.some((p) => Array.isArray(p.limits) && p.limits.length > 0);
+  const hasAny = providers.some((p) => p.limits?.length);
   const now = typeof data?.now === "number" ? data.now : Math.floor(Date.now() / 1000);
-  subtitle("Plan limits");
+  subtitle("");
   const drawKey = "usage:" + JSON.stringify(
     providers.map((p) => [
       p.id,
-      (p.limits || []).map((w) => [w.window, w.label, w.remaining === null ? null : Math.round(Number(w.remaining) || 0), w.resetsAt]),
+      (p.limits || []).map((w) => [w.window, w.label, w.remaining === null ? null : Math.round(Number(w.remaining) || 0), w.resetsAt, typeof w.paceLeft === "number", Boolean(usageResetCopy(w, now))]),
     ]),
   );
   const rebuilt = draw(data, () => {
@@ -3801,7 +3973,7 @@ function showUsage(data) {
           el("span", low ? "usage-pct is-low" : "usage-pct", rem === null ? "Unknown" : `${Math.round(rem)}% left`),
         );
         const track = el("div", "usage-track");
-        const fill = el("div", `usage-fill ${prov.id}${low ? " is-low" : ""}`);
+        const fill = el("div", `usage-fill ${prov.id}`);
         fill.style.width = `${rem ?? 0}%`;
         track.append(fill);
         let markEl = null;
@@ -3826,7 +3998,8 @@ function showUsage(data) {
             meta.append(el("span"));
           }
           if (pace) {
-            paceEl = el("span", "usage-pace", pace);
+            paceEl = el("span", "usage-pace");
+            syncUsagePace(paceEl, pace);
             meta.append(paceEl);
           }
           usageResetEls.set(`${prov.id}:${win.window || win.label}`, { textEl, markEl, paceEl, rem, win });
@@ -3856,7 +4029,7 @@ function showUsage(data) {
         }
         if (slot.paceEl) {
           const pText = paceText(slot.rem, win.paceLeft);
-          if (pText && slot.paceEl.textContent !== pText) slot.paceEl.textContent = pText;
+          syncUsagePace(slot.paceEl, pText);
         }
       }
     }
@@ -4227,7 +4400,7 @@ function settingsScreens() {
   const phoneScreens = [
     {
       id: "appearance",
-      title: "Appearance",
+      title: "Display",
       summary: THEMES.find(([k]) => k === mine.theme)?.[1] || "Auto",
       editable: true,
       searchTerms: "Color scheme Auto Light Dark Themes Night sky Bamboo Temple Moonrise Galaxy Plain Accent color Background strength Text size Code size Wrap long lines Tool activity Times 12-hour 24-hour Reduce motion Match my Mac",
@@ -4279,6 +4452,7 @@ function settingsScreens() {
   ];
 
   const onThisMac = [macModel, macReading, macPerms, macProjects, macRows, macStorage, macNotify].filter(Boolean);
+  const scheduled = macScreenById("schedules");
   const bottom = [];
   if (macArchived) bottom.push(macArchived);
   bottom.push({
@@ -4296,8 +4470,9 @@ function settingsScreens() {
   ];
 
   return [
-    { label: "Connections", screens: connections },
     { label: "This phone", screens: phoneScreens },
+    { label: "Macs", screens: connections },
+    { label: "Projects", screens: scheduled ? [scheduled] : [] },
     { label: "On this Mac", screens: onThisMac },
     { label: "", screens: bottom },
     { label: "", screens: hidden, hidden: true },
@@ -4468,6 +4643,25 @@ function renderSettingsHome() {
   for (const group of settingsScreens()) {
     if (group.hidden) continue;
     const rows = [];
+    if (!searching && group.label === "This phone") {
+      rows.push(
+        sToggleRow("Alert me when a thread needs me", "", pushPrefs.approval, () => togglePushPref("approval")),
+        sToggleRow("Alert me when work finishes", "", pushPrefs.finished, () => togglePushPref("finished")),
+        sStack("Appearance", "", sSeg(THEMES, look().theme, (theme) => setLook({ theme }))),
+        sStack("Swipe a thread to", "", sSeg(SWIPES, rowPrefs().swipe, (swipe) => setRows({ swipe }))),
+      );
+    }
+    if (!searching && !editableOnly && group.label === "Macs") {
+      for (const mac of [macInfo("home"), ...(envsData?.macs || [])]) {
+        const row = sNavRow(null, mac.name, "", () => go("s=mac:" + encodeURIComponent(mac.id)));
+        const meta = el("small", "mac-settings-state");
+        meta.append(el("span", mac.online ? "is-good" : "is-bad", mac.online ? "Online" : "Offline"), ` · ${LEVEL_LABELS[effectiveLevelForMac(mac.id)]}`);
+        row.querySelector(".s-lbl").append(meta);
+        row.prepend(sIcon(macIconName(mac.name)));
+        rows.push(row);
+      }
+      if (may("approve")) rows.push(sNavRow("plus", "Add a Mac", "", () => openAddMacSheet()));
+    }
     for (const screen of group.screens) {
       if (editableOnly && !canChange(screen)) continue;
       const haystack = `${screen.title} ${screen.searchTerms || ""} ${(screen.rows || []).map((r) => `${r.label} ${r.note || ""}`).join(" ")}`.toLowerCase();
@@ -4475,7 +4669,7 @@ function renderSettingsHome() {
       const hitNote = needle && screen.rows
         ? screen.rows.filter((r) => `${r.label} ${r.note || ""}`.toLowerCase().includes(needle)).slice(0, 3).map((r) => r.label).join(", ")
         : "";
-      rows.push(sNavRow(SCREEN_ICONS[screen.id] || "info", screen.title, screen.summary, () => go("s=" + screen.id), hitNote));
+      rows.push(sNavRow(needle ? SCREEN_ICONS[screen.id] || "info" : null, screen.title, screen.summary, () => go("s=" + screen.id), hitNote));
     }
     if (!rows.length) continue;
     const block = el("section", "s-block");
@@ -5429,6 +5623,10 @@ function openAddMacCodeSheet() {
 }
 
 function paintSettings() {
+  if (pairedMac && token) {
+    if (!actionSheetOpen) showPaired();
+    return;
+  }
   if (view.name === "setting" && view.arg.startsWith("mac:")) {
     const macId = decodeURIComponent(view.arg.slice(4));
     const m = macInfo(macId);
@@ -5459,7 +5657,7 @@ function paintSettings() {
     const summaries = settingsScreens()
       .filter((g) => !g.hidden)
       .flatMap((g) => g.screens.map((s) => `${s.id}=${s.summary || ""}`));
-    const sig = "settings-home:" + top + ":" + query + ":" + editableOnly + ":" + summaries.join("|");
+    const sig = JSON.stringify(["settings-home", top, query, editableOnly, summaries, pushPrefs, rowPrefs().swipe, level, allMacs().map((m) => [m.id, m.name, m.online, m.effectiveLevel])]);
     if (sig === shown) return;
     const focused = document.activeElement === searchField;
     const fresh = !shown;
@@ -5550,16 +5748,27 @@ function paintSettings() {
 
 function syncSearch() {
   const list = view.name === "settings" && Boolean(token);
-  filterBtn.hidden = searchBtn.hidden = !list;
+  const agents = view.name === "agents" && Boolean(token);
+  filterBtn.hidden = !list;
+  searchBtn.hidden = !list && !agents;
+  searchBtn.setAttribute("aria-label", agents ? "Search agents" : "Search settings");
   filterBtn.setAttribute("aria-pressed", String(editableOnly));
-  searchBtn.setAttribute("aria-expanded", String(searching));
-  if (list) {
+  searchBtn.setAttribute("aria-expanded", String(agents ? searchingAgents : searching));
+  if (list || agents) {
     headerActions.hidden = false;
-    pillDivider.hidden = false;
+    pillDivider.hidden = !list;
   }
 }
 
 function toggleSearch() {
+  if (view.name === "agents") {
+    searchingAgents = !searchingAgents;
+    if (!searchingAgents) agentsSearch.value = "";
+    syncSearch();
+    if (viewCache.has("agents")) showAgents(viewCache.get("agents"));
+    if (searchingAgents) agentsSearch.focus({ preventScroll: true });
+    return;
+  }
   searching = !searching;
   if (!searching) query = searchField.value = "";
   syncSearch();
@@ -5603,6 +5812,7 @@ function showNew(data) {
   const macId = activeMac();
   const remote = isRemoteMac(macId);
   if (!remote) storeCatalog(data);
+  else if (Array.isArray(data?.projects)) envListings.set(macId, { ...envListings.get(macId), data, offline: false });
   if (data.background && !remote) syncSky(data.background);
   const cat = remote ? { projects: data.projects || [], providers: data.providers || [] } : data;
   const project = cat.projects.find((p) => p.id === view.arg);
@@ -5611,12 +5821,6 @@ function showNew(data) {
   byId("title").textContent = "New thread";
   const mac = remote ? macInfo(macId) : null;
   subtitle([project.name, mac?.name].filter(Boolean).join(" · "));
-  if (remote) {
-    byId("agent").replaceChildren(icon(macIconName(mac?.name), "s-tile-ico"));
-  } else {
-    byId("agent").replaceChildren(projectMark(project));
-  }
-  byId("agent").hidden = false;
   updateComposerControls(false);
   draw([macId, project.id, project.name, cat.providers.length], () => {
     if (!cat.providers.length) {
@@ -5725,9 +5929,9 @@ function splitApprovalDetail(detail) {
   return { reason: "", command: raw };
 }
 
-function approval(item) {
+function approval(item, thread = current, macId = activeMac(), compact = false) {
   const card = el("section", item.waiting ? "card approval open" : "card approval");
-  const macId = activeMac();
+  if (compact) card.classList.add("inline-approval");
   if (isRemoteMac(macId)) {
     const mac = macInfo(macId);
     const badge = el("div", "approval-mac");
@@ -5741,7 +5945,7 @@ function approval(item) {
   const who = item.who || threadProviderTitle(activeThread);
   if (item.questions) {
     for (const q of item.questions) card.append(el("strong", "", q.question));
-  } else {
+  } else if (!compact) {
     const head = el("div", "approval-head");
     const icoWrap = el("span", "approval-icon");
     icoWrap.append(icon(item.waiting ? "warning" : "shield", ""));
@@ -5759,8 +5963,8 @@ function approval(item) {
     card.append(el("p", "meta", `Answer this on ${where}`));
   } else if (item.waiting) {
     const row = el("div", "actions approval-actions");
-    const deny = button("Deny", "", () => reply(item, { allow: false }, deny));
-    const allow = button("Allow", "primary", () => reply(item, { allow: true }, allow));
+    const deny = button("Deny", "", () => reply(item, { allow: false }, deny, thread, macId));
+    const allow = button("Allow", "primary", () => reply(item, { allow: true }, allow, thread, macId));
     allow.disabled = deny.disabled = sending.has(item.id);
     row.append(deny, allow);
     card.append(row);
@@ -6347,6 +6551,35 @@ function pendingBubble(entry) {
   return bubble;
 }
 
+function diffCounts(added, removed) {
+  const counts = el("span", "diff-counts");
+  counts.append(el("span", "add", `+${added}`), el("span", "del", `−${removed}`));
+  return counts;
+}
+
+function changesCard(thread, added, removed) {
+  const card = el("div", "thread-changes");
+  const review = button("", "row changes-review", () => go("changes=" + thread));
+  review.append(icon("diff", "glyph"), el("span", "name", "Review changes"), diffCounts(added, removed), chevron());
+  card.append(review);
+  apiAction(`/api/threads/${thread}/changes`).then((data) => {
+    const files = data.files || [];
+    if (!files.length) return;
+    const head = el("div", "changes-line changes-head");
+    head.append(el("span", "name", plural(data.totals.files, "file") + " changed"), diffCounts(data.totals.added, data.totals.removed));
+    const rows = files.slice(0, 4).map((file) => {
+      const row = el("div", "changes-line");
+      row.append(el("span", "changes-path", file.path), diffCounts(file.added, file.removed));
+      return row;
+    });
+    if (data.totals.files > rows.length) rows.push(el("div", "changes-line hint", `${data.totals.files - rows.length} more`));
+    review.querySelector(".diff-counts").remove();
+    card.prepend(head, ...rows);
+    if (pinnedToBottom && current === thread) content.scrollTop = content.scrollHeight;
+  }).catch(() => {});
+  return card;
+}
+
 function cached(key, value, make, animateNew) {
   const json = JSON.stringify(value);
   const old = built.get(key);
@@ -6389,7 +6622,7 @@ function syncReadonly(thread) {
 function headerFromThread(thread) {
   byId("title").textContent = thread.captain?.name || thread.title || "";
   const { word, tone } = threadStatusMeta(thread, thread.status);
-  subtitle(word, tone);
+  subtitle(word, thread.group === "finished" ? "finished" : tone);
   byId("agent").hidden = true;
 }
 
@@ -6405,7 +6638,7 @@ function threadHeaderCapabilities(thread) {
     locked,
     canSendHere,
     showStop: canSendHere && !locked && Boolean(thread.busy || workers),
-    showFiles: !remote && Boolean(thread.hasFolder) && !thread.hasRepo,
+    showFiles: !remote && Boolean(thread.hasFolder),
     showChanges: !remote && Boolean(thread.hasRepo),
     showRun: !remote && !locked && mayOn("approve", macId),
     showNew: canSendHere && !thread.closed,
@@ -6453,6 +6686,24 @@ function openThreadActionsSheet() {
       go(filesHash(current, ""));
     });
     row.append(icon("folder", "glyph"), el("span", "name", "Files"), icon("chevron", "row-chevron"));
+    card.append(row);
+  }
+
+  if (caps.showChanges) {
+    const row = button("", "row", () => {
+      closeActionSheet(false);
+      go(pullsHash(current));
+    });
+    row.append(icon("pr", "glyph"), el("span", "name", "Pull request"), chevron());
+    card.append(row);
+  }
+
+  if (caps.showRun && terminalAllowed) {
+    const row = button("", "row", () => {
+      closeActionSheet(false);
+      go("terminal=" + current);
+    });
+    row.append(icon("term", "glyph"), el("span", "name", "Terminal"), chevron());
     card.append(row);
   }
 
@@ -6507,7 +6758,7 @@ function openThreadActionsSheet() {
     caps.remote ? macInfo(caps.macId)?.name : "",
     caps.showModel ? "" : [threadProviderTitle(thread), thread.modelLabel].filter(Boolean).join(" · "),
   ].filter(Boolean).join(" · ");
-  openActionSheet(thread.captain?.name || thread.title || "Thread", [...(about ? [el("p", "hint", about)] : []), card]);
+  openActionSheet("More", [...(about ? [el("p", "hint", about)] : []), card]);
 }
 
 function localSyncWarning(data) {
@@ -6538,7 +6789,7 @@ function prAction(data) {
   if (!data.hasRepo || data.prError) return null;
   const pr = data.pr;
   const openPr = pr && pr.state === "OPEN" ? pr : null;
-  const hasFiles = Array.isArray(data.files) && data.files.length > 0;
+  const hasFiles = (data.threadFiles ?? data.files?.length ?? 0) > 0;
   if (!openPr && !hasFiles) return null;
   if (!openPr) {
     if (data.walled) return { text: "Walled thread", label: "Create PR" };
@@ -6596,6 +6847,7 @@ function syncChangesBar(data) {
   changesBarAlt.hidden = !(step && action?.run);
   changesBarAlt.textContent = step ? action?.label || "" : "";
   changesBarAlt.onclick = step ? action?.run || null : null;
+  changesBarAlt.disabled = busy;
   if (step === "commit") {
     if (commitMessage.dataset.thread !== current || document.activeElement !== commitMessage) {
       commitMessage.value = commitDrafts.get(current) ?? (data.title || "").slice(0, 200);
@@ -6603,9 +6855,15 @@ function syncChangesBar(data) {
     commitMessage.dataset.thread = current;
     commitMessage.oninput = () => {
       commitDrafts.set(current, commitMessage.value);
-      changesBarBtn.disabled = busy || !commitMessage.value.trim();
+      changesBarBtn.disabled = changesBarAlt.disabled = busy || !commitMessage.value.trim();
     };
-    changesBarBtn.textContent = busy ? "Committing\u2026" : `Commit ${plural(data.toCommit, "file")}`;
+    changesBarBtn.textContent = busy ? "Committing…" : "Commit";
+    if (may("approve") && !data.onDefaultBranch && !data.prError && data.pr?.state !== "OPEN") {
+      changesBarAlt.hidden = false;
+      changesBarAlt.textContent = "Commit and open PR";
+      changesBarAlt.disabled = busy || !commitMessage.value.trim();
+      changesBarAlt.onclick = () => runCommit(data, true);
+    }
     changesBarBtn.disabled = busy || !commitMessage.value.trim();
     changesBarBtn.onclick = () => runCommit(data);
   } else if (step === "push") {
@@ -6646,7 +6904,7 @@ async function runGit(action, body) {
   return made;
 }
 
-async function runCommit(data) {
+async function runCommit(data, openPr = false) {
   const thread = current;
   const message = commitMessage.value.trim();
   if (!message) return;
@@ -6657,7 +6915,10 @@ async function runCommit(data) {
   commitDrafts.delete(thread);
   const [sha, ...subject] = String(made.commit || "").split(" ");
   committed = { thread, sha, subject: subject.join(" "), files };
-  if (current === thread && changesData) showChanges(changesData);
+  if (current === thread && view.name === "changes" && changesData) {
+    showChanges(changesData);
+    if (openPr) openCreatePrSheet(changesData);
+  }
 }
 
 async function runPush(data) {
@@ -7213,13 +7474,34 @@ function termHeaderFromInfo(info) {
     subEl.textContent = "";
     return;
   }
-  const parts = [el("span", "term-shell-name", info.shell || "Terminal")];
-  if (info.path) parts.push(document.createTextNode(" "), el("span", "term-path", info.path));
-  titleEl.replaceChildren(...parts);
-  if (info.folder) {
-    subEl.replaceChildren(el("span", "term-folder", info.folder), icon("chevronDown", "term-sub-chevron"));
-  } else {
-    subEl.textContent = "";
+  titleEl.textContent = "Terminal";
+  subEl.textContent = info.folder || info.path || "";
+  byId("agent").hidden = true;
+}
+
+function syncTerminalTabs() {
+  const tabs = content.querySelector(".term-tabs");
+  if (!tabs) return;
+  const names = new Map();
+  const selected = tabs.querySelector('[aria-pressed="true"]');
+  const focused = tabs.contains(document.activeElement);
+  tabs.replaceChildren(...termState.list.map((term) => {
+    const label = term.here ? term.shell || "Shell" : term.folder || term.shell || "Shell";
+    const count = (names.get(label) || 0) + 1;
+    names.set(label, count);
+    const tab = button(count > 1 ? `${label} ${count}` : label, "segment", () => {
+      if (term.id !== termState.id) selectTerminal(term.id);
+    });
+    tab.setAttribute("aria-pressed", String(term.id === termState.id));
+    tab.title = term.path || label;
+    return tab;
+  }));
+  const active = tabs.querySelector('[aria-pressed="true"]');
+  if (active) {
+    if (focused && selected) active.focus({ preventScroll: true });
+    if (active.offsetLeft < tabs.scrollLeft || active.offsetLeft + active.offsetWidth > tabs.scrollLeft + tabs.clientWidth) {
+      tabs.scrollLeft = active.offsetLeft - tabs.offsetLeft;
+    }
   }
 }
 
@@ -7812,7 +8094,10 @@ function ensureTermShell() {
   rightPill.append(padBtn, kbBtn);
 
   tools.append(leftPill, scrollPill, rightPill);
-  content.replaceChildren(screen, slot, tools, input);
+  const tabs = el("div", "segments term-tabs");
+  tabs.setAttribute("role", "group");
+  tabs.setAttribute("aria-label", "Open terminals");
+  content.replaceChildren(tabs, screen, slot, tools, input);
 
   termEls.screen = screen;
   termEls.lines = lines;
@@ -8048,6 +8333,7 @@ function selectTerminal(id, list) {
   headerActions.hidden = false;
   termHeaderFromInfo(info);
   ensureTermShell();
+  syncTerminalTabs();
   if (termEls.lines) termEls.lines.replaceChildren();
   syncTermOpenPill();
   scheduleTermPoll(0);
@@ -8109,7 +8395,10 @@ async function startTermView() {
   if (view.name !== "terminal" || termState.starting) return;
   if (termState.emptied && termState.thread === current) return;
   if (termState.id && termState.thread === current && !termState.disabled) {
-    ensureTermShell();
+    if (!termEls.screen?.isConnected) {
+      ensureTermShell();
+      syncTerminalTabs();
+    }
     scheduleTermPoll(0);
     return;
   }
@@ -8158,7 +8447,7 @@ async function closeTerminalById(id) {
     const next = threadTerminal(termState.list);
     if (next) selectTerminal(next.id, termState.list);
     else showTermEmpty();
-  }
+  } else syncTerminalTabs();
 }
 
 async function openTerminalsSheet() {
@@ -8172,6 +8461,7 @@ async function openTerminalsSheet() {
       termState.list = list;
       const active = list.find((t) => t.id === termState.id);
       if (active) termHeaderFromInfo(active);
+      syncTerminalTabs();
     }
   } catch (error) {
     if (error?.status === 401) return signedOut();
@@ -8337,7 +8627,7 @@ function syncFileBar(data) {
   fileBar.inert = false;
 }
 
-function renderFilesList(entries, query, more) {
+function renderFilesList(entries, query, more, depth = 0) {
   const frag = document.createDocumentFragment();
   if (!entries.length) {
     frag.append(
@@ -8349,7 +8639,7 @@ function renderFilesList(entries, query, more) {
     );
     return frag;
   }
-  const card = el("div", "group");
+  const card = el("div", "files-list");
   for (const entry of entries) {
     const row = button("", "row file-entry", () => {
       if (entry.isDir) go(filesHash(current, entry.path));
@@ -8359,19 +8649,40 @@ function renderFilesList(entries, query, more) {
     label.append(el("span", "name", entry.name));
     if (query && entry.dir) label.append(el("span", "meta meta-clip", entry.dir));
     row.append(icon(entry.isDir ? "folder" : "file", "glyph"), label);
-    if (!entry.isDir && entry.changed) {
-      row.append(el("span", "file-changed", "changed"));
-    } else if (entry.isDir) {
-      if (entry.changed) row.append(el("span", "file-changed", "changed"));
-      row.append(chevron());
+    if (entry.changed) row.append(el("span", "file-changed", "Changed"));
+    const line = el("div", "file-list-line");
+    line.append(row);
+    if (!entry.isDir || query || depth >= 4) {
+      if (entry.isDir) row.append(chevron());
+      card.append(line);
+      continue;
     }
-    card.append(row);
+    const children = el("div", "file-children");
+    children.hidden = true;
+    const expand = button("", "file-fold", async () => {
+      children.hidden = !children.hidden;
+      expand.setAttribute("aria-expanded", String(!children.hidden));
+      if (children.hidden || children.childElementCount) return;
+      children.append(loadingSkeleton());
+      try {
+        const data = await apiAction(`/api/threads/${current}/files?dir=${encodeURIComponent(entry.path)}`);
+        children.replaceChildren(renderFilesList(data.entries || [], "", Boolean(data.more), depth + 1));
+      } catch (error) {
+        if (error?.status === 401) return signedOut();
+        children.replaceChildren(el("p", "hint", error?.message || "Could not load this folder. Open it to try again."));
+      }
+    });
+    expand.setAttribute("aria-label", `Expand ${entry.name}`);
+    expand.setAttribute("aria-expanded", "false");
+    expand.append(icon("chevron", "row-chevron"));
+    line.prepend(expand);
+    card.append(line, children);
   }
   frag.append(card);
   if (more) {
     frag.append(el("p", "files-footnote", "Showing the first 300 entries. Narrow your search to see more."));
   }
-  frag.append(el("p", "files-footnote", "Read only. Ignored and secret files are hidden."));
+  if (!depth) frag.append(el("p", "files-footnote", "Read only. Ignored and secret files are hidden."));
   return frag;
 }
 
@@ -8441,6 +8752,8 @@ function showFiles(data) {
     input.autocapitalize = "none";
     input.setAttribute("aria-label", "Search files");
     input.value = filesQuery;
+    input.hidden = !filesQuery;
+    filesSearchBtn.setAttribute("aria-expanded", String(!input.hidden));
     input.addEventListener("input", () => {
       filesQuery = input.value;
       clearTimeout(filesSearchTimer);
@@ -8451,6 +8764,8 @@ function showFiles(data) {
     filesResultsEl = results;
     content.replaceChildren(input, results);
   }
+  filesSearchBtn.hidden = false;
+  headerActions.hidden = false;
   const entries = Array.isArray(data.entries) ? data.entries : [];
   filesResultsEl.replaceChildren(renderFilesList(entries, data.query || "", Boolean(data.more)));
 }
@@ -8566,6 +8881,7 @@ function showChanges(data) {
   const syncWarn = localSyncWarning(data);
   const done = committed && committed.thread === current ? committed : null;
   const canDiscard = may("approve") && !data.gitBlocked;
+  const scope = data.scope || "thread";
   const drawKey = "changes:" + JSON.stringify([current, data, done, canDiscard]);
   draw(data, () => {
     const browse = el("section", "block");
@@ -8580,11 +8896,22 @@ function showChanges(data) {
     }
     browse.append(all);
     const blocks = done ? [committedCard(data, done)] : [];
+    if (data.hasRepo) {
+      blocks.push(segments("change-scope", "File changes", [
+        ["thread", `This thread ${data.threadFiles ?? files.length}`],
+        ["all", `All ${data.allFiles ?? files.length}`],
+      ], scope, (next) => {
+        if (next === changesScope) return;
+        changesScope = next;
+        poll();
+      }));
+    }
     if (!pr && !files.length && !data.prError && !data.diffError) {
-      return done ? [...blocks, browse] : [stateCard("No changes yet", "Files this thread edits show here.", stateIcon("file")), browse];
+      if (!done) blocks.push(stateCard("No changes here", "Changed files will appear here.", stateIcon("file")));
+      return [...blocks, browse];
     }
     if (pr || data.prError) {
-      const prSection = el("section", "block");
+      const prSection = el("section", "block changes-pull");
       prSection.append(sectionLabel("Pull request"));
       const card = el("div", "group");
       if (pr) {
@@ -8697,15 +9024,14 @@ function showChanges(data) {
       const fileSection = el("section", "block");
       fileSection.append(sectionLabel("Files", { count: files.length + filesMore }));
       const card = el("div", "group");
-      for (const file of files) {
+      for (const [index, file] of files.entries()) {
         const fileKey = (file.staged ? "s:" : "u:") + file.path;
-        const isOpen = changesOpenFiles.has(fileKey);
+        const isOpen = changesOpenFiles.get(fileKey) ?? index === 0;
         const row = button("", "row");
         row.setAttribute("aria-expanded", String(isOpen));
-        const [folder, name] = splitFilePath(file.path);
-        const label = el("span", "label");
-        label.append(el("span", "name", name));
-        if (folder) label.append(el("span", "meta meta-clip", folder));
+        const [, name] = splitFilePath(file.path);
+        const label = el("span", "label change-path");
+        label.append(el("span", "name", file.path));
         const trailing = el("span", "row-trailing");
         const counts = el("span", "diff-counts");
         counts.append(el("span", "add", `+${file.added}`), el("span", "del", `\u2212${file.removed}`));
@@ -8722,32 +9048,32 @@ function showChanges(data) {
         }
         if (file.note) diff.append(el("div", "diff-note", file.note));
         if (!file.lines?.length && !file.note) diff.append(el("div", "diff-note", "No textual diff."));
-        const fold = makeFold(isOpen, diff);
+        const body = el("div", "change-file-body");
+        body.append(diff);
+        const actions = el("div", "actions change-file-actions");
+        if (may("send") && !data.readonly) actions.append(button("Comment", "", () => {
+          const existing = (unsent.get(current) || "").trimEnd();
+          unsent.set(current, [existing, file.path + " "].filter(Boolean).join("\n"));
+          go(threadHash(decodeURIComponent(current), "home"));
+          requestAnimationFrame(() => message.focus());
+        }));
+        if (canDiscard && file.discard) actions.append(button("Undo file", "", () => openDiscardSheet(file)));
+        if (actions.childElementCount) body.append(actions);
+        const fold = makeFold(isOpen, body);
         row.addEventListener("click", () => {
-          const next = !changesOpenFiles.has(fileKey);
-          if (next) changesOpenFiles.add(fileKey);
-          else changesOpenFiles.delete(fileKey);
+          const next = row.getAttribute("aria-expanded") !== "true";
+          changesOpenFiles.set(fileKey, next);
           toggleFold(row, fold, turn, next);
         });
-        if (canDiscard && file.discard) {
-          const head = el("div", "file-head");
-          const more = button("", "file-more", () => openDiscardSheet(file));
-          more.setAttribute("aria-label", `Discard changes to ${name}`);
-          more.append(icon("dots", "glyph"));
-          head.append(row, more);
-          card.append(head, fold);
-        } else {
-          card.append(row, fold);
-        }
+        card.append(row, fold);
       }
       if (filesMore > 0) {
         card.append(el("div", "diff-note files-more", `Showing first ${files.length} files (${filesMore} more not shown).`));
       }
       fileSection.append(card);
-      if (canDiscard && files.some((f) => f.discard)) {
-        fileSection.append(el("p", "setting-footer", "Tap the dots on a file to discard just that file."));
-      }
-      blocks.push(fileSection);
+      const pullAt = blocks.findIndex((node) => node.classList.contains("changes-pull"));
+      if (pullAt >= 0) blocks.splice(pullAt, 0, fileSection);
+      else blocks.push(fileSection);
     }
     blocks.push(browse);
     return blocks;
@@ -8968,7 +9294,7 @@ function showThread(data) {
   const jobs = thread.jobs || null;
   const openReports = [...openJobReports];
   const jobStops = [...sending].filter((k) => k.startsWith("jobstop"));
-  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.engine, thread.status, thread.queue, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, thread.settled, outbound, ruleKey]);
+  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.engine, thread.status, thread.queue, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, thread.settled, thread.changes, thread.hasRepo, outbound, ruleKey]);
   if (key === shown) return;
   const isInitial = seededThread !== `${macId}:${current}`;
   const atEnd = isInitial || pinnedToBottom;
@@ -9048,6 +9374,10 @@ function showThread(data) {
   if (offer && ruleState) nodes.push(cached("rule:" + offer.id, ruleKey, () => renderRuleCard(thread.id, offer, ruleState), false));
   if (thread.settled && !locked) {
     nodes.push(cached("settled:" + current, { canSendHere }, () => settledCard(thread.id, macId, canSendHere), false));
+  }
+  if (!remote && thread.hasRepo && (thread.changes?.added || thread.changes?.removed)) {
+    const { added, removed } = thread.changes;
+    nodes.push(cached("changes:" + current, { added, removed }, () => changesCard(current, added, removed), false));
   }
   if (thread.status === "Running") {
     if (!workingNode) {
@@ -10009,6 +10339,62 @@ async function runPrFindingAction(data, ans, findingIdx, actionName, control) {
   }
 }
 
+function pullChecks(pull) {
+  const checks = el("section", "block");
+  checks.append(sectionLabel("Checks"));
+  const list = el("div", "group flat");
+  for (const check of pull.checks || []) {
+    const [name, tone] = checkVisual(check.state);
+    const row = el("div", "row");
+    const status = check.state === "pending" ? "Running" : check.state === "failed" ? "Failed" : "Passed";
+    row.append(icon(name, "glyph " + tone), el("span", "name", check.name), el("span", "meta " + tone, status));
+    list.append(row);
+  }
+  if (!list.childElementCount) list.append(el("p", "hint", "No checks reported."));
+  checks.append(list);
+  return checks;
+}
+
+function pullWatchControls(data) {
+  const pull = data.pull;
+  const watch = data.watch;
+  if (!watch) return null;
+  const thread = current;
+  const list = el("div", "group flat pull-watch");
+  const set = (action, enabled, row) => {
+    row.setAttribute("aria-checked", String(watch[action]));
+    const run = async () => {
+      row.disabled = true;
+      try {
+        await apiAction(`/api/threads/${thread}/pr/watch`, { action, enabled, number: pull.number, head: pull.head, base: pull.base, confirm: true });
+        row.setAttribute("aria-checked", String(enabled));
+        if (view.name === "pr" && current === thread) await poll();
+      } catch (error) {
+        if (error?.status === 401) return signedOut();
+        note(error?.message || "Could not update this pull request.", "error");
+      } finally {
+        row.disabled = false;
+      }
+    };
+    if (action === "merge" && enabled) {
+      confirmSheet("Merge when ready?", `Merge #${pull.number} into ${pull.base} when its checks pass?`, "Turn on", "Cancel", run);
+    } else run();
+  };
+  for (const [key, title, allowed] of [
+    ["fix", "Fix failed checks for me", watch.canFix],
+    ["merge", "Merge when ready", watch.canMerge],
+  ]) {
+    const row = sToggleRow(title, "", watch[key], (value) => set(key, value, row), {
+      disabled: !may("approve") || (!allowed && !watch[key]),
+    });
+    list.append(row);
+  }
+  const merge = button("Merge", "primary pull-merge", () => openMergeSheet(pull, { ...data, pr: pull }));
+  merge.disabled = !may("approve") || !watch.canMerge || !pull.canMerge;
+  list.append(merge);
+  return list;
+}
+
 function showPrDetail(data) {
   prData = data;
   viewCache.set("pr:" + current + ":" + prNumber, data);
@@ -10016,8 +10402,11 @@ function showPrDetail(data) {
   const sess = data.session || {};
   const busy = Boolean(sess.running || sess.posting);
   prLastActive = busy;
-  byId("title").textContent = `#${pull.number}`;
-  subtitle(pull.repo || "");
+  byId("title").textContent = "Pull request";
+  subtitle([`#${pull.number}`, pull.repo].filter(Boolean).join(" · "));
+  const link = safeHref(pull.url);
+  prLink.hidden = headerActions.hidden = !link;
+  if (link) prLink.href = link;
   const allowed = Array.isArray(data.providers) ? data.providers : [];
   const chosenProvider = prProviderChoice !== null ? prProviderChoice : (data.selectedProvider || "");
   const answers = Array.isArray(sess.answers) ? sess.answers : [];
@@ -10044,6 +10433,9 @@ function showPrDetail(data) {
     data.canPost,
     data.canFix,
     data.fixTip,
+    data.watch,
+    data.localHead,
+    data.dirty,
     may("send"),
     may("approve"),
     [...prOpenFiles.entries()],
@@ -10063,7 +10455,7 @@ function showPrDetail(data) {
     meta.append(counts);
     hc.append(meta);
     const headActions = el("div", "pr-head-links");
-    if (pull.base) headActions.append(el("span", "meta", `Into ${pull.base}`));
+    if (pull.base) headActions.append(el("span", "meta pull-branch", [pull.branch, `into ${pull.base}`].filter(Boolean).join(" ")));
     const href = safeHref(pull.url);
     if (href) {
       const gh = el("a", "pr-pill-btn", "");
@@ -10078,7 +10470,17 @@ function showPrDetail(data) {
     headActions.append(refresh);
     hc.append(headActions);
     headCard.append(hc);
-    blocks.push(headCard);
+    blocks.push(headCard, pullChecks(pull));
+    if (latestReview) {
+      const dest = button("", "row latest-review", () => {
+        content.querySelector(".pr-review-block")?.scrollIntoView({ block: "nearest" });
+      });
+      const text = latestOpenCount ? plural(latestOpenCount, "finding") : "No open findings";
+      dest.append(icon("shield", "glyph"), sLabel("Review", text), chevron());
+      blocks.push(dest);
+    }
+    const watch = pullWatchControls(data);
+    if (watch) blocks.push(watch);
 
     const actSec = el("section", "block");
     const actBar = el("div", "pr-action-bar");
@@ -10559,7 +10961,7 @@ function fetched(at) {
   const base = apiBaseForMac(at.mac);
   if (at.name === "thread") return api(`${base}/threads/${at.arg}?rev=${rev}`);
   if (at.name === "new" && isRemoteMac(at.mac)) return api(`${base}/threads`);
-  if (at.name === "changes") return apiAction(`/api/threads/${at.arg}/changes`, undefined, 30000);
+  if (at.name === "changes") return apiAction(`/api/threads/${at.arg}/changes${changesScope === "all" ? "?scope=all" : ""}`, undefined, 30000);
   if (at.name === "run") return apiAction(`/api/threads/${at.arg}/run`);
   if (at.name === "files") {
     const params = new URLSearchParams();
@@ -10596,6 +10998,7 @@ function watchAlerts() {
 
 async function poll() {
   clearTimeout(timer);
+  if (!token || pairedMac) return;
   if (view.name === "terminal") {
     round += 1;
     startTermView();
@@ -10727,6 +11130,7 @@ function signedOut(reason) {
   try {
     saved = localStorage.getItem("leo-token") || "";
   } catch {}
+  pairedMac = "";
   pushState.busy = false;
   if (reason !== "manual" && saved && saved !== token) {
     token = saved;
@@ -10755,6 +11159,8 @@ function signedOut(reason) {
   const body = reason === "manual"
     ? "You signed out of this phone. On your Mac, open Settings, Environments, and choose Pair a device to get back in, then scan the code or paste the link below."
     : "This link no longer works. On your Mac, open Settings, Environments, choose Pair a device, then scan the code or paste the link below.";
+  headerEl.hidden = true;
+  content.classList.add("pairing-screen");
   content.replaceChildren(pairCard("Phone signed out", body));
   shown = "";
   activeThread = null;
@@ -10836,6 +11242,8 @@ function route() {
     history.replaceState(null, "", "/");
     if (candidate) {
       if (!token) {
+        headerEl.hidden = true;
+        content.classList.add("pairing-screen");
         byId("title").textContent = "Leo Code";
         byId("back").hidden = true;
         setTabbarVisible(false);
@@ -10851,6 +11259,15 @@ function route() {
   closePicker(false);
   closeProjectSheet(false);
   closeActionSheet(false);
+  headerEl.hidden = !token || Boolean(pairedMac);
+  content.classList.toggle("pairing-screen", headerEl.hidden);
+  if (pairedMac && token) {
+    setTabbarVisible(false);
+    setComposerVisible(false);
+    showPaired();
+    if (!pushState.loaded) refreshPushState();
+    return;
+  }
   if (shown && view.name !== "thread") scrolled.set(view.name + view.arg, content.scrollTop);
   const prevView = view;
   view = parse(new URLSearchParams(location.hash.slice(1)));
@@ -10883,6 +11300,7 @@ function route() {
   }
   if (view.name === "changes" && changesThread !== current) {
     changesThread = current;
+    changesScope = "thread";
     changesData = null;
     changesChecksOpen = false;
     changesChecksToggled = false;
@@ -10936,6 +11354,7 @@ function route() {
     headingEl.tabIndex = 0;
     headingEl.setAttribute("aria-label", "Switch terminal");
   }
+  content.dataset.screen = view.name;
   content.classList.toggle("chat", chatView);
   content.classList.toggle("terminal", termView);
   content.classList.toggle("sub", view.name === "add" || view.name === "setting" || view.name === "changes" || view.name === "files" || view.name === "file" || view.name === "pulls" || view.name === "pr" || view.name === "review" || view.name === "run");
@@ -10959,6 +11378,9 @@ function route() {
   runStop.disabled = false;
   termMoreBtn.hidden = !termView;
   threadMoreBtn.hidden = true;
+  filesSearchBtn.hidden = true;
+  prLink.hidden = true;
+  prLink.removeAttribute("href");
   stopBtn.hidden = true;
   pillDivider.hidden = true;
   headerActions.hidden = !((view.name === "home" || (view.name === "setting" && view.arg === "environments")) && token && may("approve")) && !(termView && token);
@@ -10990,8 +11412,6 @@ function route() {
     const mac = remote ? macInfo(macId) : null;
     if (project) {
       subtitle([project.name, mac?.name].filter(Boolean).join(" · "));
-      byId("agent").replaceChildren(remote ? icon(macIconName(mac?.name), "s-tile-ico") : projectMark(project));
-      byId("agent").hidden = false;
     }
   } else if (view.name === "thread") {
     const macId = activeMac();
@@ -11060,7 +11480,7 @@ function route() {
   } else {
     byId("title").textContent = "Leo Code";
     content.replaceChildren(
-      pairCard("Pair this phone", "On your Mac, open Settings, Environments, choose Pair a device, then scan the code or paste the link below."),
+      pairCard("Connect to your Mac", "On your Mac, open Settings, then Environments, and choose Pair a device."),
     );
     note("");
   }
@@ -11288,7 +11708,9 @@ for (const btn of tabbar.querySelectorAll(".tab-btn")) {
   });
 }
 
-composeFab.addEventListener("click", () => openProjectSheet());
+composeFab.addEventListener("click", () => startNewThread());
+newProject.addEventListener("click", () => openProjectSheet());
+newFolder.addEventListener("click", () => openProjectSheet());
 addProjectBtn.addEventListener("click", () => go("add", 1));
 addMacBtn.addEventListener("click", () => openAddMacSheet());
 
@@ -11444,6 +11866,17 @@ headingEl.addEventListener("keydown", (event) => {
   }
 });
 threadMoreBtn.addEventListener("click", () => openThreadActionsSheet());
+filesSearchBtn.addEventListener("click", () => {
+  if (!filesSearchEl?.isConnected) return;
+  filesSearchEl.hidden = !filesSearchEl.hidden;
+  filesSearchBtn.setAttribute("aria-expanded", String(!filesSearchEl.hidden));
+  if (!filesSearchEl.hidden) filesSearchEl.focus();
+  else if (filesQuery) {
+    filesSearchEl.value = filesQuery = "";
+    clearTimeout(filesSearchTimer);
+    fetchFilesResults("");
+  }
+});
 byId("action-close").addEventListener("click", () => closeActionSheet(true));
 actionBackdrop.addEventListener("click", () => closeActionSheet(true));
 bindSheetDrag(actionSheet, actionBackdrop, () => closeActionSheet(true));
@@ -11538,8 +11971,12 @@ composer.addEventListener("submit", async (event) => {
     const remote = isRemoteMac(macId);
     const projectId = view.arg;
     const choice = defaultChoiceFor(projectId);
+    if (!selectedProject()) return note("Wait for the project to load.", "error");
     if (!choice.provider) return note(OFF, "error");
-    const body = { provider: choice.provider, model: choice.model, text, id: draftId(key + choice.provider + choice.model, text, attachments) };
+    if (sending.has("send" + key)) return;
+    const worktree = folderChoices.get(key);
+    const body = { provider: choice.provider, model: choice.model, text, id: draftId(JSON.stringify([key, choice, worktree]), text, attachments) };
+    if (worktree !== undefined) body.worktree = worktree;
     if (choice.effort) body.effort = choice.effort;
     if (!remote && attachments.length) body.attachments = attachments;
     sending.add("send" + key);
@@ -11548,9 +11985,10 @@ composer.addEventListener("submit", async (event) => {
       const made = await api(`${apiBaseForMac(macId)}/projects/${encodeURIComponent(projectId)}/threads`, body);
       draft = null;
       unsent.delete(key);
+      folderChoices.delete(key);
       clearSentFiles(key, sentLocalIds);
       sending.delete("send" + key);
-      if (view.name === "new" && view.arg === projectId) {
+      if (view.name === "new" && view.arg === projectId && activeMac() === macId) {
         message.value = "";
         syncComposerLayout(false);
         replace(made.thread ? threadHash(made.thread, macId) : "", "forward");
