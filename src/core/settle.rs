@@ -93,7 +93,7 @@ impl Core {
             let Some((own, touched, due)) = self.tree_of(&id, &dir) else { continue };
             if project.is_none() && (!(due || number != 0) || !may_check(&id)) { continue; }
             let Some(pull) = clean(&dir, number, own, &touched) else { continue };
-            if self.unlanded(std::slice::from_ref(&id)).is_err() { continue; }
+            if self.unlanded_beside(std::slice::from_ref(&id), &dir).is_err() { continue; }
             if self.apply_settle(&id, turn, &dir, number, pull, project.is_some()) {
                 folded.push(id);
             }
@@ -122,7 +122,7 @@ impl Core {
         let Some((own, touched, _)) = self.tree_of(id, dir) else { return };
         if own && crate::git::head_commit(dir).as_ref() != Some(&pr.head)
             || !committed(dir, own, &touched)
-            || self.unlanded(&[id.into()]).is_err() {
+            || self.unlanded_beside(&[id.into()], dir).is_err() {
             return;
         }
         self.apply_settle(id, turn, dir, pr.number, Some((pr.number, merged)), false);
@@ -174,7 +174,7 @@ fn clean(dir: &str, number: u64, own: bool, touched: &[String]) -> Option<Option
     if number != 0 || remote && crate::git::repo_url(dir).is_some_and(|url| url.starts_with("https://github.com/")) {
         let status = crate::git::pr_status(dir, (number != 0).then_some(number));
         match if number == 0 { status.ok().flatten() } else { status.ok()? } {
-            Some(pr) if pr.state == "MERGED" && (!own || crate::git::head_commit(dir).as_ref() == Some(&pr.head)) => return Some(Some((pr.number, true))),
+            Some(pr) if matches!(pr.state.as_str(), "MERGED" | "CLOSED") && (!own || crate::git::head_commit(dir).as_ref() == Some(&pr.head)) => return Some(Some((pr.number, pr.state == "MERGED"))),
             Some(pr) if pr.state == "CLOSED" => closed = Some((pr.number, false)),
             Some(_) => return None,
             None if number != 0 => return None,
