@@ -312,7 +312,7 @@ impl App {
     pub(super) fn open_compare(&mut self, project: String, pair: String) {
         self.clear_remote();
         if self.project.as_ref() != Some(&project) {
-            self.terminal = None;
+            self.drawer_shells.discard_shown();
         }
         self.show_agents = false;
         self.show_settings = false;

@@ -296,8 +296,7 @@ impl App {
             },
         );
         if line(ui, "Terminal", icon::TERMINAL_WINDOW, p().muted, |ui| name(ui, "Terminal")).clicked() {
-            self.show_terminal = true;
-            self.terminal_wants_focus = true;
+            self.open_terminal_drawer();
         }
         self.script_rows(ui);
     }
@@ -320,8 +319,7 @@ impl App {
             if run.clicked() {
                 let dir = self.side.dir.as_deref().unwrap_or(".").replace('\'', "'\\''");
                 self.terminal_cmd = Some(format!("cd '{dir}' && {script}"));
-                self.show_terminal = true;
-                self.terminal_wants_focus = true;
+                self.open_terminal_drawer();
             }
             run.context_menu(|ui| {
                 menu_rows(ui);

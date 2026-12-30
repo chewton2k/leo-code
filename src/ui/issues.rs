@@ -354,7 +354,8 @@ impl App {
             (issues.failed, issues.both) = (None, both);
         }
         if sign_in {
-            (self.terminal_cmd, self.show_terminal, self.terminal_wants_focus) = (Some("gh auth login".into()), true, true);
+            self.terminal_cmd = Some("gh auth login".into());
+            self.open_terminal_drawer();
             return;
         }
         if !leave && !modal.backdrop_response.clicked() {
