@@ -49,8 +49,8 @@ pub(super) fn tip_icon_button(ui: &mut Ui, glyph: &str, label: &str, enabled: bo
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), if enabled { Sense::click() } else { Sense::hover() });
     let hover = enabled && (resp.hovered() || resp.has_focus());
     let down = enabled && resp.is_pointer_button_down_on();
-    let t = motion_linear(ui.ctx(), resp.id.with("hover"), hover, MOTION_HOVER);
-    let prs = motion_t(ui.ctx(), resp.id.with("prs"), down, MOTION_PRESS);
+    let t = motion_linear(ui.ctx(), resp.id.with("hover"), hover, FAST);
+    let prs = motion_t(ui.ctx(), resp.id.with("prs"), down, FAST);
     let scale = if ui.style().animation_time == 0.0 { 1.0 } else { 1.0 - 0.04 * prs };
     let painted = egui::Rect::from_center_size(rect.center(), rect.size() * scale);
     let bg = if down {
@@ -90,9 +90,9 @@ pub(super) fn pill_toggle(ui: &mut Ui, label: &str, on: &mut bool, tooltip: &str
         *on = !*on;
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, resp.enabled(), *on, label));
-    let on_t = motion_t(ui.ctx(), resp.id.with("on"), *on, MOTION_TOGGLE);
-    let hov_t = motion_linear(ui.ctx(), resp.id.with("hov"), resp.hovered(), MOTION_HOVER);
-    let prs = motion_t(ui.ctx(), resp.id.with("prs"), resp.is_pointer_button_down_on(), MOTION_PRESS);
+    let on_t = motion_t(ui.ctx(), resp.id.with("on"), *on, BASE);
+    let hov_t = motion_linear(ui.ctx(), resp.id.with("hov"), resp.hovered(), FAST);
+    let prs = motion_t(ui.ctx(), resp.id.with("prs"), resp.is_pointer_button_down_on(), FAST);
     let scale = if ui.style().animation_time == 0.0 { 1.0 } else { 1.0 - 0.04 * prs };
     let painted = egui::Rect::from_center_size(rect.center(), rect.size() * scale);
     let bg = p().tint.lerp_to_gamma(p().link, on_t);
@@ -1221,7 +1221,7 @@ impl App {
             });
         });
         let target = if next.chat_width < DEFAULT_CHAT_WIDTH { 0.72 } else if next.chat_width == DEFAULT_CHAT_WIDTH { 0.86 } else { 1.0 };
-        let share = ui.ctx().animate_value_with_time(egui::Id::new("reading-preview-width"), target, ui.style().animation_time * 1.5);
+        let share = ui.ctx().animate_value_with_time(egui::Id::new("reading-preview-width"), target, if ui.style().animation_time == 0.0 { 0.0 } else { SLOW });
         ui.add_space(12.0);
         let full = ui.available_width();
         ui.horizontal(|ui| {
@@ -1393,7 +1393,7 @@ impl App {
                 ui.label(ico(icon::LOCK).size(13.0).color(p().faint));
                 ui.label(RichText::new("Stored locally in Leo Code. Nothing is written inside the repository.").size(12.0).color(p().muted));
                 if let Some(at) = saved {
-                    let shown = reveal(ui.ctx(), at, 150);
+                    let shown = reveal(ui.ctx(), at, BASE);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new("Saved").size(12.0).color(p().good.gamma_multiply(shown)));
                     });
@@ -1467,7 +1467,7 @@ impl App {
         let shown_id = egui::Id::new("settings-project-shown");
         let since = ui.data(|d| d.get_temp::<(String, Instant)>(shown_id)).filter(|(shown, _)| *shown == project.id).map_or_else(Instant::now, |(_, since)| since);
         ui.data_mut(|d| d.insert_temp(shown_id, (project.id.clone(), since)));
-        ui.multiply_opacity(reveal(ui.ctx(), since, 150));
+        ui.multiply_opacity(reveal(ui.ctx(), since, BASE));
         let (settings, global, over_model, models) = {
             let st = self.core.lock();
             let mut global = (st.settings.provider(), st.settings.model.clone(), st.settings.effort.clone());
@@ -2396,7 +2396,7 @@ impl App {
                     let id = egui::Id::new("settings-tab-shown");
                     let since = ui.data(|d| d.get_temp::<(usize, Instant)>(id)).filter(|(shown, _)| *shown == tab).map_or_else(Instant::now, |(_, since)| since);
                     ui.data_mut(|d| d.insert_temp(id, (tab, since)));
-                    let settled = reveal(ui.ctx(), since, 150);
+                    let settled = reveal(ui.ctx(), since, BASE);
                     ui.multiply_opacity(settled);
                     ui.add_space((1.0 - settled) * 6.0);
                     match tab {

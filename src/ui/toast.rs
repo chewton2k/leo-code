@@ -52,7 +52,7 @@ impl Toast {
     }
 
     fn done(&self, now: Instant, animate: bool) -> bool {
-        let out = if animate { Duration::from_millis(MOTION_TOAST_OUT) } else { Duration::ZERO };
+        let out = if animate { Duration::from_secs_f32(BASE) } else { Duration::ZERO };
         let leave_at = self.leaving.or_else(|| self.expires());
         leave_at.is_some_and(|at| now >= at + out)
     }
@@ -63,11 +63,11 @@ impl Toast {
             let expired = self.leaving.or_else(|| self.expires()).is_some_and(|at| now >= at);
             return (if expired { 0.0 } else { 1.0 }, 0);
         }
-        let enter = reveal(ctx, self.born, MOTION_TOAST_IN);
+        let enter = reveal(ctx, self.born, SLOW);
         let leave_at = self.leaving.or_else(|| self.expires());
         let exit = match leave_at {
             Some(at) if now >= at => {
-                let t = ((now - at).as_secs_f32() / (MOTION_TOAST_OUT as f32 / 1000.0)).clamp(0.0, 1.0);
+                let t = ((now - at).as_secs_f32() / BASE).clamp(0.0, 1.0);
                 if t < 1.0 {
                     ctx.request_repaint();
                 }

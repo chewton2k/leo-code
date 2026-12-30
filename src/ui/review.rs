@@ -149,7 +149,7 @@ fn action_pill(ui: &mut Ui, glyph: &str, label: &str, fg: Color32, bg: Color32, 
     let width = 9.0 + icon_g.size().x + gap + text_g.size().x + 9.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.0), if enabled { Sense::click() } else { Sense::hover() });
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    let hov = motion_linear(ui.ctx(), resp.id.with("hov"), enabled && resp.hovered(), MOTION_HOVER);
+    let hov = motion_linear(ui.ctx(), resp.id.with("hov"), enabled && resp.hovered(), FAST);
     let fill = if bg == Color32::TRANSPARENT {
         p().wash.gamma_multiply(hov)
     } else if enabled {

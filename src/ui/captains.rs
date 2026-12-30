@@ -555,7 +555,7 @@ impl App {
             });
         } else {
             let name_ok = !form.captain.name.trim().is_empty();
-            let anim = if ui.style().animation_time == 0.0 { 1.0 } else { reveal(ui.ctx(), form.step_started, 180) };
+            let anim = if ui.style().animation_time == 0.0 { 1.0 } else { reveal(ui.ctx(), form.step_started, BASE) };
             let slide = if ui.style().animation_time == 0.0 { 0.0 } else { (1.0 - anim) * 14.0 * form.step_dir };
             egui::ScrollArea::vertical().id_salt(("captain-wizard", form.step)).auto_shrink(false).show(ui, |ui| {
                 column(ui, |ui| {
@@ -763,7 +763,7 @@ impl App {
         self.hot.insert("captain-block", response.rect);
         let hovered = response.hovered() || response.has_focus();
         let moving = ui.style().animation_time > 0.0;
-        let amount = if moving { ui.ctx().animate_bool_with_time(response.id.with("hop"), hovered, 0.15) } else { 0.0 };
+        let amount = if moving { ui.ctx().animate_bool_with_time(response.id.with("hop"), hovered, BASE) } else { 0.0 };
         let start = response.id.with("since");
         let mut jump = 0.0;
         if amount > 0.0 {

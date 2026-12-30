@@ -983,7 +983,7 @@ impl App {
         let wide = ui.available_width() >= 240.0;
         let opacity = ui.opacity();
         if let Some((_, at)) = self.pinned_at.as_ref().filter(|(id, _)| id == &t.id) {
-            ui.multiply_opacity(0.25 + 0.75 * reveal(ui.ctx(), *at, 150));
+            ui.multiply_opacity(0.25 + 0.75 * reveal(ui.ctx(), *at, BASE));
         }
         let resp = row_of(ui, height, &t.title, selected, if paired { 16.0 } else { 0.0 }, |ui| {
             if draft.is_none() && !ui.is_rect_visible(ui.max_rect()) {

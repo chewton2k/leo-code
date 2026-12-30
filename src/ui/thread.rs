@@ -1185,7 +1185,7 @@ impl App {
         let mut open = None;
         let pos = egui::pos2(anchor.right().min(viewport.right() - 12.0), anchor.bottom() + 6.0);
         let opened = ui.data(|d| d.get_temp::<Instant>(id.with("opened"))).unwrap_or_else(Instant::now);
-        let progress = reveal(ui.ctx(), opened, 140);
+        let progress = reveal(ui.ctx(), opened, BASE);
         let pos = pos - egui::vec2(0.0, (1.0 - progress) * 6.0);
         let resp = egui::Area::new(id.with(("popover", history)))
             .order(egui::Order::Foreground)

@@ -160,7 +160,7 @@ impl App {
         }
         let can_side_chat = self.core.lock().thread(&bar.thread).is_some_and(|t| !t.project.is_empty());
         let viewport = ctx.content_rect();
-        let progress = reveal(ctx, bar.opened, 140);
+        let progress = reveal(ctx, bar.opened, BASE);
         let below = bar.anchor.top() < viewport.top() + 92.0;
         let base_y = if below { bar.anchor.bottom() + 8.0 } else { bar.anchor.top() - 8.0 };
         let offset_y = if below { (1.0 - progress) * -6.0 } else { (1.0 - progress) * 6.0 };
