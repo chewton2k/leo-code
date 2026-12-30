@@ -3099,6 +3099,10 @@ impl Core {
     /// Err naming every worktree of `tops` and their workers that has uncommitted changes or unmerged
     /// commits; a worktree git cannot read counts as unlanded, so nothing is deleted on a guess.
     fn unlanded(&self, tops: &[String]) -> Result<(), String> {
+        self.unlanded_beside(tops, "")
+    }
+
+    fn unlanded_beside(&self, tops: &[String], vetted: &str) -> Result<(), String> {
         let worktrees: HashSet<(String, String, String)> = {
             let st = self.lock();
             let ids: Vec<String> = tops.iter().flat_map(|t| st.family_ids(t)).collect();
@@ -3109,7 +3113,7 @@ impl Core {
                     let path = t.cwd.clone()?;
                     Some((st.project(&t.project)?.path.clone(), st.branch_of(&path), path))
                 })
-                .filter(|(_, _, path)| std::path::Path::new(path).exists())
+                .filter(|(_, _, path)| path != vetted && std::path::Path::new(path).exists())
                 .collect()
         };
         let found: Vec<String> = worktrees
@@ -4998,6 +5002,30 @@ pub(crate) mod tests {
         assert!(!Path::new(&path).exists());
         assert!(core.set_settled(&id, false));
         assert!(!core.lock().thread(&id).unwrap().settled);
+    }
+
+    #[test]
+    fn a_thread_in_its_own_worktree_settles_when_its_pull_request_ends() {
+        for (state, merged) in [("MERGED", true), ("CLOSED", false)] {
+            let dir = TestDir::new();
+            let (core, _, id, path) = isolated_worker(&dir);
+            git_in(Path::new(&path), &["commit", "--allow-empty", "-qm", "work"]);
+            let head = crate::git::head_commit(&path).unwrap();
+            core.edit(&id, |t| {
+                t.parent = None;
+                t.harness.pull.number = 42;
+                t.last_active = unix_now();
+            });
+            let mut pr = crate::git::Pr { number: 42, state: state.into(), head: "not pushed".into(), ..Default::default() };
+            core.watched_settle(&id, &path, &pr, merged);
+            assert!(!core.lock().thread(&id).unwrap().settled, "{state}: commits the pull request never saw");
+            pr.head = head;
+            core.watched_settle(&id, &path, &pr, merged);
+            let t = core.lock().thread(&id).unwrap().clone();
+            assert!(t.settled && t.merged == merged, "{state}");
+            core.clean_worktrees(unix_now(), false);
+            assert!(Path::new(&path).is_dir(), "{state}: commits not on the main checkout keep the folder");
+        }
     }
 
     #[test]
