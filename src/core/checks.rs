@@ -11,12 +11,13 @@ pub(super) fn plan(st: &State, t: &Thread) -> Option<Checks> {
     t.harness.once.clone().or_else(|| Some(project.checks.clone())).filter(|c| !c.is_off())
 }
 
-fn reviewer(by: ReviewBy, author: Provider) -> Option<Provider> {
+fn reviewer(st: &State, by: ReviewBy, author: Provider) -> Option<Provider> {
     match by {
         ReviewBy::Off => None,
-        ReviewBy::Auto => Some(reviewer_for(author)),
+        ReviewBy::Auto => Some(super::auto_reviewer(st, author)),
         ReviewBy::Claude => Some(Provider::Claude),
         ReviewBy::Codex => Some(Provider::Codex),
+        ReviewBy::Agy => Some(Provider::Agy),
     }
 }
 
@@ -121,7 +122,7 @@ impl Core {
                 return;
             }
             let base = last_request(&t.items).and_then(|i| i.snapshot.as_deref()).and_then(|s| s.split('@').next()).map(str::to_owned);
-            let then = reviewer(plan.review, t.provider);
+            let then = reviewer(&st, plan.review, t.provider);
             (plan, dir, base, t.harness.edited, then)
         };
         let (core, thread) = (self.clone(), thread.to_string());
