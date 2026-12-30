@@ -8748,6 +8748,15 @@ async function runPrFix(pr) {
   }
 }
 
+function settledCard(id, macId, canSend) {
+  const card = el("div", "job-card is-compact");
+  const top = el("div", "job-top");
+  top.append(el("span", "job-title", "Settled"));
+  if (canSend) top.append(button("Unsettle", "job-btn is-small", () => act(id, "unsettle", {}, "unsettle" + id, {}, macId)));
+  card.append(top);
+  return card;
+}
+
 function showThread(data) {
   const macId = activeMac();
   const remote = isRemoteMac(macId);
@@ -8796,7 +8805,7 @@ function showThread(data) {
   const jobs = thread.jobs || null;
   const openReports = [...openJobReports];
   const jobStops = [...sending].filter((k) => k.startsWith("jobstop"));
-  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.status, thread.queue, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, outbound, ruleKey]);
+  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.status, thread.queue, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, thread.settled, outbound, ruleKey]);
   if (key === shown) return;
   const isInitial = seededThread !== `${macId}:${current}`;
   const atEnd = isInitial || pinnedToBottom;
@@ -8874,6 +8883,9 @@ function showThread(data) {
   for (const text of thread.queue) nodes.push(cached("queue:" + text, text, () => el("div", "user queued", "Queued: " + text), false));
   for (const out of keptOutbound) nodes.push(cached("out:" + out.id, out, () => pendingBubble(out), true));
   if (offer && ruleState) nodes.push(cached("rule:" + offer.id, ruleKey, () => renderRuleCard(thread.id, offer, ruleState), false));
+  if (thread.settled && !locked) {
+    nodes.push(cached("settled:" + current, { canSendHere }, () => settledCard(thread.id, macId, canSendHere), false));
+  }
   if (thread.status === "Running") {
     if (!workingNode) {
       workingNode = el("div", "working");

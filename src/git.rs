@@ -1650,6 +1650,7 @@ pub struct Pr {
     /// Its branch lives in someone else's copy of the repository.
     pub fork: bool,
     pub state: String,
+    pub ended: i64,
     pub draft: bool,
     pub conflicting: bool,
     /// GitHub has worked out that it merges cleanly and nothing it requires is missing.
@@ -1702,6 +1703,7 @@ pub fn parse_pr(json: &str) -> Result<Pr, String> {
         title: text(&v["title"]),
         url: text(&v["url"]),
         state: text(&v["state"]),
+        ended: ["mergedAt", "closedAt"].iter().find_map(|key| v[*key].as_str().and_then(crate::github::parse_iso_utc)).unwrap_or(0),
         head: text(&v["headRefOid"]),
         base: text(&v["baseRefName"]),
         branch: text(&v["headRefName"]),
@@ -1770,7 +1772,7 @@ pub fn pulls(cwd: &str) -> Result<Vec<Pull>, String> {
 
 /// Pull request `number`, or the current branch's one.
 pub fn pr_status(cwd: &str, number: Option<u64>) -> Result<Option<Pr>, String> {
-    const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,headRefOid,headRefName,baseRefName,isCrossRepository,reviewDecision";
+    const FIELDS: &str = "number,title,url,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,headRefOid,headRefName,baseRefName,isCrossRepository,reviewDecision,mergedAt,closedAt";
     let number = number.map(|n| n.to_string());
     let args: Vec<&str> = ["pr", "view"].into_iter().chain(number.as_deref()).chain(["--json", FIELDS]).collect();
     let mut pr = match crate::github::read(cwd, &args) {
@@ -2333,7 +2335,10 @@ mod pr_tests {
         assert!(passed.can_merge() && passed.fork, "an unreadable origin counts as a fork");
         let failed = parse_pr(r#"{"number":2,"state":"OPEN","statusCheckRollup":[{"name":"test","conclusion":"FAILURE"}]}"#).unwrap();
         assert!(!failed.can_merge() && failed.count(CheckState::Failed) == 1);
-        assert!(!parse_pr(r#"{"number":3,"state":"MERGED"}"#).unwrap().can_merge());
+        let merged = parse_pr(r#"{"number":3,"state":"MERGED","mergedAt":"1970-01-01T00:01:00Z"}"#).unwrap();
+        assert!(!merged.can_merge());
+        assert_eq!(merged.ended, 60);
+        assert_eq!(parse_pr(r#"{"number":4,"state":"CLOSED","mergedAt":null,"closedAt":"1970-01-01T00:02:00Z"}"#).unwrap().ended, 120);
         assert!(parse_pr("{}").is_err());
     }
 

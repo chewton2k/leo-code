@@ -1465,7 +1465,7 @@ fn summary(state: &State, t: &Thread) -> Value {
         "status": t.status,
         "group": group.key(),
         "groupLabel": group.heading(),
-        "statusLabel": status_label,
+        "statusLabel": if t.settled && !t.archived && !t.busy() { "Settled" } else { status_label },
         "activity": crate::ui::agent_activity(t),
         "lastActive": t.last_active,
         "branch": t.cwd.as_deref().filter(|cwd| cwd.contains("/.leo/worktrees/")).map(|cwd| state.branch_of(cwd)),
@@ -2340,12 +2340,6 @@ fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(
 fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) -> Option<Value> {
     let signed = core.signed_in();
     let revision = |t: &Thread| format!("{}-{}", remote.run, t.rev);
-    {
-        let mut state = core.lock();
-        readable(&state, id)?;
-        let t = state.threads.iter_mut().find(|t| t.id == id)?;
-        t.phone_seen = Some(std::time::Instant::now());
-    }
     {
         let state = core.lock();
         let t = readable(&state, id)?;
@@ -5425,6 +5419,9 @@ mod tests {
                 r.core.edit(&r.id, |t| {
                     t.queue.clear();
                     t.queue_images.clear();
+                    if path.ends_with("/settle") {
+                        t.items.retain(|i| i.id != item);
+                    }
                     t.settled = path.ends_with("/unsettle");
                     t.status = if path.ends_with("/model") || path.ends_with("settle") { Status::Idle } else if path.contains("approvals") { Status::WaitingApproval } else { Status::Running };
                     t.archived = path.ends_with("/unarchive");
@@ -5595,9 +5592,16 @@ mod tests {
         assert_eq!(r.post("unarchive", Value::Null), 202);
         assert!(!r.core.lock().thread(&r.id).unwrap().archived);
         assert_eq!(r.post("unarchive", Value::Null), 404);
+        let pending = r.ask(question());
+        r.core.edit(&r.id, |t| t.status = Status::Idle);
+        assert_eq!(r.post("settle", Value::Null), 409);
+        r.core.edit(&r.id, |t| t.items.retain(|i| i.id != pending));
         assert_eq!(r.post("settle", Value::Null), 202);
         assert_eq!(ids(json!({"shelf": "settled"})), (1, 0));
+        assert_eq!(r.read()["thread"]["settled"], true);
+        assert_eq!(r.read()["thread"]["statusLabel"], "Settled");
         assert_eq!(r.post("unsettle", Value::Null), 202);
+        assert_eq!(r.read()["thread"]["settled"], false);
         assert_eq!(ids(json!({"shelf": "settled"})), (0, 0));
         assert_eq!(r.request("POST", &format!("/api/threads/{}/archive", r.id), "wrong", "").0, 401);
         r.core.edit(&r.id, |t| t.harness.until = Some(crate::state::Until { at: i64::MAX, started: 0, mission: String::new(), idle: 0 }));

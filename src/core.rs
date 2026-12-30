@@ -668,6 +668,7 @@ fn leave_plan_mode(store: &Store, t: &mut Thread) {
 
 fn record_steer(t: &mut Thread, text: &str) -> (Provider, u64, String) {
     let mut i = Item::new(Kind::User, text);
+    t.asked_at = unix_now();
     i.detail = STEER_DETAIL.into();
     let item = i.id.clone();
     t.items.push(i);
@@ -1794,6 +1795,7 @@ impl Core {
                 parent = lead.parent.clone().or_else(|| lead.side_of.clone());
             }
             let t = st.thread_mut(thread)?;
+            (t.asked_at, t.kept) = (unix_now(), false);
             // The person wrote: automatic turns count from zero and a pending metric run is dropped.
             t.harness.pokes = 0;
             self.cancel_measure(t);
@@ -3099,10 +3101,6 @@ impl Core {
     /// Err naming every worktree of `tops` and their workers that has uncommitted changes or unmerged
     /// commits; a worktree git cannot read counts as unlanded, so nothing is deleted on a guess.
     fn unlanded(&self, tops: &[String]) -> Result<(), String> {
-        self.unlanded_beside(tops, "")
-    }
-
-    fn unlanded_beside(&self, tops: &[String], vetted: &str) -> Result<(), String> {
         let worktrees: HashSet<(String, String, String)> = {
             let st = self.lock();
             let ids: Vec<String> = tops.iter().flat_map(|t| st.family_ids(t)).collect();
@@ -3113,7 +3111,7 @@ impl Core {
                     let path = t.cwd.clone()?;
                     Some((st.project(&t.project)?.path.clone(), st.branch_of(&path), path))
                 })
-                .filter(|(_, _, path)| path != vetted && std::path::Path::new(path).exists())
+                .filter(|(_, _, path)| std::path::Path::new(path).exists())
                 .collect()
         };
         let found: Vec<String> = worktrees
@@ -3579,7 +3577,7 @@ fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provider, model:
         archived: false,
         queue: vec![],
         queue_images: vec![],
-        settled: false, read_at: 0, settled_pull: 0, merged: false, phone_seen: None, pinned: false,
+        settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false,
         muted: false,
         unread: false,
         last_active: 0,
@@ -4163,7 +4161,6 @@ fn worktree_name(name: &str, id: &str) -> String {
 
 fn start_turn(t: &mut Thread, text: String) -> TurnStart {
     t.settled = false;
-    t.read_at = 0;
     t.unread = false;
     t.merged = false;
     t.status = Status::Running;
@@ -4902,15 +4899,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn settle_excludes_active_or_unread_families_and_respects_read_time() {
+    fn settle_waits_for_anything_still_going_and_counts_from_the_last_activity() {
         let dir = TestDir::new();
         let (core, id, worker, path) = isolated_worker(&dir);
         let now = unix_now();
-        core.edit(&id, |t| t.last_active = now - 3 * 86_400);
+        core.edit(&id, |t| t.last_active = now - 8 * 86_400);
         let original = core.lock().thread(&id).unwrap().clone();
-        assert!(original.due(now, 3));
-        assert!(!original.due(now - 1, 3));
-        assert!(!original.due(now, 7));
+        assert!(original.due(now, 7));
+        assert!(!original.due(now - 2 * 86_400, 7));
         assert!(!original.due(now, 0));
         let eligible = || {
             let st = core.lock();
@@ -4925,7 +4921,6 @@ pub(crate) mod tests {
             |t| t.status = Status::Running,
             |t| t.status = Status::WaitingApproval,
             |t| t.status = Status::Stopping,
-            |t| t.unread = true,
             |t| t.pinned = true,
             |t| t.archived = true,
             |t| t.pair = Some("pair".into()),
@@ -4933,56 +4928,68 @@ pub(crate) mod tests {
             |t| t.resume_at = Some(1),
             |t| t.resume_text = Some("later".into()),
             |t| t.captain = Some(Captain::default()),
-            |t| t.phone_seen = Some(Instant::now()),
+            |t| t.items.push(Item::new(Kind::Assistant, "Which branch?")),
+            |t| (t.loaded, t.final_text) = (false, Some("Which branch?".into())),
+            |t| t.walled = true,
             |t| t.worktree_pending = true,
             |t| t.harness.measuring = true,
+            |t| t.harness.pull.merge = true,
+            |t| t.harness.pull.fix = true,
         ];
         for block in blockers {
             core.edit(&id, block);
             assert!(!eligible());
             core.edit(&id, |t| *t = original.clone());
         }
-        core.set_focus(Some(&id));
+        let job = core.new_thread(&original.project, Provider::Claude, "default", None);
+        core.edit(&job, |t| t.status = Status::Running);
+        core.edit(&id, |t| t.harness.jobs.push(job.clone()));
         assert!(!eligible());
+        core.edit(&job, |t| t.status = Status::Idle);
+        core.set_focus(Some(&id));
+        assert!(eligible());
         core.set_focus(None);
         core.edit(&worker, |t| t.status = Status::Running);
         assert!(!eligible());
         core.edit(&worker, |t| t.status = Status::Idle);
-        core.edit(&id, Thread::mark_read);
-        assert!(core.settle_finished(None).is_empty());
-        let project = Some(original.project.as_str());
-        let file = Path::new(&path).join("new");
-        std::fs::write(&file, "work").unwrap();
-        assert!(core.settle_finished(project).is_empty());
-        std::fs::remove_file(file).unwrap();
-        assert_eq!(core.settle_finished(project), std::slice::from_ref(&id));
+        std::fs::write(Path::new(&path).join("new"), "work").unwrap();
+        git_in(&dir.0.join("repo"), &["commit", "-q", "--allow-empty", "-m", "elsewhere"]);
+        core.edit(&id, |t| t.unread = true);
+        assert!(core.settle_finished(Some(&original.project)).is_empty(), "the button leaves unread replies");
+        core.settle_scan(&mut HashMap::new());
         core.store.flush();
-        assert!(core.store.load().thread(&id).unwrap().settled);
+        assert!(core.store.load().thread(&id).unwrap().settled, "a week on, unread and unsaved work fold too");
         assert!(Path::new(&path).is_dir());
         assert!(core.prepare_send(&id, "more", vec![]).is_some());
         assert!(!core.lock().thread(&id).unwrap().settled);
     }
 
     #[test]
-    fn settle_checks_the_project_and_workers_before_folding() {
+    fn a_thread_brought_back_by_hand_stays_until_its_next_message() {
         let dir = TestDir::new();
-        let (core, id, worker, path) = isolated_worker(&dir);
-        let repo = dir.0.join("repo");
+        let (core, id, worker, _) = isolated_worker(&dir);
         core.edit(&id, |t| t.last_active = 1);
-        std::fs::write(repo.join("dirty"), "change").unwrap();
-        std::fs::write(repo.join("elsewhere"), "the person's own work").unwrap();
-        core.edit(&id, |t| t.touched_paths = vec!["dirty".into()]);
-        assert!(core.settle_finished(None).is_empty());
-        std::fs::remove_file(repo.join("dirty")).unwrap();
-        assert_eq!(core.settle_finished(None), std::slice::from_ref(&id));
+        let settled = || core.lock().thread(&id).unwrap().settled;
+        core.settle_scan(&mut HashMap::new());
+        assert!(settled());
+        assert!(core.set_settled(&id, false));
+        core.settle_scan(&mut HashMap::new());
+        assert!(!settled());
+        assert!(core.prepare_send(&id, "more", vec![]).is_some());
+        assert!(!core.lock().thread(&id).unwrap().kept);
+        let asked = core.lock().thread(&id).unwrap().asked_at;
+        assert!(asked > 0);
+        core.edit(&id, |t| { t.asked_at = 1; core.auto_turn(t, "continue".into()); });
+        assert_eq!(core.lock().thread(&id).unwrap().asked_at, 1);
+        core.edit(&id, |t| (t.status, t.last_active) = (Status::Idle, 1));
+        core.settle_scan(&mut HashMap::new());
+        assert!(settled());
         assert!(core.prepare_send(&worker, "continue", vec![]).is_some());
-        assert!(!core.lock().thread(&id).unwrap().settled);
+        assert!(!settled(), "a worker starting brings its lead back");
         core.edit(&worker, |t| t.status = Status::Idle);
-        git_in(Path::new(&path), &["commit", "--allow-empty", "-qm", "unlanded"]);
-        assert!(core.settle_finished(None).is_empty());
         assert!(core.set_settled(&id, true));
         core.edit(&id, |t| t.queue_insert(0, "later".into(), vec![]));
-        assert!(!core.lock().thread(&id).unwrap().settled);
+        assert!(!settled());
     }
 
     #[test]
@@ -4994,7 +5001,9 @@ pub(crate) mod tests {
         core.clean_worktrees(unix_now(), false);
         assert!(Path::new(&path).is_dir());
         assert!(core.set_settled(&id, false));
-        core.settle_pull(&id, 42);
+        assert!(!core.settle_pull(&id, 42));
+        core.edit(&id, |t| t.kept = false);
+        assert!(core.settle_pull(&id, 42));
         assert_eq!(core.take_settled_pulls(), [(id.clone(), 42)]);
         let t = core.lock().thread(&id).unwrap().clone();
         assert!(t.settled && !t.archived);
@@ -5005,26 +5014,33 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_thread_in_its_own_worktree_settles_when_its_pull_request_ends() {
+    fn a_pull_request_settles_its_thread_unless_a_message_or_the_person_came_later() {
         for (state, merged) in [("MERGED", true), ("CLOSED", false)] {
             let dir = TestDir::new();
             let (core, _, id, path) = isolated_worker(&dir);
             git_in(Path::new(&path), &["commit", "--allow-empty", "-qm", "work"]);
-            let head = crate::git::head_commit(&path).unwrap();
+            std::fs::write(Path::new(&path).join("notes"), "not committed").unwrap();
             core.edit(&id, |t| {
                 t.parent = None;
                 t.harness.pull.number = 42;
                 t.last_active = unix_now();
+                t.asked_at = 100;
+                t.unread = true;
             });
-            let mut pr = crate::git::Pr { number: 42, state: state.into(), head: "not pushed".into(), ..Default::default() };
+            let settled = || core.lock().thread(&id).unwrap().settled;
+            let mut pr = crate::git::Pr { number: 42, state: state.into(), ended: 50, ..Default::default() };
             core.watched_settle(&id, &path, &pr, merged);
-            assert!(!core.lock().thread(&id).unwrap().settled, "{state}: commits the pull request never saw");
-            pr.head = head;
+            assert!(!settled(), "{state}: finished before the latest message");
+            pr.ended = 200;
             core.watched_settle(&id, &path, &pr, merged);
             let t = core.lock().thread(&id).unwrap().clone();
             assert!(t.settled && t.merged == merged, "{state}");
             core.clean_worktrees(unix_now(), false);
-            assert!(Path::new(&path).is_dir(), "{state}: commits not on the main checkout keep the folder");
+            assert!(Path::new(&path).is_dir(), "{state}: unsaved work keeps the folder");
+            assert!(core.set_settled(&id, false));
+            core.edit(&id, |t| t.settled_pull = 0);
+            core.watched_settle(&id, &path, &pr, merged);
+            assert!(!settled(), "{state}: kept open by hand");
         }
     }
 

@@ -298,7 +298,7 @@ impl Core {
         self.run_pull(thread, |run| run.merging = false);
         match (merged, now) {
             (Ok(()), _) => self.watched_settle(thread, dir, pr, true),
-            (Err(_), Ok(Some(now))) if now.state == "MERGED" => self.watched_settle(thread, dir, pr, true),
+            (Err(_), Ok(Some(now))) if now.state == "MERGED" => self.watched_settle(thread, dir, &now, true),
             (Err(_), Ok(Some(now))) if now.head != pr.head => {}
             (Err(why), _) => {
                 self.set_pull_watch(thread, pr.number, |w| w.merge = false);
@@ -557,15 +557,16 @@ mod tests {
         rig.pr.state = "CLOSED".into();
         core.set_focus(Some(id));
         core.step_pull(id, &rig.folder, &rig.pr);
-        assert!(!settled());
-        core.set_focus(None);
-        core.step_pull(id, &rig.folder, &rig.pr);
         assert!(settled());
         assert!(core.set_settled(id, false));
         core.step_pull(id, &rig.folder, &rig.pr);
         assert!(!settled());
         rig.pr.number = 43;
         rig.pr.state = "MERGED".into();
+        core.set_pull_watch(id, 43, |w| w.merge = true);
+        core.step_pull(id, &rig.folder, &rig.pr);
+        assert!(!settled(), "brought back by hand");
+        core.edit(id, |t| t.kept = false);
         core.set_pull_watch(id, 43, |w| w.merge = true);
         core.step_pull(id, &rig.folder, &rig.pr);
         assert!(settled());

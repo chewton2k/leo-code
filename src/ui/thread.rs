@@ -300,6 +300,29 @@ impl App {
         let thread = focused.as_ref().map(|(_, t)| t);
         let available = ui.available_rect_before_wrap();
         let covered = right - available.right();
+        if let Some(t) = thread.filter(|t| t.settled && !t.archived) {
+            ui.add_space(24.0);
+            column_beside(ui, covered, |ui| {
+                card(p().tint).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(ico(icon::CHECK).color(p().muted));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let button = ui.add(primary_button("Unsettle").min_size(egui::vec2(78.0, 32.0)));
+                            self.hot.insert("unsettle", button.rect);
+                            if button.clicked() {
+                                self.core.set_settled(&t.id, false);
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(egui::Label::new(RichText::new("Settled · Sending a message also brings this thread back.").font(medium(14.0)).color(p().muted)).wrap());
+                            });
+                        });
+                    });
+                });
+            });
+            ui.add_space(12.0);
+        }
+        let available = ui.available_rect_before_wrap();
         let mut written = egui::Rangef::NOTHING;
         let composer = egui::Panel::bottom("composer").frame(Frame::NONE).show_separator_line(false).show(ui, |ui| {
             ui.set_max_height(available.height());
@@ -1009,6 +1032,7 @@ impl App {
                         let wide = ui.available_width() > 158.0;
                         let state_info = t.map(|t| {
                             let state = match t.status {
+                                _ if t.settled && !t.archived => "Settled",
                                 Status::WaitingApproval => "Needs you",
                                 Status::Running => "Working",
                                 Status::Stopping => "Stopping",
