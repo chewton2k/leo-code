@@ -2791,8 +2791,8 @@ impl App {
                 }
                 Kind::Check { state, .. } => {
                     let running = *state == crate::state::Checked::Running;
-                    let (line, chip, _) = super::checks::check_state(item, running);
-                    super::checks::show(ui, ui.make_persistent_id(("remote-check", &item.id)), chip, &[line], None, false, &[]);
+                    let (line, ..) = super::checks::check_state(item, running);
+                    super::checks::show(ui, ui.make_persistent_id(("remote-check", &item.id)), &[line], None, false, &[]);
                 }
                 Kind::Notice => {
                     ui.horizontal_top(|ui| {

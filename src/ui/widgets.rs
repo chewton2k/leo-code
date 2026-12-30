@@ -114,7 +114,7 @@ pub fn breathe(ctx: &egui::Context) -> f32 {
 /// leo's ink-blot mark (from leo-cli's `leo-mark`), drawn in a square of `size`.
 /// It breathes in the busy colours; any other colour stays still so idle screens never repaint.
 pub fn blot(ui: &mut Ui, size: f32, color: Color32) -> egui::Response {
-    let color = if color == p().agent || color == p().running { color.gamma_multiply(breathe(ui.ctx())) } else { color };
+    let color = if color == p().agent || color == p().running || color == p().orange { color.gamma_multiply(breathe(ui.ctx())) } else { color };
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(size.max(16.0)), Sense::hover());
     let p = |x: f32, y: f32| rect.center() + egui::vec2(x - 50.0, y - 50.0) * (size / 100.0);
     const C: [[f32; 8]; 12] = [

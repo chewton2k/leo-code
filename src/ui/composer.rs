@@ -706,13 +706,13 @@ pub(super) fn shown_choice(t: &Thread) -> Choice {
     (t.provider, if t.auto { AUTO.into() } else { t.model.clone() }, effort)
 }
 
+
 pub(super) fn dashed_outline(ui: &Ui, rect: egui::Rect) {
     let mut points = Vec::new();
     egui::epaint::tessellator::path::rounded_rectangle(&mut points, rect, egui::CornerRadius::same(14).into());
     points.extend(points.first().copied());
     ui.painter().extend(egui::Shape::dashed_line(&points, Stroke::new(1.0, p().faint), 4.0, 4.0));
 }
-
 /// The number key that picks an option, filled once it is picked.
 pub(super) fn digit_key(ui: &mut Ui, digit: usize, on: bool) {
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(20.0), Sense::hover());
@@ -1441,34 +1441,43 @@ impl App {
             });
         }
         let (mut back, mut skip) = (false, false);
-        Frame::new().fill(p().raised).shadow(lift()).corner_radius(14).inner_margin(Margin::same(14)).outer_margin(Margin { bottom: 16, ..Default::default() }).show(ui, |ui| {
+        let margin = Margin { left: 16, right: 16, top: 6, bottom: 12 };
+        Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).shadow(lift()).corner_radius(14).inner_margin(margin).outer_margin(Margin { bottom: 16, ..Default::default() }).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space(10.0);
             if asked.len() > 1 {
                 ui.label(tag(&format!("Question {} of {}", step + 1, asked.len())));
+                ui.add_space(4.0);
             }
-            ui.add(egui::Label::new(RichText::new(&q.question).font(writing(15.0)).color(p().text)).wrap());
+            ui.add(egui::Label::new(RichText::new(&q.question).font(medium(15.0)).color(p().text)).wrap());
             if q.multi {
                 ui.label(RichText::new("Pick any that apply").size(12.0).color(p().faint));
             }
+            ui.add_space(8.0);
             let height = (ui.available_height() * 0.5).max(96.0);
             egui::ScrollArea::vertical().id_salt(("options", step)).max_height(height).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.spacing_mut().item_spacing.y = 0.0;
                 for (n, (label, note)) in q.options.iter().enumerate() {
+                    super::checks::hairline(ui);
                     let on = chosen[step].0.contains(label);
                     let back = ui.painter().add(egui::Shape::Noop);
-                    let row = Frame::new().inner_margin(Margin::symmetric(10, 9)).show(ui, |ui| {
+                    let row = Frame::new().inner_margin(Margin::symmetric(4, 7)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal_top(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(36.0);
                             ui.spacing_mut().item_spacing.x = 12.0;
                             if n < 9 {
                                 digit_key(ui, n + 1, on);
                             }
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
+                                if note.is_empty() {
+                                    ui.add_space(8.0);
+                                }
                                 ui.add(egui::Label::new(RichText::new(label).font(medium(13.5)).color(p().text)).wrap().selectable(false));
                                 if !note.is_empty() {
-                                    ui.add(egui::Label::new(RichText::new(note).size(12.5).color(p().muted)).wrap().selectable(false));
+                                    ui.add(egui::Label::new(RichText::new(note).size(12.0).color(p().faint)).wrap().selectable(false));
                                 }
                             });
                         });
@@ -1476,7 +1485,7 @@ impl App {
                     let response = ui.interact(row.response.rect, key.with((step, n)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, label.as_str()));
                     let lit = ui.ctx().animate_bool_responsive(response.id.with("lit"), on || response.hovered() || response.has_focus());
-                    ui.painter().set(back, egui::Shape::rect_filled(response.rect, 8, p().wash.lerp_to_gamma(p().soft(), lit)));
+                    ui.painter().set(back, egui::Shape::rect_filled(response.rect, 8, Color32::TRANSPARENT.lerp_to_gamma(p().soft(), lit)));
                     if on {
                         ui.painter().rect_stroke(response.rect, 8, Stroke::new(1.0, p().faint), egui::StrokeKind::Inside);
                     }
@@ -1503,22 +1512,30 @@ impl App {
                 }
             }
             let (picked, typed) = &mut chosen[step];
-            let field = ui.add(text_field(egui::TextEdit::singleline(typed)).id(key.with(("typed", step))).hint_text("Or type your own answer").desired_width(f32::INFINITY));
+            super::checks::hairline(ui);
+            let field = ui.horizontal(|ui| {
+                ui.set_min_height(44.0);
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.add_space(4.0);
+                ui.add_sized([20.0, 20.0], egui::Label::new(ico(icon::PENCIL_SIMPLE).color(p().faint)));
+                ui.add(egui::TextEdit::singleline(typed).id(key.with(("typed", step))).frame(Frame::NONE).hint_text("Or type your own answer").desired_width(f32::INFINITY))
+            })
+            .inner;
             if field.changed() && !q.multi && !typed.is_empty() {
                 picked.clear();
             }
             forward |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let ready = !picked.is_empty() || !typed.trim().is_empty();
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
-                let stopping = t.status == Status::Stopping;
-                let stop = icon_button(ui, icon::STOP, "Stop", false, !stopping).on_hover_text("Stop");
-                self.stop_prompt(t, &stop, !stopping && stop_shortcut);
+                let anchor = ui.allocate_response(egui::Vec2::ZERO, Sense::hover());
+                self.stop_prompt(t, &anchor, t.status != Status::Stopping && stop_shortcut);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let send = ui.add_enabled(ready, primary_button(if last { "Send answer" } else { "Next" }));
                     self.hot.insert("question-send", send.rect);
                     forward |= send.clicked();
-                    skip = ui.button("Skip").on_hover_text("Tell the agent to decide").clicked();
+                    skip = ui.add(egui::Button::new(RichText::new("Skip").color(p().muted)).frame_when_inactive(false)).on_hover_text("Tell the agent to decide").clicked();
                     back = step > 0 && ui.button("Back").clicked();
                 });
             });
@@ -1946,72 +1963,69 @@ impl App {
     fn queued_messages(&mut self, ui: &mut Ui, t: &Thread, height: f32) {
         let leave_scope = ui.id().with(("queued-leaving", &t.id));
         let draw_ghost = |ui: &mut Ui, text: &String| {
-            ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                let width = (ui.available_width() - 24.0).min(460.0);
-                let bubble = Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-                    ui.set_max_width(width);
-                    let mut job = egui::text::LayoutJob::simple(crate::github::shown(text).chars().take(600).collect(), writing(14.0), p().muted, width);
-                    job.wrap.max_rows = 3;
-                    ui.add(egui::Label::new(job).halign(Align::LEFT));
-                });
-                dashed_outline(ui, bubble.response.rect);
-            });
+            ui.add(egui::Label::new(RichText::new(crate::github::shown(text).lines().next().unwrap_or_default()).color(p().faint)).truncate());
         };
+        ui.horizontal(|ui| {
+            ui.set_min_height(28.0);
+            ui.label(RichText::new(format!("Queued · {}", t.queue.len())).font(medium(12.0)).color(p().muted));
+            if t.busy() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("Sends when this turn ends").size(12.0).color(p().faint));
+                });
+            }
+        });
         egui::ScrollArea::vertical().id_salt(("queued", &t.id)).max_height(height).min_scrolled_height(0.0).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             for (index, text) in t.queue.iter().enumerate() {
                 draw_leaving::<String>(ui, leave_scope, index, draw_ghost);
                 let row_resp = ui.push_id((t.turn, index), |ui| {
                     let images = t.queue_images.get(index).map_or(&[][..], Vec::as_slice);
                     let blocked = self.core.queued_send_blocked(t, text, images);
                     let mut removed = false;
-                    ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                        let width = (ui.available_width() - 24.0).min(460.0);
-                        let bubble = Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-                            ui.set_max_width(width);
-                            if !text.is_empty() {
-                                let mut job = egui::text::LayoutJob::simple(crate::github::shown(text).chars().take(600).collect(), writing(14.0), p().muted, width);
-                                job.wrap.max_rows = 3;
-                                ui.add(egui::Label::new(job).halign(Align::LEFT));
+                    super::checks::hairline(ui);
+                    let size = egui::vec2(ui.available_width(), 42.0);
+                    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                        ui.set_min_size(size);
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let button = |ui: &mut Ui, content: egui::Button<'_>, name: &'static str, blocked: Option<&str>| {
+                            let enabled = blocked.is_none();
+                            let response = ui
+                                .add_enabled(enabled, content.small().frame_when_inactive(false).min_size(egui::Vec2::splat(24.0)))
+                                .on_hover_text(name)
+                                .on_disabled_hover_text(blocked.unwrap_or_default());
+                            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
+                            response.clicked()
+                        };
+                        let glyph = |g: &str| egui::Button::new(ico(g).color(p().faint));
+                        if close_button(ui, "Remove from the queue", true, 24.0).clicked() {
+                            removed = true;
+                        }
+                        if button(ui, glyph(icon::PENCIL_SIMPLE), "Edit in the composer", None)
+                            && let Some((text, images)) = self.core.unqueue(&t.id, index, text, images)
+                        {
+                            let text = fold_data(&text, &mut self.pastes);
+                            self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
+                            for path in images.into_iter().map(PathBuf::from) {
+                                add_image(&t.id, path);
                             }
-                            if !images.is_empty() {
-                                let count = images.len();
-                                ui.label(RichText::new(format!("{count} image{}", if count == 1 { "" } else { "s" })).size(12.0).color(p().faint));
-                            }
-                        });
-                        dashed_outline(ui, bubble.response.rect);
-                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), Layout::right_to_left(Align::Center), |ui| {
-                            let button = |ui: &mut Ui, content: egui::Button<'_>, name: &'static str, blocked: Option<&str>| {
-                                let enabled = blocked.is_none();
-                                let response = ui
-                                    .add_enabled(enabled, content.small().frame_when_inactive(false).min_size(egui::Vec2::splat(24.0)))
-                                    .on_hover_text(name)
-                                    .on_disabled_hover_text(blocked.unwrap_or_default());
-                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
-                                response.clicked()
-                            };
-                            let glyph = |g: &str| egui::Button::new(ico(g).color(p().muted));
-                            if close_button(ui, "Remove from the queue", true, 24.0).clicked() {
-                                removed = true;
-                            }
-                            if button(ui, glyph(icon::PENCIL_SIMPLE), "Edit in the composer", None)
-                                && let Some((text, images)) = self.core.unqueue(&t.id, index, text, images)
-                            {
-                                let text = fold_data(&text, &mut self.pastes);
-                                self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
-                                for path in images.into_iter().map(PathBuf::from) {
-                                    add_image(&t.id, path);
-                                }
-                                self.focus_composer = true;
-                            }
-                            let send = egui::Button::new((ico(icon::ARROW_UP).color(p().muted), RichText::new("Send now").color(p().muted)));
-                            if button(ui, send, "Send now", blocked)
-                                && let Err(Some(why)) = self.core.send_queued_now(&t.id, index, text)
-                            {
-                                self.toast_as(Tone::Warn, why);
-                            }
-                            if index > 0 && button(ui, glyph(icon::ARROW_LINE_UP), "Move up", None) {
-                                self.core.queue_up(&t.id, index, text, images);
-                            }
+                            self.focus_composer = true;
+                        }
+                        let send = egui::Button::new((ico(icon::ARROW_UP).color(p().muted), RichText::new("Send now").size(13.0).color(p().muted)));
+                        if button(ui, send, "Send now", blocked)
+                            && let Err(Some(why)) = self.core.send_queued_now(&t.id, index, text)
+                        {
+                            self.toast_as(Tone::Warn, why);
+                        }
+                        if index > 0 && button(ui, glyph(icon::ARROW_LINE_UP), "Move up", None) {
+                            self.core.queue_up(&t.id, index, text, images);
+                        }
+                        if !images.is_empty() {
+                            let count = images.len();
+                            ui.label(RichText::new(format!("{count} image{}", if count == 1 { "" } else { "s" })).size(12.0).color(p().faint));
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let shown = crate::github::shown(text);
+                            ui.add(egui::Label::new(RichText::new(shown.replace('\n', " ")).color(p().text)).truncate()).on_hover_text(shown.chars().take(600).collect::<String>());
                         });
                     });
                     removed
@@ -2023,6 +2037,9 @@ impl App {
                 }
             }
             draw_leaving_after::<String>(ui, leave_scope, t.queue.len(), draw_ghost);
+            if !t.queue.is_empty() {
+                super::checks::hairline(ui);
+            }
         });
     }
 
