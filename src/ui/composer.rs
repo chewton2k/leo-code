@@ -1680,8 +1680,7 @@ impl App {
                 }
                 return;
             }
-            let tip = "Give this task to two models, each in its own worktree, and keep the better answer";
-            let toggle = toggle_button(ui, icon::COLUMNS, "Try two", "", both).on_hover_text(tip);
+            let toggle = toggle_button(ui, icon::COLUMNS, "Try two: ask two models and keep the better answer", "", both);
             self.hot.insert("try-two", toggle.rect);
             if toggle.clicked() {
                 self.second = (!both).then(|| self.default_second());

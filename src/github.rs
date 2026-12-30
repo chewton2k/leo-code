@@ -60,6 +60,107 @@ pub fn clean_text(text: &str, cap: usize) -> String {
     clip(cleaned.trim(), cap)
 }
 
+fn outside_code(text: &str, mut change: impl FnMut(&str, &mut String)) -> String {
+    let (mut out, mut prose, mut fence) = (String::new(), String::new(), None);
+    let mut flush = |prose: &mut String, out: &mut String| {
+        let balanced = prose.split('`').count() % 2 == 1;
+        for (index, part) in prose.split('`').enumerate() {
+            if index > 0 {
+                out.push('`');
+            }
+            if balanced && index % 2 == 1 {
+                out.push_str(part);
+            } else {
+                change(part, out);
+            }
+        }
+        prose.clear();
+    };
+    for line in text.split_inclusive('\n') {
+        let start = line.trim_start();
+        if crate::ui::code_fence(line, &mut fence) {
+            flush(&mut prose, &mut out);
+            out.push_str(line);
+        } else {
+            prose.push_str(if start.starts_with('<') { start } else { line });
+        }
+    }
+    flush(&mut prose, &mut out);
+    out
+}
+
+pub fn readable(text: &str, cap: usize) -> String {
+    let mut href = None;
+    outside_code(&clean_text(text, cap), |part, out| plain_html(part, &mut href, out))
+}
+
+pub fn without_links(text: &str) -> String {
+    outside_code(text, |part, out| out.push_str(&part.replace('\\', "\\\\").replace('[', "\\[").replace('<', "\\<")))
+}
+
+fn plain_html(part: &str, href: &mut Option<String>, out: &mut String) {
+    let part = images_as_links(part);
+    let mut rest = part.as_str();
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        let closing = tail.starts_with('/');
+        let name: String = tail.trim_start_matches('/').chars().take_while(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+        let end = tail.find('>').filter(|_| tail[usize::from(closing) + name.len()..].starts_with([' ', '/', '>', '\n']));
+        let Some((end, mark)) = end.and_then(|end| Some((end, tag(&name, closing, &tail[..end], href)?))) else {
+            out.push('<');
+            rest = tail;
+            continue;
+        };
+        out.push_str(&mark);
+        rest = &tail[end + 1..];
+    }
+    out.push_str(rest);
+}
+
+fn tag(name: &str, closing: bool, inside: &str, href: &mut Option<String>) -> Option<String> {
+    let attribute = |key: &str| inside.split_once(&format!("{key}=\"")).and_then(|(_, after)| after.split_once('"')).map(|(value, _)| value.to_string());
+    let mark = match name {
+        "br" | "hr" => "\n",
+        "p" | "div" | "tr" | "details" | "ul" | "ol" | "table" if closing => "\n",
+        "p" | "div" | "tr" | "details" | "ul" | "ol" | "table" | "tbody" | "thead" | "picture" | "source" | "span" | "sub" | "sup" | "pre" => "",
+        "li" if closing => "",
+        "li" => "- ",
+        "b" | "strong" => "**",
+        "i" | "em" => "*",
+        "summary" if closing => "**\n\n",
+        "summary" => "**",
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if closing => "\n",
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "\n### ",
+        "code" | "kbd" => "`",
+        "td" | "th" => " ",
+        "img" => return Some(attribute("src").map_or_else(String::new, |src| format!("[{}]({src})", attribute("alt").filter(|alt| !alt.is_empty()).unwrap_or_else(|| "image".into())))),
+        "a" if closing => return Some(href.take().map_or_else(String::new, |url| format!("]({url})"))),
+        "a" => {
+            *href = attribute("href");
+            return Some(if href.is_some() { "[".into() } else { String::new() });
+        }
+        _ => return None,
+    };
+    Some(mark.into())
+}
+
+fn images_as_links(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("![") {
+        let Some((alt, tail)) = rest[at + 2..].split_once("](") else { break };
+        let Some((url, after)) = tail.split_once(')') else { break };
+        let before = &rest[..at];
+        let alt = if alt.is_empty() { "image" } else { alt };
+        let wrapped = before.strip_suffix('[').zip(after.strip_prefix("](").and_then(|link| link.split_once(')')));
+        let (before, url, after) = wrapped.map_or((before, url, after), |(before, (link, after))| (before, link, after));
+        out.push_str(&format!("{before}[{alt}]({url})"));
+        rest = after;
+    }
+    out + rest
+}
+
 /// Replacement code as written, without invisible characters; none when it is too long to show whole.
 pub fn code(text: &str, cap: usize) -> Option<String> {
     let code = strip_invisible(text);
@@ -692,6 +793,26 @@ fn slug(number: u64, title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_description_reads_as_markdown_without_html_or_loaded_pictures() {
+        let text = "<!-- bot -->\n<details>\n<summary>Why</summary>\n\n  <p>Retries <b>once</b>.<br>See <a href=\"https://x.dev\">docs</a></p>\n</details>\n\n![shot](https://x.dev/a.png) [![ci](https://x.dev/b.svg)](https://x.dev/run)\n`Vec<String>` and a < b\n```html\n<b>kept</b> ![kept](u)\n```\n";
+        let shown = readable(text, 4_000);
+        for part in ["**Why**", "Retries **once**.", "[docs](https://x.dev)", "[shot](https://x.dev/a.png)", "[ci](https://x.dev/run)", "`Vec<String>` and a < b", "<b>kept</b> ![kept](u)"] {
+            assert!(shown.contains(part), "{part}\n{shown}");
+        }
+        for gone in ["bot", "<details", "<p>", "</a>", "b.svg", "  Retries"] {
+            assert!(!shown.contains(gone), "{gone}\n{shown}");
+        }
+    }
+
+    #[test]
+    fn a_models_links_are_shown_but_cannot_be_followed() {
+        assert_eq!(without_links("```x```\n[a](u)"), "```x```\n\\[a](u)");
+        let shown = without_links("[safe](https://evil.example) ![p](u) <https://x.dev> \\[a](u) `[code](u)` a ` [lone](u)");
+        assert!(shown.starts_with(r"\[safe](https://evil.example) !\[p](u) \<https://x.dev>"), "{shown}");
+        assert!(shown.contains(r"\\\[a](u)") && shown.contains(r"\[lone](u)"), "{shown}");
+    }
 
     #[test]
     fn pull_listing_reads_authors_totals_and_status() {

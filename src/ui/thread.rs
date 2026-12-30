@@ -3893,7 +3893,7 @@ fn is_markdown(text: &str) -> bool {
         })
 }
 
-pub(super) fn code_fence(line: &str, fence: &mut Option<(u8, usize)>) -> bool {
+pub(crate) fn code_fence(line: &str, fence: &mut Option<(u8, usize)>) -> bool {
     let trimmed = line.trim_start_matches(' ');
     let indent = line.len() - trimmed.len();
     let marker = trimmed.as_bytes().first().copied().unwrap_or_default();

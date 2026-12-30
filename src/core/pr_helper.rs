@@ -29,6 +29,8 @@ pub(crate) struct Session {
     /// The text, the review comment it answered, and why GitHub did not take it.
     pub comment_error: Option<(String, Option<u64>, String)>,
     pub unsent: Option<String>,
+    pub edited: bool,
+    pub edit_error: Option<(String, String, String)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -590,18 +592,32 @@ pub(crate) fn available(settings: &Settings, signed: [bool; 3], walled: bool) ->
     Provider::ALL
         .into_iter()
         .zip(signed)
-        .filter_map(|(p, ok)| (ok && p.can_review() && !(walled && p == Provider::Codex) && settings.prefs(p).enabled).then_some(p))
+        .filter_map(|(p, ok)| (ok && !(walled && p != Provider::Claude) && settings.prefs(p).enabled).then_some(p))
         .collect()
 }
 
-pub(crate) fn provider(action: Action, own: Provider, selected: Option<Provider>, allowed: &[Provider]) -> Result<Provider, String> {
-    let other = reviewer_for(own);
-    let auto = if !own.can_review() || action == Action::Review && allowed.contains(&other) { other } else { own };
-    let by = selected.filter(|p| allowed.contains(p)).unwrap_or(auto);
-    if !allowed.contains(&by) {
-        return Err(format!("{} isn’t available here. Check sign-in or choose another provider.", by.short_label()));
+pub(crate) fn providers(st: &State, action: Action, own: Provider, selected: Option<Provider>, allowed: &[Provider]) -> Result<Vec<Provider>, String> {
+    if let Some(by) = selected.filter(|p| allowed.contains(p)) {
+        return Ok(vec![by]);
     }
-    Ok(by)
+    let other = reviewer_for(own);
+    let wanted = if action == Action::Review { [other, own] } else { [own, other] };
+    let order = super::auto_order(st, wanted, |p| allowed.contains(&p));
+    if order.is_empty() {
+        return Err("No provider can answer here. Check sign-in or choose another in Settings.".into());
+    }
+    Ok(order)
+}
+
+fn past_limits(tries: Vec<(Provider, Settings)>, mut run: impl FnMut(Provider, &Settings) -> Result<String, String>) -> Result<(Provider, Result<String, String>), String> {
+    let mut tries = tries.into_iter();
+    loop {
+        let (by, settings) = tries.next().ok_or("No provider can answer here.")?;
+        match run(by, &settings) {
+            Err(why) if super::usage_spent(&why) && tries.len() > 0 => continue,
+            result => return Ok((by, result)),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -773,7 +789,7 @@ impl Core {
                 if question.len() > 8000 || question.contains('\0') {
                     return Err("Use a shorter plain-text question (up to 8 KB).".into());
                 }
-                let (by, settings, walls) = {
+                let (tries, walls) = {
                     let st = core.lock();
                     let t = match &target.thread {
                         Some(id) => Some(
@@ -784,24 +800,33 @@ impl Core {
                         None if st.project(&target.project).is_some_and(|p| p.path == target.cwd) => None,
                         None => return Err("This project’s folder changed.".into()),
                     };
-                    let mut settings = st.settings.clone();
+                    let settings = st.settings.clone();
                     let walls = t.map(|t| st.walls(t, core.store.dir())).unwrap_or_default();
                     let own = t.map_or_else(|| settings.provider(), |t| t.provider);
                     let selected = chosen.unwrap_or(settings.pr_provider);
-                    let by = provider(action, own, selected, &available(&settings, signed, !walls.is_empty()))?;
-                    if let Some(t) = t.filter(|t| t.provider == by) {
-                        let prefs = settings.prefs_mut(by);
-                        prefs.model.clone_from(&t.model);
-                        prefs.effort = t.run_effort().cloned().unwrap_or_default();
-                    }
-                    (by, settings, walls)
+                    let tries: Vec<(Provider, Settings)> = providers(&st, action, own, selected, &available(&settings, signed, !walls.is_empty()))?
+                        .into_iter()
+                        .map(|by| {
+                            let mut settings = settings.clone();
+                            if let Some(t) = t.filter(|t| t.provider == by) {
+                                let prefs = settings.prefs_mut(by);
+                                prefs.model.clone_from(&t.model);
+                                prefs.effort = t.run_effort().cloned().unwrap_or_default();
+                            }
+                            (by, settings)
+                        })
+                        .collect();
+                    (tries, walls)
                 };
                 let (diff, cut) = github::pull_diff(&target.cwd, &pull.pr)?;
                 let prompt = prompt(action, &pull, &diff, cut, &history, &question);
-                let result = core.read_only_reply(by, &settings, &walls, &target.cwd, prompt, &|| true);
-                if let Some(id) = &target.thread {
-                    core.plan_ran(by, id);
-                }
+                let (by, result) = past_limits(tries, |by, settings| {
+                    let result = core.read_only_reply(by, settings, &walls, &target.cwd, prompt.clone(), &|| true);
+                    if let Some(id) = &target.thread {
+                        core.plan_ran(by, id);
+                    }
+                    result
+                })?;
                 let reply = result.map_err(|e| format!("{} couldn’t answer. {}", by.short_label(), github::one_line(&e, 220)))?;
                 let mut text = crate::draft::unfenced(&reply).trim().to_owned();
                 if text.is_empty() {
@@ -996,7 +1021,51 @@ fn comment_request(pr: &crate::git::Pr, current: &PullInfo, body: &str, reply_to
     Ok(("POST", path, json!({"body": body})))
 }
 
+fn edit_request(shown: &PullInfo, current: &PullInfo, title: &str, body: &str) -> Result<(String, Value), String> {
+    let pr = &shown.pr;
+    let (_, owner, repo) = github::repo_of(&pr.url).ok_or("Invalid pull request link.")?;
+    if current.pr.number != pr.number || current.pr.url != pr.url || !current.mine {
+        return Err("Only the author can edit this description.".into());
+    }
+    if current.pr.title != pr.title || current.body != shown.body {
+        return Err("It changed on GitHub since you opened it. Copy your text, refresh and edit again.".into());
+    }
+    if title.trim().is_empty() || title.chars().count() > 256 || body.len() > 65_536 {
+        return Err("Use a title up to 256 characters and a shorter description.".into());
+    }
+    Ok((format!("repos/{owner}/{repo}/pulls/{}", pr.number), json!({"title": title.trim(), "body": body})))
+}
+
 impl Core {
+    pub(crate) fn post_pull_edit(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, title: String, body: String) -> bool {
+        let session = self.pull_session(&target.project, &pull.pr.url);
+        {
+            let mut s = session.lock().unwrap();
+            if s.posting {
+                return false;
+            }
+            s.posting = true;
+            s.edit_error = None;
+        }
+        let core = self.clone();
+        std::thread::spawn(move || {
+            let result = github::pull_view(&target.cwd, Some(pull.pr.number)).and_then(|current| {
+                let (path, data) = edit_request(&pull, &current, &title, &body)?;
+                let host = github::repo_of(&pull.pr.url).ok_or("Invalid pull request link.")?.0;
+                github::submit(&target.cwd, host, "PATCH", &path, &data)
+            });
+            let mut s = session.lock().unwrap();
+            s.posting = false;
+            match result {
+                Ok(_) => s.edited = true,
+                Err(error) => s.edit_error = Some((title, body, error)),
+            }
+            drop(s);
+            (core.repaint)();
+        });
+        true
+    }
+
     pub(crate) fn post_pull(self: &Arc<Self>, target: Target, preview: Preview) -> bool {
         let session = self.pull_session(&target.project, &preview.pull.pr.url);
         let Some(answer) = session.lock().unwrap().begin_post(preview.index) else { return false };
@@ -1127,15 +1196,52 @@ mod tests {
     }
 
     #[test]
-    fn auto_provider_respects_sign_in_and_walls() {
+    fn auto_provider_respects_sign_in_walls_and_limits() {
         use Provider::*;
-        assert_eq!(provider(Action::Review, Claude, None, &[Claude, Codex]).unwrap(), Codex);
-        assert_eq!(provider(Action::Review, Claude, None, &[Claude]).unwrap(), Claude);
-        assert_eq!(provider(Action::Explain, Codex, None, &[Claude, Codex]).unwrap(), Codex);
-        assert_eq!(provider(Action::Ask(None), Agy, None, &[Claude]).unwrap(), Claude);
-        let allowed = available(&Settings::default(), [true; 3], true);
-        assert!(!allowed.contains(&Codex) && !allowed.contains(&Agy));
-        assert!(provider(Action::Describe, Codex, None, &allowed).is_err());
+        let mut st = State::default();
+        st.settings.agy.enabled = true;
+        let first = |st: &State, action, own, allowed: &[Provider]| providers(st, action, own, None, allowed).map(|order| order[0]);
+        assert_eq!(first(&st, Action::Review, Claude, &[Claude, Codex]), Ok(Codex));
+        assert_eq!(first(&st, Action::Review, Claude, &[Claude]), Ok(Claude));
+        assert_eq!(first(&st, Action::Explain, Codex, &[Claude, Codex]), Ok(Codex));
+        assert_eq!(first(&st, Action::Ask(None), Agy, &[Claude, Agy]), Ok(Agy));
+        let walled = available(&st.settings, [true; 3], true);
+        assert_eq!(walled, vec![Claude]);
+        assert_eq!(available(&st.settings, [true; 3], false), vec![Claude, Codex, Agy]);
+        assert!(providers(&st, Action::Describe, Codex, None, &[]).is_err());
+
+        st.codex_limits = Some(Limits { used_percent: 100.0, window_mins: Some(300), resets_at: Some(unix_now() + 3600) });
+        assert_eq!(first(&st, Action::Review, Claude, &[Claude, Codex, Agy]), Ok(Claude));
+        assert_eq!(first(&st, Action::Explain, Codex, &[Claude, Codex]), Ok(Claude));
+        assert_eq!(first(&st, Action::Explain, Codex, &[Codex]), Ok(Codex));
+        assert_eq!(providers(&st, Action::Explain, Claude, Some(Codex), &[Claude, Codex]), Ok(vec![Codex]));
+        assert_eq!(super::super::auto_reviewer(&st, Claude, |_| true), Some(Claude));
+        assert_eq!(super::super::auto_reviewer(&st, Agy, |p| p != Claude), Some(Agy));
+    }
+
+    #[test]
+    fn a_reply_that_hit_a_limit_is_asked_of_the_next_provider() {
+        let tries = || vec![(Provider::Codex, Settings::default()), (Provider::Claude, Settings::default())];
+        let mut asked = vec![];
+        let got = past_limits(tries(), |by, _| {
+            asked.push(by);
+            if by == Provider::Codex { Err("You've hit your usage limit.".into()) } else { Ok("fine".into()) }
+        });
+        assert_eq!((got, asked.len()), (Ok((Provider::Claude, Ok("fine".into()))), 2));
+        let other = past_limits(tries(), |_, _| Err("no network".into()));
+        assert_eq!(other, Ok((Provider::Codex, Err("no network".into()))));
+    }
+
+    #[test]
+    fn a_description_is_saved_only_by_its_author_over_the_text_they_saw() {
+        let shown = PullInfo { mine: true, ..pull() };
+        let (path, data) = edit_request(&shown, &shown, " New ", "Body @sam <!-- keep -->").unwrap();
+        assert!(path.ends_with("/pulls/42"), "{path}");
+        assert_eq!(data, json!({"title": "New", "body": "Body @sam <!-- keep -->"}));
+        let moved = PullInfo { body: "someone else".into(), ..shown.clone() };
+        assert!(edit_request(&shown, &moved, "New", "Body").is_err());
+        assert!(edit_request(&shown, &PullInfo { mine: false, ..shown.clone() }, "New", "Body").is_err());
+        assert!(edit_request(&shown, &shown, "  ", "Body").is_err());
     }
 
     #[test]

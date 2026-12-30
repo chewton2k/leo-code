@@ -55,6 +55,7 @@ mod sprites;
 pub(crate) use sprites::web_art;
 mod syntax;
 mod thread;
+pub(crate) use thread::code_fence;
 pub(crate) use thread::{JOB_CARD, even_pace_left, job_fix_prompt, job_helpers, job_verdict};
 mod toast;
 mod usage;
@@ -1470,13 +1471,13 @@ impl eframe::App for App {
                 UpdateState::Checking => "Checking for updates".into(),
                 UpdateState::Checked(Ok(Outcome::Current)) => "Up to date".into(),
                 UpdateState::Checked(Ok(Outcome::Available(version))) => format!("Version {version} is available"),
-                UpdateState::Checked(Ok(Outcome::Ready(version, _))) => format!("Version {version} is ready. Restart on your Mac."),
+                UpdateState::Checked(Ok(Outcome::Ready(version, _))) => format!("Update available: {version}. Restart on your Mac."),
                 UpdateState::Checked(Err(_)) => "Could not check for updates".into(),
             };
             self.core.update(|st| st.update_status = status);
             watch.state = state;
             if let Some((version, bundle)) = ready {
-                self.toast_with_action(format!("Leo Code {version} is ready — restart to update"), "Restart", ToastAction::Restart(bundle));
+                self.toast_with_action(format!("Update available: Leo Code {version}"), "Restart to update", ToastAction::Restart(bundle));
             }
         }
         // AppKit resets the buttons on resize and full screen; re-place them every frame (cheap).

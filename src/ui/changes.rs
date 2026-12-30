@@ -1,6 +1,6 @@
 use super::diff::{DiffDraft, DiffNote};
 use super::*;
-use crate::core::reviewer_for;
+use crate::core::auto_reviewer;
 use crate::store::{EditorDraft, Store};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::Read;
@@ -2505,7 +2505,7 @@ impl App {
     fn drafter(&self) -> Option<Provider> {
         let st = self.core.lock();
         let provider = self.git_thread.as_ref().and_then(|id| st.thread(id)).map_or_else(|| st.settings.provider(), |t| t.provider);
-        (provider.can_review() && st.settings.prefs(provider).enabled).then_some(provider)
+        st.settings.prefs(provider).enabled.then_some(provider)
     }
 
     fn start_draft(&mut self, ctx: &egui::Context, owner: egui::Id, diff: Option<String>) {
@@ -2701,8 +2701,8 @@ impl App {
     fn unready(&mut self, by: Provider, walled: bool) -> Option<String> {
         let name = by.short_label();
         let prefs = self.core.lock().settings.prefs(by).clone();
-        if walled && by == Provider::Codex {
-            Some("Codex cannot be kept out of a captain job's walled folders.".into())
+        if walled && by != Provider::Claude {
+            Some(format!("{name} cannot be kept out of a captain job's walled folders."))
         } else if !prefs.enabled {
             Some(format!("Turn on {name} in Settings › Providers to review with it."))
         } else if !self.cli_found(by, &prefs.path) {
@@ -2723,8 +2723,8 @@ impl App {
                 });
             }
             Reviewed::Failed => {
-                let instead = if by == reviewer.own { reviewer_for(reviewer.own) } else { reviewer.own };
-                let offered = instead.can_review() && instead != by && self.unready(instead, reviewer.walled).is_none();
+                let instead = if by == reviewer.own { self.picked_reviewer(reviewer) } else { reviewer.own };
+                let offered = instead != by && self.unready(instead, reviewer.walled).is_none();
                 Frame::new()
                     .fill(p().bad.gamma_multiply(0.12))
                     .stroke(Stroke::new(1.0, p().bad.gamma_multiply(0.45)))
@@ -2747,12 +2747,16 @@ impl App {
         }
     }
 
+    fn picked_reviewer(&self, reviewer: &Reviewer) -> Provider {
+        auto_reviewer(&self.core.lock(), reviewer.own, |p| !reviewer.walled || p == Provider::Claude).unwrap_or(reviewer.own)
+    }
+
     fn review_action(&mut self, ui: &mut Ui, reviewer: &Reviewer, view: &crate::git::ChangeView) -> Option<String> {
         let running = reviewer.last.as_ref().and_then(|(card, _)| match card.kind {
             Kind::Review { by, state: Reviewed::Running } if self.core.reviewing(&card.id) => Some(by),
             _ => None,
         });
-        let by = running.unwrap_or_else(|| reviewer_for(reviewer.own));
+        let by = running.unwrap_or_else(|| self.picked_reviewer(reviewer));
         let unready = self.unready(by, reviewer.walled);
         let empty = view.files.is_empty() && view.staged.is_empty();
         let label = if running.is_some() { "Reviewing…" } else { "Second opinion" };

@@ -1783,8 +1783,7 @@ fn set_cached_totals(remote: &Remote, cwd: &str, found: Option<(usize, usize)>) 
 fn plan_offer_json(state: &State, signed: [bool; 3], t: &Thread) -> Value {
     let Some(steps) = crate::core::opinion::plan_offer(t) else { return Value::Null };
     let reviewers = crate::core::pr_helper::available(&state.settings, signed, false);
-    let other = crate::core::reviewer_for(t.provider);
-    let Some(by) = reviewers.iter().copied().find(|p| *p == other).or_else(|| reviewers.first().copied()) else {
+    let Some(by) = crate::core::auto_reviewer(state, t.provider, |p| reviewers.contains(&p)) else {
         return Value::Null;
     };
     json!({
@@ -4093,7 +4092,7 @@ fn pr_ask(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str
     {
         return Err(err(409, &format!("{} is not available here.", explicit.short_label())));
     }
-    crate::core::pr_helper::provider(action, own, selected, &allowed).map_err(|m| err(409, &m))?;
+    crate::core::pr_helper::providers(&core.lock(), action, own, selected, &allowed).map_err(|m| err(409, &m))?;
     let pull = cached_pull_view(remote, &project, &cwd, Some(number), true).map_err(|e| err(502, &e))?;
     let session = core.pull_session(&project, &pull.pr.url);
     {
@@ -4649,9 +4648,6 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                 }
                 Some("ask") => {
                     let by: Provider = serde_json::from_value(body["by"].clone()).map_err(|_| 400u16)?;
-                    if !by.can_review() {
-                        return Err(400);
-                    }
                     let signed = core.signed_in();
                     let (offer, card) = {
                         let state = core.lock();
@@ -7686,7 +7682,7 @@ mod tests {
         });
         let offer = r.read()["thread"]["planOffer"].clone();
         assert_eq!(offer, json!({"steps": ["First step", "Second step"], "by": "claude", "reviewers": ["claude", "codex"]}));
-        assert_eq!(r.post("plan", json!({"action": "ask", "by": "agy"})), 400);
+        assert_eq!(r.post("plan", json!({"action": "ask", "by": "agy"})), 409);
         r.core.update(|st| st.settings.claude.enabled = false);
         assert_eq!(r.post("plan", json!({"action": "ask", "by": "claude"})), 409);
         assert_eq!(r.read()["thread"]["planOffer"]["by"], json!("codex"));

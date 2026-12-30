@@ -12,10 +12,6 @@ pub enum Provider {
 impl Provider {
     pub const ALL: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Agy];
 
-    pub fn can_review(self) -> bool {
-        self != Provider::Agy
-    }
-
     pub fn can_fix(self) -> bool {
         self != Provider::Agy
     }
@@ -326,10 +322,11 @@ pub enum ReviewBy {
     Auto,
     Claude,
     Codex,
+    Agy,
 }
 
 impl ReviewBy {
-    pub const ALL: [ReviewBy; 4] = [ReviewBy::Off, ReviewBy::Auto, ReviewBy::Claude, ReviewBy::Codex];
+    pub const ALL: [ReviewBy; 5] = [ReviewBy::Off, ReviewBy::Auto, ReviewBy::Claude, ReviewBy::Codex, ReviewBy::Agy];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -337,6 +334,7 @@ impl ReviewBy {
             ReviewBy::Auto => "Auto",
             ReviewBy::Claude => "Claude",
             ReviewBy::Codex => "Codex",
+            ReviewBy::Agy => "Antigravity",
         }
     }
 }

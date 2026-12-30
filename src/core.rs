@@ -3640,6 +3640,25 @@ fn running_out(st: &State, provider: Provider) -> Option<(f64, Option<i64>)> {
     low.min_by(|a, b| a.0.total_cmp(&b.0)).or_else(|| st.spent(provider, unix_now()).then_some((0.0, None)))
 }
 
+pub(crate) fn auto_order(st: &State, wanted: [Provider; 2], allows: impl Fn(Provider) -> bool) -> Vec<Provider> {
+    let auto = st.settings.auto_providers();
+    let mut order: Vec<Provider> = vec![];
+    for p in wanted.into_iter().chain(st.settings.normalized_order()) {
+        if allows(p) && !order.contains(&p) {
+            order.push(p);
+        }
+    }
+    if order.iter().any(|p| auto.contains(p)) {
+        order.retain(|p| auto.contains(p));
+    }
+    order.sort_by_key(|&p| running_out(st, p).is_some());
+    order
+}
+
+pub(crate) fn auto_reviewer(st: &State, own: Provider, allows: impl Fn(Provider) -> bool) -> Option<Provider> {
+    auto_order(st, [reviewer_for(own), own], |p| st.settings.prefs(p).enabled && allows(p)).first().copied()
+}
+
 /// The first provider Auto may use that has room, else the first it may use at all.
 fn auto_start(st: &State, allows: impl Fn(Provider) -> bool) -> Option<(Provider, String)> {
     let may: Vec<Provider> = st.settings.auto_providers().into_iter().filter(|&p| allows(p)).collect();

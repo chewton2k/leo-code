@@ -71,9 +71,14 @@ fn small_model(core: &Core, provider: Provider, prompt: &str) -> Result<String, 
             }
             command.arg("-");
         }
-        Provider::Agy => return Err("Antigravity has no one-off questions".into()),
+        Provider::Agy => {
+            command.args(crate::agy::reader_args(&[], &[]));
+            command.args(["--model", crate::agy::family(model), "--effort", effort]);
+            command.arg(format!("--print={prompt}"));
+        }
     }
-    command.env("PATH", crate::env::login_path()).current_dir(std::env::temp_dir());
+    let dir = if provider == Provider::Agy { crate::agy::reader_dir(core.store.dir(), false)? } else { std::env::temp_dir() };
+    command.env("PATH", crate::env::login_path()).current_dir(dir);
     let (status, out, err) = crate::env::run_fed(&mut command, prompt.as_bytes(), LIMIT, 64 * 1024).map_err(|e| e.to_string())?;
     if !status.success() {
         return Err(String::from_utf8_lossy(&err).trim().to_string());
@@ -82,8 +87,12 @@ fn small_model(core: &Core, provider: Provider, prompt: &str) -> Result<String, 
         return Ok(String::from_utf8_lossy(&out).into_owned());
     }
     let v: serde_json::Value = serde_json::from_slice(&out).map_err(|e| e.to_string())?;
-    match v["result"].as_str() {
-        Some(text) if v["is_error"] != true => Ok(text.to_string()),
+    let (text, ok) = match provider {
+        Provider::Agy => (v["response"].as_str(), v["status"] == "SUCCESS"),
+        _ => (v["result"].as_str(), v["is_error"] != true),
+    };
+    match text {
+        Some(text) if ok => Ok(text.to_string()),
         other => Err(other.unwrap_or("no reply").to_string()),
     }
 }
@@ -116,8 +125,9 @@ mod tests {
         };
         let claude = fake("claude", "case \"$*\" in *--tools*) ;; *) exit 1;; esac\ngrep -q 'evil; rm' || exit 1\necho '{\"result\":\"Retry uploads\"}'");
         let codex = fake("codex", "case \"$*\" in *read-only*'--disable shell_tool'*) ;; *) exit 1;; esac\ngrep -q 'evil; rm' || exit 1\necho 'Retry uploads.'");
-        core.update(|st| (st.settings.claude.path, st.settings.codex.path) = (claude, codex));
-        for provider in [Provider::Claude, Provider::Codex] {
+        let agy = fake("agy", "case \"$*\" in *--sandbox*'command(*)'*'read_file(*)'*'--print='*'evil; rm'*) ;; *) exit 1;; esac\ngrep -qF '\"matcher\":\".*\"' .agents/hooks.json || exit 1\necho '{\"status\":\"SUCCESS\",\"response\":\"Retry uploads\"}'");
+        core.update(|st| (st.settings.claude.path, st.settings.codex.path, st.settings.agy.path) = (claude, codex, agy));
+        for provider in Provider::ALL {
             assert_eq!(commit(&core, provider, "evil; rm").as_deref(), Ok("Retry uploads"), "{provider:?}");
         }
         let broken = fake("claude", "echo no >&2; exit 1");

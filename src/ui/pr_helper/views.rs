@@ -71,10 +71,10 @@ impl IssueView {
             quiet(ui, &[format!("#{}", issue.number), issue.author.clone(), age]);
             ui.add_space(10.0);
             if !issue.body.is_empty() {
-                ui.add(egui::Label::new(RichText::new(&issue.body).color(p().text)).wrap());
+                super::rich(ui, &mut app.side_md, "issue-body", &github::readable(&issue.body, 16_000));
             }
-            for c in &issue.comments {
-                said(ui, &c.author, c.created_at.map(|at| history::age(now, at)), &c.body);
+            for (n, c) in issue.comments.iter().enumerate() {
+                said(ui, &mut app.side_md, n, &c.author, c.created_at.map(|at| history::age(now, at)), &c.body);
             }
         });
         footer(ui, |_| {}, |ui| start = ui.add(accent_button(icon::PLAY, "Start a thread")).clicked());
@@ -228,7 +228,7 @@ impl Detail {
             }
             for (i, (who, _, text)) in comment.said.iter().enumerate() {
                 let age = comment.times.get(i).copied().flatten().map(|at| history::age(now, at));
-                said(ui, &github::one_line(who, 80), age, &github::clean_text(text, 1536));
+                said(ui, &mut app.side_md, i, &github::one_line(who, 80), age, text);
             }
             ui.add_space(8.0);
             let field = egui::TextEdit::multiline(self.replies.entry(id).or_default()).id_salt(("pr-reply", id)).hint_text("Reply…").desired_width(f32::INFINITY).desired_rows(2);
@@ -386,7 +386,7 @@ fn quiet(ui: &mut Ui, facts: &[String]) {
     ui.add(egui::Label::new(RichText::new(line).size(12.0).color(p().muted)).wrap());
 }
 
-fn said(ui: &mut Ui, who: &str, age: Option<String>, text: &str) {
+fn said(ui: &mut Ui, md: &mut egui_commonmark::CommonMarkCache, n: usize, who: &str, age: Option<String>, text: &str) {
     ui.add_space(8.0);
     Frame::new().fill(p().raised).corner_radius(10).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -402,9 +402,10 @@ fn said(ui: &mut Ui, who: &str, age: Option<String>, text: &str) {
                 });
             });
         });
+        let text = github::readable(text, 4096);
         if !text.is_empty() {
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(text).color(p().text)).wrap());
+            super::rich(ui, md, &format!("said-{n}"), &text);
         }
     });
 }

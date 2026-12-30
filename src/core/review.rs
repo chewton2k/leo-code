@@ -138,8 +138,13 @@ impl Core {
     pub(super) fn read_only_reply(self: &Arc<Self>, by: Provider, settings: &Settings, walls: &[PathBuf], cwd: &str, prompt: String, wanted: &dyn Fn() -> bool) -> Result<String, String> {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let hidden = off_limits(home.as_deref(), Path::new(cwd), Some(&self.store.dir().join("mcp")));
-        let (program, args) = command(by, settings, walls, &hidden, prompt)?;
-        let (out, err) = self.run_reviewer(program, &args, cwd, wanted)?;
+        let (program, args) = command(by, settings, Path::new(cwd), walls, &hidden, prompt)?;
+        let reader = if by == Provider::Agy { Some(crate::agy::reader_dir(self.store.dir(), true)?) } else { None };
+        let run_in = match &reader {
+            Some(dir) => dir.to_str().ok_or("leo could not set up a read-only folder")?,
+            None => cwd,
+        };
+        let (out, err) = self.run_reviewer(program, &args, run_in, wanted)?;
         reply(by, &out, &err)
     }
 
@@ -232,7 +237,7 @@ fn off_limits(home: Option<&Path>, cwd: &Path, tokens: Option<&Path>) -> Vec<Pat
 
 /// The CLI and arguments of a reviewer that can read and do nothing else: no shell that can write,
 /// no network, and none of the user's hooks, MCP servers, connectors or command allow rules.
-fn command(by: Provider, settings: &Settings, walls: &[PathBuf], hidden: &[PathBuf], prompt: String) -> Result<(&'static str, Vec<String>), String> {
+fn command(by: Provider, settings: &Settings, cwd: &Path, walls: &[PathBuf], hidden: &[PathBuf], prompt: String) -> Result<(&'static str, Vec<String>), String> {
     let prefs = settings.prefs(by);
     let mut args: Vec<String> = Vec::new();
     let mut add = |words: &[&str]| args.extend(words.iter().map(|w| w.to_string()));
@@ -270,7 +275,24 @@ fn command(by: Provider, settings: &Settings, walls: &[PathBuf], hidden: &[PathB
             }
             "codex"
         }
-        Provider::Agy => return Err("Antigravity cannot be limited to reading".into()),
+        Provider::Agy => {
+            if !walls.is_empty() {
+                return Err("it cannot be kept out of a captain job's walled folders".into());
+            }
+            let mut readable = vec![cwd.to_path_buf()];
+            readable.extend(cwd.canonicalize().ok().filter(|real| real != cwd));
+            args = crate::agy::reader_args(&readable, hidden);
+            let effort = Some(prefs.effort.as_str()).filter(|e| !e.is_empty() && *e != "default");
+            if !prefs.model.is_empty() && prefs.model != "default" {
+                let model = if effort.is_some() { crate::agy::family(&prefs.model) } else { &prefs.model };
+                args.extend(["--model".into(), model.to_string()]);
+            }
+            if let Some(effort) = effort {
+                args.extend(["--effort".into(), effort.to_string()]);
+            }
+            args.push(format!("--print=The project's files are in {}.\n\n{prompt}", cwd.display()));
+            return Ok(("agy", args));
+        }
     };
     add(&["--", &prompt]);
     Ok((program, args))
@@ -311,7 +333,11 @@ fn reply(by: Provider, stdout: &str, stderr: &str) -> Result<String, String> {
             let text = v["result"].as_str().unwrap_or_default().to_string();
             if v["is_error"] == true { Err(text) } else { Ok(text) }
         }),
-        _ => stdout.lines().filter_map(parse).fold(None, |last, v| match v["type"].as_str() {
+        Provider::Agy => parse(stdout.trim()).map(|v| {
+            let text = v["response"].as_str().unwrap_or_default().to_string();
+            if v["status"] == "SUCCESS" { Ok(text) } else { Err(v["error"].as_str().map_or(text, str::to_string)) }
+        }),
+        Provider::Codex => stdout.lines().filter_map(parse).fold(None, |last, v| match v["type"].as_str() {
             Some("turn.failed") => Some(Err(v["error"]["message"].as_str().unwrap_or("the turn failed").to_string())),
             Some("item.completed") if v["item"]["type"] == "agent_message" => Some(Ok(v["item"]["text"].as_str().unwrap_or_default().to_string())),
             _ => last,
@@ -555,7 +581,7 @@ mod tests {
         let settings = Settings::default();
         let cwd = Path::new("/work/app");
         let hidden = off_limits(Some(Path::new("/home/me")), cwd, Some(Path::new("/data/mcp")));
-        let (_, claude) = command(Provider::Claude, &settings, &["/walled".into()], &hidden, "p".into()).unwrap();
+        let (_, claude) = command(Provider::Claude, &settings, cwd, &["/walled".into()], &hidden, "p".into()).unwrap();
         let after = |flag: &str| claude[claude.iter().position(|a| a == flag).unwrap() + 1].clone();
         assert_eq!(after("--tools"), "Read");
         assert_eq!((after("--setting-sources"), after("--permission-mode")), (String::new(), "default".into()));
@@ -564,7 +590,7 @@ mod tests {
         }
         assert!(claude.contains(&"--strict-mcp-config".into()));
 
-        let (_, codex) = command(Provider::Codex, &settings, &[], &hidden, "p".into()).unwrap();
+        let (_, codex) = command(Provider::Codex, &settings, cwd, &[], &hidden, "p".into()).unwrap();
         let line = codex.join(" ");
         for need in ["--ignore-rules", "--ignore-user-config", "--disable apps", "--disable hooks", "--disable view_image", "approval_policy=\"never\"", "agents.enabled=false", "shell_environment_policy.inherit=\"core\"", "default_permissions=\"review\"", "permissions.review.extends=\":read-only\""] {
             assert!(line.contains(need), "{need}");
@@ -573,8 +599,17 @@ mod tests {
             assert!(line.contains(&format!("\"{denied}\"=\"none\"")), "{denied}");
         }
         assert!(!line.contains("--sandbox"), "a sandbox mode would replace the profile and read the whole disk");
-        assert!(command(Provider::Codex, &settings, &["/walled".into()], &hidden, "p".into()).is_err());
-        assert!(command(Provider::Agy, &settings, &[], &hidden, "p".into()).is_err());
+        assert!(command(Provider::Codex, &settings, cwd, &["/walled".into()], &hidden, "p".into()).is_err());
+        assert!(command(Provider::Agy, &settings, cwd, &["/walled".into()], &hidden, "p".into()).is_err());
+        let (_, agy) = command(Provider::Agy, &settings, cwd, &[], &hidden, "p".into()).unwrap();
+        let rules: Value = serde_json::from_str(&agy[agy.iter().position(|a| a == "--settings").unwrap() + 1]).unwrap();
+        assert_eq!(rules["permissions"]["allow"], json!(["read_file(/work/app)"]));
+        for denied in ["write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "read_file(/data/mcp)", "read_file(/home/me/.ssh)", "read_file(/work/app/.env)"] {
+            assert!(rules["permissions"]["deny"].as_array().unwrap().contains(&json!(denied)), "{denied}");
+        }
+        assert!(agy.contains(&"--sandbox".into()) && !agy.iter().any(|a| a == "--dangerously-skip-permissions" || a == "--add-dir"));
+        assert_eq!(reply(Provider::Agy, r#"{"status":"SUCCESS","response":"fine"}"#, ""), Ok("fine".into()));
+        assert_eq!(reply(Provider::Agy, r#"{"status":"ERROR","error":"quota"}"#, ""), Err("quota".into()));
     }
 
     #[cfg(unix)]
@@ -585,7 +620,7 @@ mod tests {
         std::fs::create_dir_all(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let hidden = off_limits(None, &dir.0, Some(&link));
-        let (_, claude) = command(Provider::Claude, &Settings::default(), &[], &hidden, "p".into()).unwrap();
+        let (_, claude) = command(Provider::Claude, &Settings::default(), &dir.0, &[], &hidden, "p".into()).unwrap();
         let rules = claude.join(" ");
         for denied in [link, real.canonicalize().unwrap()] {
             assert!(rules.contains(&format!("Read(/{}/**)", denied.display())), "{}", denied.display());
