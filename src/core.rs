@@ -1332,7 +1332,7 @@ impl Core {
             let captain = Captain { home: Some(home.to_string()), chief: false, ..t.captain.clone()? };
             let hand = |h: &&Thread| !h.archived && h.project == project && h.captain.as_ref().is_some_and(|c| c.home.as_deref() == Some(home));
             let existing = st.threads.iter().find(hand).map(|h| {
-                let stale = !h.busy() && (h.provider, &h.model, &h.effort) != (t.provider, &t.model, &t.effort);
+                let stale = !h.busy() && h.provider != t.provider;
                 (h.id.clone(), stale)
             });
             (existing, t.provider, t.model.clone(), t.effort.clone(), captain)
@@ -1341,11 +1341,7 @@ impl Core {
             return Some(self.new_captain(project, provider, &model, effort, captain));
         };
         if stale {
-            if self.lock().thread(&id).is_some_and(|h| h.provider == provider) {
-                self.set_model(&id, provider, &model, effort.as_deref());
-            } else {
-                let _ = self.apply_switch(&id, provider, &model, effort.as_deref());
-            }
+            let _ = self.apply_switch(&id, provider, &model, effort.as_deref());
         }
         Some(id)
     }
@@ -1354,12 +1350,10 @@ impl Core {
         let mut jobs = self.captain_jobs.lock().unwrap();
         let sent = jobs.entry((captain.to_string(), worker.to_string())).or_default();
         sent.push(message);
-        // A captain sends at most eight tasks a message, so this keeps every one still waiting.
         let spare = sent.len().saturating_sub(16);
         sent.drain(..spare);
     }
 
-    /// Stop `worker` only while the last thing asked of it is a task `captain` sent, checked in the same step as the stop.
     pub(crate) fn stop_captain_job(self: &Arc<Self>, captain: &str, worker: &str) -> bool {
         let sent = self.captain_jobs.lock().unwrap().get(&(captain.to_string(), worker.to_string())).cloned().unwrap_or_default();
         self.stop_threads(worker, true, false, &|t| {
@@ -2873,7 +2867,6 @@ impl Core {
         (total > 0).then(|| (st.children(lead).filter(|c| !c.busy()).count(), total))
     }
 
-    /// False when `still` no longer holds for the thread, or nothing was running.
     fn stop_threads(self: &Arc<Self>, thread: &str, cascade: bool, rebuild: bool, still: &dyn Fn(&Thread) -> bool) -> bool {
         let stopping = self.update(|st| {
             if !st.thread(thread).is_some_and(still) {
