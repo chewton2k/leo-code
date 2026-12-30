@@ -1800,11 +1800,11 @@ pub fn pr_status(cwd: &str, number: Option<u64>) -> Result<Option<Pr>, String> {
     Ok(Some(pr))
 }
 
-pub fn merge_pr(cwd: &str, number: u64, head: &str) -> Result<(), String> {
-    if head.is_empty() {
+pub fn merge_pr(cwd: &str, url: &str, head: &str) -> Result<(), String> {
+    if url.is_empty() || head.is_empty() {
         return Err("GitHub did not say which commit passed".into());
     }
-    gh(cwd, &["pr", "merge", &number.to_string(), "--merge", "--match-head-commit", head], ACTION_TIMEOUT).map(drop)
+    gh(cwd, &["pr", "merge", url, "--merge", "--match-head-commit", head], ACTION_TIMEOUT).map(drop)
 }
 
 pub fn branch_totals(cwd: &str) -> Result<(usize, usize), String> {

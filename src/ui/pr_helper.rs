@@ -585,7 +585,11 @@ impl Detail {
                     self.pull = Some(Arc::new(info));
                     self.error = None;
                 }
-                Ok(_) => self.error = Some("This folder now points to a different repository.".into()),
+                Ok(_) => {
+                    self.pull = None;
+                    self.confirm_merge = None;
+                    self.error = Some("This folder now points to a different repository.".into());
+                }
                 Err(e) => self.error = Some(e),
             }
         }
@@ -876,8 +880,8 @@ impl Detail {
         });
         if go {
             self.confirm_merge = None;
-            let (cwd, job_head) = (target.cwd.clone(), head.clone());
-            self.merge_job = Some((number, head, spawn_job(ctx, move || crate::git::merge_pr(&cwd, number, &job_head))));
+            let (cwd, url, job_head) = (target.cwd.clone(), pull.pr.url.clone(), head.clone());
+            self.merge_job = Some((number, head, spawn_job(ctx, move || crate::git::merge_pr(&cwd, &url, &job_head))));
         } else if cancel || modal.should_close() {
             self.confirm_merge = None;
         }
@@ -909,7 +913,7 @@ impl Detail {
             if self.tab == DetailTab::Code {
                 let files = self.shown_diff().map_or(0, |data| data.0.len());
                 if files > 0 {
-                    let seen = self.shown_diff().map_or(0, |data| data.0.iter().filter(|f| self.viewed.contains(&f.path)).count());
+                    let seen = self.shown_diff().map_or(0, |data| data.0.iter().filter(|f| self.viewed.contains(&self.viewed_key(&pull.pr.head, &f.path))).count());
                     ui.label(RichText::new(format!("{seen} of {files} viewed")).size(12.0).color(p().faint));
                 }
             } else {
@@ -1211,6 +1215,10 @@ impl Detail {
         diff.and_then(|d| d.as_ref().ok()).cloned()
     }
 
+    fn viewed_key(&self, head: &str, path: &str) -> String {
+        format!("{} {path}", self.commit.as_ref().map_or(head, |c| c.oid.as_str()))
+    }
+
     fn ensure_diff(&mut self, ui: &Ui, target: &Target, pull: &PullInfo) {
         if self.diff_head.as_deref() != Some(&pull.pr.head) {
             self.diff_head = Some(pull.pr.head.clone());
@@ -1346,7 +1354,8 @@ impl Detail {
         let whole = self.commit.is_none();
         let review = state.answers.iter().enumerate().rev().find(|(_, a)| whole && a.action == Action::Review && a.head == pull.pr.head);
         for (idx, file) in files.iter().enumerate() {
-            let viewed = self.viewed.contains(&file.path);
+            let key = self.viewed_key(&pull.pr.head, &file.path);
+            let viewed = self.viewed.contains(&key);
             let open = (!viewed && (files.len() <= 8 || idx == 0)) ^ self.toggled_files.contains(&file.path);
             let display = github::one_line(&file.path, 200);
             let mut seen = viewed;
@@ -1368,9 +1377,9 @@ impl Detail {
             ui.painter().hline(row_resp.rect.x_range(), row_resp.rect.bottom() + 1.0, Stroke::new(1.0, p().line));
             if seen != viewed {
                 if seen {
-                    self.viewed.insert(file.path.clone());
+                    self.viewed.insert(key);
                 } else {
-                    self.viewed.remove(&file.path);
+                    self.viewed.remove(&key);
                 }
                 self.toggled_files.remove(&file.path);
             } else if row_resp.clicked() && !self.toggled_files.remove(&file.path) {
@@ -2294,7 +2303,7 @@ mod tests {
             assert!(code.contains("src/upload.rs") && code.contains("retry()") && code.contains("Check cancelled state.") && code.contains("0 of 1 viewed"), "{code}");
             detail = browser.detail.take().unwrap();
 
-            detail.viewed.insert("src/upload.rs".into());
+            detail.viewed.insert(detail.viewed_key("abc", "src/upload.rs"));
             browser.detail = Some(detail);
             let read = draw(&mut app, &mut browser, width);
             assert!(read.contains("1 of 1 viewed") && !read.contains("retry()"), "{read}");
