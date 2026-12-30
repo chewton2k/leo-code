@@ -289,7 +289,7 @@ pub fn same_repo(url: &str, other: &str) -> bool {
 
 const THREADS: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
 reviewThreads(last:50){nodes{isResolved path line first:comments(first:1){nodes{databaseId diffHunk}} comments(last:10){totalCount nodes{databaseId body createdAt viewerDidAuthor authorAssociation author{login}}}}}
-latestReviews(last:20){nodes{databaseId state body authorAssociation author{login} commit{oid}}}}}}";
+latestReviews(last:20){nodes{databaseId state body submittedAt authorAssociation author{login} commit{oid}}}}}}";
 
 pub fn comments(cwd: &str, pr: &Pr) -> Result<Vec<Comment>, String> {
     let (host, owner, name) = repo_of(&pr.url).ok_or("unreadable pull request link")?;
@@ -323,7 +323,7 @@ fn parse_comments(json: &str, head: &str) -> Result<Vec<Comment>, String> {
     });
     let reviews = pull["latestReviews"]["nodes"].as_array().into_iter().flatten().filter(|r| r["state"] == "CHANGES_REQUESTED");
     let reviews = reviews.filter(|r| r["body"].as_str().is_some_and(|b| !b.trim().is_empty())).filter_map(|r| {
-        Some(Comment { id: r["databaseId"].as_u64()?, path: String::new(), line: None, answered: r["commit"]["oid"].as_str() != Some(head), said: vec![said(r)], ..Default::default() })
+        Some(Comment { id: r["databaseId"].as_u64()?, path: String::new(), line: None, answered: r["commit"]["oid"].as_str() != Some(head), said: vec![said(r)], times: vec![r["submittedAt"].as_str().and_then(parse_iso_utc)], ..Default::default() })
     });
     Ok(threads.chain(reviews).collect())
 }
@@ -593,6 +593,7 @@ pub struct Reviewer {
     /// GitHub's review state, or `REQUESTED` while they have not answered.
     pub state: String,
     pub at: Option<i64>,
+    pub body: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -608,11 +609,11 @@ fn reviewers(v: &Value) -> Vec<Reviewer> {
     let login = |v: &Value| v["login"].as_str().or(v["name"].as_str()).map(|name| one_line(name, 80));
     let mut out: Vec<Reviewer> = list(&v["latestReviews"])
         .iter()
-        .filter_map(|r| Some(Reviewer { login: login(&r["author"])?, state: one_line(r["state"].as_str()?, 32), at: r["submittedAt"].as_str().and_then(parse_iso_utc) }))
+        .filter_map(|r| Some(Reviewer { login: login(&r["author"])?, state: one_line(r["state"].as_str()?, 32), at: r["submittedAt"].as_str().and_then(parse_iso_utc), body: clean_text(r["body"].as_str().unwrap_or_default(), COMMENT_CAP) }))
         .collect();
     for name in list(&v["reviewRequests"]).iter().filter_map(login) {
         out.retain(|r| r.login != name);
-        out.push(Reviewer { login: name, state: "REQUESTED".into(), at: None });
+        out.push(Reviewer { login: name, state: "REQUESTED".into(), ..Default::default() });
     }
     out.truncate(MAX_COMMENTS);
     out

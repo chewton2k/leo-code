@@ -1093,9 +1093,10 @@ impl App {
             .map(|action| self.keys.consume(ctx, action));
         // Another Mac's composer reads its own ⌘↵.
         let remote_open = self.remote_open();
+        let commenting = pr_helper::typing_comment(ctx);
         let (enter, esc) = ctx.input_mut(|i| {
             (
-                !remote_open && i.consume_shortcut(&K::new(M::COMMAND, Key::Enter)),
+                !remote_open && !commenting && i.consume_shortcut(&K::new(M::COMMAND, Key::Enter)),
                 !escape_taken && (self.show_settings || !terminal_focused)
                     && i.events.iter().any(first_escape) && i.consume_key(M::NONE, Key::Escape),
             )

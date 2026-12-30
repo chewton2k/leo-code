@@ -76,10 +76,12 @@ struct Detail {
     comment: String,
     asking: bool,
     adjusted: bool,
+    hold_until: Option<Instant>,
+    restored: bool,
     focus_box: bool,
     box_height: f32,
     follow: bool,
-    said_before: Option<usize>,
+    scroll_after: Option<Arc<PullInfo>>,
     edit: Option<(String, String, String)>,
     confirm_merge: Option<(u64, String)>,
     merge_job: Option<MergeJob>,
@@ -94,7 +96,6 @@ struct Detail {
     sub: Option<Sub>,
     scrolled: bool,
     replies: HashMap<u64, String>,
-    reply_to: Option<u64>,
     rerun: Option<(String, Job<Result<(), String>>)>,
     check_logs_head: Option<String>,
     check_logs: HashMap<String, Result<CheckLog, String>>,
@@ -308,6 +309,36 @@ fn on_rail(ui: &mut Ui, who: &str, more: bool, content: impl FnOnce(&mut Ui)) {
     }
 }
 
+const COMMENT_BOX: &str = "pr-comment-box";
+
+pub(super) fn typing_comment(ctx: &egui::Context) -> bool {
+    let comment = ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new(COMMENT_BOX)));
+    comment.is_some() && ctx.memory(|m| m.focused()) == comment
+}
+
+fn add_to_draft(draft: &mut String, text: &str) {
+    if draft.trim().is_empty() {
+        text.clone_into(draft);
+    } else if !draft.contains(text) {
+        *draft = format!("{draft}\n\n{text}");
+    }
+}
+
+fn ready_to_post(draft: &mut String, hold_until: &mut Option<Instant>) -> Option<bool> {
+    if hold_until.is_some_and(|until| Instant::now() < until) {
+        return None;
+    }
+    let safe = github::post_text(draft, 32_000);
+    if safe == *draft && !safe.is_empty() {
+        return Some(true);
+    }
+    if !safe.is_empty() {
+        *draft = safe;
+    }
+    *hold_until = Some(Instant::now() + std::time::Duration::from_millis(800));
+    Some(false)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Said {
     Note(usize),
@@ -320,7 +351,7 @@ fn conversation(pull: &PullInfo) -> Vec<Said> {
     let mut said: Vec<(Option<i64>, Said)> = pull.comments.iter().enumerate().map(|(n, c)| (c.created_at, Said::Note(n))).collect();
     said.extend(pull.pr.comments.iter().enumerate().filter(|(_, c)| !c.said.is_empty()).map(|(n, c)| (c.times.first().copied().flatten(), Said::Review(n))));
     let wrote = |login: &str| pull.pr.comments.iter().any(|c| c.path.is_empty() && c.said.first().is_some_and(|(who, _, _)| who == login));
-    said.extend(pull.reviewers.iter().enumerate().filter(|(_, r)| matches!(r.state.as_str(), "APPROVED" | "CHANGES_REQUESTED") && !wrote(&r.login)).map(|(n, r)| (r.at, Said::Verdict(n))));
+    said.extend(pull.reviewers.iter().enumerate().filter(|(_, r)| (matches!(r.state.as_str(), "APPROVED" | "CHANGES_REQUESTED") || r.state == "COMMENTED" && !r.body.is_empty()) && !wrote(&r.login)).map(|(n, r)| (r.at, Said::Verdict(n))));
     said.sort_by_key(|(at, _)| *at);
     said.into_iter().map(|(_, said)| said).collect()
 }
@@ -476,7 +507,9 @@ impl Browser {
             return;
         }
         if let Some(detail) = &mut self.detail {
-            if detail.show(ui, app, Target { project, thread: app.thread.clone(), cwd }) {
+            let back = detail.show(ui, app, Target { project: project.clone(), thread: app.thread.clone(), cwd });
+            detail.keep_draft(app, &project);
+            if back {
                 self.detail = None;
                 self.stale = true;
             }
@@ -695,9 +728,15 @@ impl Detail {
         };
         let signed = app.signed_in();
         let session = app.core.pull_session(&target.project, &pull.pr.url);
-        let (posted_comment, unsent, edited, edit_error) = {
+        let (posted_comment, unsent, edited, edit_error, state) = {
             let mut s = session.lock().unwrap();
-            (s.comment_posted.take(), s.unsent.take(), std::mem::take(&mut s.edited), s.edit_error.take())
+            if !std::mem::replace(&mut self.restored, true)
+                && let Some((comment, replies)) = &s.draft
+            {
+                self.comment.clone_from(comment);
+                self.replies.clone_from(replies);
+            }
+            (s.comment_posted.take(), s.unsent.take(), std::mem::take(&mut s.edited), s.edit_error.take(), s.clone())
         };
         if edited {
             app.toast_as(Tone::Good, "Saved to GitHub");
@@ -712,20 +751,23 @@ impl Detail {
         {
             self.question = question;
         }
-        if posted_comment.is_some() {
+        if let Some((body, reply_to)) = posted_comment {
             app.toast_as(Tone::Good, "Comment posted");
-            match self.reply_to.take() {
+            match reply_to {
                 Some(id) => {
-                    self.replies.remove(&id);
+                    if self.replies.get(&id) == Some(&body) {
+                        self.replies.remove(&id);
+                    }
                 }
                 None => {
-                    self.comment.clear();
-                    self.said_before = Some(conversation(&pull).len());
+                    if self.comment == body {
+                        self.comment.clear();
+                    }
+                    self.scroll_after = Some(pull.clone());
                 }
             }
-            self.checked = None;
+            (self.loading, self.checked) = (None, None);
         }
-        let state = session.lock().unwrap().clone();
         let busy = state.running.is_some() || state.posting;
         if let Some(sub) = self.sub.clone() {
             self.sub_view(ui, app, &target, &pull, &state, sub);
@@ -785,6 +827,12 @@ impl Detail {
         }
         self.dialogs(ui, app, target, &pull, &state);
         false
+    }
+
+    fn keep_draft(&self, app: &App, project: &str) {
+        if let Some(pull) = self.pull.as_ref().filter(|_| self.restored) {
+            app.core.pull_session(project, &pull.pr.url).lock().unwrap().draft = Some((self.comment.clone(), self.replies.clone()));
+        }
     }
 
     /// Back, and the one thing this pull request is waiting for. Returns true to go back.
@@ -1080,8 +1128,8 @@ impl Detail {
             && let Some((body, None, error)) = &state.comment_error
         {
             ui.add(egui::Label::new(RichText::new(error).color(p().bad)).wrap());
-            if *body != self.comment && ui.button("Reopen comment").clicked() {
-                self.comment = body.clone();
+            if !self.comment.contains(body.as_str()) && ui.button("Reopen comment").clicked() {
+                add_to_draft(&mut self.comment, body);
             }
         }
         Frame::new().stroke(Stroke::new(1.0, p().line)).fill(p().raised).corner_radius(12).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
@@ -1156,6 +1204,7 @@ impl Detail {
         let id = egui::Id::new(("pr-comment", &pull.pr.url));
         let ready = !posting && !self.comment.trim().is_empty();
         let mut send = ready && ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
+        ui.data_mut(|d| d.insert_temp(egui::Id::new(COMMENT_BOX), id));
         let edit = egui::ScrollArea::vertical().id_salt("pr-comment-scroll").max_height(120.0).show(ui, |ui| {
             ui.add_enabled(
                 !posting,
@@ -1180,7 +1229,8 @@ impl Detail {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                send |= icon_button(ui, icon::ARROW_UP, "Post comment", ready, ready).on_hover_text("Post comment  ⌘↵").clicked();
+                let button = icon_button(ui, icon::ARROW_UP, "Post comment", ready, ready).on_hover_text("Post comment  ⌘↵");
+                send |= button.clicked() && !button.double_clicked() && !button.triple_clicked();
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let words = if posting { "Sending to GitHub…" } else { "Posts to GitHub" };
                     ui.add(egui::Label::new(RichText::new(words).size(12.0).color(p().faint)).truncate());
@@ -1193,11 +1243,13 @@ impl Detail {
     }
 
     fn send_comment(&mut self, app: &mut App, target: &Target, pull: &Arc<PullInfo>) {
-        let safe = github::post_text(&self.comment, 32_000);
-        self.adjusted = safe != self.comment;
-        self.comment = safe;
-        if !self.adjusted && !self.comment.is_empty() && app.core.post_pull_comment(target.clone(), pull.clone(), self.comment.clone(), None) {
-            self.reply_to = None;
+        match ready_to_post(&mut self.comment, &mut self.hold_until) {
+            Some(true) => {
+                self.adjusted = false;
+                app.core.post_pull_comment(target.clone(), pull.clone(), self.comment.clone(), None);
+            }
+            Some(false) => self.adjusted = true,
+            None => {}
         }
     }
 
@@ -1313,19 +1365,29 @@ impl Detail {
                 Said::Review(n) => {
                     let c = &pull.pr.comments[n];
                     let Some((who, _, _)) = c.said.first() else { continue };
-                    let texts: Vec<String> = c.said.iter().map(|(_, _, text)| github::readable(text, 1536)).filter(|t| !t.is_empty()).collect();
+                    let texts: Vec<(usize, &str, String)> = c.said.iter().enumerate().map(|(i, (by, _, text))| (i, by.as_str(), github::readable(text, 1536))).filter(|(_, _, t)| !t.is_empty()).collect();
+                    let quoted: Vec<String> = texts.iter().map(|(i, by, text)| if *i == 0 { text.clone() } else { format!("{by}: {text}") }).collect();
                     on_rail(ui, who, more, |ui| {
                         ui.horizontal(|ui| {
                             head_line(ui, who, age(c.times.first().copied().flatten()), |ui| {
-                                add_to_chat(ui, app, pull.pr.number, who, &format!("{}\n{}", c.place(), texts.join("\n\n")));
+                                add_to_chat(ui, app, pull.pr.number, who, &format!("{}\n{}", c.place(), quoted.join("\n\n")));
                                 if !c.answered && pull.pr.state == "OPEN" {
                                     let only = Pr { checks: vec![], comments: vec![c.clone()], ..pull.pr.clone() };
                                     fix_button(ui, app, pull, &only, target, FixLook::Word);
                                 }
                             });
                         });
-                        self.place_link(ui, c);
-                        for (i, text) in texts.iter().enumerate() {
+                        if c.path.is_empty() {
+                            let (_, color, word) = review_word("CHANGES_REQUESTED");
+                            ui.label(RichText::new(word).size(12.0).color(color));
+                        } else {
+                            self.place_link(ui, c);
+                        }
+                        for (i, by, text) in &texts {
+                            if *i > 0 {
+                                ui.add_space(4.0);
+                                comment_head(ui, by, age(c.times.get(*i).copied().flatten()), |_| {});
+                            }
                             rich(ui, &mut app.side_md, &format!("review-comment-{}-{i}", c.id), text);
                         }
                     });
@@ -1333,15 +1395,19 @@ impl Detail {
                 Said::Verdict(n) => {
                     let r = &pull.reviewers[n];
                     let (_, color, word) = review_word(&r.state);
+                    let body = github::readable(&r.body, 4096);
                     on_rail(ui, &r.login, more, |ui| {
                         ui.horizontal(|ui| head_line(ui, &r.login, age(r.at), |_| {}));
                         ui.label(RichText::new(word).size(12.0).color(color));
+                        if !body.is_empty() {
+                            rich(ui, &mut app.side_md, &format!("pull-verdict-{n}"), &body);
+                        }
                     });
                 }
             }
         }
-        if self.said_before.is_some_and(|before| said.len() > before) {
-            self.said_before = None;
+        if self.scroll_after.as_ref().is_some_and(|before| !Arc::ptr_eq(before, pull)) {
+            self.scroll_after = None;
             ui.scroll_to_cursor(Some(Align::BOTTOM));
         }
     }
@@ -1840,8 +1906,10 @@ impl Detail {
                 ui.ctx().copy_text(answer.text.clone());
             }
             if answer.action != Action::Describe {
-                if ui.button("Use as comment").clicked() {
-                    self.comment = github::post_text(&answer.text, 32_000);
+                if let Some(url) = state.posted.get(&index).filter(|_| answer.action != Action::Review) {
+                    ui.hyperlink_to("Posted on GitHub", url);
+                } else if ui.button("Use as comment").clicked() {
+                    add_to_draft(&mut self.comment, &github::post_text(&answer.text, 32_000));
                     (self.asking, self.focus_box) = (false, true);
                 }
             } else if let Some(url) = state.posted.get(&index) {
@@ -2434,12 +2502,34 @@ mod tests {
         detail.comment = "hello @team <!--no-->".into();
         let target = helper::Target { project: project.clone(), thread: None, cwd: dir.0.to_str().unwrap().into() };
         detail.send_comment(&mut app, &target, &info);
-        assert!(detail.adjusted && !detail.comment.contains("<!--") && detail.reply_to.is_none(), "{}", detail.comment);
+        assert!(detail.adjusted && !detail.comment.contains("<!--"), "{}", detail.comment);
+        detail.send_comment(&mut app, &target, &info);
         assert!(!core.pull_session(&project, &info.pr.url).lock().unwrap().posting, "changed text is shown before anything is sent");
         browser.detail = Some(detail);
         draw(&mut app, &mut browser, 320.0);
         let box_ = draw(&mut app, &mut browser, 320.0);
         assert!(box_.contains("adjusted") && box_.contains("Posts to GitHub"), "{box_}");
+
+        let session = core.pull_session(&project, &info.pr.url);
+        let mut detail = browser.detail.take().unwrap();
+        let cleaned = detail.comment.clone();
+        detail.send_comment(&mut app, &target, &info);
+        assert!(detail.comment == cleaned && !session.lock().unwrap().posting, "a double press sends nothing");
+        detail.comment = "newer words".into();
+        session.lock().unwrap().comment_posted = Some((cleaned, None));
+        browser.detail = Some(detail);
+        draw(&mut app, &mut browser, 320.0);
+        assert_eq!(browser.detail.as_ref().unwrap().comment, "newer words");
+        browser.sync(project.clone(), Some("other".into()));
+        assert!(browser.detail.is_none());
+        browser.sync(project.clone(), None);
+        browser.detail = Some(Detail { number: Some(42), url: Some(info.pr.url.clone()), pull: Some(info.clone()), checked: Some(Instant::now()), ..Default::default() });
+        draw(&mut app, &mut browser, 320.0);
+        assert_eq!(browser.detail.as_ref().unwrap().comment, "newer words", "a draft survives switching threads");
+        let mut draft = "newer words".to_string();
+        add_to_draft(&mut draft, "the answer");
+        add_to_draft(&mut draft, "the answer");
+        assert_eq!(draft, "newer words\n\nthe answer");
 
         app.open_pull("https://github.com/team/repo/pull/99".into());
         assert!(app.editor.tab == changes::RightTab::Pulls && app.show_changes);
@@ -2452,9 +2542,10 @@ mod tests {
         info.comments = vec![github::PullComment { author: "sam".into(), body: "Later".into(), created_at: Some(30) }];
         let said = |id, path: &str, who: &str, at| github::Comment { id, path: path.into(), line: None, answered: false, said: vec![(who.into(), true, "x".into())], times: vec![Some(at)], hunk: String::new() };
         info.pr.comments = vec![said(1, "src/a.rs", "mira", 10), said(2, "", "noor", 20)];
-        let verdict = |login: &str, state: &str, at| github::Reviewer { login: login.into(), state: state.into(), at: Some(at) };
-        info.reviewers = vec![verdict("noor", "CHANGES_REQUESTED", 20), verdict("lee", "APPROVED", 40), verdict("kai", "REQUESTED", 50)];
-        assert_eq!(conversation(&info), [Said::Review(0), Said::Review(1), Said::Note(0), Said::Verdict(1)]);
+        let verdict = |login: &str, state: &str, at| github::Reviewer { login: login.into(), state: state.into(), at: Some(at), ..Default::default() };
+        info.reviewers = vec![verdict("noor", "CHANGES_REQUESTED", 20), verdict("lee", "APPROVED", 40), verdict("kai", "REQUESTED", 50), verdict("ash", "COMMENTED", 60)];
+        info.reviewers.push(github::Reviewer { body: "Looks close".into(), ..verdict("bo", "COMMENTED", 70) });
+        assert_eq!(conversation(&info), [Said::Review(0), Said::Review(1), Said::Note(0), Said::Verdict(1), Said::Verdict(4)]);
     }
 
     #[test]

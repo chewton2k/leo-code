@@ -25,10 +25,11 @@ pub(crate) struct Session {
     pub posting: bool,
     pub posted: HashMap<usize, String>,
     pub failed_post: Option<(Preview, String)>,
-    pub comment_posted: Option<String>,
+    pub comment_posted: Option<(String, Option<u64>)>,
     /// The text, the review comment it answered, and why GitHub did not take it.
     pub comment_error: Option<(String, Option<u64>, String)>,
     pub unsent: Option<String>,
+    pub draft: Option<(String, HashMap<u64, String>)>,
     pub edited: bool,
     pub edit_error: Option<(String, String, String)>,
 }
@@ -1114,7 +1115,13 @@ impl Core {
             let mut s = session.lock().unwrap();
             s.posting = false;
             match result {
-                Ok(url) => s.comment_posted = Some(url),
+                Ok(url) => {
+                    let answered = s.answers.iter().position(|a| matches!(a.action, Action::Explain | Action::Ask(_)) && github::post_text(&a.text, 32_000) == body);
+                    if let Some(index) = answered.filter(|_| reply_to.is_none()) {
+                        s.posted.insert(index, url);
+                    }
+                    s.comment_posted = Some((body, reply_to));
+                }
                 Err(error) => s.comment_error = Some((body, reply_to, error)),
             }
             drop(s);
