@@ -58,10 +58,10 @@ fn text(value: &str, color: Color32) -> Label {
 
 impl App {
     pub(super) fn model_picker(&mut self, ui: &mut Ui) {
-        self.model_menu(ui, true);
+        self.model_menu(ui, true, &Provider::ALL);
     }
 
-    pub(super) fn model_menu(&mut self, ui: &mut Ui, approvals: bool) {
+    pub(super) fn model_menu(&mut self, ui: &mut Ui, approvals: bool, allowed: &[Provider]) {
         if !self.provider.efforts().contains(&self.effort.as_str()) {
             self.effort = "high".into();
         }
@@ -82,33 +82,35 @@ impl App {
         if chip.clicked() {
             let view = View { auto: self.model == AUTO, tab: Some(self.provider), focus: true, ..Default::default() };
             ui.data_mut(|d| d.insert_temp(chip.id, view));
-            if codex_enabled {
+            if codex_enabled && allowed.contains(&Provider::Codex) {
                 crate::codex::load_models(&self.core);
             }
-            if agy_enabled {
+            if agy_enabled && allowed.contains(&Provider::Agy) {
                 crate::agy::load_models(&self.core);
             }
         }
         let open = egui::Popup::menu(&chip)
             .frame(Frame::popup(ui.style()).inner_margin(12))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| self.picker_panel(ui, chip.id, approvals))
+            .show(|ui| self.picker_panel(ui, chip.id, approvals, allowed))
             .is_some();
         if !open {
             chip.on_hover_text(label);
         }
     }
 
-    fn picker_panel(&mut self, ui: &mut Ui, id: egui::Id, approvals: bool) {
+    fn picker_panel(&mut self, ui: &mut Ui, id: egui::Id, approvals: bool, allowed: &[Provider]) {
         let (mut models, mut settings, walled, agy) = {
             let st = self.core.lock();
             let thread = self.thread.as_ref().filter(|_| !self.show_settings).and_then(|id| st.thread(id));
             (catalog(&st), st.settings.clone(), thread.is_some_and(|t| t.walled), thread.is_none_or(|t| t.allows(Provider::Agy)))
         };
-        if !agy {
-            models.retain(|(provider, ..)| *provider != Provider::Agy);
-            settings.agy.enabled = false;
+        for by in Provider::ALL {
+            if !allowed.contains(&by) || (by == Provider::Agy && !agy) {
+                settings.prefs_mut(by).enabled = false;
+            }
         }
+        models.retain(|(by, ..)| settings.prefs(*by).enabled);
         let mut view: View = ui.data(|d| d.get_temp(id)).unwrap_or_default();
         menu_rows(ui);
         let width = (ui.ctx().content_rect().width() - 48.0).clamp(240.0, WIDTH);

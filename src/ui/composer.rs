@@ -1804,13 +1804,17 @@ impl App {
 
     /// The picker edits the draft's choice, so it borrows those fields and gives them back.
     pub(super) fn pick_for(&mut self, ui: &mut Ui, choice: &mut Choice, approvals: bool) {
+        self.pick_from(ui, choice, approvals, &Provider::ALL);
+    }
+
+    pub(super) fn pick_from(&mut self, ui: &mut Ui, choice: &mut Choice, approvals: bool, allowed: &[Provider]) {
         let swap = |app: &mut Self, choice: &mut Choice| {
             std::mem::swap(&mut app.provider, &mut choice.0);
             std::mem::swap(&mut app.model, &mut choice.1);
             std::mem::swap(&mut app.effort, &mut choice.2);
         };
         swap(self, choice);
-        self.model_menu(ui, approvals);
+        self.model_menu(ui, approvals, allowed);
         swap(self, choice);
     }
 

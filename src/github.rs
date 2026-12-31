@@ -741,12 +741,12 @@ pub fn pull_view(cwd: &str, number: Option<u64>) -> Result<PullInfo, String> {
 }
 
 /// The whole pull request's diff, or only what one of its commits changed.
-pub fn pull_diff(cwd: &str, pr: &Pr, commit: Option<&str>) -> Result<(String, bool), String> {
-    let mut diff = match commit {
-        None => read(cwd, &["pr", "diff", &pr.url, "--color", "never"]),
+pub fn pull_diff(cwd: &str, pr: &Pr, commit: Option<&str>) -> Result<String, String> {
+    let diff = match commit {
+        None => crate::git::gh_diff(cwd, &["pr", "diff", &pr.url, "--color", "never"], READ_LIMIT),
         Some(oid) => {
             let (host, owner, repo) = repo_of(&pr.url).ok_or("Unreadable pull request link.")?;
-            read(cwd, &["api", "--hostname", host, &format!("repos/{owner}/{repo}/commits/{oid}"), "-H", "Accept: application/vnd.github.diff"])
+            crate::git::gh_diff(cwd, &["api", "--hostname", host, &format!("repos/{owner}/{repo}/commits/{oid}"), "-H", "Accept: application/vnd.github.diff"], READ_LIMIT)
         }
     }
     .map_err(plainly)?;
@@ -754,11 +754,15 @@ pub fn pull_diff(cwd: &str, pr: &Pr, commit: Option<&str>) -> Result<(String, bo
     if head.trim() != pr.head {
         return Err("This pull request has new commits. Refresh and try again.".into());
     }
+    Ok(diff)
+}
+
+pub fn model_diff(mut diff: String) -> (String, bool) {
     let cut = diff.len() > PULL_DIFF_CAP;
     if cut {
         diff.truncate(diff[..diff.floor_char_boundary(PULL_DIFF_CAP)].rfind('\n').unwrap_or(0));
     }
-    Ok((diff, cut))
+    (diff, cut)
 }
 
 pub fn post_text(text: &str, cap: usize) -> String {
