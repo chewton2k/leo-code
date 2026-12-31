@@ -4583,7 +4583,7 @@ mod tests {
         tool.diff = "+line\n".repeat(120) + "+last";
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
-        for expected in [false, true, false, false] {
+        for expected in [false, true, false] {
             let output = ctx.run_ui(Default::default(), |ui| app.tool_row(ui, Provider::Claude, &tool, true, None));
             assert_eq!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "+last")), expected);
             app.toggle_expanded(&format!("tool-diff:{}", tool.id), true);

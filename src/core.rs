@@ -2838,7 +2838,7 @@ impl Core {
         let (source_title, (provider, model, effort, auto)) = {
             let st = self.lock();
             let t = st.thread(source)?;
-            if t.worktree_pending || t.project.is_empty() {
+            if t.fixing() || t.worktree_pending || t.project.is_empty() {
                 return None;
             }
             if let Some(side) = st.side_chat(source) {
@@ -3700,7 +3700,7 @@ fn auto_next(st: &State, t: &Thread) -> Option<AutoNext> {
     if !t.auto || t.is_worker() {
         return None;
     }
-    let skipped = !st.settings.auto_providers().contains(&t.provider) || (t.provider == Provider::Copilot && !st.copilot.as_ref().is_some_and(|q| q.fresh(unix_now())));
+    let skipped = !st.settings.auto_providers().contains(&t.provider) || (t.provider == Provider::Copilot && !crate::copilot::available(st));
     let out = running_out(st, t.provider);
     if !skipped && out.is_none() {
         return None;

@@ -16,7 +16,7 @@ impl App {
     pub(super) fn ask_in_side_chat(&mut self, ctx: &egui::Context, text: &str) {
         let Some(source) = self.thread.clone() else { return };
         if self.core.open_side_chat(&source).is_none() {
-            self.toast_as(Tone::Warn, "Side chat needs a project thread with a ready folder.");
+            self.toast_as(Tone::Warn, "Side chat needs a ready project folder and is unavailable during a PR fix.");
             return;
         }
         self.sync_side_draft();
@@ -66,7 +66,7 @@ impl App {
             return;
         }
         let Some(side_id) = self.core.open_side_chat(&source) else {
-            self.toast_as(Tone::Warn, "Side chat needs a project thread with a ready folder.");
+            self.toast_as(Tone::Warn, "Side chat needs a ready project folder and is unavailable during a PR fix.");
             return;
         };
         if let Some(choice) = self.side_choice.take() {

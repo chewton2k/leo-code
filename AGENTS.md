@@ -34,6 +34,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/compact.rs` | built-in Bash output compaction and the hidden hook modes that run it |
 | `src/claude.rs` | `claude -p` stream-json adapter, one process per active thread, idle reap, `--resume` |
 | `src/codex.rs` | one shared `codex app-server` (JSON-RPC stdio) for all Codex threads |
+| `src/copilot.rs` | GitHub Copilot through `copilot-sdk`, one `copilot --server --stdio` per turn; its pre-tool hook is the gate |
 | `src/mcp.rs` | loopback MCP endpoint with one Code Mode tool `leo_run` (QuickJS sandbox), tier routing, delegation limits |
 | `src/memory.rs` | bounded per-project memory, per-lead swarm blackboard, each captain's note log and summary tree, secret filter, outcome-based routing trajectories |
 | `src/gate.rs` | the gate on every agent action: Block (agent told why), Ask (person decides) or Allow |

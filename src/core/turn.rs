@@ -504,7 +504,7 @@ impl Core {
                 // auto_switch is enabled and a worker/thread hits a usage limit.
                 TurnEnd::Failed(why) | TurnEnd::SendFailed(why)
                     if t.captain.as_ref().map_or(settings.auto_switch || (t.auto && settings.auto_move != AutoMove::Ask) || (t.is_worker() && task_routing && t.routed_note.is_none()), |c| c.switch)
-                        && usage_spent(&why)
+                        && (if t.provider == Provider::Copilot { why == crate::copilot::EXHAUSTED } else { usage_spent(&why) })
                         && settings.fallback_providers(t.provider, &t.tried_providers).iter().any(|p| t.allows(*p) && (*p != Provider::Copilot || (copilot_ready && !t.is_worker())) && !(t.auto && settings.auto_skip.contains(p))) =>
                 {
                     let from = t.provider;

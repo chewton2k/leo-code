@@ -120,15 +120,17 @@ impl Endpoint {
         json!({"Authorization": format!("Bearer {}", self.token_for(thread))})
     }
 
-    pub fn copilot_config(&self, thread: &str) -> copilot_sdk::McpServerConfig {
-        let headers = self.fresh_headers(thread);
-        copilot_sdk::McpServerConfig::Http(copilot_sdk::McpHttpServerConfig {
+    pub fn copilot_config(&self, thread: &str) -> (String, copilot_sdk::McpServerConfig) {
+        self.tokens.lock().unwrap().retain(|_, id| id != thread);
+        let token = self.token_for(thread);
+        let server = copilot_sdk::McpServerConfig::Http(copilot_sdk::McpHttpServerConfig {
             tools: Some(vec!["leo_run".into()]),
             url: self.url(),
-            headers: [("Authorization".into(), headers["Authorization"].as_str().unwrap().into())].into(),
+            headers: [("Authorization".into(), format!("Bearer {token}"))].into(),
             timeout: Some(1_800_000),
             ..Default::default()
-        })
+        });
+        (token, server)
     }
 
     pub fn codex_config(&self, thread: &str) -> Value {
@@ -664,7 +666,7 @@ const TIER_CAP: &str = "Workers never run above your own model (tier_capped on t
 
 /// `worker` threads cannot delegate, so their text leaves out the API from `delegate` through `cancel`.
 pub(crate) fn tool_definition(settings: &Settings, worker: bool) -> Value {
-    let names: Vec<String> = [("claude", &settings.claude), ("codex", &settings.codex), ("agy", &settings.agy)]
+    let names: Vec<String> = [("claude", &settings.claude), ("codex", &settings.codex), ("agy", &settings.agy), ("copilot", &settings.copilot)]
         .iter()
         .filter(|(_, prefs)| prefs.enabled)
         .map(|(name, _)| format!("\"{name}\""))

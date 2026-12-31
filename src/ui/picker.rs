@@ -217,7 +217,7 @@ impl App {
                 Provider::Claude => "picker-claude",
                 Provider::Codex => "picker-codex",
                 Provider::Agy => "picker-agy",
-                            Provider::Copilot => "picker-copilot",
+                Provider::Copilot => "picker-copilot",
             };
             self.hot.insert(hot, tab.rect);
             if tab.on_hover_text(provider.short_label()).clicked() {
@@ -421,7 +421,7 @@ mod tests {
             let lock = store.lock().unwrap();
             let core = Core::new(store, || {});
             core.update(|st| {
-                for prefs in [&mut st.settings.claude, &mut st.settings.codex, &mut st.settings.agy] {
+                for prefs in [&mut st.settings.claude, &mut st.settings.codex, &mut st.settings.agy, &mut st.settings.copilot] {
                     prefs.path = "/bin/echo".into();
                 }
             });

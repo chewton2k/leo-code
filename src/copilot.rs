@@ -2,9 +2,19 @@ use crate::core::{Core, TurnEnd, unix_now};
 use crate::state::{Item, Kind, Provider, QUESTION, Question, State, Status, Thread, thread_dir};
 use copilot_sdk::{self as sdk, Client, ClientMode, CreateSessionOptions, ResumeSessionOptions, SessionId, session::Session};
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::Path, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::Path,
+    process::Stdio,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{sync::oneshot, time::timeout};
 
+pub const EXHAUSTED: &str = "Monthly Copilot usage limit reached";
 const WAIT: Duration = Duration::from_secs(30);
 
 pub struct Account {
@@ -35,14 +45,16 @@ impl Account {
             ));
         }
         if self.left <= 0.0 && !self.paid {
-            return Err("Monthly Copilot usage limit reached".into());
+            return Err(EXHAUSTED.into());
         }
         Ok(())
     }
 }
 
 pub fn available(st: &State) -> bool {
-    st.copilot.as_ref().is_some_and(|q| q.admit(false, None).is_ok() && q.left > 5.0)
+    st.settings.copilot.enabled
+        && st.copilot_error.is_empty()
+        && st.copilot.as_ref().is_some_and(|q| q.admit(false, None).is_ok() && q.left > 5.0)
 }
 
 pub fn models(st: &State) -> Vec<(String, String)> {
@@ -133,7 +145,8 @@ fn binary(core: &Core) -> Result<std::path::PathBuf, String> {
 async fn account(client: &Client, session: &Session, login: String) -> Result<Account, String> {
     use sdk::rpc::SessionQuotaPlanTier as Plan;
     use sdk::session_events::{
-        ProviderQuotaAccessState as Access, ProviderQuotaAcquisitionStatus as Acquisition, ProviderQuotaQuantityKind as Quantity,
+        ProviderQuotaAccessState as Access, ProviderQuotaAcquisitionStatus as Acquisition, ProviderQuotaCapacityState as Capacity,
+        ProviderQuotaQuantityKind as Quantity,
     };
     let current = client.rpc().account().get_quota().await.map_err(rpc("account.getQuota"))?;
     let q = session.rpc().quota().refresh().await.map_err(rpc("session.quota.refresh"))?;
@@ -147,24 +160,34 @@ async fn account(client: &Client, session: &Session, login: String) -> Result<Ac
         .get(key)
         .ok_or_else(|| format!("Copilot session.quota.refresh missing {key}, received keys {:?}", q.snapshots.keys()))?;
     let reset = s.reset_date_epoch_ms.ok_or("Copilot quota missing resetDateEpochMs")? as i64 / 1000;
+    let mut observed = unix_now();
     if let Some(states) = &q.provider_quotas {
         let state = states
             .iter()
             .find(|v| v.compatibility_key.as_deref() == Some(key))
             .ok_or("Copilot quota has no corresponding provider budget")?;
+        if let Some(at) = state.observed_at.as_deref() {
+            observed = crate::github::parse_iso_utc(at).ok_or("Copilot quota has an invalid observedAt")?;
+        }
+        if !(0..300).contains(&(unix_now() - observed)) {
+            return Err("Copilot returned a stale quota observation. Refresh Usage.".into());
+        }
         if state.quantity_kind != Some(Quantity::AuthoritativeBudget)
             || state.access_state != Access::Allowed
+            || !matches!(state.capacity_state, Capacity::Available | Capacity::Exhausted)
+            || (s.remaining_percentage > 0.0 && (state.capacity_state == Capacity::Exhausted || state.has_quota == Some(false)))
             || state.acquisition_status.as_ref().is_some_and(|a| *a != Acquisition::Succeeded)
             || state.acquisition_error.is_some()
         {
             return Err(format!(
-                "Copilot quota unavailable: quantity {:?}, access {:?}, acquisition {:?}",
-                state.quantity_kind, state.access_state, state.acquisition_status
+                "Copilot quota unavailable: quantity {:?}, access {:?}, capacity {:?}, acquisition {:?}",
+                state.quantity_kind, state.access_state, state.capacity_state, state.acquisition_status
             ));
         }
     }
     if s.is_unlimited_entitlement
         || a.is_unlimited_entitlement
+        || (s.has_quota == Some(false) && s.remaining_percentage > 0.0)
         || s.entitlement_requests <= 0.0
         || a.entitlement_requests <= 0
         || !(0.0..=100.0).contains(&s.remaining_percentage)
@@ -208,7 +231,7 @@ async fn account(client: &Client, session: &Session, login: String) -> Result<Ac
         credits: q.is_tbb_user,
         reset,
         left: s.remaining_percentage.min(a.remaining_percentage),
-        observed: unix_now(),
+        observed,
         paid,
         vision,
         tiers,
@@ -257,6 +280,9 @@ struct Host {
     core: Arc<Core>,
     id: String,
     turn: u64,
+    session: OnceLock<SessionId>,
+    bearer: OnceLock<String>,
+    planning: AtomicBool,
 }
 
 pub fn interrupt(core: &Core, id: &str, turn: u64) {
@@ -284,7 +310,7 @@ async fn open(client: &Client, host: Option<Arc<Host>>, resume: Option<String>, 
             $o.events.streaming = Some(true);
             $o.enable_config_discovery = Some(false);
             $o.hooks.enable_repository_hooks = Some(false);
-            $o.hooks.enable_host_hooks = Some(true);
+            $o.hooks.enable_host_hooks = Some(false);
             $o.instructions.skip_custom_instructions = Some(true);
             $o.instructions.on_demand_discovery = Some(false);
             $o.extensions.enabled = Some(false);
@@ -296,6 +322,7 @@ async fn open(client: &Client, host: Option<Arc<Host>>, resume: Option<String>, 
             $o.tools.manage_schedule_enabled = Some(false);
             $o.tools.available_tools = Some(vec![]);
             $o.mcp.servers = Some(Default::default());
+            $o.mcp.disabled_servers = Some(vec!["github-mcp-server".into(), "github".into()]);
             if let Some(h) = host {
                 let st = h.core.lock();
                 if let Some(hints) = crate::state::system_hints(st.settings.terse_replies, st.thread(&h.id).is_some_and(Thread::is_worker))
@@ -329,7 +356,7 @@ fn field<'a>(input: &'a Value, name: &str) -> Option<&'a str> {
 
 fn action(name: &str, input: &Value) -> Option<(&'static str, Value)> {
     let v = input.as_object()?;
-    if ["requestSandboxBypass", "requestSandboxPermissive", "dangerouslyDisableSandbox", "run_in_background"]
+    if ["requestSandboxBypass", "requestSandboxPermissive", "dangerouslyDisableSandbox", "run_in_background", "detach"]
         .iter()
         .any(|k| v.get(*k).is_some_and(|v| v != false))
         || !input["sandboxPathGrant"].is_null()
@@ -348,13 +375,17 @@ fn action(name: &str, input: &Value) -> Option<(&'static str, Value)> {
         "create" => ("Write", json!({"file_path":field(input,"path")?,"content":input["file_text"].as_str()?})),
         "write" => ("Write", json!({"file_path":field(input,"fileName")?,"diff":input["diff"].as_str()?})),
         "leo-leo_run" => ("mcp__leo__leo_run", json!({"code":field(input,"code")?})),
-        "mcp" if input["serverName"] == "leo" && input["toolName"] == "leo_run" => {
+        "mcp" if input["serverName"] == "leo" && matches!(input["toolName"].as_str(), Some("leo_run" | "leo-leo_run")) => {
             ("mcp__leo__leo_run", json!({"code":field(&input["args"],"code")?}))
         }
         "ask_user" if field(input, "question").is_some() => ("AskUserQuestion", input.clone()),
         "exit_plan_mode" => ("ExitPlanMode", input.clone()),
         _ => return None,
     })
+}
+
+fn own_plan(home: &Path, session: &str, file: &Path) -> bool {
+    gate::resolve(file) == gate::resolve(home).join(".copilot/session-state").join(session).join("plan.md")
 }
 
 impl Host {
@@ -375,7 +406,8 @@ impl Host {
         mcp: &mut sdk::SessionMcpOptions,
     ) -> Result<(), String> {
         let endpoint = self.core.mcp.get().ok_or("Copilot needs the leo_run MCP endpoint, which failed to start")?;
-        let server = endpoint.copilot_config(&self.id);
+        let (token, server) = endpoint.copilot_config(&self.id);
+        self.bearer.set(token).map_err(|_| "Duplicate leo MCP setup")?;
         mcp.servers = Some([("leo".into(), server)].into_iter().collect());
         tools.available_tools = Some(
             [
@@ -398,7 +430,7 @@ impl Host {
     }
 
     async fn ask(&self, title: &str, detail: String) -> Option<String> {
-        if !self.active() || !self.core.lock().may_ask(&self.id) {
+        if self.session.get().is_none() || !self.active() || !self.core.lock().may_ask(&self.id) {
             return None;
         }
         let request = uuid::Uuid::new_v4().to_string();
@@ -422,7 +454,7 @@ impl Host {
     }
 
     async fn permit(&self, name: &str, raw: &Value, human: bool) -> bool {
-        if !self.active() {
+        if self.session.get().is_none() || !self.active() {
             return false;
         }
         let Some((tool, mut input)) = action(name, raw) else {
@@ -434,22 +466,40 @@ impl Host {
             });
             return false;
         };
-        let (t, cwd) = {
+        if matches!(tool, "Read" | "Write" | "Edit")
+            && let (Some(session), Some(file), Some(home)) = (self.session.get(), field(&input, "file_path"), std::env::var_os("HOME"))
+            && own_plan(Path::new(&home), session.as_ref(), Path::new(file))
+        {
+            return true;
+        }
+        let (mut t, cwd) = {
             let st = self.core.lock();
             let Some(t) = st.thread(&self.id) else { return false };
             (t.summary(), thread_dir(&st, t))
         };
-        if cwd.is_empty() || raw["resolvedWorkingDirectory"].as_str().is_some_and(|d| Path::new(d) != Path::new(&cwd)) {
+        if self.planning.load(Ordering::Acquire) {
+            if tool == "mcp__leo__leo_run" {
+                return false;
+            }
+            t.scout = true;
+        }
+        if cwd.is_empty()
+            || (!raw["resolvedWorkingDirectory"].is_null()
+                && field(raw, "resolvedWorkingDirectory").is_none_or(|d| gate::resolve(Path::new(d)) != gate::resolve(Path::new(&cwd))))
+        {
             return false;
         }
         if let Some(file) = field(&input, "file_path") {
             let file = Path::new(&cwd).join(file);
-            if raw["resolvedPath"].as_str().is_some_and(|p| Path::new(p) != file)
+            if (!raw["resolvedPath"].is_null()
+                && field(raw, "resolvedPath").is_none_or(|p| gate::resolve(Path::new(p)) != gate::resolve(&file)))
+                || (!raw["fileEdits"].is_null() && !raw["fileEdits"].is_array())
                 || raw["fileEdits"].as_array().is_some_and(|edits| {
                     edits.iter().any(|e| {
-                        ["before", "after"]
-                            .iter()
-                            .any(|k| !e[*k].is_null() && field(&e[*k], "path").is_none_or(|p| Path::new(&cwd).join(p) != file))
+                        (e["before"].is_null() && e["after"].is_null())
+                            || ["before", "after"]
+                                .iter()
+                                .any(|k| !e[*k].is_null() && field(&e[*k], "path").is_none_or(|p| Path::new(&cwd).join(p) != file))
                     })
                 })
             {
@@ -474,7 +524,7 @@ impl Host {
 
 #[async_trait::async_trait]
 impl PermissionHandler for Host {
-    async fn handle(&self, _: SessionId, _: sdk::RequestId, data: sdk::PermissionRequestData) -> PermissionResult {
+    async fn handle(&self, session: SessionId, _: sdk::RequestId, data: sdk::PermissionRequestData) -> PermissionResult {
         use sdk::PermissionRequestKind as K;
         let name = match data.kind {
             Some(K::Read) => "read",
@@ -484,7 +534,8 @@ impl PermissionHandler for Host {
             _ => return PermissionResult::reject(Some("leo does not allow this Copilot permission".into())),
         };
         let raw = Value::from(&data);
-        if raw.get("kind").is_none_or(|k| k == name)
+        if self.session.get() == Some(&session)
+            && raw.get("kind").is_none_or(|k| k == name)
             && self.permit(name, &raw, data.requires_human_approval() || !data.host_auto_approval_allowed()).await
         {
             PermissionResult::approve_once()
@@ -496,12 +547,17 @@ impl PermissionHandler for Host {
 
 #[async_trait::async_trait]
 impl SessionHooks for Host {
-    async fn on_pre_tool_use(&self, input: PreToolUseInput, _: HookContext) -> Option<PreToolUseOutput> {
+    async fn on_pre_tool_use(&self, input: PreToolUseInput, ctx: HookContext) -> Option<PreToolUseOutput> {
         let (cwd, worker) = {
             let st = self.core.lock();
             st.thread(&self.id).map(|t| (thread_dir(&st, t), t.is_worker())).unwrap_or_default()
         };
-        if input.working_directory != Path::new(&cwd) || !self.permit(&input.tool_name, &input.tool_args, false).await {
+        if self.session.get() != Some(&ctx.session_id)
+            || ctx.session_id != input.session_id.as_str()
+            || !matches!(input.tool_name.as_str(), "view" | "edit" | "create" | "bash" | "ask_user" | "exit_plan_mode" | "leo-leo_run")
+            || input.working_directory != Path::new(&cwd)
+            || !self.permit(&input.tool_name, &input.tool_args, false).await
+        {
             return Some(PreToolUseOutput {
                 permission_decision: Some("deny".into()),
                 permission_decision_reason: Some("Denied by leo's tool gate".into()),
@@ -509,7 +565,7 @@ impl SessionHooks for Host {
             });
         }
         let modified_args = if worker && input.tool_name == "bash" { crate::compact::worker_input(&cwd, &input.tool_args) } else { None };
-        Some(PreToolUseOutput { modified_args, ..Default::default() })
+        Some(PreToolUseOutput { modified_args, permission_decision: Some("allow".into()), ..Default::default() })
     }
 }
 
@@ -517,12 +573,15 @@ impl SessionHooks for Host {
 impl UserInputHandler for Host {
     async fn handle(
         &self,
-        _: SessionId,
+        session: SessionId,
         _: Option<sdk::RequestId>,
         question: String,
         choices: Option<Vec<String>>,
         allow_freeform: Option<bool>,
     ) -> Option<UserInputResponse> {
+        if self.session.get() != Some(&session) || question.trim().is_empty() {
+            return None;
+        }
         let options = choices.unwrap_or_default().into_iter().map(|s| (s, String::new())).collect();
         let q = Question { id: "copilot".into(), question, options, multi: false };
         let answer = self.ask(QUESTION, serde_json::to_string(&[&q]).ok()?).await?;
@@ -533,11 +592,17 @@ impl UserInputHandler for Host {
 
 #[async_trait::async_trait]
 impl ExitPlanModeHandler for Host {
-    async fn handle(&self, _: SessionId, _: Option<sdk::RequestId>, data: sdk::ExitPlanModeData) -> ExitPlanModeResult {
-        let plan = data.plan_content.unwrap_or(data.summary);
-        let approved = !plan.trim().is_empty()
+    async fn handle(&self, session: SessionId, _: Option<sdk::RequestId>, data: sdk::ExitPlanModeData) -> ExitPlanModeResult {
+        let plan = data.plan_content.filter(|p| !p.trim().is_empty()).unwrap_or(data.summary);
+        let approved = self.session.get() == Some(&session)
+            && self.planning.load(Ordering::Acquire)
+            && self.core.lock().thread(&self.id).is_some_and(|t| !t.scout)
+            && !plan.trim().is_empty()
             && data.actions.iter().any(|a| a == "interactive")
             && self.ask("Leave plan mode?", plan).await.is_some();
+        if approved {
+            self.planning.store(false, Ordering::Release);
+        }
         ExitPlanModeResult { approved, selected_action: approved.then(|| "interactive".into()), feedback: None }
     }
 }
@@ -592,18 +657,23 @@ fn event(t: &mut Thread, kind: &str, d: &Value) -> Result<(), String> {
         }
         "tool.execution_start" => {
             let name = required("toolName")?;
-            let (name, args) =
-                action(name, &d["arguments"]).ok_or_else(|| format!("Copilot unexpected tool.execution_start for {name}"))?;
-            let mut i = Item::new(Kind::Tool, crate::claude::tool_summary(name, &args));
-            i.id = required("toolCallId")?.into();
-            i.done = false;
-            t.items.push(i);
+            if let Some((name, args)) = action(name, &d["arguments"]) {
+                let mut i = Item::new(Kind::Tool, crate::claude::tool_summary(name, &args));
+                i.id = required("toolCallId")?.into();
+                i.done = false;
+                t.items.push(i);
+            }
         }
         "tool.execution_complete" => {
             if let Some(i) = t.item_mut(required("toolCallId")?).filter(|i| i.kind == Kind::Tool) {
                 let failed = if d["success"] == true { "" } else { "[tool failed]\n" };
-                i.detail = format!("{failed}{}", crate::state::truncate(d["result"]["content"].as_str().unwrap_or_default(), 8192));
+                i.detail = format!(
+                    "{failed}{}",
+                    crate::state::truncate(d["result"]["content"].as_str().or(d["error"]["message"].as_str()).unwrap_or_default(), 8192)
+                );
                 i.done = true;
+            } else if d["success"] == true {
+                return Err("Copilot ran a tool leo does not allow. Turn stopped.".into());
             }
         }
         "session.error" => {
@@ -662,7 +732,8 @@ impl Host {
             let vision = q.vision.iter().any(|id| id == model);
             let consent = self.core.lock().settings.copilot_overage.clone();
             let admission = q.admit(t.interactive_turn == Some(self.turn) && !t.is_worker() && !t.harness.self_started, consent.as_deref());
-            let low = q.left <= if t.harness.self_started || t.harness.pokes > 0 { 10.0 } else { 5.0 } && (t.is_worker() || t.interactive_turn != Some(self.turn));
+            let low = q.left <= if t.harness.self_started || t.harness.pokes > 0 { 10.0 } else { 5.0 }
+                && (t.is_worker() || t.interactive_turn != Some(self.turn));
             remember(&self.core, Ok(q));
             admission?;
             if low {
@@ -693,12 +764,13 @@ impl Host {
         });
         self.core.checkpoint(&self.id);
         let mut message = sdk::MessageOptions::new(text);
-        message.agent_mode = Some(if t.scout || text.starts_with("/plan ") { sdk::AgentMode::Plan } else { sdk::AgentMode::Interactive });
+        message.agent_mode = Some(if self.planning.load(Ordering::Acquire) { sdk::AgentMode::Plan } else { sdk::AgentMode::Interactive });
         if !images.is_empty() {
             message.attachments =
                 Some(images.iter().map(|p| sdk::Attachment::File { path: p.into(), display_name: None, line_range: None }).collect());
         }
         let mut events = session.subscribe();
+        self.session.set(session.id().clone()).map_err(|_| "Duplicate Copilot dispatch")?;
         timeout(WAIT, session.send(message)).await.map_err(|_| "Copilot session.send timed out")?.map_err(rpc("session.send"))?;
         let closed = client.connection_closed();
         let mut seen = std::collections::HashSet::new();
@@ -718,10 +790,11 @@ impl Host {
                 continue;
             }
             if e.event_type == "session.idle" {
-                if !replied {
+                let aborted = d["aborted"] == true;
+                if !replied && !aborted {
                     return Err("Copilot session.idle arrived without an assistant reply".into());
                 }
-                if self.core.lock().thread(&self.id).is_some_and(|t| t.served_models.is_empty()) {
+                if !aborted && self.core.lock().thread(&self.id).is_some_and(|t| t.served_models.is_empty()) {
                     return Err("Copilot omitted the actual model in assistant.usage. Independent review is unavailable.".into());
                 }
                 let refreshed = timeout(WAIT, account(client, &session, login))
@@ -757,7 +830,6 @@ impl Host {
 }
 
 pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]) -> Result<(), String> {
-    let host = Arc::new(Host { core: core.clone(), id: id.into(), turn });
     let (t, cwd) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(()) };
@@ -769,9 +841,18 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
     if cwd.is_empty() {
         return Err("Copilot project folder is missing".into());
     }
-    let result = run(&binary(core)?, Some(&host), async |client, login| host.turn(client, login, &t, &cwd, text, images).await);
-    if let Some(endpoint) = core.mcp.get() {
-        endpoint.revoke(id, &[]);
+    let host = Arc::new(Host {
+        core: core.clone(),
+        id: id.into(),
+        turn,
+        session: OnceLock::new(),
+        bearer: OnceLock::new(),
+        planning: AtomicBool::new(t.scout || text.starts_with("/plan ")),
+    });
+    let result =
+        binary(core).and_then(|path| run(&path, Some(&host), async |client, login| host.turn(client, login, &t, &cwd, text, images).await));
+    if let (Some(endpoint), Some(token)) = (core.mcp.get(), host.bearer.get()) {
+        endpoint.forget(token);
     }
     if core.lock().thread(id).is_some_and(|t| t.status == Status::Stopping) {
         core.end_turn(id, turn, TurnEnd::Stopped(None));
@@ -796,7 +877,7 @@ mod tests {
         core.update(|st| st.settings.copilot.enabled = true);
         let id = core.new_thread(&project, Provider::Copilot, "copilot:auto", None);
         let turn = core.prepare_send(&id, "hello", vec![]).unwrap().1;
-        Host { core, id, turn }
+        Host { core, id, turn, session: OnceLock::from(SessionId::new("test")), bearer: OnceLock::new(), planning: AtomicBool::new(false) }
     }
 
     fn quota() -> Account {
@@ -852,6 +933,8 @@ mod tests {
         q.observed -= 301;
         assert!(q.admit(true, Some(&q.login)).is_err());
         let mut st = State { copilot: Some(quota()), ..Default::default() };
+        st.settings.copilot.enabled = true;
+        assert!(available(&st));
         st.copilot.as_mut().unwrap().left = 5.0;
         assert!(!available(&st));
         st.copilot.as_mut().unwrap().reset = unix_now() - 1;
@@ -888,7 +971,7 @@ mod tests {
             t.served_models.push("gpt-5".into());
             assert!(!t.independent(Provider::Codex));
             t.served_models = vec!["unknown".into()];
-            assert!(!Provider::ALL.into_iter().any(|p|t.independent(p)));
+            assert!(!Provider::ALL.into_iter().any(|p| t.independent(p)));
         });
     }
 
@@ -911,6 +994,47 @@ mod tests {
             assert!(!h.permit("create", &json!({"path":"a","file_text":"x"}), false).await);
             h.core.edit(&h.id, |t| t.status = Status::Stopping);
             assert!(!h.permit("view", &json!({"path":"Cargo.toml"}), false).await);
+        });
+    }
+
+    #[test]
+    fn pre_tool_hook_is_the_one_gate_and_matches_the_cli_wire_names() {
+        let h = host();
+        let cwd = {
+            let st = h.core.lock();
+            thread_dir(&st, st.thread(&h.id).unwrap())
+        };
+        let hook = |name: &str, args: Value| {
+            let input: PreToolUseInput =
+                serde_json::from_value(json!({"sessionId":"test","timestamp":0.0,"cwd":cwd,"toolName":name,"toolArgs":args})).unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(h.on_pre_tool_use(input, HookContext { session_id: SessionId::new("test") })).unwrap().permission_decision.unwrap()
+        };
+        assert_eq!(hook("view", json!({"path":"Cargo.toml"})), "allow");
+        assert_eq!(hook("leo-leo_run", json!({"code":"return 1"})), "allow");
+        assert_eq!(hook("bash", json!({"command":"sleep 1","detach":true})), "deny");
+        assert_eq!(hook("task", json!({"prompt":"x"})), "deny");
+        assert!(action("mcp", &json!({"serverName":"leo","toolName":"leo-leo_run","args":{"code":"return 1"}})).is_some());
+    }
+
+    #[test]
+    fn only_the_sessions_own_plan_file_is_exempt() {
+        let dir = TestDir::new();
+        let home = dir.0.as_path();
+        let plan = home.join(".copilot/session-state/one/plan.md");
+        assert!(own_plan(home, "one", &plan));
+        assert!(!own_plan(home, "two", &plan));
+        assert!(!own_plan(home, "one", &home.join(".copilot/session-state/one/../../config.json")));
+        assert!(!own_plan(home, "one", &home.join(".copilot/config.json")));
+    }
+
+    #[test]
+    fn denied_tools_leave_the_turn_running_and_unexpected_success_stops_it() {
+        let h = host();
+        h.core.edit_turn(&h.id, h.turn, |t| {
+            event(t, "tool.execution_start", &json!({"toolCallId":"a","toolName":"task","arguments":{}})).unwrap();
+            event(t, "tool.execution_complete", &json!({"toolCallId":"a","success":false})).unwrap();
+            assert!(event(t, "tool.execution_complete", &json!({"toolCallId":"a","success":true})).is_err());
         });
     }
 
