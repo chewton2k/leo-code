@@ -1,18 +1,59 @@
 use std::collections::BTreeSet;
+use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::{Path, PathBuf};
 
 pub(crate) const PROGRAM: &str = "/usr/bin/sandbox-exec";
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct Confine {
     pub hidden: Vec<PathBuf>,
     pub readable: Vec<PathBuf>,
     pub state: Vec<PathBuf>,
+    pub scratch: Vec<PathBuf>,
     pub writable: Vec<PathBuf>,
     pub guarded: Vec<PathBuf>,
     pub runs: Vec<PathBuf>,
     pub unloadable: Vec<PathBuf>,
     pub commands: bool,
+    pub mark: Option<String>,
+}
+
+unsafe extern "C" {
+    fn sandbox_check(pid: libc::pid_t, operation: *const c_char, kind: c_int, ...) -> c_int;
+}
+
+const BY_NAME_QUIETLY: c_int = 2 | 0x4000_0000;
+
+fn marker(side: &str, mark: &str) -> String {
+    format!("leo.{side}.{mark}")
+}
+
+fn allowed(pid: libc::pid_t, name: &CStr) -> Option<bool> {
+    let answer = unsafe { sandbox_check(pid, c"mach-lookup".as_ptr(), BY_NAME_QUIETLY, name.as_ptr()) };
+    (answer >= 0).then_some(answer == 0)
+}
+
+fn pids() -> Vec<libc::pid_t> {
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let mut found = vec![0; count.max(0) as usize + 256];
+    let size = std::mem::size_of_val(found.as_slice()) as c_int;
+    let filled = unsafe { libc::proc_listallpids(found.as_mut_ptr().cast(), size) };
+    found.truncate(filled.max(0) as usize);
+    found
+}
+
+pub(crate) fn reap(mark: &str) {
+    let (Ok(inside), Ok(outside)) = (CString::new(marker("in", mark)), CString::new(marker("out", mark))) else { return };
+    for _ in 0..50 {
+        let left: Vec<_> = pids().into_iter().filter(|pid| *pid > 1 && allowed(*pid, &inside) == Some(true) && allowed(*pid, &outside) == Some(false)).collect();
+        if left.is_empty() {
+            return;
+        }
+        for pid in left {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 const COMMAND_RULES: [&str; 11] = [
@@ -41,8 +82,7 @@ fn unfollowed(path: &Path) -> PathBuf {
 }
 
 fn pattern(path: &Path) -> String {
-    real(path)
-        .display()
+    path.display()
         .to_string()
         .chars()
         .map(|c| match c {
@@ -53,13 +93,13 @@ fn pattern(path: &Path) -> String {
         .collect()
 }
 
-fn loaded_names() -> String {
+fn any_case_names<'a>(names: impl Iterator<Item = &'a str>) -> String {
     let any_case = |c: char| match c {
         '.' => "\\.".into(),
         c if c.is_ascii_alphabetic() => format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase()),
         c => c.to_string(),
     };
-    crate::git::LOADED.map(|name| name.chars().map(any_case).collect::<String>()).join("|")
+    names.map(|name| name.chars().map(any_case).collect::<String>()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join("|")
 }
 
 impl Confine {
@@ -99,13 +139,20 @@ impl Confine {
         rule("deny file-write*", " (subpath \"/\")".into());
         rule("allow file-write*", params(resolved(&self.writable), "subpath") + " (subpath \"/dev\")");
         rule("deny file-write*", params(guarded.clone(), "subpath"));
-        let names = loaded_names();
-        rule("deny file-write*", self.unloadable.iter().map(|folder| format!(" (regex #\"^{}(/.*)?/({names})($|/)\")", pattern(folder))).collect());
+        let names = any_case_names(crate::git::LOADED.into_iter());
+        let parents = any_case_names(crate::git::LOADED.iter().filter_map(|name| Some(name.split_once('/')?.0)));
+        let within = |ending: String| self.unloadable.iter().map(|folder| format!(" (regex #\"^{}(/.*)?/{ending}\")", pattern(&real(folder)))).collect::<String>();
+        rule("deny file-write*", within(format!("({names})($|/)")));
+        rule("deny file-write-create", within(format!("({parents})$")));
         rule("deny file-read* file-write*", params(resolved(&self.hidden), "subpath"));
         rule("allow file-read*", params(resolved(&self.readable), "subpath"));
-        let reached: BTreeSet<PathBuf> = resolved(&self.state).iter().flat_map(|path| path.ancestors().skip(1).map(Path::to_path_buf).collect::<Vec<_>>()).collect();
+        let kept = |paths: &[PathBuf]| paths.iter().map(|path| unfollowed(path)).collect::<Vec<_>>();
+        let (state, scratch) = (kept(&self.state), kept(&self.scratch));
+        let reached: BTreeSet<PathBuf> = state.iter().chain(&scratch).flat_map(|path| path.ancestors().skip(1).map(Path::to_path_buf).collect::<Vec<_>>()).collect();
         rule("allow file-read-metadata", params(reached.into_iter().collect(), "literal"));
-        rule("allow file-read* file-write*", self.state.iter().map(|path| format!(" (regex #\"^{}($|[-./])\")", pattern(path))).collect());
+        rule("allow file-read* file-write*", state.iter().map(|path| format!(" (regex #\"^{}($|[-./])\")", pattern(path))).collect());
+        rule("allow file-read* file-write*", params(scratch.clone(), "subpath"));
+        rule("deny file-write-unlink", params(scratch, "literal"));
         let above: Vec<PathBuf> = resolved(&self.hidden)
             .iter()
             .chain(&guarded)
@@ -116,6 +163,10 @@ impl Confine {
         rule("deny file-write-unlink", params(above, "literal"));
         if self.commands {
             rules.extend(COMMAND_RULES.map(String::from));
+        }
+        if let Some(mark) = &self.mark {
+            rules.push(format!("(deny mach-lookup (global-name \"{}\"))", marker("out", mark)));
+            rules.push(format!("(allow mach-lookup (global-name \"{}\"))", marker("in", mark)));
         }
         let mut out = vec!["-p".to_string(), rules.join("\n")];
         out.extend(defines);
@@ -255,5 +306,67 @@ mod tests {
         assert!(std::process::Command::new("/usr/bin/nc").args(["-z", "127.0.0.1", &port.to_string()]).status().unwrap().success());
         other.kill().unwrap();
         other.wait().unwrap();
+    }
+
+    #[test]
+    fn a_command_cannot_swap_its_scratch_folder_or_the_github_folder_for_a_later_one() {
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let root = dir.0.canonicalize().unwrap();
+        let (own, hidden, scratch) = (root.join("own"), root.join("hidden"), root.join("hidden/scratch"));
+        for folder in [&own.join(".github/workflows"), &own.join("web"), &scratch] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(hidden.join("key"), "k").unwrap();
+        let confine = Confine { hidden: vec![hidden.clone()], scratch: vec![scratch.clone()], writable: vec![own.clone()], unloadable: vec![own.clone()], commands: true, ..Default::default() };
+        let (scratch_at, hidden_at, own_at, key) = (scratch.display(), hidden.display(), own.display(), hidden.join("key").display().to_string());
+        assert!(run(&confine, &format!("echo x > '{scratch_at}/made' && /bin/cat '{scratch_at}/made'")));
+        for escape in [
+            format!("/bin/rm -rf '{scratch_at}' && /bin/ln -s '{hidden_at}' '{scratch_at}'"),
+            format!("/bin/mv '{scratch_at}' '{own_at}/moved'"),
+            format!("echo x > '{scratch_at}-beside'"),
+        ] {
+            assert!(!run(&confine, &escape), "{escape}");
+        }
+        assert!(scratch.is_dir() && !std::fs::symlink_metadata(&scratch).unwrap().is_symlink());
+        std::fs::remove_dir_all(&scratch).unwrap();
+        std::os::unix::fs::symlink(&hidden, &scratch).unwrap();
+        assert!(!run(&confine, &format!("/bin/cat '{key}'")) && !run(&confine, &format!("/bin/cat '{scratch_at}/key'")));
+        assert!(run(&confine, &format!("echo x > '{own_at}/.github/workflows/ci.yml'")));
+        for planted in [
+            format!("/bin/mkdir -p '{own_at}/web/g/skills' && /bin/mv '{own_at}/web/g' '{own_at}/web/.github'"),
+            format!("/bin/mkdir '{own_at}/web/.GitHub'"),
+            format!("/bin/mkdir -p '{own_at}/web/s' && /bin/mv '{own_at}/web/s' '{own_at}/.github/skills'"),
+        ] {
+            assert!(!run(&confine, &planted), "{planted}");
+        }
+    }
+
+    #[test]
+    fn reaping_a_mark_ends_what_left_its_process_group_and_nothing_else() {
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let root = dir.0.canonicalize().unwrap();
+        let confine = Confine { writable: vec![root.clone()], commands: true, mark: Some(uuid::Uuid::new_v4().simple().to_string()), ..Default::default() };
+        let other = Confine { mark: Some(uuid::Uuid::new_v4().simple().to_string()), ..confine.clone() };
+        let pid_file = |name: &str| root.join(name);
+        let detach = |file: PathBuf| format!("/usr/bin/perl -MPOSIX -e 'if (!fork) {{ POSIX::setsid(); if (!fork) {{ open F, \">\", $ARGV[0]; print F $$; close F; close STDOUT; close STDERR; sleep 60 }} }}' '{}'", file.display());
+        assert!(run(&confine, &detach(pid_file("mine"))) && run(&other, &detach(pid_file("theirs"))));
+        let pid = |name: &str| {
+            for _ in 0..200 {
+                if let Some(pid) = std::fs::read_to_string(pid_file(name)).ok().and_then(|text| text.parse::<i32>().ok()) {
+                    return pid;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("{name} never started");
+        };
+        let (mine, theirs) = (pid("mine"), pid("theirs"));
+        let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+        assert!(alive(mine) && alive(theirs));
+        reap(confine.mark.as_deref().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!alive(mine) && alive(theirs), "{mine} {theirs}");
+        reap(other.mark.as_deref().unwrap());
     }
 }
