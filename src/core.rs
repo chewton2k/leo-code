@@ -20,7 +20,7 @@ mod run;
 mod settle;
 pub(crate) mod schedule;
 mod turn;
-pub(crate) use review::{Finding, ReviewData, ReviewFile, Severity, reviewer_for};
+pub(crate) use review::{Finding, ReviewData, ReviewFile, Severity, off_limits, reviewer_for};
 #[cfg(test)]
 use provider::codex_for_tier;
 
@@ -3567,7 +3567,7 @@ fn take_dupe_note(seen: &mut (u64, usize, HashSet<String>), turn: u64, symbol: &
     true
 }
 
-fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provider, model: &str, parent: Option<&str>) -> &'a mut Thread {
+pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provider, model: &str, parent: Option<&str>) -> &'a mut Thread {
     let depth = parent.and_then(|p| st.thread(p)).map(|p| p.depth + 1).unwrap_or(0);
     let id = uuid::Uuid::new_v4().to_string();
     let name = pick_name(st, project);
@@ -3672,7 +3672,7 @@ pub(crate) fn auto_order(st: &State, wanted: [Provider; 2], allows: impl Fn(Prov
 }
 
 pub(crate) fn auto_reviewer(st: &State, own: Provider, allows: impl Fn(Provider) -> bool) -> Option<Provider> {
-    auto_order(st, [reviewer_for(own), own], |p| p != Provider::Copilot && st.settings.prefs(p).enabled && allows(p)).first().copied()
+    auto_order(st, [reviewer_for(own), own], |p| (p != Provider::Copilot || crate::copilot::available(st)) && st.settings.prefs(p).enabled && allows(p)).first().copied()
 }
 
 /// The first provider Auto may use that has room, else the first it may use at all.

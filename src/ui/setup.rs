@@ -132,7 +132,7 @@ impl App {
         let (dir, checks, providers) = {
             let st = self.core.lock();
             let Some(p) = st.project(project) else { return vec![] };
-            let providers = [Provider::Claude, Provider::Codex, Provider::Agy].into_iter().filter(|p| st.settings.prefs(*p).enabled).count();
+            let providers = Provider::ALL.into_iter().filter(|p| st.settings.prefs(*p).enabled).count();
             (p.path.clone(), p.checks.clone(), providers)
         };
         let read = self.setup.read.get(project);

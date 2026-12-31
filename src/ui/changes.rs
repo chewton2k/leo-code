@@ -2903,11 +2903,7 @@ impl App {
             _ => None,
         });
         let by = running.unwrap_or_else(|| self.picked_reviewer(reviewer));
-        let unready = if by == Provider::Copilot {
-            Some("No enabled reviewer with a verified different model family.".into())
-        } else {
-            self.unready(by, reviewer.walled)
-        };
+        let unready = self.unready(by, reviewer.walled);
         let empty = view.files.is_empty() && view.staged.is_empty();
         let label = if running.is_some() { "Reviewing…" } else { "Second opinion" };
         let enabled = running.is_none() && !empty && unready.is_none() && self.git_project.is_some();
@@ -2942,7 +2938,7 @@ impl App {
             (None, None) => return,
         };
         let files = view.staged.iter().chain(&view.files).cloned().collect();
-        self.core.second_review(&thread, by, view.root.clone(), files);
+        self.core.second_review(&thread, by, view.root.clone(), files, true);
     }
 
     fn changes_footer(&mut self, ui: &mut Ui, view: &crate::git::ChangeView) {

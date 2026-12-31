@@ -20,6 +20,7 @@ fn reviewer(st: &State, by: ReviewBy, author: &Thread) -> Option<Provider> {
         ReviewBy::Claude => Some(Provider::Claude),
         ReviewBy::Codex => Some(Provider::Codex),
         ReviewBy::Agy => Some(Provider::Agy),
+        ReviewBy::Copilot => Some(Provider::Copilot),
     }.filter(|&p| author.independent(p))
 }
 
@@ -142,7 +143,7 @@ impl Core {
             if let (Some(by), Some(files)) = (then, files)
                 && core.still(&thread, turn)
             {
-                core.second_review(&thread, by, String::new(), files);
+                core.second_review(&thread, by, String::new(), files, false);
             }
         });
     }
@@ -217,7 +218,7 @@ impl Core {
                 && let Some(files) = base.and_then(|base| crate::git::changed_since(&dir, &base).ok()).filter(|f| !f.is_empty())
                 && core.still(&thread, turn)
             {
-                core.second_review(&thread, by, String::new(), files);
+                core.second_review(&thread, by, String::new(), files, false);
             }
         });
     }
@@ -254,6 +255,13 @@ mod tests {
         assert_eq!(ask(&copilot), Some(Provider::Claude));
         core.edit(&copilot, |t| t.served_models.push("claude-sonnet".into()));
         assert_eq!(ask(&copilot), None);
+        let fixed = |id: &str| {
+            let st = core.lock();
+            reviewer(&st, ReviewBy::Copilot, st.thread(id).unwrap())
+        };
+        assert_eq!((fixed(&claude), fixed(&copilot)), (Some(Provider::Copilot), Some(Provider::Copilot)));
+        core.edit(&claude, |t| t.walled = true);
+        assert_eq!(fixed(&claude), None);
     }
 
     #[test]

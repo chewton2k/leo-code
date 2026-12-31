@@ -602,7 +602,7 @@ pub(crate) fn available(settings: &Settings, signed: [bool; Provider::ALL.len()]
     Provider::ALL
         .into_iter()
         .zip(signed)
-        .filter_map(|(p, ok)| (ok && p != Provider::Copilot && !(walled && p != Provider::Claude) && settings.prefs(p).enabled).then_some(p))
+        .filter_map(|(p, ok)| (ok && !(walled && p != Provider::Claude) && settings.prefs(p).enabled).then_some(p))
         .collect()
 }
 
@@ -630,7 +630,7 @@ pub(super) fn review_tries(st: &State, t: Option<&Thread>, action: Action, chose
         None => st.settings.pr_provider,
         Some(Choice::Provider(by)) => *by,
         Some(Choice::Model(by, _, effort)) => {
-            if !allowed.contains(by) || !by.efforts().contains(&effort.as_str()) {
+            if !allowed.contains(by) || (!by.efforts().is_empty() && !by.efforts().contains(&effort.as_str())) {
                 return Err("That model or reasoning level is unavailable here. Choose another.".into());
             }
             Some(*by)
@@ -856,7 +856,7 @@ impl Core {
                 let (diff, cut) = github::model_diff(github::pull_diff(&target.cwd, &pull.pr, None)?);
                 let prompt = prompt(action, &pull, &diff, cut, &history, &question);
                 let (by, result) = past_limits(tries, |by, settings| {
-                    let result = core.read_only_reply(by, settings, &walls, &target.cwd, prompt.clone(), &|| true);
+                    let result = core.read_only_reply(by, settings, &walls, &target.cwd, prompt.clone(), &|| true, true);
                     if let Some(id) = &target.thread {
                         core.plan_ran(by, id);
                     }
@@ -1254,6 +1254,12 @@ mod tests {
         assert_eq!(walled, vec![Claude]);
         assert_eq!(available(&st.settings, [true; Provider::ALL.len()], false), vec![Claude, Codex, Agy]);
         assert!(providers(&st, Action::Describe, Codex, None, &[]).is_err());
+        let mut with_copilot = st.settings.clone();
+        with_copilot.copilot.enabled = true;
+        assert_eq!(available(&with_copilot, [true; Provider::ALL.len()], false), vec![Claude, Codex, Agy, Copilot]);
+        assert_eq!(available(&with_copilot, [true; Provider::ALL.len()], true), vec![Claude]);
+        let picked = Some(Choice::Model(Copilot, "copilot:auto".into(), "high".into()));
+        assert_eq!(review_tries(&st, None, Action::Review, picked, &[Copilot]).map(|tries| tries[0].0), Ok(Copilot));
 
         st.codex_limits = Some(Limits { used_percent: 100.0, window_mins: Some(300), resets_at: Some(unix_now() + 3600) });
         assert_eq!(first(&st, Action::Review, Claude, &[Claude, Codex, Agy]), Ok(Claude));

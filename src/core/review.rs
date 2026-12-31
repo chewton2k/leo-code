@@ -109,7 +109,7 @@ pub(crate) fn reviewer_for(provider: Provider) -> Provider {
 impl Thread {
     pub(crate) fn independent(&self, reviewer: Provider) -> bool {
         if reviewer == Provider::Copilot {
-            return false;
+            return self.allows(reviewer);
         }
         if self.provider != Provider::Copilot {
             return true;
@@ -132,7 +132,7 @@ impl Thread {
 }
 
 impl Core {
-    pub fn second_review(self: &Arc<Self>, thread: &str, by: Provider, root: String, files: Vec<FileChange>) {
+    pub fn second_review(self: &Arc<Self>, thread: &str, by: Provider, root: String, files: Vec<FileChange>, attended: bool) {
         self.ensure_loaded(thread);
         if !self.lock().thread(thread).is_some_and(|t| t.independent(by)) {
             self.notice(thread, "Review skipped. Choose a reviewer from a verified different model family.");
@@ -158,13 +158,21 @@ impl Core {
         let Some((cwd, walls, settings)) = started else { return };
         let (core, thread) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
-            let outcome = core.read_only_reply(by, &settings, &walls, &cwd, prompt(&files), &|| true)
+            let outcome = core.read_only_reply(by, &settings, &walls, &cwd, prompt(&files), &|| true, attended)
                 .and_then(|reply| review_data(&reply, &files).ok_or_else(|| "it did not answer with a list of comments".into()));
             core.finish_review(&thread, &id, by, outcome);
         });
     }
 
-    pub(super) fn read_only_reply(self: &Arc<Self>, by: Provider, settings: &Settings, walls: &[PathBuf], cwd: &str, prompt: String, wanted: &dyn Fn() -> bool) -> Result<String, String> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn read_only_reply(self: &Arc<Self>, by: Provider, settings: &Settings, walls: &[PathBuf], cwd: &str, prompt: String, wanted: &dyn Fn() -> bool, attended: bool) -> Result<String, String> {
+        if by == Provider::Copilot {
+            if !walls.is_empty() {
+                return Err("it cannot be kept out of a captain job's walled folders".into());
+            }
+            let once = crate::copilot::Once { folder: Some(cwd), model: &settings.copilot.model, small: false, attended, limit: REVIEW_LIMIT };
+            return crate::copilot::read_only(self, once, &prompt, wanted);
+        }
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let hidden = off_limits(home.as_deref(), Path::new(cwd), Some(&self.store.dir().join("mcp")));
         let (program, args) = command(by, settings, Path::new(cwd), walls, &hidden, prompt)?;
@@ -255,7 +263,7 @@ pub(super) fn spent_until(st: &State) -> Option<i64> {
     st.codex_limits.as_ref().filter(|l| l.used_percent >= 100.0).and_then(|l| l.resets_at)
 }
 
-fn off_limits(home: Option<&Path>, cwd: &Path, tokens: Option<&Path>) -> Vec<PathBuf> {
+pub(crate) fn off_limits(home: Option<&Path>, cwd: &Path, tokens: Option<&Path>) -> Vec<PathBuf> {
     let secrets = home.into_iter().flat_map(|home| SECRETS.iter().chain(&HOME_SECRETS).map(|name| home.join(name)));
     let mut hidden: Vec<PathBuf> = tokens.map(Path::to_path_buf).into_iter().chain(secrets).chain([cwd.join(".env")]).collect();
     hidden.extend(hidden.clone().iter().filter_map(|path| path.canonicalize().ok()));
@@ -304,7 +312,7 @@ fn command(by: Provider, settings: &Settings, cwd: &Path, walls: &[PathBuf], hid
             }
             "codex"
         }
-        Provider::Copilot => return Err("Copilot cannot run an isolated reviewer".into()),
+        Provider::Copilot => return Err("Copilot has no reviewer command line".into()),
         Provider::Agy => {
             if !walls.is_empty() {
                 return Err("it cannot be kept out of a captain job's walled folders".into());
@@ -363,7 +371,7 @@ fn reply(by: Provider, stdout: &str, stderr: &str) -> Result<String, String> {
             let text = v["result"].as_str().unwrap_or_default().to_string();
             if v["is_error"] == true { Err(text) } else { Ok(text) }
         }),
-        Provider::Copilot => return Err("Copilot cannot run an isolated reviewer".into()),
+        Provider::Copilot => return Err("Copilot has no reviewer command line".into()),
         Provider::Agy => parse(stdout.trim()).map(|v| {
             let text = v["response"].as_str().unwrap_or_default().to_string();
             if v["status"] == "SUCCESS" { Ok(text) } else { Err(v["error"].as_str().map_or(text, str::to_string)) }
@@ -574,6 +582,7 @@ pub(super) fn failure(by: Provider, why: &str, codex_reset: Option<i64>, now: i6
     }
     let until = match by {
         Provider::Claude => claude::reset_at(why, now).map(reset_label),
+        Provider::Copilot => None,
         _ => why
             .split_once("try again at ")
             .map(|(_, at)| at.trim_end_matches('.').to_string())

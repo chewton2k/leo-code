@@ -4127,9 +4127,7 @@ fn parse_pr_provider(body: &Value) -> Result<Option<Option<Provider>>, (u16, Str
         None => Ok(None),
         Some(Value::Null) => Ok(Some(None)),
         Some(Value::String(s)) if s.is_empty() || s == "auto" => Ok(Some(None)),
-        Some(Value::String(s)) if s == "claude" => Ok(Some(Some(Provider::Claude))),
-        Some(Value::String(s)) if s == "codex" => Ok(Some(Some(Provider::Codex))),
-        Some(_) => Err((400, "Unknown provider.".into())),
+        Some(v) => serde_json::from_value(v.clone()).map(|p| Some(Some(p))).map_err(|_| (400, "Unknown provider.".into())),
     }
 }
 

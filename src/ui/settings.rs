@@ -1186,7 +1186,7 @@ impl App {
                             },
                         );
                         if provider == Provider::Copilot {
-                            ui.label(RichText::new("Chat import and commit or PR drafting are unavailable for Copilot.").color(p().muted));
+                            ui.label(RichText::new("Chat import is unavailable for Copilot.").color(p().muted));
                             let (account, error) = {
                                 let st = self.core.lock();
                                 (st.copilot.as_ref().map(|q| q.login.clone()), st.copilot_error.clone())

@@ -333,10 +333,11 @@ pub enum ReviewBy {
     Claude,
     Codex,
     Agy,
+    Copilot,
 }
 
 impl ReviewBy {
-    pub const ALL: [ReviewBy; 5] = [ReviewBy::Off, ReviewBy::Auto, ReviewBy::Claude, ReviewBy::Codex, ReviewBy::Agy];
+    pub const ALL: [ReviewBy; 6] = [ReviewBy::Off, ReviewBy::Auto, ReviewBy::Claude, ReviewBy::Codex, ReviewBy::Agy, ReviewBy::Copilot];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -345,6 +346,7 @@ impl ReviewBy {
             ReviewBy::Claude => "Claude",
             ReviewBy::Codex => "Codex",
             ReviewBy::Agy => "Antigravity",
+            ReviewBy::Copilot => "Copilot",
         }
     }
 }

@@ -4121,7 +4121,7 @@ function showUsage(data) {
         }
       }
       const copy = providers.length
-        ? "Plan limits appear here after Claude, Codex, or Antigravity runs on your Mac."
+        ? "Plan limits appear here after Claude, Codex, Antigravity or Copilot runs on your Mac."
         : "Enable a provider in Settings on your Mac to see its plan limits.";
       return [usageMetaEl, stateCard("No limit data yet", copy, stateIcon("gauge"), pills)];
     }
@@ -4617,7 +4617,7 @@ function settingsScreens() {
       title: "Providers",
       summary: provSummary,
       editable: false,
-      searchTerms: "Providers Claude Codex Antigravity sign in priority",
+      searchTerms: "Providers Claude Codex Antigravity Copilot sign in priority",
       custom: true,
     },
   ];
@@ -5384,7 +5384,7 @@ function renderPrivacyScreen() {
     ["Phone access", "Off until you turn it on. When enabled, a bundled Tailscale helper relays connections over your tailnet to loopback. No pairing token is stored in plain text on disk."],
     ["Notifications", "Optional push alerts carry the kind, thread title and at most 120 characters of detail, encrypted for this phone. Walled threads send the title only."],
     ["Saved on this phone", "Look, chat and thread-row preferences live in this browser only and never alter settings on your Mac."],
-    ["Providers", "Claude Code, Codex and Antigravity send task context to their providers using the accounts signed in on your Mac."],
+    ["Providers", "Claude Code, Codex, Antigravity and GitHub Copilot send task context to their providers using the accounts signed in on your Mac."],
   ]) {
     const p = el("p");
     p.append(el("b", "", lead + ": "), document.createTextNode(body));
@@ -5995,7 +5995,7 @@ function showNew(data) {
   updateComposerControls(false);
   draw([macId, project.id, project.name, cat.providers.length], () => {
     if (!cat.providers.length) {
-      return [stateCard("No providers available", `Turn on Claude Code, Codex, or Antigravity in Settings on ${mac?.name || "your Mac"}.`)];
+      return [stateCard("No providers available", `Turn on Claude Code, Codex, Antigravity or GitHub Copilot in Settings on ${mac?.name || "your Mac"}.`)];
     }
     return [landing(mac ? `${project.name} · ${mac.name}` : project.name)];
   });

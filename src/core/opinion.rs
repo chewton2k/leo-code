@@ -201,7 +201,7 @@ impl Core {
         let (core, thread) = (self.clone(), thread.to_string());
         std::thread::spawn(move || {
             let outcome = core
-                .read_only_reply(by, &settings, &walls, &cwd, text, &|| core.reviewing(&id))
+                .read_only_reply(by, &settings, &walls, &cwd, text, &|| core.reviewing(&id), true)
                 .and_then(|reply| concerns(&reply).ok_or_else(|| "it did not answer with a list of concerns".into()));
             core.finish_opinion(&thread, &id, by, outcome);
         });
