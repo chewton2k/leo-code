@@ -1371,17 +1371,7 @@ impl App {
                 let plain_enter_sends = (busy || enter_sends)
                     && !composing
                     && ui.memory(|m| m.has_focus(edit_id))
-                    && ui.input_mut(|input| {
-                        let mut enter = false;
-                        input.events.retain(|event| {
-                            let plain_enter = matches!(event, egui::Event::Key {
-                                key: Key::Enter, pressed: true, modifiers, ..
-                            } if *modifiers == egui::Modifiers::NONE);
-                            enter |= plain_enter;
-                            !plain_enter
-                        });
-                        enter
-                    });
+                    && ui.input_mut(|input| consume_bare(input, Key::Enter));
                 if let Some(t) = t.filter(|_| ui.memory(|m| m.has_focus(edit_id))) {
                     self.prompt_history(ui, t, edit_id);
                 }

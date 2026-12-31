@@ -42,6 +42,7 @@ pub(super) struct Browser {
     stale: bool,
     detail: Option<Detail>,
     issue: Option<IssueView>,
+    kept: std::collections::HashMap<String, Vec<PullInfo>>,
 }
 
 type MergeJob = (u64, String, Job<Result<(), String>>);
@@ -738,9 +739,12 @@ impl Browser {
     fn sync(&mut self, project: String, thread: Option<String>) {
         let owner = Some((project, thread));
         if owner != self.owner {
-            let same_project = self.owner.as_ref().map(|o| &o.0) == owner.as_ref().map(|o| &o.0);
-            let list = self.list.take().filter(|_| same_project);
-            *self = Self { owner, list, limit: 100, stale: true, ..Default::default() };
+            let mut kept = std::mem::take(&mut self.kept);
+            if let (Some((left, _)), Some(Ok(list))) = (&self.owner, self.list.take()) {
+                kept.insert(left.clone(), list);
+            }
+            let list = owner.as_ref().and_then(|(project, _)| kept.remove(project)).map(Ok);
+            *self = Self { owner, list, kept, limit: 100, stale: true, ..Default::default() };
         }
     }
 

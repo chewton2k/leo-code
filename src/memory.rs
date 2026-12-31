@@ -497,6 +497,76 @@ fn scope_visible(entry: &Entry, ns: Option<&str>, scope: &str) -> bool {
     entry.namespace != "swarm" || (!scope.is_empty() && entry.scope == scope)
 }
 
+fn rank(entries: &[Entry], query: &str, now: i64, limit: usize, keep: impl Fn(&Entry) -> bool, enough: impl Fn(f32) -> bool) -> Vec<(usize, f32)> {
+    let query_lower = query.to_lowercase();
+    let query_tokens = tokenize(query);
+    let wanted: HashSet<&str> = query_tokens.iter().map(String::as_str).collect();
+    let query_trigrams = trigrams(query);
+    let docs: Vec<(usize, Vec<String>)> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| keep(e))
+        .map(|(i, e)| {
+            let mut toks = tokenize(&e.key);
+            for t in &e.tags {
+                toks.extend(tokenize(t));
+            }
+            toks.extend(tokenize(&e.value));
+            (i, toks)
+        })
+        .collect();
+    if docs.is_empty() {
+        return vec![];
+    }
+    let n_docs = docs.len() as f32;
+    let mut df: HashMap<&str, usize> = HashMap::new();
+    for (_, toks) in &docs {
+        let unique: HashSet<&str> = toks.iter().map(String::as_str).collect();
+        for tok in unique {
+            *df.entry(tok).or_insert(0) += 1;
+        }
+    }
+    let avg_len = (docs.iter().map(|(_, t)| t.len()).sum::<usize>() as f32 / n_docs).max(1.0);
+    let mut scored: Vec<(usize, f32)> = Vec::new();
+    for (idx, toks) in &docs {
+        let e = &entries[*idx];
+        let mut tf: HashMap<&str, usize> = HashMap::new();
+        for t in toks {
+            *tf.entry(t.as_str()).or_insert(0) += 1;
+        }
+        let doc_len = toks.len() as f32;
+        let mut bm25 = 0.0_f32;
+        for qt in &wanted {
+            let f = *tf.get(qt).unwrap_or(&0) as f32;
+            if f > 0.0 {
+                let d = *df.get(qt).unwrap_or(&0) as f32;
+                let idf = ((n_docs - d + 0.5) / (d + 0.5) + 1.0).ln();
+                let denom = f + 1.2 * (1.0 - 0.75 + 0.75 * (doc_len / avg_len));
+                bm25 += idf * (f * 2.2) / denom;
+            }
+        }
+        let tri = trigram_jaccard(&query_trigrams, &trigrams(&format!("{} {} {}", e.key, e.tags.join(" "), e.value)));
+        let key_boost = if e.key.to_lowercase() == query_lower {
+            3.0
+        } else if e.key.to_lowercase().contains(&query_lower) {
+            1.2
+        } else {
+            0.0
+        };
+        let raw = bm25 + tri * 2.0 + key_boost;
+        if !enough(raw) {
+            continue;
+        }
+        let age_days = (now.saturating_sub(e.updated_at) as f32 / 86_400.0).max(0.0);
+        let recency = 1.0 / (1.0 + age_days / 30.0);
+        let pin_boost = if e.pin { 1.15 } else { 1.0 };
+        scored.push((*idx, raw * (0.75 + 0.25 * recency) * pin_boost));
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    scored.truncate(limit);
+    scored
+}
+
 fn prune_entries(mem: &mut ProjectMemory, now: i64) {
     mem.entries.retain(|e| e.namespace != "swarm" || now.saturating_sub(e.updated_at) < SWARM_TTL_SECS);
     if mem.entries.len() <= MAX_ENTRIES {
@@ -906,77 +976,10 @@ impl Memory {
                     .collect()
             });
         }
-        let q_lower = q.to_lowercase();
-        let q_tokens = tokenize(q);
-        let q_set: HashSet<&str> = q_tokens.iter().map(String::as_str).collect();
-        let q_tri = trigrams(q);
         let now = now_secs();
         Ok(self.with_project_and_dirty(store, project, |mem, dirty_hits| {
             prune_entries(mem, now);
-            let docs: Vec<(usize, Vec<String>)> = mem
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| scope_visible(e, filter, scope))
-                .map(|(i, e)| {
-                    let mut toks = tokenize(&e.key);
-                    for t in &e.tags {
-                        toks.extend(tokenize(t));
-                    }
-                    toks.extend(tokenize(&e.value));
-                    (i, toks)
-                })
-                .collect();
-            if docs.is_empty() {
-                return vec![];
-            }
-            let n_docs = docs.len() as f32;
-            let mut df: HashMap<&str, usize> = HashMap::new();
-            for (_, toks) in &docs {
-                let unique: HashSet<&str> = toks.iter().map(String::as_str).collect();
-                for tok in unique {
-                    *df.entry(tok).or_insert(0) += 1;
-                }
-            }
-            let avg_len = (docs.iter().map(|(_, t)| t.len()).sum::<usize>() as f32 / n_docs).max(1.0);
-            let mut scored: Vec<(usize, f32)> = Vec::new();
-            for (idx, toks) in &docs {
-                let e = &mem.entries[*idx];
-                let mut tf: HashMap<&str, usize> = HashMap::new();
-                for t in toks {
-                    *tf.entry(t.as_str()).or_insert(0) += 1;
-                }
-                let doc_len = toks.len() as f32;
-                let mut bm25 = 0.0_f32;
-                for qt in &q_set {
-                    let f = *tf.get(qt).unwrap_or(&0) as f32;
-                    if f > 0.0 {
-                        let d = *df.get(qt).unwrap_or(&0) as f32;
-                        let idf = ((n_docs - d + 0.5) / (d + 0.5) + 1.0).ln();
-                        let denom = f + 1.2 * (1.0 - 0.75 + 0.75 * (doc_len / avg_len));
-                        bm25 += idf * (f * 2.2) / denom;
-                    }
-                }
-                let tri = trigram_jaccard(&q_tri, &trigrams(&format!("{} {} {}", e.key, e.tags.join(" "), e.value)));
-                let key_boost = if e.key.to_lowercase() == q_lower {
-                    3.0
-                } else if e.key.to_lowercase().contains(&q_lower) {
-                    1.2
-                } else {
-                    0.0
-                };
-                let raw = bm25 + tri * 2.0 + key_boost;
-                if raw <= 0.15 {
-                    continue;
-                }
-                let age_days = (now.saturating_sub(e.updated_at) as f32 / 86_400.0).max(0.0);
-                let recency = 1.0 / (1.0 + age_days / 30.0);
-                let pin_boost = if e.pin { 1.15 } else { 1.0 };
-                let score = raw * (0.75 + 0.25 * recency) * pin_boost;
-                scored.push((*idx, score));
-            }
-            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-            scored.truncate(limit);
+            let scored = rank(&mem.entries, q, now, limit, |e| scope_visible(e, filter, scope), |raw| raw > 0.15);
             let max_score = scored.first().map_or(1.0, |(_, s)| s.max(0.001));
             let hits: Vec<Hit> = scored
                 .into_iter()
@@ -1007,75 +1010,10 @@ impl Memory {
         if q.is_empty() {
             return vec![];
         }
-        let q_lower = q.to_lowercase();
-        let q_tokens = tokenize(q);
-        let q_set: HashSet<&str> = q_tokens.iter().map(String::as_str).collect();
-        let q_tri = trigrams(q);
         let now = now_secs();
         self.with_project(store, project, |mem| {
             prune_entries(mem, now);
-            let docs: Vec<(usize, Vec<String>)> = mem
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| namespaces.contains(&e.namespace.as_str()) && scope_visible(e, None, scope))
-                .map(|(i, e)| {
-                    let mut toks = tokenize(&e.key);
-                    for t in &e.tags {
-                        toks.extend(tokenize(t));
-                    }
-                    toks.extend(tokenize(&e.value));
-                    (i, toks)
-                })
-                .collect();
-            if docs.is_empty() {
-                return vec![];
-            }
-            let n_docs = docs.len() as f32;
-            let mut df: HashMap<&str, usize> = HashMap::new();
-            for (_, toks) in &docs {
-                let unique: HashSet<&str> = toks.iter().map(String::as_str).collect();
-                for tok in unique {
-                    *df.entry(tok).or_insert(0) += 1;
-                }
-            }
-            let avg_len = (docs.iter().map(|(_, t)| t.len()).sum::<usize>() as f32 / n_docs).max(1.0);
-            let mut scored = Vec::new();
-            for (idx, toks) in &docs {
-                let e = &mem.entries[*idx];
-                let mut tf: HashMap<&str, usize> = HashMap::new();
-                for t in toks {
-                    *tf.entry(t.as_str()).or_insert(0) += 1;
-                }
-                let doc_len = toks.len() as f32;
-                let mut bm25 = 0.0_f32;
-                for qt in &q_set {
-                    let f = *tf.get(qt).unwrap_or(&0) as f32;
-                    if f > 0.0 {
-                        let d = *df.get(qt).unwrap_or(&0) as f32;
-                        let idf = ((n_docs - d + 0.5) / (d + 0.5) + 1.0).ln();
-                        let denom = f + 1.2 * (1.0 - 0.75 + 0.75 * (doc_len / avg_len));
-                        bm25 += idf * (f * 2.2) / denom;
-                    }
-                }
-                let tri = trigram_jaccard(&q_tri, &trigrams(&format!("{} {} {}", e.key, e.tags.join(" "), e.value)));
-                let key_boost = if e.key.to_lowercase() == q_lower {
-                    3.0
-                } else if e.key.to_lowercase().contains(&q_lower) {
-                    1.2
-                } else {
-                    0.0
-                };
-                let raw = bm25 + tri * 2.0 + key_boost;
-                if raw >= 0.65 {
-                    let age_days = (now.saturating_sub(e.updated_at) as f32 / 86_400.0).max(0.0);
-                    let recency = 1.0 / (1.0 + age_days / 30.0);
-                    let pin_boost = if e.pin { 1.15 } else { 1.0 };
-                    scored.push((*idx, raw * (0.75 + 0.25 * recency) * pin_boost));
-                }
-            }
-            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-            scored.truncate(limit);
+            let scored = rank(&mem.entries, q, now, limit, |e| namespaces.contains(&e.namespace.as_str()) && scope_visible(e, None, scope), |raw| raw >= 0.65);
             scored.into_iter().map(|(i, s)| (s, mem.entries[i].clone())).collect()
         })
     }

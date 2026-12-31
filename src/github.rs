@@ -587,7 +587,8 @@ fn read_json(cwd: &str, args: &[&str]) -> Result<Value, String> {
 }
 
 pub const PULL_DIFF_CAP: usize = 90_000;
-const PULL_FIELDS: &str = "number,title,url,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,state,headRefOid,headRefName,baseRefName,author,additions,deletions,closedAt,isCrossRepository,createdAt,updatedAt,changedFiles";
+const ROW_FIELDS: &str = "number,title,url,isDraft,state,headRefOid,headRefName,baseRefName,author,additions,deletions,closedAt,isCrossRepository,createdAt,updatedAt,changedFiles";
+const STANDING_FIELDS: &str = "mergeable,mergeStateStatus,reviewDecision,statusCheckRollup";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PullComment {
@@ -736,33 +737,41 @@ fn pull_info(v: &Value) -> Result<PullInfo, String> {
 }
 
 pub fn pull_list(cwd: &str, limit: usize) -> Result<Vec<PullInfo>, String> {
-    let list = |state: &str, count: usize| {
-        let mut v = read_json(cwd, &["pr", "list", "--state", state, "--limit", &count.to_string(), "--json", PULL_FIELDS])?;
+    let list = |state: &str, count: usize, fields: &str| {
+        let mut v = read_json(cwd, &["pr", "list", "--state", state, "--limit", &count.to_string(), "--json", fields])?;
         let rows = v.as_array_mut().ok_or("Unreadable pull request list.")?;
         rows.sort_by(|a, b| b["closedAt"].as_str().cmp(&a["closedAt"].as_str()));
         rows.iter().map(pull_info).collect::<Result<Vec<_>, String>>()
     };
-    let mut pulls = list("all", 100)?;
-    if pulls.len() == 100 {
-        pulls.retain(|p| p.pr.state != "OPEN");
-        if pulls.len() < 5 {
-            pulls = list("closed", 5)?;
-        }
-        pulls.extend(list("open", limit)?);
+    let (all, open) = std::thread::scope(|s| {
+        let open = s.spawn(|| list("open", limit, &format!("{ROW_FIELDS},{STANDING_FIELDS}")));
+        (list("all", 100, ROW_FIELDS), open.join().unwrap_or_else(|_| Err("gh stopped".into())))
+    });
+    let mut pulls = all?;
+    let full = pulls.len() == 100;
+    pulls.retain(|p| p.pr.state != "OPEN");
+    if full && pulls.len() < 5 {
+        pulls = list("closed", 5, ROW_FIELDS)?;
     }
+    pulls.extend(open?);
     Ok(pulls)
 }
 
 pub fn pull_view(cwd: &str, number: Option<u64>) -> Result<PullInfo, String> {
     let number = number.map(|n| n.to_string());
-    let fields = format!("{PULL_FIELDS},body,comments,latestReviews,reviewRequests,commits");
+    let fields = format!("{ROW_FIELDS},{STANDING_FIELDS},body,comments,latestReviews,reviewRequests,commits");
     let args: Vec<_> = ["pr", "view"].into_iter().chain(number.as_deref()).chain(["--json", &fields]).collect();
     let v = read_json(cwd, &args)?;
     let mut pull = pull_info(&v)?;
     let host = repo_of(&pull.pr.url).unwrap().0;
-    pull.mine = v["author"]["login"].is_string() && !v["author"]["is_bot"].as_bool().unwrap_or(false)
-        && read(cwd, &["api", "--hostname", host, "user", "--jq", ".login"]).is_ok_and(|login| login.trim().eq_ignore_ascii_case(&pull.author));
-    pull.pr.comments = comments(cwd, &pull.pr).unwrap_or_default();
+    let person = v["author"]["login"].is_string() && !v["author"]["is_bot"].as_bool().unwrap_or(false);
+    let (login, said) = std::thread::scope(|s| {
+        let login = s.spawn(|| person.then(|| read(cwd, &["api", "--hostname", host, "user", "--jq", ".login"])));
+        let said = comments(cwd, &pull.pr);
+        (login.join().ok().flatten(), said)
+    });
+    pull.mine = login.is_some_and(|login| login.is_ok_and(|login| login.trim().eq_ignore_ascii_case(&pull.author)));
+    pull.pr.comments = said.unwrap_or_default();
     Ok(pull)
 }
 
@@ -1132,6 +1141,6 @@ mod tests {
         let p = pull_info(&raw).unwrap();
         assert_eq!((p.pr.branch.as_str(), p.pr.base.as_str()), ("feat/x", "main"));
         assert_eq!(p.comments, [PullComment { author: "sam".into(), body: "ok".into(), created_at: Some(0) }]);
-        assert!(["headRefName", "baseRefName", "isCrossRepository"].iter().all(|field| PULL_FIELDS.contains(field)), "a missing fork flag reads as a fork");
+        assert!(["headRefName", "baseRefName", "isCrossRepository"].iter().all(|field| ROW_FIELDS.contains(field)), "a missing fork flag reads as a fork");
     }
 }
