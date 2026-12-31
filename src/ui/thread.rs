@@ -536,6 +536,9 @@ impl App {
         }
         let thread_id = thread.map(|t| t.id.as_str());
         let jump_id = jump_to_latest_id(thread_id);
+        if ui.input(|i| i.smooth_scroll_delta().y != 0.0) {
+            ui.data_mut(|d| d.remove::<bool>(jump_id));
+        }
         let jump = ui.data(|d| d.get_temp::<bool>(jump_id)).unwrap_or(false);
         let mut start_action = None;
         let home_repo = {
@@ -558,7 +561,7 @@ impl App {
                 if jump {
                     // Scroll to the real end of this frame's layout; rows measured on the way grow it, so the
                     // flag stays until the bottom holds (checked below).
-                    ui.scroll_to_cursor_animation(Some(egui::Align::BOTTOM), egui::style::ScrollAnimation::none());
+                    ui.scroll_to_cursor_animation(Some(egui::Align::BOTTOM), egui::style::ScrollAnimation::duration(0.35));
                 }
             });
         });

@@ -83,30 +83,32 @@ fn fetch(url: &str) -> Option<egui::ColorImage> {
     status.success().then(|| raster(bytes)).flatten()
 }
 
+pub(super) fn face(ctx: &egui::Context, url: &str) -> Option<egui::TextureHandle> {
+    let faces: Faces = ctx.data_mut(|d| d.get_temp_mut_or_default::<Faces>(egui::Id::NULL).clone());
+    let mut known = faces.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(texture) = known.get(url) {
+        return texture.clone();
+    }
+    known.insert(url.into(), None);
+    drop(known);
+    let (url, ctx) = (url.to_owned(), ctx.clone());
+    std::thread::spawn(move || {
+        if let Some(pixels) = fetch(&url) {
+            let texture = ctx.load_texture(&url, pixels, egui::TextureOptions::LINEAR);
+            faces.lock().unwrap_or_else(|e| e.into_inner()).insert(url, Some(texture));
+            ctx.request_repaint();
+        }
+    });
+    None
+}
+
 /// A person's picture from `url`, and their initial until it arrives or when there is none.
 pub(super) fn person(ui: &mut Ui, name: &str, url: Option<&str>, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let texture = url.and_then(|url| {
-        let faces: Faces = ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Faces>(egui::Id::NULL).clone());
-        let mut known = faces.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(texture) = known.get(url) {
-            return texture.clone();
-        }
-        known.insert(url.into(), None);
-        drop(known);
-        let (url, ctx) = (url.to_owned(), ui.ctx().clone());
-        std::thread::spawn(move || {
-            if let Some(pixels) = fetch(&url) {
-                let texture = ctx.load_texture(&url, pixels, egui::TextureOptions::LINEAR);
-                faces.lock().unwrap_or_else(|e| e.into_inner()).insert(url, Some(texture));
-                ctx.request_repaint();
-            }
-        });
-        None
-    });
+    let texture = url.and_then(|url| face(ui.ctx(), url));
     match texture {
         Some(texture) => egui::Image::from_texture(&texture).corner_radius(CornerRadius::same((size / 2.0) as u8)).paint_at(ui, rect),
         None => initial(ui, rect, name),

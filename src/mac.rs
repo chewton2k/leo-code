@@ -399,7 +399,6 @@ mod imp {
         std::mem::forget(clicks);
     }
 
-    static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -409,28 +408,35 @@ mod imp {
         ASKED.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
-    unsafe fn ask(center: &objc2::runtime::AnyObject) {
+    unsafe fn ask(center: &objc2::rc::Retained<objc2::runtime::AnyObject>, then_post: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>) {
         use objc2::msg_send;
         use objc2::runtime::{AnyObject, Bool};
-        if !ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            let done = block2::RcBlock::new(|granted: Bool, _: *mut AnyObject| {
-                ALLOWED.store(granted.as_bool(), std::sync::atomic::Ordering::SeqCst);
-                DENIED.store(!granted.as_bool(), std::sync::atomic::Ordering::SeqCst);
-            });
-            // UNAuthorizationOptionSound | UNAuthorizationOptionAlert
-            let _: () = unsafe { msg_send![center, requestAuthorizationWithOptions: 6usize, completionHandler: &*done] };
-        }
+        ASKED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let poster = center.clone();
+        let done = block2::RcBlock::new(move |granted: Bool, _: *mut AnyObject| {
+            DENIED.store(!granted.as_bool(), std::sync::atomic::Ordering::SeqCst);
+            if let Some(request) = &then_post
+                && granted.as_bool()
+            {
+                let none = std::ptr::null::<block2::Block<dyn Fn(*mut AnyObject)>>();
+                let _: () = unsafe { msg_send![&*poster, addNotificationRequest: &**request, withCompletionHandler: none] };
+            }
+        });
+        // UNAuthorizationOptionSound | UNAuthorizationOptionAlert
+        let _: () = unsafe { msg_send![&**center, requestAuthorizationWithOptions: 6usize, completionHandler: &*done] };
     }
 
     pub fn notifications_denied() -> bool {
-        if let Some(center) = notification_center() {
-            unsafe { ask(&center) };
+        if let Some(center) = notification_center()
+            && !ASKED.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            unsafe { ask(&center, None) };
         }
         DENIED.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// A notification posted by Leo Code itself, so clicking it opens `thread`. False outside the app
-    /// bundle (`cargo run`), and until the person has allowed notifications, so the caller falls back.
+    /// bundle (`cargo run`), so the caller falls back. In the app, macOS drops it if the person said no.
     pub fn notify(thread: Option<&str>, title: &str, body: &str) -> bool {
         use objc2::rc::Retained;
         use objc2::runtime::{AnyClass, AnyObject};
@@ -444,11 +450,6 @@ mod imp {
             ) else {
                 return false;
             };
-            ask(&center);
-            // The answer arrives asynchronously; until it says yes, the caller's fallback shows the notification.
-            if !ALLOWED.load(std::sync::atomic::Ordering::SeqCst) {
-                return false;
-            }
             let content: Retained<AnyObject> = msg_send_id![content, new];
             let _: () = msg_send![&*content, setTitle: &*NSString::from_str(title)];
             let _: () = msg_send![&*content, setBody: &*NSString::from_str(body)];
@@ -458,8 +459,7 @@ mod imp {
             });
             let request: Retained<AnyObject> =
                 msg_send_id![request, requestWithIdentifier: &*id, content: &*content, trigger: std::ptr::null::<AnyObject>()];
-            let none = std::ptr::null::<block2::Block<dyn Fn(*mut AnyObject)>>();
-            let _: () = msg_send![&*center, addNotificationRequest: &*request, withCompletionHandler: none];
+            ask(&center, Some(request));
         }
         true
     }

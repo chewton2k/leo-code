@@ -1494,6 +1494,7 @@ impl App {
             });
             return;
         };
+        self.prefetch_setup(ui.ctx(), &projects);
         ui.add_space(24.0);
         let width = ui.available_width();
         if width >= 540.0 {
@@ -1572,7 +1573,7 @@ impl App {
         let shown_id = egui::Id::new("settings-project-shown");
         let since = ui.data(|d| d.get_temp::<(String, Instant)>(shown_id)).filter(|(shown, _)| *shown == project.id).map_or_else(Instant::now, |(_, since)| since);
         ui.data_mut(|d| d.insert_temp(shown_id, (project.id.clone(), since)));
-        ui.multiply_opacity(reveal(ui.ctx(), since, BASE));
+        ui.multiply_opacity(egui::lerp(0.6..=1.0, reveal(ui.ctx(), since, BASE)));
         let (settings, global, over_model, models) = {
             let st = self.core.lock();
             let mut global = (st.settings.provider(), st.settings.model.clone(), st.settings.effort.clone());

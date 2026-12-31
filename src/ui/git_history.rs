@@ -22,9 +22,11 @@ const BODY_PAD: Margin = Margin { left: 8, right: 8, top: 0, bottom: 0 };
 const HEADER_PAD: Margin = Margin { left: 16, right: 16, top: 0, bottom: 0 };
 
 type Read = (Result<Arc<Graph>, Trouble>, usize);
-type PullsJob = (String, Job<(Result<Vec<Pull>, String>, Vec<(String, String)>)>);
+type PullsJob = (String, Job<Result<Vec<Pull>, String>>);
 /// Author picture links by the name git records.
 type Names = Arc<HashMap<String, String>>;
+const FACES_EVERY: Duration = Duration::from_secs(3600);
+type Faces = (Instant, Option<Job<Vec<(String, String)>>>);
 /// A view and what it was drawn for: the graph, and whether it is default-branch only, folded and has uncommitted files.
 type Drawn = (Arc<Graph>, (bool, bool, bool), View);
 
@@ -39,6 +41,7 @@ pub(super) struct GitHistory {
     read_at: Option<Instant>,
     pulls: HashMap<String, (Instant, Arc<Vec<Pull>>)>,
     pulls_job: Option<PullsJob>,
+    faces: HashMap<String, Faces>,
     only_default: bool,
     fold: bool,
     query: String,
@@ -459,6 +462,7 @@ impl GitHistory {
                 dir,
                 pulls: std::mem::take(&mut self.pulls),
                 pulls_job: self.pulls_job.take(),
+                faces: std::mem::take(&mut self.faces),
                 only_default: self.only_default,
                 fold: self.fold,
                 ..Default::default()
@@ -485,9 +489,8 @@ impl GitHistory {
                 }
             }
         }
-        if let Some((owner, (result, faces))) = self.pulls_job.as_ref().and_then(|(owner, job)| details::take(job).map(|r| (owner.clone(), r))) {
+        if let Some((owner, result)) = self.pulls_job.as_ref().and_then(|(owner, job)| details::take(job).map(|r| (owner.clone(), r))) {
             self.pulls_job = None;
-            ctx.data_mut(|d| Arc::make_mut(d.get_temp_mut_or_default::<Names>(egui::Id::NULL)).extend(faces));
             let known = self.pulls.get(&owner).map(|(_, pulls)| pulls.clone()).unwrap_or_default();
             let pulls = match result {
                 Ok(pulls) if pulls != *known => Arc::new(pulls),
@@ -524,7 +527,7 @@ impl GitHistory {
         let due = self.pulls.get(&project).is_none_or(|(at, _)| !away && at.elapsed() > PULLS_EVERY);
         if due && self.pulls_job.as_ref().is_none_or(|(owner, _)| *owner != project) && self.graph.as_ref().is_some_and(|g| g.log.refs.remote()) {
             let dir = self.dir.clone().unwrap_or_default();
-            self.pulls_job = Some((project, spawn_job(ctx, move || (crate::git::pulls(&dir), crate::git::faces(&dir).unwrap_or_default()))));
+            self.pulls_job = Some((project, spawn_job(ctx, move || crate::git::pulls(&dir))));
         }
         let wanted = self.open.as_ref().or(self.diff.as_ref()).filter(|hash| !self.details.contains_key(*hash));
         if let Some(hash) = wanted
@@ -534,6 +537,21 @@ impl GitHistory {
             let dir = self.dir.clone().unwrap_or_default();
             self.detail_job = Some((hash.clone(), spawn_job(ctx, move || git_log::detail(&dir, &commit))));
         }
+    }
+
+    pub(super) fn warm_faces(&mut self, ctx: &egui::Context, dir: &str) {
+        if self.faces.get(dir).is_none_or(|(at, job)| job.is_none() && at.elapsed() >= FACES_EVERY) {
+            let cwd = dir.to_owned();
+            let job = spawn_job(ctx, move || if cfg!(test) { Vec::new() } else { crate::git::faces(&cwd).unwrap_or_default() });
+            self.faces.insert(dir.to_owned(), (Instant::now(), Some(job)));
+        }
+        let Some((_, job)) = self.faces.get_mut(dir) else { return };
+        let Some(faces) = job.as_ref().and_then(details::take) else { return };
+        *job = None;
+        for (_, url) in &faces {
+            super::avatar::face(ctx, url);
+        }
+        ctx.data_mut(|d| Arc::make_mut(d.get_temp_mut_or_default::<Names>(egui::Id::NULL)).extend(faces));
     }
 
     fn toggle(&mut self, hash: &str) {

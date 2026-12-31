@@ -766,8 +766,7 @@ impl App {
         let mut opened = false;
         let widths: f32 = stats.iter().map(|(metric, _, value, _)| stat_width(ui, *metric, value)).sum();
         let spare = (ui.available_width() - widths) / (stats.len() - 1) as f32;
-        let layout = if spare >= 0.0 { Layout::left_to_right(Align::Center) } else { Layout::top_down(Align::Min) };
-        ui.with_layout(layout, |ui| {
+        let row = |ui: &mut Ui| {
             ui.spacing_mut().item_spacing = egui::vec2(spare.clamp(0.0, 12.0), 2.0);
             for (metric, percent, value, hint) in &stats {
                 let response = stat(ui, *metric, *percent, value, hint, open == Some(*metric));
@@ -777,7 +776,12 @@ impl App {
                     opened = self.side.chart.open.is_some();
                 }
             }
-        });
+        };
+        if spare >= 0.0 {
+            ui.horizontal(row);
+        } else {
+            ui.vertical(row);
+        }
         if self.side.chart.open.is_some() {
             graph(ui, self.side.chart, &crate::machine::history(), crate::core::unix_now());
             if opened {
