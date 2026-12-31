@@ -1401,11 +1401,15 @@ impl Core {
     pub fn send_with(self: &Arc<Self>, thread: &str, text: &str, images: Vec<std::path::PathBuf>) {
         let images = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         if let Some(start) = self.prepare_send(thread, text, images) {
-            if start.0 == Provider::Copilot {
-                self.edit_turn(thread, start.1, |t| t.interactive_turn = Some(start.1));
-            }
-            self.launch_turn(thread, start);
+            self.launch_asked(thread, start);
         }
+    }
+
+    fn launch_asked(self: &Arc<Self>, thread: &str, start: TurnStart) {
+        if start.0 == Provider::Copilot {
+            self.edit_turn(thread, start.1, |t| t.interactive_turn = Some(start.1));
+        }
+        self.launch_turn(thread, start);
     }
 
     /// A notice on a thread, outside any turn.
@@ -2058,7 +2062,7 @@ impl Core {
         if let Some((text, images)) = resend
             && let Some(start) = self.prepare_send(thread, &text, images)
         {
-            self.launch_turn(thread, start);
+            self.launch_asked(thread, start);
         }
         true
     }
@@ -2816,7 +2820,7 @@ impl Core {
         }
         let id = self.side_thread(thread, question)?;
         if let Some(start) = self.prepare_send(&id, question, vec![]) {
-            self.launch_turn(&id, start);
+            self.launch_asked(&id, start);
         }
         Some(id)
     }
@@ -2832,11 +2836,14 @@ impl Core {
         let (source_title, (provider, model, effort, auto)) = {
             let st = self.lock();
             let t = st.thread(source)?;
-            if t.fixing() || t.worktree_pending || t.project.is_empty() {
+            if t.worktree_pending || t.project.is_empty() {
                 return None;
             }
             if let Some(side) = st.side_chat(source) {
                 return Some(side.id.clone());
+            }
+            if t.fixing() {
+                return None;
             }
             let project_model = st.model_override(&t.project).filter(|(provider, ..)| !t.walled || provider.can_wall());
             let (provider, model, effort) = project_model.cloned().unwrap_or_else(|| side_chat_defaults(&st.settings, t.walled));

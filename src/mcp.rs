@@ -1011,7 +1011,7 @@ pub(crate) fn lead_rank(provider: Provider, model: &str) -> Option<usize> {
     match provider {
         Provider::Claude => ["haiku", "sonnet", "opus", "fable"].iter().position(|n| m.contains(n)),
         Provider::Codex => CODEX_TIERS.iter().position(|(_, _, names)| names.iter().any(|n| m.contains(n))),
-        Provider::Copilot => None,
+        Provider::Copilot => Some(1),
         Provider::Agy => ["hydrogen", "carbon", "helium"].iter().position(|n| m.contains(n)),
     }
 }

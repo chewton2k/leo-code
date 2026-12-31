@@ -393,10 +393,14 @@ fn sandbox(cwd: &str, tokens: &Path) -> Result<sdk::rpc::SandboxConfig, String> 
     let mut kept: Vec<_> = [".git", ".claude", ".codex", ".agents", ".copilot", ".mcp.json"].map(|name| folder.join(name)).into();
     kept.extend([crate::state::git_entry(&folder), crate::state::git_common_dir(&folder)].into_iter().flatten().map(|p| gate::resolve(&p)));
     let mut hidden = vec![tokens.to_path_buf(), gate::resolve(tokens)];
-    hidden.extend(std::env::var_os("HOME").map(|home| Path::new(&home).join(".copilot")));
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        hidden.extend(crate::state::SECRETS.map(|name| home.join(name)));
+        kept.extend([".cargo", ".rustup"].map(|name| home.join(name)));
+    }
     serde_json::from_value(json!({
         "enabled": true,
         "allowBypass": false,
+        "allowDevToolAccess": false,
         "addCurrentWorkingDirectory": true,
         "sandboxMcpServers": false,
         "userPolicy": {
@@ -936,6 +940,16 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
 mod tests {
     use super::*;
     use crate::core::tests::TestDir;
+
+    #[test]
+    fn the_sandbox_closes_developer_folders_and_secrets() {
+        let dir = TestDir::new();
+        let config = serde_json::to_value(sandbox(dir.0.to_str().unwrap(), &dir.0).unwrap()).unwrap();
+        assert_eq!((&config["allowDevToolAccess"], &config["allowBypass"]), (&json!(false), &json!(false)));
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let listed = |key: &str, path: &str| config["userPolicy"]["filesystem"][key].as_array().unwrap().contains(&json!(home.join(path)));
+        assert!(listed("deniedPaths", ".cargo/credentials.toml") && listed("deniedPaths", ".ssh") && listed("readonlyPaths", ".cargo"));
+    }
 
     fn host() -> Host {
         let dir = TestDir::new();
