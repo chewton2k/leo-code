@@ -71,14 +71,18 @@ fn realign(s: &mut Schedule, now: i64) -> bool {
 fn unqueue_prompt(st: &mut State, s: &Schedule) {
     for id in [&s.target, &s.last_thread_id].into_iter().flatten() {
         let retrying = |t: &Thread| t.resume_text.as_deref() == Some(s.prompt.as_str());
-        let Some(t) = st.thread_mut_if(id, |t| t.queue.contains(&s.prompt) || retrying(t)) else { continue };
-        while let Some(at) = t.queue.iter().position(|q| *q == s.prompt) {
+        let Some(t) = st.thread_mut_if(id, |t| queued_at(t, &s.prompt).is_some() || retrying(t)) else { continue };
+        while let Some(at) = queued_at(t, &s.prompt) {
             t.queue_take(at);
         }
         if retrying(t) {
             (t.resume_at, t.resume_text) = (None, None);
         }
     }
+}
+
+fn queued_at(t: &Thread, prompt: &str) -> Option<usize> {
+    (0..t.queue.len()).find(|&at| t.queued_is(at, prompt, &[]))
 }
 
 fn retargets(t: &Thread, s: &Schedule) -> bool {
@@ -145,7 +149,7 @@ impl Core {
             let st = self.lock();
             let target = s.target.as_ref().and_then(|t| st.thread(t));
             let provider = target.map_or(s.provider, |t| t.provider);
-            let moves = target.map_or(s.model == AUTO, |t| if retargets(t, s) { s.model == AUTO } else { t.auto });
+            let moves = target.map_or(s.model == AUTO, |t| if retargets(t, s) && !t.busy() && t.resume_at.is_none() { s.model == AUTO } else { t.auto });
             running_out(&st, provider)
                 .filter(|_| !moves && !matches!(s.cadence, Cadence::Once { .. }))
                 .map(|(left, _)| format!("Skipped a run: {} has {left:.0}% of its plan left.", provider.short_label()))
@@ -172,7 +176,7 @@ impl Core {
                     let running = |id: &String| st.thread(id).is_some_and(|c| c.status == Status::Running);
                     let going = t.status == Status::Running || st.descendants(&t.id).iter().any(running);
                     let h = &t.harness;
-                    let owed = st.settings.auto_continue && !(h.awaiting.is_empty() && h.jobs.is_empty());
+                    let owed = st.settings.auto_continue && h.pokes < MAX_POKES && !t.archived && !(h.awaiting.is_empty() && h.jobs.is_empty());
                     let settled = !t.busy() && !going && !owed && t.resume_at.is_none() && !h.measuring && !checking.contains(&t.id);
                     (t.id.clone(), going, settled)
                 })
@@ -182,10 +186,9 @@ impl Core {
             for (id, going, settled) in watched {
                 let Some(t) = threads.iter_mut().find(|t| t.id == id) else { continue };
                 let (turn, failed) = (t.turn, t.did_not_finish());
-                let waiting_for = |prompt: &String| t.queue.contains(prompt) || t.resume_text.as_ref() == Some(prompt);
-                let runs = &mut t.harness.runs;
-                runs.retain(|r| schedules.iter().any(|s| s.id == r.schedule) && (r.phase != RunPhase::Waiting || waiting_for(&r.prompt)));
-                for run in runs {
+                let mut runs = std::mem::take(&mut t.harness.runs);
+                runs.retain(|r| schedules.iter().any(|s| s.id == r.schedule) && (r.phase != RunPhase::Waiting || queued_at(t, &r.prompt).is_some() || t.resume_text.as_ref() == Some(&r.prompt)));
+                for run in &mut runs {
                     if run.phase == RunPhase::Active && settled {
                         run.phase = RunPhase::Ended { failed };
                     } else if run.phase == RunPhase::Active && going {
@@ -198,13 +201,16 @@ impl Core {
                     }
                     done |= matches!(run.phase, RunPhase::Ended { .. });
                 }
+                t.harness.runs = runs;
             }
             if save {
                 self.store.save_meta(&st);
             }
         }
         for (thread, turn, schedule, most) in over {
-            self.end_measuring(&thread);
+            if self.lock().thread(&thread).is_some_and(|t| t.turn == turn) {
+                self.end_measuring(&thread);
+            }
             if !self.stop_threads(&thread, true, false, &|t| t.turn == turn && t.status != Status::WaitingApproval) {
                 continue;
             }
@@ -409,10 +415,10 @@ impl Core {
         self.ensure_loaded(&thread);
         let queued = self.update(|st| {
             let Some(t) = st.thread_mut_if(&thread, |t| t.busy() || t.resume_at.is_some()) else { return false };
-            if !t.queue.contains(&s.prompt) && t.resume_text.as_deref() != Some(s.prompt.as_str()) {
+            if queued_at(t, &s.prompt).is_none() && t.resume_text.as_deref() != Some(s.prompt.as_str()) {
                 t.queue_insert(t.queue.len(), s.prompt.clone(), vec![]);
             }
-            if t.queue.contains(&s.prompt) {
+            if queued_at(t, &s.prompt).is_some() {
                 await_run(t, &s);
             }
             true
@@ -442,7 +448,7 @@ impl Core {
             let Some(t) = st.thread_mut(&thread) else { return };
             if start.is_some() {
                 t.harness.runs.push(ScheduledRun { schedule: s.id.clone(), prompt: s.prompt.clone(), ran: 0, phase: RunPhase::Active });
-            } else if t.queue.contains(&s.prompt) {
+            } else if queued_at(t, &s.prompt).is_some() {
                 await_run(t, &s);
             }
             self.store.save_meta(st);
@@ -841,6 +847,36 @@ mod tests {
         create(&core, Schedule { prompt: "look elsewhere".into(), ..schedule(&project, Cadence::Hours(1), None) }, slot);
         settle(&core, &id, Status::Failed);
         assert_eq!(get(&core).failures, 0);
+    }
+
+    #[test]
+    fn a_lead_with_no_follow_ups_left_still_settles() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let slot = create(&core, schedule(&project, Cadence::Hours(1), None), 1_800_000_000);
+        assert_eq!(core.fire_due(slot).len(), 1);
+        let id = get(&core).last_thread_id.unwrap();
+        core.edit(&id, |t| (t.harness.pokes, t.harness.awaiting) = (MAX_POKES, vec!["gone".into()]));
+        settle(&core, &id, Status::Failed);
+        assert_eq!(get(&core).failures, 1);
+    }
+
+    #[test]
+    fn a_picture_message_with_the_same_words_is_not_the_scheduled_run() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let id = core.new_thread(&project, Provider::Claude, "claude-sonnet-5-6", None);
+        core.edit(&id, |t| {
+            t.status = Status::Running;
+            t.queue_insert(0, "look around".into(), vec!["shot.png".into()]);
+        });
+        let slot = create(&core, schedule(&project, Cadence::Hours(1), Some(&id)), 1_800_000_000);
+        assert!(core.fire_due(slot).is_empty());
+        let queue = |core: &Core| core.lock().thread(&id).unwrap().queue_images.clone();
+        assert_eq!(queue(&core), vec![vec!["shot.png".to_string()], vec![]]);
+        let s = get(&core);
+        core.update(|st| unqueue_prompt(st, &s));
+        assert_eq!(queue(&core), vec![vec!["shot.png".to_string()]]);
     }
 
     #[test]
