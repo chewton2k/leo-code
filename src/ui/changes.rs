@@ -2307,12 +2307,19 @@ impl App {
         }
     }
 
+    fn wrap_button(&mut self, ui: &mut Ui) {
+        let wrap = self.core.lock().settings.diff_wrap;
+        let tip = if wrap { "Keep lines on one row" } else { "Wrap long lines" };
+        let lines = toggle_button(ui, icon::ARROW_U_DOWN_LEFT, tip, "", wrap);
+        self.hot.insert("diff-wrap", lines.rect);
+        if lines.clicked() {
+            self.core.update(|st| st.settings.diff_wrap = !wrap);
+        }
+    }
+
     fn changes_summary(&mut self, ui: &mut Ui, view: &crate::git::ChangeView, folders: &BTreeSet<&str>, store: egui::Id, all: bool) -> bool {
         let mut scope = all;
-        let (split, wrap) = {
-            let st = self.core.lock();
-            (st.settings.diff_split, st.settings.diff_wrap)
-        };
+        let split = self.core.lock().settings.diff_split;
         let whole = ui.available_width();
         let idle = self.changes_job.is_none() && self.git_job.is_none() && !self.review.busy();
         Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
@@ -2341,12 +2348,7 @@ impl App {
                             self.editor.expanded = true;
                         }
                     }
-                    let tip = if wrap { "Keep lines on one row" } else { "Wrap long lines" };
-                    let lines = toggle_button(ui, icon::ARROW_U_DOWN_LEFT, tip, "", wrap);
-                    self.hot.insert("diff-wrap", lines.rect);
-                    if lines.clicked() {
-                        self.core.update(|st| st.settings.diff_wrap = !wrap);
-                    }
+                    self.wrap_button(ui);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         if self.git_thread.is_some() {
                             let label = format!("All · {}", view.all_files);
@@ -2383,6 +2385,10 @@ impl App {
                     if toggle_button(ui, icon::COPY, "Copy path", "", false).clicked() {
                         ui.ctx().copy_text(file.path.clone());
                         self.toast_as(Tone::Good, "Copied path");
+                    }
+                    if !wide {
+                        self.wrap_button(ui);
+                        ui.add_space(4.0);
                     }
                     ui.label(line_counts(file.added, file.removed));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
