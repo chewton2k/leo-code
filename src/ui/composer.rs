@@ -773,9 +773,10 @@ pub(super) fn file_reference(path: &str) -> String {
 
 pub(super) type Choice = (Provider, String, String);
 
-pub(super) fn shown_choice(t: &Thread) -> Choice {
-    let effort = t.effort.clone().filter(|e| t.provider.efforts().contains(&e.as_str())).unwrap_or_else(|| "high".into());
-    (t.provider, if t.auto { AUTO.into() } else { t.model.clone() }, effort)
+pub(super) fn shown_choice(st: &State, t: &Thread) -> Choice {
+    let model = if t.auto { AUTO.into() } else { t.model.clone() };
+    let effort = st.fit_effort(t.provider, &model, t.effort.as_deref().unwrap_or_default());
+    (t.provider, model, effort)
 }
 
 
@@ -1746,7 +1747,7 @@ impl App {
 
     fn footer_controls(&mut self, ui: &mut Ui, t: Option<&Thread>) {
         if let Some(t) = t {
-            let mut choice = shown_choice(t);
+            let mut choice = shown_choice(&self.core.lock(), t);
             ui.add_enabled_ui(!t.busy(), |ui| self.pick_for(ui, &mut choice, true)).response.on_disabled_hover_text("Change the model after this turn");
             self.apply_choice(t, &choice);
             self.checks_chip(ui, t);
@@ -1853,7 +1854,7 @@ impl App {
     }
 
     pub(super) fn apply_choice(&self, t: &Thread, choice: &Choice) -> bool {
-        let shown = shown_choice(t);
+        let shown = shown_choice(&self.core.lock(), t);
         if *choice == shown || (choice.1 == AUTO && shown.1 == AUTO) {
             return true;
         }

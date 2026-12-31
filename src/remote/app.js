@@ -1697,6 +1697,11 @@ function allowedProviders() {
   return currentCatalog().providers;
 }
 
+function forModel(prov, modelId) {
+  const model = prov?.models.find((m) => m.id === modelId);
+  return model?.efforts ? { ...prov, efforts: model.efforts, defaultEffort: model.defaultEffort } : prov;
+}
+
 function defaultChoiceFor(projectId) {
   const cat = currentCatalog();
   const saved = newChoices.get(isRemoteMac(activeMac()) ? `${activeMac()}:${projectId}` : projectId);
@@ -1706,9 +1711,10 @@ function defaultChoiceFor(projectId) {
   const model = prov.models.some((m) => m.id === cat.defaultModel)
     ? cat.defaultModel
     : prov.defaultModel || prov.models[0]?.id || "default";
-  const effort = prov.efforts.some((e) => e.id === cat.defaultEffort)
+  const own = forModel(prov, model);
+  const effort = own.efforts.some((e) => e.id === cat.defaultEffort)
     ? cat.defaultEffort
-    : prov.defaultEffort || (prov.efforts.some((e) => e.id === "high") ? "high" : prov.efforts[0]?.id || "");
+    : own.defaultEffort || (own.efforts.some((e) => e.id === "high") ? "high" : own.efforts[0]?.id || "");
   return { provider: prov.id, model, effort };
 }
 
@@ -1741,9 +1747,9 @@ function labelForModel(providerId, modelId, fallback) {
   return modelId === "default" ? "Default" : modelId || (catalogLoaded ? "Model" : "Loading models");
 }
 
-function labelForEffort(providerId, effortId, fallback) {
+function labelForEffort(providerId, effortId, fallback, modelId) {
   if (fallback) return fallback;
-  const prov = providerInfo(providerId);
+  const prov = forModel(providerInfo(providerId), modelId);
   const found = prov?.efforts.find((e) => e.id === effortId);
   if (found) return found.label;
   if (!effortId) return prov?.efforts.some((e) => e.id === "high") ? "High" : prov?.efforts[0]?.label || "";
@@ -1802,7 +1808,7 @@ function updateComposerControls(animateLayout) {
     const choice = currentChoice();
     const prov = providerInfo(choice.provider);
     const modelText = labelForModel(choice.provider, choice.model, choice.modelLabel);
-    const effortText = choice.model === "auto" ? "" : labelForEffort(choice.provider, choice.effort, choice.effortLabel);
+    const effortText = choice.model === "auto" ? "" : labelForEffort(choice.provider, choice.effort, choice.effortLabel, choice.model);
     const chipLabel = `Model: ${prov?.short || choice.provider} ${modelText} ${effortText}`.trim();
     const chipSig = `${macId}|${choice.provider}|${modelText}|${effortText}|${Boolean(current && busy)}|${pickerOpen}`;
     if (modelChip.dataset.sig !== chipSig) {
@@ -2600,7 +2606,7 @@ function renderPicker() {
     pickerModels.replaceChildren(wrap);
   }
 
-  const activeProv = effortProvider(providers, choice);
+  const activeProv = forModel(effortProvider(providers, choice), choice.model);
   if (!activeProv?.efforts?.length) {
     pickerOptions.hidden = true;
     pickerEffort.replaceChildren();
@@ -4739,7 +4745,7 @@ function settingRow(first) {
     node.append(text.label, value, chevron());
     update = () => {
       const chosen = current();
-      value.textContent = row.action ? row.value : `${labelForModel(chosen.provider, chosen.model)} · ${labelForEffort(chosen.provider, chosen.effort)}`;
+      value.textContent = row.action ? row.value : `${labelForModel(chosen.provider, chosen.model)} · ${labelForEffort(chosen.provider, chosen.effort, undefined, chosen.model)}`;
       node.disabled = locked();
     };
   } else if (row.options) {
@@ -6893,7 +6899,7 @@ function openThreadActionsSheet() {
     const choice = currentChoice();
     const prov = providerInfo(choice.provider);
     const modelText = labelForModel(choice.provider, choice.model, choice.modelLabel);
-    const effortText = choice.model === "auto" ? "" : labelForEffort(choice.provider, choice.effort, choice.effortLabel);
+    const effortText = choice.model === "auto" ? "" : labelForEffort(choice.provider, choice.effort, choice.effortLabel, choice.model);
     const modelSummary = [prov ? providerDisplayName(prov) : "", modelText, effortText].filter(Boolean).join(" · ");
     const busy = Boolean(thread.busy);
     const row = button("", "row", () => {

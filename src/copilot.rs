@@ -31,9 +31,27 @@ pub struct Account {
     windows: HashMap<String, u64>,
     vision: Vec<String>,
     tiers: Vec<String>,
+    efforts: HashMap<String, Reasoning>,
+}
+
+pub type Reasoning = (Vec<String>, Option<String>);
+
+fn listed_reasoning(model: &Value) -> Option<Reasoning> {
+    let efforts: Vec<String> = model["supportedReasoningEfforts"].as_array()?.iter().filter_map(|e| e.as_str().map(String::from)).collect();
+    let default = model["defaultReasoningEffort"].as_str().filter(|d| efforts.iter().any(|e| e == d)).map(String::from);
+    (!efforts.is_empty()).then_some((efforts, default))
+}
+
+pub fn reasoning<'a>(st: &'a State, model: &str) -> Option<&'a Reasoning> {
+    st.copilot.as_ref()?.efforts.get(model.strip_prefix("copilot:").unwrap_or(model))
 }
 
 impl Account {
+    fn effort(&self, model: &str, chosen: Option<&str>, resumed: bool) -> Option<String> {
+        let (listed, default) = self.efforts.get(model)?;
+        chosen.filter(|c| listed.iter().any(|e| e == c)).map(String::from).or_else(|| default.clone().filter(|_| resumed))
+    }
+
     pub fn fresh(&self, now: i64) -> bool {
         (0..300).contains(&(now - self.observed)) && self.reset > now
     }
@@ -211,6 +229,7 @@ async fn account(client: &Client, session: &Session, login: String) -> Result<Ac
     let mut models = auto();
     let mut windows = HashMap::new();
     let mut vision = vec![];
+    let mut efforts = HashMap::new();
     let manual = !q.is_free_user && matches!(q.plan_tier, Plan::Pro | Plan::ProPlus | Plan::Max | Plan::Enterprise | Plan::Business);
     for m in catalog.list {
         let Some(id) = m["id"].as_str().filter(|s| !s.is_empty() && !s.contains(['/', ':'])) else { continue };
@@ -225,6 +244,9 @@ async fn account(client: &Client, session: &Session, login: String) -> Result<Ac
             vision.push(id.into());
         }
         if manual && id != "auto" {
+            if let Some(listed) = listed_reasoning(&m) {
+                efforts.insert(id.into(), listed);
+            }
             models.push((format!("copilot:{id}"), m["name"].as_str().unwrap_or(id).into()));
         }
     }
@@ -247,7 +269,19 @@ async fn account(client: &Client, session: &Session, login: String) -> Result<Ac
         windows,
         vision,
         tiers,
+        efforts,
     })
+}
+
+async fn set_effort(session: &Session, effort: Option<String>) -> Result<(), String> {
+    let Some(reasoning_effort) = effort else { return Ok(()) };
+    session
+        .rpc()
+        .model()
+        .set_reasoning_effort(sdk::rpc::ModelSetReasoningEffortRequest { reasoning_effort })
+        .await
+        .map_err(rpc("session.model.setReasoningEffort"))?;
+    Ok(())
 }
 
 fn remember(core: &Core, result: Result<Account, String>) -> bool {
@@ -896,6 +930,7 @@ impl Host {
             let admission = q.admit(t.interactive_turn == Some(self.turn) && !t.is_worker() && !t.harness.self_started, consent.as_deref());
             let low = q.left <= if t.harness.self_started || t.harness.pokes > 0 { 10.0 } else { 5.0 }
                 && (t.is_worker() || t.interactive_turn != Some(self.turn));
+            let effort = q.effort(model, t.run_effort().map(String::as_str), t.session.is_some());
             remember(&self.core, Ok(q));
             admission?;
             if low {
@@ -913,6 +948,7 @@ impl Host {
                     return Err(format!("Copilot did not accept the Auto tier: {:?}", changed.status));
                 }
             }
+            set_effort(&session, effort).await?;
             Ok(session)
         };
         let session = timeout(WAIT, setup).await.map_err(|_| {
@@ -1105,6 +1141,7 @@ pub struct Once<'a> {
     pub folder: Option<&'a str>,
     pub walls: &'a [PathBuf],
     pub model: &'a str,
+    pub effort: &'a str,
     pub small: bool,
     pub attended: bool,
     pub limit: Duration,
@@ -1181,6 +1218,7 @@ impl Reader {
             let verified = q.models.iter().any(|(id, _)| id.strip_prefix("copilot:") == Some(model));
             let efficiency = sdk::session_events::AutoTier::Efficiency;
             let cheaper = once.small && model == "auto" && q.tiers.iter().any(|id| id == efficiency.as_str());
+            let effort = q.effort(model, Some(once.effort), false);
             remember(core, Ok(q));
             admission?;
             if low {
@@ -1192,7 +1230,7 @@ impl Reader {
             if cheaper {
                 session.set_auto_tier(Some(efficiency)).await.map_err(rpc("session.model.switchAutoTier"))?;
             }
-            Ok(())
+            set_effort(session, effort).await
         };
         timeout(WAIT, setup).await.map_err(|_| "Copilot session setup or quota timed out after 30s")??;
         let mut events = session.subscribe();
@@ -1409,7 +1447,31 @@ mod tests {
             windows: HashMap::new(),
             vision: vec![],
             tiers: vec![],
+            efforts: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn only_a_listed_reasoning_effort_is_sent() {
+        let listed = |m: Value| listed_reasoning(&m);
+        assert_eq!(listed(json!({"id":"a"})), None);
+        assert_eq!(listed(json!({"supportedReasoningEfforts":[]})), None);
+        assert_eq!(listed(json!({"supportedReasoningEfforts":["low"],"defaultReasoningEffort":"max"})), Some((vec!["low".into()], None)));
+        let mut q = quota();
+        q.efforts.insert("m".into(), listed(json!({"supportedReasoningEfforts":["low","high"],"defaultReasoningEffort":"low"})).unwrap());
+        assert_eq!(q.effort("m", Some("high"), false).as_deref(), Some("high"));
+        assert_eq!(q.effort("m", Some("max"), false), None);
+        assert_eq!(q.effort("m", None, false), None);
+        assert_eq!(q.effort("m", None, true).as_deref(), Some("low"));
+        assert_eq!(q.effort("auto", Some("high"), true), None);
+        let mut st = State::default();
+        assert_eq!(st.fit_effort(Provider::Copilot, "copilot:m", "high"), "high");
+        st.copilot = Some(q);
+        assert_eq!(st.efforts(Provider::Copilot, "copilot:m"), ["low", "high"]);
+        assert!(st.efforts(Provider::Copilot, "copilot:auto").is_empty());
+        assert_eq!(st.fit_effort(Provider::Copilot, "copilot:m", "max"), "low");
+        assert_eq!(st.fit_effort(Provider::Copilot, "copilot:auto", "high"), "");
+        assert_eq!(st.fit_effort(Provider::Claude, "claude-opus-5-6", ""), "high");
     }
 
     #[test]

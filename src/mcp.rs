@@ -1308,7 +1308,6 @@ fn delegate(
         };
         let profile_model = routed_profile.and_then(|p| p.model.as_deref());
         let profile_capped = profile_model.is_some_and(|m| !allowed(prov, m));
-        let effort = routed_profile.and_then(|p| p.effort.as_deref()).filter(|e| prov.efforts().contains(e)).unwrap_or(effort);
         let (prov, model, effort) = if let Some(m) = profile_model.filter(|m| allowed(prov, m)) {
             (prov, m.to_string(), effort)
         } else if allowed(prov, &model) {
@@ -1328,6 +1327,10 @@ fn delegate(
                 (lead_provider, model, effort)
             }
         };
+        let effort = routed_profile
+            .and_then(|p| p.effort.clone())
+            .filter(|e| core.lock().efforts(prov, &model).contains(e))
+            .unwrap_or_else(|| effort.into());
         if prov == Provider::Copilot {
             let st = core.lock();
             if !crate::copilot::available(&st) {
@@ -1363,7 +1366,7 @@ fn delegate(
         core.edit(&child, |t| {
             t.harness.pull.fixing = fixing.map(|_| crate::state::Fixing::default());
             t.ask_push = ask_push;
-            t.effort = if fixed { lead_effort } else { Some(effort.into()) };
+            t.effort = if fixed { lead_effort } else { Some(effort).filter(|e| !e.is_empty()) };
             t.tier = (!fixed).then(|| tier.into());
             t.cwd = worktree.take().map(|(path, _)| path).or(shared);
             t.scout = scout;

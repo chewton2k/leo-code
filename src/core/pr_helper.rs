@@ -629,8 +629,9 @@ pub(super) fn review_tries(st: &State, t: Option<&Thread>, action: Action, chose
     let selected = match &chosen {
         None => st.settings.pr_provider,
         Some(Choice::Provider(by)) => *by,
-        Some(Choice::Model(by, _, effort)) => {
-            if !allowed.contains(by) || (!by.efforts().is_empty() && !by.efforts().contains(&effort.as_str())) {
+        Some(Choice::Model(by, model, effort)) => {
+            let listed = st.efforts(*by, model);
+            if !allowed.contains(by) || (!listed.is_empty() && !listed.contains(effort)) {
                 return Err("That model or reasoning level is unavailable here. Choose another.".into());
             }
             Some(*by)

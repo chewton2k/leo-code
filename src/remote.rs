@@ -1387,13 +1387,9 @@ fn default_model_for(state: &State, provider: Provider, models: &[(String, Strin
     }
 }
 
-fn default_effort_for(state: &State, provider: Provider) -> Option<String> {
-    let prefs = state.settings.prefs(provider);
-    if provider == state.settings.model_provider() {
-        Some(state.settings.effort.clone()).filter(|e| provider.efforts().contains(&e.as_str()))
-    } else {
-        (!prefs.effort.is_empty()).then(|| prefs.effort.clone()).filter(|e| provider.efforts().contains(&e.as_str()))
-    }
+fn default_effort_for(state: &State, provider: Provider, model: &str) -> Option<String> {
+    let effort = if provider == state.settings.model_provider() { &state.settings.effort } else { &state.settings.prefs(provider).effort };
+    Some(effort.clone()).filter(|e| state.efforts(provider, model).contains(e))
 }
 
 fn providers_json(state: &State) -> Vec<Value> {
@@ -1403,9 +1399,17 @@ fn providers_json(state: &State) -> Vec<Value> {
         .map(|p| {
             let models = valid_models(state, p);
             let default_model = default_model_for(state, p, &models);
-            let default_effort = default_effort_for(state, p);
-            let model_rows: Vec<Value> = models.iter().map(|(id, label)| json!({"id": id, "label": label})).collect();
-            let effort_rows: Vec<Value> = p.efforts().iter().map(|&e| json!({"id": e, "label": effort_label(e)})).collect();
+            let default_effort = default_effort_for(state, p, &default_model);
+            let rows = |model: &str| -> Vec<Value> { state.efforts(p, model).iter().map(|e| json!({"id": e, "label": effort_label(e)})).collect() };
+            let model_rows: Vec<Value> = models
+                .iter()
+                .map(|(id, label)| match p {
+                    Provider::Copilot => json!({"id": id, "label": label, "efforts": rows(id),
+                        "defaultEffort": default_effort_for(state, p, id).or_else(|| crate::copilot::reasoning(state, id)?.1.clone())}),
+                    _ => json!({"id": id, "label": label}),
+                })
+                .collect();
+            let effort_rows = rows("");
             json!({
                 "id": p.name(),
                 "label": p.label(),
@@ -1436,8 +1440,8 @@ fn validate_choice(state: &State, provider: Provider, model: Option<&str>, effor
         None => default_model_for(state, provider, &models),
     };
     let chosen_effort = match effort {
-        None | Some(Value::Null) => default_effort_for(state, provider),
-        Some(Value::String(e)) if provider.efforts().contains(&e.as_str()) => Some(e.clone()),
+        None | Some(Value::Null) => default_effort_for(state, provider, &chosen_model),
+        Some(Value::String(e)) if state.efforts(provider, &chosen_model).contains(e) => Some(e.clone()),
         Some(_) => return Err(400),
     };
     Ok((chosen_model, chosen_effort))

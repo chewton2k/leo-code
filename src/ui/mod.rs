@@ -882,7 +882,7 @@ impl App {
                 let t = self.core.new_thread(&project, self.provider, &self.model, None);
                 let effort = self.effort.clone();
                 self.core.edit(&t, |x| {
-                    x.effort = Some(effort);
+                    x.effort = Some(effort).filter(|e| !e.is_empty());
                     x.worktree_pending = self.worktree;
                     if let Some(picked) = picked {
                         x.title = picked.title;

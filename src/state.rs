@@ -96,6 +96,26 @@ pub fn model_label(st: &State, id: &str) -> String {
         .unwrap_or_else(|| if id == "default" { "Default".into() } else { id.to_string() })
 }
 
+impl State {
+    pub fn efforts(&self, provider: Provider, model: &str) -> Vec<String> {
+        match provider {
+            Provider::Copilot => crate::copilot::reasoning(self, model).map(|r| r.0.clone()).unwrap_or_default(),
+            _ => provider.efforts().iter().map(|e| e.to_string()).collect(),
+        }
+    }
+
+    pub fn fit_effort(&self, provider: Provider, model: &str, effort: &str) -> String {
+        let unread = provider == Provider::Copilot && self.copilot.is_none();
+        if unread || self.efforts(provider, model).iter().any(|e| e == effort) {
+            return effort.into();
+        }
+        match provider {
+            Provider::Copilot => crate::copilot::reasoning(self, model).and_then(|r| r.1.clone()).unwrap_or_default(),
+            _ => "high".into(),
+        }
+    }
+}
+
 pub fn effort_label(effort: &str) -> String {
     match effort {
         "xhigh" => "XHigh".into(),

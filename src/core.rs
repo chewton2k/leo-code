@@ -1207,7 +1207,7 @@ impl Core {
         let pair = uuid::Uuid::new_v4().to_string();
         choices.map(|(provider, model, effort)| {
             let id = self.new_thread(project, provider, model, None);
-            self.edit(&id, |t| (t.pair, t.effort, t.worktree_pending) = (Some(pair.clone()), Some(effort.into()), true));
+            self.edit(&id, |t| (t.pair, t.effort, t.worktree_pending) = (Some(pair.clone()), Some(effort.to_string()).filter(|e| !e.is_empty()), true));
             id
         })
     }
@@ -2070,6 +2070,7 @@ impl Core {
     /// Change an idle thread's model or effort. The same provider keeps its session (Claude restarts
     /// its process with the new flags on the next send); another provider starts over with a handoff.
     pub fn set_model(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> bool {
+        let effort = effort.filter(|e| !e.is_empty());
         if model == AUTO {
             return self.set_auto(thread);
         }

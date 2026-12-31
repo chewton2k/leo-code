@@ -79,6 +79,7 @@ struct RemoteQuestionState {
 pub(super) struct RemoteModelOption {
     pub(super) id: String,
     pub(super) label: String,
+    pub(super) own: Option<(Vec<RemoteModelOption>, Option<String>)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +91,15 @@ pub(super) struct RemoteProvider {
     pub(super) efforts: Vec<RemoteModelOption>,
     pub(super) default_model: String,
     pub(super) default_effort: Option<String>,
+}
+
+impl RemoteProvider {
+    fn efforts_for(&self, model: &str) -> (&[RemoteModelOption], Option<&String>) {
+        match self.models.iter().find(|m| m.id == model).and_then(|m| m.own.as_ref()) {
+            Some((efforts, default)) => (efforts, default.as_ref()),
+            None => (&self.efforts, self.default_effort.as_ref()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -337,7 +347,11 @@ fn parse_model_option(v: &Value) -> Option<RemoteModelOption> {
     }
     let label = clean_line(v["label"].as_str().unwrap_or(&id), MAX_NAME_CHARS);
     let label = if label.is_empty() { id.clone() } else { label };
-    Some(RemoteModelOption { id, label })
+    let own = v["efforts"].as_array().map(|efforts| {
+        let efforts = efforts.iter().take(MAX_REMOTE_EFFORTS).filter_map(parse_model_option).collect();
+        (efforts, v["defaultEffort"].as_str().map(|s| clean_line(s, 32)).filter(|s| !s.is_empty()))
+    });
+    Some(RemoteModelOption { id, label, own })
 }
 
 pub(super) fn parse_listing(val: &Value) -> ParsedListing {
@@ -1251,10 +1265,11 @@ impl App {
         } else {
             prov.models.first().map(|m| m.id.clone()).unwrap_or_else(|| "default".into())
         };
-        let effort = if !listing.default_effort.is_empty() && prov.efforts.iter().any(|e| e.id == listing.default_effort) {
+        let (efforts, default) = prov.efforts_for(&model);
+        let effort = if !listing.default_effort.is_empty() && efforts.iter().any(|e| e.id == listing.default_effort) {
             Some(listing.default_effort.clone())
         } else {
-            prov.default_effort.clone()
+            default.cloned()
         };
         Some(RemoteModelChoice { provider: prov.id.clone(), model, effort })
     }
@@ -1814,7 +1829,7 @@ impl App {
             .unwrap_or(cur_model_id);
         let cur_effort = current.and_then(|c| c.effort.as_deref());
         let cur_effort_label = cur_effort
-            .and_then(|e| cur_prov.efforts.iter().find(|x| x.id == e).map(|x| x.label.as_str()))
+            .and_then(|e| cur_prov.efforts_for(cur_model_id).0.iter().find(|x| x.id == e).map(|x| x.label.as_str()))
             .or(cur_effort);
         let label = match cur_effort_label {
             Some(e) if !e.is_empty() => format!("{cur_model_label} · {e}"),
@@ -1843,19 +1858,18 @@ impl App {
                         for model in &prov.models {
                             let selected = current.is_some_and(|c| c.provider == prov.id && c.model == model.id);
                             if ui.selectable_label(selected, &model.label).clicked() {
-                                let effort = if prov.id == cur_prov.id {
-                                    current.and_then(|c| c.effort.clone()).or_else(|| prov.default_effort.clone())
-                                } else {
-                                    prov.default_effort.clone()
-                                };
+                                let (efforts, default) = prov.efforts_for(&model.id);
+                                let kept = current.filter(|_| prov.id == cur_prov.id).and_then(|c| c.effort.clone());
+                                let effort = kept.filter(|e| efforts.iter().any(|x| &x.id == e)).or_else(|| default.cloned());
                                 next = Some(RemoteModelChoice { provider: prov.id.clone(), model: model.id.clone(), effort });
                                 ui.close();
                             }
                         }
-                        if prov.id == cur_prov.id && !prov.efforts.is_empty() {
+                        let efforts = prov.efforts_for(cur_model_id).0;
+                        if prov.id == cur_prov.id && !efforts.is_empty() {
                             ui.separator();
                             ui.label(RichText::new("Effort").font(medium(11.5)).color(p().faint));
-                            for eff in &prov.efforts {
+                            for eff in efforts {
                                 let selected = cur_effort == Some(eff.id.as_str());
                                 if ui.selectable_label(selected, &eff.label).clicked() {
                                     next = Some(RemoteModelChoice {

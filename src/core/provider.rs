@@ -190,7 +190,8 @@ pub(super) fn fallback_model(next: Provider, by_tier: bool, tier: &str, settings
             Provider::Agy => listed.agy.first().map(|(id, _)| id.clone()).unwrap_or_else(|| "gemini-helium".into()),
         }
     };
-    let effort = if !prefs.effort.is_empty() { prefs.effort.clone() } else { "high".into() };
+    let unset = if next == Provider::Copilot { "" } else { "high" };
+    let effort = if !prefs.effort.is_empty() { prefs.effort.clone() } else { unset.into() };
     (model, effort)
 }
 

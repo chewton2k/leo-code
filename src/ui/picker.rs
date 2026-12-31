@@ -63,13 +63,9 @@ impl App {
     }
 
     pub(super) fn model_menu(&mut self, ui: &mut Ui, approvals: bool, allowed: &[Provider]) {
-        if self.provider.efforts().is_empty() {
-            self.effort.clear();
-        } else if !self.provider.efforts().contains(&self.effort.as_str()) {
-            self.effort = "high".into();
-        }
         let (label, codex_enabled, agy_enabled) = {
             let st = self.core.lock();
+            self.effort = st.fit_effort(self.provider, &self.model, &self.effort);
             (model_label(&st, &self.model), st.settings.codex.enabled, st.settings.agy.enabled)
         };
         let name = RichText::new(&label).color(p().text).atom_shrink(true);
@@ -133,7 +129,9 @@ impl App {
                 self.picker_list(ui, &models, &settings, &mut view);
             });
         });
-        if let Some(provider) = self.efforts_for(&view) {
+        if let Some(provider) = self.efforts_for(&view)
+            && !self.core.lock().efforts(provider, &self.effort_model(&models, &settings, provider)).is_empty()
+        {
             ui.separator();
             ui.add_space(2.0);
             ui.horizontal(|ui| self.picker_efforts(ui, &models, &settings, provider));
@@ -184,9 +182,7 @@ impl App {
     fn pick_auto(&mut self, settings: &crate::state::Settings) {
         if let Some(&first) = settings.auto_providers().first() {
             (self.provider, self.model) = (first, AUTO.into());
-            if !first.efforts().contains(&self.effort.as_str()) {
-                self.effort = "high".into();
-            }
+            self.effort = self.core.lock().fit_effort(first, AUTO, &self.effort);
         }
     }
 
@@ -349,16 +345,21 @@ impl App {
     }
 
     fn picker_efforts(&mut self, ui: &mut Ui, models: &[Model], settings: &crate::state::Settings, provider: Provider) {
-        if provider.efforts().is_empty() { return; }
+        let model = self.effort_model(models, settings, provider);
         let own = &settings.prefs(provider).effort;
-        let default = if own.is_empty() && provider == settings.provider() { &settings.effort } else { own };
-        let labels: Vec<String> = provider.efforts().iter().map(|effort| effort_label(effort)).collect();
-        let options: Vec<(&str, &str)> = provider.efforts().iter().copied().zip(labels.iter().map(String::as_str)).collect();
-        let mut chosen = provider.efforts().iter().copied().find(|&effort| self.model != AUTO && self.effort == effort).unwrap_or("");
+        let own = if own.is_empty() && provider == settings.provider() { &settings.effort } else { own };
+        let (efforts, default) = {
+            let st = self.core.lock();
+            let default = if provider == Provider::Copilot { st.fit_effort(provider, &model, own) } else { own.clone() };
+            (st.efforts(provider, &model), default)
+        };
+        let labels: Vec<String> = efforts.iter().map(|effort| effort_label(effort)).collect();
+        let options: Vec<(&str, &str)> = efforts.iter().map(String::as_str).zip(labels.iter().map(String::as_str)).collect();
+        let mut chosen = efforts.iter().map(String::as_str).find(|&effort| self.model != AUTO && self.effort == effort).unwrap_or("");
         ui.add_space(8.0);
         let heading = ui.add(text("Reasoning", p().muted));
         if !default.is_empty() {
-            heading.on_hover_text(format!("Default: {}", effort_label(default)));
+            heading.on_hover_text(format!("Default: {}", effort_label(&default)));
         }
         let changed = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let area = ui.scope(|ui| segmented(ui, &mut chosen, &options, Some("Reasoning")));
@@ -369,9 +370,7 @@ impl App {
             return;
         }
         if self.model == AUTO {
-            let preferred = &settings.prefs(provider).model;
-            let mut own = models.iter().filter(|model| model.0 == provider);
-            let Some(model) = own.clone().find(|model| model.1 == *preferred).or_else(|| own.next()) else { return };
+            let Some(model) = models.iter().find(|m| m.0 == provider && m.1 == model) else { return };
             self.pick_model(model);
         }
         self.effort = chosen.to_string();
@@ -381,9 +380,16 @@ impl App {
     fn pick_model(&mut self, (provider, id, _): &Model) {
         self.provider = *provider;
         self.model = id.clone();
-        if !provider.efforts().contains(&self.effort.as_str()) {
-            self.effort = "high".into();
+        self.effort = self.core.lock().fit_effort(*provider, id, &self.effort);
+    }
+
+    fn effort_model(&self, models: &[Model], settings: &crate::state::Settings, provider: Provider) -> String {
+        if self.model != AUTO {
+            return self.model.clone();
         }
+        let preferred = &settings.prefs(provider).model;
+        let mut own = models.iter().filter(|model| model.0 == provider);
+        own.clone().find(|model| model.1 == *preferred).or_else(|| own.next()).map_or_else(String::new, |model| model.1.clone())
     }
 
     fn change_settings(&self, change: impl FnOnce(&mut crate::state::Settings)) {
