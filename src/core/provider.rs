@@ -149,17 +149,17 @@ impl Core {
     }
 }
 
-pub(super) fn reset_at(provider: Provider, why: &str, now: i64, codex_reset: Option<i64>) -> Option<i64> {
+pub(super) fn reset_at(provider: Provider, why: &str, now: i64, codex_reset: Option<i64>, copilot_reset: Option<i64>) -> Option<i64> {
     match provider {
         Provider::Claude => claude::reset_at(why, now),
         Provider::Agy => crate::agy::reset_at(why, now),
         Provider::Codex => codex_reset,
-        Provider::Copilot => None,
+        Provider::Copilot => crate::copilot::reset_at(why, copilot_reset),
     }
 }
 
-pub(super) fn resume_at(provider: Provider, why: &str, now: i64, codex_reset: Option<i64>) -> Option<i64> {
-    let at = reset_at(provider, why, now, codex_reset);
+pub(super) fn resume_at(provider: Provider, why: &str, now: i64, codex_reset: Option<i64>, copilot_reset: Option<i64>) -> Option<i64> {
+    let at = reset_at(provider, why, now, codex_reset, copilot_reset);
     match provider {
         // Claude's error only gives the reset to the minute.
         Provider::Claude => at.map(|at| at + 60),
@@ -247,10 +247,14 @@ mod tests {
     #[test]
     fn each_provider_resumes_at_its_own_reset() {
         let (now, codex) = (1_000_000, Some(1_500_000));
-        assert_eq!(resume_at(Provider::Codex, "usage limit", now, codex), codex);
-        assert_eq!(resume_at(Provider::Codex, "usage limit", now, Some(now)), None);
-        assert_eq!(resume_at(Provider::Agy, "quota exhausted, resets in 1h0m5s", now, codex), Some(now + 3605));
-        assert_eq!(resume_at(Provider::Agy, "quota exhausted", now, codex), None);
+        assert_eq!(resume_at(Provider::Codex, "usage limit", now, codex, None), codex);
+        assert_eq!(resume_at(Provider::Codex, "usage limit", now, Some(now), None), None);
+        assert_eq!(resume_at(Provider::Agy, "quota exhausted, resets in 1h0m5s", now, codex, None), Some(now + 3605));
+        assert_eq!(resume_at(Provider::Agy, "quota exhausted", now, codex, None), None);
+        let copilot = |why, reset| resume_at(Provider::Copilot, why, now, codex, reset);
+        assert_eq!(copilot(crate::copilot::EXHAUSTED, Some(now + 60)), Some(now + 60));
+        assert_eq!(copilot(crate::copilot::EXHAUSTED, Some(0)), None);
+        assert_eq!(copilot("Copilot session.error: rate_limit", Some(now + 60)), None);
     }
 
     #[test]

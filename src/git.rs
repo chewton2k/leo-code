@@ -1086,7 +1086,6 @@ pub fn repo_url(cwd: &str) -> Option<String> {
     })
 }
 
-<<<<<<< HEAD
 pub fn repos_in(folder: &str) -> Vec<String> {
     const MOST: usize = 64;
     fn folders(dir: &Path) -> Vec<PathBuf> {
@@ -1106,7 +1105,8 @@ pub fn repos_in(folder: &str) -> Vec<String> {
         .take(MOST)
         .map(|dir| dir.to_string_lossy().into_owned())
         .collect()
-=======
+}
+
 pub fn gh_repo_url(cwd: &str) -> Option<String> {
     let remotes = git_timed(cwd, &["remote", "-v"], READ_TIMEOUT).ok()?;
     let chosen = git_timed(cwd, &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"], READ_TIMEOUT).unwrap_or_default();
@@ -1123,7 +1123,6 @@ fn base_repo(remotes: &str, chosen: &str) -> Option<String> {
     let (_, url) = named.into_iter().next()?;
     let (host, ..) = crate::github::repo_of(&url)?;
     (host.contains("github") || host.ends_with(".ghe.com")).then_some(url)
->>>>>>> 8d9b64d (Add Pull requests and Issues pages and an icon-only sidebar row)
 }
 
 /// Submodule paths in `git ls-files -s -z` output.

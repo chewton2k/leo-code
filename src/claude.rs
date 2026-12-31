@@ -132,7 +132,7 @@ pub struct Fence {
     pub foreign: bool,
 }
 
-const PACKAGE_CACHES: [&str; 22] = [
+pub(crate) const PACKAGE_CACHES: [&str; 22] = [
     "~/.cargo/registry", "~/.cargo/git", "~/.cargo/.package-cache", "~/.cargo/.package-cache-mutate", "~/.cargo/.global-cache", "~/.cargo/.global-cache-journal",
     "~/.npm/_cacache", "~/.npm/_logs", "~/.cache/uv", "~/.cache/pip", "~/.cache/node-gyp", "~/.bun/install/cache", "~/go/pkg/mod", "~/.gradle/caches", "~/.m2/repository",
     "~/Library/pnpm/store", "~/Library/Caches/pip", "~/Library/Caches/pnpm", "~/Library/Caches/Yarn", "~/Library/Caches/go-build", "~/Library/Caches/node-gyp", "~/Library/Caches/org.swift.swiftpm",

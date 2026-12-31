@@ -185,6 +185,7 @@ impl Core {
         let live = crate::mcp::CODEX_TIERS.map(|(_, class, _)| crate::codex::codex_model(self, class));
         self.update(|st| {
             let codex_reset = st.codex_limits.as_ref().filter(|l| l.used_percent >= 100.0).and_then(|l| l.resets_at);
+            let copilot_reset = st.copilot.as_ref().map(|q| q.reset);
             let t = st.thread(thread).filter(|t| t.active_turn(turn) && t.status != Status::Stopping && t.context.rebuilding == 0)?;
             if self.compacting.lock().unwrap().get(thread) == Some(&turn) {
                 return None;
@@ -207,7 +208,7 @@ impl Core {
             } else if busy {
                 (waits < OVERLOAD_WAITS).then_some(OVERLOAD_WAIT)?
             } else {
-                let reset = provider::reset_at(t.provider, why, now, codex_reset);
+                let reset = provider::reset_at(t.provider, why, now, codex_reset, copilot_reset);
                 *transient(why, reset.map(|at| at - now)).then(|| RETRY_DELAYS.get(soft)).flatten()?
             };
             let asked = t.items.iter().rposition(|i| i.kind == Kind::User && i.detail != STEER_DETAIL)?;
@@ -323,6 +324,7 @@ impl Core {
             let copilot_ready = crate::copilot::available(st);
             let codex_on = settings.codex.enabled;
             let codex_reset = st.codex_limits.as_ref().and_then(|l| l.resets_at);
+            let copilot_reset = st.copilot.as_ref().map(|q| q.reset);
             let listed = if codex_on { st.codex_models.clone() } else { vec![] };
             let agy_listed = if settings.agy.enabled { st.agy_models.clone() } else { vec![] };
             let task_routing = settings.task_routing || st.thread(thread).is_some_and(|t| t.auto);
@@ -557,7 +559,7 @@ impl Core {
                     t.status = Status::Failed;
                     t.final_text = Some(truncate(&why, FINAL_CAP));
                     let now = unix_now();
-                    let reset = usage_spent(&why).then(|| provider::resume_at(t.provider, &why, now, codex_reset)).flatten();
+                    let reset = usage_spent(&why).then(|| provider::resume_at(t.provider, &why, now, codex_reset, copilot_reset)).flatten();
                     if let Some(at) = reset
                         && !t.is_worker()
                         && !t.archived
