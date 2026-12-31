@@ -2179,7 +2179,7 @@ impl App {
                 let st = self.core.lock();
                 (st.settings.clone(), st.codex_models.clone(), st.agy_models.clone())
             };
-            let next_provider = settings.fallback_providers(t.provider, &t.tried_providers).into_iter().find(|&p| t.allows(p));
+            let next_provider = settings.fallback_providers(t.provider, &t.tried_providers).into_iter().next();
             let other = next_provider.map(|p| {
                 let prefs = settings.prefs(p);
                 let (fallback_model, fallback_effort) = match p {

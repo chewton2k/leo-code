@@ -1694,9 +1694,7 @@ function providerInfo(id) {
 }
 
 function allowedProviders() {
-  const list = currentCatalog().providers;
-  if (activeThread?.walled) return list.filter((p) => p.canWall === true);
-  return list;
+  return currentCatalog().providers;
 }
 
 function defaultChoiceFor(projectId) {
@@ -2417,7 +2415,6 @@ async function flushModelQueue(threadId) {
   if (next.effort) body.effort = next.effort;
   const done = await act(threadId, "model", body, key, {
     400: "That model or effort is not available.",
-    403: "Global captains and their jobs require Claude or Codex.",
     409: "Change the model after this turn finishes.",
   });
   if (pendingModelQueue.has(threadId)) {

@@ -443,7 +443,6 @@ impl App {
         let Some(mut form) = self.captain_form.take() else { return };
         let (mut save, mut cancel) = (false, false);
         let has_chief = self.has_chief();
-        let cannot_lead = !form.choice.0.can_wall();
         let editing = form.editing.is_some();
         let busy = form.editing.as_ref().is_some_and(|id| self.core.lock().thread(id).is_some_and(Thread::busy));
         if editing {
@@ -522,12 +521,9 @@ impl App {
                     ui.add_space(8.0);
                     ui.label(RichText::new("Changes to the job, skills and notes apply from its next new session.").size(12.0).color(p().faint));
                     ui.add_space(16.0);
-                    if cannot_lead {
-                        ui.label(RichText::new("A captain needs a Claude or Codex model.").color(p().warn));
-                    }
                     ui.horizontal_wrapped(|ui| {
                         let missing = form.captain.name.trim().is_empty().then_some("Give the captain a name");
-                        let ready = !cannot_lead && missing.is_none();
+                        let ready = missing.is_none();
                         let create = ui.add_enabled(ready, primary_button("Save"));
                         self.hot.insert("create-captain", create.rect);
                         save = create.clicked();
@@ -705,10 +701,6 @@ impl App {
                                         switch_row(ui, label, "", on);
                                     }
                                 });
-                                if cannot_lead {
-                                    ui.add_space(10.0);
-                                    ui.label(RichText::new("A captain needs a Claude or Codex model.").size(12.5).color(p().warn));
-                                }
                                 ui.add_space(26.0);
                                 let line = ui.cursor();
                                 ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
@@ -726,8 +718,7 @@ impl App {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         let trimmed = form.captain.name.trim();
                                         let label = if trimmed.is_empty() { "Create captain".into() } else { format!("Create {trimmed}") };
-                                        let ready = !cannot_lead && name_ok;
-                                        let create = ui.add_enabled(ready, primary_button(&label).min_size(egui::vec2(0.0, 32.0)));
+                                                                                let create = ui.add_enabled(name_ok, primary_button(&label).min_size(egui::vec2(0.0, 32.0)));
                                         self.hot.insert("create-captain", create.rect);
                                         save = create.clicked();
                                     });

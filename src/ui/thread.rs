@@ -5389,27 +5389,6 @@ mod tests {
     }
 
     #[test]
-    fn a_walled_side_chat_refuses_a_model_it_cannot_run_and_keeps_the_draft() {
-        let dir = crate::core::tests::TestDir::new();
-        let store = crate::store::Store::open(dir.0.clone());
-        let lock = store.lock().unwrap();
-        let core = Core::new(store, || {});
-        core.update(|st| (st.settings.claude.enabled, st.settings.agy.enabled) = (false, true));
-        let project = core.open_project(&dir.0.to_string_lossy());
-        let source = core.new_thread(&project, Provider::Claude, "default", None);
-        core.edit(&source, |t| t.walled = true);
-        let side = core.open_side_chat(&source).unwrap();
-        let mut app = App::new(core.clone(), lock, Default::default());
-        app.open_thread(project, source);
-        app.sync_draft();
-        app.side_draft = "look at this".into();
-        app.side_choice = Some((Provider::Agy, "gemini-helium".into(), "high".into()));
-        app.side_chat_send();
-        assert_eq!(app.side_draft, "look at this");
-        assert!(core.lock().thread(&side).unwrap().items.iter().all(|i| i.kind != Kind::User));
-    }
-
-    #[test]
     fn an_approval_reads_its_reason_apart_from_the_command() {
         let detail = format!("{}deletes files\nrm -rf a\nrm -rf b", crate::claude::NEEDS_APPROVAL);
         assert_eq!(split_reason(&detail), (Some("Needs approval because it deletes files"), "rm -rf a\nrm -rf b"));

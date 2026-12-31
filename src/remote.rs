@@ -1410,7 +1410,7 @@ fn providers_json(state: &State) -> Vec<Value> {
                 "id": p.name(),
                 "label": p.label(),
                 "short": p.short_label(),
-                "canWall": p.can_wall(), "canFix": p.can_fix(), "canSteer": p.supports_steer(),
+                "canSteer": p.supports_steer(),
                 "models": model_rows,
                 "efforts": effort_rows,
                 "defaultModel": default_model,
@@ -1783,7 +1783,7 @@ fn set_cached_totals(remote: &Remote, cwd: &str, found: Option<(usize, usize)>) 
 
 fn plan_offer_json(state: &State, signed: [bool; Provider::ALL.len()], t: &Thread) -> Value {
     let Some(steps) = crate::core::opinion::plan_offer(t) else { return Value::Null };
-    let mut reviewers = crate::core::pr_helper::available(&state.settings, signed, false);
+    let mut reviewers = crate::core::pr_helper::available(&state.settings, signed);
     reviewers.retain(|&p| t.independent(p));
     let Some(by) = crate::core::auto_reviewer(state, t.provider, |p| reviewers.contains(&p)) else {
         return Value::Null;
@@ -3940,8 +3940,6 @@ fn pr_fix_eligibility(core: &Core, id: &str, cwd: &str, pull: &crate::github::Pu
             Err((403, "Pull request actions are not allowed on walled threads from your phone."))
         } else if !crate::core::pulls::may_watch(t) {
             Err((403, "leo does not run fixes in this kind of thread."))
-        } else if !t.provider.can_fix() {
-            Err((409, "This provider cannot run an isolated fix. Switch this thread to Claude or Codex."))
         } else if !st.settings.prefs(t.provider).enabled {
             Err((409, "This provider is turned off in Settings."))
         } else if st.working(&t.id) || !t.queue.is_empty() || t.resume_at.is_some() {
@@ -3974,10 +3972,10 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
         _ => None,
     };
     let use_cache = query_param(query, "cached").as_deref() == Some("1");
-    let (project, walled, guarded, settings) = {
+    let (project, walled, settings) = {
         let st = core.lock();
         let t = visible(&st, id).ok_or_else(|| (404, "Thread not found.".to_string()))?;
-        (t.project.clone(), t.walled, t.walled || t.fixing(), st.settings.clone())
+        (t.project.clone(), t.walled, st.settings.clone())
     };
     let pull = cached_pull_view(remote, &project, &cwd, number, use_cache).map_err(|e| (502, e))?;
     let this_branch = !walled && pr_is_this_branch(remote, &cwd, &pull);
@@ -3998,7 +3996,7 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
         Err((_, why)) => (false, why),
     };
     let signed = pr_signed_in(core, remote);
-    let allowed = crate::core::pr_helper::available(&settings, signed, guarded);
+    let allowed = crate::core::pr_helper::available(&settings, signed);
     let providers: Vec<Value> = allowed.iter().map(|&p| json!({"id": p.name(), "label": p.short_label()})).collect();
     let selected = settings.pr_provider.filter(|p| allowed.contains(p)).map(Provider::name);
     let repo = crate::github::repo_of(&pull.pr.url).map(|(_, owner, name)| format!("{owner}/{name}"));
@@ -4168,13 +4166,13 @@ fn pr_ask(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str
         return Err(err(400, "Questions only apply to Ask."));
     }
     let chosen = parse_pr_provider(body).map_err(|(c, m)| err(c, &m))?;
-    let (project, own, walled, settings) = {
+    let (project, own, settings) = {
         let st = core.lock();
         let t = visible(&st, id).ok_or_else(|| err(404, "Thread not found."))?;
-        (t.project.clone(), t.provider, t.walled || t.fixing(), st.settings.clone())
+        (t.project.clone(), t.provider, st.settings.clone())
     };
     let signed = pr_signed_in(core, remote);
-    let allowed = crate::core::pr_helper::available(&settings, signed, walled);
+    let allowed = crate::core::pr_helper::available(&settings, signed);
     let selected = chosen.unwrap_or(settings.pr_provider);
     if let Some(Some(explicit)) = chosen
         && !allowed.contains(&explicit)
@@ -4696,9 +4694,6 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                     return Err(409);
                 }
                 let provider: Provider = serde_json::from_value(body["provider"].clone()).map_err(|_| 400u16)?;
-                if !t.allows(provider) {
-                    return Err(403);
-                }
                 let model = body["model"].as_str().ok_or(400u16)?;
                 let (model, effort) = validate_choice(&state, provider, Some(model), body.get("effort"), true)?;
                 (provider, model, effort)
@@ -4757,7 +4752,7 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                     let (offer, card) = {
                         let state = core.lock();
                         let t = visible(&state, id).ok_or(404u16)?;
-                        let allowed = crate::core::pr_helper::available(&state.settings, signed, false);
+                        let allowed = crate::core::pr_helper::available(&state.settings, signed);
                         if !allowed.contains(&by) || !t.independent(by) {
                             return Err(409);
                         }
@@ -6143,7 +6138,6 @@ mod tests {
         let rows = r.get("/api/threads").1;
         let copilot = rows["providers"].as_array().unwrap().iter().find(|p|p["id"]=="copilot").unwrap();
         assert_eq!(copilot["models"][0]["id"], "copilot:auto");
-        assert_eq!(copilot["canWall"], false);
         assert_eq!(r.post("model", json!({"provider":"copilot","model":"copilot:auto"})), 202);
         assert_eq!(r.post("model", json!({"provider":"copilot","model":"gpt-test"})), 400);
         assert!(providers.iter().any(|p| p["id"] == "claude" && p["models"].as_array().unwrap().iter().any(|m| m["id"] == "claude-sonnet-5-6")));
@@ -6175,9 +6169,8 @@ mod tests {
         r.core.cancel(&created);
 
         r.core.edit(&r.id, |t| t.walled = true);
-        assert_eq!(r.post("model", json!({"provider":"copilot","model":"copilot:auto"})), 403);
-        assert_eq!(r.post("model", json!({"provider": "agy", "model": "gemini-helium", "effort": "medium"})), 403);
-        assert_eq!(r.core.lock().thread(&r.id).unwrap().provider, Provider::Claude);
+        assert_eq!(r.post("model", json!({"provider": "agy", "model": "gemini-helium", "effort": "medium"})), 202);
+        assert_eq!(r.core.lock().thread(&r.id).unwrap().provider, Provider::Agy);
         r.core.edit(&r.id, |t| t.status = Status::Running);
         assert_eq!(r.post("model", json!({"provider": "claude", "model": "claude-opus-5-6", "effort": "high"})), 409);
     }
@@ -8486,12 +8479,6 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(detail["thread"]["walled"], true);
         assert!(!detail.to_string().contains(&link_key));
-
-        let (code, _) = home.send(
-            &format!("/api/envs/{mac_id}/threads/{}/model", target.id),
-            json!({"provider": "agy", "model": "default"}),
-        );
-        assert_eq!(code, 403, "walled captain on target must still refuse Antigravity");
 
         let _pipe = target.claude();
         let (code, _) = home.send(

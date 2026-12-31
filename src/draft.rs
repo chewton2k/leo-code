@@ -56,7 +56,7 @@ pub(crate) fn title(reply: &str) -> Option<String> {
 /// One question to the provider's small model, without tools, project files or a saved session.
 fn small_model(core: &Core, provider: Provider, prompt: &str) -> Result<String, String> {
     if provider == Provider::Copilot {
-        let once = crate::copilot::Once { folder: None, model: "copilot:auto", small: true, attended: true, limit: LIMIT };
+        let once = crate::copilot::Once { folder: None, walls: &[], model: "copilot:auto", small: true, attended: true, limit: LIMIT };
         return crate::copilot::read_only(core, once, prompt, &|| true);
     }
     let codex = crate::mcp::codex_tier_model(core, "small");

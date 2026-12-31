@@ -1402,7 +1402,7 @@ impl Detail {
                 let (allowed, mut choice) = {
                     let st = app.core.lock();
                     let t = target.thread.as_deref().and_then(|id| st.thread(id));
-                    let allowed = helper::available(&st.settings, signed, t.is_some_and(|t| t.walled || t.fixing()));
+                    let allowed = helper::available(&st.settings, signed);
                     let choice = self.choice.clone().unwrap_or_else(|| {
                         if let Some(by) = st.settings.pr_provider.filter(|by| allowed.contains(by)) {
                             let prefs = st.settings.prefs(by);
@@ -2117,7 +2117,6 @@ impl Detail {
             None => (false, "Open this pull request's branch thread to fix it."),
             _ if call.pull.pr.state != "OPEN" => (false, "This pull request is no longer open."),
             Some(t) if !crate::core::pulls::may_watch(t) => (false, "leo does not run fixes in this kind of thread."),
-            Some(t) if !t.provider.can_fix() => (false, "This provider cannot run an isolated fix. Switch this thread to Claude or Codex."),
             Some(t) if !call.app.core.lock().settings.prefs(t.provider).enabled => (false, "This provider is turned off in Settings."),
             Some(t) if !t.queue.is_empty() || t.resume_at.is_some() || call.app.core.lock().working(&t.id) => (false, "Waiting for the agent to finish"),
             Some(t) if t.uncommitted() => (false, "Commit or discard changes before fixing."),

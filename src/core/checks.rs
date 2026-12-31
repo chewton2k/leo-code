@@ -261,7 +261,7 @@ mod tests {
         };
         assert_eq!((fixed(&claude), fixed(&copilot)), (Some(Provider::Copilot), Some(Provider::Copilot)));
         core.edit(&claude, |t| t.walled = true);
-        assert_eq!(fixed(&claude), None);
+        assert_eq!(fixed(&claude), Some(Provider::Copilot));
     }
 
     #[test]

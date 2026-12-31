@@ -109,7 +109,7 @@ pub(crate) fn reviewer_for(provider: Provider) -> Provider {
 impl Thread {
     pub(crate) fn independent(&self, reviewer: Provider) -> bool {
         if reviewer == Provider::Copilot {
-            return self.allows(reviewer);
+            return true;
         }
         if self.provider != Provider::Copilot {
             return true;
@@ -167,16 +167,16 @@ impl Core {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn read_only_reply(self: &Arc<Self>, by: Provider, settings: &Settings, walls: &[PathBuf], cwd: &str, prompt: String, wanted: &dyn Fn() -> bool, attended: bool) -> Result<String, String> {
         if by == Provider::Copilot {
-            if !walls.is_empty() {
-                return Err("it cannot be kept out of a captain job's walled folders".into());
-            }
-            let once = crate::copilot::Once { folder: Some(cwd), model: &settings.copilot.model, small: false, attended, limit: REVIEW_LIMIT };
+            let once = crate::copilot::Once { folder: Some(cwd), walls, model: &settings.copilot.model, small: false, attended, limit: REVIEW_LIMIT };
             return crate::copilot::read_only(self, once, &prompt, wanted);
         }
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let hidden = off_limits(home.as_deref(), Path::new(cwd), Some(&self.store.dir().join("mcp")));
-        let (program, args) = command(by, settings, Path::new(cwd), walls, &hidden, prompt)?;
+        let (mut program, mut args) = command(by, settings, Path::new(cwd), walls, &hidden, prompt)?;
         let reader = if by == Provider::Agy { Some(crate::agy::reader_dir(self.store.dir(), true)?) } else { None };
+        if let Some(dir) = reader.as_deref().filter(|_| !walls.is_empty()) {
+            (program, args) = crate::agy::walled_reader(walls, dir, settings, args);
+        }
         let run_in = match &reader {
             Some(dir) => dir.to_str().ok_or("leo could not set up a read-only folder")?,
             None => cwd,
@@ -293,16 +293,13 @@ fn command(by: Provider, settings: &Settings, cwd: &Path, walls: &[PathBuf], hid
             "claude"
         }
         Provider::Codex => {
-            if !walls.is_empty() {
-                return Err("it cannot be kept out of a captain job's walled folders".into());
-            }
             add(&["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-rules", "--ignore-user-config"]);
             for feature in ["apps", "plugins", "hooks", "multi_agent", "browser_use", "computer_use", "image_generation", "view_image", "shell_snapshot"] {
                 add(&["--disable", feature]);
             }
             add(&["-c", "approval_policy=\"never\"", "-c", "web_search=\"disabled\"", "-c", "agents.enabled=false", "-c", "shell_environment_policy.inherit=\"core\""]);
             // `--sandbox read-only` would replace the profile, and it cannot deny a path.
-            let files: Vec<String> = hidden.iter().map(|path| format!("{}=\"none\"", Value::from(path.to_string_lossy()))).collect();
+            let files: Vec<String> = hidden.iter().chain(walls).map(|path| format!("{}=\"none\"", Value::from(path.to_string_lossy()))).collect();
             add(&["-c", "default_permissions=\"review\"", "-c", "permissions.review.extends=\":read-only\"", "-c", &format!("permissions.review.filesystem={{{}}}", files.join(","))]);
             if !prefs.model.is_empty() && prefs.model != "default" {
                 add(&["--model", &prefs.model]);
@@ -314,9 +311,6 @@ fn command(by: Provider, settings: &Settings, cwd: &Path, walls: &[PathBuf], hid
         }
         Provider::Copilot => return Err("Copilot has no reviewer command line".into()),
         Provider::Agy => {
-            if !walls.is_empty() {
-                return Err("it cannot be kept out of a captain job's walled folders".into());
-            }
             let mut readable = vec![cwd.to_path_buf()];
             readable.extend(cwd.canonicalize().ok().filter(|real| real != cwd));
             args = crate::agy::reader_args(&readable, hidden);
@@ -665,8 +659,13 @@ mod tests {
             assert!(line.contains(&format!("\"{denied}\"=\"none\"")), "{denied}");
         }
         assert!(!line.contains("--sandbox"), "a sandbox mode would replace the profile and read the whole disk");
-        assert!(command(Provider::Codex, &settings, cwd, &["/walled".into()], &hidden, "p".into()).is_err());
-        assert!(command(Provider::Agy, &settings, cwd, &["/walled".into()], &hidden, "p".into()).is_err());
+        let (_, walled) = command(Provider::Codex, &settings, cwd, &["/walled".into()], &hidden, "p".into()).unwrap();
+        assert!(walled.join(" ").contains("\"/walled\"=\"none\""));
+        let asked = vec!["--sandbox".to_string(), "--print=p".into()];
+        let (program, confined) = crate::agy::walled_reader(&["/walled".into()], Path::new("/data/reader"), &settings, asked);
+        assert_eq!(program, crate::confine::PROGRAM);
+        assert!(confined.contains(&"--no-server".into()) && !confined.contains(&"--sandbox".into()));
+        assert!(confined.iter().any(|a| a.ends_with("=/walled")));
         let (_, agy) = command(Provider::Agy, &settings, cwd, &[], &hidden, "p".into()).unwrap();
         let rules: Value = serde_json::from_str(&agy[agy.iter().position(|a| a == "--settings").unwrap() + 1]).unwrap();
         assert_eq!(rules["permissions"]["allow"], json!(["read_file(/work/app)"]));

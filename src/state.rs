@@ -13,14 +13,6 @@ pub enum Provider {
 impl Provider {
     pub const ALL: [Provider; 4] = [Provider::Claude, Provider::Codex, Provider::Agy, Provider::Copilot];
 
-    pub fn can_fix(self) -> bool {
-        matches!(self, Self::Claude | Self::Codex)
-    }
-
-    pub fn can_wall(self) -> bool {
-        matches!(self, Self::Claude | Self::Codex)
-    }
-
     pub fn name(self) -> &'static str {
         match self {
             Provider::Claude => "claude",
@@ -933,11 +925,6 @@ impl Thread {
         self.harness.pull.fixing.is_some()
     }
 
-    /// Whether this thread may run on `provider`: Antigravity shows leo no command before it runs.
-    pub fn allows(&self, provider: Provider) -> bool {
-        (!self.walled || provider.can_wall()) && (!self.fixing() || provider.can_fix())
-    }
-
     /// Whether a finished fix has yet to be committed.
     pub fn uncommitted(&self) -> bool {
         self.harness.pull.fixing.as_ref().is_some_and(|f| f.from.is_some()) && self.status == Status::Idle && !self.last_turn_stopped
@@ -1688,7 +1675,7 @@ impl State {
         let projects: Vec<_> = self.projects.iter().filter(|p| p.id != t.project).map(|p| real(p.path.clone().into())).collect();
         let homes: Vec<_> = std::fs::read_dir(data.with_extension("captains")).into_iter().flatten().flatten().map(|e| real(e.path())).collect();
         let history = user.iter().flat_map(|home| {
-            [".codex/sessions", ".codex/archived_sessions", ".codex/history.jsonl", ".claude/history.jsonl"].map(|name| home.join(name))
+            [".codex/sessions", ".codex/archived_sessions", ".codex/history.jsonl", ".claude/history.jsonl", ".gemini", ".copilot/session-state"].map(|name| home.join(name))
         });
         let transcripts = user.iter().flat_map(|home| {
             let others: Vec<String> = projects.iter().chain(&homes).filter(|p| !keep.contains(p)).map(|p| transcript_slug(p)).collect();

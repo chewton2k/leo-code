@@ -2555,7 +2555,6 @@ pub(crate) mod pull_worktree_tests {
         assert!(!core.runs_foreign_code(&worker));
         core.edit(&id, |t| t.cwd = Some(path.clone()));
         assert!(core.runs_foreign_code(&id) && core.runs_foreign_code(&worker));
-        assert!(crate::agy::send(&core, &id, 0, "go", &[]).unwrap_err().contains("fork's own settings"));
         remove_worktree(&repo, &path).unwrap();
         restore_worktree(&repo, &path, &fix, "leo/pr-42").unwrap();
         assert!(!dir.0.join("hooked").exists(), "a pull request's own hook ran when its worktree came back");

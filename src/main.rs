@@ -6,6 +6,7 @@ mod codex;
 mod copilot;
 mod compact;
 mod computer;
+mod confine;
 mod core;
 mod draft;
 mod driver;

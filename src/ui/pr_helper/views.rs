@@ -363,17 +363,15 @@ pub(super) fn fix_button(ui: &mut Ui, app: &mut App, pull: &PullInfo, only: &Pr,
         ui.label(RichText::new(if committing && !busy { "Committing…" } else { "Fixing…" }).size(12.0).color(p().agent));
         return;
     }
-    let tip = if !t.provider.can_fix() {
-        "This provider cannot run an isolated fix. Switch this thread to Claude or Codex."
-    } else if busy {
+    let tip = if busy {
         "Waiting for the agent to finish"
     } else if pull.pr.fork {
         "Send this to the branch's thread. This PR is from a fork, so you review, commit and push the fix"
     } else {
         "Send this to the branch's thread. leo commits the fix and you push it"
     };
-    let styled = if look == FixLook::Primary { button(p().on_accent, p().accent) } else { button(p().text, if busy || !t.provider.can_fix() { p().tint } else { Color32::TRANSPARENT }) };
-    if ui.add_enabled(!busy && t.provider.can_fix(), styled).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+    let styled = if look == FixLook::Primary { button(p().on_accent, p().accent) } else { button(p().text, if busy { p().tint } else { Color32::TRANSPARENT }) };
+    if ui.add_enabled(!busy, styled).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
         app.core.fix_pull(&t.id, &target.cwd, only, true);
     }
 }

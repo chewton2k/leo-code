@@ -139,7 +139,7 @@ pub fn may_watch(t: &Thread) -> bool {
 }
 
 pub fn may_fix_alone(t: &Thread, pr: &Pr) -> bool {
-    may_watch(t) && !pr.fork && t.provider.can_fix()
+    may_watch(t) && !pr.fork
 }
 
 impl Core {
@@ -394,10 +394,6 @@ impl Core {
     /// Claim the try and start its turn in one saved step, so neither a restart nor a message sent meanwhile can repeat it.
     fn begin_fix(&self, thread: &str, pr: &Pr, request: String, auto: bool, mark_tried: bool) -> Option<TurnStart> {
         self.ensure_loaded(thread);
-        if self.lock().thread(thread).is_some_and(|t| !t.provider.can_fix()) {
-            self.notice(thread, "This provider cannot run an isolated fix. Switch this thread to Claude or Codex.");
-            return None;
-        }
         let claimed = self.update(|st| {
             let t = st.thread(thread)?;
             if !free(st, t) || t.uncommitted() || !may_watch(t) || auto && (t.archived || !t.harness.pull.fix) || !st.settings.prefs(t.provider).enabled {
@@ -432,7 +428,7 @@ impl Core {
             return None;
         }
         let start = self.update(|st| {
-            let idle = st.thread(thread).is_some_and(|t| free(st, t) && t.provider.can_fix());
+            let idle = st.thread(thread).is_some_and(|t| free(st, t));
             let t = st.thread_mut(thread).filter(|_| idle)?;
             (t.harness.pokes, t.archived) = (0, false);
             self.cancel_measure(t);

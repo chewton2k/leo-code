@@ -759,9 +759,9 @@ pub(crate) fn codex_tier_model(core: &Core, tier: &str) -> String {
     tier_model(tier, live, &core.lock().codex_models)
 }
 
-fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, gated: bool, auto: bool) -> Result<(Provider, String, &'static str, Option<String>), String> {
+fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, auto: bool) -> Result<(Provider, String, &'static str, Option<String>), String> {
     let st = core.lock();
-    let mut enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled && (p != Provider::Copilot || crate::copilot::available(&st)) && !(gated && (!p.can_wall() || !p.can_fix())) && !(auto && st.settings.auto_skip.contains(&p))).collect();
+    let mut enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled && (p != Provider::Copilot || crate::copilot::available(&st)) && !(auto && st.settings.auto_skip.contains(&p))).collect();
     if enabled.is_empty() {
         return Err("delegation is disabled in settings".into());
     }
@@ -781,8 +781,6 @@ fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, gated: bool
     let redirect = provider.and_then(|p| {
         let why = if !st.settings.prefs(p).enabled {
             "is disabled"
-        } else if gated && (!p.can_wall() || !p.can_fix()) {
-            "cannot show leo its commands before they run"
         } else if !enabled.contains(&p) {
             "is at its usage limit"
         } else {
@@ -1145,7 +1143,7 @@ fn job_model(core: &Core, captain: &str, size: &str) -> Option<(Provider, String
     let rank = model_rank(core, provider, &own);
     let want = TIERS.iter().position(|t| *t == size);
     let cheaper = rank.zip(want).filter(|(rank, want)| want < rank && size != "large").and_then(|(rank, _)| {
-        let (routed, model, effort, _) = worker_route(core, size, Some(provider), false, false).ok()?;
+        let (routed, model, effort, _) = worker_route(core, size, Some(provider), false).ok()?;
         let fits = routed == provider && model_rank(core, routed, &model).is_some_and(|r| r < rank);
         fits.then(|| (model, Some(effort.to_string()).filter(|e| !e.is_empty())))
     });
@@ -1298,11 +1296,10 @@ fn delegate(
         let advisor = scout && !advising;
         let capped = cap_tier(&asked, lead, advisor);
         let tier = capped.unwrap_or(&asked);
-        let gated = core.lock().thread(parent).is_some_and(|t| t.walled || t.fixing());
         let (prov, model, effort, redirect) = if fixed {
             (lead_provider, lead_model.clone(), "", None)
         } else {
-            worker_route(core, tier, provider, gated, auto)?
+            worker_route(core, tier, provider, auto)?
         };
         // A profile's model and effort apply only on the provider it was written for.
         let routed_profile = profile.filter(|p| !fixed && profile_provider(p).is_none_or(|w| w == prov));
@@ -1323,7 +1320,7 @@ fn delegate(
             if prov == lead_provider {
                 (lead_provider, lead_model, effort)
             } else {
-                let (own, model, effort, _) = worker_route(core, tier, Some(lead_provider), gated, auto)?;
+                let (own, model, effort, _) = worker_route(core, tier, Some(lead_provider), auto)?;
                 if own != lead_provider {
                     return Err(format!("No {} worker model could be verified within the lead's model limit", prov.name()).into());
                 }
@@ -1333,8 +1330,8 @@ fn delegate(
         };
         if prov == Provider::Copilot {
             let st = core.lock();
-            if gated || !crate::copilot::available(&st) {
-                return Err("Copilot workers require an unrestricted thread, fresh monthly quota above 5% and paid overage disabled at GitHub".to_string().into());
+            if !crate::copilot::available(&st) {
+                return Err("Copilot workers require fresh monthly quota above 5% and paid overage disabled at GitHub".to_string().into());
             }
         }
         if isolate && worktree.is_none() {
@@ -2773,7 +2770,7 @@ mod tests {
         c.update(|st| st.settings.task_routing = true);
         let later = crate::core::unix_now() + 3600;
         let full = |resets_at| Some(Limits { used_percent: 100.0, window_mins: Some(300), resets_at: Some(resets_at) });
-        let routed = |tier: &str, asked| worker_route(&c, tier, asked, false, false).map(|(p, _, _, note)| (p, note)).unwrap();
+        let routed = |tier: &str, asked| worker_route(&c, tier, asked, false).map(|(p, _, _, note)| (p, note)).unwrap();
         c.update(|st| st.codex_limits = full(later));
         assert_eq!(routed("small", None), (Claude, None));
         assert_eq!(routed("small", Some(Codex)), (Claude, Some("codex is at its usage limit. Routed this worker to claude.".into())));
@@ -2803,7 +2800,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unverified_model_never_falls_back_to_a_spent_or_walled_lead_provider() {
+    fn an_unverified_model_never_falls_back_to_a_spent_lead_provider() {
         let (c, _dir) = core();
         let later = crate::core::unix_now() + 3600;
         let spent_lead = parent(&c, 0);
@@ -2815,16 +2812,6 @@ mod tests {
         let err = run(&c, &spent_lead, "return leo.delegate({task: T, tier: 'small', pack: false})").unwrap_err();
         assert!(err.contains("could be verified"), "{err}");
         assert_eq!(c.lock().threads.len(), 1);
-
-        let walled_lead = c.new_thread(&c.open_project("/tmp"), Provider::Agy, "gemini-helium", None);
-        c.edit(&walled_lead, |t| t.walled = true);
-        c.update(|st| {
-            st.claude_limits.clear();
-            st.settings.agy.enabled = true;
-        });
-        let err = run(&c, &walled_lead, "return leo.delegate({task: T, tier: 'small', pack: false})").unwrap_err();
-        assert!(err.contains("could be verified"), "{err}");
-        assert_eq!(c.lock().threads.len(), 2);
     }
 
     #[test]
@@ -3324,10 +3311,10 @@ mod tests {
             let description = list["result"]["tools"][0]["description"].as_str().unwrap().to_ascii_lowercase();
             assert!(description.contains(enabled.name()) && !description.contains(disabled.name()));
             for tier in ["small", "medium", "large"] {
-                let (provider, model, effort, notice) = worker_route(&c, tier, None, false, false).unwrap();
+                let (provider, model, effort, notice) = worker_route(&c, tier, None, false).unwrap();
                 assert_eq!((provider, model.as_str(), effort), route(tier, Some(enabled), "default").unwrap());
                 assert!(notice.is_none());
-                let (provider, model, effort, notice) = worker_route(&c, tier, Some(disabled), false, false).unwrap();
+                let (provider, model, effort, notice) = worker_route(&c, tier, Some(disabled), false).unwrap();
                 assert_eq!((provider, model.as_str(), effort), route(tier, Some(enabled), "default").unwrap());
                 assert_eq!(notice.unwrap(), format!("{} is disabled. Routed this worker to {}.", disabled.name(), enabled.name()));
             }
@@ -3346,7 +3333,7 @@ mod tests {
         for (tier, model, effort) in
             [("small", "cached-terra", "high"), ("medium", "cached-sol", "medium"), ("large", "cached-astra", "high")]
         {
-            let (provider, picked, actual_effort, _) = worker_route(&c, tier, Some(Provider::Codex), false, false).unwrap();
+            let (provider, picked, actual_effort, _) = worker_route(&c, tier, Some(Provider::Codex), false).unwrap();
             assert_eq!((provider, picked.as_str(), actual_effort), (Provider::Codex, model, effort));
         }
         assert!(c.codex.lock().unwrap().is_none());
@@ -3828,7 +3815,7 @@ mod tests {
         ask(", provider: 'agy'").unwrap();
         assert!(!ask(", key: 'a'").unwrap().contains(&before), "a worker from before the fix has no guard");
         let made: Vec<Provider> = c.lock().children(&lead).filter(|t| t.fixing()).map(|t| t.provider).collect();
-        assert!(made.len() == 2 && !made.contains(&Provider::Agy), "{made:?}");
+        assert!(made.len() == 2 && made.contains(&Provider::Agy), "{made:?}");
         assert!(run_with(&c, &lead, &format!("leo.send('{before}', 'push it')"), RUN_LIMIT, |_, _, _| {}).is_err());
         assert!(ask(", isolate: true").is_err());
     }

@@ -393,11 +393,15 @@ fn action(name: &str, input: &Value) -> Option<(&'static str, Value)> {
     })
 }
 
-fn sandbox(cwd: &str, tokens: &Path) -> Result<sdk::rpc::SandboxConfig, String> {
+fn sandbox(cwd: &str, tokens: &Path, walls: &[PathBuf], fixing: bool) -> Result<sdk::rpc::SandboxConfig, String> {
     let folder = gate::resolve(Path::new(cwd));
     let mut kept: Vec<_> = [".git", ".claude", ".codex", ".agents", ".copilot", ".mcp.json"].map(|name| folder.join(name)).into();
     kept.extend([crate::state::git_entry(&folder), crate::state::git_common_dir(&folder)].into_iter().flatten().map(|p| gate::resolve(&p)));
+    if fixing {
+        kept.extend(crate::git::guarded(cwd));
+    }
     let mut hidden = vec![tokens.to_path_buf(), gate::resolve(tokens)];
+    hidden.extend_from_slice(walls);
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         hidden.extend(crate::state::SECRETS.map(|name| home.join(name)));
         kept.extend([".cargo", ".rustup"].map(|name| home.join(name)));
@@ -451,7 +455,7 @@ impl Host {
         let st = self.core.lock();
         st.settings.copilot.enabled
             && st.thread(&self.id).is_some_and(|t| {
-                t.active_turn(self.turn) && t.provider == Provider::Copilot && t.allows(t.provider) && t.status != Status::Stopping
+                t.active_turn(self.turn) && t.provider == Provider::Copilot && t.status != Status::Stopping
             })
     }
 
@@ -481,7 +485,11 @@ impl Host {
             .map(String::from)
             .into(),
         );
-        permissions.sandbox = Some(sandbox(cwd, endpoint.dir())?);
+        let (walls, fixing) = {
+            let st = self.core.lock();
+            st.thread(&self.id).map(|t| (st.walls(t, self.core.store.dir()), t.fixing())).unwrap_or_default()
+        };
+        permissions.sandbox = Some(sandbox(cwd, endpoint.dir(), &walls, fixing)?);
         hooks.handlers = Some(self.clone());
         permissions.on_request = Some(self.clone());
         interaction.on_user_input_request = Some(self.clone());
@@ -532,10 +540,10 @@ impl Host {
         {
             return true;
         }
-        let (mut t, cwd) = {
+        let (mut t, cwd, walls) = {
             let st = self.core.lock();
             let Some(t) = st.thread(&self.id) else { return false };
-            (t.summary(), thread_dir(&st, t))
+            (t.summary(), thread_dir(&st, t), st.walls(t, self.core.store.dir()))
         };
         t.scout |= self.planning.load(Ordering::Acquire);
         if cwd.is_empty()
@@ -549,7 +557,8 @@ impl Host {
                 return false;
             }
             let file = Path::new(&cwd).join(file);
-            if self.core.mcp.get().is_some_and(|m| gate::resolve(&file).starts_with(gate::resolve(m.dir()))) {
+            let real = gate::resolve(&file);
+            if walls.iter().any(|wall| real.starts_with(wall)) || self.core.mcp.get().is_some_and(|m| real.starts_with(gate::resolve(m.dir()))) {
                 return false;
             }
             if (!raw["resolvedPath"].is_null()
@@ -911,9 +920,6 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
     let (t, cwd, plan) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(()) };
-        if !t.allows(Provider::Copilot) {
-            return Err("Copilot cannot run global captains, walled jobs or PR fixes. Switch to Claude or Codex.".into());
-        }
         (t.summary(), thread_dir(&st, t), planning(t, t.handoff.as_deref(), text))
     };
     if cwd.is_empty() {
@@ -952,6 +958,7 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
 
 pub struct Once<'a> {
     pub folder: Option<&'a str>,
+    pub walls: &'a [PathBuf],
     pub model: &'a str,
     pub small: bool,
     pub attended: bool,
@@ -1098,7 +1105,9 @@ fn model_id(chosen: &str) -> &str {
 pub fn read_only(core: &Core, once: Once, prompt: &str, wanted: &dyn Fn() -> bool) -> Result<String, String> {
     let path = binary(core)?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let reader = Arc::new(Reader::new(once.folder.map(Path::new), home.as_deref(), &core.store.dir().join("mcp"))?);
+    let mut reader = Reader::new(once.folder.map(Path::new), home.as_deref(), &core.store.dir().join("mcp"))?;
+    reader.hidden.extend_from_slice(once.walls);
+    let reader = Arc::new(reader);
     let cwd = reader.folder.clone().unwrap_or_else(std::env::temp_dir);
     let cwd = cwd.to_str().ok_or("Copilot needs a UTF-8 folder path")?;
     let model = model_id(once.model);
@@ -1207,10 +1216,25 @@ mod tests {
         assert_eq!(h.core.lock().thread(&worker).unwrap().provider, Provider::Copilot);
     }
 
+    #[tokio::test]
+    async fn a_walled_thread_cannot_view_or_edit_another_project() {
+        let h = host();
+        let other = TestDir::new();
+        std::fs::create_dir_all(&other.0).unwrap();
+        std::fs::write(other.0.join("notes"), "n").unwrap();
+        h.core.open_project(other.0.to_str().unwrap());
+        let theirs = json!({"path": other.0.join("notes")});
+        assert!(h.permit("view", &theirs, false).await);
+        h.core.edit(&h.id, |t| t.walled = true);
+        assert!(!h.permit("view", &theirs, false).await);
+        let config = serde_json::to_value(sandbox("/tmp", &other.0, &[other.0.join("wall")], true).unwrap()).unwrap();
+        assert!(config["userPolicy"]["filesystem"]["deniedPaths"].as_array().unwrap().contains(&json!(other.0.join("wall"))));
+    }
+
     #[test]
     fn the_sandbox_closes_developer_folders_and_secrets() {
         let dir = TestDir::new();
-        let config = serde_json::to_value(sandbox(dir.0.to_str().unwrap(), &dir.0).unwrap()).unwrap();
+        let config = serde_json::to_value(sandbox(dir.0.to_str().unwrap(), &dir.0, &[], false).unwrap()).unwrap();
         assert_eq!((&config["allowDevToolAccess"], &config["allowBypass"]), (&json!(false), &json!(false)));
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
         let listed = |key: &str, path: &str| config["userPolicy"]["filesystem"][key].as_array().unwrap().contains(&json!(home.join(path)));
@@ -1345,8 +1369,6 @@ mod tests {
             assert!(!t.independent(Provider::Codex));
             t.served_models = vec!["unknown".into()];
             assert_eq!(Provider::ALL.into_iter().filter(|&p| t.independent(p)).collect::<Vec<_>>(), [Provider::Copilot]);
-            t.walled = true;
-            assert!(!t.independent(Provider::Copilot));
         });
     }
 
@@ -1465,16 +1487,8 @@ mod tests {
     }
 
     #[test]
-    fn forbidden_threads_and_missing_cli_fail_before_spawn() {
+    fn a_missing_cli_fails_the_turn() {
         let h = host();
-        h.core.edit(&h.id, |t| t.walled = true);
-        assert!(send(&h.core, &h.id, h.turn, "test", &[]).unwrap_err().contains("walled"));
-        h.core.edit(&h.id, |t| {
-            t.walled = false;
-            t.harness.pull.fixing = Some(Default::default());
-        });
-        assert!(send(&h.core, &h.id, h.turn, "test", &[]).unwrap_err().contains("PR fixes"));
-        h.core.edit(&h.id, |t| t.harness.pull.fixing = None);
         h.core.update(|st| st.settings.copilot.path = "/nonexistent/leo-copilot-test".into());
         let why = send(&h.core, &h.id, h.turn, "test", &[]).unwrap_err();
         h.core.end_turn(&h.id, h.turn, TurnEnd::SendFailed(why));

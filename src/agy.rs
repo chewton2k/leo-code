@@ -2,6 +2,7 @@
 //! process per active thread, mirroring `claude.rs` with `--resume`, `--model`, `--effort`, and live
 //! model/quota discovery via `agy models` and `agy usage`.
 
+use crate::confine::{Confine, Locked};
 use crate::core::{Core, TurnEnd, kill_group, kill_group_and_wait};
 use crate::state::{Helper, HelperStatus, Item, Kind, Provider, Question, Settings, State, Status, Step, StepStatus, Thread, thread_dir, truncate};
 use serde_json::{Value, json};
@@ -144,14 +145,22 @@ pub(crate) fn model_for(tier: &str, listed: &[(String, String)]) -> String {
 fn session_rules(saved: Option<&str>, t: &Thread) -> Value {
     let saved = saved.and_then(|text| serde_json::from_str::<Value>(text).ok());
     let mut rules = saved.map(|v| v["permissions"].clone()).filter(Value::is_object).unwrap_or_else(|| json!({}));
-    let denied: &[&str] = if t.scout {
-        &["write_file(*)", "command(*)"]
+    let mut denied: Vec<String> = if t.scout {
+        vec!["write_file(*)".into(), "command(*)".into()]
     } else if t.ask_push {
-        &["command(git push)", "command(gh pr)"]
+        vec!["command(git push)".into(), "command(gh pr)".into()]
     } else {
-        &[]
+        vec![]
     };
-    for (list, added) in [("allow", &["mcp(leo/leo_run)"][..]), ("deny", denied)] {
+    if t.walled || t.fixing() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        denied.push(format!("read_file({home}/.gemini)"));
+        if t.fixing() {
+            denied.extend(["command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"].map(String::from));
+            denied.push(format!("read_file({home}/Library/Keychains)"));
+        }
+    }
+    for (list, added) in [("allow", vec!["mcp(leo/leo_run)".to_string()]), ("deny", denied)] {
         if added.is_empty() {
             continue;
         }
@@ -160,6 +169,39 @@ fn session_rules(saved: Option<&str>, t: &Thread) -> Value {
         rules[list] = all.into();
     }
     json!({"permissions": rules})
+}
+
+fn confinement(fixing: bool, foreign: bool, walls: &[PathBuf], cwd: &str, leo: Option<&Path>, exe: &Path) -> Option<Confine> {
+    if walls.is_empty() && !fixing && !foreign {
+        return None;
+    }
+    let folder = Path::new(cwd);
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let mut hidden = walls.to_vec();
+    if fixing || foreign {
+        hidden.extend([".agents", ".gemini"].map(|name| folder.join(name)));
+    }
+    let locked = fixing.then(|| {
+        hidden.extend(["AGENTS.md", "GEMINI.md"].map(|name| folder.join(name)));
+        let mut guarded = crate::git::guarded(cwd);
+        guarded.extend([".claude", ".codex", ".mcp.json"].map(|name| folder.join(name)));
+        Locked {
+            writable: vec![folder.to_path_buf(), home.join(".gemini"), "/private/tmp".into(), "/private/var/folders".into()],
+            guarded,
+            runs: vec![exe.to_path_buf(), "/usr/bin/security".into()],
+        }
+    });
+    let mut readable = vec![home.join("Library/Keychains")];
+    readable.extend(leo.map(Path::to_path_buf));
+    Some(Confine { hidden, readable, state: vec![home.join(".gemini")], locked })
+}
+
+pub(crate) fn walled_reader(walls: &[PathBuf], folder: &Path, settings: &Settings, mut args: Vec<String>) -> (&'static str, Vec<String>) {
+    args.retain(|a| a != "--sandbox");
+    args.insert(0, "--no-server".into());
+    let exe = crate::env::resolve("agy", &settings.agy.path).unwrap_or_else(|| "agy".into());
+    let confine = confinement(false, false, walls, "", Some(folder), &exe).unwrap_or_default();
+    (crate::confine::PROGRAM, confine.wrap(&exe, args))
 }
 
 const READER_BLOCKED: &str = "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|search_web|read_url_content|generate_image|browser.*|invoke_subagent|define_subagent|manage_subagents|manage_task|run_workflow|schedule|send_message|swarm|ask_question|list_resources|read_resource";
@@ -523,15 +565,21 @@ pub fn load_models(core: &Arc<Core>) {
 }
 
 fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>, String> {
-    let (thread, settings, cwd) = {
+    let (thread, settings, cwd, walls) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(None) };
-        (t.summary(), crate::state::Settings { autonomous: st.autonomous(t), ..st.settings.clone() }, thread_dir(&st, t))
+        let walls = st.walls(t, core.store.dir());
+        (t.summary(), crate::state::Settings { autonomous: st.autonomous(t), ..st.settings.clone() }, thread_dir(&st, t), walls)
     };
+    let foreign = core.runs_foreign_code(id);
     let dir = if Path::new(&cwd).is_dir() { cwd } else { std::env::var("HOME").unwrap_or_else(|_| "/".into()) };
     let saved = std::env::var_os("HOME").and_then(|home| std::fs::read_to_string(Path::new(&home).join(".gemini/antigravity-cli/settings.json")).ok());
     let rules = session_rules(saved.as_deref(), &thread);
-    let launched = launch_key(&thread, &settings, &rules, &dir);
+    let exe = crate::env::resolve("agy", &settings.agy.path).unwrap_or_else(|| "agy".into());
+    let leo = core.mcp.get().map(|endpoint| endpoint.agy_folder(id));
+    let confine = confinement(thread.fixing(), foreign, &walls, &dir, leo.as_deref(), &exe);
+    let mut launched = launch_key(&thread, &settings, &rules, &dir);
+    launched.extend(confine.iter().map(|c| format!("{c:?}")));
     let running = core.agy.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
     if let Some(p) = running {
         if p.launched == launched {
@@ -543,7 +591,16 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
         core.edit(id, Thread::stop_helpers);
     }
     let (folder, token) = core.mcp.get().map(|endpoint| endpoint.agy_config(id)).transpose()?.unzip();
-    let (mut child, stderr) = crate::core::spawn(core, "agy", &args(&thread, &settings, folder.as_deref(), &rules), &dir, &[])?;
+    let mut argv = args(&thread, &settings, folder.as_deref(), &rules);
+    let program = match &confine {
+        Some(confine) => {
+            argv.insert(0, "--no-server".into());
+            argv = confine.wrap(&exe, argv);
+            crate::confine::PROGRAM
+        }
+        None => "agy",
+    };
+    let (mut child, stderr) = crate::core::spawn(core, program, &argv, &dir, &[])?;
     let pid = child.id();
     let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("agy stdin missing")?));
     let stdout = child.stdout.take().ok_or("agy stdout missing")?;
@@ -712,13 +769,6 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
 pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]) -> Result<(), String> {
     if text.is_empty() && images.is_empty() {
         return Err("empty message".into());
-    }
-    if let Some(walled) = core.lock().thread(id).filter(|t| !t.allows(Provider::Agy)).map(|t| t.walled) {
-        let why = if walled { "keep a captain inside its project" } else { "show leo each command of a fix before it runs" };
-        return Err(format!("Antigravity cannot {why}. Switch this thread to Claude or Codex."));
-    }
-    if core.runs_foreign_code(id) {
-        return Err("Antigravity would load this fork's own settings. Switch this thread to Claude or Codex.".into());
     }
     let Some(p) = ensure(core, id, turn)? else { return Ok(()) };
     *p.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
@@ -1198,14 +1248,56 @@ read line
     }
 
     #[test]
-    fn a_walled_thread_is_refused_before_antigravity_starts() {
+    fn a_walled_thread_runs_antigravity_that_cannot_read_another_project() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = crate::core::tests::TestDir::new();
+        let projects = crate::core::tests::TestDir::new();
         let core = dir.core();
-        let project = core.open_project("/tmp");
+        let (own, other) = (projects.0.join("own"), projects.0.join("other"));
+        for folder in [&own, &other] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("notes"), "n").unwrap();
+        }
+        let script = own.join("agy");
+        let reads = |folder: &Path| format!("cat '{}' >/dev/null 2>&1 && echo yes || echo no", folder.join("notes").display());
+        std::fs::write(&script, format!("#!/bin/sh\nread line\nmine=$({})\ntheirs=$({})\necho '{{\"event\":\"step_update\",\"step_update\":{{\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"text_delta\":\"mine='\"$mine\"' theirs='\"$theirs\"'\"}}}}'\necho '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"\"}}}}'\nread line\n", reads(&own), reads(&other))).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.update(|st| (st.settings.agy.enabled, st.settings.agy.path) = (true, script.to_string_lossy().into_owned()));
+        core.open_project(&other.to_string_lossy());
+        let project = core.open_project(&own.to_string_lossy());
         let id = core.new_thread(&project, Provider::Agy, "default", None);
         core.edit(&id, |t| t.walled = true);
-        let err = send(&core, &id, 1, "hi", &[]).unwrap_err();
-        assert!(err.contains("Claude or Codex"), "{err}");
+        core.send(&id, "read both");
+        wait_until_idle(&core, &id);
+        let st = core.lock();
+        let said: Vec<&str> = st.thread(&id).unwrap().items.iter().map(|i| i.text.as_str()).collect();
+        assert!(said.contains(&"mine=yes theirs=no"), "{said:?}");
+    }
+
+    #[test]
+    fn a_fix_locks_antigravity_down_and_an_ordinary_thread_runs_as_before() {
+        let exe = Path::new("/usr/local/bin/agy");
+        assert!(confinement(false, false, &[], "/work", None, exe).is_none());
+        let walled = confinement(false, false, &["/other".into()], "/work", None, exe).unwrap();
+        assert!(walled.locked.is_none() && walled.hidden.contains(&"/other".into()));
+        let fix = confinement(true, false, &[], "/work", None, exe).unwrap();
+        assert!(fix.hidden.contains(&"/work/.agents".into()) && fix.hidden.contains(&"/work/AGENTS.md".into()));
+        let locked = fix.locked.unwrap();
+        assert_eq!(locked.runs, [exe.to_path_buf(), "/usr/bin/security".into()]);
+        assert!(locked.guarded.contains(&"/work/.git".into()));
+        let fork = confinement(false, true, &[], "/work", None, exe).unwrap();
+        assert!(fork.locked.is_none() && fork.hidden.contains(&"/work/.agents".into()));
+
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let id = core.new_thread(&core.open_project("/tmp"), Provider::Agy, "default", None);
+        let mut t = core.lock().thread(&id).unwrap().summary();
+        let denied = |t: &Thread| session_rules(None, t)["permissions"]["deny"].to_string();
+        assert!(!denied(&t).contains("command(*)"));
+        t.harness.pull.fixing = Some(Default::default());
+        for need in ["command(*)", "mcp(*)", "read_url(*)", "execute_url(*)", ".gemini", "Library/Keychains"] {
+            assert!(denied(&t).contains(need), "{need}");
+        }
     }
 
     #[test]
