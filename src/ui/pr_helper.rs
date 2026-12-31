@@ -1150,18 +1150,19 @@ impl Detail {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let more = icon_button(ui, icon::DOTS_THREE, "Pull request actions", false, true);
                 egui::Popup::menu(&more).show(|ui| {
-                    if ui.button("Refresh").clicked() {
+                    menu_list(ui);
+                    if menu_item(ui, icon::ARROW_CLOCKWISE, "Refresh", "", p().text).clicked() {
                         menu = Some(Menu::Refresh);
                     }
                     if let Some(url) = &self.url
-                        && ui.button("Open on GitHub").clicked()
+                        && menu_item(ui, icon::GITHUB_LOGO, "Open on GitHub", "", p().text).clicked()
                     {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                     }
-                    if pull.is_some() && ui.button("Add comment").clicked() {
+                    if pull.is_some() && menu_item(ui, icon::CHAT_CIRCLE, "Add comment", "", p().text).clicked() {
                         menu = Some(Menu::Comment);
                     }
-                    if pull.as_ref().is_some_and(|p| !p.mine) && ui.button("Describe with AI").clicked() {
+                    if pull.as_ref().is_some_and(|p| !p.mine) && menu_item(ui, icon::SPARKLE, "Describe with AI", "", p().text).clicked() {
                         menu = Some(Menu::Describe);
                     }
                 });

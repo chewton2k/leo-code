@@ -2473,20 +2473,20 @@ impl App {
         let path = tool_path(&item.text);
         if let Some(path) = path {
             resp.context_menu(|ui| {
-                menu_rows(ui);
+                menu_list(ui);
                 let abs = if path.starts_with('/') {
                     path
                 } else if let Some(root) = self.work_dir() {
                     format!("{root}/{path}")
                 } else {
-                    ui.label("Worktree unavailable");
+                    menu_heading(ui, "Worktree unavailable");
                     return;
                 };
-                if ui.button("Copy path").clicked() {
+                if menu_item(ui, icon::COPY, "Copy path", "", p().text).clicked() {
                     ui.ctx().copy_text(abs.clone());
                     ui.close();
                 }
-                if ui.button("Show in Finder").clicked() {
+                if menu_item(ui, icon::FOLDER_OPEN, "Show in Finder", "", p().text).clicked() {
                     // A thread reaps the child; the UI never waits on it.
                     std::thread::spawn(move || {
                         let _ = std::process::Command::new("open").arg("-R").arg(abs).status();

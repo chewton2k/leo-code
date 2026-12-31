@@ -572,19 +572,16 @@ impl GitHistory {
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), TOOLBAR_HEIGHT), Layout::right_to_left(Align::Center), |ui| {
             let filter = toggle_button(ui, icon::FUNNEL_SIMPLE, "Git history filters and legend", "", self.fold);
             hot.insert("git-history-filter", filter.rect);
-            egui::Popup::menu(&filter).width(210.0).show(|ui| {
+            egui::Popup::menu(&filter).show(|ui| {
+                menu_list(ui);
                 if let Some(default) = default {
-                    ui.horizontal(|ui| {
-                        ui.label("Fold merged").on_hover_text(format!("Show only {} and work that is not merged yet", default.name));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            switch(ui, "Fold merged", &mut self.fold);
-                            hot.insert("git-history-fold", ui.min_rect());
-                        });
-                    });
+                    let row = menu_switch(ui, "Fold merged", &mut self.fold);
+                    hot.insert("git-history-fold", row.inner.1);
+                    row.response.on_hover_text(format!("Show only {} and work that is not merged yet", default.name));
                     ui.separator();
                 }
                 if let Some((_, _, view)) = &self.view {
-                    self.legend(ui, graph, view, p().raised);
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| self.legend(ui, graph, view, p().raised));
                 }
             });
             if let Some(default) = default {
@@ -599,10 +596,9 @@ impl GitHistory {
                         .truncate()
                         .selected_text(RichText::new(name).color(p().muted))
                         .show_ui(ui, |ui| {
+                            menu_list(ui);
                             for (value, label) in [(false, "All branches"), (true, only.as_str())] {
-                                if ui.selectable_value(&mut self.only_default, value, label).clicked() {
-                                    ui.close();
-                                }
+                                menu_pick(ui, &mut self.only_default, value, label);
                             }
                         })
                 })

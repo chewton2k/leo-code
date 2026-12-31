@@ -419,8 +419,8 @@ impl App {
                 self.open_terminal_drawer();
             }
             run.context_menu(|ui| {
-                menu_rows(ui);
-                if ui.button("Remove script").clicked() {
+                menu_list(ui);
+                if menu_item(ui, icon::TRASH, "Remove script", "", p().bad).clicked() {
                     remove = Some(i);
                     ui.close();
                 }

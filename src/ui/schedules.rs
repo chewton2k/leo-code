@@ -266,7 +266,7 @@ fn action(ui: &mut Ui, glyph: &str, label: &str) -> egui::Response {
 }
 
 fn option(ui: &mut Ui, on: bool, label: &str) -> bool {
-    ui.add(Button::selectable(on, label).truncate()).clicked()
+    menu_check(ui, label, on).clicked()
 }
 
 fn section(ui: &mut Ui, label: &str) -> egui::Response {
@@ -297,8 +297,7 @@ fn dropdown(ui: &mut Ui, name: &str, chosen: &str, rows: impl FnOnce(&mut Ui)) {
     let response = ui.add(button);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, format!("{name}: {chosen}")));
     egui::Popup::menu(&response).show(|ui| {
-        ui.set_max_width(320.0);
-        menu_rows(ui);
+        menu_list(ui);
         egui::ScrollArea::vertical().max_height(240.0).show(ui, rows);
     });
 }
@@ -687,19 +686,19 @@ impl App {
         let more = tip_icon_button(ui, icon::DOTS_THREE, &format!("More for {}", s.name), true);
         self.hot.entry("schedule-more").or_insert(more.rect);
         egui::Popup::menu(&more).show(|ui| {
-            menu_rows(ui);
-            ui.set_min_width(140.0);
-            if ui.button("Duplicate").clicked() {
+            menu_list(ui);
+            if menu_item(ui, icon::COPY, "Duplicate", "", p().text).clicked() {
                 let copy = Schedule { id: uuid::Uuid::new_v4().to_string(), name: format!("{} copy", s.name), enabled: false, last_run_at: None, last_thread_id: None, missed_at: None, last_slot: None, ..s.clone() };
                 self.schedules_page_state.fresh = Some((copy.id.clone(), Instant::now()));
                 self.core.save_schedule(copy);
                 ui.close();
             }
-            if !s.spent() && ui.button(if s.enabled { "Pause" } else { "Resume" }).clicked() {
+            let (glyph, label) = if s.enabled { (icon::PAUSE, "Pause") } else { (icon::PLAY, "Resume") };
+            if !s.spent() && menu_item(ui, glyph, label, "", p().text).clicked() {
                 self.core.set_schedule_enabled(&s.id, !s.enabled);
                 ui.close();
             }
-            let delete = ui.button(RichText::new("Delete").color(p().danger));
+            let delete = menu_item(ui, icon::TRASH, "Delete", "", p().bad);
             self.hot.insert("schedule-delete", delete.rect);
             if delete.clicked() {
                 self.schedules_page_state.delete = Some(s.id.clone());

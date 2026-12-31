@@ -1767,12 +1767,13 @@ impl App {
             egui::Popup::menu(&mode_resp)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
-                    menu_rows(ui);
-                    if ui.selectable_label(!self.worktree, (ico(icon::FOLDER).size(14.0).color(p().muted), "This folder")).on_hover_text("Run directly in the project folder").clicked() {
+                    menu_list(ui);
+                    let lead = |glyph| Some(ico(glyph).size(14.0).color(p().muted).into());
+                    if menu_choice(ui, lead(icon::FOLDER), "This folder", "", !self.worktree).on_hover_text("Run directly in the project folder").clicked() {
                         self.worktree = false;
                         ui.close();
                     }
-                    if ui.selectable_label(self.worktree, (ico(icon::GIT_BRANCH).size(14.0).color(p().muted), "Separate copy")).on_hover_text("Run in its own git worktree and branch").clicked() {
+                    if menu_choice(ui, lead(icon::GIT_BRANCH), "Separate copy", "", self.worktree).on_hover_text("Run in its own git worktree and branch").clicked() {
                         self.worktree = true;
                         ui.close();
                     }
@@ -2194,10 +2195,11 @@ impl App {
                     let switches = other.is_some();
                     let more = toggle_button(ui, icon::DOTS_THREE, "More actions", "", false);
                     egui::Popup::menu(&more).show(|ui| {
-                        if switches && request.is_some() && ui.button("Retry").clicked() {
+                        menu_list(ui);
+                        if switches && request.is_some() && menu_item(ui, icon::ARROW_CLOCKWISE, "Retry", "", p().text).clicked() {
                             retry();
                         }
-                        if ui.button("Copy error").clicked() {
+                        if menu_item(ui, icon::COPY, "Copy error", "", p().text).clicked() {
                             ui.ctx().copy_text(notice.text.clone());
                         }
                     });

@@ -921,25 +921,21 @@ impl App {
         self.hot.insert("editor-tools", more.rect);
         let mut revert = false;
         egui::Popup::menu(&more).show(|ui| {
-            menu_rows(ui);
-            ui.horizontal(|ui| {
-                ui.label("Wrap long lines");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let toggled = switch(ui, "Wrap long lines", &mut self.editor.wrap);
-                    self.hot.insert("editor-wrap", ui.min_rect());
-                    if toggled {
-                        ui.close();
-                    }
-                });
-            });
-            if ui.button("Copy path").clicked() {
+            menu_list(ui);
+            let (toggled, at) = menu_switch(ui, "Wrap long lines", &mut self.editor.wrap).inner;
+            self.hot.insert("editor-wrap", at);
+            if toggled {
+                ui.close();
+            }
+            if menu_item(ui, icon::COPY, "Copy path", "", p().text).clicked() {
                 ui.ctx().copy_text(rel.to_owned());
                 self.toast_as(Tone::Good, "Copied path");
                 ui.close();
             }
             for app in self.editors().into_iter().map(Some).chain([None]) {
                 let label = app.map_or("Show in Finder".to_owned(), |app| format!("Open in {}", details::editor_name(app)));
-                if ui.button(label).clicked() {
+                let glyph = if app.is_some() { icon::ARROW_SQUARE_OUT } else { icon::FOLDER_OPEN };
+                if menu_item(ui, glyph, &label, "", p().text).clicked() {
                     if let Some(root) = self.editor.root.clone() {
                         let rel = rel.to_owned();
                         std::thread::spawn(move || {
@@ -954,7 +950,7 @@ impl App {
                     ui.close();
                 }
             }
-            if can_revert && ui.button("Revert to the saved file").clicked() {
+            if can_revert && menu_item(ui, icon::ARROW_COUNTER_CLOCKWISE, "Revert to the saved file", "", p().text).clicked() {
                 revert = true;
                 ui.close();
             }
@@ -2520,17 +2516,17 @@ impl App {
                     self.hot.entry(if staged { "staged-file" } else { "changed-file" }).or_insert(resp.rect);
                     let root = self.git_dir();
                     resp.context_menu(|ui| {
-                        menu_rows(ui);
-                        if f.status != 'D' && ui.button("Open in editor").clicked() {
+                        menu_list(ui);
+                        if f.status != 'D' && menu_item(ui, icon::ARROW_SQUARE_OUT, "Open in editor", "", p().text).clicked() {
                             *open_editor = Some(f.path.clone());
                             ui.close();
                         }
-                        if ui.button("Copy path").clicked() {
+                        if menu_item(ui, icon::COPY, "Copy path", "", p().text).clicked() {
                             ui.ctx().copy_text(f.path.clone());
                             ui.close();
                         }
                         if let Some(root) = &root
-                            && ui.button("Show in Finder").clicked()
+                            && menu_item(ui, icon::FOLDER_OPEN, "Show in Finder", "", p().text).clicked()
                         {
                             reveal_in_finder(format!("{root}/{}", f.path));
                             ui.close();
@@ -2626,9 +2622,11 @@ impl App {
                 let review = ui.add_enabled(available && enabled, egui::Button::new((RichText::new("Review").color(p().muted), ico(icon::CARET_DOWN).color(p().faint))).frame_when_inactive(false))
                     .on_disabled_hover_text(if enabled { "Wait for the current operation to finish" } else { "Enable this provider in Settings" });
                 egui::Popup::menu(&review).show(|ui| {
+                    menu_list(ui);
                     let last = crate::core::last_request(&t.items).is_some_and(|i| i.snapshot.is_some());
-                    for (label, scope) in [("Uncommitted changes", ""), ("Last turn", "last"), ("Current branch", "branch")] {
-                        if ui.add_enabled(enabled && available && (scope != "last" || last), egui::Button::new(label))
+                    for (glyph, label, scope) in [(icon::GIT_DIFF, "Uncommitted changes", ""), (icon::CLOCK_COUNTER_CLOCKWISE, "Last turn", "last"), (icon::GIT_BRANCH, "Current branch", "branch")] {
+                        if ui.add_enabled_ui(enabled && available && (scope != "last" || last), |ui| menu_item(ui, glyph, label, "", p().text))
+                            .inner
                             .on_disabled_hover_text("No checkpoint for the last turn").clicked()
                         {
                             self.core.review(&t.id, scope);

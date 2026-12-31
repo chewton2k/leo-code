@@ -256,9 +256,10 @@ impl App {
                     widgets.inactive.bg_stroke = Stroke::NONE;
                     let only = self.spend.only.map_or("All providers", plan_name);
                     egui::ComboBox::from_id_salt("usage-provider").selected_text(RichText::new(only).font(medium(14.0)).color(p().text)).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.spend.only, None, "All providers");
+                        menu_list(ui);
+                        menu_pick(ui, &mut self.spend.only, None, "All providers");
                         for provider in Provider::ALL {
-                            ui.selectable_value(&mut self.spend.only, Some(provider), plan_name(provider));
+                            menu_pick(ui, &mut self.spend.only, Some(provider), plan_name(provider));
                         }
                     });
                 });
