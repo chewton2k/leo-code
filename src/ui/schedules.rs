@@ -906,7 +906,12 @@ impl App {
             if form.worktree {
                 form_row(ui, false, "Base branch", "", |ui| {
                     if lists.branches.is_none() {
-                        skeleton_bar(ui, ui.id().with("schedule-branches-loading"), 96.0, 9.0);
+                        let skeleton = Skeleton::new(ui, ui.id().with("schedule-branches-loading"));
+                        ui.add_space(ui.spacing().button_padding.x);
+                        skeleton.block(ui, 12.0, 9.0, 3.0);
+                        let font = egui::TextStyle::Button.resolve(ui.style());
+                        let width = ui.fonts_mut(|f| f.layout_no_wrap(CURRENT_BRANCH.into(), font.clone(), p().text).size().x);
+                        skeleton.label(ui, width, font);
                         return;
                     }
                     let chosen = form.base.clone().unwrap_or_else(|| CURRENT_BRANCH.into());

@@ -104,6 +104,7 @@ pub(crate) fn classify(st: &State, t: &Thread) -> (AgentGroup, &'static str) {
 }
 
 struct PendingApproval {
+    thread: String,
     item_id: String,
     command: String,
     reason: Option<String>,
@@ -185,18 +186,22 @@ pub(crate) fn activity(t: &Thread) -> String {
 
 fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow>; AgentGroup::ALL.len()] {
     let mut sections: [Vec<AgentRow>; AgentGroup::ALL.len()] = std::array::from_fn(|_| Vec::new());
-    for t in st.threads.iter().filter(|t| !t.archived && !t.is_side_chat()) {
+    let workers = st.workers_by_lead();
+    for t in st.threads.iter().filter(|t| !t.archived && !t.is_side_chat() && !t.is_worker()) {
         let Some((project_name, false)) = st.place(t) else { continue };
-        let (group, label) = classify(st, t);
+        let crew = workers.get(t.id.as_str()).map(Vec::as_slice).unwrap_or_default();
+        let asking = crew.iter().copied().find(|w| w.status == Status::WaitingApproval).filter(|_| t.status != Status::WaitingApproval);
+        let (group, label) = match classify(st, t) {
+            _ if asking.is_some() => (AgentGroup::NeedsAttention, "Approval needed"),
+            (AgentGroup::Finished | AgentGroup::Idle, _) if crew.iter().any(|w| w.busy()) => (AgentGroup::Working, "Working"),
+            own => own,
+        };
         let quiet = st.quiet_minutes(t);
         let provider = if t.provider == Provider::Agy { t.provider.label() } else { t.provider.short_label() };
         let captain = t.captain.as_ref().filter(|_| State::is_captain_lead(t));
         let caption = captain.map(|c| c.role.as_str()).filter(|role| !role.is_empty()).unwrap_or(project_name);
         let origin = format!("{caption} · {provider}");
         let mut detail = origin.clone();
-        if t.is_worker() {
-            detail.push_str(" worker");
-        }
         if let Some((done, total)) = t.harness.progress() {
             detail.push_str(&format!(" · {done}/{total} steps"));
         }
@@ -207,10 +212,12 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
             detail.push_str(&format!(" · {}% context", t.context_percent()));
         }
         let unread = t.unread || (group == AgentGroup::Finished && t.final_text.is_some() && t.turn > seen_turn.get(&t.id).copied().unwrap_or_default());
-        let approval = (t.status == Status::WaitingApproval).then(|| {
-            t.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. })).map(|i| {
+        let from = asking.unwrap_or(t);
+        let approval = (from.status == Status::WaitingApproval).then(|| {
+            from.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. })).map(|i| {
                 let (reason, command) = super::thread::split_reason(&i.detail);
                 PendingApproval {
+                    thread: from.id.clone(),
                     item_id: i.id.clone(),
                     command: command.to_string(),
                     reason: reason.map(str::to_string),
@@ -485,10 +492,10 @@ impl App {
                                         None => allow,
                                     };
                                     if allow.clicked() {
-                                        pending_action = Some(AgentAction::Allow(agent.id.clone(), approval.item_id.clone()));
+                                        pending_action = Some(AgentAction::Allow(approval.thread.clone(), approval.item_id.clone()));
                                     }
                                     if act_ui.add(egui::Button::new(RichText::new("Deny").size(12.0).color(p().text)).fill(p().tint).corner_radius(CornerRadius::same(7)).min_size(egui::vec2(0.0, 26.0))).clicked() {
-                                        pending_action = Some(AgentAction::Deny(agent.id.clone(), approval.item_id.clone()));
+                                        pending_action = Some(AgentAction::Deny(approval.thread.clone(), approval.item_id.clone()));
                                     }
                                 }
                             } else if agent.running {
@@ -588,7 +595,7 @@ impl App {
                                                     }
                                                 } else {
                                                     if ui.add(egui::Button::new(RichText::new("Deny").size(12.0).color(p().text)).fill(p().tint).corner_radius(CornerRadius::same(7)).min_size(egui::vec2(0.0, 26.0))).clicked() {
-                                                        pending_action = Some(AgentAction::Deny(agent.id.clone(), approval.item_id.clone()));
+                                                        pending_action = Some(AgentAction::Deny(approval.thread.clone(), approval.item_id.clone()));
                                                     }
                                                     let allow = ui.add(primary_button("Allow").min_size(egui::vec2(0.0, 26.0)));
                                                     let allow = match &approval.reason {
@@ -596,7 +603,7 @@ impl App {
                                                         None => allow,
                                                     };
                                                     if allow.clicked() {
-                                                        pending_action = Some(AgentAction::Allow(agent.id.clone(), approval.item_id.clone()));
+                                                        pending_action = Some(AgentAction::Allow(approval.thread.clone(), approval.item_id.clone()));
                                                     }
                                                 }
                                             });
@@ -726,6 +733,17 @@ mod tests {
         let a_row = needs.iter().find(|r| r.id == ask).unwrap();
         assert!(!p_row.approval.as_ref().unwrap().is_question);
         assert!(a_row.approval.as_ref().unwrap().is_question);
+        let lead = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let worker = app.core.new_thread(&project, Provider::Codex, "default", None);
+        app.core.edit(&worker, |t| {
+            t.parent = Some(lead.clone());
+            t.status = Status::WaitingApproval;
+            t.items.push(Item::new(Kind::Approval { request: "r3".into(), answer: None }, "Run cargo build?"));
+        });
+        let rows: Vec<AgentRow> = agent_sections(&app.core.lock(), &app.seen_turn).into_iter().flatten().collect();
+        assert!(rows.iter().all(|r| r.id != worker));
+        let led = rows.iter().find(|r| r.id == lead).unwrap();
+        assert_eq!((led.status, led.approval.as_ref().unwrap().thread.as_str()), (AgentGroup::NeedsAttention, worker.as_str()));
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         for board in [false, true] {

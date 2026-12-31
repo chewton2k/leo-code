@@ -4196,7 +4196,7 @@ fn pr_ask(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str
     }
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Send)?;
     let target = crate::core::pr_helper::Target { project, thread: Some(id.to_string()), cwd };
-    core.answer_pull_with(target, pull, action, question, signed, chosen);
+    core.answer_pull_with(target, pull, action, question, signed, chosen.map(crate::core::pr_helper::Choice::Provider));
     core.log_event("remote", id, json!({"action": "pr ask", "kind": pr_action_key(action), "number": number, "peer": peer.ip.to_string()}));
     Ok(json!({"started": true, "action": pr_action_key(action)}))
 }

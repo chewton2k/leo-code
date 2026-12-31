@@ -15,6 +15,11 @@ const AUTHOR: f32 = 160.0;
 const WHEN: f32 = 92.0;
 const HASH: f32 = 72.0;
 const LISTED: usize = 6;
+const CARD_FILE_HEIGHT: f32 = 26.0;
+const DIFF_FILE_HEIGHT: f32 = 28.0;
+const TOOLBAR_HEIGHT: f32 = 36.0;
+const BODY_PAD: Margin = Margin { left: 8, right: 8, top: 0, bottom: 0 };
+const HEADER_PAD: Margin = Margin { left: 16, right: 16, top: 0, bottom: 0 };
 
 type Read = (Result<Arc<Graph>, Trouble>, usize);
 type PullsJob = (String, Job<(Result<Vec<Pull>, String>, Vec<(String, String)>)>);
@@ -367,6 +372,39 @@ fn file_row(ui: &mut Ui, file: &FileChange, height: f32, selected: bool) -> bool
     .clicked()
 }
 
+fn file_loading(ui: &mut Ui, skeleton: Skeleton, height: f32, fractions: &[f32]) {
+    for &fraction in fractions {
+        skeleton.row(ui, height, 0.0, |ui| {
+            skeleton.block(ui, 16.0, 14.0, 4.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                skeleton.label(ui, 17.0, mono(11.0));
+                skeleton.label(ui, 17.0, mono(11.0));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    skeleton.label(ui, ui.available_width() * fraction, mono(12.0));
+                });
+            });
+        });
+    }
+}
+
+fn commit_sections(ui: &mut Ui, merge: bool, table: bool, merged: impl FnOnce(&mut Ui), files: impl FnOnce(&mut Ui)) {
+    if !merge {
+        files(ui);
+    } else if table {
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 32.0);
+        ui.columns(2, |sides| {
+            sides.iter_mut().for_each(|side| side.spacing_mut().item_spacing.x = gap);
+            merged(&mut sides[0]);
+            files(&mut sides[1]);
+        });
+        ui.spacing_mut().item_spacing.x = gap;
+    } else {
+        merged(ui);
+        ui.add_space(12.0);
+        files(ui);
+    }
+}
+
 fn quiet(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).size(12.0).color(p().faint)).truncate());
 }
@@ -513,7 +551,7 @@ impl GitHistory {
         let searching = ui.memory(|m| m.has_focus(search));
         let before = (self.only_default, self.fold);
         let default = graph.log.refs.default.as_ref();
-        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), TOOLBAR_HEIGHT), Layout::right_to_left(Align::Center), |ui| {
             let filter = toggle_button(ui, icon::FUNNEL_SIMPLE, "Git history filters and legend", "", self.fold);
             hot.insert("git-history-filter", filter.rect);
             egui::Popup::menu(&filter).width(210.0).show(|ui| {
@@ -747,6 +785,52 @@ impl GitHistory {
         act
     }
 
+    fn loading(&self, ui: &mut Ui, expanded: bool) {
+        let skeleton = Skeleton::new(ui, ui.id().with("git-history-loading"));
+        Frame::new().inner_margin(HEADER_PAD).show(ui, |ui| {
+            skeleton.block(ui, ui.available_width(), TOOLBAR_HEIGHT, 8.0);
+        });
+        ui.add_space(10.0);
+        ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p().line));
+        Frame::new().inner_margin(BODY_PAD).show(ui, |ui| {
+            let table = expanded && ui.available_width() >= WIDE_FROM;
+            let graph = if table { 64.0 } else { 34.0 };
+            if table {
+                self.table_head(ui, graph);
+            }
+            egui::ScrollArea::vertical().id_salt(("git-history", &self.dir)).auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if !table {
+                    ui.add_space(6.0);
+                }
+                for fraction in [0.74, 0.58, 0.69, 0.44] {
+                    let height = if table { WIDE } else { TALL };
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
+                    let y = rect.center().y;
+                    let x = rect.left() + 10.0;
+                    let painter = |x, y, w, h| skeleton.paint(ui, egui::Rect::from_min_size(egui::pos2(x, y - h / 2.0), egui::vec2(w, h)), h / 2.0);
+                    painter(x - 1.0, y, 2.0, height);
+                    painter(x - NODE, y, NODE * 2.0, NODE * 2.0);
+                    let body = rect.left() + graph;
+                    let right = rect.right() - 8.0;
+                    if table {
+                        let author = right - HASH - WHEN - AUTHOR;
+                        painter(body, y, (author - body - 16.0).max(0.0) * fraction, 8.0);
+                        painter(author, y, 18.0, 18.0);
+                        painter(author + 26.0, y, 72.0, 8.0);
+                        painter(right - HASH - WHEN, y, 44.0, 7.0);
+                        painter(right - HASH, y, 47.0, 7.0);
+                    } else {
+                        painter(body, rect.top() + 17.0, (right - body) * fraction, 8.0);
+                        painter(body, rect.top() + 40.0, 17.0, 17.0);
+                        painter(body + 24.0, rect.top() + 40.0, 62.0, 7.0);
+                        painter(body + 93.0, rect.top() + 40.0, 34.0, 7.0);
+                    }
+                }
+            });
+        });
+    }
+
     fn table_head(&self, ui: &mut Ui, width: f32) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), Sense::hover());
         let right = rect.right() - 8.0;
@@ -866,7 +950,27 @@ impl GitHistory {
         ui.add_space(14.0);
         let mut picked = None;
         match self.details.get(&commit.hash) {
-            None => skeleton_lines(ui, ui.id().with(("commit-files-loading", &commit.hash)), &[0.72, 0.50, 0.64]),
+            None => {
+                let skeleton = Skeleton::new(ui, ui.id().with(("commit-files-loading", &commit.hash)));
+                let heading = |ui: &mut Ui| {
+                    skeleton.label(ui, 92.0, medium(12.0));
+                    ui.add_space(4.0);
+                };
+                commit_sections(ui, commit.parents.len() >= 2, table, |ui| {
+                    heading(ui);
+                    for fraction in [0.74, 0.56] {
+                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), CARD_FILE_HEIGHT), Layout::right_to_left(Align::Center), |ui| {
+                            skeleton.label(ui, 48.0, mono(12.0));
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                skeleton.label(ui, ui.available_width() * fraction, egui::FontId::proportional(13.0));
+                            });
+                        });
+                    }
+                }, |ui| {
+                    heading(ui);
+                    file_loading(ui, skeleton, CARD_FILE_HEIGHT, &[0.68, 0.50, 0.61]);
+                });
+            }
             Some(Err(error)) => {
                 error_state(ui, "Could not read the files", error, None);
             }
@@ -875,7 +979,7 @@ impl GitHistory {
                     let one = if graph.log.refs.shallow.is_empty() { "commit" } else { "downloaded commit" };
                     section_title(ui, &format!("{} merged here", plural(detail.merged_total, one)));
                     for (hash, subject) in detail.merged.iter().take(LISTED) {
-                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 26.0), Layout::right_to_left(Align::Center), |ui| {
+                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), CARD_FILE_HEIGHT), Layout::right_to_left(Align::Center), |ui| {
                             ui.label(RichText::new(hash).font(mono(12.0)).color(p().faint));
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.add(egui::Label::new(RichText::new(subject).size(13.0).color(p().text)).truncate());
@@ -884,29 +988,16 @@ impl GitHistory {
                     }
                     more_line(ui, detail.merged_total);
                 };
-                let mut files = |ui: &mut Ui| {
+                let files = |ui: &mut Ui| {
                     section_title(ui, &format!("{} changed", plural(detail.files.len(), "file")));
                     for file in detail.files.iter().take(LISTED) {
-                        if file_row(ui, file, 26.0, false) {
+                        if file_row(ui, file, CARD_FILE_HEIGHT, false) {
                             picked = Some(file.path.clone());
                         }
                     }
                     more_line(ui, detail.files.len());
                 };
-                if commit.parents.len() < 2 {
-                    files(ui);
-                } else if table {
-                    let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 32.0);
-                    ui.columns(2, |sides| {
-                        sides.iter_mut().for_each(|side| side.spacing_mut().item_spacing.x = gap);
-                        merged(&mut sides[0]);
-                        files(&mut sides[1]);
-                    });
-                } else {
-                    merged(ui);
-                    ui.add_space(12.0);
-                    files(ui);
-                }
+                commit_sections(ui, commit.parents.len() >= 2, table, merged, files);
             }
         }
         if picked.is_some() {
@@ -982,7 +1073,20 @@ impl GitHistory {
         ui.add_space(10.0);
         let files = match self.details.get(&hash) {
             None => {
-                skeleton_lines(ui, ui.id().with(("commit-view-loading", &hash)), &[0.72, 0.50, 0.64]);
+                let skeleton = Skeleton::new(ui, ui.id().with(("commit-view-loading", &hash)));
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    file_loading(ui, skeleton, DIFF_FILE_HEIGHT, &[0.68, 0.50, 0.61]);
+                });
+                ui.add_space(10.0);
+                let height = (ui.available_height() - 68.0).max(60.0);
+                egui::ScrollArea::vertical().id_salt(("git-history-diff-loading", &hash)).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+                    diff::diff_loading(ui, skeleton);
+                });
+                ui.separator();
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    ui.add_enabled(false, primary_button("Ask about it").min_size(egui::vec2(0.0, 32.0)));
+                });
                 return act;
             }
             Some(Err(error)) => {
@@ -995,9 +1099,9 @@ impl GitHistory {
         let mut picked = None;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            egui::ScrollArea::vertical().id_salt(("commit-files", &hash)).max_height(150.0).auto_shrink([false, true]).show_rows(ui, 28.0, files.len(), |ui, rows| {
+            egui::ScrollArea::vertical().id_salt(("commit-files", &hash)).max_height(150.0).auto_shrink([false, true]).show_rows(ui, DIFF_FILE_HEIGHT, files.len(), |ui, rows| {
                 for file in &files[rows] {
-                    if file_row(ui, file, 28.0, chosen.is_some_and(|c| c.path == file.path)) {
+                    if file_row(ui, file, DIFF_FILE_HEIGHT, chosen.is_some_and(|c| c.path == file.path)) {
                         picked = Some(file.path.clone());
                     }
                 }
@@ -1164,18 +1268,13 @@ impl App {
                 }
                 (Some(_), _) => activity::empty(ui, "Not a git repository", "Commits show here once this folder is one."),
                 _ if state.dir.is_none() => activity::empty(ui, "No folder yet", "Open a project or a thread to see its commits."),
-                _ => {
-                    ui.add_space(16.0);
-                    Frame::new().inner_margin(Margin::symmetric(16, 8)).show(ui, |ui| {
-                        skeleton_rows(ui, ui.id().with("git-history-loading"), 4);
-                    });
-                }
+                _ => state.loading(ui, self.editor.expanded),
             }
             return None;
         };
         let overlay = !self.editor.expanded && ui.ctx().viewport_rect().width() < changes::OVERLAY_BELOW;
         let ground = if overlay { p().raised } else { p().ground };
-        let pad = Margin { left: 16, right: 16, top: 0, bottom: 0 };
+        let pad = HEADER_PAD;
         if state.diff.is_some() {
             return Frame::new().inner_margin(pad).show(ui, |ui| state.diff_page(ui, self.home_repo(), &graph, hot)).inner;
         }
@@ -1200,7 +1299,7 @@ impl App {
         ui.add_space(10.0);
         ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p().line));
         let act = Frame::new()
-            .inner_margin(Margin { left: 8, right: 8, top: 0, bottom: 0 })
+            .inner_margin(BODY_PAD)
             .show(ui, |ui| {
                 state.list(ui, self, &graph, &view, ground, hot)
             })

@@ -246,7 +246,11 @@ impl App {
                         ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, words, egui::FontId::proportional(14.0), p().muted);
                     };
                     match &viewer.preview {
-                        ImagePreview::Loading(_) => note("Loading…"),
+                        ImagePreview::Loading(_) => {
+                            let width = area.width().min(area.height() * 1.6);
+                            let rect = egui::Rect::from_center_size(area.center(), egui::vec2(width, width / 1.6));
+                            Skeleton::new(ui, ui.id().with(("media-viewer-loading", path))).paint(ui, rect, 12.0);
+                        }
                         ImagePreview::Ready(None) => note("No preview for this file"),
                         ImagePreview::Ready(Some(texture)) => {
                             let full = texture.size_vec2();

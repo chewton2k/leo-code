@@ -126,7 +126,8 @@ impl App {
                 workers.sort_by_key(|t| match t.status {
                     Status::WaitingApproval => 0,
                     Status::Running | Status::Stopping => 1,
-                    _ => 2,
+                    Status::Failed => 2,
+                    _ => 3,
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -149,11 +150,23 @@ impl App {
                         });
                     });
                 });
+                let done = workers.split_off(workers.partition_point(|t| !matches!(t.status, Status::Idle | Status::Cancelled)));
                 list(egui::Id::new("agent-threads")).show(ui, |ui| {
-                    for t in workers {
-                        if self.worker_row(ui, t) {
+                    let mut row = |app: &mut Self, ui: &mut Ui, t: &Thread| {
+                        if app.worker_row(ui, t) {
                             open = Some((t.project.clone(), t.id.clone()));
                         }
+                    };
+                    for t in workers {
+                        row(self, ui, t);
+                    }
+                    if !done.is_empty() {
+                        let title = RichText::new(format!("Finished · {}", done.len())).size(12.0).color(p().muted);
+                        egui::CollapsingHeader::new(title).id_salt(("finished-workers", &lead.id)).show(ui, |ui| {
+                            for t in done {
+                                row(self, ui, t);
+                            }
+                        });
                     }
                 });
             }
@@ -376,8 +389,7 @@ impl App {
         if week.reading.is_none() {
             match self.core.plan_fetching(provider) {
                 Some(false) => {
-                    ui.add_space(6.0);
-                    skeleton_rows(ui, ui.id().with("plan-use-loading"), 3);
+                    plan_loading(ui);
                 }
                 Some(true) => {
                     if error_state(ui, "Could not read this week’s use", &format!("The {name} usage report did not load."), Some("Try again")) {
@@ -395,10 +407,9 @@ impl App {
         let shares = |day: i64| week.days.iter().find(|d| d.day == day).map_or(&[][..], |d| &d.shares[..]);
         let total = |day: i64| shares(day).iter().map(|s| s.percent).sum::<f64>();
         let most = days.iter().map(|&d| total(d)).fold(1.0, f64::max);
-        let (chart, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 120.0), Sense::hover());
-        let slot = chart.width() / 7.0;
+        let (chart, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), PLAN_CHART_HEIGHT), Sense::hover());
         for (n, &day) in days.iter().enumerate() {
-            let column = egui::Rect::from_min_size(chart.min + egui::vec2(slot * n as f32, 0.0), egui::vec2(slot, chart.height()));
+            let column = plan_column(chart, n);
             let label = if n == 6 { "Today" } else { &WEEKDAYS[crate::core::weekday(day)][..3] };
             let used = total(day);
             let hit = ui.interact(column, ui.id().with(("plan-day", n)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -417,9 +428,7 @@ impl App {
                 painter.rect_filled(column.shrink2(egui::vec2(2.0, 0.0)), 8, p().tint);
             }
             let ink = if day == selected { p().text } else { p().muted };
-            let floor = column.bottom() - 22.0;
-            let height = (used / most) as f32 * 72.0;
-            let bar = egui::Rect::from_min_max(egui::pos2(column.center().x - 9.0, floor - height.max(2.0)), egui::pos2(column.center().x + 9.0, floor));
+            let bar = plan_bar(column, (used / most) as f32);
             painter.rect_filled(bar, 3, if day == selected { p().agent } else { p().line });
             painter.text(egui::pos2(column.center().x, bar.top() - 4.0), egui::Align2::CENTER_BOTTOM, percent(used), mono(11.0), ink);
             painter.text(egui::pos2(column.center().x, column.bottom() - 6.0), egui::Align2::CENTER_BOTTOM, label, medium(11.0), ink);
@@ -447,7 +456,7 @@ impl App {
                     ui.add(provider_logo(provider, 14.0));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (bar, _) = ui.allocate_exact_size(egui::vec2(44.0, 4.0), Sense::hover());
+                    let (bar, _) = ui.allocate_exact_size(PLAN_SHARE_SIZE, Sense::hover());
                     ui.painter().rect_filled(bar, 2, p().line);
                     let filled = bar.width() * (share.percent / whole) as f32;
                     ui.painter().rect_filled(bar.with_max_x(bar.left() + filled.max(2.0)), 2, p().muted);
@@ -470,6 +479,51 @@ impl App {
         if let Some(project) = project {
             self.open_thread(project, thread.to_string());
         }
+    }
+}
+
+const PLAN_CHART_HEIGHT: f32 = 120.0;
+const PLAN_SHARE_SIZE: egui::Vec2 = egui::vec2(44.0, 4.0);
+
+fn plan_column(chart: egui::Rect, n: usize) -> egui::Rect {
+    let slot = chart.width() / 7.0;
+    egui::Rect::from_min_size(chart.min + egui::vec2(slot * n as f32, 0.0), egui::vec2(slot, chart.height()))
+}
+
+fn plan_bar(column: egui::Rect, fraction: f32) -> egui::Rect {
+    let floor = column.bottom() - 22.0;
+    let height = (fraction * 72.0).max(2.0);
+    egui::Rect::from_center_size(egui::pos2(column.center().x, floor - height / 2.0), egui::vec2(18.0, height))
+}
+
+fn plan_loading(ui: &mut Ui) {
+    let skeleton = Skeleton::new(ui, ui.id().with("plan-use-loading"));
+    let (chart, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), PLAN_CHART_HEIGHT), Sense::hover());
+    for (n, fraction) in [0.38, 0.60, 0.34, 0.80, 0.26, 0.52, 0.68].into_iter().enumerate() {
+        let column = plan_column(chart, n);
+        let bar = plan_bar(column, fraction);
+        let x = column.center().x;
+        skeleton.paint(ui, bar, 3.0);
+        for y in [bar.top() - 8.0, column.bottom() - 10.0] {
+            skeleton.paint(ui, egui::Rect::from_center_size(egui::pos2(x, y), egui::vec2(24.0_f32.min(column.width()), 6.0)), 3.0);
+        }
+    }
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        skeleton.label(ui, 42.0, egui::TextStyle::Body.resolve(ui.style()));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| skeleton.label(ui, 124.0, egui::FontId::proportional(12.0)));
+    });
+    for fraction in [0.64, 0.49, 0.58] {
+        skeleton.row(ui, ROW_HEIGHT, 0.0, |ui| {
+            skeleton.block(ui, 14.0, 14.0, 4.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                skeleton.block(ui, PLAN_SHARE_SIZE.x, PLAN_SHARE_SIZE.y, 2.0);
+                skeleton.label(ui, 29.0, mono(11.0));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    skeleton.label(ui, ui.available_width() * fraction, egui::TextStyle::Body.resolve(ui.style()));
+                });
+            });
+        });
     }
 }
 

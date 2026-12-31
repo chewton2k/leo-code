@@ -81,6 +81,7 @@ fn cache_share(prev: Option<u64>, input: u64, cached: u64) -> (Option<u64>, Opti
 pub(crate) const STEER_DETAIL: &str = "steer";
 /// Marks a user item leo wrote itself (a nudge, goal iteration or check), drawn as a muted row.
 pub(crate) const AUTO_DETAIL: &str = "auto";
+pub(crate) const CHECK_FIX: &str = "The check failed:";
 const UNHEARD_DETAIL: &str = "unheard";
 /// Marks where a fix's guard ended: replies before it, back to the fix request, were written under strangers' text.
 const LIFTED_DETAIL: &str = "lifted";

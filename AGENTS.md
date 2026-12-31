@@ -54,6 +54,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/mod.rs` | `App` state, shortcuts, frame loop, driver host, notifications |
 | `src/ui/keys.rs` | every keyboard shortcut, its default and the person's changes |
 | `src/ui/sidebar.rs` | project and thread list |
+| `src/ui/nav.rs` | back and forward between pages: mouse side buttons and two-finger swipes |
 | `src/ui/limits.rs` | the sidebar's usage button and the Usage window: plan limits, weekly use, tokens |
 | `src/ui/spend.rs` | the Usage window's Cost and Tokens pages |
 | `src/usage_log.rs` | token counts and API-price estimates read from Claude, Codex and Antigravity logs on this Mac |
@@ -73,6 +74,8 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/animals.rs` | the pixel portrait for each thread's animal name |
 | `src/ui/usage.rs` | CPU, memory and disk gauges and their graph over time |
 | `src/ui/sections.rs` | the Overview card's sections and dragging them into a new order |
+| `src/ui/task.rs` | the Overview card's steps for the task in hand: build, check, review, fix, merge |
+| `src/ui/setup.rs` | a project's setup check: agent instructions, check command, review, Git remote |
 | `src/ui/diff.rs` | diffs in the side panel: unified and split rows, line comments, hunk stage/unstage/discard and undo |
 | `src/ui/review.rs` | a thread's review page: verdict, diffs with comments, fix, ask and dismiss |
 | `src/ui/details.rs` | the Overview card: folder, editor, scripts, branch, PR checks and merge, agents, context, machine load |

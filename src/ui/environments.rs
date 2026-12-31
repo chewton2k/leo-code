@@ -101,9 +101,15 @@ fn code_box(ui: &mut Ui, input: &mut String) -> egui::Response {
     response
 }
 
+const PEER_HEIGHT: f32 = 56.0;
+
+fn identity_tile(rect: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_size(egui::pos2(rect.left(), rect.center().y - 18.0), egui::Vec2::splat(36.0))
+}
+
 fn identity(ui: &Ui, rect: egui::Rect, glyph: &str, name: &str, status: &str, dot: Option<Color32>, right: f32) {
     let painter = ui.painter();
-    let tile = egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), egui::Vec2::splat(36.0));
+    let tile = identity_tile(rect);
     painter.rect_filled(tile, 8, p().tint);
     painter.text(tile.center(), egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(16.0), p().muted);
     let text = painter.with_clip_rect(rect.with_max_x(right));
@@ -723,15 +729,26 @@ impl App {
                                 refresh_peers = true;
                             }
                         } else if peers.is_empty() && peers_loading {
-                            Frame::new().inner_margin(Margin::symmetric(8, 8)).show(ui, |ui| {
-                                skeleton_rows(ui, ui.id().with("peers-loading"), 2);
-                            });
+                            let skeleton = Skeleton::new(ui, ui.id().with("peers-loading"));
+                            for fraction in [0.52, 0.43] {
+                                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), PEER_HEIGHT), Sense::hover());
+                                let tile = identity_tile(rect);
+                                skeleton.paint(ui, tile, 8.0);
+                                let x = tile.right() + 12.0;
+                                let y = rect.center().y;
+                                let width = (rect.right() - 28.0 - x).max(0.0);
+                                let mark = |x, y, w, h| skeleton.paint(ui, egui::Rect::from_min_size(egui::pos2(x, y - h / 2.0), egui::vec2(w, h)), 4.0);
+                                mark(x, y - 9.0, width * fraction, 9.0);
+                                mark(x, y + 10.0, 7.0, 7.0);
+                                mark(x + 14.0, y + 10.0, width.min(103.0), 7.0);
+                                mark(rect.right() - 16.0, y, 8.0, 9.0);
+                            }
                         }
                         for peer in &peers {
                             let label = crate::remote::envs_display_name(&peer.name);
                             let status = if peer.online { "Leo Code is running" } else { "Offline" };
                             let dot = if peer.online { p().good } else { p().faint };
-                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), Sense::click());
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), PEER_HEIGHT), Sense::click());
                             let fill = row_fill(ui, &resp, false);
                             ui.painter().rect_filled(rect, 8, fill);
                             identity(ui, rect, icon::LAPTOP, &label, status, Some(dot), rect.right() - 28.0);
@@ -750,7 +767,7 @@ impl App {
                             let r = ui.cursor();
                             ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
                         }
-                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), Sense::click());
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), PEER_HEIGHT), Sense::click());
                         let fill = row_fill(ui, &resp, false);
                         ui.painter().rect_filled(rect, 8, fill);
                         identity(ui, rect, icon::GLOBE, "Another address", "Type a Tailscale name", None, rect.right() - 28.0);

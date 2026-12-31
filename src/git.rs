@@ -1728,15 +1728,24 @@ pub fn gh(cwd: &str, args: &[&str], limit: Duration) -> Result<String, String> {
     gh_by(crate::env::run_capped, cwd, args, limit, None)
 }
 
+pub(crate) fn gh_diff(cwd: &str, args: &[&str], limit: Duration) -> Result<String, String> {
+    let out = timed(gh_command(args), cwd, "gh", limit, Some(usize::MAX))?;
+    Ok(String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
 /// The last `cap` bytes `gh` prints.
 pub fn gh_tail(cwd: &str, args: &[&str], limit: Duration, cap: usize) -> Result<String, String> {
     gh_by(crate::env::run_tail, cwd, args, limit, Some(cap))
 }
 
-fn gh_by(run: Run, cwd: &str, args: &[&str], limit: Duration, cap: Option<usize>) -> Result<String, String> {
+fn gh_command(args: &[&str]) -> Command {
     let mut command = Command::new("gh");
     command.args(args).env("GH_PROMPT_DISABLED", "1").env("GIT_TERMINAL_PROMPT", "0").env("NO_COLOR", "1");
-    let out = timed_by(run, command, cwd, "gh", limit, cap)?;
+    command
+}
+
+fn gh_by(run: Run, cwd: &str, args: &[&str], limit: Duration, cap: Option<usize>) -> Result<String, String> {
+    let out = timed_by(run, gh_command(args), cwd, "gh", limit, cap)?;
     Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
 

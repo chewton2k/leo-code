@@ -1,6 +1,6 @@
 use super::*;
 use crate::git::{CheckState, Pr};
-use super::usage::{Metric, graph, stat};
+use super::usage::{Metric, graph, stat, stat_width};
 use crate::machine::{Load, share};
 
 pub(super) const CARD_WIDTH: f32 = 280.0;
@@ -131,6 +131,10 @@ fn counts(ui: &mut Ui, added: usize, removed: usize) {
 }
 
 impl App {
+    pub(super) fn pr_state(&self) -> Option<&str> {
+        self.side.git.pr.as_ref().map(|pr| pr.state.as_str())
+    }
+
     pub(super) fn branch_pr(&self) -> Option<Pr> {
         self.side.git.pr.clone()
     }
@@ -741,7 +745,7 @@ impl App {
     }
 
     pub(super) fn resource_rows(&mut self, ui: &mut Ui) {
-        padded(ui, |ui| self.machine_rows(ui));
+        Frame::new().inner_margin(Margin::symmetric(4, 2)).show(ui, |ui| self.machine_rows(ui));
     }
 
     fn machine_rows(&mut self, ui: &mut Ui) {
@@ -760,8 +764,11 @@ impl App {
             (Metric::Disk, share(load.disk), format!("{:.0} GB free", gigabytes(load.disk.1.saturating_sub(load.disk.0))), long("Disk", load.disk)),
         ];
         let mut opened = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        let widths: f32 = stats.iter().map(|(metric, _, value, _)| stat_width(ui, *metric, value)).sum();
+        let spare = (ui.available_width() - widths) / (stats.len() - 1) as f32;
+        let layout = if spare >= 0.0 { Layout::left_to_right(Align::Center) } else { Layout::top_down(Align::Min) };
+        ui.with_layout(layout, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(spare.clamp(0.0, 12.0), 2.0);
             for (metric, percent, value, hint) in &stats {
                 let response = stat(ui, *metric, *percent, value, hint, open == Some(*metric));
                 self.hot.insert(metric.title(), response.rect);
@@ -772,7 +779,7 @@ impl App {
             }
         });
         if self.side.chart.open.is_some() {
-            graph(ui, &mut self.side.chart, &crate::machine::history(), crate::core::unix_now());
+            graph(ui, self.side.chart, &crate::machine::history(), crate::core::unix_now());
             if opened {
                 ui.scroll_to_cursor(Some(Align::Max));
             }

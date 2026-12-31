@@ -7,6 +7,20 @@ use std::io::Read;
 use std::time::SystemTime;
 
 const MAX_EDIT_BYTES: u64 = 1 << 20;
+const TREE_INDENT: f32 = 12.0;
+const EDITOR_GUTTER_GAP: f32 = 12.0;
+const EDITOR_CONTENT_MARGIN: Margin = Margin::symmetric(12, 10);
+
+fn editor_footer() -> egui::Panel {
+    egui::Panel::bottom("code-editor-footer")
+        .show_separator_line(true)
+        .frame(Frame::new().fill(p().ground).inner_margin(Margin::symmetric(12, 4)))
+}
+
+fn editor_frame() -> Frame {
+    Frame::new().fill(p().code_bg).inner_margin(EDITOR_CONTENT_MARGIN)
+}
+
 const LARGE_EDIT_BYTES: usize = 200 * 1024;
 const MASTER_DETAIL: f32 = 720.0;
 pub(super) const OVERLAY_BELOW: f32 = 900.0;
@@ -1092,9 +1106,16 @@ impl App {
             ui.spacing_mut().item_spacing.y = 0.0;
             if rows.is_empty() {
                 if self.editor.files_job.is_some() {
-                    Frame::new().inner_margin(16).show(ui, |ui| {
-                        skeleton_lines(ui, ui.id().with("editor-files-loading"), &[0.75, 0.55, 0.65, 0.45]);
-                    });
+                    let skeleton = Skeleton::new(ui, ui.id().with("editor-files-loading"));
+                    for (depth, directory, fraction) in [(0, true, 0.46), (1, true, 0.52), (2, false, 0.64), (1, false, 0.52), (0, false, 0.45)] {
+                        skeleton.row(ui, ROW_HEIGHT, 8.0 + depth as f32 * TREE_INDENT, |ui| {
+                            if directory {
+                                skeleton.block(ui, 12.0, 9.0, 3.0);
+                            }
+                            skeleton.block(ui, 14.0, 14.0, 4.0);
+                            skeleton.label(ui, ui.available_width() * fraction, egui::TextStyle::Body.resolve(ui.style()));
+                        });
+                    }
                 } else {
                     let msg = if self.editor.root.is_none() {
                         "Open a project to browse files"
@@ -1111,7 +1132,7 @@ impl App {
             let mut recorded_first_file = false;
             for &(depth, is_dir, ref full, ref name) in rows.iter() {
                 let active = !is_dir && self.editor.open_path.as_deref() == Some(full.as_str());
-                let indent = (depth as f32) * 12.0;
+                let indent = (depth as f32) * TREE_INDENT;
                 let resp = row(ui, full, active, 8.0 + indent, |ui| {
                     if is_dir {
                         let closed = self.editor.collapsed_dirs.contains(full);
@@ -1284,8 +1305,34 @@ impl App {
             });
         }
         if loading {
-            Frame::new().inner_margin(16).show(ui, |ui| {
-                skeleton_lines(ui, ui.id().with("editor-file-loading"), &[0.80, 0.62, 0.72, 0.48, 0.68]);
+            let skeleton = Skeleton::new(ui, ui.id().with(("editor-file-loading", &open_path)));
+            editor_footer().show(ui, |ui| {
+                ui.horizontal(|ui| skeleton.label(ui, 136.0, mono(11.0)));
+            });
+            let wrap = self.editor.wrap;
+            editor_frame().show(ui, |ui| {
+                let scroll = if wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
+                scroll.id_salt(("code-editor", &open_path)).auto_shrink(false).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let font = code_mono(12.5);
+                    let (glyph, height) = ui.fonts_mut(|f| (f.glyph_width(&font, '0'), f.row_height(&font)));
+                    let gutter = glyph * 2.0;
+                    let width = ui.available_width();
+                    let start = ui.cursor().min;
+                    let x = start.x + gutter + EDITOR_GUTTER_GAP;
+                    let available = (width - gutter - EDITOR_GUTTER_GAP).max(0.0);
+                    let count = if expanded { 24 } else { 12 };
+                    for (indent, fraction) in [(0, 0.62), (0, 0.42), (0, 0.24), (1, 0.73), (2, 0.47), (1, 0.34), (0, 0.1)].into_iter().cycle().take(count) {
+                        let (line, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+                        let y = line.center().y;
+                        skeleton.paint(ui, egui::Rect::from_center_size(egui::pos2(start.x + gutter / 2.0, y), egui::vec2(gutter, 7.0)), 3.0);
+                        let offset = (indent as f32 * 4.0 * glyph).min(available);
+                        let code = egui::Rect::from_min_size(egui::pos2(x + offset, y - 4.0), egui::vec2((available - offset) * fraction, 8.0));
+                        skeleton.paint(ui, code, 4.0);
+                    }
+                    let line = x - EDITOR_GUTTER_GAP / 2.0;
+                    ui.painter().vline(line, ui.clip_rect().y_range(), Stroke::new(1.0, p().line));
+                });
             });
         } else if !self.editor.load_error {
             self.editor.count_lines();
@@ -1323,10 +1370,7 @@ impl App {
             let removed: usize = files.iter().map(|file| file.removed).sum();
             let changed_lines: std::collections::HashSet<usize> = files.last().into_iter().flat_map(|file| file.lines.iter().zip(&file.nums))
                 .filter_map(|(line, &(_, new))| (line.starts_with('+') && new > 0).then_some(new)).collect();
-            egui::Panel::bottom("code-editor-footer")
-                .show_separator_line(true)
-                .frame(Frame::new().fill(p().ground).inner_margin(Margin::symmetric(12, 4)))
-                .show(ui, |ui| {
+            editor_footer().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if expanded && !files.is_empty() {
@@ -1353,15 +1397,15 @@ impl App {
                 job.wrap.max_width = width;
                 ui.fonts_mut(|f| f.layout_job(job))
             };
-            Frame::new().fill(p().code_bg).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+            editor_frame().show(ui, |ui| {
                 let scroll = if wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
                 scroll.id_salt(("code-editor", &open_path)).auto_shrink(false).show(ui, |ui| {
                     ui.horizontal_top(|ui| {
                         let digits = line_count.max(1).to_string().len();
                         let gutter = ui.fonts_mut(|f| f.glyph_width(&code_mono(12.5), '0')) * digits as f32;
                         let (column, _) = ui.allocate_exact_size(egui::vec2(gutter, 0.0), Sense::hover());
-                        ui.add_space(12.0);
-                        let line_x = column.right() + 6.0;
+                        ui.add_space(EDITOR_GUTTER_GAP);
+                        let line_x = column.right() + EDITOR_GUTTER_GAP / 2.0;
                         let width = if wrap { ui.available_width() } else { f32::INFINITY };
                         let output = egui::TextEdit::multiline(&mut self.editor.buffer)
                             .code_editor()

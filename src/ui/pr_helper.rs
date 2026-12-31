@@ -5,8 +5,9 @@ use crate::git::{CheckState, FileChange, Pr};
 use crate::github::{self, CheckLog, PullInfo};
 use activity::heading;
 use details::take;
+use egui::AtomExt as _;
 use sprites::{Pose, sprite};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use views::{FixLook, IssueView, Sub, check_mark, fix_button, fix_retry, matching, merge_fix_warning};
 
 mod views;
@@ -28,7 +29,7 @@ enum Menu {
 
 struct CommitDiff {
     oid: String,
-    job: Option<Job<Result<(String, bool), String>>>,
+    job: Option<Job<Result<ParsedDiff, String>>>,
     diff: Option<Result<ParsedDiff, String>>,
 }
 
@@ -44,8 +45,31 @@ pub(super) struct Browser {
 }
 
 type MergeJob = (u64, String, Job<Result<(), String>>);
-type DiffJob = (String, Job<Result<(String, bool), String>>);
+type DiffJob = (String, Job<Result<ParsedDiff, String>>);
 type ParsedDiff = Arc<(Vec<FileChange>, bool)>;
+
+fn load_diff(cwd: &str, pull: &PullInfo, commit: Option<&str>) -> Result<ParsedDiff, String> {
+    Ok(parsed_diff(&github::pull_diff(cwd, &pull.pr, commit)?, pull, commit.is_none()))
+}
+
+fn parsed_diff(raw: &str, pull: &PullInfo, whole: bool) -> ParsedDiff {
+    let files = crate::git::parse_diff(raw);
+    let missing = if !whole {
+        files.is_empty()
+    } else {
+        files.len() < pull.files as usize
+            || files.iter().map(|f| f.added as u64).sum::<u64>() < pull.added
+            || files.iter().map(|f| f.removed as u64).sum::<u64>() < pull.removed
+    };
+    Arc::new((files, missing))
+}
+
+fn diff_unavailable(ui: &mut Ui, pull: &PullInfo, error: Option<&str>) {
+    ui.add(egui::Label::new(RichText::new(error.unwrap_or("GitHub omitted part of this diff.")).color(p().warn)).wrap());
+    if ui.button("Open on GitHub").clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(format!("{}/files", pull.pr.url)));
+    }
+}
 
 struct MergedFiles {
     answer: Arc<Answer>,
@@ -69,6 +93,7 @@ struct Detail {
     fixed_open: bool,
     review_scroll_to: Option<(usize, String)>,
     question: String,
+    choice: Option<composer::Choice>,
     finding: Option<(usize, usize)>,
     to_top: bool,
     preview: Option<Preview>,
@@ -82,7 +107,7 @@ struct Detail {
     box_height: f32,
     follow: bool,
     scroll_after: Option<Arc<PullInfo>>,
-    edit: Option<(String, String, String)>,
+    edit: Option<helper::Edit>,
     confirm_merge: Option<(u64, String)>,
     merge_job: Option<MergeJob>,
     merge_error: Option<String>,
@@ -214,6 +239,14 @@ fn meta(ui: &mut Ui, pull: &PullInfo) {
 /// Height the question box takes at the foot of a pull request.
 const ASK: f32 = 140.0;
 const BOX_TEXT: f32 = 40.0;
+const PULL_ROW_HEIGHT: f32 = 58.0;
+const FILE_ROW_HEIGHT: f32 = 34.0;
+const DETAIL_TABS: [(DetailTab, &str); 3] = [(DetailTab::Summary, "Summary"), (DetailTab::Timeline, "Timeline"), (DetailTab::Code, "Code")];
+
+fn compose_frame() -> Frame {
+    Frame::new().stroke(Stroke::new(1.0, p().line)).fill(p().raised).corner_radius(12).inner_margin(Margin::symmetric(10, 8))
+}
+
 
 fn resolve_request(base: &str) -> String {
     format!("This branch conflicts with `{base}`. Fetch `origin/{base}`, merge it into this branch and resolve the conflicts, keeping what both sides meant to do. Run the checks that cover the files you touched, then commit the merge. Do not push: I will review it first.")
@@ -266,6 +299,32 @@ fn detail_meta(ui: &mut Ui, pull: &PullInfo) {
         ui.label(RichText::new(format!("+{}", pull.added)).font(mono(11.5)).color(p().good));
         ui.label(RichText::new(format!("−{}", pull.removed)).font(mono(11.5)).color(p().bad));
     });
+}
+
+fn commit_row(ui: &mut Ui, on: bool, subject: &str, hash: &str, rest: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 50.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, format!("{subject} {hash}")));
+    let fill = if response.hovered() || response.has_focus() { p().wash } else { Color32::TRANSPARENT };
+    ui.painter().rect_filled(rect, 8, fill);
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+    }
+    let inner = rect.shrink2(egui::vec2(10.0, 7.0));
+    if on {
+        ui.painter().text(egui::pos2(inner.left() + 7.0, inner.top() + 9.0), egui::Align2::CENTER_CENTER, icon::CHECK, icon_font(13.0), p().text);
+    }
+    let words = egui::Rect::from_min_max(egui::pos2(inner.left() + 24.0, inner.top()), inner.max);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(words).layout(Layout::top_down(Align::Min)));
+    child.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
+    child.add(egui::Label::new(RichText::new(subject).size(13.0).color(p().text)).truncate().selectable(false));
+    child.horizontal(|ui| {
+        if !hash.is_empty() {
+            ui.add(egui::Label::new(RichText::new(hash).font(mono(11.5)).color(p().muted)).selectable(false));
+        }
+        let rest = if hash.is_empty() || rest.is_empty() { rest.to_string() } else { format!(" · {rest}") };
+        ui.add(egui::Label::new(RichText::new(rest).size(12.0).color(p().muted)).truncate().selectable(false));
+    });
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn head_line(ui: &mut Ui, who: &str, age: Option<String>, actions: impl FnOnce(&mut Ui)) {
@@ -463,7 +522,7 @@ fn pull_row(ui: &mut Ui, pull: &PullInfo) -> bool {
     let (icon, color, state) = status(&pull.pr);
     let title = github::one_line(&pull.pr.title, 256);
     let label = format!("#{} {title} by {}, {state}", pull.pr.number, pull.author);
-    row_of(ui, 58.0, &label, false, 0.0, |ui| {
+    row_of(ui, PULL_ROW_HEIGHT, &label, false, 0.0, |ui| {
         ui.style_mut().interaction.selectable_labels = false;
         ui.label(ico(icon).color(color));
         ui.vertical(|ui| {
@@ -475,6 +534,101 @@ fn pull_row(ui: &mut Ui, pull: &PullInfo) -> bool {
     })
     .on_hover_text(label)
     .clicked()
+}
+
+fn pull_rows_loading(ui: &mut Ui, skeleton: Skeleton, fractions: &[f32]) {
+    for &fraction in fractions {
+        skeleton.row(ui, PULL_ROW_HEIGHT, 0.0, |ui| {
+            skeleton.block(ui, 16.0, 16.0, 5.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add_space(5.0);
+                skeleton.label(ui, ui.available_width() * fraction, medium(14.0));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    skeleton.block(ui, 18.0, 18.0, 9.0);
+                    skeleton.label(ui, 25.0, egui::FontId::proportional(12.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        skeleton.label(ui, 18.0, mono(11.5));
+                        skeleton.label(ui, 18.0, mono(11.5));
+                        skeleton.block(ui, 40.0, 17.0, 6.0);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            skeleton.label(ui, 44.0, egui::FontId::proportional(12.0));
+                        });
+                    });
+                });
+            });
+        });
+    }
+}
+
+fn pull_loading(ui: &mut Ui, asking: bool, box_height: f32) {
+    let skeleton = Skeleton::new(ui, ui.id().with("pr-view-loading"));
+    let height = (ui.available_height() - box_height.max(ASK)).max(50.0);
+    egui::ScrollArea::vertical().id_salt("pull-detail-loading").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+        ui.add_space(6.0);
+        skeleton.label(ui, ui.available_width() * 0.8, medium(16.0));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            skeleton.block(ui, 8.0, 8.0, 4.0);
+            skeleton.label(ui, 34.0, egui::FontId::proportional(12.0));
+            ui.add_space(4.0);
+            skeleton.block(ui, 16.0, 16.0, 8.0);
+            skeleton.label(ui, 46.0, egui::FontId::proportional(12.0));
+            skeleton.label(ui, 71.0, egui::FontId::proportional(12.0));
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            skeleton.label(ui, 96.0, mono(11.5));
+            ui.add_space(6.0);
+            for width in [34.0, 23.0, 21.0] {
+                skeleton.label(ui, width, mono(11.5));
+            }
+        });
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(2.0, 4.0);
+            for (_, name) in DETAIL_TABS {
+                let size = ui.painter().layout_no_wrap(name.into(), medium(12.5), p().faint).size() + egui::vec2(16.0, 10.0);
+                skeleton.block(ui, size.x, size.y, 7.0);
+            }
+        });
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        section_head(ui, icon::TEXT_ALIGN_LEFT, "Description", 0, |_| {});
+        for fraction in [0.91, 0.73, 0.54] {
+            skeleton.label(ui, ui.available_width() * fraction, egui::TextStyle::Body.resolve(ui.style()));
+        }
+        section_end(ui);
+        section_head(ui, icon::CHAT_CIRCLE_TEXT, "Comments", 0, |_| {});
+        ui.horizontal(|ui| {
+            skeleton.block(ui, 20.0, 20.0, 10.0);
+            skeleton.label(ui, 68.0, medium(12.5));
+        });
+        skeleton.label(ui, ui.available_width() * 0.72, egui::TextStyle::Body.resolve(ui.style()));
+        ui.add_space(8.0);
+    });
+    ui.add_space(4.0);
+    compose_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let mut selected = asking;
+        ui.add_enabled_ui(false, |ui| choice(ui, &mut selected, &[(false, "Comment"), (true, "Ask agent")]));
+        ui.add_space(6.0);
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), BOX_TEXT), Layout::left_to_right(Align::Center), |ui| {
+            skeleton.label(ui, 112.0, egui::TextStyle::Body.resolve(ui.style()));
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                icon_button(ui, icon::ARROW_UP, if asking { "Ask" } else { "Post comment" }, false, false);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| skeleton.label(ui, 78.0, egui::FontId::proportional(12.0)));
+            });
+        });
+    });
+    ui.add_space(8.0);
 }
 
 fn guide(ui: &mut Ui, working: bool, text: &str) {
@@ -553,8 +707,10 @@ impl Browser {
             heading(ui, "Open in this project");
             match &self.list {
                 None => {
-                    ui.add_space(6.0);
-                    skeleton_rows(ui, ui.id().with("pr-list-loading"), 3);
+                    let skeleton = Skeleton::new(ui, ui.id().with("pr-list-loading"));
+                    pull_rows_loading(ui, skeleton, &[0.76, 0.64, 0.82]);
+                    heading(ui, "Recently closed");
+                    pull_rows_loading(ui, skeleton, &[0.68, 0.55]);
                 }
                 Some(Err(e)) => {
                     refresh |= error_state(ui, "Could not load pull requests", e, Some("Try again"));
@@ -722,8 +878,7 @@ impl Detail {
             }
         }
         let Some(pull) = self.pull.clone() else {
-            ui.add_space(6.0);
-            skeleton_rows(ui, ui.id().with("pr-view-loading"), 3);
+            pull_loading(ui, self.asking, self.box_height);
             return false;
         };
         let signed = app.signed_in();
@@ -823,7 +978,10 @@ impl Detail {
         }
         if let Some((action, question)) = start {
             (self.tab, self.asking, self.follow) = (DetailTab::Summary, true, true);
-            app.core.answer_pull(target.clone(), pull.clone(), action, question, signed);
+            let chosen = self.choice.clone().map(|(by, model, effort)| {
+                if model == AUTO { helper::Choice::Provider(None) } else { helper::Choice::Model(by, model, effort) }
+            });
+            app.core.answer_pull_with(target.clone(), pull.clone(), action, question, signed, chosen);
         }
         self.dialogs(ui, app, target, &pull, &state);
         false
@@ -958,19 +1116,6 @@ impl Detail {
         if self.confirm_merge.as_ref().is_some_and(|(number, _)| *number == pull.pr.number) {
             self.merge_dialog(ui.ctx(), app, &target, pull);
         }
-        if let Some((mut title, mut body, error)) = self.edit.take() {
-            let (close, save, write) = edit_dialog(ui.ctx(), pull, &mut title, &mut body, &error);
-            if write {
-                self.command = Some((Action::Describe, String::new()));
-                ui.ctx().request_repaint();
-            } else if save {
-                if !app.core.post_pull_edit(target.clone(), pull.clone(), title.clone(), body.clone()) {
-                    self.edit = Some((title, body, error));
-                }
-            } else if !close {
-                self.edit = Some((title, body, error));
-            }
-        }
     }
 
     fn merge_dialog(&mut self, ctx: &egui::Context, app: &mut App, target: &Target, pull: &Arc<PullInfo>) {
@@ -1010,7 +1155,7 @@ impl Detail {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 4.0);
             let highlight = ui.painter().add(egui::Shape::Noop);
-            for (at, (tab, name)) in [(DetailTab::Summary, "Summary"), (DetailTab::Timeline, "Timeline"), (DetailTab::Code, "Code")].into_iter().enumerate() {
+            for (at, (tab, name)) in DETAIL_TABS.into_iter().enumerate() {
                 let active = self.tab == tab;
                 let on = motion_linear(ui.ctx(), ui.id().with(("pull-tab", name)), active, BASE);
                 let galley = ui.painter().layout_no_wrap(name.into(), medium(12.5), p().faint.lerp_to_gamma(p().text, on));
@@ -1114,15 +1259,6 @@ impl Detail {
         if focus {
             self.asking = true;
         }
-        let (mut settings, walled) = {
-            let st = app.core.lock();
-            let walled = target.thread.as_deref().and_then(|id| st.thread(id)).is_some_and(|t| t.walled || t.fixing());
-            (st.settings.clone(), walled)
-        };
-        let allowed = helper::available(&settings, signed, walled);
-        let mut options = vec![(None, "Auto")];
-        options.extend(allowed.iter().map(|&by| (Some(by), by.short_label())));
-        let mut selected = settings.pr_provider.filter(|p| allowed.contains(p));
         ui.add_space(4.0);
         if !self.asking
             && let Some((body, None, error)) = &state.comment_error
@@ -1132,7 +1268,7 @@ impl Detail {
                 add_to_draft(&mut self.comment, body);
             }
         }
-        Frame::new().stroke(Stroke::new(1.0, p().line)).fill(p().raised).corner_radius(12).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+        compose_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             choice(ui, &mut self.asking, &[(false, "Comment"), (true, "Ask agent")]);
             ui.add_space(6.0);
@@ -1170,25 +1306,33 @@ impl Detail {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ask |= icon_button(ui, icon::ARROW_UP, "Ask", ready, ready).on_hover_text("Ask").clicked();
-                        let chosen = options.iter().find(|(by, _)| *by == selected).map_or("Auto", |(_, label)| *label);
-                        let mut changed = false;
-                        egui::ComboBox::from_id_salt("pr-provider")
-                            .width((ui.available_width() - 4.0).clamp(20.0, 72.0))
-                            .truncate()
-                            .selected_text(RichText::new(chosen).size(12.0).color(p().muted))
-                            .show_ui(ui, |ui| {
-                                for &(by, label) in &options {
-                                    changed |= ui.selectable_value(&mut selected, by, label).changed();
-                                }
-                            })
-                            .response
-                            .on_hover_text("Which agent answers");
-                        if changed {
-                            settings.pr_provider = selected;
-                            app.core.save_settings(settings.clone());
-                        }
                     });
                 });
+                let (allowed, mut choice) = {
+                    let st = app.core.lock();
+                    let t = target.thread.as_deref().and_then(|id| st.thread(id));
+                    let allowed = helper::available(&st.settings, signed, t.is_some_and(|t| t.walled || t.fixing()));
+                    let choice = self.choice.clone().unwrap_or_else(|| {
+                        if let Some(by) = st.settings.pr_provider.filter(|by| allowed.contains(by)) {
+                            let prefs = st.settings.prefs(by);
+                            let (model, effort) = t.filter(|t| t.provider == by)
+                                .map_or((&prefs.model, Some(&prefs.effort)), |t| (&t.model, t.run_effort()));
+                            let effort = effort.filter(|e| by.efforts().contains(&e.as_str())).cloned().unwrap_or_else(|| "high".into());
+                            (by, if model.is_empty() { "default".into() } else { model.clone() }, effort)
+                        } else {
+                            (allowed.first().copied().unwrap_or(Provider::Claude), AUTO.into(), "high".into())
+                        }
+                    });
+                    (allowed, choice)
+                };
+                let before = choice.clone();
+                ui.push_id("pr-model", |ui| app.pick_from(ui, &mut choice, false, &allowed));
+                if choice != before {
+                    let mut settings = app.core.lock().settings.clone();
+                    settings.pr_provider = (choice.1 != AUTO).then_some(choice.0);
+                    app.core.save_settings(settings);
+                    self.choice = Some(choice);
+                }
                 if ask && ready {
                     *start = Some((Action::Ask(self.finding.take()), std::mem::take(&mut self.question)));
                     self.to_top = true;
@@ -1283,20 +1427,50 @@ impl Detail {
             ui.separator();
             ui.add_space(4.0);
         }
+        let mut focus_edit = false;
         section_head(ui, icon::TEXT_ALIGN_LEFT, "Description", 0, |ui| {
-            if pull.mine {
+            if pull.mine && self.edit.is_none() {
                 let edit = ui.add_enabled(!busy, egui::Button::new(ico(icon::PENCIL_SIMPLE).size(13.0).color(p().muted)).frame_when_inactive(false));
                 edit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !busy, "Edit description"));
                 if edit.on_hover_text("Edit description").clicked() {
-                    self.edit = Some((pull.pr.title.clone(), pull.body.clone(), String::new()));
+                    self.edit = Some(helper::Edit { original: pull.clone(), title: pull.pr.title.clone(), body: pull.body.clone(), error: String::new() });
+                    focus_edit = true;
                 }
             }
         });
-        let body = github::readable(&pull.body, 16_000);
-        if body.is_empty() {
-            ui.label(RichText::new("No description.").color(p().muted));
+        if let Some(edit) = &mut self.edit {
+            let id = egui::Id::new(("pr-description", &pull.pr.url));
+            let escape = app.escape_text_edit.is_some_and(|focused| focused == id || focused == id.with("title"))
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+            ui.add(egui::TextEdit::singleline(&mut edit.title).id(id.with("title")).hint_text("Title").margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY));
+            egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(260.0).show(ui, |ui| {
+                let body = ui.add(egui::TextEdit::multiline(&mut edit.body).id(id).hint_text("Description").margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY).desired_rows(8));
+                if focus_edit {
+                    body.request_focus();
+                }
+            });
+            if !edit.error.is_empty() {
+                ui.add(egui::Label::new(RichText::new(&edit.error).color(p().bad)).wrap());
+            }
+            let close = ui.horizontal_wrapped(|ui| {
+                let save = ui.add_enabled(!busy && !edit.title.trim().is_empty(), primary_button("Save"));
+                let cancel = ui.button("Cancel").clicked();
+                let write = ui.add_enabled(!busy, egui::Button::new((ico(icon::SPARKLE).size(13.0), "Write with AI"))).clicked();
+                if write {
+                    *start = Some((Action::Describe, String::new()));
+                }
+                escape || cancel || write || save.clicked() && !save.double_clicked() && app.core.post_pull_edit(target.clone(), edit.clone())
+            }).inner;
+            if close {
+                self.edit = None;
+            }
         } else {
-            rich(ui, &mut app.side_md, "pull-body", &body);
+            let body = github::readable(&pull.body, 16_000);
+            if body.is_empty() {
+                ui.label(RichText::new("No description.").color(p().muted));
+            } else {
+                rich(ui, &mut app.side_md, "pull-body", &body);
+            }
         }
         section_end(ui);
         self.comments(ui, app, target, pull);
@@ -1441,7 +1615,7 @@ impl Detail {
         format!("{} {path}", self.commit.as_ref().map_or(head, |c| c.oid.as_str()))
     }
 
-    fn ensure_diff(&mut self, ui: &Ui, target: &Target, pull: &PullInfo) {
+    fn ensure_diff(&mut self, ui: &Ui, target: &Target, pull: &Arc<PullInfo>) {
         if self.diff_head.as_deref() != Some(&pull.pr.head) {
             self.diff_head = Some(pull.pr.head.clone());
             self.diff = None;
@@ -1454,13 +1628,13 @@ impl Detail {
         if let Some((head, result)) = self.diff_job.as_ref().and_then(|(h, j)| take(j).map(|r| (h.clone(), r))) {
             self.diff_job = None;
             if head == pull.pr.head {
-                self.diff = Some(result.map(|(raw, cut)| Arc::new((crate::git::parse_diff(&raw), cut))));
+                self.diff = Some(result);
                 self.merged_files.clear();
             }
         }
         if self.diff.is_none() && self.diff_job.is_none() {
-            let (cwd, pr, head) = (target.cwd.clone(), pull.pr.clone(), pull.pr.head.clone());
-            self.diff_job = Some((head, spawn_job(ui.ctx(), move || github::pull_diff(&cwd, &pr, None))));
+            let (cwd, pull, head) = (target.cwd.clone(), pull.clone(), pull.pr.head.clone());
+            self.diff_job = Some((head, spawn_job(ui.ctx(), move || load_diff(&cwd, &pull, None))));
         }
     }
 
@@ -1504,22 +1678,51 @@ impl Detail {
         if pull.commits.is_empty() {
             return;
         }
-        let name = |oid: &str| {
-            let subject = pull.commits.iter().find(|c| c.oid == oid).map_or("", |c| c.subject.as_str());
-            format!("{} {subject}", &oid[..oid.len().min(7)])
-        };
+        let short = |oid: &str| oid[..oid.len().min(7)].to_string();
+        let count = pull.commits.len();
         let current = self.commit.as_ref().map(|c| c.oid.clone());
         let mut picked = current.clone();
-        egui::ComboBox::from_id_salt("pr-commit")
-            .width(ui.available_width().min(220.0))
+        let (title, extra) = match &current {
+            Some(oid) => {
+                let subject = pull.commits.iter().find(|c| c.oid == *oid).map_or("", |c| c.subject.as_str());
+                (subject.to_string(), RichText::new(short(oid)).font(mono(11.5)).color(p().faint))
+            }
+            None => ("All commits".into(), RichText::new(count.to_string()).size(12.5).color(p().faint)),
+        };
+        let trigger = egui::Button::new((RichText::new(&title).size(13.0).color(p().text).atom_shrink(true), extra, ico(icon::CARET_DOWN).size(12.0).color(p().faint)))
             .truncate()
-            .selected_text(RichText::new(current.as_deref().map_or("All commits".into(), name)).size(12.0).color(p().muted))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut picked, None, "All commits");
+            .frame_when_inactive(false)
+            .corner_radius(8)
+            .min_size(egui::vec2(0.0, 28.0));
+        let response = ui
+            .scope(|ui| {
+                ui.spacing_mut().button_padding.x = 8.0;
+                ui.add(trigger)
+            })
+            .inner
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, format!("Commits shown: {title}")));
+        egui::Popup::menu(&response).frame(egui::Frame::popup(&ui.ctx().global_style()).inner_margin(6)).show(|ui| {
+            let width = (ui.ctx().content_rect().width() - 40.0).clamp(200.0, 380.0);
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                let total = if count == 1 { "1 commit".to_string() } else { format!("{count} commits") };
+                if commit_row(ui, current.is_none(), "All commits", "", &total).clicked() {
+                    picked = None;
+                }
+                ui.separator();
+                let now = crate::core::unix_now();
                 for commit in pull.commits.iter().rev() {
-                    ui.selectable_value(&mut picked, Some(commit.oid.clone()), name(&commit.oid));
+                    let age = commit.at.map(|at| compact_age(now, at)).unwrap_or_default();
+                    let rest = [commit.author.as_str(), age.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                    let on = current.as_deref() == Some(commit.oid.as_str());
+                    if commit_row(ui, on, &commit.subject, &short(&commit.oid), &rest).clicked() {
+                        picked = Some(commit.oid.clone());
+                    }
                 }
             });
+        });
         if picked != current {
             self.commit = picked.map(|oid| CommitDiff { oid, job: None, diff: None });
             self.toggled_files.clear();
@@ -1533,11 +1736,11 @@ impl Detail {
         if let Some(commit) = &mut self.commit {
             if let Some(result) = commit.job.as_ref().and_then(take) {
                 commit.job = None;
-                commit.diff = Some(result.map(|(raw, cut)| Arc::new((crate::git::parse_diff(&raw), cut))));
+                commit.diff = Some(result);
             }
             if commit.diff.is_none() && commit.job.is_none() {
-                let (cwd, pr, oid) = (target.cwd.clone(), pull.pr.clone(), commit.oid.clone());
-                commit.job = Some(spawn_job(ui.ctx(), move || github::pull_diff(&cwd, &pr, Some(&oid))));
+                let (cwd, pull, oid) = (target.cwd.clone(), pull.clone(), commit.oid.clone());
+                commit.job = Some(spawn_job(ui.ctx(), move || load_diff(&cwd, &pull, Some(&oid))));
             }
         }
         let loaded = match &self.commit {
@@ -1545,14 +1748,30 @@ impl Detail {
             None => self.diff.clone(),
         };
         let Some(diff) = loaded else {
-            ui.add_space(6.0);
-            skeleton_lines(ui, ui.id().with("pr-diff-loading"), &[0.80, 0.55, 0.68, 0.45]);
+            let skeleton = Skeleton::new(ui, ui.id().with("pr-diff-loading"));
+            for (n, fraction) in [0.76, 0.57].into_iter().enumerate() {
+                skeleton.row(ui, FILE_ROW_HEIGHT, 0.0, |ui| {
+                    skeleton.block(ui, 16.0, 12.0, 4.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        skeleton.block(ui, 16.0, 16.0, 4.0);
+                        skeleton.label(ui, 19.0, mono(11.5));
+                        skeleton.label(ui, 19.0, mono(11.5));
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            skeleton.label(ui, ui.available_width() * fraction, mono(12.0));
+                        });
+                    });
+                });
+                if n == 0 {
+                    diff::diff_loading(ui, skeleton);
+                }
+            }
             return false;
         };
         let data = match diff {
             Ok(data) => data,
             Err(error) => {
-                if error_state(ui, "Could not read changes", &error, Some("Try again")) {
+                diff_unavailable(ui, pull, Some(&format!("Could not read the GitHub diff. {error}")));
+                if ui.button("Try again").clicked() {
                     self.diff = None;
                     self.diff_job = None;
                     self.commit = None;
@@ -1561,15 +1780,17 @@ impl Detail {
                 return false;
             }
         };
-        let (files, cut) = (&data.0, data.1);
+        let files = &data.0;
+        if data.1 {
+            diff_unavailable(ui, pull, None);
+            if files.is_empty() {
+                return false;
+            }
+        }
         if files.is_empty() {
             ui.add_space(12.0);
             ui.label(RichText::new("No changed files.").color(p().muted));
             return false;
-        }
-        if cut {
-            ui.colored_label(p().warn, "Large diff cut short. Showing the first part.");
-            ui.add_space(4.0);
         }
         let shown = self.commit.as_ref().map_or(pull.pr.head.as_str(), |c| c.oid.as_str());
         let store = egui::Id::new(("pr-diff", &pull.pr.url, shown));
@@ -1581,7 +1802,7 @@ impl Detail {
             let open = (!viewed && (files.len() <= 8 || idx == 0)) ^ self.toggled_files.contains(&file.path);
             let display = github::one_line(&file.path, 200);
             let mut seen = viewed;
-            let row_resp = row_of(ui, 34.0, &display, false, 0.0, |ui| {
+            let row_resp = row_of(ui, FILE_ROW_HEIGHT, &display, false, 0.0, |ui| {
                 ui.style_mut().interaction.selectable_labels = false;
                 ui.label(ico(if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }).color(p().faint));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1611,7 +1832,10 @@ impl Detail {
                 continue;
             }
             ui.push_id(("pr-file", idx), |ui| {
-                diff::file_diff(ui, file, store, false);
+                if let Some(note) = file.note {
+                    ui.add(egui::Label::new(tag(note)).wrap());
+                }
+                review::diff_rows(ui, store.with(idx), &file.lines, &file.nums, &[], |_, _| {});
             });
             if let Some((answer_idx, answer)) = review {
                 let dismissed = state.dismissed.get(&answer_idx);
@@ -1689,8 +1913,14 @@ impl Detail {
             return false;
         }
         self.ensure_diff(ui, call.target, call.pull);
+        match &self.diff {
+            Some(Err(error)) => diff_unavailable(ui, call.pull, Some(&format!("Could not read the GitHub diff. {error}"))),
+            Some(Ok(data)) if data.1 => diff_unavailable(ui, call.pull, None),
+            None => { ui.label(tag("Loading full diff…")); }
+            _ => {}
+        }
         if answer.cut {
-            ui.colored_label(p().warn, "Large diff cut short. This answer covers only the first part.");
+            ui.colored_label(p().warn, "The agent received only the first part of this diff.");
             ui.add_space(4.0);
         }
         if answer.skipped > 0 {
@@ -1702,6 +1932,7 @@ impl Detail {
         let extra = extra_arc.map(Arc::as_ref);
         let dismissed = call.state.dismissed.get(&index);
         let files = self.cached_merged_files(index, answer_arc, extra_arc);
+        let loaded = self.diff.as_ref().and_then(|d| d.as_ref().ok()).cloned();
         let visible_entries: Vec<(usize, Finding, review::FindingStatus)> = answer
             .issues
             .iter()
@@ -1798,7 +2029,8 @@ impl Detail {
                         sent: call.state.sent_fix(index, *cid, active_ref),
                     })
                     .collect();
-                if file.lines.is_empty() && items.is_empty() {
+                let full = loaded.as_ref().and_then(|d| d.0.get(file_idx)).filter(|f| f.path == file.path && !f.lines.is_empty());
+                if full.is_none() && file.lines.is_empty() && items.is_empty() {
                     continue;
                 }
                 let file_findings: Vec<&Finding> = items.iter().map(|c| c.finding).collect();
@@ -1810,7 +2042,7 @@ impl Detail {
                 if scroll_to.as_deref() == Some(file.path.as_str()) {
                     ui.scroll_to_rect(egui::Rect::from_min_size(ui.cursor().min, egui::vec2(0.0, 0.0)), Some(Align::TOP));
                 }
-                let mut card_state = review::FileCardState { open, notes_open };
+                let mut card_state = review::FileCardState { open, notes_open, full };
                 review::file_diff_card(ui, card_id, answer.by, file, &items, &mut card_state, &mut actions);
                 if card_state.open != open {
                     self.open_files.insert(key.clone(), card_state.open);
@@ -1894,7 +2126,7 @@ impl Detail {
             ui.colored_label(p().warn, "This PR has new commits since this answer.");
         }
         if answer.cut {
-            ui.colored_label(p().warn, "Large diff cut short. This answer covers only the first part.");
+            ui.colored_label(p().warn, "The agent received only the first part of this diff.");
         }
         if answer.skipped > 0 {
             ui.label(RichText::new(format!("Findings left out: {}", answer.skipped)).size(12.0).color(p().muted));
@@ -1947,28 +2179,21 @@ fn diff_line_pair(n: usize, text: &str) -> (usize, usize) {
 
 fn merge_review_files(extra: Option<&helper::ReviewExtra>, issues: &[helper::Issue], loaded_diff: Option<&[FileChange]>) -> Vec<ReviewFile> {
     let mut files: Vec<ReviewFile> = extra.map(|e| e.files.clone()).unwrap_or_default();
-    if let Some(diff_files) = loaded_diff {
-        for df in diff_files {
-            if let Some(existing) = files.iter_mut().find(|f| f.path == df.path) {
-                existing.added = df.added;
-                existing.removed = df.removed;
-                if !df.lines.is_empty() {
-                    existing.lines.clone_from(&df.lines);
-                    existing.nums.clone_from(&df.nums);
-                }
-            } else {
-                files.push(ReviewFile {
-                    path: df.path.clone(),
-                    summary: String::new(),
-                    added: df.added,
-                    removed: df.removed,
-                    lines: df.lines.clone(),
-                    nums: df.nums.clone(),
-                });
+    let mut full_paths = HashSet::new();
+    if let Some(loaded) = loaded_diff {
+        let mut stored: BTreeMap<_, _> = files.drain(..).map(|f| (f.path.clone(), f)).collect();
+        for df in loaded {
+            let mut file = stored.remove(&df.path).unwrap_or_else(|| ReviewFile { path: df.path.clone(), ..Default::default() });
+            file.added = df.added;
+            file.removed = df.removed;
+            if !df.lines.is_empty() {
+                full_paths.insert(df.path.as_str());
             }
+            files.push(file);
         }
+        files.extend(stored.into_values());
     }
-    let full_paths: HashSet<String> = files.iter().filter(|f| !f.lines.is_empty()).map(|f| f.path.clone()).collect();
+    let stored_paths: HashSet<_> = files.iter().filter(|f| !f.lines.is_empty()).map(|f| f.path.clone()).collect();
     for issue in issues {
         let entry = match files.iter().position(|f| f.path == issue.file) {
             Some(at) => &mut files[at],
@@ -1977,7 +2202,7 @@ fn merge_review_files(extra: Option<&helper::ReviewExtra>, issues: &[helper::Iss
                 files.last_mut().unwrap()
             }
         };
-        if full_paths.contains(&entry.path) {
+        if full_paths.contains(entry.path.as_str()) || stored_paths.contains(&entry.path) {
             continue;
         }
         for (n, text) in &issue.lines {
@@ -2083,29 +2308,6 @@ fn inert(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, te
         let added = out.commands.split_off(before.min(out.commands.len()));
         out.commands.extend(added.into_iter().filter(|command| !matches!(command, egui::OutputCommand::OpenUrl(_))));
     });
-}
-
-fn edit_dialog(ctx: &egui::Context, pull: &PullInfo, title: &mut String, body: &mut String, error: &str) -> (bool, bool, bool) {
-    let (mut cancel, mut save, mut write) = (false, false, false);
-    let modal = dialog(ctx, egui::Id::new("edit-pull")).show(ctx, |ui| {
-        ui.set_width((ctx.content_rect().width() - 80.0).clamp(240.0, 500.0));
-        ui.label(RichText::new(format!("Edit #{}", pull.pr.number)).font(medium(16.0)));
-        ui.add(egui::TextEdit::singleline(title).hint_text("Title").margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY));
-        egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.45).show(ui, |ui| {
-            ui.add(egui::TextEdit::multiline(body).hint_text("Description").margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY).desired_rows(8));
-        });
-        if !error.is_empty() {
-            ui.colored_label(p().bad, error);
-        }
-        ui.horizontal(|ui| {
-            cancel = ui.button("Cancel").clicked();
-            let primary = ui.add_enabled(!title.trim().is_empty(), primary_button("Save to GitHub"));
-            save = primary.clicked() && !primary.double_clicked();
-            write = ui.button((ico(icon::SPARKLE).size(13.0), "Write with AI")).clicked();
-        });
-    });
-    let close = cancel || modal.should_close();
-    (close, save && !close, write && !close)
 }
 
 fn confirm(ctx: &egui::Context, preview: &mut Preview, answer: &Answer, cleaned: &mut bool) -> (bool, bool) {
@@ -2536,6 +2738,106 @@ mod tests {
         assert_eq!(app.pull_browser.detail.unwrap().number, Some(99));
     }
 
+    fn panel(ctx: &egui::Context, app: &mut App, browser: &mut Browser, events: Vec<egui::Event>) -> String {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 900.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| browser.show(ui, app, None, &[], false));
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn opened(dir: &crate::core::tests::TestDir, info: PullInfo, tab: DetailTab, diff: ParsedDiff) -> (App, Browser, egui::Context) {
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let core = crate::core::Core::new(store, || {});
+        let mut app = App::new(core.clone(), lock, Default::default());
+        let project = core.open_project(dir.0.to_str().unwrap());
+        app.project = Some(project.clone());
+        let mut browser = Browser::default();
+        browser.sync(project, None);
+        browser.detail = Some(Detail {
+            number: Some(info.pr.number),
+            url: Some(info.pr.url.clone()),
+            diff_head: Some(info.pr.head.clone()),
+            diff: Some(Ok(diff)),
+            pull: Some(Arc::new(info)),
+            checked: Some(Instant::now()),
+            tab,
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        (app, browser, ctx)
+    }
+
+    #[test]
+    fn a_description_is_edited_in_place_and_escape_cancels_only_from_inside_it() {
+        let dir = crate::core::tests::TestDir::new();
+        let mut info = pull();
+        info.mine = true;
+        info.body = "## Why\n\n- **retries**".into();
+        let shown = Arc::new(info.clone());
+        let (mut app, mut browser, ctx) = opened(&dir, info, DetailTab::Summary, Arc::new((vec![], false)));
+        browser.detail.as_mut().unwrap().edit = Some(helper::Edit { original: shown.clone(), title: "Title".into(), body: shown.body.clone(), error: "GitHub said no".into() });
+        panel(&ctx, &mut app, &mut browser, vec![]);
+        let text = panel(&ctx, &mut app, &mut browser, vec![]);
+        assert!(["## Why", "**retries**", "Save", "Cancel", "GitHub said no"].iter().all(|word| text.contains(word)), "{text}");
+        let escape = egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        app.escape_text_edit = Some(egui::Id::new("another-box"));
+        panel(&ctx, &mut app, &mut browser, vec![escape.clone()]);
+        assert!(browser.detail.as_ref().unwrap().edit.is_some());
+        app.escape_text_edit = Some(egui::Id::new(("pr-description", &shown.pr.url)));
+        panel(&ctx, &mut app, &mut browser, vec![escape]);
+        assert!(browser.detail.as_ref().unwrap().edit.is_none());
+    }
+
+    #[test]
+    fn a_large_diff_shows_to_its_last_line_and_lays_out_only_what_is_near() {
+        let mut raw = String::from("diff --git a/src/big.rs b/src/big.rs\n--- a/src/big.rs\n+++ b/src/big.rs\n@@ -1,50000 +1,50000 @@\n");
+        for n in 0..50_000 {
+            raw.push_str(&format!("-    let value_{n} = old_call({n});\n+    let value_{n} = new_call({n});\n context line {n}\n"));
+        }
+        let mut info = pull();
+        (info.files, info.added, info.removed) = (1, 50_000, 50_000);
+        let parse = Instant::now();
+        let diff = parsed_diff(&raw, &info, true);
+        let parse = parse.elapsed();
+        assert!(!diff.1 && diff.0[0].lines.len() == 150_001);
+        info.files = 2;
+        assert!(parsed_diff(&raw, &info, true).1, "a file GitHub left out is reported");
+        info.files = 1;
+        let dir = crate::core::tests::TestDir::new();
+        let (mut app, mut browser, ctx) = opened(&dir, info, DetailTab::Code, diff);
+        panel(&ctx, &mut app, &mut browser, vec![]);
+        let top = panel(&ctx, &mut app, &mut browser, vec![]);
+        assert!(top.contains("value_0 = new_call(0)") && !top.contains("value_400 "), "{top}");
+        let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -1.0e7), phase: egui::TouchPhase::Move, modifiers: Default::default() };
+        panel(&ctx, &mut app, &mut browser, vec![egui::Event::PointerMoved(egui::pos2(200.0, 400.0)), wheel]);
+        for _ in 0..60 {
+            panel(&ctx, &mut app, &mut browser, vec![]);
+        }
+        let frames = Instant::now();
+        for _ in 0..19 {
+            panel(&ctx, &mut app, &mut browser, vec![]);
+        }
+        let end = panel(&ctx, &mut app, &mut browser, vec![]);
+        let frame = frames.elapsed() / 20;
+        eprintln!("150,001-line diff: parse {parse:?}, frame at the last line {frame:?}, {} texts laid out", end.lines().count());
+        assert!(end.contains("context line 49999"), "{end}");
+        assert!(end.lines().count() < 500, "{}", end.lines().count());
+    }
+
     #[test]
     fn a_pull_requests_conversation_holds_everyone_oldest_first() {
         let mut info = pull();
@@ -2708,7 +3010,7 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].summary, "Updates retries");
         assert_eq!((merged[0].added, merged[0].removed), (2, 1));
-        assert_eq!(merged[0].nums, vec![(0, 0), (0, 1)]);
+        assert!(merged[0].lines.is_empty() && merged[0].nums.is_empty());
 
         let legacy_issues = vec![
             helper::Issue {
