@@ -686,6 +686,9 @@ impl App {
 
     fn first_run(&mut self, ui: &mut Ui) {
         let info = self.providers.as_ref().and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        if let Some(info) = &info {
+            self.turn_on_found(info);
+        }
         let steps = first_run_steps(info.as_ref());
         let mut clicked = None;
         egui::ScrollArea::vertical().id_salt("first-run").auto_shrink([false, true]).show(ui, |ui| {

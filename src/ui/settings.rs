@@ -521,6 +521,10 @@ fn check_provider_paths(slot: &ProviderChecks, ctx: &egui::Context, [claude, cod
     });
 }
 
+fn checks_copilot(st: &crate::state::State) -> bool {
+    st.settings.copilot.enabled || (st.projects.is_empty() && st.threads.is_empty())
+}
+
 fn provider_info(provider: Provider, path: String, check_sign_in: bool) -> ProviderInfo {
     if cfg!(test) && provider == Provider::Copilot && path.is_empty() { return ProviderInfo::default(); }
     let found = crate::env::resolve(provider.name(), "");
@@ -709,7 +713,7 @@ impl App {
         let providers = self.provider_checks(ctx);
         let (paths, copilot) = {
             let st = self.core.lock();
-            (Provider::ALL.map(|p| st.settings.prefs(p).path.clone()), st.settings.copilot.enabled)
+            (Provider::ALL.map(|p| st.settings.prefs(p).path.clone()), checks_copilot(&st))
         };
         *providers.lock().unwrap_or_else(|e| e.into_inner()) = None;
         check_provider_paths(&providers, ctx, paths, copilot);
@@ -738,6 +742,26 @@ impl App {
         self.launch_terminal_command(auth_command(binary, args));
     }
 
+    pub(super) fn turn_on_found(&mut self, info: &[ProviderInfo; Provider::ALL.len()]) {
+        let mut settings = {
+            let st = self.core.lock();
+            if !st.projects.is_empty() || !st.threads.is_empty() {
+                return;
+            }
+            st.settings.clone()
+        };
+        let mut found = [false; Provider::ALL.len()];
+        for (at, provider) in Provider::ALL.into_iter().enumerate() {
+            if info[at].signed_in && !std::mem::replace(&mut self.turned_on[at], true) {
+                found[at] = !std::mem::replace(&mut settings.prefs_mut(provider).enabled, true);
+            }
+        }
+        if found.contains(&true) {
+            self.core.save_settings(settings);
+            self.core.load_usage(found);
+        }
+    }
+
     pub(super) fn open_providers(&mut self) {
         self.settings_search.clear();
         self.settings_tab = 1;
@@ -749,7 +773,7 @@ impl App {
             let slot = Arc::default();
             let (paths, copilot) = {
                 let st = self.core.lock();
-                (Provider::ALL.map(|p| st.settings.prefs(p).path.clone()), st.settings.copilot.enabled)
+                (Provider::ALL.map(|p| st.settings.prefs(p).path.clone()), checks_copilot(&st))
             };
             check_provider_paths(&slot, ctx, paths, copilot);
             slot
@@ -1203,7 +1227,6 @@ impl App {
                             );
                         }
                         if provider == Provider::Copilot {
-                            ui.label(RichText::new("Chat import is unavailable for Copilot.").color(p().muted));
                             let (account, error) = {
                                 let st = self.core.lock();
                                 (st.copilot.as_ref().map(|q| q.login.clone()), st.copilot_error.clone())
@@ -2894,6 +2917,25 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_run_turns_on_whoever_is_signed_in_once() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.join("data"));
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let mut info: [ProviderInfo; Provider::ALL.len()] = Default::default();
+        info[2].signed_in = true;
+        info[3].signed_in = true;
+        app.turn_on_found(&info);
+        let settings = app.core.lock().settings.clone();
+        assert!(settings.agy.enabled && settings.copilot.enabled);
+        let mut off = settings;
+        off.copilot.enabled = false;
+        app.core.save_settings(off);
+        app.turn_on_found(&info);
+        assert!(!app.core.lock().settings.copilot.enabled);
+    }
 
     #[test]
     fn provider_checks_wait_for_the_provider_page_and_reuse_the_result() {

@@ -562,6 +562,14 @@ impl CommonMarkViewerInternal {
                 rule(ui, self.line.can_insert_end());
             }
             pulldown_cmark::Event::TaskListMarker(mut checkbox) => {
+                let widgets = ui.visuals().widgets.clone();
+                let ink = widgets.noninteractive.fg_stroke;
+                let visuals = &mut ui.visuals_mut().widgets;
+                visuals.inactive.bg_stroke = widgets.noninteractive.bg_stroke;
+                for state in [&mut visuals.noninteractive, &mut visuals.inactive, &mut visuals.hovered, &mut visuals.active] {
+                    state.corner_radius = egui::CornerRadius::same(4);
+                    state.fg_stroke = ink;
+                }
                 if options.mutable {
                     if ui
                         .add(egui::Checkbox::without_text(&mut checkbox))
@@ -575,6 +583,7 @@ impl CommonMarkViewerInternal {
                 } else {
                     ui.add(ImmutableCheckbox::without_text(&mut checkbox));
                 }
+                ui.visuals_mut().widgets = widgets;
             }
             pulldown_cmark::Event::InlineMath(tex) => {
                 if let Some(math_fn) = options.math_fn {

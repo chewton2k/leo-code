@@ -1221,7 +1221,7 @@ pub(super) fn reported_plan_limits(st: &State, provider: Provider) -> Vec<(Strin
         Provider::Copilot => {
             let Some(q) = &st.copilot else { return vec![("Monthly allowance".into(), None, None)] };
             let name = if q.credits { "Monthly credits" } else { "Monthly premium requests" };
-            return vec![(name.into(), q.fresh(crate::core::unix_now()).then_some(q.left), Some(q.reset))];
+            return vec![(name.into(), q.fresh(crate::core::unix_now()).then_some(q.left), (q.reset > 0).then_some(q.reset))];
         }
         Provider::Codex => {
             let windows = if st.codex_windows.is_empty() { st.codex_limits.iter().collect::<Vec<_>>() } else { st.codex_windows.iter().collect() };

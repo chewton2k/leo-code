@@ -32,6 +32,7 @@ pub(crate) struct Session {
     pub draft: Option<(String, HashMap<u64, String>)>,
     pub edited: bool,
     pub edit_error: Option<Edit>,
+    pub ticks: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1083,20 +1084,34 @@ impl Core {
         {
             let mut s = session.lock().unwrap();
             if s.posting {
-                return false;
+                if !edit.tick || s.ticks.is_none() {
+                    return false;
+                }
+                s.ticks = Some(edit.body);
+                return true;
             }
             s.posting = true;
             s.edit_error = None;
+            s.ticks = edit.tick.then(|| edit.body.clone());
         }
         let core = self.clone();
-        std::thread::spawn(move || {
+        std::thread::spawn(move || loop {
+            let pull = edit.original.clone();
             let result = github::pull_view(&target.cwd, Some(pull.pr.number)).and_then(|current| {
                 let (path, data) = edit_request(&pull, &current, &edit.title, &edit.body)?;
                 let host = github::repo_of(&pull.pr.url).ok_or("Invalid pull request link.")?.0;
                 github::submit(&target.cwd, host, "PATCH", &path, &data)
             });
             let mut s = session.lock().unwrap();
+            if result.is_ok()
+                && let Some(next) = s.ticks.clone()
+                && next != edit.body
+            {
+                edit.original = Arc::new(PullInfo { body: std::mem::replace(&mut edit.body, next), ..(*pull).clone() });
+                continue;
+            }
             s.posting = false;
+            s.ticks = None;
             match result {
                 Ok(_) => s.edited = true,
                 Err(error) => {
@@ -1106,6 +1121,7 @@ impl Core {
             }
             drop(s);
             (core.repaint)();
+            break;
         });
         true
     }
@@ -1295,6 +1311,21 @@ mod tests {
         assert!(edit_request(&shown, &moved, "New", "Body").is_err());
         assert!(edit_request(&shown, &PullInfo { mine: false, ..shown.clone() }, "New", "Body").is_err());
         assert!(edit_request(&shown, &shown, "  ", "Body").is_err());
+    }
+
+    #[test]
+    fn boxes_ticked_during_a_save_wait_for_it() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = Core::new(crate::store::Store::open(dir.0.clone()), || {});
+        let target = Target { project: "p".into(), thread: None, cwd: dir.0.display().to_string() };
+        let edit = |body: &str, tick| Edit { original: Arc::new(pull()), title: "t".into(), body: body.into(), error: String::new(), tick };
+        let session = core.pull_session("p", &pull().pr.url);
+        (session.lock().unwrap().posting, session.lock().unwrap().ticks) = (true, Some("- [x] a\n- [ ] b".into()));
+        assert!(core.post_pull_edit(target.clone(), edit("- [x] a\n- [x] b", true)));
+        assert_eq!(session.lock().unwrap().ticks.as_deref(), Some("- [x] a\n- [x] b"));
+        assert!(!core.post_pull_edit(target.clone(), edit("typed", false)));
+        session.lock().unwrap().ticks = None;
+        assert!(!core.post_pull_edit(target, edit("- [ ] a", true)));
     }
 
     #[test]
