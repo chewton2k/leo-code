@@ -215,12 +215,13 @@ impl App {
                 lines.push(format!("{} {}: {left}", plan_name(*provider), plan_label(window)));
             }
         }
-        let tip = if lines.is_empty() { "Usage".to_string() } else { lines.join("\n") };
-        let button = egui::Button::new(ico(icon::CHART_BAR).color(p().accent)).min_size(egui::vec2(30.0, 30.0)).frame_when_inactive(false);
-        let response = ui.add(button);
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, if low { "Usage, a limit is nearly used up" } else { "Usage" }));
+        let name = if low { "Usage, a limit is nearly used up" } else { "Usage" };
+        let mut response = toggle_button(ui, icon::CHART_BAR, name, "", self.usage_window.is_some());
         self.hot.insert("usage", response.rect);
-        if response.on_hover_text(tip).clicked() {
+        if !lines.is_empty() {
+            response = response.on_hover_text(lines.join("\n"));
+        }
+        if response.clicked() {
             self.open_usage();
         }
     }

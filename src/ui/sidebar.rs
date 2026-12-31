@@ -267,7 +267,7 @@ fn working_time(elapsed: Duration) -> (String, Duration) {
     (format!("{}{}", secs / unit, suffix), Duration::from_secs(secs - secs % unit + unit) - elapsed)
 }
 
-fn row_pull(t: &Thread, seen: Option<(u64, Option<bool>)>) -> Option<(u64, bool)> {
+pub(super) fn row_pull(t: &Thread, seen: Option<(u64, Option<bool>)>) -> Option<(u64, bool)> {
     let from = t.harness.from.as_ref().and_then(|from| from.pull).unwrap_or_default();
     let number = [t.harness.pull.number, from, t.settled_pull, seen.map_or(0, |p| p.0)].into_iter().find(|n| *n > 0)?;
     if let Some((_, merged)) = seen.filter(|p| p.0 == number) {
@@ -457,19 +457,25 @@ impl App {
                 let usage = self.core.lock().settings.sidebar_usage;
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if usage {
-                        self.usage_button(ui);
-                    }
                     self.update_button(ui);
-                    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), Layout::top_down(Align::Min), |ui| {
-                        if row(ui, "Settings", self.show_settings, 0.0, |ui| {
-                            ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::GEAR_SIX).color(p().faint)));
-                            ui.label(RichText::new("Settings").color(p().muted));
-                            schedules::badge(ui, attention);
-                        })
-                        .clicked()
-                        {
+                    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), Layout::left_to_right(Align::Center), |ui| {
+                        let settings = toggle_button(ui, icon::GEAR_SIX, "Settings", schedules::badge_text(attention), self.show_settings);
+                        self.hot.insert("settings", settings.rect);
+                        if settings.clicked() {
                             self.toggle_settings();
+                        }
+                        for (page, glyph, name, hot) in [
+                            (Overview::Pulls, icon::GIT_PULL_REQUEST, "Pull requests", "pulls-page"),
+                            (Overview::Issues, icon::RADIO_BUTTON, "Issues", "issues-page"),
+                        ] {
+                            let button = toggle_button(ui, glyph, name, "", self.on_page(page) && !self.show_settings);
+                            self.hot.insert(hot, button.rect);
+                            if button.clicked() {
+                                self.toggle_overview(page);
+                            }
+                        }
+                        if usage {
+                            self.usage_button(ui);
                         }
                     });
                 });
@@ -540,7 +546,7 @@ impl App {
                 (b + 1, w + usize::from(t.status == Status::WaitingApproval))
             })
         };
-        let on_agents = self.show_agents && !self.history;
+        let on_agents = self.on_page(Overview::Agents);
         let agents = row(ui, "Agents", on_agents, 0.0, |ui| {
             ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::USERS_THREE).color(if live_agents > 0 { p().running } else { p().faint })));
             ui.label(RichText::new("Agents").color(if on_agents { p().text } else { p().muted }));
@@ -555,14 +561,14 @@ impl App {
         if agents.clicked() {
             self.toggle_agents();
         }
-        let on_history = self.show_agents && self.history;
+        let on_history = self.on_page(Overview::History);
         let history = row(ui, "History", on_history, 0.0, |ui| {
             ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::CLOCK_COUNTER_CLOCKWISE).color(p().faint)));
             ui.label(RichText::new("History").color(if on_history { p().text } else { p().muted }));
         });
         self.hot.insert("history", history.rect);
         if history.clicked() {
-            self.toggle_overview(true);
+            self.toggle_overview(Overview::History);
         }
     }
 

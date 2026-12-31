@@ -32,6 +32,7 @@ mod keys;
 mod import;
 mod issues;
 mod limits;
+mod lists;
 mod spend;
 mod task;
 mod media;
@@ -67,6 +68,7 @@ mod toast;
 mod usage;
 mod widgets;
 
+use agents::Overview;
 use keys::{Action, Bound, Keys, SHORTCUTS};
 use settings::*;
 use toast::{Toast, ToastAction, Tone};
@@ -167,7 +169,8 @@ pub struct App {
     model: String,
     effort: String,
     show_agents: bool,
-    history: bool,
+    overview: Overview,
+    lists: lists::Lists,
     schedules_page_state: schedules::Page,
     show_settings: bool,
     settings_tab: usize,
@@ -440,7 +443,8 @@ impl App {
             effort: settings.effort.clone(),
             default_seen: (settings.model.clone(), settings.effort.clone()),
             show_agents: false,
-            history: false,
+            overview: Default::default(),
+            lists: Default::default(),
             schedules_page_state: Default::default(),
             show_settings: false,
             settings_tab: 0,
@@ -995,11 +999,13 @@ impl App {
             self.show_shortcuts = !self.show_shortcuts;
             return false;
         }
-        if self.keys.consume(ctx, Action::Agents) {
-            self.show_shortcuts = false;
-            self.close_palette();
-            self.toggle_agents();
-            return false;
+        for (action, page) in [(Action::Agents, Overview::Agents), (Action::Pulls, Overview::Pulls), (Action::Issues, Overview::Issues)] {
+            if self.keys.consume(ctx, action) {
+                self.show_shortcuts = false;
+                self.close_palette();
+                self.toggle_overview(page);
+                return false;
+            }
         }
         for (action, mode) in [
             (Action::Palette, palette::Mode::Commands),
@@ -1151,6 +1157,9 @@ impl App {
         }
         if esc && self.show_settings {
             self.show_settings = false;
+            return false;
+        }
+        if esc && self.listing() && self.lists.opened.take().is_some() {
             return false;
         }
         if esc && self.page_open() {
@@ -1655,7 +1664,7 @@ impl eframe::App for App {
         self.sidebar(ui);
         self.hold_view(&ctx);
         self.sync_draft();
-        let bare = (self.show_agents && self.history) || self.compare.is_some() || self.captain_form.is_some() || self.review_page.is_some();
+        let bare = self.on_page(Overview::History) || self.compare.is_some() || self.captain_form.is_some() || self.review_page.is_some();
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let sidebar_shown = ctx.animate_bool_responsive(egui::Id::new("sidebar").with("animation"), !self.sidebar_hidden);
         if bare && sidebar_shown < 1.0 && !full && cfg!(target_os = "macos") {

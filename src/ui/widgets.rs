@@ -1146,7 +1146,7 @@ pub(super) fn column_beside(ui: &mut Ui, covered: f32, f: impl FnOnce(&mut Ui)) 
     column_in(ui, covered, crate::theme::chat_width(), f);
 }
 
-fn column_in(ui: &mut Ui, covered: f32, max: f32, f: impl FnOnce(&mut Ui)) {
+pub(super) fn column_in(ui: &mut Ui, covered: f32, max: f32, f: impl FnOnce(&mut Ui)) {
     let rect = ui.available_rect_before_wrap();
     let clip = ui.clip_rect();
     let left = rect.left().max(clip.left());

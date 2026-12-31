@@ -439,6 +439,19 @@ pub fn author_color(name: &str) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+pub fn label_color([r, g, b]: [u8; 3]) -> Color32 {
+    readable_ink(Color32::from_rgb(r, g, b), p().dark)
+}
+
+fn readable_ink(ink: Color32, dark: bool) -> Color32 {
+    let end = if dark { Color32::WHITE } else { Color32::BLACK };
+    let reads = |c: &Color32| {
+        let bright = 0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b());
+        if dark { bright >= 150.0 } else { bright <= 105.0 }
+    };
+    (0..10).map(|step| ink.lerp_to_gamma(end, step as f32 / 10.0)).find(reads).unwrap_or(end)
+}
+
 pub fn provider_color(provider: crate::state::Provider) -> Color32 {
     let (dark, light) = match provider {
         crate::state::Provider::Claude => (0xc97355, 0xc96442),
@@ -688,6 +701,14 @@ mod tests {
             assert_eq!(super::LIGHTS[i].bad, super::LIGHT.bad);
             assert_eq!(super::LIGHTS[i].warn, super::LIGHT.warn);
         }
+    }
+
+    #[test]
+    fn a_label_reads_on_either_page() {
+        use super::{Color32, readable_ink};
+        assert_eq!(readable_ink(Color32::from_rgb(0x39, 0xd9, 0x65), true), Color32::from_rgb(0x39, 0xd9, 0x65));
+        assert!(readable_ink(Color32::from_rgb(0x03, 0x66, 0xd6), true).r() > 0x03);
+        assert!(readable_ink(Color32::from_rgb(0xff, 0xff, 0xff), false).r() < 0x80);
     }
 
     #[test]

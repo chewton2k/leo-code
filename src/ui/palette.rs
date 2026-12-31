@@ -168,7 +168,7 @@ enum Cmd {
     Details,
     Waiting,
     Agents,
-    History,
+    Page(Overview),
     Schedules,
     Prompt(bool),
 }
@@ -194,7 +194,9 @@ impl App {
             (Cmd::Search(Mode::Files), icon::FILE, "Add file to draft", Some(Action::Files)),
             (Cmd::Search(Mode::Symbols), icon::BRACKETS_CURLY, "Add symbol to draft", Some(Action::Symbols)),
             (Cmd::Agents, icon::USERS_THREE, "Agents overview", Some(Action::Agents)),
-            (Cmd::History, icon::CLOCK_COUNTER_CLOCKWISE, "Thread history", None),
+            (Cmd::Page(Overview::History), icon::CLOCK_COUNTER_CLOCKWISE, "Thread history", None),
+            (Cmd::Page(Overview::Pulls), icon::GIT_PULL_REQUEST, "Pull requests", Some(Action::Pulls)),
+            (Cmd::Page(Overview::Issues), icon::RADIO_BUTTON, "Issues", Some(Action::Issues)),
             (Cmd::Schedules, icon::CALENDAR, "Scheduled tasks", None),
             (Cmd::Waiting, icon::WARNING, "Jump to thread that needs you", Some(Action::Waiting)),
             (Cmd::Changes, icon::GIT_DIFF, "Toggle Changes and checkpoints", Some(Action::Changes)),
@@ -345,7 +347,7 @@ impl App {
             Cmd::Terminal => self.toggle_terminal(),
             Cmd::Waiting => self.jump_waiting(),
             Cmd::Agents => self.toggle_agents(),
-            Cmd::History => self.toggle_overview(true),
+            Cmd::Page(page) => self.toggle_overview(page),
             Cmd::Schedules => self.open_schedules(),
         }
     }

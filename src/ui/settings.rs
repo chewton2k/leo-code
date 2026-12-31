@@ -43,7 +43,7 @@ fn shortcut_group(bound: &Bound) -> usize {
         | Bound::Fixed("Ctrl+Tab" | "Ctrl+Shift+Tab") => 0,
         Bound::Set(Action::SendQueued | Action::Files | Action::Symbols | Action::Find | Action::PrevPrompt | Action::NextPrompt | Action::Details, ..)
         | Bound::Fixed("⌘↵" | "esc") => 1,
-        Bound::Set(Action::OpenProject | Action::Changes | Action::Terminal | Action::Settings | Action::Palette | Action::Sidebar | Action::Shortcuts, ..)
+        Bound::Set(Action::OpenProject | Action::Pulls | Action::Issues | Action::Changes | Action::Terminal | Action::Settings | Action::Palette | Action::Sidebar | Action::Shortcuts, ..)
         | Bound::Fixed(_) => 2,
     }
 }

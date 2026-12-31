@@ -1086,6 +1086,7 @@ pub fn repo_url(cwd: &str) -> Option<String> {
     })
 }
 
+<<<<<<< HEAD
 pub fn repos_in(folder: &str) -> Vec<String> {
     const MOST: usize = 64;
     fn folders(dir: &Path) -> Vec<PathBuf> {
@@ -1105,6 +1106,24 @@ pub fn repos_in(folder: &str) -> Vec<String> {
         .take(MOST)
         .map(|dir| dir.to_string_lossy().into_owned())
         .collect()
+=======
+pub fn gh_repo_url(cwd: &str) -> Option<String> {
+    let remotes = git_timed(cwd, &["remote", "-v"], READ_TIMEOUT).ok()?;
+    let chosen = git_timed(cwd, &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"], READ_TIMEOUT).unwrap_or_default();
+    base_repo(&remotes, &chosen)
+}
+
+fn base_repo(remotes: &str, chosen: &str) -> Option<String> {
+    let chosen = chosen.lines().find_map(|l| l.strip_prefix("remote.")?.strip_suffix(".gh-resolved base"));
+    let mut named: Vec<_> = remotes.lines().filter_map(|l| {
+        let (name, rest) = l.split_once('\t')?;
+        Some((name, canonical_repo_url(rest.split(' ').next()?)?))
+    }).collect();
+    named.sort_by_key(|(name, _)| if chosen == Some(*name) { 0 } else { ["upstream", "github", "origin"].iter().position(|n| n == name).map_or(4, |at| at + 1) });
+    let (_, url) = named.into_iter().next()?;
+    let (host, ..) = crate::github::repo_of(&url)?;
+    (host.contains("github") || host.ends_with(".ghe.com")).then_some(url)
+>>>>>>> 8d9b64d (Add Pull requests and Issues pages and an icon-only sidebar row)
 }
 
 /// Submodule paths in `git ls-files -s -z` output.
@@ -2493,6 +2512,14 @@ mod pr_tests {
         run(&["commit", "-qm", "second"]);
         let (_, diff) = branch_work(cwd).unwrap();
         assert!(diff.contains("fn a()") && !diff.contains("secret"), "{diff}");
+    }
+
+    #[test]
+    fn a_fork_lists_the_repository_gh_would_use() {
+        let remotes = "origin\tgit@github.com:octocat/web.git (fetch)\norigin\tgit@github.com:octocat/web.git (push)\nupstream\thttps://github.com/acme/web (fetch)\n";
+        assert_eq!(base_repo(remotes, "").as_deref(), Some("https://github.com/acme/web"));
+        assert_eq!(base_repo(remotes, "remote.origin.gh-resolved base\n").as_deref(), Some("https://github.com/octocat/web"));
+        assert_eq!(base_repo("origin\thttps://gitlab.com/acme/web (fetch)\n", ""), None);
     }
 
     #[test]

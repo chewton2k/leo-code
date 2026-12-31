@@ -14,7 +14,8 @@ pub(super) struct Place {
     thread: Option<String>,
     composing: bool,
     agents: bool,
-    history: bool,
+    overview: Overview,
+    opened: Option<(String, String)>,
     settings: Option<usize>,
     review: Option<(String, String)>,
     remote: Option<(String, String)>,
@@ -89,7 +90,8 @@ impl App {
             thread: self.thread.clone(),
             composing: self.composing,
             agents: self.show_agents,
-            history: self.show_agents && self.history,
+            overview: if self.show_agents { self.overview } else { Overview::Agents },
+            opened: self.lists.opened.clone().filter(|_| self.listing()),
             settings: self.show_settings.then_some(self.settings_tab),
             review,
             remote: self.remote_ui.selected_thread().map(|(mac, thread)| (mac.to_string(), thread.to_string())),
@@ -129,7 +131,7 @@ impl App {
         if let Some((thread, item)) = place.review {
             self.open_review(thread, item);
         }
-        (self.show_agents, self.history) = (place.agents, place.history);
+        (self.show_agents, self.overview, self.lists.opened) = (place.agents, place.overview, place.opened);
         if place.agents {
             self.core.set_focus(None);
             self.shown = None;

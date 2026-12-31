@@ -181,22 +181,29 @@ impl App {
 
     pub(super) fn open_issue(&mut self, url: String) {
         let Some(project) = self.project.clone() else { return };
-        self.pull_browser.sync(project, self.thread.clone());
-        (self.pull_browser.detail, self.pull_browser.issue) = (None, Some(IssueView::new(url)));
+        self.aim_browser(project, &url);
         self.editor.tab = changes::RightTab::Pulls;
         self.set_panel(true);
     }
 
     pub(super) fn open_pull(&mut self, url: String) {
         let Some(project) = self.project.clone() else { return };
-        let Some(Ok(entry)) = github::pasted(&url, &url) else { return };
-        if !entry.pull {
+        if !matches!(github::pasted(&url, &url), Some(Ok(entry)) if entry.pull) {
             return;
         }
-        self.pull_browser.sync(project, self.thread.clone());
-        (self.pull_browser.detail, self.pull_browser.issue) = (Some(Detail { number: Some(entry.number), url: Some(entry.url), ..Default::default() }), None);
+        self.aim_browser(project, &url);
         self.editor.tab = changes::RightTab::Pulls;
         self.set_panel(true);
+    }
+
+    pub(super) fn aim_browser(&mut self, project: String, url: &str) {
+        let Some(Ok(entry)) = github::pasted(url, url) else { return };
+        self.pull_browser.sync(project, self.thread.clone());
+        (self.pull_browser.detail, self.pull_browser.issue) = if entry.pull {
+            (Some(Detail { number: Some(entry.number), url: Some(entry.url), ..Default::default() }), None)
+        } else {
+            (None, Some(IssueView::new(entry.url)))
+        };
     }
 }
 
@@ -736,6 +743,12 @@ fn guide(ui: &mut Ui, working: bool, text: &str) {
 }
 
 impl Browser {
+    pub(super) fn showing(&self, project: &str, url: &str) -> bool {
+        let owned = self.owner.as_ref().is_some_and(|(id, thread)| id == project && thread.is_none());
+        let open = self.issue.as_ref().map(IssueView::url).or(self.detail.as_ref().and_then(|d| d.url.as_deref()));
+        owned && open.is_some_and(|open| open.eq_ignore_ascii_case(url))
+    }
+
     fn sync(&mut self, project: String, thread: Option<String>) {
         let owner = Some((project, thread));
         if owner != self.owner {

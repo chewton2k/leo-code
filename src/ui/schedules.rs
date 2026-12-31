@@ -190,13 +190,17 @@ pub(super) fn attention(st: &State) -> (usize, usize) {
     (st.schedules.iter().filter(waiting).count(), st.schedules.iter().filter(|s| s.missed_at.is_some()).count())
 }
 
-pub(super) fn badge(ui: &mut Ui, (approvals, missed): (usize, usize)) {
+pub(super) fn badge(ui: &mut Ui, counts: (usize, usize)) {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(badge_text(counts)));
+}
+
+pub(super) fn badge_text((approvals, missed): (usize, usize)) -> RichText {
     let (text, color) = match (approvals, missed) {
-        (0, 0) => return,
+        (0, 0) => return RichText::default(),
         (0, _) => (missed.to_string(), p().warn),
         _ => (format!("{approvals}!"), p().agent),
     };
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(text).font(medium(11.5)).color(color)));
+    RichText::new(text).font(medium(11.5)).color(color)
 }
 
 fn card(st: &State, s: &Schedule) -> Card {
