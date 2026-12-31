@@ -395,7 +395,7 @@ impl Core {
             });
             // Workers a self-started turn's lead was still waiting on that have finished since.
             let waited = st.thread(thread).map(|t| t.harness.awaiting.clone()).unwrap_or_default();
-            let main = super::note_project(st, thread);
+            let (main, note) = super::project_place(st, thread);
             let unheard: String =
                 st.children(thread).filter(|c| !c.busy() && (c.harness.unheard || waited.contains(&c.id))).map(|c| worker_report(st, c)).collect();
             let owed = st.thread(thread).filter(|t| !t.harness.task.is_empty()).and_then(|t| st.thread(t.parent.as_deref()?)).is_some_and(|lead| {
@@ -585,7 +585,7 @@ impl Core {
                         let (text, images) = t.queue_take(0);
                         let scheduled = t.harness.runs.iter().any(|r| r.phase == RunPhase::Waiting && r.prompt == text);
                         let why = self.auto_apply(t, auto_next);
-                        let start = self.start_request(t, &main, text, images);
+                        let start = self.start_request(t, (&main, note), text, images);
                         t.interactive_turn = (!scheduled).then_some(t.turn);
                         super::set_why(t, why);
                         t.items.last_mut().unwrap().promoted_turn = Some(t.turn);

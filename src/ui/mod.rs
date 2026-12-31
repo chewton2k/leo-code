@@ -775,7 +775,7 @@ impl App {
         let project = self.project.clone().unwrap_or_default();
         let (choice, worktree) = {
             let st = self.core.lock();
-            let worktree = st.project(&project).and_then(|p| p.overrides.worktree);
+            let worktree = st.over(&project, |o| o.worktree);
             ((project.clone(), st.model_override(&project).cloned()), (project.clone(), worktree))
         };
         if self.seeded_choice.as_ref() != Some(&choice) {
@@ -818,6 +818,11 @@ impl App {
         self.preview.stop_pointing();
         self.draft.clear();
         self.pastes.clear();
+    }
+
+    fn can_copy(&self) -> bool {
+        let st = self.core.lock();
+        self.project.as_ref().and_then(|id| st.project(id)).is_none_or(|p| !p.holds_repos)
     }
 
     fn page_open(&self) -> bool {
@@ -880,6 +885,10 @@ impl App {
         if !self.provider_enabled() {
             return;
         }
+        let copies = self.can_copy();
+        if !copies {
+            self.second = None;
+        }
         if self.second.is_some() && self.thread.is_none() && self.project_path().is_none_or(|path| self.uncommitted.blocked(&path)) {
             self.toast_as(Tone::Warn, "Try two isn't ready in this folder. See the note under the models, or turn it off.");
             return;
@@ -899,10 +908,10 @@ impl App {
                 let effort = self.effort.clone();
                 self.core.edit(&t, |x| {
                     x.effort = Some(effort).filter(|e| !e.is_empty());
-                    x.worktree_pending = self.worktree;
+                    x.worktree_pending = self.worktree && copies;
                     if let Some(picked) = picked {
                         x.title = picked.title;
-                        x.harness.from = self.worktree.then_some(picked.from);
+                        x.harness.from = x.worktree_pending.then_some(picked.from);
                     }
                 });
                 self.thread = Some(t.clone());

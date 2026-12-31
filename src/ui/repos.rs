@@ -6,8 +6,9 @@ use crate::github::PullInfo;
 const READ_EVERY: Duration = Duration::from_secs(10);
 const HEAD: f32 = 32.0;
 const PULLS_EACH: usize = 50;
+const PULLS_EVERY: Duration = Duration::from_secs(60);
 
-type Pulls = (Vec<(String, PullInfo)>, Vec<String>);
+type Pulls = (Vec<(String, PullInfo)>, Vec<(String, String)>);
 
 #[derive(Default)]
 pub(super) struct Repos {
@@ -17,6 +18,8 @@ pub(super) struct Repos {
     picks: HashMap<String, String>,
     latest: Option<(String, String)>,
     pub(super) narrowed: bool,
+    pub(super) unpicked: bool,
+    pub(super) pulls_at: Option<Instant>,
     pulls: Option<(String, Pulls)>,
     pulls_job: Option<(String, Job<Pulls>)>,
 }
@@ -28,7 +31,7 @@ fn changed_last<'a>(repos: &'a [Project], states: &HashMap<String, RepoState>) -
 
 fn read_pulls(repos: Vec<(String, String, String)>) -> Pulls {
     let read = |(id, name, path): &(String, String, String)| {
-        crate::github::pull_list(path, PULLS_EACH).map(|pulls| pulls.into_iter().map(|p| (id.clone(), p)).collect::<Vec<_>>()).map_err(|_| name.clone())
+        crate::github::pull_list(path, PULLS_EACH).map(|pulls| pulls.into_iter().map(|p| (id.clone(), p)).collect::<Vec<_>>()).map_err(|why| (name.clone(), why))
     };
     let (mut found, mut failed) = (vec![], vec![]);
     for few in repos.chunks(4) {
@@ -39,7 +42,7 @@ fn read_pulls(repos: Vec<(String, String, String)>) -> Pulls {
         for result in results {
             match result {
                 Ok(pulls) => found.extend(pulls),
-                Err(name) => failed.push(name),
+                Err(why) => failed.push(why),
             }
         }
     }
@@ -66,7 +69,7 @@ impl App {
     }
 
     pub(super) fn picked_repo<'a>(&'a self, st: &'a State) -> Option<&'a Project> {
-        let own = self.own_project(st)?;
+        let own = self.own_project(st).filter(|_| !self.repos.unpicked)?;
         let main = st.main_project(own);
         if !st.holds_repos(main) {
             return None;
@@ -94,6 +97,10 @@ impl App {
         if let Some(id) = self.repo_of(url).map(|p| p.id) {
             self.pick_repo(&id);
         }
+    }
+
+    pub(super) fn repo_urls(&self) -> Vec<String> {
+        self.project_repos().iter().filter_map(|p| self.repos.states.get(&p.id)?.url.clone()).collect()
     }
 
     pub(super) fn repo_of(&self, url: &str) -> Option<Project> {
@@ -185,10 +192,14 @@ impl App {
     }
 
     fn repo_line(&self, ui: &mut Ui, repo: &Project) {
+        self.repo_name(ui, repo);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.repo_details(ui, repo));
+    }
+
+    fn repo_name(&self, ui: &mut Ui, repo: &Project) {
         let title = ui.painter().layout_no_wrap(repo.name.clone(), egui::TextStyle::Body.resolve(ui.style()), p().text).size().x;
         let room = title.min(ui.available_width() * 0.6);
         ui.allocate_ui_with_layout(egui::vec2(room.ceil() + 1.0, 20.0), Layout::left_to_right(Align::Center), |ui| name(ui, &repo.name));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.repo_details(ui, repo));
     }
 
     pub(super) fn repo_heads(&self) -> (Vec<Project>, Vec<Project>) {
@@ -209,7 +220,7 @@ impl App {
             if !open {
                 return self.repo_line(ui, repo);
             }
-            name(ui, &repo.name);
+            self.repo_name(ui, repo);
             let branch = self.poll_branch(ui.ctx()).map(str::to_owned);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(branch) = branch {
@@ -291,7 +302,10 @@ impl App {
         });
         ui.add_space(4.0);
         let kept = self.repos.pulls.take_if(|(owner, _)| *owner == main);
-        if (kept.is_none() || refresh) && self.repos.pulls_job.is_none() {
+        let due = self.repos.pulls_at.is_none_or(|at| at.elapsed() >= PULLS_EVERY);
+        ui.ctx().request_repaint_after(PULLS_EVERY);
+        if (kept.is_none() || refresh || due) && self.repos.pulls_job.is_none() {
+            self.repos.pulls_at = Some(Instant::now());
             let asked = repos.iter().map(|p| (p.id.clone(), p.name.clone(), p.path.clone())).collect();
             self.repos.pulls_job = Some((main, spawn_job(ui.ctx(), move || read_pulls(asked))));
         }
@@ -299,6 +313,18 @@ impl App {
             pr_helper::pull_rows_loading(ui, Skeleton::new(ui, ui.id().with("all-pulls")), &[0.76, 0.64, 0.82]);
             return None;
         };
+        let mut reasons: Vec<&str> = failed.iter().map(|(_, why)| why.as_str()).collect();
+        reasons.sort_unstable();
+        reasons.dedup();
+        for why in reasons {
+            let names: Vec<&str> = failed.iter().filter(|(_, w)| w == why).map(|(name, _)| name.as_str()).collect();
+            ui.add(egui::Label::new(RichText::new(format!("Could not read {}. {}", names.join(", "), crate::github::one_line(why, 200))).size(12.0).color(p().muted)).wrap());
+            ui.add_space(4.0);
+        }
+        if failed.len() == repos.len() {
+            self.repos.pulls = kept;
+            return None;
+        }
         let (open, closed): (Vec<_>, Vec<_>) = pulls.iter().partition(|(_, pull)| pull.pr.state == "OPEN");
         for (title, rows, none) in [("Open", open, "No open pull requests."), ("Recently closed", closed.into_iter().take(8).collect(), "None recently.")] {
             activity::heading(ui, title);
@@ -311,10 +337,6 @@ impl App {
                     picked = Some((id.clone(), pull.pr.url.clone()));
                 }
             }
-        }
-        if !failed.is_empty() {
-            ui.add_space(8.0);
-            ui.add(egui::Label::new(RichText::new(format!("No GitHub pull requests from {}", failed.join(", "))).size(12.0).color(p().faint)).wrap());
         }
         self.repos.pulls = kept;
         picked
@@ -388,5 +410,41 @@ mod tests {
         assert_eq!(changed_last(&repos, &HashMap::new()).map(|p| &p.id), Some(&repos[0].id));
         let states = HashMap::from([(repos[0].id.clone(), at(5)), (repos[1].id.clone(), at(9))]);
         assert_eq!(changed_last(&repos, &states).map(|p| &p.id), Some(&repos[1].id));
+    }
+
+    #[test]
+    fn a_whole_project_agent_holds_its_repos_branch_and_a_switch_reports_with_the_panel_open() {
+        let dir = crate::core::tests::TestDir::new();
+        let (mut app, main, [api, web]) = seeded(&dir);
+        let repos = app.core.lock().repos(&main).map(|p| p.id.clone()).collect::<Vec<_>>();
+        let whole = app.core.new_thread(&main, Provider::Claude, "default", None);
+        assert!(!app.folder_busy(&api));
+        app.core.edit(&whole, |t| t.status = Status::Running);
+        assert!(app.folder_busy(&api) && app.folder_busy(&web));
+        app.core.edit(&whole, |t| t.status = Status::Idle);
+        let own = app.core.new_thread(&repos[0], Provider::Claude, "default", None);
+        app.core.edit(&own, |t| t.status = Status::Running);
+        assert!(app.folder_busy(&api) && !app.folder_busy(&web));
+
+        app.open_thread(main, whole);
+        app.show_changes = true;
+        app.side.branches.switch_done("topic", Err("local changes".into()));
+        app.update_git(&egui::Context::default());
+        assert!(app.shown_toast("Could not switch to topic"));
+    }
+
+    #[test]
+    fn a_listed_pull_request_ignores_the_repo_picked_elsewhere() {
+        let dir = crate::core::tests::TestDir::new();
+        let (mut app, main, [api, web]) = seeded(&dir);
+        let repos = app.core.lock().repos(&main).map(|p| p.id.clone()).collect::<Vec<_>>();
+        app.project = Some(repos[0].clone());
+        app.pick_repo(&repos[1]);
+        assert_eq!(app.git_dir(), Some(web));
+        app.repos.unpicked = true;
+        assert_eq!((app.git_project_id().as_ref(), app.git_dir()), (Some(&repos[0]), Some(api)));
+        assert!(app.can_copy());
+        app.project = Some(main);
+        assert!(!app.can_copy());
     }
 }

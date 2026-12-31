@@ -136,7 +136,10 @@ fn clean_claude_output(input: &Value) -> Option<Value> {
         return None;
     }
     let command = input["tool_input"]["command"].as_str().unwrap_or_default();
-    let compacted = compact(stdout, !plain_read(&unwrap(command).unwrap_or_else(|| command.into())));
+    if plain_read(&unwrap(command).unwrap_or_else(|| command.into())) {
+        return None;
+    }
+    let compacted = compact(stdout, true);
     if compacted.len() >= stdout.len() {
         return None;
     }
@@ -214,17 +217,17 @@ fn run(argv: &[OsString]) -> i32 {
     let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
     if let Some(file) = capture {
         let read = argv.last().and_then(|command| command.to_str()).is_some_and(plain_read);
-        print_capture(file, code == 0 && !read, &mut std::io::stdout().lock());
+        print_capture(file, code == 0, read, &mut std::io::stdout().lock());
     }
     code
 }
 
-fn print_capture(mut file: File, success: bool, out: &mut impl Write) {
+fn print_capture(mut file: File, success: bool, whole: bool, out: &mut impl Write) {
     // Stop at the current length: a background process may still be writing.
     let len = file.metadata().map_or(u64::MAX, |m| m.len());
     let _ = file.rewind();
     let mut file = file.take(len);
-    if len > MAX_COMPACT {
+    if whole || len > MAX_COMPACT {
         let _ = std::io::copy(&mut file, out);
         return;
     }
@@ -408,14 +411,14 @@ mod tests {
         let (file, ..) = scratch().unwrap();
         file.set_len(huge).unwrap();
         let mut seen = Seen { total: 0, largest: 0 };
-        print_capture(file, true, &mut seen);
+        print_capture(file, true, false, &mut seen);
         assert_eq!(seen.total, huge);
         assert!(seen.largest <= 1 << 20, "{} bytes were held at once", seen.largest);
 
         let (file, mut writer, _) = scratch().unwrap();
         writer.write_all(numbered(500).as_bytes()).unwrap();
         let mut small = Vec::new();
-        print_capture(file, true, &mut small);
+        print_capture(file, true, false, &mut small);
         assert!(String::from_utf8(small).unwrap().contains("[... lines 81-420 omitted ...]"));
     }
 

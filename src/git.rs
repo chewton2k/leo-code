@@ -72,9 +72,11 @@ pub fn can_auto_stage_or_commit(cwd: &str) -> bool {
     }) {
         return false;
     }
-    const LOCAL_EXEC_KEYS: &str = r"^(core\.(sshCommand|pager|editor)|credential\.helper|diff\.external|diff\..+\.(textconv|command)|filter\..+\.(clean|smudge|process)|sequence\.editor|merge\..+\.driver|gpg\.program)$";
-    if !matches!(git_timed(cwd, &["config", "--local", "--get-regexp", LOCAL_EXEC_KEYS], limit), Err(e) if e.is_empty()) {
-        return false;
+    const EXEC_KEYS: &str = r"^(core\.(sshcommand|pager|editor|gitproxy|askpass)|credential\.(.+\.)?helper|diff\.external|diff\..+\.(textconv|command)|filter\..+\.(clean|smudge|process)|sequence\.editor|merge\..+\.driver|gpg\.(.+\.)?program|interactive\.difffilter|pager\..+|submodule\..+\.update|remote\..+\.(uploadpack|receivepack|vcs)|trailer\..+\.(command|cmd)|protocol\.(.+\.)?allow)$";
+    match git_timed(cwd, &["config", "--show-scope", "-z", "--get-regexp", EXEC_KEYS], limit) {
+        Err(e) if e.is_empty() => {}
+        Ok(found) if !found.split('\0').step_by(2).any(|scope| matches!(scope, "local" | "worktree")) => {}
+        _ => return false,
     }
     let Ok(hooks) = git_timed(cwd, &["rev-parse", "--path-format=absolute", "--git-path", "hooks"], limit) else { return false };
     let hooks = Path::new(hooks.trim_end_matches('\n'));
@@ -1936,7 +1938,7 @@ pub struct RepoState {
 }
 
 pub fn repo_state(cwd: &str) -> RepoState {
-    RepoState { branch: current_branch(cwd), url: repo_url(cwd), ..lines_since(cwd, "HEAD").unwrap_or_default() }
+    RepoState { branch: current_branch(cwd), url: gh_repo_url(cwd).or_else(|| repo_url(cwd)), ..lines_since(cwd, "HEAD").unwrap_or_default() }
 }
 
 fn lines_since(cwd: &str, base: &str) -> Result<RepoState, String> {

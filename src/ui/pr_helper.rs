@@ -792,6 +792,9 @@ impl Browser {
         }
         let several = !app.project_repos().is_empty();
         if several && !app.repos.narrowed {
+            if std::mem::take(&mut self.stale) {
+                app.repos.pulls_at = None;
+            }
             let mut picked = None;
             egui::ScrollArea::vertical().id_salt("all-pulls").auto_shrink([false, true]).show(ui, |ui| inset(ui, |ui| picked = app.all_pulls(ui)));
             if let Some((repo, url)) = picked {

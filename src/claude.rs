@@ -813,8 +813,8 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     let _ = proc.write(&deny_response(&request, &msg));
                     continue;
                 }
-                let verdict = crate::gate::judge_for(&who, &name, &input, crate::gate::Bounds::new(&cwd, &proc.reach.open));
-                let free = core.lock().runs_free(id);
+                let verdict = crate::gate::judge_for(&who, &name, &input, crate::gate::Bounds::new(&cwd, &proc.reach.open).closed(proc.foreign));
+                let free = core.runs_free(id);
                 let verdict = crate::gate::settle(verdict, free);
                 let left = input["command"].as_str().filter(|_| input["dangerouslyDisableSandbox"] == true && proc.foreign);
                 let verdict = verdict.max(left.map_or(crate::gate::Verdict::Allow, |cmd| crate::gate::foreign_guard(true, free, cmd, &cwd)));

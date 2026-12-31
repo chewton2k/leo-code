@@ -354,15 +354,14 @@ pub(super) fn under_toggles(ui: &Ui) -> f32 {
 }
 
 /// Takes back a click on an issue or pull request link, so it opens in Leo.
-fn take_repo_link(ctx: &egui::Context, start: usize, home: Option<&str>) -> Option<crate::github::Entry> {
-    let home = home?;
+fn take_repo_link(ctx: &egui::Context, start: usize, homes: &[String]) -> Option<crate::github::Entry> {
     ctx.output_mut(|out| {
         let idx = out.commands.iter().enumerate().skip(start).find_map(|(i, cmd)| {
             let egui::OutputCommand::OpenUrl(open) = cmd else { return None };
-            match crate::github::pasted(&open.url, home) {
+            homes.iter().find_map(|home| match crate::github::pasted(&open.url, home) {
                 Some(Ok(entry)) if crate::github::same_repo(&entry.url, home) => Some((i, entry)),
                 _ => None,
-            }
+            })
         })?;
         out.commands.remove(idx.0);
         Some(idx.1)
@@ -541,10 +540,10 @@ impl App {
         }
         let jump = ui.data(|d| d.get_temp::<bool>(jump_id)).unwrap_or(false);
         let mut start_action = None;
-        let home_repo = {
+        let homes: Vec<String> = {
             let ctx = ui.ctx().clone();
             self.poll_repo_url(&ctx);
-            self.home_repo()
+            self.home_repo().into_iter().chain(self.repo_urls()).collect()
         };
         let mut clicked_link = None;
         let (scroll, resized) = transcript_area(ui, ("transcript", thread_id), |ui| {
@@ -556,7 +555,7 @@ impl App {
                     Some(t) if !t.items.is_empty() || t.busy() => self.transcript(ui, t),
                     _ => start_action = self.empty_state(ui),
                 }
-                clicked_link = take_repo_link(ui.ctx(), cmd_start, home_repo.as_deref());
+                clicked_link = take_repo_link(ui.ctx(), cmd_start, &homes);
                 ui.add_space(16.0);
                 if jump {
                     // Scroll to the real end of this frame's layout; rows measured on the way grow it, so the
@@ -5776,19 +5775,19 @@ mod tests {
     #[test]
     fn transcript_intercepts_issue_links_and_this_repositorys_pull_requests() {
         let ctx = egui::Context::default();
-        let home = Some("https://github.com/orbit/web");
+        let homes = ["https://github.com/orbit/api".to_string(), "https://github.com/orbit/web".to_string()];
         ctx.output_mut(|out| {
             out.commands.push(egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab("https://github.com/other/repo/pull/9")));
             out.commands.push(egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab("https://github.com/other/repo/issues/3")));
             out.commands.push(egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab("https://github.com/orbit/web/issues/5")));
             out.commands.push(egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab("https://github.com/orbit/web/pull/128/files")));
         });
-        let taken = || take_repo_link(&ctx, 0, home).map(|e| (e.pull, e.url));
+        let taken = || take_repo_link(&ctx, 0, &homes).map(|e| (e.pull, e.url));
         assert_eq!(taken(), Some((false, "https://github.com/orbit/web/issues/5".into())));
         assert_eq!(taken(), Some((true, "https://github.com/orbit/web/pull/128".into())));
         assert_eq!(ctx.output(|out| out.commands.len()), 2);
         assert_eq!(taken(), None);
-        assert!(take_repo_link(&ctx, 0, None).is_none());
+        assert!(take_repo_link(&ctx, 0, &[]).is_none());
     }
 
     #[test]

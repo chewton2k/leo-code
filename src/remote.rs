@@ -2074,7 +2074,7 @@ fn listing(state: &State, level: Level) -> Value {
         row
     };
     let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(row).collect();
-    let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": state.full_name(p), "worktree": p.overrides.worktree.unwrap_or(false)})).collect();
+    let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": state.full_name(p), "worktree": !p.holds_repos && state.over(&p.id, |o| o.worktree).unwrap_or(false)})).collect();
     json!({
         "api": 1,
         "threads": threads,
@@ -4940,10 +4940,10 @@ fn begin(core: &Arc<Core>, remote: &Remote, project: &str, body: &Value, peer: I
         let state = core.lock();
         let project = state.project(project).filter(|p| !p.archived).ok_or(404u16)?;
         let worktree = match body.get("worktree") {
-            None => project.overrides.worktree.unwrap_or(false),
+            None => state.over(&project.id, |o| o.worktree).unwrap_or(false),
             Some(Value::Bool(worktree)) => *worktree,
             Some(_) => return Err(400),
-        };
+        } && !project.holds_repos;
         let provider: Provider = serde_json::from_value(body["provider"].clone()).map_err(|_| 400u16)?;
         let model_opt = match body.get("model") {
             None | Some(Value::Null) => None,
@@ -6473,7 +6473,7 @@ mod tests {
                 muted: false,
                 overrides: Overrides::default(),
                 parent: None,
-                holds_repos: false,
+                holds_repos: false, closed_with_main: false,
             });
             let t = st.thread_mut(&r.id).unwrap();
             t.walled = true;

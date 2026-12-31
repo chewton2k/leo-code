@@ -1318,7 +1318,7 @@ impl Core {
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
-            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false });
+            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false });
             self.store.save_meta(st);
             id
         })
@@ -1346,14 +1346,22 @@ impl Core {
                 None => self.open_project(&repo),
             };
             let joined = self.update(|st| {
+                if !st.projects.iter().any(|p| p.id == main && p.holds_repos) {
+                    st.projects.retain(|p| p.id != id || known.iter().any(|(.., old)| *old == id));
+                    self.store.save_meta(st);
+                    return None;
+                }
                 let p = st.projects.iter_mut().find(|p| p.id == id)?;
-                p.archived &= !reopen;
-                let new = p.parent.replace(main.to_string()).is_none();
+                if reopen {
+                    (p.archived, p.closed_with_main) = (false, false);
+                }
+                let joined = (p.parent.replace(main.to_string()).is_none(), p.name.clone());
                 self.store.save_meta(st);
-                Some(new)
+                Some(joined)
             });
-            if joined == Some(true) {
-                self.memory.join(&self.store, &id, main);
+            let Some((new, name)) = joined else { return };
+            if new {
+                self.memory.join(&self.store, &id, &name, main);
             }
         }
     }
@@ -1823,17 +1831,18 @@ impl Core {
         reach
     }
 
-    /// Whether this thread, or one it works for, is in a worktree of a pull request from a fork.
-    pub(crate) fn runs_foreign_code(&self, thread: &str) -> bool {
-        let folders: Vec<(String, String)> = {
-            let st = self.lock();
-            let chain = std::iter::successors(st.thread(thread), |t| st.thread(t.parent.as_deref().or(t.side_of.as_deref())?));
-            chain.filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?))).collect()
-        };
-        folders.iter().any(|(repo, path)| crate::git::managed_worktree(repo, path).is_some_and(|branch| branch.starts_with(crate::git::FORK_BRANCH)))
+    pub(crate) fn runs_free(&self, thread: &str) -> Option<bool> {
+        let attended = self.lock().runs_free(thread)?;
+        Some(attended && !self.runs_foreign_code(thread))
     }
 
-    fn start_request(&self, t: &mut Thread, main: &str, text: String, images: Vec<String>) -> TurnStart {
+    /// Whether this thread, or one it works for, is in a worktree of a pull request from a fork.
+    pub(crate) fn runs_foreign_code(&self, thread: &str) -> bool {
+        let folders = foreign_folders(&self.lock(), thread);
+        any_foreign(&folders)
+    }
+
+    fn start_request(&self, t: &mut Thread, (main, note): (&str, Option<String>), text: String, images: Vec<String>) -> TurnStart {
         let compact = matches!(t.provider, Provider::Codex | Provider::Copilot | Provider::Agy) && text == "/compact" && images.is_empty();
         if let Some(c) = &t.captain {
             t.ask_push = !c.push || text.starts_with(JOB_PREFIX);
@@ -1847,6 +1856,7 @@ impl Core {
         if !t.fixing() && crate::github::is_fix(&text) {
             t.harness.pull.fixing = Some(crate::state::Fixing { turn: t.turn + 1, from: None, ..Default::default() });
         }
+        t.project_note = note.filter(|_| !t.fixing());
         if !t.is_worker() && !t.walled && !t.fixing() && !t.project.is_empty() && t.recall.is_none() && !text.starts_with('/') && !replied(t) {
             let hints = self.memory.context_hints(&self.store, main, &crate::github::shown(&text), &t.id, 1200);
             t.recall = (!hints.is_empty()).then(|| format!("{}\n{hints}", crate::memory::HINTS_HEADER));
@@ -1914,10 +1924,10 @@ impl Core {
                 None
             } else {
                 let next = st.thread(thread).and_then(|t| auto_next(st, t));
-                let main = note_project(st, thread);
+                let (main, note) = project_place(st, thread);
                 let t = st.thread_mut(thread)?;
                 let why = self.auto_apply(t, next);
-                let start = self.start_request(t, &main, text, images);
+                let start = self.start_request(t, (&main, note), text, images);
                 set_why(t, why);
                 self.save_thread(t);
                 Some(start)
@@ -3154,7 +3164,13 @@ impl Core {
     pub fn set_project_archived(&self, project: &str, archived: bool) {
         self.update(|st| {
             for p in st.projects.iter_mut().filter(|p| p.id == project || p.parent.as_deref() == Some(project)) {
-                p.archived = archived;
+                if p.id == project {
+                    (p.archived, p.closed_with_main) = (archived, false);
+                } else if archived && !p.archived {
+                    (p.archived, p.closed_with_main) = (true, true);
+                } else if !archived && std::mem::take(&mut p.closed_with_main) {
+                    p.archived = false;
+                }
             }
             self.store.save_meta(st);
         });
@@ -4020,13 +4036,19 @@ fn replied(t: &Thread) -> bool {
     t.items.iter().any(|i| i.kind == Kind::Assistant)
 }
 
-fn note_project(st: &mut State, thread: &str) -> String {
-    let Some(t) = st.thread(thread) else { return String::new() };
-    let (main, note) = (st.main_project(&t.project).to_string(), st.project_note(t));
-    if let Some(t) = st.thread_mut(thread) {
-        t.project_note = note;
-    }
-    main
+fn project_place(st: &State, thread: &str) -> (String, Option<String>) {
+    let Some(t) = st.thread(thread) else { return Default::default() };
+    let note = st.project_note(t).filter(|_| !any_foreign(&foreign_folders(st, thread)));
+    (st.main_project(&t.project).to_string(), note)
+}
+
+pub(crate) fn foreign_folders(st: &State, thread: &str) -> Vec<(String, String)> {
+    let chain = std::iter::successors(st.thread(thread), |t| st.thread(t.parent.as_deref().or(t.side_of.as_deref())?));
+    chain.filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?))).collect()
+}
+
+pub(crate) fn any_foreign(folders: &[(String, String)]) -> bool {
+    folders.iter().any(|(repo, path)| crate::git::managed_worktree(repo, path).is_some_and(|branch| branch.starts_with(crate::git::FORK_BRANCH)))
 }
 
 fn turn_prompt(t: &Thread, text: &str) -> String {
@@ -4749,6 +4771,11 @@ pub(crate) mod tests {
         assert!(open().is_empty());
         core.set_project_archived(&main, false);
         assert_eq!(open().len(), 3);
+        core.set_project_archived(&web, true);
+        core.set_project_archived(&main, true);
+        core.set_project_archived(&main, false);
+        assert_eq!(open(), ["api", "lint"], "a repo closed on its own stays closed");
+        core.set_project_archived(&web, false);
         core.remove_project(&main).unwrap();
         let st = core.lock();
         assert!(st.projects.is_empty() && st.thread(&own).is_none());
@@ -4771,6 +4798,75 @@ pub(crate) mod tests {
         drop(st);
         let kept = |project: &str| core.memory.list(&core.store, project, Some("decisions"), "", 10).unwrap().len();
         assert_eq!((kept(&main), kept(&api)), (1, 0));
+    }
+
+    #[test]
+    fn two_repos_that_disagree_both_keep_their_note_in_the_project() {
+        let dir = TestDir::new();
+        let folder = dir.0.join("shop");
+        let core = dir.core();
+        for (repo, db) in [("api", "postgres"), ("web", "sqlite"), ("cli", "postgres")] {
+            std::fs::create_dir_all(folder.join(repo).join(".git")).unwrap();
+            let id = core.open_project(&folder.join(repo).to_string_lossy());
+            core.memory.put(&core.store, &id, Some("decisions"), "db", db, vec![], "", false).unwrap();
+        }
+        let main = core.open_main_project(&folder.to_string_lossy());
+        core.find_repos(&main, true);
+        let mut kept: Vec<_> = core.memory.list(&core.store, &main, Some("decisions"), "", 10).unwrap().into_iter().map(|e| (e.key, e.value)).collect();
+        kept.sort();
+        let row = |key: &str, value: &str| (key.to_string(), value.to_string());
+        assert_eq!(kept, [row("db", "postgres"), row("db-web", "sqlite")]);
+    }
+
+    #[test]
+    fn a_repo_uses_the_projects_settings_until_it_has_its_own() {
+        let dir = TestDir::new();
+        let (core, main, [api, web]) = shop(&dir);
+        core.update(|st| {
+            st.settings.autonomous = false;
+            for p in st.projects.iter_mut() {
+                if p.id == main {
+                    (p.overrides.autonomous, p.overrides.branch_prefix) = (Some(true), Some("team/".into()));
+                } else if p.id == web {
+                    (p.overrides.autonomous, p.overrides.branch_prefix) = (Some(false), Some("web/".into()));
+                }
+            }
+        });
+        let new = |project: &str| core.new_thread(project, Provider::Claude, "default", None);
+        let ids = [new(&main), new(&api), new(&web)];
+        let st = core.lock();
+        assert_eq!(ids.each_ref().map(|id| st.autonomous(st.thread(id).unwrap())), [true, true, false]);
+        assert_eq!([&main, &api, &web].map(|p| st.branch_prefix(p)), ["team/", "team/", "web/"]);
+    }
+
+    #[test]
+    fn only_an_ordinary_thread_waits_for_the_person_and_hears_about_sibling_repos() {
+        let dir = TestDir::new();
+        let (core, _, [api, _]) = shop(&dir);
+        core.update(|st| st.settings.autonomous = true);
+        let place = dir.0.join("shop/api/.leo/worktrees/pr-42");
+        std::fs::create_dir_all(&place).unwrap();
+        let new = |edit: &dyn Fn(&mut Thread)| {
+            let id = core.new_thread(&api, Provider::Claude, "default", None);
+            core.edit(&id, |t| edit(t));
+            id
+        };
+        let own = new(&|_| {});
+        let fixing = new(&|t| t.harness.pull.fixing = Some(Default::default()));
+        let repo = core.lock().project(&api).unwrap().path.clone();
+        let fork = new(&|t| t.cwd = Some(format!("{repo}/.leo/worktrees/pr-42")));
+        assert_eq!([&own, &fixing, &fork].map(|id| core.runs_free(id)), [Some(true), Some(false), Some(false)]);
+        assert!(core.reach(&fork).open.is_empty());
+        let noted = |id: &str| {
+            core.edit(id, |t| t.turn = 1);
+            core.update(|st| {
+                let (main, note) = project_place(st, id);
+                let t = st.thread_mut(id).unwrap();
+                core.start_request(t, (&main, note), "go on".into(), vec![]);
+                t.project_note.is_some()
+            })
+        };
+        assert_eq!([&own, &fork].map(|id| noted(id)), [true, false]);
     }
 
     #[test]
@@ -4816,7 +4912,7 @@ pub(crate) mod tests {
         }
         let fixing = new(&api, None);
         core.edit(&fixing, |t| t.harness.pull.fixing = Some(Default::default()));
-        assert_eq!(note(&fixing), None);
+        assert!(core.reach(&fixing).open.is_empty());
 
         core.set_project_archived(&web, true);
         assert!(core.reach(&own).open.is_empty());
@@ -7074,7 +7170,7 @@ pub(crate) mod tests {
             t.effort = Some("high".into());
             t.items.push(Item::new(Kind::User, "earlier"));
             let why = core.auto_apply(t, Some(early));
-            core.start_request(t, "", "add a test".into(), vec![]);
+            core.start_request(t, ("", None), "add a test".into(), vec![]);
             set_why(t, why);
         });
         {

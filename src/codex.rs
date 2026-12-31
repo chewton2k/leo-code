@@ -472,12 +472,11 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
                 Err(e) if live.is_some() || thread_missing(&e) => {
                     params.as_object_mut().unwrap().remove("threadId");
                     t.session = None;
-                    let new = start(core, &srv, params)?;
-                    fresh = core.start_over(id, number).map(|(_, _, prompt, _)| prompt);
-                    if fresh.is_none() {
-                        core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, "Codex could not reopen the earlier conversation, so this turn starts fresh")));
-                    }
-                    new
+                    let Some((_, _, prompt, _)) = core.start_over(id, number) else {
+                        return Err(format!("Codex could not reopen the earlier conversation, {}", crate::core::LOST_SESSION));
+                    };
+                    fresh = Some(prompt);
+                    start(core, &srv, params)?
                 }
                 Err(e) => return Err(e),
             }
@@ -853,7 +852,7 @@ fn runs_shells(srv: &Server) -> bool {
     for session in sessions {
         match srv.request("thread/backgroundTerminals/list", json!({"threadId": session}), Duration::from_secs(10)) {
             Ok(listed) if !parse_shells(&listed).is_empty() => return true,
-            Err(why) if why.starts_with(TIMED_OUT) => return false,
+            Err(why) if why.starts_with(TIMED_OUT) => return true,
             _ => {}
         }
     }
@@ -1583,7 +1582,9 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 (t.map(|t| thread_dir(&st, t)).unwrap_or_default(), t.is_some_and(|t| t.scout), t.is_none_or(|t| t.status == Status::Stopping))
             };
             let reach = core.reach(id);
-            let bounds = crate::gate::Bounds::new(&project, &reach.open);
+            let foreign = core.runs_foreign_code(id);
+            let closed = foreign || core.lock().thread(id).is_some_and(|t| t.walled || t.fixing());
+            let bounds = crate::gate::Bounds::new(&project, &reach.open).closed(closed);
             if scout {
                 core.log_event("approval", id, json!({"how": "scout"}));
                 core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, "Declined: this worker is read-only")));
@@ -1601,9 +1602,12 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     let base = Path::new(&project).join(cwd.unwrap_or(""));
                     // Codex asks only to leave its sandbox, so git here would run the repo's hooks unsandboxed.
                     let walled = core.lock().thread(id).is_some_and(|t| t.walled);
-                    let escape = if walled { crate::gate::walled_escape } else { crate::gate::sandbox_escape };
+                    let escape = |cmd: &str| {
+                        let at = base.to_string_lossy();
+                        if walled { crate::gate::walled_escape(cmd, &at, bounds) } else { crate::gate::sandbox_escape(cmd, &at, bounds) }
+                    };
                     let outside = !base.canonicalize().is_ok_and(|b| Path::new(&project).canonicalize().is_ok_and(|own| b.starts_with(own)));
-                    let judge = |cmd: &str| judge_command_in(cmd, bounds, Some(base.as_path())).max(escape(cmd, &base.to_string_lossy()));
+                    let judge = |cmd: &str| judge_command_in(cmd, bounds, Some(base.as_path())).max(escape(cmd));
                     let verdict = if detail.trim().is_empty() && actions.iter().all(|a| a.trim().is_empty()) {
                         Verdict::Ask("runs an unspecified command")
                     } else {
@@ -1641,8 +1645,8 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     ("Edit files", truncate(&detail, 8192), verdict, "file edit")
                 }
             };
-            let free = core.lock().runs_free(id);
-            let foreign = shell_asked && core.runs_foreign_code(id);
+            let free = core.runs_free(id);
+            let foreign = shell_asked && foreign;
             let verdict = asked.iter().fold(crate::gate::settle(verdict, free), |verdict, cmd| verdict.max(crate::gate::foreign_guard(foreign, free, cmd, &project)));
             let verdict = verdict.max(core.lock().thread(id).map_or(Verdict::Allow, |t| crate::gate::publish_guard(t, "Bash", &asked.join("\n")))).max(contained);
             if verdict == Verdict::Allow {
@@ -1685,10 +1689,11 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             return;
         }
         Ev::ToolCall { request, name, detail } => {
+            let free = core.runs_free(id);
             let (verdict, stopping) = {
                 let st = core.lock();
                 let t = st.thread(id);
-                let verdict = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::settle(crate::gate::judge_for(t, &name, &Value::Null, ""), st.runs_free(id)).max(crate::gate::publish_guard(t, &name, "")).max(crate::gate::fix_guard(t, &name, &Value::Null, "")));
+                let verdict = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::settle(crate::gate::judge_for(t, &name, &Value::Null, ""), free).max(crate::gate::publish_guard(t, &name, "")).max(crate::gate::fix_guard(t, &name, &Value::Null, "")));
                 (verdict, t.is_none_or(|t| t.status == Status::Stopping))
             };
             match verdict {

@@ -538,7 +538,9 @@ impl App {
         }
         let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("list-detail").max_rect(pane.shrink2(egui::vec2(12.0, 0.0))));
         ui.set_clip_rect(pane.intersect(ui.clip_rect()));
+        self.repos.unpicked = true;
         self.with_pull_browser(|browser, app| browser.show(&mut ui, app, None, &[], false));
+        self.repos.unpicked = false;
         if self.listing() {
             (self.project, self.thread) = kept;
             if !self.pull_browser.showing(&project, &url) {

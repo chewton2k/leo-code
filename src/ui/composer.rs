@@ -1748,6 +1748,11 @@ impl App {
             }
         } else {
             self.model_picker(ui);
+            if !self.can_copy() {
+                self.second = None;
+                self.project_pills(ui, false);
+                return;
+            }
             let both = self.second.is_some();
             let worktree = self.worktree || both;
             let (mode_icon, mode_label) = if worktree { (icon::GIT_BRANCH, "Separate copy") } else { (icon::FOLDER, "This folder") };
@@ -1796,8 +1801,8 @@ impl App {
     fn project_pills(&mut self, ui: &mut Ui, worktree: bool) {
         let (approvals, prefix) = {
             let st = self.core.lock();
-            let overrides = self.project.as_ref().and_then(|id| st.project(id)).map(|p| p.overrides.clone()).unwrap_or_default();
-            (overrides.autonomous, overrides.branch_prefix.filter(|_| worktree))
+            let project = self.project.as_deref().unwrap_or_default();
+            (st.over(project, |o| o.autonomous), st.over(project, |o| o.branch_prefix.clone()).filter(|_| worktree))
         };
         let approvals = approvals.map(|auto| if auto { "Run freely" } else { "Ask first" }.to_string());
         for (name, mark, text, tip) in [

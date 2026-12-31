@@ -333,6 +333,8 @@ pub struct Project {
     pub parent: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub holds_repos: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed_with_main: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1588,7 +1590,6 @@ pub fn remaining_percent(used: f64) -> f64 {
 /// Longest `final_text` kept in memory and in `state.json`.
 pub const FINAL_CAP: usize = 16_000;
 
-/// Where a thread's agent runs: its own cwd (a worktree) or else the project path; empty when the project is gone.
 const AGENT_CONFIG: [&str; 5] = [".claude", ".codex", ".agents", ".copilot", ".mcp.json"];
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1603,6 +1604,7 @@ impl Reach {
     }
 }
 
+/// Where a thread's agent runs: its own cwd (a worktree) or else the project path; empty when the project is gone.
 pub fn thread_dir(st: &State, t: &Thread) -> String {
     t.cwd.clone().or_else(|| st.project(&t.project).map(|p| p.path.clone())).unwrap_or_default()
 }
@@ -1636,21 +1638,26 @@ impl State {
         self.thread(thread).is_some_and(|t| t.parent.is_none() || !self.autonomous(t))
     }
 
+    pub fn over<'a, T>(&'a self, project: &str, pick: impl Fn(&'a Overrides) -> Option<T>) -> Option<T> {
+        let own = self.project(project)?;
+        pick(&own.overrides).or_else(|| pick(&self.project(own.parent.as_deref()?)?.overrides))
+    }
+
     pub fn autonomous(&self, t: &Thread) -> bool {
-        !t.walled && self.project(&t.project).is_some_and(|p| p.overrides.autonomous.unwrap_or(self.settings.autonomous))
+        !t.walled && self.project(&t.project).is_some() && self.over(&t.project, |o| o.autonomous).unwrap_or(self.settings.autonomous)
     }
 
     pub fn runs_free(&self, thread: &str) -> Option<bool> {
         let t = self.thread(thread).filter(|t| t.status != Status::Stopping && self.autonomous(t))?;
-        Some(!t.is_worker() && !t.harness.runs.iter().any(|run| run.phase == RunPhase::Active))
+        Some(!t.is_worker() && !t.fixing() && !t.harness.runs.iter().any(|run| run.phase == RunPhase::Active))
     }
 
     pub fn model_override(&self, project: &str) -> Option<&(Provider, String, String)> {
-        self.project(project)?.overrides.model.as_ref().filter(|(provider, ..)| self.settings.prefs(*provider).enabled)
+        self.over(project, |o| o.model.as_ref()).filter(|(provider, ..)| self.settings.prefs(*provider).enabled)
     }
 
     pub fn branch_prefix(&self, project: &str) -> &str {
-        self.project(project).and_then(|p| p.overrides.branch_prefix.as_deref()).unwrap_or(BRANCH_PREFIX)
+        self.over(project, |o| o.branch_prefix.as_deref()).unwrap_or(BRANCH_PREFIX)
     }
 
     pub fn branch_of(&self, worktree: &str) -> String {
@@ -1732,7 +1739,7 @@ impl State {
         }
     }
     pub fn project_note(&self, t: &Thread) -> Option<String> {
-        if t.fixing() || t.project.is_empty() {
+        if t.project.is_empty() {
             return None;
         }
         let main = self.project(self.main_project(&t.project))?;
@@ -2343,7 +2350,7 @@ mod tests {
             muted: false,
             overrides: Default::default(),
             parent: None,
-            holds_repos: false,
+            holds_repos: false, closed_with_main: false,
         };
         let mut st = State { projects: vec![project("a", false), project("b", false), project("closed", true)], ..Default::default() };
         st.threads.push(stub_thread("1", "a", NAMES[0].into(), Status::Idle, true));

@@ -1235,9 +1235,9 @@ fn shared_tool(name: &str, input: &Value, outside: bool) -> (String, Value) {
     }
 }
 
-fn judged(t: &Thread, name: &str, shared: &str, fields: &Value, cwd: &str, repos: &[PathBuf], free: Option<bool>) -> Verdict {
+fn judged(t: &Thread, name: &str, shared: &str, fields: &Value, cwd: &str, bounds: crate::gate::Bounds, free: Option<bool>) -> Verdict {
     let role = if shared == "Agent" { name } else { shared };
-    let verdict = crate::gate::judge_for(t, role, fields, crate::gate::Bounds::new(cwd, repos));
+    let verdict = crate::gate::judge_for(t, role, fields, bounds);
     let verdict = crate::gate::settle(verdict, free);
     let command = fields["command"].as_str().unwrap_or_default();
     verdict.max(crate::gate::publish_guard(t, shared, command)).max(crate::gate::fix_guard(t, shared, fields, cwd))
@@ -1252,11 +1252,12 @@ fn permission(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, cal
         live.settled = false;
         (live.turn, live.sandboxed)
     };
+    let free = core.runs_free(id);
     let ready = {
         let st = core.lock();
-        st.thread(id).filter(|t| t.active_turn(turn) && t.status != Status::Stopping).map(|t| (thread_dir(&st, t), t.summary(), st.runs_free(id)))
+        st.thread(id).filter(|t| t.active_turn(turn) && t.status != Status::Stopping).map(|t| (thread_dir(&st, t), t.summary()))
     };
-    let Some((cwd, who, free)) = ready.filter(|_| p.live().busy) else {
+    let Some((cwd, who)) = ready.filter(|_| p.live().busy) else {
         p.decide(request, false);
         return;
     };
@@ -1288,7 +1289,7 @@ fn permission(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, cal
         p.refuse(request, format!("{file} was just edited by {other}. Read it again and use edit_file, so both changes are kept."));
         return;
     }
-    let verdict = judged(&who, name, &shared, &fields, &cwd, &core.reach(id).open, free);
+    let verdict = judged(&who, name, &shared, &fields, &cwd, crate::gate::Bounds::new(&cwd, &core.reach(id).open).closed(core.runs_foreign_code(id)), free);
     let command = fields["command"].as_str().filter(|cmd| !cmd.trim().is_empty());
     let unsandboxed = fields["dangerouslyDisableSandbox"] == true;
     let known = command.map(|cmd| ShellCommand { provider: Provider::Agy, command: cmd.into(), cwd, outside_sandbox: unsandboxed });
@@ -2275,7 +2276,7 @@ read -r line; ok '{"stopReason":"end_turn","usage":{}}'; next
         let thread = core.lock().thread(&id).unwrap().summary();
         let judge = |repos: &[PathBuf]| {
             let (shared, fields) = shared_tool("run_command", &json!({"CommandLine": "rm -rf /opt/shop/web/dist"}), false);
-            judged(&thread, "run_command", &shared, &fields, "/opt/shop/api", repos, None)
+            judged(&thread, "run_command", &shared, &fields, "/opt/shop/api", crate::gate::Bounds::new("/opt/shop/api", repos), None)
         };
         assert!(!matches!(judge(&["/opt/shop/web".into()]), Verdict::Block(_)));
         assert!(matches!(judge(&[]), Verdict::Block(_)));
@@ -2289,7 +2290,7 @@ read -r line; ok '{"stopReason":"end_turn","usage":{}}'; next
         let mut t = core.lock().thread(&id).unwrap().summary();
         let judge = |t: &Thread, name: &str, input: Value, outside: bool| {
             let (shared, fields) = shared_tool(name, &input, outside);
-            judged(t, name, &shared, &fields, "/tmp", &[], None)
+            judged(t, name, &shared, &fields, "/tmp", "/tmp".into(), None)
         };
         assert_eq!(judge(&t, "run_command", json!({"CommandLine": "ls"}), false), Verdict::Allow);
         assert!(matches!(judge(&t, "run_command", json!({"CommandLine": "ls", "BypassSandbox": true}), false), Verdict::Ask(_)));

@@ -888,7 +888,7 @@ const OWN_ROWS: &str = "query($repos:String!,$mine:String!,$asked:String!){viewe
 const ALL_ROWS: &str = "query($all:String!){all:search(query:$all,type:ISSUE,first:60){issueCount nodes{...row}}}";
 const SHARED_ROW: &str = "number title url state createdAt updatedAt author{login avatarUrl(size:64)} labels(first:6){nodes{name color}}";
 const PULL_ROW: &str = "isDraft additions deletions baseRefName headRefOid reviewDecision";
-const PULL_STANDING: &str = "mergeable commits(last:1){nodes{commit{statusCheckRollup{state}}}}";
+const PULL_STANDING: &str = "mergeable mergeStateStatus commits(last:1){nodes{commit{statusCheckRollup{state}}}}";
 const ISSUE_ROW: &str = "comments{totalCount} assignees(first:10){nodes{login}}";
 
 pub fn browse(pull: bool, shelf: Shelf, repos: &[String]) -> Result<Found, String> {
@@ -991,7 +991,6 @@ fn listed(v: &Value, pull: bool, viewer: &str) -> Option<Listed> {
         Some(state) => serde_json::json!([{ "state": state }]),
         None => Value::Null,
     };
-    v["mergeStateStatus"] = if v["reviewDecision"] == "REVIEW_REQUIRED" { "BLOCKED" } else { "CLEAN" }.into();
     let mut pr = crate::git::parse_pr(&v.to_string()).ok()?;
     let (host, owner, name) = repo_of(&pr.url)?;
     let repo = format!("{owner}/{name}");
@@ -1153,10 +1152,10 @@ mod tests {
         let pull = |number: u64, login: &str| serde_json::json!({
             "number": number, "title": "Fix\u{200b} it", "url": format!("https://github.com/acme/web/pull/{number}"), "state": "OPEN", "isDraft": false,
             "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z", "additions": 4, "deletions": 3, "baseRefName": "main", "headRefOid": "abc",
-            "mergeable": "MERGEABLE", "reviewDecision": null, "author": {"login": login, "avatarUrl": "https://avatars.githubusercontent.com/u/1?s=64"},
+            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": null, "author": {"login": login, "avatarUrl": "https://avatars.githubusercontent.com/u/1?s=64"},
             "labels": {"nodes": [{"name": "bug", "color": "d73a4a"}]}, "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]}});
         let mut waiting = pull(3, "hubot");
-        (waiting["reviewDecision"], waiting["commits"]) = ("REVIEW_REQUIRED".into(), Value::Null);
+        (waiting["mergeStateStatus"], waiting["commits"]) = ("BLOCKED".into(), Value::Null);
         let mut forged = pull(9, "hubot");
         forged["url"] = "https://github.com/acme/web/pull/10".into();
         let own = serde_json::json!({"data": {"viewer": {"login": "octocat"}, "repos": {"nodes": [{"nameWithOwner": "Acme/Web"}]}, "mine": {"nodes": [pull(1, "octocat")]}, "asked": {"nodes": [pull(2, "hubot")]}}});

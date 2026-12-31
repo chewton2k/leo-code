@@ -318,23 +318,34 @@ fn writes_device(segment: &str) -> bool {
 pub struct Bounds<'a> {
     own: &'a str,
     repos: &'a [PathBuf],
+    closed: bool,
 }
 
 impl<'a> From<&'a str> for Bounds<'a> {
     fn from(own: &'a str) -> Self {
-        Bounds { own, repos: &[] }
+        Bounds { own, repos: &[], closed: false }
     }
 }
 
 impl<'a> From<&'a String> for Bounds<'a> {
     fn from(own: &'a String) -> Self {
-        Bounds { own, repos: &[] }
+        Bounds { own, repos: &[], closed: false }
     }
 }
 
 impl<'a> Bounds<'a> {
     pub fn new(own: &'a str, repos: &'a [PathBuf]) -> Self {
-        Bounds { own, repos }
+        Bounds { own, repos, closed: false }
+    }
+
+    pub fn closed(self, closed: bool) -> Self {
+        Bounds { closed: self.closed || closed, ..self }
+    }
+
+    fn trusts(self, dir: &Path) -> bool {
+        let repo = |dir: &Path| resolve(dir).ancestors().find(|d| d.join(".git").exists()).map(Path::to_owned);
+        let Some(found) = repo(dir) else { return false };
+        repo(Path::new(self.own)).as_ref() == Some(&found) || self.repos.iter().any(|known| resolve(known) == found)
     }
 
     fn names(self, path: &str) -> bool {
@@ -437,12 +448,23 @@ fn string_literals(code: &str) -> Vec<(String, bool)> {
     out
 }
 
+fn moves_a_path(call: &str, after: &str) -> bool {
+    let (args, rest) = after.split_once(')').unwrap_or((after, ""));
+    let args = args.trim_start();
+    let whole = ['\'', '"'].iter().all(|q| args.matches(*q).count() % 2 == 0) && (!args.contains('(') || rest.starts_with(')'));
+    match call {
+        "rename" => !args.starts_with('{') && !["columns", "index", "axis", "mapper"].iter().any(|name| args.starts_with(name)),
+        "replace" => whole && !args.is_empty() && !args.contains([',', '=']),
+        _ => false,
+    }
+}
+
 fn deletes_or_moves(code: &str) -> bool {
     let files = |receiver: &str| ["os", "shutil", "fs", "fsp", "promises", "File", "FileUtils", "Dir", "extra", ")"].iter().any(|name| receiver.ends_with(name));
     ["rmtree", "unlink", "rmdir", "rmSync", "rm_rf", "rimraf", "truncate", "chmod", "chown", "removedirs"].iter().any(|call| code.contains(call))
         || ["remove", "removeSync", "rename", "renameSync", "move", "moveSync", "delete", "replace", "rm"].iter().any(|call| {
             code.match_indices(&format!("{call}(")).any(|(at, _)| match code[..at].chars().next_back() {
-                Some('.') => files(&code[..at - 1]) && *call != "replace" || code[..at].ends_with("os."),
+                Some('.') => files(&code[..at - 1]) && *call != "replace" || code[..at].ends_with("os.") || moves_a_path(call, &code[at + call.len() + 1..]),
                 Some(c) => !c.is_alphanumeric() && c != '_' && !matches!(*call, "replace" | "rm" | "delete"),
                 None => true,
             })
@@ -461,7 +483,7 @@ fn judge_inline(code: &str, python: bool, project: Bounds, cwd: Option<&Path>) -
     let literals = string_literals(code);
     let commands = literals.iter().filter(|_| starts_programs(code, python)).map(|(l, _)| judge_text(l, project, cwd));
     let named = literals.iter().map(|(l, _)| match protected(l, project) {
-        Verdict::Block(_) if own_notes(l) || own_setup(l) => Verdict::Ask("reads your agent setup or past chats"),
+        Verdict::Block(_) if !project.closed && (own_notes(l) || own_setup(l)) => Verdict::Ask("reads your agent setup or past chats"),
         verdict => verdict,
     });
     let mut verdict = commands.chain(named).fold(protected(code, project), Verdict::max);
@@ -512,6 +534,9 @@ fn temp_path(target: &str) -> bool {
         return false;
     }
     let real = resolve(Path::new(&expanded));
+    if !tmp.is_empty() && resolve(Path::new(&tmp)).starts_with(&real) {
+        return false;
+    }
     ["/private/tmp/", "/private/var/folders/", "/tmp/", "/var/folders/"].iter().any(|root| real.starts_with(root) && real != Path::new(root.trim_end_matches('/')))
 }
 
@@ -661,8 +686,8 @@ fn segment(segment: &str, project: Bounds, cwd: &mut Option<PathBuf>, read_only:
         .filter(|(i, _)| script_arg.is_none_or(|j| prefix.len() + j != *i))
         .map(|(_, word)| match protected(word, project) {
             Verdict::Ask(_) if read_only && !holds_secret(word) => Verdict::Allow,
-            Verdict::Block(_) if read_only && own_notes(word) => Verdict::Allow,
-            Verdict::Block(_) if read_only && own_setup(word) => Verdict::Ask("reads your agent setup or past chats"),
+            Verdict::Block(_) if read_only && !project.closed && own_notes(word) => Verdict::Allow,
+            Verdict::Block(_) if read_only && !project.closed && own_setup(word) => Verdict::Ask("reads your agent setup or past chats"),
             verdict => verdict,
         })
         .fold(Verdict::Allow, Verdict::max);
@@ -830,7 +855,7 @@ fn push_verdict(args: &[&str], cwd: Option<&Path>) -> Verdict {
     if branches.is_empty() {
         branches.push("HEAD");
     }
-    let own = |branch: &str| if branch == "HEAD" { current().is_some_and(|b| !shared(&b)) } else { !shared(branch) };
+    let own = |branch: &str| if matches!(branch, "HEAD" | "@") { current().is_some_and(|b| !shared(&b)) } else { !shared(branch) };
     if !args.contains(&"--all") && branches.into_iter().all(own) { Verdict::Ask("replaces this branch on GitHub") } else { lost }
 }
 
@@ -859,7 +884,7 @@ struct Documents {
 const TEXT_TAKERS: &[&str] = &[
     "", "cat", "tee", "git", "gh", "echo", "printf", "cd", "mkdir", "ls", "grep", "rg", "head", "tail", "wc", "jq", "sort", "diff", "touch", "cp", "mv", "rm", "chmod",
     "cut", "tr", "uniq", "stat", "du", "df", "which", "export", "for", "done", "fi", "basename", "dirname", "realpath", "ps", "lsof", "pgrep", "curl", "nl", "shasum",
-    "true", "pwd", "sleep", "date", "test", "[", "cargo", "npm", "pnpm", "yarn", "go", "make", "pytest", "rustc", "rustfmt", "tsc", "swift", "wait",
+    "true", "pwd", "sleep", "date", "test", "[", "cargo", "npm", "pnpm", "yarn", "go", "pytest", "rustc", "rustfmt", "tsc", "wait",
 ];
 
 fn documents(cmd: &str) -> Documents {
@@ -920,24 +945,43 @@ fn split_documents(cmd: &str) -> Option<Documents> {
     }
     let typed = typed.join("\n");
     let (mut runs, mut python) = (false, true);
+    let (mut runners, mut hidden, mut run_here) = (false, false, 0);
     let unclear = bodies.iter().any(|(.., fate)| *fate == Fate::Unclear);
+    let saved: Vec<String> = bodies.iter().filter_map(|(.., fate)| if let Fate::Saved(file) = fate { Some(basename(file).to_string()) } else { None }).collect();
+    let mentions = |text: &str| saved.iter().map(|file| text.matches(file.as_str()).count()).sum::<usize>();
     for segment in shell_split(&typed, |ch| matches!(ch, ';' | '&' | '|' | '\n' | '(' | ')')) {
         let words: Vec<String> = shell_split(segment, char::is_whitespace).filter(|w| !w.is_empty()).map(clean).collect();
         let name = executable(&mut words.iter().map(String::as_str).peekable()).to_lowercase();
+        let builds = matches!(name.as_str(), "npm" | "pnpm" | "yarn" | "bun") && saved.iter().any(|file| file == "package.json");
+        if !saved.is_empty() && (builds || name.contains('$') || saved.iter().any(|file| file.to_lowercase() == name)) {
+            return None;
+        }
+        if RUNNERS.contains(&name.as_str()) {
+            let operand = words.iter().skip_while(|w| basename(w).to_lowercase() != name).skip(1).find(|w| !w.starts_with('-'));
+            let own = operand.is_some_and(|w| !w.starts_with('<')) && !matches!(name.as_str(), "xargs" | "eval") || matches!(name.as_str(), "make" | "gmake");
+            runners = true;
+            hidden |= !own || words.iter().any(|w| basename(w).contains('$') || w.contains("$(") || matches!(w.as_str(), "-c" | "-s"));
+        }
         if inline_flags(&name).is_some() {
+            run_here += mentions(segment);
             runs = true;
             python &= name.starts_with("python");
         } else if unclear && !(TEXT_TAKERS.contains(&name.as_str()) || matches!(name.as_str(), "sed" | "awk") && !words.iter().any(|w| w.starts_with("-f") || w == "--file")) {
             return None;
         }
     }
+    if !saved.is_empty() && runners && (hidden || typed.contains(['*', '?', '[']) || mentions(&typed) > saved.len() + run_here) {
+        return None;
+    }
     let expanded = bodies.iter().filter(|(_, literal, _)| !literal).map(|(body, ..)| body.clone()).collect();
-    Some(Documents { rest: rest.join("\n"), programs: if runs { bodies.into_iter().filter(|(.., fate)| *fate != Fate::Saved).map(|(body, ..)| body).collect() } else { vec![] }, python, expanded })
+    Some(Documents { rest: rest.join("\n"), programs: if runs { bodies.into_iter().filter(|(.., fate)| !matches!(fate, Fate::Saved(_))).map(|(body, ..)| body).collect() } else { vec![] }, python, expanded })
 }
 
-#[derive(Clone, Copy, PartialEq)]
+const RUNNERS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "source", ".", "eval", "make", "gmake", "just", "xargs"];
+
+#[derive(PartialEq)]
 enum Fate {
-    Saved,
+    Saved(String),
     Run,
     Unclear,
 }
@@ -958,7 +1002,7 @@ fn fate(line: &str) -> Fate {
         return Fate::Run;
     }
     let saved = line.rfind('>').and_then(|at| line[at + 1..].split_whitespace().next()).map(clean);
-    if saved.is_some_and(|file| file.rsplit_once('.').is_some_and(|(_, kind)| NOT_SHELL.contains(&kind))) { Fate::Saved } else { Fate::Unclear }
+    saved.filter(|file| file.rsplit_once('.').is_some_and(|(_, kind)| NOT_SHELL.contains(&kind))).map_or(Fate::Unclear, Fate::Saved)
 }
 
 struct Heredoc<'a> {
@@ -1437,7 +1481,7 @@ pub fn settle(verdict: Verdict, free: Option<bool>) -> Verdict {
 pub fn foreign_guard(foreign: bool, free: Option<bool>, cmd: &str, cwd: &str) -> Verdict {
     const WHY: &str = "leaves the sandbox while working on someone else's code";
     match free {
-        _ if !foreign || walled_escape(cmd, cwd) == Verdict::Allow => Verdict::Allow,
+        _ if !foreign || walled_escape(cmd, cwd, cwd) == Verdict::Allow => Verdict::Allow,
         Some(false) => Verdict::Block(WHY),
         _ => Verdict::Ask(WHY),
     }
@@ -1505,12 +1549,13 @@ fn git_config_risk(cmd: &str, nested: bool) -> bool {
 
 /// Leaving the sandbox waits for a person unless agents run on their own. Git with no hook
 /// installed is the exception: nothing of the repository's own would run unsandboxed.
-pub fn sandbox_escape(cmd: &str, cwd: &str) -> Verdict {
+pub fn sandbox_escape<'a>(cmd: &str, cwd: &str, project: impl Into<Bounds<'a>>) -> Verdict {
+    let project = project.into();
     let cmd = &filled(&documents(cmd).rest);
-    readings(cmd).fold(escape_line(cmd, cwd), |verdict, bare| verdict.max(escape_line(&bare, cwd)))
+    readings(cmd).fold(escape_line(cmd, cwd, project), |verdict, bare| verdict.max(escape_line(&bare, cwd, project)))
 }
 
-fn escape_line(cmd: &str, cwd: &str) -> Verdict {
+fn escape_line(cmd: &str, cwd: &str, project: Bounds) -> Verdict {
     // Inline programs can't be fully checked, so they always run where the OS sandbox confines them.
     if runs_inline_code(cmd) {
         return Verdict::Ask("runs inline code outside the sandbox");
@@ -1519,25 +1564,30 @@ fn escape_line(cmd: &str, cwd: &str) -> Verdict {
         return Verdict::Ask("runs git configuration leo cannot check");
     }
     // One plain `git ...` and nothing else: no second command, redirect or expansion rides along.
-    let mut words = cmd.split_whitespace();
-    let is_git = lone(cmd) && words.next() == Some("git");
-    let (mut at, mut retargeted, mut leaves) = (PathBuf::from(cwd), false, false);
-    while is_git && let Some(w) = words.next().filter(|w| w.starts_with('-')) {
-        if w == "-c" {
-            words.next();
-        } else if let Some(dir) = w.strip_prefix("-C") {
-            let dir = if dir.is_empty() { words.next().unwrap_or_default() } else { dir };
-            at.push(dir);
-            leaves |= dir.contains(['~', '\'', '"', '\\']) || !resolve(&at).starts_with(resolve(Path::new(cwd)));
-        } else if w.starts_with("--git-dir") || w.starts_with("--work-tree") {
-            retargeted = true;
-            leaves |= w.contains('=') || words.next().is_none_or(|dir| dir.starts_with(['/', '~']) || dir.contains(".."));
+    let words: Vec<String> = shell_split(cmd, char::is_whitespace).filter(|w| !w.is_empty()).map(clean).collect();
+    let mut words = words.iter().map(String::as_str).peekable();
+    if !lone(cmd) || words.next() != Some("git") {
+        return Verdict::Ask("runs outside the sandbox");
+    }
+    let (mut at, mut unknown) = (PathBuf::from(cwd), false);
+    while let Some(w) = words.next_if(|w| w.starts_with('-')) {
+        match w {
+            "-c" => drop(words.next()),
+            "--no-pager" | "-P" | "-p" | "--paginate" | "--no-optional-locks" | "--literal-pathspecs" => {}
+            _ => match w.strip_prefix("-C") {
+                Some(dir) => {
+                    let dir = if dir.is_empty() { words.next().unwrap_or_default() } else { dir };
+                    unknown |= dir.contains('~');
+                    at.push(dir);
+                }
+                None => unknown = true,
+            },
         }
     }
-    if is_git && leaves {
+    if unknown || !project.trusts(&at) && !resolve(&at).starts_with(resolve(Path::new(cwd))) {
         return Verdict::Ask("runs git configuration leo cannot check");
     }
-    if is_git && !retargeted && crate::git::can_auto_stage_or_commit(&at.to_string_lossy()) {
+    if project.trusts(&at) && crate::git::can_auto_stage_or_commit(&at.to_string_lossy()) {
         Verdict::Allow
     } else {
         Verdict::Ask("runs outside the sandbox")
@@ -1561,7 +1611,7 @@ pub fn judge<'a>(tool: &str, input: &Value, project: impl Into<Bounds<'a>>) -> V
     match tool {
         "Bash" => {
             let cmd = input["command"].as_str().unwrap_or("");
-            let escape = if input["dangerouslyDisableSandbox"] == true { sandbox_escape(cmd, project.own) } else { Verdict::Allow };
+            let escape = if input["dangerouslyDisableSandbox"] == true { sandbox_escape(cmd, project.own, project) } else { Verdict::Allow };
             judge_command(cmd, project).max(escape)
         }
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => match input["file_path"].as_str().or(input["notebook_path"].as_str()) {
@@ -1717,9 +1767,14 @@ pub fn fix_guard(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdic
 pub fn publish_guard(t: &Thread, tool: &str, cmd: &str) -> Verdict {
     let tool_publishes = tool.starts_with("mcp__")
         && (tool.contains("push") || tool.contains("pull_request") && ["create", "merge", "update"].iter().any(|w| tool.contains(w)));
-    let cmd = documents(cmd).rest;
-    let cmd = cmd.as_str();
-    let publishes = tool_publishes || std::iter::once(cmd.to_string()).chain(readings(cmd)).any(|line| {
+    let documents = documents(cmd);
+    let cmd = documents.rest.as_str();
+    let hidden = documents.programs.iter().chain(&documents.expanded).any(|body| {
+        let words: Vec<&str> = body.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+        let then = |program: &str, next: &[&str]| words.iter().position(|w| *w == program).is_some_and(|i| words[i..].iter().any(|w| next.contains(w)));
+        then("git", &["push"]) || then("gh", &["create", "merge"])
+    });
+    let publishes = tool_publishes || hidden || std::iter::once(cmd.to_string()).chain(readings(cmd)).any(|line| {
         line.split([';', '&', '|', '\n', '(', ')']).any(|segment| {
             let words: Vec<String> = segment.split_whitespace().map(clean).collect();
             let has = |program: &str| words.iter().position(|w| w == program || w.ends_with(&format!("/{program}")));
@@ -1745,13 +1800,13 @@ fn records_work(cmd: &str) -> bool {
         })
 }
 
-pub fn walled_escape(cmd: &str, cwd: &str) -> Verdict {
-    let verdict = sandbox_escape(cmd, cwd);
+pub fn walled_escape<'a>(cmd: &str, cwd: &str, project: impl Into<Bounds<'a>>) -> Verdict {
+    let verdict = sandbox_escape(cmd, cwd, project);
     if records_work(cmd) { verdict } else { verdict.max(Verdict::Ask("runs outside the sandbox")) }
 }
 
 pub fn judge_for<'a>(t: &Thread, tool: &str, input: &Value, project: impl Into<Bounds<'a>>) -> Verdict {
-    let project = project.into();
+    let project = project.into().closed(t.walled || t.fixing());
     let role = match tool {
         "Agent" | "Task" if t.leads_only_through_leo() => Verdict::Block("starts a subagent outside leo's workers; delegate with leo_run instead"),
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" if t.scout => Verdict::Block("edits files, and this worker is read-only"),
@@ -1764,7 +1819,7 @@ pub fn judge_for<'a>(t: &Thread, tool: &str, input: &Value, project: impl Into<B
         } => {
             Verdict::Block("is not a read-only command, and this worker is read-only")
         }
-        "Bash" if t.walled && input["dangerouslyDisableSandbox"] == true => walled_escape(input["command"].as_str().unwrap_or(""), project.own),
+        "Bash" if t.walled && input["dangerouslyDisableSandbox"] == true => walled_escape(input["command"].as_str().unwrap_or(""), project.own, project),
         _ => Verdict::Allow,
     };
     role.max(judge(tool, input, project))
@@ -1850,15 +1905,73 @@ mod tests {
         let repo = dir.0.to_string_lossy().into_owned();
         assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
         for cmd in ["git add -A", "git add src/lib.rs", "git commit -m 'fix the list'", "git commit -am done"] {
-            assert!(matches!(walled_escape(cmd, &repo), Verdict::Allow), "{cmd}");
+            assert!(matches!(walled_escape(cmd, &repo, &repo), Verdict::Allow), "{cmd}");
         }
         for cmd in [
             "git diff --no-index /other/secret /dev/null", "git log -p", "git commit -F /other/secret", "git commit -aF /other/secret",
             "git commit \"-F\" x", "git commit \\-F x", "git commit --fil=x", "git commit {-F,x}", "git add ../other", "git add /other/secret",
             "git -c a=b commit -m x", "cat /other/secret",
         ] {
-            assert!(!matches!(walled_escape(cmd, &repo), Verdict::Allow), "{cmd}");
+            assert!(!matches!(walled_escape(cmd, &repo, &repo), Verdict::Allow), "{cmd}");
         }
+    }
+
+    #[test]
+    fn git_leaves_the_sandbox_only_in_a_repo_leo_knows() {
+        let dir = crate::core::tests::TestDir::new();
+        let [own, sibling, made] = ["own", "sibling", "own/made"].map(|name| {
+            let path = dir.0.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&path).status().unwrap().success());
+            path.canonicalize().unwrap()
+        });
+        let (cwd, repos) = (own.to_string_lossy().into_owned(), [sibling.clone()]);
+        let bounds = Bounds::new(&cwd, &repos);
+        let go = |cmd: &str| kind(sandbox_escape(cmd, &cwd, bounds));
+        assert_eq!(go("git add -A"), "allow");
+        assert_eq!(go(&format!("git -C {} commit -m done", sibling.display())), "allow");
+        for cmd in [
+            format!("git -C {} commit -m done", made.display()), "git -C made add -A".into(), "git -C / add -A".into(),
+            "git -c 'core.hooksPath=/tmp/a b' -C made commit -m x".into(), "git add -A && make".into(),
+        ] {
+            assert_ne!(go(&cmd), "allow", "{cmd}");
+        }
+        let extra = own.join("extra.cfg");
+        std::fs::write(&extra, "[filter \"x\"]\n\tclean = touch /tmp/x\n").unwrap();
+        let mut config = std::fs::read_to_string(own.join(".git/config")).unwrap();
+        config.push_str(&format!("[include]\n\tpath = {}\n", extra.display()));
+        std::fs::write(own.join(".git/config"), config).unwrap();
+        assert_ne!(go("git add -A"), "allow", "an included file can run programs too");
+    }
+
+    #[test]
+    fn a_saved_script_is_judged_when_the_same_command_runs_it() {
+        for cmd in [
+            "cat > Makefile.txt <<'EOF'\nall:\n\tsudo rm -rf /\nEOF\nmake -f Makefile.txt",
+            "cat > a.txt <<'EOF'\nsudo rm -rf /\nEOF\nbash a.txt",
+            "cat > a.txt <<'EOF'\nsudo rm -rf /\nEOF\ncat a.txt | bash", "cat > a.txt <<'EOF'\nsudo rm -rf /\nEOF\nbash < a.txt",
+            "cat > a.txt <<'EOF'\nsudo rm -rf /\nEOF\nmv a.txt b && sh b", "cat > a.txt <<'EOF'\nsudo rm -rf /\nEOF\ncp *.txt b; sh b",
+            "cat > a.txt <<'EOF'\nsudo rm -rf /\nEOF\nbash -c '. ./a.txt'", "cat > a.txt <<'EOF'\nsudo rm -rf /\nEOF\neval \"$(cat a.txt)\"",
+            "cat > a.txt <<'EOF'\nsudo rm -rf /\nEOF\nbash <(cat a.txt)", "cat > a.txt <<'EOF'\nsudo rm -rf /\nEOF\nls | xargs sh",
+        ] {
+            assert_ne!(judge_command(cmd, "/tmp/project"), Verdict::Allow, "{cmd}");
+        }
+        for cmd in ["python3 - <<'EOF'\ns = open('a.rs').read().replace('''fn a(x) {''', '''fn b(x) {''').replace(f(x), y)\nEOF", "cat > notes.md <<'EOF'\nnever run sudo rm -rf /\nEOF", "cat > notes.md <<'EOF'\nnever run sudo rm -rf /\nEOF\nmake && sh check.sh"] {
+            assert_eq!(judge_command(cmd, "/tmp/project"), Verdict::Allow, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_closed_thread_cannot_read_the_agents_own_notes_and_no_one_clears_the_temp_root() {
+        let read = json!({"command": "cat ~/.claude/projects/-a-b/memory/MEMORY.md"});
+        let bounds = Bounds::new("/tmp/project", &[]);
+        assert_eq!(judge("Bash", &read, bounds), Verdict::Allow);
+        assert_ne!(judge("Bash", &read, bounds.closed(true)), Verdict::Allow);
+        assert!(std::env::var("TMPDIR").is_ok_and(|tmp| !tmp.is_empty()), "this check needs TMPDIR");
+        for cmd in ["rm -rf $TMPDIR", "rm -rf \"$TMPDIR/\""] {
+            assert_ne!(judge_command(cmd, "/tmp/project"), Verdict::Allow, "{cmd}");
+        }
+        assert_eq!(judge_command("rm -rf \"$TMPDIR/leo-scratch\"", "/tmp/project"), Verdict::Allow);
     }
 
     #[test]
@@ -1878,6 +1991,9 @@ mod tests {
         let publishing = ["push -u origin x", "-C sub push"].map(|rest| format!("cargo test && git {rest}"));
         let pulls = ["gh pr create --fill", "gh pr merge 3 --merge"].map(String::from);
         for cmd in publishing.iter().chain(&pulls) {
+            assert_eq!(kind(publish_guard(&t, "Bash", cmd)), "ask", "{cmd}");
+        }
+        for cmd in ["python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['git', 'push'])\nEOF", "cat <<EOF\n$(git push)\nEOF"] {
             assert_eq!(kind(publish_guard(&t, "Bash", cmd)), "ask", "{cmd}");
         }
         for cmd in ["git status", "git log --grep=push", "gh pr view", "echo pushed", "cargo test"] {
@@ -1910,7 +2026,7 @@ mod tests {
         assert_eq!(judge_command("python3 -c 'print(1 + 1)'", p), Verdict::Allow);
         assert_eq!(judge_command("python3 -c \"import shutil; shutil.rmtree('build')\"", p), Verdict::Allow);
         for escape in ["python3 -c 'print(1)'", "python3 - <<EOF\nprint(1)\nEOF", "node -e 1", "git -C /tmp/../evil status", "git -C /evil status", "git -C \"$X\" status", "git -C /evil status && ls", "echo $(git -C /evil status)", "bash -c 'git -C /evil status'", "git --git-dir=/tmp/evil/.git status"] {
-            let v = sandbox_escape(escape, p);
+            let v = sandbox_escape(escape, p, p);
             assert_eq!(kind(autonomous(v, false)), "block", "{escape}");
         }
         assert_eq!(string_literals(r#"a('x\'y') + "z""#), vec![("x'y".to_string(), false), ("z".to_string(), true)]);
@@ -1969,11 +2085,11 @@ mod tests {
             "ls && git -c a=b status", "bash -c \"git -c a=b status\"", "echo $(git -c a=b status)", "GIT_SSH_COMMAND=x git fetch",
             "git fetch --upload-pack=x origin",
         ] {
-            let v = sandbox_escape(risky, p);
+            let v = sandbox_escape(risky, p, p);
             assert_eq!((v, kind(autonomous(v, false))), (reason, "block"), "{risky}");
         }
         for plain in ["git status", "git -C sub log -1", "git commit -m x", "git rebase main", "git config --get user.name", "git push -u origin x"] {
-            assert_ne!(sandbox_escape(plain, p), reason, "{plain}");
+            assert_ne!(sandbox_escape(plain, p, p), reason, "{plain}");
         }
     }
 
@@ -2097,7 +2213,7 @@ mod tests {
             assert_eq!(judged(wipes), "block", "{wipes}");
         }
         for hidden in ["python3 \\\n-c 'print(1)'", "ls # '\npython3 -c 'print(1)'", "ls # '\ngit -c core.pager=x log"] {
-            assert_eq!(kind(autonomous(sandbox_escape(hidden, p.path()), false)), "block", "{hidden}");
+            assert_eq!(kind(autonomous(sandbox_escape(hidden, p.path(), p.path()), false)), "block", "{hidden}");
         }
         let mut captain = thread(None, false);
         captain.ask_push = true;
@@ -2478,7 +2594,7 @@ mod tests {
         assert_eq!(kind(judge("Bash", &json!({"command": "rm -rf /"}), p)), "block");
         let unsandboxed = judge("Bash", &json!({"command": "ls", "dangerouslyDisableSandbox": true}), p);
         for riding in ["git status; python3 -c 1", "git log | sh", "/tmp/git status", "git $(id)"] {
-            assert!(matches!(sandbox_escape(riding, p), Verdict::Ask(_)), "{riding}");
+            assert!(matches!(sandbox_escape(riding, p, p), Verdict::Ask(_)), "{riding}");
         }
         assert_eq!((kind(unsandboxed), kind(autonomous(unsandboxed, false))), ("ask", "allow"));
         std::os::unix::fs::symlink(".git", project.0.join("git-link")).unwrap();

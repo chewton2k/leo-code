@@ -1633,6 +1633,7 @@ impl App {
         if self.remote_open() {
             return;
         }
+        self.poll_switch();
         self.note_activity(ctx);
         if self.side.card || self.show_changes {
             self.poll_repos(ctx);
@@ -1786,11 +1787,7 @@ impl App {
     }
 
     pub(super) fn start_pull(&mut self, ctx: &egui::Context, path: String) {
-        let working = {
-            let st = self.core.lock();
-            st.threads.iter().any(|t| t.busy() && t.cwd.as_deref().or_else(|| st.project(&t.project).map(|p| p.path.as_str())) == Some(path.as_str()))
-        };
-        if working || self.git_job.is_some() || self.review.busy() {
+        if self.folder_busy(&path) || self.git_job.is_some() || self.review.busy() {
             self.toast_with_action("Wait for the work in this folder to finish, then pull", "Pull", toast::ToastAction::Pull(path));
             return;
         }
@@ -3112,7 +3109,8 @@ impl App {
                 self.toast_as(Tone::Warn, "Wait for the transcript to finish loading");
                 return false;
             }
-            self.core.send(&id, text);
+            let place = self.git_project.as_deref().filter(|_| self.picks_repo());
+            self.core.send(&id, &place.map_or_else(|| text.to_owned(), |path| format!("These changes are in {path:?}.\n\n{text}")));
             return true;
         }
         let Some(project) = self.project.clone() else { return false };

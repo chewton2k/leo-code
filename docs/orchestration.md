@@ -2,15 +2,21 @@
 
 A lead thread delegates through one tool, `leo_run`. The lead writes a short JavaScript program against a small `leo` API (`delegate`, `wait`, `waitAll`, `status`, `cancel`). It runs in an embedded QuickJS sandbox with no filesystem or network access. Only the program's result goes back into the lead's context — not the workers' tool calls or thinking.
 
-Only top-level threads can delegate.
+Only top-level threads can delegate this way. A main thread can also use its provider's own subagents. Captains, pull request fixes and forks can't, so everything they start goes through Leo.
 
 ## Choosing a model
 
 By default, workers use the same provider, model and effort as their lead. A profile can supply instructions and read-only access. A provider request in a script or profile cannot switch your plan. A usage limit leaves the worker on the selected plan.
 
-Enable **Choose models by task** in Settings → Agents to let workers use other enabled models. With both providers enabled, small tasks default to Codex, medium tasks to Sonnet 5.6 and large tasks to Opus 5.6. The lead can specify a provider or profile. Workers normally stay at or below the lead’s model level. One read-only scout can go one level higher.
+Enable **Choose models by task** in Settings → Agents to let workers use other enabled models. With both Claude and Codex enabled, small tasks default to Codex, medium tasks to Sonnet 5.6 and large tasks to Opus 5.6. The lead can specify a provider or profile. Workers normally stay at or below the lead’s model level. One read-only scout can go one level higher.
 
 With this option on, a worker that hits a usage limit can retry once on the other enabled provider. The retry includes the task and a summary of prior work. Leave the option off to keep work on one account.
+
+## Projects with several repos
+
+Open a folder that holds several Git repos as a project, and Leo lists each repo under it. A thread in the project can read and change every repo. A thread in one repo can too, and it is told about the other repos and the threads working in them. A lead can start a worker in any of the repos. An agent working from one repo cannot quietly change another repo's Git settings, hooks or agent settings: the change waits for you or is refused. A captain's job stays in the one repo it was sent to.
+
+Leo looks for new repos after a turn. A repo you remove from the project stays removed until you add it again.
 
 ## Worktrees
 
@@ -24,7 +30,7 @@ To compare two models on one task, turn on **Try two** in a new thread's compose
 
 ## Lean workers
 
-Workers see only their task. They start without your MCP servers or personal Claude settings, and their command output is compacted (see [Token saving](token-saving.md)).
+Workers see only their task. They start without your MCP servers, unless the lead asks for them with `connectors`, and without your personal Claude settings, and their command output is compacted (see [Token saving](token-saving.md)).
 
 ## Limits
 

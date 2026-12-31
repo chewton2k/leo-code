@@ -143,11 +143,11 @@ impl App {
             ui.separator();
             ui.add_space(2.0);
             let mut autonomous = settings.autonomous;
-            let project = self.project.as_ref().filter(|_| !self.show_settings && !walled).and_then(|id| self.core.lock().project(id)?.overrides.autonomous);
+            let project = self.project.as_ref().filter(|_| !self.show_settings && !walled).and_then(|id| self.core.lock().over(id, |o| o.autonomous));
             let note = match project {
                 Some(true) => "This project runs freely",
                 Some(false) => "This project asks first",
-                None if autonomous && !walled => "Destructive commands are refused",
+                None if autonomous && !walled => "Asks before a command that could lose work",
                 None => "Risky commands wait for you",
             };
             ui.horizontal(|ui| {

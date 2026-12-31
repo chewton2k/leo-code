@@ -295,7 +295,7 @@ async fn set_effort(session: &Session, effort: Option<String>) -> Result<(), Str
 fn spent(d: &Value) -> bool {
     d["errorType"] == "quota"
         || d["statusCode"] == 402
-        || d["errorType"] == "rate_limit" && d["errorCode"].as_str().is_some_and(|code| code.starts_with("user_"))
+        || d["errorType"] == "rate_limit" && d["errorCode"].as_str().is_some_and(|code| code.starts_with("user_")) && d["retryAfterSeconds"].as_f64().is_some_and(|s| s > 0.0)
 }
 
 fn exhausted(core: &Core, d: &Value) {
@@ -479,7 +479,10 @@ async fn open(client: &Client, host: Option<Arc<Host>>, reader: Option<Arc<Reade
         let mut options = ResumeSessionOptions::new(SessionId::new(id));
         options.continue_pending_work = Some(false);
         configure!(options);
-        client.resume_session(options).await.map_err(rpc("session.resume"))
+        client.resume_session(options).await.map_err(|e| match e.kind() {
+            sdk::ErrorKind::Session(sdk::SessionErrorKind::NotFound(_)) => format!("Copilot could not find the earlier conversation, {}", crate::core::LOST_SESSION),
+            _ => rpc("session.resume")(e),
+        })
     } else {
         let mut options = CreateSessionOptions::default();
         configure!(options);
@@ -815,12 +818,11 @@ impl Host {
             input["file_path"] = json!(file);
         }
         let cmd = input["command"].as_str().unwrap_or_default();
-        let verdict = gate::judge_for(&t, tool, &input, gate::Bounds::new(&cwd, &reach));
-        let free = self.core.lock().runs_free(&self.id);
-        let foreign = gate::foreign_guard(tool == "Bash" && self.core.runs_foreign_code(&self.id), free, cmd, &cwd);
+        let verdict = gate::judge_for(&t, tool, &input, gate::Bounds::new(&cwd, &reach).closed(self.core.runs_foreign_code(&self.id)));
+        let free = self.core.runs_free(&self.id);
         let known = (tool == "Bash" && !human)
             .then(|| ShellCommand { provider: Provider::Copilot, command: cmd.into(), cwd: cwd.clone(), outside_sandbox: false });
-        let why = match gate::settle(verdict, free).max(foreign).max(gate::publish_guard(&t, tool, cmd)).max(gate::fix_guard(&t, tool, &input, &cwd)) {
+        let why = match gate::settle(verdict, free).max(gate::publish_guard(&t, tool, cmd)).max(gate::fix_guard(&t, tool, &input, &cwd)) {
             Verdict::Block(why) => {
                 self.core
                     .edit_turn(&self.id, self.turn, |t| t.items.push(Item::new(Kind::Notice, format!("Copilot blocked {tool}: {why}"))));
@@ -2255,11 +2257,12 @@ mod tests {
         for d in [
             json!({"errorType":"quota","message":"m"}),
             json!({"errorType":"query","statusCode":402,"message":"m"}),
-            json!({"errorType":"rate_limit","errorCode":"user_weekly_rate_limited","message":"m"}),
+            json!({"errorType":"rate_limit","errorCode":"user_weekly_rate_limited","message":"m","retryAfterSeconds":90}),
         ] {
             assert_eq!(failed(&d), EXHAUSTED);
         }
         assert_ne!(failed(&json!({"errorType":"rate_limit","message":"m"})), EXHAUSTED);
+        assert_ne!(failed(&json!({"errorType":"rate_limit","errorCode":"user_global_rate_limited","message":"m"})), EXHAUSTED);
         let stored = h.core.lock().copilot.as_ref().unwrap().reset;
         exhausted(&h.core, &json!({}));
         assert_eq!(h.core.lock().copilot.as_ref().map(|q| (q.left, q.reset)), Some((0.0, stored)));

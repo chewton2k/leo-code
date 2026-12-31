@@ -1194,16 +1194,24 @@ impl Memory {
         store.remove_memory(project);
     }
 
-    pub fn join(&self, store: &Store, from: &str, into: &str) {
+    pub fn join(&self, store: &Store, from: &str, name: &str, into: &str) {
         let old = self.with_project(store, from, std::mem::take);
         if old.entries.is_empty() && old.trajectories.is_empty() {
             return;
         }
         self.with_project(store, into, |mem| {
-            for e in old.entries {
-                if !mem.entries.iter().any(|m| m.namespace == e.namespace && m.key == e.key && m.scope == e.scope) {
-                    mem.entries.push(e);
+            for mut e in old.entries {
+                let held = |mem: &ProjectMemory, e: &Entry| mem.entries.iter().find(|m| m.namespace == e.namespace && m.key == e.key && m.scope == e.scope).map(|m| m.value.clone());
+                if held(mem, &e).is_some_and(|value| value == e.value) {
+                    continue;
                 }
+                if held(mem, &e).is_some() {
+                    let key: String = e.key.chars().take(MAX_KEY_LEN / 2).collect();
+                    let from: String = name.chars().take(MAX_KEY_LEN / 2 - 1).collect();
+                    e.key = format!("{key}-{from}");
+                }
+                mem.entries.retain(|m| m.namespace != e.namespace || m.key != e.key || m.scope != e.scope);
+                mem.entries.push(e);
             }
             mem.trajectories.extend(old.trajectories);
             mem.trajectories.sort_by_key(|t| t.ts);

@@ -2692,7 +2692,7 @@ impl App {
                     setting_choice(
                         ui,
                         true,
-                        |ui| label_with_note(ui, "Command approvals", "Risky commands stay blocked. Run freely skips approval prompts for other commands."),
+                        |ui| label_with_note(ui, "Command approvals", "Run freely still asks before a command that could lose work or reach your secrets."),
                         |ui| {
                             choice(ui, &mut next.autonomous, &[(false, "Ask first"), (true, "Run freely")]);
                         },

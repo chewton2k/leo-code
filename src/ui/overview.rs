@@ -56,6 +56,17 @@ pub(super) struct Branches {
     focus: bool,
 }
 
+impl Branches {
+    pub(super) fn moved_on(&mut self) -> Self {
+        Self { switching: self.switching.take(), ..Self::default() }
+    }
+
+    #[cfg(test)]
+    pub(super) fn switch_done(&mut self, branch: &str, result: Result<(), String>) {
+        self.switching = Some((branch.into(), Arc::new(Mutex::new(Some(result)))));
+    }
+}
+
 #[derive(Default)]
 struct Brief {
     pr: Option<Pr>,
@@ -173,9 +184,10 @@ impl App {
         egui::Popup::menu(row).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(width).show(|ui| self.branch_menu(ui));
     }
 
-    fn folder_busy(&self, dir: &str) -> bool {
+    pub(super) fn folder_busy(&self, dir: &str) -> bool {
         let st = self.core.lock();
-        st.threads.iter().any(|t| !t.archived && (st.working(&t.id) || t.uncommitted()) && thread_dir(&st, t) == dir)
+        let within = |t: &Thread| Some(thread_dir(&st, t)).is_some_and(|at| !at.is_empty() && std::path::Path::new(dir).starts_with(at));
+        st.threads.iter().any(|t| !t.archived && (st.working(&t.id) || t.uncommitted()) && within(t))
     }
 
     fn branch_menu(&mut self, ui: &mut Ui) {
@@ -268,6 +280,7 @@ impl App {
             Err(why) => self.toast_as(Tone::Bad, format!("Could not switch to {branch}: {}", crate::github::one_line(&why, 200))),
         }
         self.branch_moved();
+        self.refresh_repos();
     }
 
     pub(super) fn thread_pr_rows(&mut self, ui: &mut Ui) {
@@ -348,7 +361,7 @@ impl App {
     }
 
     pub(super) fn server_rows(&mut self, ui: &mut Ui) {
-        let Some(dir) = self.side.dir.clone() else { return };
+        let Some(dir) = self.work_dir() else { return };
         if let Some((of, job)) = &self.extras.servers_job
             && let Some(ports) = details::take(job)
         {

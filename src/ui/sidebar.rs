@@ -146,9 +146,16 @@ impl App {
         let Some(project) = ctx.data(|data| data.get_temp::<String>(id)) else { return };
         let found = {
             let st = self.core.lock();
-            st.project(&project).map(|p| (p.name.clone(), st.threads.iter().filter(|t| t.project == project).count()))
+            let repos: Vec<&Project> = st.repos(&project).collect();
+            let count = st.threads.iter().filter(|t| t.project == project || repos.iter().any(|p| p.id == t.project)).count();
+            let inside = match repos.len() {
+                0 => String::new(),
+                1..=3 => format!(" This includes {}.", repos.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")),
+                n => format!(" This includes the {n} repos inside it."),
+            };
+            st.project(&project).map(|p| (p.name.clone(), count, inside))
         };
-        let Some((name, count)) = found else {
+        let Some((name, count, inside)) = found else {
             ctx.data_mut(|data| data.remove::<String>(id));
             ctx.data_mut(|data| data.remove::<Phase>(id.with("phase")));
             return self.forget(Some(&project));
@@ -161,7 +168,7 @@ impl App {
             n => format!("Its {n} threads, schedules, and saved memory"),
         };
         let title = format!("Remove “{name}” from leo?");
-        let body = format!("{history} are removed from leo. The folder on disk stays.");
+        let body = format!("{history} are removed from leo.{inside} The folder on disk stays.");
         if let Some(done) = guarded_modal(ctx, id, &title, &body, "Remove", run) {
             ctx.data_mut(|data| data.remove::<String>(id));
             if done {
@@ -175,7 +182,8 @@ impl App {
         if self.thread.as_ref().is_some_and(|selected| self.core.lock().thread(selected).is_none()) {
             self.thread = None;
         }
-        if project.is_some() && self.project.as_deref() == project {
+        let gone = self.project.as_deref().is_some_and(|open| self.core.lock().project(open).is_none());
+        if gone || project.is_some() && self.project.as_deref() == project {
             self.project = None;
         }
     }
@@ -1630,7 +1638,7 @@ mod tests {
         ];
         let threads = threads.each_ref();
         assert_eq!(matching_threads(&threads, &[], "bUiLd"), HashSet::from(["root", "worker", "nested"]));
-        let project = Project { id: "p".into(), name: "Acme".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false };
+        let project = Project { id: "p".into(), name: "Acme".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false };
         assert_eq!(matching_threads(&threads, &[project], "acm").len(), 4);
     }
 

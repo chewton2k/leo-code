@@ -209,6 +209,8 @@ impl App {
                 chart: self.side.chart,
                 load: self.side.load.take(),
                 fits: self.side.fits,
+                merge_job: self.side.merge_job.take(),
+                branches: self.side.branches.moved_on(),
                 ..Side::default()
             };
         }
@@ -420,7 +422,7 @@ impl App {
                 ui.add(egui::Label::new(RichText::new(script).font(mono(TEXT)).color(p().text)).truncate());
             });
             if run.clicked() {
-                let dir = self.side.dir.as_deref().unwrap_or(".").replace('\'', "'\\''");
+                let dir = self.work_dir().unwrap_or_else(|| ".".into()).replace('\'', "'\\''");
                 self.terminal_cmd = Some(format!("cd '{dir}' && {script}"));
                 self.open_terminal_drawer();
             }
@@ -459,7 +461,6 @@ impl App {
     }
 
     pub(super) fn git_rows(&mut self, ui: &mut Ui) {
-        self.poll_switch();
         if self.picks_repo() {
             if self.shows(Part::Changes) || self.shows(Part::Branch) {
                 self.repo_rows(ui);

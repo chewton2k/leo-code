@@ -245,7 +245,7 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
             }
             let captain_api = t.and_then(|t| if is_chief(t) { Some(CHIEF_API) } else { is_home(t).then_some(HOME_API) });
             let journal_api = t.filter(|t| State::is_captain_lead(t)).map(|_| JOURNAL_API);
-            let project_api = t.filter(|t| in_group(&st, t)).map(|_| PROJECT_API);
+            let project_api = t.filter(|t| in_group(&st, t) && !crate::core::any_foreign(&crate::core::foreign_folders(&st, thread))).map(|_| PROJECT_API);
             for extra in captain_api.into_iter().chain(journal_api).chain(project_api) {
                 if let Some(api) = tool["description"].as_str() {
                     tool["description"] = format!("{api}\n\n{extra}").into();
@@ -535,7 +535,7 @@ fn project_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
             core.ensure_loaded(id);
             let st = core.lock();
             let t = st.thread(id).filter(|t| in_group(&st, t)).ok_or("that thread is gone")?;
-            let asked = t.items.iter().rev().find(|i| i.kind == Kind::User && i.detail.is_empty()).map(|i| crate::state::truncate(&i.text, 2000));
+            let asked = t.items.iter().rev().find(|i| i.kind == Kind::User && i.detail.is_empty()).map(|i| crate::state::truncate(&crate::github::shown(&i.text), 2000));
             let mut out = row(&st, t);
             out["asked"] = json!(asked);
             out["answer"] = json!(t.final_text.as_deref().map(|text| crate::state::truncate(text, 6000)));
@@ -2153,7 +2153,14 @@ fn run_with(
                 let task = v["task"].as_str().unwrap_or_default();
                 let (id, notices, start) = delegate(&c, &shared, &t, task, tier, provider, v["key"].as_str(), isolate, scout, pack, profile.as_ref(), v["repo"].as_str(), deadline)?;
                 if v["connectors"].as_bool() == Some(true) {
-                    c.edit(&id, |t| t.connectors = !t.walled && !t.fixing());
+                    let mut late = false;
+                    c.edit(&id, |t| {
+                        late = !t.connectors && t.turn > 1;
+                        t.connectors = !t.walled && !t.fixing();
+                    });
+                    if late {
+                        push_log(&l, "connectors: this worker started without them and gets them only after it has been idle a while. For tools now, delegate with a new key.");
+                    }
                 }
                 if let Some(start) = start {
                     launch(&c, &id, start);

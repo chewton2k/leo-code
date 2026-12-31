@@ -14,6 +14,6 @@ Leo keeps its data in `~/Library/Application Support/leo-code`, or in `LEO_DATA_
 
 After an update, the old version stays next to the app as `Leo Code (previous).app` until the new one has run for a few seconds. If an update will not open, open that copy.
 
-The Claude Code and Codex CLIs send task context to their providers using your accounts. Enabling task-based routing can send work to both providers. Leo checks GitHub for updates. Set `LEO_NO_UPDATE=1` to disable update checks. Treat local transcripts and logs as private project data.
+The Claude Code, Codex, Antigravity and GitHub Copilot CLIs send task context to their providers using your accounts. Enabling task-based routing can send work to any provider you have turned on. The pull request and issue lists come from GitHub through your own `gh` sign-in. Leo checks GitHub for updates. Set `LEO_NO_UPDATE=1` to disable update checks. Treat local transcripts and logs as private project data.
 
 Phone access is off unless you turn it on in Settings → Environments. A bundled helper then joins your tailnet as its own device, listens on port 47433 and passes each connection to Leo over loopback. The helper's log upload to Tailscale is turned off. If a phone turns notifications on, alerts go out through its browser's push service (Apple's on iPhone), encrypted so only that phone can read them. See [phone access](phone.md).

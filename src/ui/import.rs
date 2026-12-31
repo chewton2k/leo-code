@@ -189,7 +189,7 @@ impl Import {
     }
 
     fn show(&mut self, step: Step, query: String) {
-        (self.step, self.query, self.sel, self.error, self.cursor_to_end) = (step, query, 0, None, true);
+        (self.step, self.query, self.sel, self.error, self.cursor_to_end, self.counting) = (step, query, 0, None, true, None);
     }
 
     fn check_path(&mut self, ctx: &egui::Context, path: &Path) -> Option<bool> {
@@ -376,7 +376,7 @@ impl App {
         let main = self.core.lock().projects.iter().find(|p| p.holds_repos && p.id != id && tidy.starts_with(&p.path)).map(|p| p.id.clone());
         if let Some(main) = main {
             let core = self.core.clone();
-            std::thread::spawn(move || core.find_repos(&main, true));
+            std::thread::spawn(move || core.find_repos(&main, false));
         }
         id
     }
