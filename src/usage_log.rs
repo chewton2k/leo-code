@@ -147,6 +147,7 @@ const GEMINI_38_FLASH_2027: i64 = 1_798_761_600;
 const CODEX_ULTRAFAST_PROMO_END: i64 = 1_803_888_000;
 
 const PRICES: &[(&str, Price)] = &[
+    ("gemini-3.5-flash", Price { input: 1.5, cache_read: 0.15, cache_write_5m: 1.5, cache_write_1h: 1.5, output: 9.0 }),
     ("gemini-3.8-flash", Price { input: 1.5, cache_read: 0.15, cache_write_5m: 1.5, cache_write_1h: 1.5, output: 7.5 }),
     ("claude-fable-5-1", FABLE_51),
     ("claude-mythos-5-1", FABLE_51),
@@ -194,6 +195,7 @@ fn price_model(model: &str) -> &str {
     }
     match model {
         "gemini-3.5-flash-lite-preview" => "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-001" => "gemini-3.5-flash",
         _ => model,
     }
 }
@@ -1307,7 +1309,8 @@ mod tests {
 
         let flash_lite = cost("gemini-3.5-flash-lite-preview", &sample).unwrap();
         assert!((flash_lite.input - 0.3).abs() < 1e-9);
-        assert!(cost("gemini-3.5-flash", &sample).is_none());
+        let flash = cost("gemini-3.5-flash-001", &sample).unwrap();
+        assert!((flash.input - 1.5).abs() < 1e-9);
         let fable52 = cost("claude-fable-5-2-20260901", &sample).unwrap();
         assert!((fable52.input - 8.0).abs() < 1e-9);
         let fable5 = cost("claude-fable-5-20260101", &sample).unwrap();
