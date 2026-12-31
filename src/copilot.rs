@@ -786,7 +786,8 @@ impl Host {
             .strip_prefix("copilot:")
             .filter(|s| !s.is_empty() && !s.contains(['/', ':']))
             .ok_or("Copilot needs a model selected in the Copilot picker")?;
-        if t.session.is_some() && t.copilot_account.as_ref() != Some(&login) {
+        let unbound = t.on_borrowed_session() && t.copilot_account.is_none();
+        if t.session.is_some() && !unbound && t.copilot_account.as_ref() != Some(&login) {
             return Err("Copilot account changed. Start a new thread or sign back in to the original account.".into());
         }
         let setup = async {

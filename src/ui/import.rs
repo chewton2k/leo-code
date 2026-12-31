@@ -524,7 +524,7 @@ impl App {
             Frame::new().inner_margin(Margin::symmetric(8, 24)).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new("No terminal chats found").color(p().text));
-                    quiet(ui, "Ones you start with claude or codex show here.");
+                    quiet(ui, "Ones you start with claude, codex, agy or copilot show here.");
                 });
             });
             return None;
