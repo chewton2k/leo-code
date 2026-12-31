@@ -892,7 +892,7 @@ impl App {
                 t
             }
         };
-        self.core.send_from_composer(&id, &text, images);
+        self.core.send_with(&id, &text, images);
         self.record_rule_offer(&id, &raw_text);
         self.clear_draft();
         self.focus_composer = true;

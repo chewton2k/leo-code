@@ -15,11 +15,12 @@ pub(super) fn plan(st: &State, t: &Thread) -> Option<Checks> {
 fn reviewer(st: &State, by: ReviewBy, author: &Thread) -> Option<Provider> {
     match by {
         ReviewBy::Off => None,
-        ReviewBy::Auto => super::auto_reviewer(st, author.provider, |p| author.independent(p)),
+        ReviewBy::Auto => super::auto_reviewer(st, author.provider, |p| author.independent(p))
+            .or_else(|| (author.provider != Provider::Copilot).then(|| super::review::reviewer_for(author.provider))),
         ReviewBy::Claude => Some(Provider::Claude),
         ReviewBy::Codex => Some(Provider::Codex),
         ReviewBy::Agy => Some(Provider::Agy),
-    }.filter(|&p| st.settings.prefs(p).enabled && author.independent(p))
+    }.filter(|&p| author.independent(p))
 }
 
 pub(crate) fn fix_request(cmd: &str, output: &str) -> String {
@@ -230,6 +231,29 @@ mod tests {
         let mut i = Item::new(Kind::Tool, text);
         (i.done, i.detail) = (true, detail.into());
         i
+    }
+
+    #[test]
+    fn auto_review_runs_with_one_provider_and_stays_independent_for_copilot() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let project = core.open_project(dir.0.to_str().unwrap());
+        core.update(|st| {
+            st.settings.codex.enabled = false;
+            st.settings.agy.enabled = false;
+        });
+        let claude = core.new_thread(&project, Provider::Claude, "claude-sonnet-5-6", None);
+        let copilot = core.new_thread(&project, Provider::Copilot, "copilot:auto", None);
+        let ask = |id: &str| {
+            let st = core.lock();
+            reviewer(&st, ReviewBy::Auto, st.thread(id).unwrap())
+        };
+        assert_eq!(ask(&claude), Some(Provider::Claude));
+        assert_eq!(ask(&copilot), None);
+        core.edit(&copilot, |t| t.served_models = vec!["gpt-5".into()]);
+        assert_eq!(ask(&copilot), Some(Provider::Claude));
+        core.edit(&copilot, |t| t.served_models.push("claude-sonnet".into()));
+        assert_eq!(ask(&copilot), None);
     }
 
     #[test]

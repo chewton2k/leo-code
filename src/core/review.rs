@@ -108,7 +108,7 @@ pub(crate) fn reviewer_for(provider: Provider) -> Provider {
 
 impl Thread {
     pub(crate) fn independent(&self, reviewer: Provider) -> bool {
-        if reviewer == Provider::Copilot || reviewer == self.provider {
+        if reviewer == Provider::Copilot {
             return false;
         }
         if self.provider != Provider::Copilot {

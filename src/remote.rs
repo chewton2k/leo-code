@@ -3849,13 +3849,13 @@ fn pr_signed_in(core: &Arc<Core>, remote: &Remote) -> [bool; Provider::ALL.len()
             due
         };
         if should_check {
-            let paths = {
+            let (paths, copilot) = {
                 let st = core.lock();
-                Provider::ALL.map(|p| st.settings.prefs(p).path.clone())
+                (Provider::ALL.map(|p| st.settings.prefs(p).path.clone()), st.settings.copilot.enabled)
             };
             let core_bg = core.clone();
             std::thread::spawn(move || {
-                core_bg.set_signed_in(crate::ui::check_signed_in(paths));
+                core_bg.set_signed_in(crate::ui::check_signed_in(paths, copilot));
             });
         }
     }
@@ -7962,11 +7962,11 @@ mod tests {
             t.items = vec![Item::new(Kind::User, "Plan this change"), Item::new(Kind::Assistant, plan_reply)];
         });
         let offer = r.read()["thread"]["planOffer"].clone();
-        assert_eq!(offer, json!({"steps": ["First step", "Second step"], "by": "claude", "reviewers": ["claude"]}));
+        assert_eq!(offer, json!({"steps": ["First step", "Second step"], "by": "claude", "reviewers": ["claude", "codex"]}));
         assert_eq!(r.post("plan", json!({"action": "ask", "by": "agy"})), 409);
         r.core.update(|st| st.settings.claude.enabled = false);
         assert_eq!(r.post("plan", json!({"action": "ask", "by": "claude"})), 409);
-        assert!(r.read()["thread"]["planOffer"].is_null());
+        assert_eq!(r.read()["thread"]["planOffer"]["by"], json!("codex"));
         r.core.update(|st| st.settings.claude.enabled = true);
         r.core.edit(&r.id, |t| t.walled = true);
         assert_eq!(r.post("plan", json!({"action": "build"})), 403);

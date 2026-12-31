@@ -1441,7 +1441,7 @@ impl Default for Settings {
             copilot_overage: None,
             copilot: ProviderPrefs { enabled: false, ..ProviderPrefs::default() },
             agy: ProviderPrefs { enabled: false, ..ProviderPrefs::default() },
-            provider_order: Provider::ALL.to_vec(),
+            provider_order: Provider::ALL.into_iter().filter(|&p| p != Provider::Copilot).collect(),
             auto_switch: false,
             overload_backup: false,
             auto_skip: vec![],

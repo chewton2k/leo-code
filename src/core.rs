@@ -1401,13 +1401,6 @@ impl Core {
     pub fn send_with(self: &Arc<Self>, thread: &str, text: &str, images: Vec<std::path::PathBuf>) {
         let images = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         if let Some(start) = self.prepare_send(thread, text, images) {
-            self.launch_turn(thread, start);
-        }
-    }
-
-    pub(crate) fn send_from_composer(self: &Arc<Self>, thread: &str, text: &str, images: Vec<std::path::PathBuf>) {
-        let images = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        if let Some(start) = self.prepare_send(thread, text, images) {
             if start.0 == Provider::Copilot {
                 self.edit_turn(thread, start.1, |t| t.interactive_turn = Some(start.1));
             }
@@ -3445,7 +3438,10 @@ impl Core {
         });
     }
 
-    pub fn save_settings(&self, settings: Settings) {
+    pub fn save_settings(&self, mut settings: Settings) {
+        if !settings.copilot.enabled {
+            settings.provider_order.retain(|&p| p != Provider::Copilot);
+        }
         self.update(|st| {
             st.settings = settings;
             self.store.save_meta(st);
@@ -3669,7 +3665,7 @@ pub(crate) fn auto_order(st: &State, wanted: [Provider; 2], allows: impl Fn(Prov
 }
 
 pub(crate) fn auto_reviewer(st: &State, own: Provider, allows: impl Fn(Provider) -> bool) -> Option<Provider> {
-    auto_order(st, [reviewer_for(own), own], |p| p != Provider::Copilot && p != own && st.settings.prefs(p).enabled && allows(p)).first().copied()
+    auto_order(st, [reviewer_for(own), own], |p| p != Provider::Copilot && st.settings.prefs(p).enabled && allows(p)).first().copied()
 }
 
 /// The first provider Auto may use that has room, else the first it may use at all.

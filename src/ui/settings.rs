@@ -497,31 +497,31 @@ fn override_binary(path: &str) -> Option<PathBuf> {
 }
 
 #[cfg(not(test))]
-pub(crate) fn check_signed_in([claude, codex, agy, copilot]: [String; Provider::ALL.len()]) -> [bool; Provider::ALL.len()] {
+pub(crate) fn check_signed_in([claude, codex, agy, copilot]: [String; Provider::ALL.len()], copilot_on: bool) -> [bool; Provider::ALL.len()] {
     [
-        provider_info(Provider::Claude, claude).signed_in,
-        provider_info(Provider::Codex, codex).signed_in,
-        provider_info(Provider::Agy, agy).signed_in,
-        provider_info(Provider::Copilot, copilot).signed_in,
+        provider_info(Provider::Claude, claude, true).signed_in,
+        provider_info(Provider::Codex, codex, true).signed_in,
+        provider_info(Provider::Agy, agy, true).signed_in,
+        provider_info(Provider::Copilot, copilot, copilot_on).signed_in,
     ]
 }
 
-fn check_provider_paths(slot: &ProviderChecks, ctx: &egui::Context, [claude, codex, agy, copilot]: [String; Provider::ALL.len()]) {
+fn check_provider_paths(slot: &ProviderChecks, ctx: &egui::Context, [claude, codex, agy, copilot]: [String; Provider::ALL.len()], copilot_on: bool) {
     let slot = slot.clone();
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         let info = [
-            provider_info(Provider::Claude, claude),
-            provider_info(Provider::Codex, codex),
-            provider_info(Provider::Agy, agy),
-            provider_info(Provider::Copilot, copilot),
+            provider_info(Provider::Claude, claude, true),
+            provider_info(Provider::Codex, codex, true),
+            provider_info(Provider::Agy, agy, true),
+            provider_info(Provider::Copilot, copilot, copilot_on),
         ];
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
         ctx.request_repaint();
     });
 }
 
-fn provider_info(provider: Provider, path: String) -> ProviderInfo {
+fn provider_info(provider: Provider, path: String, check_sign_in: bool) -> ProviderInfo {
     if cfg!(test) && provider == Provider::Copilot && path.is_empty() { return ProviderInfo::default(); }
     let found = crate::env::resolve(provider.name(), "");
     let path_hint = found.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Use PATH".into());
@@ -551,6 +551,10 @@ fn provider_info(provider: Provider, path: String) -> ProviderInfo {
                     info.how = if status.contains("ChatGPT") { "with ChatGPT" } else { "with an API key" }.into();
                 }
             }
+        }
+        Provider::Copilot if !check_sign_in => {
+            info.version = version;
+            info.how = "Turn on Copilot to check sign-in".into();
         }
         Provider::Copilot => {
             info.version = version;
@@ -703,12 +707,12 @@ impl App {
 
     pub(super) fn recheck_providers(&mut self, ctx: &egui::Context) {
         let providers = self.provider_checks(ctx);
-        let paths = {
+        let (paths, copilot) = {
             let st = self.core.lock();
-            Provider::ALL.map(|p| st.settings.prefs(p).path.clone())
+            (Provider::ALL.map(|p| st.settings.prefs(p).path.clone()), st.settings.copilot.enabled)
         };
         *providers.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        check_provider_paths(&providers, ctx, paths);
+        check_provider_paths(&providers, ctx, paths, copilot);
         if self.core.lock().settings.copilot.enabled { self.core.load_usage(Provider::ALL.map(|p| p == Provider::Copilot)); }
     }
 
@@ -743,11 +747,11 @@ impl App {
     fn provider_checks(&mut self, ctx: &egui::Context) -> ProviderChecks {
         self.providers.get_or_insert_with(|| {
             let slot = Arc::default();
-            let paths = {
+            let (paths, copilot) = {
                 let st = self.core.lock();
-                Provider::ALL.map(|p| st.settings.prefs(p).path.clone())
+                (Provider::ALL.map(|p| st.settings.prefs(p).path.clone()), st.settings.copilot.enabled)
             };
-            check_provider_paths(&slot, ctx, paths);
+            check_provider_paths(&slot, ctx, paths, copilot);
             slot
         }).clone()
     }
@@ -928,7 +932,7 @@ impl App {
         if next != saved {
             let enabled = next.copilot.enabled && !saved.copilot.enabled;
             self.core.save_settings(next);
-            if enabled { self.core.load_usage(Provider::ALL.map(|p| p == Provider::Copilot)); }
+            if enabled { self.recheck_providers(&ui.ctx().clone()); }
         }
         if let Some(command) = sign {
             self.recheck_on_terminal_exit = true;
@@ -977,6 +981,7 @@ impl App {
             None => (None, "Checking…".to_string()),
             Some(x) if !x.installed && !x.path.is_empty() => (Some(p().bad), "CLI path invalid".into()),
             Some(x) if !x.installed => (Some(p().faint), "Not installed".into()),
+            Some(x) if provider == Provider::Copilot && !enabled => (Some(p().faint), format!("Off · {}", x.version)),
             Some(x) if x.signed_in => (Some(p().good), format!("Signed in · {}", x.version)),
             Some(x) => (Some(p().warn), format!("Signed out · {}", x.version)),
         };
@@ -2969,7 +2974,7 @@ mod tests {
 
         let target = handle(Codex) + egui::vec2(0.0, 20.0);
         frame(&mut app, vec![egui::Event::PointerMoved(target)], 0.02);
-        assert_eq!(app.core.lock().settings.provider_order, [Claude, Codex, Agy, Provider::Copilot]);
+        assert_eq!(app.core.lock().settings.provider_order, [Claude, Codex, Agy]);
         frame(&mut app, vec![], 0.02);
         assert!((handle(Agy).y - target.y).abs() < 1.0);
         frame(&mut app, vec![], 0.06);
@@ -2978,12 +2983,12 @@ mod tests {
         assert!((handle(Agy).y - target.y).abs() < 1.0);
         frame(&mut app, vec![], 0.3);
         assert!((handle(Agy).y - (origin.y + 2.0 * PROVIDER_ROW_HEIGHT)).abs() < 1.0);
-        assert_eq!(crate::store::Store::open(dir.0.clone()).load().settings.provider_order, [Claude, Codex, Agy, Provider::Copilot]);
+        assert_eq!(crate::store::Store::open(dir.0.clone()).load().settings.provider_order, [Claude, Codex, Agy]);
 
         ctx.memory_mut(|memory| memory.request_focus(provider_handle(Agy)));
         let up = egui::Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
         frame(&mut app, vec![up], 0.02);
-        assert_eq!(app.core.lock().settings.provider_order, [Claude, Agy, Codex, Provider::Copilot]);
+        assert_eq!(app.core.lock().settings.provider_order, [Claude, Agy, Codex]);
     }
 
     #[test]
