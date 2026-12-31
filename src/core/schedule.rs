@@ -137,7 +137,7 @@ impl Core {
             return None;
         }
         if let Some(command) = &s.only_if
-            && !self.check_passes(&s, command, &folder)
+            && !(self.check_passes(&s, command, &folder) && self.plan_left(&s))
         {
             return None;
         }
@@ -175,9 +175,10 @@ impl Core {
                 .map(|t| {
                     let running = |id: &String| st.thread(id).is_some_and(|c| c.status == Status::Running);
                     let going = t.status == Status::Running || st.descendants(&t.id).iter().any(running);
+                    let helping = st.descendants(&t.id).iter().any(|id| st.thread(id).is_some_and(Thread::busy));
                     let h = &t.harness;
                     let owed = st.settings.auto_continue && h.pokes < MAX_POKES && !t.archived && !(h.awaiting.is_empty() && h.jobs.is_empty());
-                    let settled = !t.busy() && !going && !owed && t.resume_at.is_none() && !h.measuring && !checking.contains(&t.id);
+                    let settled = !t.busy() && !helping && !owed && t.resume_at.is_none() && !h.measuring && !checking.contains(&t.id);
                     (t.id.clone(), going, settled)
                 })
                 .collect();
@@ -208,8 +209,9 @@ impl Core {
             }
         }
         for (thread, turn, schedule, most) in over {
-            if self.lock().thread(&thread).is_some_and(|t| t.turn == turn) {
-                self.end_measuring(&thread);
+            if let Some(t) = self.lock().thread_mut_if(&thread, |t| t.turn == turn && t.harness.measuring) {
+                self.cancel_measure(t);
+                self.save_thread(t);
             }
             if !self.stop_threads(&thread, true, false, &|t| t.turn == turn && t.status != Status::WaitingApproval) {
                 continue;
@@ -858,6 +860,22 @@ mod tests {
         let id = get(&core).last_thread_id.unwrap();
         core.edit(&id, |t| (t.harness.pokes, t.harness.awaiting) = (MAX_POKES, vec!["gone".into()]));
         settle(&core, &id, Status::Failed);
+        assert_eq!(get(&core).failures, 1);
+    }
+
+    #[test]
+    fn a_worker_waiting_for_approval_keeps_the_run_open() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        let slot = create(&core, schedule(&project, Cadence::Hours(1), None), 1_800_000_000);
+        assert_eq!(core.fire_due(slot).len(), 1);
+        let id = get(&core).last_thread_id.unwrap();
+        let worker = core.new_thread(&project, Provider::Claude, "claude-sonnet-5-6", Some(&id));
+        core.edit(&worker, |t| t.status = Status::WaitingApproval);
+        settle(&core, &id, Status::Failed);
+        assert_eq!(get(&core).failures, 0);
+        core.edit(&worker, |t| t.status = Status::Idle);
+        core.tend_runs(0);
         assert_eq!(get(&core).failures, 1);
     }
 
