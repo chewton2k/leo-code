@@ -695,7 +695,7 @@ impl App {
             let width = (ui.available_width() - 40.0).clamp(240.0, 430.0);
             ui.add_space((ui.available_height() * 0.14).max(24.0));
             ui.vertical_centered(|ui| {
-                sprites::sprite(ui, "leo", 48.0, sprites::Pose::Still);
+                app_mark(ui, 48.0);
                 ui.add_space(10.0);
                 ui.label(RichText::new("Welcome to Leo").font(medium(18.0)).color(p().text));
                 ui.add_space(8.0);
@@ -845,7 +845,7 @@ impl App {
                     sprites::sprite(ui, &c.sprite, 64.0, sprites::Pose::Still);
                 }
                 None => {
-                    sprites::sprite(ui, "leo", 48.0, sprites::Pose::Still);
+                    app_mark(ui, 48.0);
                 }
             }
             ui.add_space(12.0);

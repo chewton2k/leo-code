@@ -148,8 +148,8 @@ impl App {
             self.draft = starter(picked.from.pull.is_some()).into();
         }
         self.copy_picks.remove(&project);
+        (self.worktree, self.second, self.focus_composer) = (!picked.here, None, true);
         self.picked.insert(project, picked);
-        (self.worktree, self.second, self.focus_composer) = (true, None, true);
     }
 
     pub(super) fn issues_ui(&mut self, ctx: &egui::Context) {
@@ -431,5 +431,19 @@ mod tests {
         let glance = Glance { body: String::new(), created: Some(1_000), comments: 3 };
         assert_eq!(glance_meta(42, &glance, 1_000 + 2 * 86_400), "#42 · opened 2 days ago · 3 comments");
         assert_eq!(glance_meta(7, &Glance::default(), 5_000), "#7");
+    }
+
+    #[test]
+    fn a_branch_already_open_in_the_folder_is_worked_on_there() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let project = core.open_project(dir.0.to_str().unwrap());
+        let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
+        let from = crate::state::BranchFrom { name: "topic".into(), pull: Some(42), fork: false, url: "https://github.com/team/repo/pull/42".into() };
+        for here in [true, false] {
+            app.draft = "Resolve the conflicts".into();
+            app.take_pick(project.clone(), Picked { title: "Retry".into(), block: String::new(), from: from.clone(), here });
+            assert_eq!((app.worktree, app.draft.as_str()), (!here, "Resolve the conflicts"));
+        }
     }
 }

@@ -1070,12 +1070,15 @@ pub struct Picked {
     pub title: String,
     pub block: String,
     pub from: crate::state::BranchFrom,
+    pub here: bool,
 }
 
 pub fn pick(cwd: &str, entry: &Entry) -> Result<Picked, String> {
     let (kind, fields) = if entry.pull { ("pr", "number,title,body,comments,state,headRefName,isCrossRepository") } else { ("issue", "number,title,body,comments,state") };
     let json = read(cwd, &[kind, "view", &entry.url, "--json", fields]).map_err(plainly)?;
-    picked(&json, entry)
+    let mut found = picked(&json, entry)?;
+    found.here = entry.pull && crate::git::current_branch(cwd).as_ref() == Some(&found.from.name);
+    Ok(found)
 }
 
 fn picked(json: &str, entry: &Entry) -> Result<Picked, String> {
@@ -1095,7 +1098,7 @@ fn picked(json: &str, entry: &Entry) -> Result<Picked, String> {
     } else {
         crate::state::BranchFrom { name: slug(entry.number, &title), pull: None, fork: false, url: entry.url.clone() }
     };
-    Ok(Picked { title, block: block(if entry.pull { "pull" } else { "issue" }, &label, &body, BODY_CAP), from })
+    Ok(Picked { title, block: block(if entry.pull { "pull" } else { "issue" }, &label, &body, BODY_CAP), from, here: false })
 }
 
 /// `57-login-loops`: the number and the title's first two words.

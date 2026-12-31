@@ -2408,7 +2408,7 @@ impl App {
         let version = format!("Version {} · {result}", env!("CARGO_PKG_VERSION"));
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
-            ui.add(egui::Image::new(egui::include_image!("../../assets/icon-mark.svg")).fit_to_exact_size(egui::Vec2::splat(64.0)));
+            app_mark(ui, 64.0);
             ui.label(RichText::new("Leo Code").font(medium(16.0)).color(p().text));
             ui.label(RichText::new(version).size(12.0).color(p().faint));
             if matches!(self.updates.as_ref().map(|w| &w.state), Some(UpdateState::Checking)) {

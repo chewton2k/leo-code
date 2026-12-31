@@ -6,7 +6,6 @@ use crate::github::{self, CheckLog, PullInfo};
 use activity::heading;
 use details::take;
 use egui::AtomExt as _;
-use sprites::{Pose, sprite};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use views::{FixLook, IssueView, Sub, check_mark, fix_button, fix_retry, matching, merge_fix_warning};
 
@@ -356,9 +355,37 @@ fn compose_frame() -> Frame {
     Frame::new().stroke(Stroke::new(1.0, p().line)).fill(p().raised).corner_radius(12).inner_margin(Margin::symmetric(10, 8))
 }
 
+const FIX_REQUEST: &str = "Fix this review finding on this branch, run the checks that cover the files you touched, then commit. Do not push: I will review it first.";
 
 fn resolve_request(base: &str) -> String {
     format!("This branch conflicts with `{base}`. Fetch `origin/{base}`, merge it into this branch and resolve the conflicts, keeping what both sides meant to do. Run the checks that cover the files you touched, then commit the merge. Do not push: I will review it first.")
+}
+
+impl App {
+    fn write_in_branch_thread(&mut self, ctx: &egui::Context, pull: &PullInfo, request: &str, quote: Option<(&str, String)>) {
+        let pr = &pull.pr;
+        let there = {
+            let st = self.core.lock();
+            let on_branch = |t: &&Thread| {
+                Some(&t.project) == self.project.as_ref() && !t.archived && t.parent.is_none() && !t.is_side_chat()
+                    && t.cwd.as_ref().is_some_and(|cwd| st.branch_of(cwd) == pr.branch)
+            };
+            st.threads.iter().rfind(on_branch).map(|t| (t.project.clone(), t.id.clone()))
+        };
+        match there {
+            Some((project, thread)) => self.open_thread(project, thread),
+            None => self.start_from(ctx, github::Entry { pull: true, number: pr.number, title: pr.title.clone(), tag: String::new(), url: pr.url.clone() }),
+        }
+        self.sync_draft();
+        if !self.draft.contains(request) {
+            let kept = self.draft.trim_end();
+            self.draft = if kept.is_empty() { request.to_owned() } else { format!("{kept}\n\n{request}") };
+        }
+        if let Some((named, full)) = quote {
+            composer::insert_chip(&mut self.draft, &mut self.pastes, named, full);
+        }
+        self.focus_composer = true;
+    }
 }
 
 fn review_word(state: &str) -> (&'static str, Color32, &'static str) {
@@ -746,7 +773,7 @@ fn pull_loading(ui: &mut Ui, asking: bool, box_height: f32) {
 fn guide(ui: &mut Ui, working: bool, text: &str) {
     ui.add_space(10.0);
     ui.horizontal(|ui| {
-        sprite(ui, "leo", 36.0, if working { Pose::Working } else { Pose::Still });
+        blot(ui, 24.0, if working { p().agent } else { p().muted });
         ui.add(egui::Label::new(RichText::new(text).color(if working { p().agent } else { p().muted })).wrap());
     });
 }
@@ -754,8 +781,15 @@ fn guide(ui: &mut Ui, working: bool, text: &str) {
 impl Browser {
     pub(super) fn showing(&self, project: &str, url: &str) -> bool {
         let owned = self.owner.as_ref().is_some_and(|(id, thread)| id == project && thread.is_none());
-        let open = self.issue.as_ref().map(IssueView::url).or(self.detail.as_ref().and_then(|d| d.url.as_deref()));
-        owned && open.is_some_and(|open| open.eq_ignore_ascii_case(url))
+        owned && self.open_url().is_some_and(|open| open.eq_ignore_ascii_case(url))
+    }
+
+    pub(super) fn open_url(&self) -> Option<String> {
+        self.issue.as_ref().map(IssueView::url).or(self.detail.as_ref().and_then(|d| d.url.as_deref())).map(str::to_owned)
+    }
+
+    pub(super) fn close_open(&mut self) {
+        (self.detail, self.issue) = (None, None);
     }
 
     fn sync(&mut self, project: String, thread: Option<String>) {
@@ -1224,8 +1258,6 @@ impl Detail {
             let plain = !base.is_empty() && !base.starts_with('-') && base.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c));
             let why = if pull.pr.fork {
                 Some("This pull request comes from a fork, so resolve the conflicts yourself.")
-            } else if thread.is_none() {
-                Some("Open this pull request's branch thread to resolve the conflicts.")
             } else if busy {
                 Some("Waiting for the agent to finish")
             } else if !plain {
@@ -1234,16 +1266,22 @@ impl Detail {
                 None
             };
             let response = ui.add_enabled(why.is_none(), outline(icon::WARNING, "Resolve conflicts", p().warn));
-            let response = response.on_hover_text("This branch's agent merges the base branch and fixes the conflicts. You review before pushing.");
+            let response = response.on_hover_text(match &thread {
+                Some(_) => "This branch's agent merges the base branch and fixes the conflicts. You review before pushing.",
+                None => "Opens a thread on this branch with the request written for you. You review before pushing.",
+            });
             let response = match why {
                 Some(why) => response.on_disabled_hover_text(why),
                 None => response,
             };
-            if response.clicked()
-                && let Some(t) = thread
-            {
-                app.core.send(&t.id, &resolve_request(base));
-                app.toast_as(Tone::Good, "Sent to this branch's thread");
+            if response.clicked() {
+                match thread {
+                    Some(t) => {
+                        app.core.send(&t.id, &resolve_request(base));
+                        app.toast_as(Tone::Good, "Sent to this branch's thread");
+                    }
+                    None => app.write_in_branch_thread(ui.ctx(), pull, &resolve_request(base), None),
+                }
             }
         }
     }
@@ -2159,8 +2197,9 @@ impl Detail {
             .and_then(|t| helper::active_fix_turn(&call.app.core.lock(), t, call.pull.pr.number));
         let active_ref = active_fix.as_ref().map(|(id, turn)| (id.as_str(), *turn));
         let (fix_enabled, fix_tip) = match &fix_target {
-            None => (false, "Open this pull request's branch thread to fix it."),
             _ if call.pull.pr.state != "OPEN" => (false, "This pull request is no longer open."),
+            None if call.pull.pr.fork => (false, "This pull request comes from a fork. Start a thread from it to fix this."),
+            None => (true, "Opens a thread on this branch with this finding quoted, ready to send."),
             Some(t) if !crate::core::pulls::may_watch(t) => (false, "leo does not run fixes in this kind of thread."),
             Some(t) if !call.app.core.lock().settings.prefs(t.provider).enabled => (false, "This provider is turned off in Settings."),
             Some(t) if !t.queue.is_empty() || t.resume_at.is_some() || call.app.core.lock().working(&t.id) => (false, "Waiting for the agent to finish"),
@@ -2257,11 +2296,9 @@ impl Detail {
         for action in actions {
             match action {
                 review::CardAction::Fix(idx) => {
-                    if fix_enabled
-                        && let Some(t) = &fix_target
-                        && let Some(issue) = answer.issues.get(idx)
-                    {
-                        let extra_issue = extra.and_then(|e| e.issues.get(idx));
+                    let Some(issue) = answer.issues.get(idx).filter(|_| fix_enabled) else { continue };
+                    let extra_issue = extra.and_then(|e| e.issues.get(idx));
+                    if let Some(t) = &fix_target {
                         let (session, core, thread_id, ctx) = (call.session.clone(), call.app.core.clone(), t.id.clone(), ui.ctx().clone());
                         call.app.core.fix_pull_finding(&t.id, &call.target.cwd, &call.pull.pr, &helper::pr_fix_text(issue, extra_issue), move || {
                             let turn = core.lock().thread(&thread_id).and_then(|t| t.harness.pull.fixing.as_ref().map(|f| f.turn));
@@ -2270,6 +2307,10 @@ impl Detail {
                             }
                             ctx.request_repaint();
                         });
+                    } else {
+                        let block = github::block("finding", &format!("Review finding on #{}", call.pull.pr.number), &helper::pr_fix_text(issue, extra_issue), 4000);
+                        let named = extra_issue.map(|e| e.title.as_str()).filter(|t| !t.is_empty()).unwrap_or(&issue.comment);
+                        call.app.write_in_branch_thread(ui.ctx(), call.pull, FIX_REQUEST, Some((named, block)));
                     }
                 }
                 review::CardAction::Ask(idx) => {
@@ -3027,6 +3068,35 @@ mod tests {
         info.reviewers = vec![verdict("noor", "CHANGES_REQUESTED", 20), verdict("lee", "APPROVED", 40), verdict("kai", "REQUESTED", 50), verdict("ash", "COMMENTED", 60)];
         info.reviewers.push(github::Reviewer { body: "Looks close".into(), ..verdict("bo", "COMMENTED", 70) });
         assert_eq!(conversation(&info), [Said::Review(0), Said::Review(1), Said::Note(0), Said::Verdict(1), Said::Verdict(4)]);
+    }
+
+    #[test]
+    fn a_request_waits_in_the_branchs_thread_for_the_person_to_send() {
+        let dir = crate::core::tests::TestDir::new();
+        let mut info = pull();
+        (info.pr.branch, info.pr.base) = ("topic".into(), "main".into());
+        let (mut app, _, ctx) = opened(&dir, info.clone(), DetailTab::Summary, Default::default());
+        let project = app.project.clone().unwrap();
+        let there = app.core.new_thread(&project, Provider::Codex, "default", None);
+        app.core.edit(&there, |t| t.cwd = Some("/r/.leo/worktrees/fox".into()));
+        app.core.update(|st| { st.worktree_branches.insert("/r/.leo/worktrees/fox".into(), "topic".into()); });
+        app.sync_draft();
+        app.draft = "for the project page".into();
+
+        let request = resolve_request("main");
+        app.write_in_branch_thread(&ctx, &info, &request, None);
+        app.write_in_branch_thread(&ctx, &info, &request, None);
+        assert_eq!((app.thread.as_ref(), app.draft.as_str()), (Some(&there), request.as_str()));
+        assert!(app.issues.is_none() && app.core.lock().thread(&there).unwrap().items.is_empty());
+
+        app.draft = "my note".into();
+        let block = github::block("finding", "Review finding on #42", "upload.rs:3\nCheck the size", 4000);
+        app.write_in_branch_thread(&ctx, &info, FIX_REQUEST, Some(("Check the size", block.clone())));
+        assert!(app.draft.starts_with(&format!("my note\n\n{FIX_REQUEST}\n\n")) && !app.draft.contains(&block));
+        assert!(composer::expand_pastes(&app.draft, &app.pastes).contains(&block));
+        app.thread = None;
+        app.sync_draft();
+        assert_eq!(app.draft, "for the project page");
     }
 
     #[test]

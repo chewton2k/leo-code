@@ -1263,6 +1263,10 @@ pub(crate) fn plan_label(window: &str) -> &str {
     match window { "5h" => "Session", "7d" => "Weekly", other => other }
 }
 
+pub(super) fn app_mark(ui: &mut Ui, size: f32) {
+    ui.add(egui::Image::new(egui::include_image!("../../assets/icon-mark.svg")).fit_to_exact_size(egui::Vec2::splat(size)));
+}
+
 pub(crate) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, Option<f64>, Option<i64>)> {
     let now = crate::core::unix_now();
     reported_plan_limits(st, provider).into_iter().map(|(window, left, reset)| {

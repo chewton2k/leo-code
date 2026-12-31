@@ -19,6 +19,8 @@ pub(super) struct Place {
     settings: Option<usize>,
     review: Option<(String, String)>,
     remote: Option<(String, String)>,
+    panel: Option<changes::RightTab>,
+    reading: Option<String>,
 }
 
 #[derive(Default)]
@@ -84,6 +86,7 @@ impl Nav {
 
 impl App {
     fn place(&self) -> Place {
+        let panel = Some(self.editor.tab).filter(|_| self.show_changes && self.editor.expanded);
         let review = self.review_page.as_ref().map(|r| (r.thread.clone(), r.item.clone()));
         Place {
             project: self.project.clone(),
@@ -95,6 +98,8 @@ impl App {
             settings: self.show_settings.then_some(self.settings_tab),
             review,
             remote: self.remote_ui.selected_thread().map(|(mac, thread)| (mac.to_string(), thread.to_string())),
+            panel,
+            reading: self.pull_browser.open_url().filter(|_| panel == Some(changes::RightTab::Pulls)),
         }
     }
 
@@ -127,6 +132,17 @@ impl App {
             (None, Some(project), None) => self.select_project(project),
             (None, None, _) => (self.project, self.thread) = (None, None),
         }
+        self.editor.expanded = place.panel.is_some();
+        if let Some(tab) = place.panel {
+            if tab == changes::RightTab::Pulls && place.reading != self.pull_browser.open_url() {
+                match place.reading {
+                    Some(url) => self.open_issue(url),
+                    None => self.pull_browser.close_open(),
+                }
+            }
+            self.editor.tab = tab;
+            self.set_panel(true);
+        }
         self.composing = place.composing;
         if let Some((thread, item)) = place.review {
             self.open_review(thread, item);
@@ -143,7 +159,9 @@ impl App {
     pub(super) fn navigate(&mut self, ctx: &egui::Context, stage: egui::Rect) {
         if self.opening.is_none() {
             let place = self.place();
-            self.nav.record(place);
+            if place.panel != Some(changes::RightTab::Launcher) {
+                self.nav.record(place);
+            }
         }
         let covered = self.palette.is_some() || self.usage_window.is_some() || self.import.is_some() || self.issues.is_some() || self.media_viewer.is_some() || self.show_shortcuts;
         if covered {
@@ -233,6 +251,51 @@ mod tests {
         app.navigate(&ctx, egui::Rect::ZERO);
         app.go_back(true);
         assert_eq!(app.thread.as_ref(), Some(&global));
+    }
+
+    #[test]
+    fn back_walks_the_full_screen_panel_before_leaving_it() {
+        use changes::RightTab::{GitHistory, Launcher, Pulls};
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let old = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let ctx = egui::Context::default();
+        let see = |app: &mut App| app.navigate(&ctx, egui::Rect::ZERO);
+        let url = "https://github.com/team/repo/pull/42".to_string();
+        app.open_thread(project.clone(), old.clone());
+        see(&mut app);
+        app.select_project(project.clone());
+        see(&mut app);
+        (app.show_changes, app.editor.expanded, app.editor.tab) = (true, true, Pulls);
+        see(&mut app);
+        app.open_pull(url.clone());
+        see(&mut app);
+        app.editor.tab = Launcher;
+        see(&mut app);
+        app.editor.tab = GitHistory;
+        see(&mut app);
+        let mut step = |back: bool| {
+            app.go_back(back);
+            see(&mut app);
+            (app.thread.clone(), app.editor.expanded.then_some(app.editor.tab), app.pull_browser.open_url())
+        };
+        assert_eq!(step(true), (None, Some(Pulls), Some(url.clone())));
+        assert_eq!(step(true), (None, Some(Pulls), None));
+        assert_eq!(step(true), (None, None, None));
+        assert_eq!(step(true), (Some(old), None, None));
+        step(false);
+        step(false);
+        assert_eq!(step(false), (None, Some(Pulls), Some(url)));
+        assert_eq!(step(false).1, Some(GitHistory));
+        app.show_settings = true;
+        see(&mut app);
+        app.show_settings = false;
+        see(&mut app);
+        app.go_back(true);
+        assert!(app.show_settings && app.editor.expanded);
     }
 
     #[test]
