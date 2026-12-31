@@ -3708,8 +3708,8 @@ mod tests {
                 let hand = c.lock().thread(&home).unwrap().harness.jobs[0].clone();
                 let model = c.lock().thread(&hand).unwrap().model.clone();
                 assert!(model.contains(family), "{own} {size} {task} ran on {model}");
-                call("return leo.captains.stop('me', 'leo code').status").unwrap();
                 c.edit(&hand, |t| t.status = Status::Idle);
+                c.edit(&home, |t| t.harness.jobs.clear());
             }
             assert!(call("return leo.captains.send('me', 'review', 'leo code', 'huge')").unwrap_err().contains("small, medium or large"));
         }

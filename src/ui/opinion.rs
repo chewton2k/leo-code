@@ -115,7 +115,7 @@ pub(super) fn show(ui: &mut Ui, id: egui::Id, check: PlanCheck) -> Option<Choice
                         for provider in Provider::ALL {
                             let usable = reviewers.contains(&provider);
                             let note = if usable { "" } else { "unavailable" };
-                            let row = |ui: &mut Ui| menu_choice(ui, Some(provider_logo(provider, 14.0).into()), provider.short_label(), note, provider == picked);
+                            let row = |ui: &mut Ui| menu_choice(ui, Some(provider_logo(provider, 14.0).into()), super::limits::plan_name(provider), note, provider == picked);
                             if ui.add_enabled_ui(usable, row).inner.clicked() {
                                 ui.data_mut(|d| d.insert_temp(id, provider));
                                 ui.close();

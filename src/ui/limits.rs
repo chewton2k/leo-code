@@ -259,7 +259,9 @@ impl App {
                         menu_list(ui);
                         menu_pick(ui, &mut self.spend.only, None, "All providers");
                         for provider in Provider::ALL {
-                            menu_pick(ui, &mut self.spend.only, Some(provider), plan_name(provider));
+                            if menu_choice(ui, Some(provider_logo(provider, 14.0).into()), plan_name(provider), "", self.spend.only == Some(provider)).clicked() {
+                                self.spend.only = Some(provider);
+                            }
                         }
                     });
                 });

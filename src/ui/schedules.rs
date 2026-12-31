@@ -989,11 +989,11 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 match form.when {
                     When::Time => {
-                        line(ui, &mut form.time, "9:00", 56.0);
+                        line(ui, &mut form.time, "9:00", 72.0);
                     }
                     When::Once => {
-                        line(ui, &mut form.time, "9:00", 56.0);
-                        line(ui, &mut form.date, "2027-01-31", 92.0);
+                        line(ui, &mut form.time, "9:00", 72.0);
+                        line(ui, &mut form.date, "2027-01-31", 112.0);
                     }
                     When::Interval => {
                         ui.label(RichText::new("hours").color(p().muted));

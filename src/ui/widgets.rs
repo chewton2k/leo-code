@@ -346,6 +346,7 @@ pub(super) fn menu_list(ui: &mut Ui) {
     menu_rows(ui);
     ui.set_width(204.0);
     ui.spacing_mut().item_spacing.y = 1.0;
+    ui.spacing_mut().icon_spacing = 8.0;
 }
 
 pub(super) fn menu_switch(ui: &mut Ui, label: &str, on: &mut bool) -> egui::InnerResponse<(bool, egui::Rect)> {
