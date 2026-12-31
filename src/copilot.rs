@@ -28,6 +28,7 @@ pub struct Account {
     pub left: f64,
     observed: i64,
     paid: bool,
+    unverified: Option<String>,
     windows: HashMap<String, u64>,
     vision: Vec<String>,
     tiers: Vec<String>,
@@ -36,10 +37,10 @@ pub struct Account {
 
 pub type Reasoning = (Vec<String>, Option<String>);
 
-fn listed_reasoning(model: &Value) -> Option<Reasoning> {
-    let efforts: Vec<String> = model["supportedReasoningEfforts"].as_array()?.iter().filter_map(|e| e.as_str().map(String::from)).collect();
-    let default = model["defaultReasoningEffort"].as_str().filter(|d| efforts.iter().any(|e| e == d)).map(String::from);
-    (!efforts.is_empty()).then_some((efforts, default))
+fn listed_reasoning(efforts: Option<Vec<String>>, default: Option<String>) -> Option<Reasoning> {
+    let efforts = efforts.filter(|e| !e.is_empty())?;
+    let default = default.filter(|d| efforts.contains(d));
+    Some((efforts, default))
 }
 
 pub fn reasoning<'a>(st: &'a State, model: &str) -> Option<&'a Reasoning> {
@@ -57,7 +58,7 @@ impl Account {
     }
 
     fn admit(&self, interactive: bool, consent: Option<&str>) -> Result<(), String> {
-        if !self.fresh(unix_now()) {
+        if self.unverified.is_none() && !self.fresh(unix_now()) {
             return Err("Monthly quota is stale. Refresh Copilot in Usage.".into());
         }
         if self.paid && (!interactive || consent != Some(&self.login)) {
@@ -65,6 +66,9 @@ impl Account {
                 "GitHub allows additional usage for {}. Disable overage at GitHub for unattended work or consent in Settings for interactive turns.",
                 self.login
             ));
+        }
+        if let Some(why) = &self.unverified {
+            return if interactive { Ok(()) } else { Err(why.clone()) };
         }
         if self.left <= 0.0 && !self.paid {
             return Err(EXHAUSTED.into());
@@ -167,110 +171,105 @@ fn binary(core: &Core) -> Result<std::path::PathBuf, String> {
 }
 
 async fn account(client: &Client, session: &Session, login: String) -> Result<Account, String> {
-    use sdk::rpc::SessionQuotaPlanTier as Plan;
+    use sdk::rpc::ModelPolicyState as Policy;
     use sdk::session_events::{
         ProviderQuotaAccessState as Access, ProviderQuotaAcquisitionStatus as Acquisition, ProviderQuotaCapacityState as Capacity,
         ProviderQuotaQuantityKind as Quantity,
     };
-    let current = client.rpc().account().get_quota().await.map_err(rpc("account.getQuota"))?;
-    let q = session.rpc().quota().refresh().await.map_err(rpc("session.quota.refresh"))?;
+    let current = client.rpc().account().get_quota().await.map_err(rpc("account.getQuota"));
+    let q = session.rpc().quota().refresh().await.map_err(rpc("session.quota.refresh"));
     let key = "premium_interactions";
-    let a = current
-        .quota_snapshots
-        .get(key)
-        .ok_or_else(|| format!("Copilot account.getQuota missing {key}, received keys {:?}", current.quota_snapshots.keys()))?;
-    let s = q
-        .snapshots
-        .get(key)
-        .ok_or_else(|| format!("Copilot session.quota.refresh missing {key}, received keys {:?}", q.snapshots.keys()))?;
-    let reset = s.reset_date_epoch_ms.ok_or("Copilot quota missing resetDateEpochMs")? as i64 / 1000;
-    let mut observed = unix_now();
-    if let Some(states) = &q.provider_quotas {
-        let state = states
-            .iter()
-            .find(|v| v.compatibility_key.as_deref() == Some(key))
-            .ok_or("Copilot quota has no corresponding provider budget")?;
-        if let Some(at) = state.observed_at.as_deref() {
-            observed = crate::github::parse_iso_utc(at).ok_or("Copilot quota has an invalid observedAt")?;
+    let paid = current.as_ref().ok().and_then(|c| c.quota_snapshots.get(key)).is_some_and(|a| {
+        a.overage_allowed_with_exhausted_quota || a.usage_allowed_with_exhausted_quota
+    }) || q.as_ref().ok().and_then(|q| q.snapshots.get(key)).is_some_and(|s| {
+        s.overage_allowed_with_exhausted_quota || s.usage_allowed_with_exhausted_quota
+    });
+    let balance = (|| -> Result<(f64, i64, i64), String> {
+        let current = current.as_ref().map_err(Clone::clone)?;
+        let q = q.as_ref().map_err(Clone::clone)?;
+        let a = current
+            .quota_snapshots
+            .get(key)
+            .ok_or_else(|| format!("account.getQuota missing {key}, received keys {:?}", current.quota_snapshots.keys()))?;
+        let s = q
+            .snapshots
+            .get(key)
+            .ok_or_else(|| format!("session.quota.refresh missing {key}, received keys {:?}", q.snapshots.keys()))?;
+        let reset = s.reset_date_epoch_ms.ok_or("missing resetDateEpochMs")? as i64 / 1000;
+        let mut observed = unix_now();
+        if let Some(states) = &q.provider_quotas {
+            let state = states.iter().find(|v| v.compatibility_key.as_deref() == Some(key)).ok_or("no corresponding provider budget")?;
+            if let Some(at) = state.observed_at.as_deref() {
+                observed = crate::github::parse_iso_utc(at).ok_or("invalid observedAt")?;
+            }
+            if !(0..300).contains(&(unix_now() - observed)) {
+                return Err("stale quota observation".into());
+            }
+            if state.quantity_kind != Some(Quantity::AuthoritativeBudget)
+                || state.access_state != Access::Allowed
+                || !matches!(state.capacity_state, Capacity::Available | Capacity::Exhausted)
+                || (s.remaining_percentage > 0.0 && (state.capacity_state == Capacity::Exhausted || state.has_quota == Some(false)))
+                || state.acquisition_status.as_ref().is_some_and(|a| *a != Acquisition::Succeeded)
+                || state.acquisition_error.is_some()
+            {
+                return Err(format!(
+                    "quantity {:?}, access {:?}, capacity {:?}, acquisition {:?}",
+                    state.quantity_kind, state.access_state, state.capacity_state, state.acquisition_status
+                ));
+            }
         }
-        if !(0..300).contains(&(unix_now() - observed)) {
-            return Err("Copilot returned a stale quota observation. Refresh Usage.".into());
-        }
-        if state.quantity_kind != Some(Quantity::AuthoritativeBudget)
-            || state.access_state != Access::Allowed
-            || !matches!(state.capacity_state, Capacity::Available | Capacity::Exhausted)
-            || (s.remaining_percentage > 0.0 && (state.capacity_state == Capacity::Exhausted || state.has_quota == Some(false)))
-            || state.acquisition_status.as_ref().is_some_and(|a| *a != Acquisition::Succeeded)
-            || state.acquisition_error.is_some()
+        if s.is_unlimited_entitlement
+            || a.is_unlimited_entitlement
+            || (s.has_quota == Some(false) && s.remaining_percentage > 0.0)
+            || s.entitlement_requests <= 0.0
+            || a.entitlement_requests <= 0
+            || !(0.0..=100.0).contains(&s.remaining_percentage)
+            || !(0.0..=100.0).contains(&a.remaining_percentage)
+            || reset <= unix_now()
+            || s.reset_date_estimated == Some(true)
+            || s.token_based_billing.is_some_and(|b| b != q.is_tbb_user)
         {
-            return Err(format!(
-                "Copilot quota unavailable: quantity {:?}, access {:?}, capacity {:?}, acquisition {:?}",
-                state.quantity_kind, state.access_state, state.capacity_state, state.acquisition_status
-            ));
+            return Err(format!("no monthly balance (plan {:?}, reset {reset}, entitlement {})", q.plan_tier, s.entitlement_requests));
         }
-    }
-    if s.is_unlimited_entitlement
-        || a.is_unlimited_entitlement
-        || (s.has_quota == Some(false) && s.remaining_percentage > 0.0)
-        || s.entitlement_requests <= 0.0
-        || a.entitlement_requests <= 0
-        || !(0.0..=100.0).contains(&s.remaining_percentage)
-        || !(0.0..=100.0).contains(&a.remaining_percentage)
-        || reset <= unix_now()
-        || s.reset_date_estimated == Some(true)
-        || s.token_based_billing.is_some_and(|b| b != q.is_tbb_user)
-    {
-        return Err(format!(
-            "Copilot quota has no verified monthly balance (plan {:?}, reset {reset}, entitlement {})",
-            q.plan_tier, s.entitlement_requests
-        ));
-    }
-    let catalog = session.rpc().model().list().await.map_err(rpc("session.model.list"))?;
+        Ok((s.remaining_percentage.min(a.remaining_percentage), reset, observed))
+    })();
+    let catalog = client.rpc().models().list().await.map_err(rpc("models.list"))?;
     let mut models = auto();
     let mut windows = HashMap::new();
     let mut vision = vec![];
     let mut efforts = HashMap::new();
-    let manual = !q.is_free_user && matches!(q.plan_tier, Plan::Pro | Plan::ProPlus | Plan::Max | Plan::Enterprise | Plan::Business);
-    for m in catalog.list {
-        let Some(id) = m["id"].as_str().filter(|s| !s.is_empty() && !s.contains(['/', ':'])) else { continue };
-        if !m["customModel"].is_null() || !matches!(m["policy"]["state"].as_str(), None | Some("enabled" | "unconfigured")) {
+    for m in catalog.models {
+        let id = m.id;
+        if id.is_empty() || id.contains(['/', ':']) || m.policy.is_some_and(|p| p.state == Policy::Disabled) {
             continue;
         }
-        let limits = &m["capabilities"]["limits"];
-        if let Some(n) = limits["max_context_window_tokens"].as_u64().or_else(|| limits["maxContextWindowTokens"].as_u64()).filter(|&n| n > 0) {
-            windows.insert(id.into(), n);
+        if let Some(n) = m.capabilities.limits.and_then(|l| l.max_context_window_tokens).filter(|&n| n > 0) {
+            windows.insert(id.clone(), n as u64);
         }
-        if m["capabilities"]["supports"]["vision"] == true {
-            vision.push(id.into());
+        if m.capabilities.supports.and_then(|s| s.vision) == Some(true) {
+            vision.push(id.clone());
         }
-        if manual && id != "auto" {
-            if let Some(listed) = listed_reasoning(&m) {
-                efforts.insert(id.into(), listed);
+        if id != "auto" {
+            if let Some(listed) = listed_reasoning(m.supported_reasoning_efforts, m.default_reasoning_effort) {
+                efforts.insert(id.clone(), listed);
             }
-            models.push((format!("copilot:{id}"), m["name"].as_str().unwrap_or(id).into()));
+            let name = if m.name.is_empty() { id.clone() } else { m.name };
+            models.push((format!("copilot:{id}"), name));
         }
     }
     let tiers = catalog.auto.into_iter().flat_map(|m| m.tiers).filter(|t| t.status.enabled).map(|t| t.id).collect();
-    let paid = a.overage_allowed_with_exhausted_quota
-        || s.overage_allowed_with_exhausted_quota
-        || a.usage_allowed_with_exhausted_quota
-        || s.usage_allowed_with_exhausted_quota;
+    let credits = q.as_ref().is_ok_and(|q| q.is_tbb_user);
     if identity(client).await? != login {
         return Err("Copilot account changed during the quota check".into());
     }
-    Ok(Account {
-        login,
-        models,
-        credits: q.is_tbb_user,
-        reset,
-        left: s.remaining_percentage.min(a.remaining_percentage),
-        observed,
-        paid,
-        windows,
-        vision,
-        tiers,
-        efforts,
-    })
+    let (left, reset, observed, unverified) = match balance {
+        Ok((left, reset, observed)) => (left, reset, observed, None),
+        Err(why) => {
+            let why = format!("Copilot did not report a usable balance ({why}). Your own messages still go to Copilot. Unattended work waits.");
+            (0.0, 0, 0, Some(why))
+        }
+    };
+    Ok(Account { login, models, credits, reset, left, observed, paid, unverified, windows, vision, tiers, efforts })
 }
 
 async fn set_effort(session: &Session, effort: Option<String>) -> Result<(), String> {
@@ -285,13 +284,15 @@ async fn set_effort(session: &Session, effort: Option<String>) -> Result<(), Str
 }
 
 fn remember(core: &Core, result: Result<Account, String>) -> bool {
-    if let Ok(q) = &result {
+    if let Ok(q) = &result
+        && q.unverified.is_none()
+    {
         core.week_reading(Provider::Copilot, 100.0 - q.left, Some(q.reset));
     }
     core.update(|st| match result {
         Ok(q) => {
+            st.copilot_error = q.unverified.clone().unwrap_or_default();
             st.copilot = Some(q);
-            st.copilot_error.clear();
             true
         }
         Err(e) => {
@@ -937,7 +938,7 @@ impl Host {
                 return Err("Copilot monthly allowance is below the unattended threshold. Work stopped.".into());
             }
             if !verified {
-                return Err(format!("Copilot model {model} unavailable for {login}. Free and Student plans require Copilot Auto."));
+                return Err(format!("Copilot did not list {model} for {login}. Pick another model or Copilot Auto."));
             }
             if !images.is_empty() && !vision {
                 return Err(format!("Copilot did not advertise vision for {model}. Choose a vision model."));
@@ -1225,7 +1226,7 @@ impl Reader {
                 return Err("Copilot monthly allowance is below the unattended threshold.".into());
             }
             if !verified {
-                return Err(format!("Copilot model {model} is unavailable. Free and Student plans require Copilot Auto."));
+                return Err(format!("Copilot did not list {model}. Pick another model or Copilot Auto."));
             }
             if cheaper {
                 session.set_auto_tier(Some(efficiency)).await.map_err(rpc("session.model.switchAutoTier"))?;
@@ -1444,6 +1445,7 @@ mod tests {
             left: 50.0,
             observed: unix_now(),
             paid: false,
+            unverified: None,
             windows: HashMap::new(),
             vision: vec![],
             tiers: vec![],
@@ -1453,12 +1455,12 @@ mod tests {
 
     #[test]
     fn only_a_listed_reasoning_effort_is_sent() {
-        let listed = |m: Value| listed_reasoning(&m);
-        assert_eq!(listed(json!({"id":"a"})), None);
-        assert_eq!(listed(json!({"supportedReasoningEfforts":[]})), None);
-        assert_eq!(listed(json!({"supportedReasoningEfforts":["low"],"defaultReasoningEffort":"max"})), Some((vec!["low".into()], None)));
+        let listed = |efforts: &[&str], default: &str| listed_reasoning(Some(efforts.iter().map(|e| e.to_string()).collect()), Some(default.into()));
+        assert_eq!(listed_reasoning(None, None), None);
+        assert_eq!(listed(&[], "low"), None);
+        assert_eq!(listed(&["low"], "max"), Some((vec!["low".into()], None)));
         let mut q = quota();
-        q.efforts.insert("m".into(), listed(json!({"supportedReasoningEfforts":["low","high"],"defaultReasoningEffort":"low"})).unwrap());
+        q.efforts.insert("m".into(), listed(&["low", "high"], "low").unwrap());
         assert_eq!(q.effort("m", Some("high"), false).as_deref(), Some("high"));
         assert_eq!(q.effort("m", Some("max"), false), None);
         assert_eq!(q.effort("m", None, false), None);
@@ -1522,6 +1524,22 @@ mod tests {
         settings.copilot.enabled = true;
         core.save_settings(settings);
         assert!(core.lock().settings.provider_order.contains(&Provider::Copilot));
+    }
+
+    #[test]
+    fn an_unverified_balance_lets_a_person_through_but_not_unattended_work() {
+        let mut q = quota();
+        (q.left, q.reset, q.observed, q.unverified) = (0.0, 0, 0, Some("no balance".into()));
+        assert!(q.admit(true, None).is_ok());
+        assert_eq!(q.admit(false, None), Err("no balance".into()));
+        q.paid = true;
+        assert!(q.admit(true, None).is_err());
+        assert!(q.admit(true, Some(&q.login)).is_ok());
+        q.paid = false;
+        let mut st = State { copilot: Some(q), ..Default::default() };
+        st.settings.copilot.enabled = true;
+        assert!(!available(&st));
+        assert_eq!(crate::ui::plan_limits(&st, Provider::Copilot)[0].1, None);
     }
 
     #[test]
