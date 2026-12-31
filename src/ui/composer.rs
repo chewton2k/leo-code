@@ -410,7 +410,7 @@ pub(super) fn decode_preview(path: &Path, max: u32) -> Option<egui::ColorImage> 
 }
 
 #[derive(Clone)]
-struct Hit {
+pub(super) struct Hit {
     group: Option<&'static str>,
     glyph: &'static str,
     name: String,
@@ -490,13 +490,42 @@ pub(super) fn attachment_chip(ui: &mut Ui, glyph: &str, label: &str, tint: Color
     (shown, remove_clicked)
 }
 
-struct Menu {
-    key: String,
-    start: usize,
-    end: usize,
-    sel: usize,
+pub(super) struct Menu {
+    pub(super) key: String,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) sel: usize,
     is_trigger: bool,
     rows: Vec<Hit>,
+}
+
+impl Menu {
+    pub(super) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(super) fn insert(&self, row: usize) -> &str {
+        &self.rows[row].insert
+    }
+}
+
+pub(super) fn ref_menu(entries: &[crate::github::Entry], start: usize, end: usize, query: &str, sel: usize) -> Option<Menu> {
+    let q = query.to_lowercase();
+    let rows: Vec<Hit> = entries
+        .iter()
+        .filter(|e| e.number.to_string().starts_with(&q) || e.title.to_lowercase().contains(&q))
+        .take(6)
+        .map(|e| Hit {
+            group: None,
+            glyph: if e.pull { icon::GIT_PULL_REQUEST } else { icon::RECORD },
+            name: format!("#{}", e.number),
+            hint: crate::github::one_line(&e.title, 100),
+            tag: if e.pull { "PR" } else { "Issue" },
+            insert: format!("#{} ", e.number),
+            tip: String::new(),
+        })
+        .collect();
+    (!rows.is_empty()).then(|| Menu { key: query.to_string(), start, end, sel: sel.min(rows.len() - 1), is_trigger: true, rows })
 }
 
 /// The `/` or `@` word the cursor is in: (trigger, start char, text after it).
@@ -1123,7 +1152,7 @@ impl App {
     }
 
     /// Draws the popup above the composer; returns the row clicked.
-    fn menu_popup(&self, ctx: &egui::Context, m: &Menu, above: egui::Rect) -> Option<usize> {
+    pub(super) fn menu_popup(&self, ctx: &egui::Context, m: &Menu, above: egui::Rect) -> Option<usize> {
         let mut picked = None;
         let groups = {
             let mut count = 0usize;
@@ -1144,7 +1173,11 @@ impl App {
             .fold(110.0_f32, f32::max)
             .min(240.0)
             .min((above.width() - 12.0).max(200.0) * 0.55);
-        let pos = egui::pos2(above.left(), (above.top() - 8.0 - height).max(8.0));
+        let mut top = above.top() - 8.0 - height;
+        if top < 8.0 && above.bottom() + 8.0 + height <= ctx.content_rect().bottom() {
+            top = above.bottom() + 8.0;
+        }
+        let pos = egui::pos2(above.left(), top.max(8.0));
         egui::Area::new(egui::Id::new("composer-menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)

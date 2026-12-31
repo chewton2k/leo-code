@@ -401,9 +401,11 @@ pub(super) fn fix_retry(ui: &mut Ui, app: &mut App, url: &str, target: &Target) 
 fn body(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, footer: f32, content: impl FnOnce(&mut Ui)) {
     let height = (ui.available_height() - footer).max(50.0);
     egui::ScrollArea::vertical().id_salt(id).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
-        ui.add_space(6.0);
-        content(ui);
-        ui.add_space(8.0);
+        inset(ui, |ui| {
+            ui.add_space(6.0);
+            content(ui);
+            ui.add_space(8.0);
+        });
     });
 }
 

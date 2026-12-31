@@ -3625,13 +3625,31 @@ fn markdown_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
     blocks
 }
 
-fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, text: &str, width: f32) {
+fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, text: &str, width: f32, mut tick: Option<&mut Option<usize>>) {
+    let mut boxes = 0;
     for (index, block) in markdown_blocks(text).into_iter().enumerate() {
         match block {
             MarkdownBlock::Text(text) => {
                 egui::ScrollArea::horizontal().id_salt(("markdown", index)).min_scrolled_width(0.0).show(ui, |ui| {
                     ui.set_max_width(width);
-                    egui_commonmark::CommonMarkViewer::new().show(ui, cache, &github_links(text));
+                    let viewer = egui_commonmark::CommonMarkViewer::new();
+                    let Some(clicked) = tick.as_deref_mut() else {
+                        viewer.show(ui, cache, &github_links(text));
+                        return;
+                    };
+                    let mut edited = github_links(text).into_owned();
+                    let before = crate::github::tasks(&edited);
+                    let widgets = &mut ui.visuals_mut().widgets;
+                    widgets.inactive.fg_stroke.color = p().text;
+                    widgets.inactive.bg_stroke = Stroke::new(1.0, p().line);
+                    for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+                        state.corner_radius = 3.into();
+                    }
+                    if viewer.show_mut(ui, cache, &mut edited).response.changed() {
+                        let after = crate::github::tasks(&edited);
+                        *clicked = before.iter().zip(&after).position(|(a, b)| a.0 != b.0).map(|at| boxes + at);
+                    }
+                    boxes += before.len();
                 });
             }
             MarkdownBlock::Code(lang, code) => {
@@ -4107,6 +4125,10 @@ pub(crate) fn even_pace_left(window: &str, reset: Option<i64>, now: i64) -> Opti
 }
 
 pub(super) fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool) {
+    markdown_ticking(ui, cache, id, text, ink, hovered, None);
+}
+
+pub(super) fn markdown_ticking(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool, tick: Option<&mut Option<usize>>) {
     let width = ui.available_width();
     ui.visuals_mut().widgets.inactive.fg_stroke.color = if hovered { p().faint } else { Color32::TRANSPARENT };
     // Markdown rows must be text height, or list bullets sit above their line.
@@ -4123,7 +4145,7 @@ pub(super) fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache
     ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(heading));
     ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, prose_code(body - 2.0));
     let chips = ui.painter().add(egui::Shape::Noop);
-    ui.push_id(id, |ui| markdown_content(ui, cache, text, (width - 32.0).max(0.0)));
+    ui.push_id(id, |ui| markdown_content(ui, cache, text, (width - 32.0).max(0.0), tick));
     pad_code(ui, chips);
 }
 
