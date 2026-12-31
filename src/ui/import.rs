@@ -142,6 +142,16 @@ impl Cloning {
 
 type Listed = Result<Vec<String>, String>;
 
+fn folder_heading(ui: &mut Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.label(RichText::new(title).font(medium(11.5)).color(p().faint));
+    });
+    ui.add_space(4.0);
+}
+
+const FOLDER_ROW_HEIGHT: f32 = 34.0;
 const FIELD: &str = "import-query";
 const SHORTCUT_KEYS: [Key; 5] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
 
@@ -616,6 +626,7 @@ impl App {
         let mut hint = "Search, or paste a path or Git URL";
         let mut note: Option<String> = None;
         let mut enter_step: Option<Step> = None;
+        let mut folders_loading = false;
         let mut action = "";
         let mut go_step: Option<Step> = None;
         match &import.step {
@@ -685,7 +696,7 @@ impl App {
                 match import.folders(ctx, &home) {
                     Some(Ok(names)) => choices.extend(names.into_iter().map(Choice::Enter)),
                     Some(Err(error)) => note = Some(error),
-                    None => note = Some("Reading folders…".into()),
+                    None => folders_loading = true,
                 }
             }
         }
@@ -822,6 +833,16 @@ impl App {
                         picked = self.chat_rows(ui, &mut import, &choices, &projects, down || up);
                         return;
                     }
+                    if folders_loading {
+                        let skeleton = Skeleton::new(ui, ui.id().with(("folder-loading", &import.query)));
+                        folder_heading(ui, "Folders");
+                        for fraction in [0.64, 0.48, 0.56] {
+                            skeleton.row(ui, FOLDER_ROW_HEIGHT, 0.0, |ui| {
+                                skeleton.block(ui, 20.0, 16.0, 4.0);
+                                skeleton.label(ui, ui.available_width() * fraction, egui::TextStyle::Body.resolve(ui.style()));
+                            });
+                        }
+                    }
                     let mut heading = "";
                     for (i, choice) in choices.iter().enumerate() {
                         let title = match choice {
@@ -832,12 +853,7 @@ impl App {
                         };
                         if title != heading {
                             heading = title;
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.add_space(8.0);
-                                ui.label(RichText::new(title).font(medium(11.5)).color(p().faint));
-                            });
-                            ui.add_space(4.0);
+                            folder_heading(ui, title);
                         }
                         let selected = i == import.sel;
                         let response = match choice {
@@ -888,7 +904,7 @@ impl App {
                                 self.hot.insert("import-paste", response.rect);
                                 response
                             }
-                            Choice::Enter(name) => row_of(ui, 34.0, name, selected, 0.0, |ui| {
+                            Choice::Enter(name) => row_of(ui, FOLDER_ROW_HEIGHT, name, selected, 0.0, |ui| {
                                 ui.add_sized([20.0, 18.0], egui::Label::new(ico(icon::FOLDER_SIMPLE).color(p().muted)));
                                 ui.add(egui::Label::new(RichText::new(name).color(p().text)).truncate());
                             }),

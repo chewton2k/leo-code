@@ -238,6 +238,14 @@ fn meta(ui: &mut Ui, pull: &PullInfo) {
 /// Height the question box takes at the foot of a pull request.
 const ASK: f32 = 140.0;
 const BOX_TEXT: f32 = 40.0;
+const PULL_ROW_HEIGHT: f32 = 58.0;
+const FILE_ROW_HEIGHT: f32 = 34.0;
+const DETAIL_TABS: [(DetailTab, &str); 3] = [(DetailTab::Summary, "Summary"), (DetailTab::Timeline, "Timeline"), (DetailTab::Code, "Code")];
+
+fn compose_frame() -> Frame {
+    Frame::new().stroke(Stroke::new(1.0, p().line)).fill(p().raised).corner_radius(12).inner_margin(Margin::symmetric(10, 8))
+}
+
 
 fn resolve_request(base: &str) -> String {
     format!("This branch conflicts with `{base}`. Fetch `origin/{base}`, merge it into this branch and resolve the conflicts, keeping what both sides meant to do. Run the checks that cover the files you touched, then commit the merge. Do not push: I will review it first.")
@@ -487,7 +495,7 @@ fn pull_row(ui: &mut Ui, pull: &PullInfo) -> bool {
     let (icon, color, state) = status(&pull.pr);
     let title = github::one_line(&pull.pr.title, 256);
     let label = format!("#{} {title} by {}, {state}", pull.pr.number, pull.author);
-    row_of(ui, 58.0, &label, false, 0.0, |ui| {
+    row_of(ui, PULL_ROW_HEIGHT, &label, false, 0.0, |ui| {
         ui.style_mut().interaction.selectable_labels = false;
         ui.label(ico(icon).color(color));
         ui.vertical(|ui| {
@@ -499,6 +507,101 @@ fn pull_row(ui: &mut Ui, pull: &PullInfo) -> bool {
     })
     .on_hover_text(label)
     .clicked()
+}
+
+fn pull_rows_loading(ui: &mut Ui, skeleton: Skeleton, fractions: &[f32]) {
+    for &fraction in fractions {
+        skeleton.row(ui, PULL_ROW_HEIGHT, 0.0, |ui| {
+            skeleton.block(ui, 16.0, 16.0, 5.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add_space(5.0);
+                skeleton.label(ui, ui.available_width() * fraction, medium(14.0));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    skeleton.block(ui, 18.0, 18.0, 9.0);
+                    skeleton.label(ui, 25.0, egui::FontId::proportional(12.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        skeleton.label(ui, 18.0, mono(11.5));
+                        skeleton.label(ui, 18.0, mono(11.5));
+                        skeleton.block(ui, 40.0, 17.0, 6.0);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            skeleton.label(ui, 44.0, egui::FontId::proportional(12.0));
+                        });
+                    });
+                });
+            });
+        });
+    }
+}
+
+fn pull_loading(ui: &mut Ui, asking: bool, box_height: f32) {
+    let skeleton = Skeleton::new(ui, ui.id().with("pr-view-loading"));
+    let height = (ui.available_height() - box_height.max(ASK)).max(50.0);
+    egui::ScrollArea::vertical().id_salt("pull-detail-loading").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+        ui.add_space(6.0);
+        skeleton.label(ui, ui.available_width() * 0.8, medium(16.0));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            skeleton.block(ui, 8.0, 8.0, 4.0);
+            skeleton.label(ui, 34.0, egui::FontId::proportional(12.0));
+            ui.add_space(4.0);
+            skeleton.block(ui, 16.0, 16.0, 8.0);
+            skeleton.label(ui, 46.0, egui::FontId::proportional(12.0));
+            skeleton.label(ui, 71.0, egui::FontId::proportional(12.0));
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            skeleton.label(ui, 96.0, mono(11.5));
+            ui.add_space(6.0);
+            for width in [34.0, 23.0, 21.0] {
+                skeleton.label(ui, width, mono(11.5));
+            }
+        });
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(2.0, 4.0);
+            for (_, name) in DETAIL_TABS {
+                let size = ui.painter().layout_no_wrap(name.into(), medium(12.5), p().faint).size() + egui::vec2(16.0, 10.0);
+                skeleton.block(ui, size.x, size.y, 7.0);
+            }
+        });
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        section_head(ui, icon::TEXT_ALIGN_LEFT, "Description", 0, |_| {});
+        for fraction in [0.91, 0.73, 0.54] {
+            skeleton.label(ui, ui.available_width() * fraction, egui::TextStyle::Body.resolve(ui.style()));
+        }
+        section_end(ui);
+        section_head(ui, icon::CHAT_CIRCLE_TEXT, "Comments", 0, |_| {});
+        ui.horizontal(|ui| {
+            skeleton.block(ui, 20.0, 20.0, 10.0);
+            skeleton.label(ui, 68.0, medium(12.5));
+        });
+        skeleton.label(ui, ui.available_width() * 0.72, egui::TextStyle::Body.resolve(ui.style()));
+        ui.add_space(8.0);
+    });
+    ui.add_space(4.0);
+    compose_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let mut selected = asking;
+        ui.add_enabled_ui(false, |ui| choice(ui, &mut selected, &[(false, "Comment"), (true, "Ask agent")]));
+        ui.add_space(6.0);
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), BOX_TEXT), Layout::left_to_right(Align::Center), |ui| {
+            skeleton.label(ui, 112.0, egui::TextStyle::Body.resolve(ui.style()));
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                icon_button(ui, icon::ARROW_UP, if asking { "Ask" } else { "Post comment" }, false, false);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| skeleton.label(ui, 78.0, egui::FontId::proportional(12.0)));
+            });
+        });
+    });
+    ui.add_space(8.0);
 }
 
 fn guide(ui: &mut Ui, working: bool, text: &str) {
@@ -577,8 +680,10 @@ impl Browser {
             heading(ui, "Open in this project");
             match &self.list {
                 None => {
-                    ui.add_space(6.0);
-                    skeleton_rows(ui, ui.id().with("pr-list-loading"), 3);
+                    let skeleton = Skeleton::new(ui, ui.id().with("pr-list-loading"));
+                    pull_rows_loading(ui, skeleton, &[0.76, 0.64, 0.82]);
+                    heading(ui, "Recently closed");
+                    pull_rows_loading(ui, skeleton, &[0.68, 0.55]);
                 }
                 Some(Err(e)) => {
                     refresh |= error_state(ui, "Could not load pull requests", e, Some("Try again"));
@@ -746,8 +851,7 @@ impl Detail {
             }
         }
         let Some(pull) = self.pull.clone() else {
-            ui.add_space(6.0);
-            skeleton_rows(ui, ui.id().with("pr-view-loading"), 3);
+            pull_loading(ui, self.asking, self.box_height);
             return false;
         };
         let signed = app.signed_in();
@@ -1024,7 +1128,7 @@ impl Detail {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 4.0);
             let highlight = ui.painter().add(egui::Shape::Noop);
-            for (at, (tab, name)) in [(DetailTab::Summary, "Summary"), (DetailTab::Timeline, "Timeline"), (DetailTab::Code, "Code")].into_iter().enumerate() {
+            for (at, (tab, name)) in DETAIL_TABS.into_iter().enumerate() {
                 let active = self.tab == tab;
                 let on = motion_linear(ui.ctx(), ui.id().with(("pull-tab", name)), active, BASE);
                 let galley = ui.painter().layout_no_wrap(name.into(), medium(12.5), p().faint.lerp_to_gamma(p().text, on));
@@ -1137,7 +1241,7 @@ impl Detail {
                 add_to_draft(&mut self.comment, body);
             }
         }
-        Frame::new().stroke(Stroke::new(1.0, p().line)).fill(p().raised).corner_radius(12).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+        compose_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             choice(ui, &mut self.asking, &[(false, "Comment"), (true, "Ask agent")]);
             ui.add_space(6.0);
@@ -1588,8 +1692,23 @@ impl Detail {
             None => self.diff.clone(),
         };
         let Some(diff) = loaded else {
-            ui.add_space(6.0);
-            skeleton_lines(ui, ui.id().with("pr-diff-loading"), &[0.80, 0.55, 0.68, 0.45]);
+            let skeleton = Skeleton::new(ui, ui.id().with("pr-diff-loading"));
+            for (n, fraction) in [0.76, 0.57].into_iter().enumerate() {
+                skeleton.row(ui, FILE_ROW_HEIGHT, 0.0, |ui| {
+                    skeleton.block(ui, 16.0, 12.0, 4.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        skeleton.block(ui, 16.0, 16.0, 4.0);
+                        skeleton.label(ui, 19.0, mono(11.5));
+                        skeleton.label(ui, 19.0, mono(11.5));
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            skeleton.label(ui, ui.available_width() * fraction, mono(12.0));
+                        });
+                    });
+                });
+                if n == 0 {
+                    diff::diff_loading(ui, skeleton);
+                }
+            }
             return false;
         };
         let data = match diff {
@@ -1627,7 +1746,7 @@ impl Detail {
             let open = (!viewed && (files.len() <= 8 || idx == 0)) ^ self.toggled_files.contains(&file.path);
             let display = github::one_line(&file.path, 200);
             let mut seen = viewed;
-            let row_resp = row_of(ui, 34.0, &display, false, 0.0, |ui| {
+            let row_resp = row_of(ui, FILE_ROW_HEIGHT, &display, false, 0.0, |ui| {
                 ui.style_mut().interaction.selectable_labels = false;
                 ui.label(ico(if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }).color(p().faint));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
