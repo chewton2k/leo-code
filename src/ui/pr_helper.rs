@@ -1593,7 +1593,8 @@ impl Detail {
                 ui.label(RichText::new("No description.").color(p().muted));
             } else {
                 let cut = pull.body.len() > 16_000;
-                let tickable = pull.mine && !busy && !state.posting && !self.ticking && github::ticked(&pull.body, &body, cut, 0).is_some();
+                let saving = self.ticking && state.ticks.is_some();
+                let tickable = pull.mine && state.running.is_none() && (!state.posting || saving) && github::ticked(&pull.body, &body, cut, 0).is_some();
                 let mut clicked = None;
                 rich_ticking(ui, &mut app.side_md, "pull-body", &body, tickable.then_some(&mut clicked));
                 if let Some(next) = clicked.and_then(|at| github::ticked(&pull.body, &body, cut, at)) {
