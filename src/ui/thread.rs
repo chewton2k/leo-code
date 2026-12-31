@@ -1401,7 +1401,7 @@ impl App {
         let mut history = !finished.is_empty() && ui.data(|d| d.get_temp::<bool>(id.with("history"))).unwrap_or(false);
         let viewport = ui.ctx().content_rect();
         let list_height = (viewport.height() - anchor.bottom() - 160.0).clamp(64.0, 260.0);
-        let percent = 100.0 * t.context_tokens as f64 / t.effective_context_window() as f64;
+        let percent = t.context_percent() as f64;
         let mut open = None;
         let pos = egui::pos2(anchor.right().min(viewport.right() - 12.0), anchor.bottom() + 6.0);
         let opened = ui.data(|d| d.get_temp::<Instant>(id.with("opened"))).unwrap_or_else(Instant::now);
@@ -1473,8 +1473,10 @@ impl App {
                         }
                     }
                     ui.separator();
-                    let (bar, _) = usage_row(ui, "Context", &format!("{percent:.0}%"));
-                    usage_bar(ui, bar.with_max_x(bar.right() + 48.0), percent);
+                    if t.effective_context_window() > 0 {
+                        let (bar, _) = usage_row(ui, "Context", &format!("{percent:.0}%"));
+                        usage_bar(ui, bar.with_max_x(bar.right() + 48.0), percent);
+                    }
                     if row(ui, "Open Overview panel", false, 0.0, |ui| {
                         ui.label(ico(icon::INFO).color(p().muted));
                         ui.label(RichText::new("Open Overview panel").color(p().text));
@@ -1505,7 +1507,7 @@ impl App {
 
     fn thread_menu(&mut self, ui: &mut Ui, t: &Thread, compact_header: bool) {
         let response = toggle_button(ui, icon::DOTS_THREE, "Thread details and usage", "", false);
-        let percent = 100.0 * t.context_tokens as f64 / t.effective_context_window() as f64;
+        let percent = t.context_percent() as f64;
         egui::Popup::from_toggle_button_response(&response)
             .id(response.id.with(&t.id))
             .frame(egui::Frame::popup(ui.style()).inner_margin(16))
@@ -1576,9 +1578,11 @@ impl App {
                     ui.label(tag(&format!("{} and {}: {}", o.a.1, o.b.1, o.paths.join(", "))).color(p().bad));
                 }
                 plan_rows(ui, limits);
-                ui.separator();
-                let (bar, _) = usage_row(ui, "Context", &format!("{} / {}", compact(t.context_tokens), compact(t.effective_context_window())));
-                usage_bar(ui, bar, percent);
+                if t.effective_context_window() > 0 {
+                    ui.separator();
+                    let (bar, _) = usage_row(ui, "Context", &format!("{} / {}", compact(t.context_tokens), compact(t.effective_context_window())));
+                    usage_bar(ui, bar, percent);
+                }
                 ui.separator();
                 if let Some((input, cached, output)) = self.core.last_turn_tokens(&t.id) {
                     ui.label(RichText::new("Last turn").color(p().text));

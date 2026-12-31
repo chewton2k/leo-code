@@ -730,7 +730,8 @@ impl App {
         for (window, remaining, reset) in limits {
             let Some(remaining) = remaining else { continue };
             let resets = reset.map_or_else(String::new, |at| format!(" · resets {}", clock(at)));
-            let (bar, response) = meter(ui, plan_label(&window), &format!("{remaining:.0}% left{resets}"));
+            let name = if window.starts_with("Monthly ") { "Monthly" } else { plan_label(&window) };
+            let (bar, response) = meter(ui, name, &format!("{remaining:.0}% left{resets}"));
             plan_bar(ui, bar, remaining);
             if let Some(even) = super::thread::even_pace_left(&window, reset, now) {
                 let x = bar.left() + bar.width() * (even / 100.0) as f32;
@@ -738,10 +739,12 @@ impl App {
                 response.on_hover_text("The mark is where an even pace would be.");
             }
         }
-        let used = 100.0 * thread.context_tokens as f64 / thread.effective_context_window() as f64;
-        let text = format!("{} of {}", compact(thread.context_tokens), compact(thread.effective_context_window()));
-        let (bar, _) = meter(ui, "Context", &text);
-        usage_bar(ui, bar, used);
+        let window = thread.effective_context_window();
+        if window > 0 {
+            let text = format!("{} of {}", compact(thread.context_tokens), compact(window));
+            let (bar, _) = meter(ui, "Context", &text);
+            usage_bar(ui, bar, 100.0 * thread.context_tokens as f64 / window as f64);
+        }
     }
 
     pub(super) fn resource_rows(&mut self, ui: &mut Ui) {

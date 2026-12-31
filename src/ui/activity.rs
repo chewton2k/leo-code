@@ -319,8 +319,10 @@ impl App {
             });
         });
         let limit = thread.effective_context_window();
-        let (bar, _) = super::thread::usage_row(ui, "Context", &format!("{} / {}", compact(thread.context_tokens), compact(limit)));
-        usage_bar(ui, bar, 100.0 * thread.context_tokens as f64 / limit as f64);
+        if limit > 0 {
+            let (bar, _) = super::thread::usage_row(ui, "Context", &format!("{} / {}", compact(thread.context_tokens), compact(limit)));
+            usage_bar(ui, bar, thread.context_percent() as f64);
+        }
         let breakdown_id = ui.id().with("usage-breakdown");
         let breakdown_open = ui.ctx().data(|d| d.get_temp::<bool>(breakdown_id)).unwrap_or(false);
         let breakdown_t = disclosure_openness(ui.ctx(), breakdown_id, breakdown_open);
