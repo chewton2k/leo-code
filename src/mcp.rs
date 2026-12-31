@@ -1343,6 +1343,13 @@ fn delegate(
     let stat = if found.is_empty() || isolate { String::new() } else { diff_stat(&tree, &[]) };
     let hints = if found.is_empty() && mem_hints.is_empty() { String::new() } else { context_pack(&tree, task, &found, &stat, &mem_hints) };
     let named = if isolate || found.is_empty() { vec![] } else { graph::named_files(&tree, task) };
+    let routed = {
+        let st = core.lock();
+        st.settings.task_routing || st.thread(parent).is_some_and(|p| p.auto)
+    };
+    if routed {
+        crate::agy::refresh_for_worker(core);
+    }
     let mut worktree = None;
     let result: Result<_, HostError> = (|| loop {
         let mut keys = coordination.keys.lock().unwrap();

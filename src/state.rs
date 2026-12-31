@@ -91,6 +91,7 @@ impl State {
     pub fn efforts(&self, provider: Provider, model: &str) -> Vec<String> {
         match provider {
             Provider::Copilot => crate::copilot::reasoning(self, model).map(|r| r.0.clone()).unwrap_or_default(),
+            Provider::Codex if self.codex_efforts.contains_key(model) => self.codex_efforts[model].clone(),
             _ => provider.efforts().iter().map(|e| e.to_string()).collect(),
         }
     }
@@ -102,7 +103,10 @@ impl State {
         }
         match provider {
             Provider::Copilot => crate::copilot::reasoning(self, model).and_then(|r| r.1.clone()).unwrap_or_default(),
-            _ => "high".into(),
+            _ => {
+                let listed = self.efforts(provider, model);
+                listed.iter().find(|e| *e == "high").or(listed.last()).cloned().unwrap_or_default()
+            }
         }
     }
 }
@@ -1248,6 +1252,8 @@ pub struct State {
     /// picker can show them without starting Codex.
     #[serde(default)]
     pub codex_models: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub codex_efforts: std::collections::HashMap<String, Vec<String>>,
     #[serde(default)]
     pub agy_models: Vec<(String, String)>,
     #[serde(skip)]

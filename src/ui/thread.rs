@@ -2704,10 +2704,11 @@ impl App {
         if !self.in_side_chat && composer::pending_approval(t).is_some() && composer::pending_question(t).is_none() {
             return;
         }
-        let shells = if t.provider == Provider::Claude {
-            self.core.claude.lock().unwrap().get(&t.id).map_or_else(Vec::new, |proc| proc.background_list())
-        } else {
-            crate::codex::shells(&self.core, &t.id)
+        let shells = match t.provider {
+            Provider::Claude => self.core.claude.lock().unwrap().get(&t.id).map_or_else(Vec::new, |proc| proc.background_list()),
+            Provider::Codex => crate::codex::shells(&self.core, &t.id),
+            Provider::Agy => crate::agy::background(&self.core, &t.id),
+            Provider::Copilot => vec![],
         };
         let tasks = shells.len();
         if !t.busy() && tasks == 0 {
@@ -2823,11 +2824,11 @@ impl App {
                     for task in shells {
                         ui.horizontal(|ui| {
                             if task.can_stop && icon_button(ui, icon::STOP, "Stop", false, true).on_hover_text("Stop this task").clicked() {
-                                let (core, thread, process) = (self.core.clone(), t.id.clone(), task.id.clone());
-                                std::thread::spawn(move || if codex {
-                                    crate::codex::stop_shell(&core, &thread, &process);
-                                } else {
-                                    crate::claude::stop_task(&core, &thread, &process);
+                                let (core, thread, process, provider) = (self.core.clone(), t.id.clone(), task.id.clone(), t.provider);
+                                std::thread::spawn(move || match provider {
+                                    Provider::Claude => crate::claude::stop_task(&core, &thread, &process),
+                                    Provider::Codex => crate::codex::stop_shell(&core, &thread, &process),
+                                    Provider::Agy | Provider::Copilot => {}
                                 });
                             }
                             ui.vertical(|ui| {

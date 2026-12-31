@@ -1612,7 +1612,14 @@ impl App {
         let (input, returned) = ctx.input(|i| {
             (!i.raw.events.is_empty(), i.raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))))
         });
-        let busy = self.core.lock().threads.iter().any(Thread::busy);
+        let shown = self.git_dir();
+        let busy = shown.is_some_and(|dir| {
+            let st = self.core.lock();
+            let whole = st.projects.iter().find(|p| p.path == dir).map(|p| st.main_project(&p.id)).filter(|main| st.holds_repos(main));
+            st.threads.iter().any(|t| {
+                t.busy() && !t.worktree_pending && (thread_dir(&st, t) == dir || whole.is_some_and(|main| st.main_project(&t.project) == main))
+            })
+        });
         if input || busy {
             self.active_at = Instant::now();
         }
@@ -3414,19 +3421,23 @@ mod tests {
     }
 
     #[test]
-    fn git_reads_slow_down_when_idle_and_resume_at_a_turns_start_and_end() {
+    fn git_reads_slow_down_unless_an_agent_works_in_the_shown_folder() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
         let lock = store.lock().unwrap();
         let mut app = App::new(Core::new(store, || {}), lock, Default::default());
         let project = app.core.open_project(&dir.0.to_string_lossy());
         let id = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let elsewhere = app.core.new_thread(&project, Provider::Codex, "default", Some(&id));
+        app.core.edit(&elsewhere, |t| (t.status, t.cwd) = (Status::Running, Some("/elsewhere".into())));
+        app.project = Some(project);
         let ctx = egui::Context::default();
         let fast = Duration::from_secs(2);
         let idle = Instant::now().checked_sub(IDLE_AFTER * 2).unwrap();
         app.active_at = idle;
         app.changes_at = Some(Instant::now());
         app.note_activity(&ctx);
+        assert!(!app.agents_busy, "a worker in another folder changes nothing here");
         assert_eq!(app.git_every(fast), IDLE_GIT_EVERY);
         assert!(app.changes_at.is_some());
         app.core.edit(&id, |t| t.status = Status::Running);
@@ -3444,6 +3455,19 @@ mod tests {
         let _ = ctx.run_ui(egui::RawInput { events: vec![egui::Event::WindowFocused(true)], ..Default::default() }, |_| app.note_activity(&ctx));
         assert!(app.changes_at.is_none(), "coming back is read at once");
         assert_eq!(app.git_every(fast), fast);
+
+        let dir = crate::core::tests::TestDir::new();
+        let (core, main, [api, _]) = crate::core::tests::shop(&dir);
+        let whole = core.new_thread(&main, Provider::Codex, "default", None);
+        let own = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(own.0.clone());
+        let mut app = App::new(core, store.lock().unwrap(), Default::default());
+        app.project = Some(api);
+        app.note_activity(&ctx);
+        assert!(!app.agents_busy);
+        app.core.edit(&whole, |t| t.status = Status::Running);
+        app.note_activity(&ctx);
+        assert!(app.agents_busy, "a thread in the main project can edit the shown repo");
     }
 
     #[test]

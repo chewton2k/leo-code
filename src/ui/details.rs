@@ -8,6 +8,7 @@ pub(super) const CARD_WIDTH: f32 = 280.0;
 pub(super) const CARD_NEEDS: f32 = 760.0;
 const GIT_EVERY: Duration = Duration::from_secs(30);
 const CHECKS_EVERY: Duration = Duration::from_secs(10);
+const AWAY_EVERY: Duration = Duration::from_secs(60);
 const LOAD_EVERY: Duration = crate::machine::EVERY;
 const TEXT: f32 = 13.0;
 const SMALL: f32 = 12.0;
@@ -31,6 +32,7 @@ pub(super) struct Side {
     repo_loaded: bool,
     git: GitInfo,
     git_at: Option<Instant>,
+    away: bool,
     load: Option<Load>,
     chart: super::usage::Chart,
     pub(super) order: Option<Vec<super::sections::Section>>,
@@ -250,7 +252,11 @@ impl App {
             self.side.git_at = None;
         }
         let running = self.side.git.pr.as_ref().is_some_and(|pr| pr.state == "OPEN" && pr.count(CheckState::Pending) > 0);
-        let every = if running { CHECKS_EVERY } else { GIT_EVERY };
+        let away = ctx.input(|i| i.viewport().focused == Some(false));
+        if std::mem::replace(&mut self.side.away, away) && !away {
+            self.side.git_at = None;
+        }
+        let every = if away { AWAY_EVERY } else if running { CHECKS_EVERY } else { GIT_EVERY };
         if self.side.git_job.is_none() && self.side.git_at.is_none_or(|at| at.elapsed() >= every) {
             self.side.git_at = Some(Instant::now());
             let cwd = dir.clone();
@@ -919,5 +925,33 @@ impl App {
         if open && (opened || disclosure_openness(ui.ctx(), id, open) < 1.0) {
             ui.scroll_to_cursor_animation(None, egui::style::ScrollAnimation::none());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Core;
+
+    #[test]
+    fn a_pull_request_is_read_less_while_away_and_at_once_on_return() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.project = Some(app.core.open_project(&dir.0.to_string_lossy()));
+        (app.side.dir, app.side.repo_loaded) = (app.git_dir(), true);
+        let ctx = egui::Context::default();
+        let poll = |app: &mut App, focused| {
+            let mut input = egui::RawInput::default();
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
+            let _ = ctx.run_ui(input, |ui| app.poll_side(ui.ctx()));
+        };
+        app.side.git_at = Instant::now().checked_sub(GIT_EVERY * 3 / 2);
+        poll(&mut app, false);
+        assert!(app.side.git_job.is_none() && app.side.git_at.is_some());
+        app.side.git_job = Some(Job::default());
+        poll(&mut app, true);
+        assert!(app.side.git_at.is_none());
     }
 }

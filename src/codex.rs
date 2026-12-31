@@ -232,8 +232,17 @@ fn refresh_models(core: &Core, server: &Server) {
         .filter_map(|m| Some((m["id"].as_str()?.to_string(), m["displayName"].as_str().or(m["id"].as_str())?.to_string())))
         .collect();
     if !listed.is_empty() {
-        core.update(|st| st.codex_models = listed);
+        let efforts = model_efforts(&models);
+        core.update(|st| (st.codex_models, st.codex_efforts) = (listed, efforts));
     }
+}
+
+fn model_efforts(models: &Value) -> HashMap<String, Vec<String>> {
+    let efforts = |m: &Value| -> Vec<String> {
+        m["supportedReasoningEfforts"].as_array().into_iter().flatten().filter_map(|e| Some(e["reasoningEffort"].as_str()?.to_string())).collect()
+    };
+    let all = models["data"].as_array().into_iter().flatten();
+    all.filter_map(|m| Some((m["id"].as_str()?.to_string(), efforts(m)))).filter(|(_, efforts)| !efforts.is_empty()).collect()
 }
 
 fn server_exited(core: &Arc<Core>, srv: &Arc<Server>, stderr: &Mutex<String>) {
@@ -402,8 +411,10 @@ fn user_mcp_servers(srv: &Server, cwd: &str) -> Result<Vec<String>, String> {
     }
 }
 
+type Session = (Arc<Server>, Thread, String, Option<String>);
+
 /// Start the shared server if needed and open the thread's Codex session in it.
-fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, Thread, String, Option<String>)>, String> {
+fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, String> {
     let (mut t, cwd) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(number)) else { return Ok(None) };
@@ -837,15 +848,28 @@ pub(crate) fn stop_shell(core: &Arc<Core>, id: &str, process: &str) {
     refresh_shells(core, id);
 }
 
+fn runs_shells(srv: &Server) -> bool {
+    let sessions: Vec<String> = srv.loaded.lock().unwrap().keys().cloned().collect();
+    for session in sessions {
+        match srv.request("thread/backgroundTerminals/list", json!({"threadId": session}), Duration::from_secs(10)) {
+            Ok(listed) if !parse_shells(&listed).is_empty() => return true,
+            Err(why) if why.starts_with(TIMED_OUT) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Stop the shared app-server when no Codex thread has used it for `idle`; the next send restarts
 /// it and resumes each thread from its saved id.
 pub fn reap_idle(core: &Arc<Core>, idle: Duration) {
+    let quiet = core.codex.lock().unwrap().clone().filter(|s| s.last_used.lock().unwrap().elapsed() >= idle);
+    let busy = |st: &State| st.threads.iter().any(|t| t.provider == Provider::Codex && t.busy());
+    let Some(quiet) = quiet.filter(|_| !busy(&core.lock())).filter(|s| !runs_shells(s)) else { return };
     let mut slot = core.codex.lock().unwrap();
     let state = core.lock();
-    let busy = state.threads.iter().any(|t| t.provider == Provider::Codex && t.busy());
-    if !busy
-        && let Some(s) = slot.as_ref()
-        && s.last_used.lock().unwrap().elapsed() >= idle
+    if !busy(&state)
+        && let Some(s) = slot.as_ref().filter(|s| Arc::ptr_eq(s, &quiet))
     {
         let turns = s.turns.lock().unwrap();
         if !s.closed.swap(true, Ordering::Relaxed) {
@@ -2052,7 +2076,10 @@ mod tests {
                     let reply = if i == 0 {
                         json!({"id": req["id"], "error": {"message": "try again"}})
                     } else {
-                        json!({"id": req["id"], "result": {"data": [{"id": "top-astra", "displayName": "Astra"}]}})
+                        json!({"id": req["id"], "result": {"data": [
+                            {"id": "top-astra", "displayName": "Astra", "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": ""}, {"reasoningEffort": "medium", "description": ""}]},
+                            {"id": "old", "hidden": true, "supportedReasoningEfforts": []}
+                        ]}})
                     };
                     dispatch(&core, &weak.upgrade().unwrap(), &reply);
                 });
@@ -2065,7 +2092,40 @@ mod tests {
             assert_eq!(first.as_deref(), Ok("default"));
             assert_eq!(second.as_deref(), Ok("top-astra"));
             assert_eq!(core.lock().codex_models, [("top-astra".to_string(), "Astra".to_string())]);
+            let st = core.lock();
+            assert_eq!(st.efforts(Provider::Codex, "top-astra"), ["low", "medium"]);
+            assert_eq!((st.fit_effort(Provider::Codex, "top-astra", "ultra").as_str(), st.fit_effort(Provider::Codex, "top-astra", "low").as_str()), ("medium", "low"));
+            assert_eq!(st.efforts(Provider::Codex, "old"), Provider::Codex.efforts());
+            assert_eq!(st.fit_effort(Provider::Codex, "old", "none"), "high");
         });
+    }
+
+    #[test]
+    fn an_idle_server_stays_while_a_background_terminal_runs() {
+        for running in [true, false] {
+            let dir = TestDir::new();
+            let (core, _) = thread(&dir);
+            let (srv, reader) = fake_server();
+            *core.codex.lock().unwrap() = Some(srv.clone());
+            srv.loaded.lock().unwrap().insert("s".into(), Default::default());
+            let (weak, replies) = (Arc::downgrade(&srv), core.clone());
+            let server = std::thread::spawn(move || {
+                for line in BufReader::new(reader).lines() {
+                    let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                    assert_eq!((request["method"].as_str(), request["params"]["threadId"].as_str()), (Some("thread/backgroundTerminals/list"), Some("s")));
+                    let shells = if running { json!([{"processId": "1", "command": "npm run dev"}]) } else { json!([]) };
+                    dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": {"data": shells}}));
+                }
+            });
+            assert_eq!(runs_shells(&srv), running);
+            if running {
+                reap_idle(&core, Duration::ZERO);
+                assert!(core.codex.lock().unwrap().is_some() && !srv.closed.load(Ordering::Relaxed));
+            }
+            core.codex.lock().unwrap().take();
+            drop(srv);
+            server.join().unwrap();
+        }
     }
 
     #[test]

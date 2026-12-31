@@ -5,6 +5,7 @@ const DAY_SHARES: usize = 40;
 const OTHER_SHARE: &str = "other";
 /// A rise first seen this long after the previous reading cannot be pinned on a day, unless a thread ran.
 const STALE_AFTER: i64 = 6 * 3600;
+const SAVE_EVERY: i64 = 600;
 
 impl Core {
     pub(crate) fn plan_ran(&self, provider: Provider, thread: &str) {
@@ -29,7 +30,9 @@ impl Core {
             if record(week, percent, resets_at, now, &threads) {
                 ran.retain(|(p, _)| *p != provider);
             }
-            if *week != before {
+            if unchanged(&before, week, now) {
+                *week = before;
+            } else if *week != before {
                 self.store.save_meta(st);
             }
         });
@@ -83,6 +86,11 @@ impl Core {
     pub fn plan_updated(&self) -> Option<i64> {
         *self.plan_updated.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+fn unchanged(before: &WeekUse, week: &WeekUse, now: i64) -> bool {
+    let (Some(old), Some(new)) = (before.reading, week.reading) else { return false };
+    (old.percent, old.resets_at) == (new.percent, new.resets_at) && before.days == week.days && (0..SAVE_EVERY).contains(&(now - old.at))
 }
 
 fn lead_of(st: &State, id: &str) -> Option<(String, String)> {
@@ -193,6 +201,28 @@ mod tests {
         let many: Vec<(String, String)> = (0..60).map(|n| (n.to_string(), n.to_string())).collect();
         assert!(record(&mut week, 71.0, Some(now + 10 * DAY), now + 8 * DAY + 120, &many));
         assert_eq!(week.days.last().unwrap().shares.len(), DAY_SHARES);
+    }
+
+    #[test]
+    fn an_unchanged_reading_is_saved_only_every_ten_minutes() {
+        let dir = TestDir::new();
+        let core = dir.core();
+        let at = || core.lock().plan_use.codex.reading.unwrap().at;
+        let aged = |by: i64| core.update(|st| st.plan_use.codex.reading.as_mut().unwrap().at = unix_now() - by);
+        core.week_reading(Provider::Codex, 10.0, Some(5));
+        aged(300);
+        let before = at();
+        core.week_reading(Provider::Codex, 10.0, Some(5));
+        assert_eq!(at(), before);
+        core.week_reading(Provider::Codex, 11.0, Some(5));
+        assert!(at() > before, "a new percentage is saved");
+        aged(300);
+        core.week_reading(Provider::Codex, 11.0, Some(6));
+        assert!(at() > before, "a new reset is saved");
+        aged(SAVE_EVERY);
+        let before = at();
+        core.week_reading(Provider::Codex, 11.0, Some(6));
+        assert!(at() > before);
     }
 
     #[test]

@@ -53,6 +53,7 @@ enum QueuedSend {
 }
 
 const STORAGE_IDLE: i64 = 7 * 86_400;
+const WORKTREE_RETRY: i64 = 3600;
 const STALL: Duration = Duration::from_secs(600);
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(2);
 const CHECKPOINT_ITEMS: usize = 50;
@@ -600,6 +601,7 @@ pub struct Core {
     hands: Mutex<()>,
     captain_jobs: Mutex<HashMap<(String, String), Vec<String>>>,
     worktree_cleanup: Mutex<()>,
+    worktrees_kept: Mutex<HashMap<String, (i64, String)>>,
     closing: AtomicBool,
     process_start: Mutex<()>,
     pub(crate) claude: Mutex<HashMap<String, Arc<claude::Proc>>>,
@@ -656,6 +658,7 @@ pub struct Core {
     plan_ran: Mutex<HashSet<(Provider, String)>>,
     plan_fetching: Mutex<HashMap<Provider, bool>>,
     plan_updated: Mutex<Option<i64>>,
+    pub(crate) agy_read: Mutex<Instant>,
     /// Persistent per-project memory, swarm blackboard and outcome trajectories (Ruflo-inspired).
     pub(crate) memory: crate::memory::Memory,
 }
@@ -757,6 +760,7 @@ impl Core {
             hands: Mutex::default(),
             captain_jobs: Mutex::default(),
             worktree_cleanup: Mutex::new(()),
+            worktrees_kept: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
             process_start: Mutex::new(()),
             claude: Mutex::new(HashMap::new()),
@@ -795,6 +799,7 @@ impl Core {
             plan_ran: Mutex::default(),
             plan_fetching: Mutex::default(),
             plan_updated: Mutex::default(),
+            agy_read: Mutex::new(Instant::now()),
             memory: crate::memory::Memory::default(),
         });
         claude::start_reaper(&core);
@@ -1105,9 +1110,10 @@ impl Core {
             let st = self.lock();
             st.threads.iter().filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?))).collect()
         };
+        self.worktrees_kept.lock().unwrap().retain(|kept, _| paths.iter().any(|(_, path)| path == kept));
         for (repo, path) in paths {
             let _cleanup = self.worktree_cleanup.lock().unwrap();
-            let (reclaim, clear) = {
+            let (reclaim, clear, seen) = {
                 let st = self.lock();
                 let claude = self.claude.lock().unwrap();
                 let mut threads = st.threads.iter().filter(|t| t.cwd.as_deref() == Some(path.as_str())).peekable();
@@ -1123,11 +1129,18 @@ impl Core {
                 let old = |t: &Thread| t.last_active > 0 && t.last_active <= now.saturating_sub(STORAGE_IDLE);
                 let finished = |t: &Thread| t.is_worker() && old(t) && t.status == Status::Idle
                     && !t.last_turn_stopped && (t.turn > 0 || t.final_text.is_some());
-                (
-                    !manual && threads.clone().all(|t| t.archived || merged(t) || finished(t)),
-                    manual || (st.settings.auto_clear_build_files && threads.all(old)),
-                )
+                let reclaim = !manual && threads.clone().all(|t| t.archived || merged(t) || finished(t));
+                let clear = manual || (st.settings.auto_clear_build_files && threads.clone().all(old));
+                let threads: Vec<_> = threads.map(|t| (&t.id, t.turn, t.last_active, t.archived, t.settled, merged(t))).collect();
+                (reclaim, clear, format!("{reclaim} {clear} {threads:?}"))
             };
+            if !manual {
+                let mut kept = self.worktrees_kept.lock().unwrap();
+                if kept.get(&path).is_some_and(|(at, then)| *then == seen && (0..WORKTREE_RETRY).contains(&(now - at))) {
+                    continue;
+                }
+                kept.remove(&path);
+            }
             if clear {
                 crate::git::clear_build_files(&repo, &path);
             }
@@ -1144,6 +1157,9 @@ impl Core {
                     self.log_event("worktree_remove", "", json!({"path": path, "error": error}));
                 }
                 (self.repaint)();
+            }
+            if !manual && (reclaim || clear) && Path::new(&path).is_dir() {
+                self.worktrees_kept.lock().unwrap().insert(path, (now, seen));
             }
         }
     }
@@ -1818,7 +1834,7 @@ impl Core {
     }
 
     fn start_request(&self, t: &mut Thread, main: &str, text: String, images: Vec<String>) -> TurnStart {
-        let compact = matches!(t.provider, Provider::Codex | Provider::Copilot) && text == "/compact" && images.is_empty();
+        let compact = matches!(t.provider, Provider::Codex | Provider::Copilot | Provider::Agy) && text == "/compact" && images.is_empty();
         if let Some(c) = &t.captain {
             t.ask_push = !c.push || text.starts_with(JOB_PREFIX);
         }
@@ -5504,6 +5520,27 @@ pub(crate) mod tests {
         core.clean_worktrees(unix_now(), false);
         assert!(folder.is_dir());
         assert!(!core.lock().reclaimed_worktrees.contains_key(&path));
+    }
+
+    #[test]
+    fn a_worktree_that_was_kept_is_checked_again_after_an_hour_or_a_change() {
+        for later in [false, true] {
+            let dir = TestDir::new();
+            let (core, _, worker, path) = isolated_worker(&dir);
+            let (now, work) = (unix_now(), Path::new(&path).join("work"));
+            core.edit(&worker, |t| t.archived = true);
+            std::fs::write(&work, "save me").unwrap();
+            core.clean_worktrees(now, false);
+            std::fs::remove_file(&work).unwrap();
+            core.clean_worktrees(now + WORKTREE_RETRY - 1, false);
+            core.clean_worktrees(now + WORKTREE_RETRY - 1, true);
+            assert!(Path::new(&path).is_dir(), "a refusal is remembered");
+            if !later {
+                core.edit(&worker, |t| t.last_active += 1);
+            }
+            core.clean_worktrees(now + if later { WORKTREE_RETRY } else { 60 }, false);
+            assert!(!Path::new(&path).exists(), "later: {later}");
+        }
     }
 
     #[test]

@@ -68,6 +68,9 @@ impl App {
             self.effort = st.fit_effort(self.provider, &self.model, &self.effort);
             (model_label(&st, &self.model), st.settings.codex.enabled, st.settings.agy.enabled)
         };
+        if self.model == AUTO && agy_enabled && !self.draft.is_empty() {
+            crate::agy::refresh_for_auto(&self.core);
+        }
         let name = RichText::new(&label).color(p().text).atom_shrink(true);
         let caret = ico(icon::CARET_DOWN).color(p().muted);
         let button = if self.model == AUTO {

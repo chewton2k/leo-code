@@ -39,7 +39,7 @@ impl Core {
             Provider::Codex if compact => codex::compact(self, thread, turn),
             Provider::Codex => codex::send(self, thread, turn, text, images),
             Provider::Copilot => crate::copilot::send(self, thread, turn, text, images, compact),
-            Provider::Agy => crate::agy::send(self, thread, turn, text, images),
+            Provider::Agy => crate::agy::send(self, thread, turn, text, images, compact),
         }
     }
 

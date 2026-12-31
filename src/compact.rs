@@ -174,6 +174,7 @@ fn plain_read(cmd: &str) -> bool {
                 "cat" | "head" | "tail" => true,
                 "sed" => words.next() == Some("-n"),
                 "rtk" => words.next() == Some("read"),
+                "git" => matches!(words.next(), Some("diff" | "show")),
                 "cd" => return true,
                 _ => false,
             };
@@ -426,7 +427,7 @@ mod tests {
             clean_claude_output(&json!({"tool_name": "Bash", "hook_event_name": "PostToolUse", "tool_input": {"command": command}, "tool_response": response}))
         };
         let wrapped = format!("{}{}", wrapper().unwrap(), quote("cat 'a b.rs'"));
-        for read in ["cat src/a.rs", "head -900 a", "tail -n 900 a", "sed -n '1,900p' a", "cd src && cat a.rs; cat b.rs", "rtk read a.rs", &wrapped] {
+        for read in ["cat src/a.rs", "head -900 a", "tail -n 900 a", "sed -n '1,900p' a", "cd src && cat a.rs; cat b.rs", "rtk read a.rs", "git diff main", "git show HEAD:a.rs", &wrapped] {
             assert!(cleaned(read).is_none(), "{read}");
         }
         for other in ["cargo test", "git log", "cat a | grep line", "rg line", "cd src", "cat a && cargo test", ""] {
