@@ -1263,7 +1263,7 @@ impl App {
         if let Some(a) = asker.filter(|a| a.status == Status::WaitingApproval)
             && let Some((item, asked)) = pending_question(a)
         {
-            return self.question_composer(ui, a, item, &asked, stop_shortcut);
+            return self.question_composer(ui, a, t.unwrap_or(a), item, &asked, stop_shortcut);
         }
         if let Some(t) = t {
             self.continue_chip(ui, t);
@@ -1475,7 +1475,7 @@ impl App {
     }
 
     /// Takes the composer's place while the agent waits for an answer; the draft is left as it was.
-    pub(super) fn question_composer(&mut self, ui: &mut Ui, t: &Thread, item: &Item, asked: &[Question], stop_shortcut: bool) {
+    pub(super) fn question_composer(&mut self, ui: &mut Ui, t: &Thread, lead: &Thread, item: &Item, asked: &[Question], stop_shortcut: bool) {
         let key = egui::Id::new(("answers", &item.id));
         let (mut step, mut chosen): (usize, Vec<Answer>) = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| (0, vec![Default::default(); asked.len()]));
         step = step.min(asked.len() - 1);
@@ -1581,15 +1581,15 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
-                let stopping = t.status == Status::Stopping;
-                let stop = if t.is_side_chat() {
+                let stopping = lead.status == Status::Stopping;
+                let stop = if lead.is_side_chat() {
                     let stop = icon_button(ui, icon::STOP, "Stop", false, !stopping).on_hover_text("Stop");
                     self.hot.insert("question-stop", stop.rect);
                     stop
                 } else {
                     ui.allocate_response(egui::Vec2::ZERO, Sense::hover())
                 };
-                self.stop_prompt(t, &stop, !stopping && stop_shortcut);
+                self.stop_prompt(lead, &stop, !stopping && stop_shortcut);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let send = ui.add_enabled(ready, primary_button(if last { "Send answer" } else { "Next" }));
                     self.hot.insert("question-send", send.rect);

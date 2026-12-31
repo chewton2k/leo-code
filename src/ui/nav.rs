@@ -78,7 +78,7 @@ impl App {
 
     fn still_there(&self, place: &Place) -> bool {
         let st = self.core.lock();
-        place.project.as_deref().is_none_or(|id| st.project(id).is_some()) && place.thread.as_deref().is_none_or(|id| st.thread(id).is_some())
+        place.project.as_deref().is_none_or(|id| id.is_empty() || st.project(id).is_some()) && place.thread.as_deref().is_none_or(|id| st.thread(id).is_some())
     }
 
     pub(super) fn go_back(&mut self, back: bool) {
@@ -174,6 +174,13 @@ mod tests {
         assert_eq!(app.thread.as_ref(), Some(&second));
         app.go_back(false);
         assert!(app.show_settings);
+        let global = app.core.new_thread("", Provider::Claude, "default", None);
+        app.open_thread(String::new(), global.clone());
+        app.navigate(&ctx);
+        app.open_thread(project.clone(), first.clone());
+        app.navigate(&ctx);
+        app.go_back(true);
+        assert_eq!(app.thread.as_ref(), Some(&global));
     }
 
     #[test]

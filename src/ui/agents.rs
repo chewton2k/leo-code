@@ -186,12 +186,14 @@ pub(crate) fn activity(t: &Thread) -> String {
 
 fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow>; AgentGroup::ALL.len()] {
     let mut sections: [Vec<AgentRow>; AgentGroup::ALL.len()] = std::array::from_fn(|_| Vec::new());
+    let workers = st.workers_by_lead();
     for t in st.threads.iter().filter(|t| !t.archived && !t.is_side_chat() && !t.is_worker()) {
         let Some((project_name, false)) = st.place(t) else { continue };
-        let asking = st.asking_worker(&t.id).filter(|_| t.status != Status::WaitingApproval);
+        let crew = workers.get(t.id.as_str()).map(Vec::as_slice).unwrap_or_default();
+        let asking = crew.iter().copied().find(|w| w.status == Status::WaitingApproval).filter(|_| t.status != Status::WaitingApproval);
         let (group, label) = match classify(st, t) {
             _ if asking.is_some() => (AgentGroup::NeedsAttention, "Approval needed"),
-            (AgentGroup::Finished | AgentGroup::Idle, _) if st.workers(&t.id).any(Thread::busy) => (AgentGroup::Working, "Working"),
+            (AgentGroup::Finished | AgentGroup::Idle, _) if crew.iter().any(|w| w.busy()) => (AgentGroup::Working, "Working"),
             own => own,
         };
         let quiet = st.quiet_minutes(t);

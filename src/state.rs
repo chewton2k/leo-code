@@ -1712,19 +1712,21 @@ impl State {
     pub fn crew<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Thread> {
         self.threads.iter().filter(move |t| t.parent.as_deref() == Some(id) || t.captain.as_ref().is_some_and(|c| c.home.as_deref() == Some(id)))
     }
-    pub fn workers<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Thread> {
-        self.threads.iter().filter(move |w| w.is_worker() && !w.archived && self.lead_of(w) == id)
-    }
-    fn lead_of<'a>(&'a self, t: &'a Thread) -> &'a str {
-        let mut at = t;
-        for _ in 0..self.threads.len() {
-            let Some(parent) = at.parent.as_deref().and_then(|id| self.thread(id)) else { break };
-            at = parent;
+    pub fn workers_by_lead(&self) -> std::collections::HashMap<&str, Vec<&Thread>> {
+        let by_id: std::collections::HashMap<&str, &Thread> = self.threads.iter().map(|t| (t.id.as_str(), t)).collect();
+        let mut workers: std::collections::HashMap<&str, Vec<&Thread>> = Default::default();
+        for worker in self.threads.iter().filter(|w| w.is_worker() && !w.archived) {
+            let mut lead = worker;
+            for _ in 0..self.threads.len() {
+                let Some(parent) = lead.parent.as_deref().and_then(|id| by_id.get(id)) else { break };
+                lead = parent;
+            }
+            workers.entry(lead.id.as_str()).or_default().push(worker);
         }
-        &at.id
+        workers
     }
-    pub fn asking_worker<'a>(&'a self, id: &'a str) -> Option<&'a Thread> {
-        self.workers(id).find(|w| w.status == Status::WaitingApproval)
+    pub fn asking_worker(&self, id: &str) -> Option<&Thread> {
+        self.workers_by_lead().remove(id)?.into_iter().find(|w| w.status == Status::WaitingApproval)
     }
     pub fn working(&self, id: &str) -> bool {
         let mut all = std::iter::once(id.to_string()).chain(self.descendants(id));

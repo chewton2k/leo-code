@@ -343,7 +343,7 @@ impl App {
         if let Some(t) = t.filter(|t| t.status == Status::WaitingApproval)
             && let Some((item, asked)) = composer::pending_question(t)
         {
-            self.question_composer(ui, t, item, &asked, false);
+            self.question_composer(ui, t, t, item, &asked, false);
             return;
         }
         let busy = t.is_some_and(|t| t.busy());

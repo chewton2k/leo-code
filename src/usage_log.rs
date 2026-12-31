@@ -411,6 +411,18 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
             read_paths.push(path);
         }
     }
+    let older_parents: Vec<&PathBuf> = read_paths.iter().filter_map(|path| match &cache.files[&*path.to_string_lossy()].data {
+        CachedData::Codex(fork) if fork.inherited_counts.is_none() => fork.parent.as_deref().filter(|id| !codex.contains_key(*id)),
+        _ => None,
+    }).filter_map(|id| codex_files.iter().find(|p| p.file_name().is_some_and(|name| name.to_string_lossy().contains(id)))).collect();
+    let mut older = HashMap::new();
+    for path in older_parents {
+        let Ok(meta) = fs::metadata(path) else { continue };
+        let stamp = FileStamp::from_meta(&meta);
+        if let Some(CachedData::Codex(rollout)) = cache.read(path, stamp, None, &mut dirty, || parse_codex_file(path, stamp.mtime_secs).map(CachedData::Codex)) {
+            older.insert(rollout.session.clone(), path);
+        }
+    }
     let rollout_at = |path: &Path| match &cache.files[&*path.to_string_lossy()].data {
         CachedData::Codex(rollout) => rollout,
         _ => unreachable!(),
@@ -432,7 +444,7 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
     rows.extend(responses.into_values().map(|(row, _)| row.clone()));
     for (_, path) in codex.values() {
         let rollout = rollout_at(path);
-        let parent = rollout.parent.as_ref().and_then(|id| codex.get(id)).map(|(_, path)| rollout_at(path));
+        let parent = rollout.parent.as_ref().and_then(|id| codex.get(id).map(|(_, path)| *path).or_else(|| older.get(id).copied())).map(|path| rollout_at(path));
         let inherited = rollout.inherited_counts.unwrap_or_else(|| parent.map_or(0, |parent| {
             rollout.counts.iter().zip(&parent.counts)
                 .take_while(|(a, b)| a.total == b.total && a.last == b.last)
@@ -1462,7 +1474,7 @@ mod tests {
     fn codex_forks_only_add_their_own_usage_and_sessions() {
         let tmp = TempDir::new();
         let count = codex_count(100, 100);
-        tmp.write(".codex/sessions/a.jsonl", [
+        tmp.write(".codex/sessions/rollout-parent.jsonl", [
             r#"{"type":"session_meta","payload":{"id":"parent"}}"#, &count,
         ].join("\n").as_bytes());
         tmp.write(".codex/sessions/b.jsonl", [
@@ -1473,6 +1485,9 @@ mod tests {
         ].join("\n").as_bytes());
         let rows = scan_fixture(&tmp.0, &tmp.store(), 0);
         assert_eq!(rows.iter().map(|row| (row.session.as_str(), row.tokens.input)).collect::<Vec<_>>(), [("active-fork", 10), ("parent", 100)]);
+        fs::File::options().write(true).open(tmp.0.join(".codex/sessions/rollout-parent.jsonl")).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        let recent = scan_fixture(&tmp.0, &tmp.store(), 1);
+        assert_eq!(recent.iter().map(|row| (row.session.as_str(), row.tokens.input)).collect::<Vec<_>>(), [("active-fork", 10)]);
     }
 
     #[test]
