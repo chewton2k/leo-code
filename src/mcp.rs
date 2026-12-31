@@ -1449,10 +1449,10 @@ fn delegate(
             .and_then(|p| p.effort.clone())
             .filter(|e| core.lock().efforts(prov, &model).contains(e))
             .unwrap_or_else(|| effort.into());
-        if prov == Provider::Copilot {
-            if let Some(why) = crate::copilot::refusal(&core.lock()) {
-                return Err(why.into());
-            }
+        if prov == Provider::Copilot
+            && let Some(why) = crate::copilot::refusal(&core.lock())
+        {
+            return Err(why.into());
         }
         if isolate && worktree.is_none() {
             // A checkout can run hooks. Check the key and limits again when it returns.
