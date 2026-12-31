@@ -3,6 +3,7 @@ use crate::state::{Item, Kind, Provider, QUESTION, Question, ShellCommand, State
 use copilot_sdk::{self as sdk, Client, ClientMode, CreateSessionOptions, ResumeSessionOptions, SessionId, session::Session};
 use serde_json::{Value, json};
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
     process::Stdio,
@@ -61,30 +62,63 @@ impl Account {
         (0..300).contains(&(now - self.observed)) && self.reset > now
     }
 
-    fn admit(&self, interactive: bool, consent: Option<&str>) -> Result<(), String> {
-        if self.unverified.is_none() && !self.fresh(unix_now()) {
-            return Err("Monthly quota is stale. Refresh Copilot in Usage.".into());
-        }
-        if self.paid && (!interactive || consent != Some(&self.login)) {
-            return Err(format!(
-                "GitHub allows additional usage for {}. Disable overage at GitHub for unattended work or consent in Settings for interactive turns.",
-                self.login
-            ));
+    fn admit(&self, interactive: bool, consent: Option<&str>, floor: f64) -> Result<(), String> {
+        let unbounded = self.paid || self.unverified.is_some();
+        if unbounded && (interactive || consent == Some(&self.login)) {
+            return Ok(());
         }
         if let Some(why) = &self.unverified {
-            return if interactive { Ok(()) } else { Err(why.clone()) };
+            return Err(why.clone());
         }
-        if self.left <= 0.0 && !self.paid {
+        if self.left <= 0.0 {
             return Err(EXHAUSTED.into());
+        }
+        if interactive {
+            return Ok(());
+        }
+        if self.reset <= unix_now() {
+            return Err("Copilot's monthly allowance is out of date. Refresh it in Usage.".into());
+        }
+        if self.left <= floor {
+            let more = if self.paid { " To let it go on, turn on Unattended use under GitHub Copilot in Settings." } else { "" };
+            return Err(format!("Copilot has {:.0}% of its monthly allowance left, so work that runs on its own waits.{more}", self.left));
         }
         Ok(())
     }
 }
 
+pub fn refusal(st: &State) -> Option<String> {
+    if !st.settings.copilot.enabled {
+        return Some("GitHub Copilot is off in Settings.".into());
+    }
+    match &st.copilot {
+        Some(q) => q.admit(false, st.settings.copilot_unattended.as_deref(), 5.0).err(),
+        None if st.copilot_error.is_empty() => Some("Copilot's monthly allowance is not known yet. Refresh it in Usage.".into()),
+        None => Some(st.copilot_error.clone()),
+    }
+}
+
 pub fn available(st: &State) -> bool {
-    st.settings.copilot.enabled
-        && st.copilot_error.is_empty()
-        && st.copilot.as_ref().is_some_and(|q| q.reset > unix_now() && !q.paid && q.left > 5.0)
+    refusal(st).is_none()
+}
+
+fn strongest_first(models: &mut [(String, String)]) {
+    models.sort_by_cached_key(|(id, _)| {
+        let id = id.strip_prefix("copilot:").unwrap_or(id).to_lowercase();
+        let maker = crate::core::model_maker(&id);
+        let strength = Reverse(maker.and_then(|p| crate::mcp::lead_rank(p, &id)));
+        let version: Vec<u32> = id
+            .split(['-', '.'])
+            .map(|part| part.split(|c: char| !c.is_ascii_digit()).next().unwrap_or_default())
+            .skip_while(|digits| digits.is_empty())
+            .take_while(|digits| (1..=2).contains(&digits.len()))
+            .filter_map(|digits| digits.parse().ok())
+            .collect();
+        let version = Reverse(if version.is_empty() { vec![u32::MAX] } else { version });
+        let place = maker.and_then(|p| Provider::ALL.iter().position(|q| *q == p)).unwrap_or(usize::MAX);
+        let line = id.split('-').next().unwrap_or_default().to_string();
+        (place, line, (maker == Some(Provider::Claude)).then_some(strength), version, strength)
+    });
 }
 
 pub fn models(st: &State) -> Vec<(String, String)> {
@@ -266,6 +300,7 @@ async fn account(client: &Client, session: &Session, login: String) -> Result<Ac
             models.push((format!("copilot:{id}"), name));
         }
     }
+    strongest_first(&mut models[1..]);
     let tiers = catalog.auto.into_iter().flat_map(|m| m.tiers).filter(|t| t.status.enabled).map(|t| t.id).collect();
     let credits = q.as_ref().is_ok_and(|q| q.is_tbb_user);
     if identity(client).await? != login {
@@ -274,7 +309,7 @@ async fn account(client: &Client, session: &Session, login: String) -> Result<Ac
     let (left, reset, observed, unverified) = match balance {
         Ok((left, reset, observed)) => (left, reset, observed, None),
         Err(why) => {
-            let why = format!("Copilot did not report a usable balance ({why}). Your own messages still go to Copilot. Unattended work waits.");
+            let why = format!("Copilot did not report a usable balance ({why}). Your own messages still go to Copilot. Work that runs on its own waits unless Unattended use is on under GitHub Copilot in Settings.");
             (0.0, 0, 0, Some(why))
         }
     };
@@ -1230,16 +1265,12 @@ impl Host {
             if let Some(&window) = q.windows.get(model) {
                 self.core.edit_turn(&self.id, self.turn, |t| t.context_window = window);
             }
-            let consent = self.core.lock().settings.copilot_overage.clone();
-            let admission = q.admit(t.interactive_turn == Some(self.turn) && !t.is_worker() && !t.harness.self_started, consent.as_deref());
-            let low = q.left <= if t.harness.self_started || t.harness.pokes > 0 { 10.0 } else { 5.0 }
-                && (t.is_worker() || t.interactive_turn != Some(self.turn));
+            let consent = self.core.lock().settings.copilot_unattended.clone();
+            let floor = if t.harness.self_started || t.harness.pokes > 0 { 10.0 } else { 5.0 };
+            let admission = q.admit(t.interactive_turn == Some(self.turn) && !t.is_worker() && !t.harness.self_started, consent.as_deref(), floor);
             let effort = q.effort(model, t.run_effort().map(String::as_str), t.session.is_some());
             remember(&self.core, Ok(q));
             admission?;
-            if low {
-                return Err("Copilot monthly allowance is below the unattended threshold. Work stopped.".into());
-            }
             if !verified {
                 return Err(format!("Copilot did not list {model} for {login}. Pick another model or Copilot Auto."));
             }
@@ -1528,18 +1559,14 @@ impl Reader {
             let q = account(client, session, login).await.inspect_err(|e| {
                 remember(core, Err(e.clone()));
             })?;
-            let consent = core.lock().settings.copilot_overage.clone();
-            let admission = q.admit(once.attended, consent.as_deref());
-            let low = !once.attended && q.left <= 10.0;
+            let consent = core.lock().settings.copilot_unattended.clone();
+            let admission = q.admit(once.attended, consent.as_deref(), 10.0);
             let verified = q.models.iter().any(|(id, _)| id.strip_prefix("copilot:") == Some(model));
             let efficiency = sdk::session_events::AutoTier::Efficiency;
             let cheaper = once.small && model == "auto" && q.tiers.iter().any(|id| id == efficiency.as_str());
             let effort = q.effort(model, Some(once.effort), false);
             remember(core, Ok(q));
             admission?;
-            if low {
-                return Err("Copilot monthly allowance is below the unattended threshold.".into());
-            }
             if !verified {
                 return Err(format!("Copilot did not list {model}. Pick another model or Copilot Auto."));
             }
@@ -1845,37 +1872,83 @@ mod tests {
     fn an_unverified_balance_lets_a_person_through_but_not_unattended_work() {
         let mut q = quota();
         (q.left, q.reset, q.observed, q.unverified) = (0.0, 0, 0, Some("no balance".into()));
-        assert!(q.admit(true, None).is_ok());
-        assert_eq!(q.admit(false, None), Err("no balance".into()));
-        q.paid = true;
-        assert!(q.admit(true, None).is_err());
-        assert!(q.admit(true, Some(&q.login)).is_ok());
-        q.paid = false;
+        for paid in [false, true] {
+            q.paid = paid;
+            assert_eq!(q.admit(true, None, 5.0), Ok(()));
+            assert_eq!(q.admit(false, None, 5.0), Err("no balance".into()));
+            assert_eq!(q.admit(false, Some("another"), 5.0), Err("no balance".into()));
+            assert_eq!(q.admit(false, Some(&q.login), 5.0), Ok(()));
+        }
         let mut st = State { copilot: Some(q), ..Default::default() };
         st.settings.copilot.enabled = true;
         assert!(!available(&st));
         assert_eq!(crate::ui::plan_limits(&st, Provider::Copilot)[0].1, None);
+        st.settings.copilot_unattended = Some("me@github.com".into());
+        assert!(available(&st));
     }
 
     #[test]
-    fn overage_is_account_bound_and_never_unattended() {
+    fn an_account_with_paid_usage_works_and_only_unattended_work_needs_consent_past_the_allowance() {
         let mut q = quota();
         q.paid = true;
-        assert!(q.admit(true, None).is_err());
-        assert!(q.admit(true, Some("another")).is_err());
-        assert!(q.admit(true, Some(&q.login)).is_ok());
-        assert!(q.admit(false, Some(&q.login)).is_err());
-        q.observed -= 301;
-        assert!(q.admit(true, Some(&q.login)).is_err());
+        assert_eq!(q.admit(true, None, 5.0), Ok(()));
+        assert_eq!(q.admit(false, None, 5.0), Ok(()));
+        q.left = 5.0;
+        assert_eq!(q.admit(true, None, 5.0), Ok(()));
+        assert!(q.admit(false, None, 5.0).unwrap_err().contains("Unattended use"));
+        q.left = 0.0;
+        assert_eq!(q.admit(true, None, 5.0), Ok(()));
+        assert_eq!(q.admit(false, None, 5.0), Err(EXHAUSTED.into()));
+        assert_eq!(q.admit(false, Some("another"), 5.0), Err(EXHAUSTED.into()));
+        assert_eq!(q.admit(false, Some(&q.login), 5.0), Ok(()));
+        q.paid = false;
+        assert_eq!(q.admit(true, Some(&q.login), 5.0), Err(EXHAUSTED.into()));
+        assert_eq!(q.admit(false, Some(&q.login), 5.0), Err(EXHAUSTED.into()));
+        q.left = 5.0;
+        assert_eq!(q.admit(true, None, 5.0), Ok(()));
+        assert!(q.admit(false, Some(&q.login), 5.0).is_err());
+    }
+
+    #[test]
+    fn copilot_is_available_until_its_allowance_runs_low_or_resets() {
         let mut st = State { copilot: Some(quota()), ..Default::default() };
+        assert!(!available(&st));
         st.settings.copilot.enabled = true;
+        assert!(available(&st));
+        st.copilot.as_mut().unwrap().paid = true;
         assert!(available(&st));
         st.copilot.as_mut().unwrap().observed -= 600;
         assert!(available(&st));
         st.copilot.as_mut().unwrap().left = 5.0;
         assert!(!available(&st));
+        st.copilot.as_mut().unwrap().left = 50.0;
         st.copilot.as_mut().unwrap().reset = unix_now() - 1;
+        assert!(!available(&st));
         assert_eq!(crate::ui::plan_limits(&st, Provider::Copilot)[0].1, None);
+        (st.copilot, st.copilot_error) = (None, "signed out".into());
+        assert_eq!(refusal(&st), Some("signed out".into()));
+    }
+
+    #[test]
+    fn newer_and_stronger_models_come_first() {
+        let sorted = |ids: &[&str]| {
+            let mut models: Vec<_> = ids.iter().map(|id| (format!("copilot:{id}"), String::new())).collect();
+            strongest_first(&mut models);
+            models.into_iter().map(|(id, _)| id["copilot:".len()..].to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            sorted(&[
+                "claude-sonnet-5.5", "gpt-5-mini", "claude-sonnet-5.6", "gemini-3-pro", "claude-opus-5.5", "grok-4", "claude-opus-5.6",
+                "gpt-6-luna", "claude-opus-4.10", "claude-opus-4.9", "claude-haiku-5.5", "gpt-4.1", "gemini-4-hydrogen", "claude-opus-5",
+                "gpt-6-sol", "gpt-6-astra", "claude-fable-5.2", "gpt-4o", "raptor-mini", "grok-5",
+            ]),
+            [
+                "claude-fable-5.2", "claude-opus-5.6", "claude-opus-5.5", "claude-opus-5", "claude-opus-4.10", "claude-opus-4.9",
+                "claude-sonnet-5.6", "claude-sonnet-5.5", "claude-haiku-5.5", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5-mini",
+                "gpt-4.1", "gpt-4o", "gemini-4-hydrogen", "gemini-3-pro", "grok-5", "grok-4", "raptor-mini",
+            ]
+        );
+        assert_eq!(sorted(&["claude-opus-5-5", "claude-opus-5-6", "claude-opus-4-20250514"]), ["claude-opus-5-6", "claude-opus-5-5", "claude-opus-4-20250514"]);
     }
 
     #[test]

@@ -1447,9 +1447,8 @@ fn delegate(
             .filter(|e| core.lock().efforts(prov, &model).contains(e))
             .unwrap_or_else(|| effort.into());
         if prov == Provider::Copilot {
-            let st = core.lock();
-            if !crate::copilot::available(&st) {
-                return Err("Copilot workers require fresh monthly quota above 5% and paid overage disabled at GitHub".to_string().into());
+            if let Some(why) = crate::copilot::refusal(&core.lock()) {
+                return Err(why.into());
             }
         }
         if isolate && worktree.is_none() {

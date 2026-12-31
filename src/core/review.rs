@@ -126,7 +126,7 @@ pub(crate) fn reviewer_for(provider: Provider) -> Provider {
     }
 }
 
-fn family(model: &str) -> Option<Provider> {
+pub(crate) fn model_maker(model: &str) -> Option<Provider> {
     let name = model.to_ascii_lowercase();
     let model = name.rsplit(['/', ':']).next().unwrap_or_default();
     if model.starts_with("claude-") {
@@ -147,12 +147,12 @@ impl Thread {
             return true;
         }
         let reviewing = match reviewer {
-            Provider::Copilot => family(copilot_model),
+            Provider::Copilot => model_maker(copilot_model),
             Provider::Claude | Provider::Codex => Some(reviewer),
             Provider::Agy => None,
         };
         let Some(reviewing) = reviewing else { return false };
-        let differs = |model: &String| family(model).is_some_and(|wrote| wrote != reviewing);
+        let differs = |model: &String| model_maker(model).is_some_and(|wrote| wrote != reviewing);
         match self.provider {
             Provider::Copilot => !self.served_models.is_empty() && self.served_models.iter().all(differs),
             Provider::Agy => differs(&self.model),
