@@ -322,13 +322,14 @@ pub(super) fn menu_choice(ui: &mut Ui, lead: Option<egui::Atom<'_>>, label: &str
     let font = egui::TextStyle::Button.resolve(ui.style());
     let full = ui.painter().layout_no_wrap(label.to_owned(), font, p().text).size().x;
     let mut atoms = egui::Atoms::new(egui::AtomExt::atom_shrink(label, true));
+    let taken = if lead.is_some() { 64.0 } else { 44.0 };
     if let Some(lead) = lead {
         atoms.push_left(lead);
     }
     let trail = if on { ico(icon::CHECK).color(p().text) } else { RichText::new(note).size(11.5).color(p().faint) };
     let response = ui.add(egui::Button::new(atoms).right_text(trail).truncate());
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), on, label));
-    if full > response.rect.width() - 64.0 { response.on_hover_text(label) } else { response }
+    if full > response.rect.width() - taken { response.on_hover_text(label) } else { response }
 }
 
 pub(super) fn menu_pick<T: PartialEq>(ui: &mut Ui, value: &mut T, option: T, label: &str) -> bool {
@@ -341,6 +342,7 @@ pub(super) fn menu_pick<T: PartialEq>(ui: &mut Ui, value: &mut T, option: T, lab
 }
 
 pub(super) fn menu_list(ui: &mut Ui) {
+    egui::containers::menu::menu_style(ui.style_mut());
     menu_rows(ui);
     ui.set_width(204.0);
     ui.spacing_mut().item_spacing.y = 1.0;
@@ -348,16 +350,17 @@ pub(super) fn menu_list(ui: &mut Ui) {
 
 pub(super) fn menu_switch(ui: &mut Ui, label: &str, on: &mut bool) -> egui::InnerResponse<(bool, egui::Rect)> {
     let size = egui::vec2(ui.available_width(), 34.0);
-    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+    let row = ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
         ui.add_space(10.0);
         let toggled = switch(ui, label, on);
         let at = ui.min_rect();
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        let text = ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.add_space(10.0);
-            ui.add(egui::Label::new(label).truncate().selectable(false));
+            ui.add(egui::Label::new(RichText::new(label).color(p().text)).truncate().selectable(false))
         });
-        (toggled, at)
-    })
+        egui::InnerResponse::new((toggled, at), text.inner)
+    });
+    row.inner
 }
 
 pub(super) fn dialog_button(ui: &mut Ui, label: &str, key: &str, danger: bool) -> egui::Response {
@@ -1763,6 +1766,26 @@ mod label_tests {
                 out.textures_delta.clear();
             }
             assert!((label.center().y - control.center().y).abs() <= 0.5, "{height}: {label:?} {control:?}");
+        }
+    }
+
+    #[test]
+    fn a_menu_row_is_picked_from_the_keyboard() {
+        for next in [egui::Key::Tab, egui::Key::ArrowDown] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut value = 0;
+            let mut changes = 0;
+            for key in [None, Some(egui::Key::Tab), None, Some(next), None, Some(egui::Key::Enter), None, Some(egui::Key::Enter), None] {
+                let events = key.map(|key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+                let mut out = ctx.run_ui(egui::RawInput { events: events.into_iter().collect(), ..Default::default() }, |ui| {
+                    menu_list(ui);
+                    changes += usize::from(menu_pick(ui, &mut value, 0, "First"));
+                    changes += usize::from(menu_pick(ui, &mut value, 1, "Second"));
+                });
+                out.textures_delta.clear();
+            }
+            assert_eq!((value, changes), (1, 1), "{next:?}");
         }
     }
 }
