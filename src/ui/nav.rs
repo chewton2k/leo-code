@@ -2,8 +2,11 @@ use super::*;
 use egui::{Event, MouseWheelUnit, PointerButton, TouchPhase};
 
 const KEPT: usize = 50;
-const SWIPE: f32 = 100.0;
-const GESTURE_GAP: f64 = 0.25;
+const SWIPE: f32 = 160.0;
+const SETTLE: f32 = 16.0;
+const MOMENTUM: f64 = 0.1;
+const STALE: f64 = 2.0;
+const ARROW: f32 = 20.0;
 
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct Place {
@@ -23,10 +26,42 @@ pub(super) struct Nav {
     ahead: Vec<Place>,
     here: Option<Place>,
     landing: bool,
+    swipe: Swipe,
+    arrow_back: bool,
+}
+
+#[derive(Default)]
+struct Swipe {
     across: f32,
     down: f32,
     spent: bool,
-    wheeled_at: f64,
+    touched_at: f64,
+    lifted_at: f64,
+}
+
+impl Swipe {
+    fn wheel(&mut self, now: f64, phase: TouchPhase, delta: egui::Vec2, scrolled: bool) -> Option<bool> {
+        self.touched_at = now;
+        if phase == TouchPhase::Start {
+            (self.across, self.down) = (0.0, 0.0);
+            self.spent = now - self.lifted_at < MOMENTUM;
+        }
+        self.spent |= scrolled;
+        self.across += delta.x;
+        self.down += delta.y.abs();
+        self.spent |= self.across.abs() + self.down >= SETTLE && self.across.abs() < 2.0 * self.down;
+        if !matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
+            return None;
+        }
+        let back = (phase == TouchPhase::End && !self.spent && self.across.abs() >= SWIPE).then_some(self.across > 0.0);
+        (self.spent, self.lifted_at) = (true, now);
+        back
+    }
+
+    fn pull(&self, now: f64) -> Option<(bool, f32)> {
+        let live = !self.spent && self.across.abs() >= SETTLE && now - self.touched_at < STALE;
+        live.then(|| (self.across > 0.0, (self.across.abs() / SWIPE).min(1.0)))
+    }
 }
 
 impl Nav {
@@ -43,21 +78,6 @@ impl Nav {
             self.past.remove(0);
         }
         self.ahead.clear();
-    }
-
-    fn swipe(&mut self, now: f64, delta: egui::Vec2, scrolled: bool) -> Option<bool> {
-        if now - self.wheeled_at > GESTURE_GAP {
-            (self.across, self.down, self.spent) = (0.0, 0.0, false);
-        }
-        self.wheeled_at = now;
-        self.spent |= scrolled;
-        self.across += delta.x;
-        self.down += delta.y.abs();
-        if self.spent || self.across.abs() < SWIPE || self.across.abs() < 2.0 * self.down {
-            return None;
-        }
-        self.spent = true;
-        Some(self.across > 0.0)
     }
 }
 
@@ -118,7 +138,7 @@ impl App {
         self.settings_tab = place.settings.unwrap_or(self.settings_tab);
     }
 
-    pub(super) fn navigate(&mut self, ctx: &egui::Context) {
+    pub(super) fn navigate(&mut self, ctx: &egui::Context, stage: egui::Rect) {
         if self.opening.is_none() {
             let place = self.place();
             self.nav.record(place);
@@ -129,16 +149,46 @@ impl App {
         }
         let (now, button, wheel, left) = ctx.input(|i| {
             let button = [(PointerButton::Extra1, true), (PointerButton::Extra2, false)].into_iter().find(|(b, _)| i.pointer.button_pressed(*b)).map(|(_, back)| back);
-            let wheel = i.events.iter().fold(None, |sum: Option<egui::Vec2>, event| match event {
-                Event::MouseWheel { unit: MouseWheelUnit::Point, delta, phase: TouchPhase::Start | TouchPhase::Move, .. } => Some(sum.unwrap_or_default() + *delta),
-                _ => sum,
-            });
+            let wheel: Vec<_> = i.events.iter().filter_map(|event| match event {
+                Event::MouseWheel { unit: MouseWheelUnit::Point, delta, phase, .. } => Some((*phase, *delta)),
+                _ => None,
+            }).collect();
             (i.time, button, wheel, i.smooth_scroll_delta().x)
         });
-        let swiped = wheel.and_then(|delta| self.nav.swipe(now, delta, delta.x.abs() > 0.5 && left == 0.0));
+        let lifting = wheel.iter().any(|(phase, _)| matches!(phase, TouchPhase::End | TouchPhase::Cancel));
+        let mut swiped = None;
+        for (phase, delta) in wheel {
+            let scrolled = !lifting && phase == TouchPhase::Move && delta.x.abs() > 0.5 && left == 0.0;
+            swiped = self.nav.swipe.wheel(now, phase, delta, scrolled).or(swiped);
+        }
         if let Some(back) = button.or(swiped) {
             self.go_back(back);
             ctx.request_repaint();
+        }
+        self.swipe_arrow(ctx, stage, now);
+    }
+
+    fn swipe_arrow(&mut self, ctx: &egui::Context, stage: egui::Rect, now: f64) {
+        let pull = self.nav.swipe.pull(now).filter(|(back, _)| !if *back { &self.nav.past } else { &self.nav.ahead }.is_empty());
+        if let Some((back, _)) = pull {
+            self.nav.arrow_back = back;
+        }
+        let shown = ctx.animate_value_with_time(egui::Id::new("swipe-arrow"), pull.map_or(0.0, |(_, far)| far), 0.08);
+        if shown <= 0.01 {
+            return;
+        }
+        let back = self.nav.arrow_back;
+        let toward = if back { 1.0 } else { -1.0 };
+        let edge = if back { stage.left() } else { stage.right() };
+        let center = egui::pos2(edge + toward * egui::lerp(-ARROW..=ARROW + 12.0, shown), stage.center().y);
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("swipe-arrow"))).with_clip_rect(stage);
+        let armed = shown >= 0.99;
+        painter.circle(center, ARROW, p().raised, Stroke::new(1.0, if armed { p().muted } else { p().line }));
+        let stroke = Stroke::new(1.8, if armed { p().text } else { p().muted });
+        let tip = center - egui::vec2(7.0 * toward, 0.0);
+        painter.line_segment([tip, center + egui::vec2(7.0 * toward, 0.0)], stroke);
+        for side in [-5.0, 5.0] {
+            painter.line_segment([tip, tip + egui::vec2(5.0 * toward, side)], stroke);
         }
     }
 }
@@ -158,40 +208,47 @@ mod tests {
         let second = app.core.new_thread(&project, Provider::Claude, "default", None);
         let ctx = egui::Context::default();
         app.open_thread(project.clone(), first.clone());
-        app.navigate(&ctx);
+        app.navigate(&ctx, egui::Rect::ZERO);
         app.open_thread(project.clone(), second.clone());
-        app.navigate(&ctx);
+        app.navigate(&ctx, egui::Rect::ZERO);
         app.show_settings = true;
-        app.navigate(&ctx);
+        app.navigate(&ctx, egui::Rect::ZERO);
         app.go_back(true);
         assert!(!app.show_settings && app.thread.as_ref() == Some(&second));
-        app.navigate(&ctx);
+        app.navigate(&ctx, egui::Rect::ZERO);
         app.go_back(true);
-        app.navigate(&ctx);
+        app.navigate(&ctx, egui::Rect::ZERO);
         assert_eq!(app.thread.as_ref(), Some(&first));
         app.go_back(false);
-        app.navigate(&ctx);
+        app.navigate(&ctx, egui::Rect::ZERO);
         assert_eq!(app.thread.as_ref(), Some(&second));
         app.go_back(false);
         assert!(app.show_settings);
         let global = app.core.new_thread("", Provider::Claude, "default", None);
         app.open_thread(String::new(), global.clone());
-        app.navigate(&ctx);
+        app.navigate(&ctx, egui::Rect::ZERO);
         app.open_thread(project.clone(), first.clone());
-        app.navigate(&ctx);
+        app.navigate(&ctx, egui::Rect::ZERO);
         app.go_back(true);
         assert_eq!(app.thread.as_ref(), Some(&global));
     }
 
     #[test]
-    fn a_swipe_counts_once_and_not_while_something_scrolls_sideways() {
-        let mut nav = Nav::default();
-        let right = egui::vec2(40.0, 2.0);
-        let steps: Vec<_> = (0..8).map(|n| nav.swipe(10.0 + f64::from(n) * 0.01, right, false)).collect();
-        assert_eq!(steps.iter().flatten().collect::<Vec<_>>(), [&true]);
-        assert_eq!(nav.swipe(11.0, egui::vec2(-150.0, 0.0), false), Some(false));
-        assert_eq!(nav.swipe(12.0, egui::vec2(60.0, 0.0), true), None);
-        assert_eq!(nav.swipe(12.1, egui::vec2(160.0, 0.0), false), None);
-        assert_eq!(nav.swipe(13.0, egui::vec2(120.0, 400.0), false), None);
+    fn a_swipe_goes_on_lift_and_never_from_scrolling_or_momentum() {
+        let mut swipe = Swipe::default();
+        let right = egui::vec2(60.0, 2.0);
+        let mut gesture = |start: f64, delta: egui::Vec2, moves: u32, scrolled: bool| {
+            swipe.wheel(start, TouchPhase::Start, egui::Vec2::ZERO, false);
+            for n in 1..=moves {
+                assert_eq!(swipe.wheel(start + f64::from(n) * 0.01, TouchPhase::Move, delta, scrolled), None);
+            }
+            (swipe.pull(start + 0.1), swipe.wheel(start + 0.2, TouchPhase::End, egui::Vec2::ZERO, false))
+        };
+        assert_eq!(gesture(10.0, right, 4, false), (Some((true, 1.0)), Some(true)));
+        assert_eq!(gesture(10.25, right, 4, false), (None, None));
+        assert_eq!(gesture(11.0, -right, 3, false), (Some((false, 1.0)), Some(false)));
+        assert_eq!(gesture(12.0, right, 2, false), (Some((true, 0.75)), None));
+        assert_eq!(gesture(13.0, right, 4, true), (None, None));
+        assert_eq!(gesture(14.0, egui::vec2(30.0, 100.0), 8, false), (None, None));
     }
 }

@@ -1584,6 +1584,10 @@ impl eframe::App for App {
             crate::mac::recheck_notifications();
         }
         self.follow_default();
+        let folder = self.project.as_ref().and_then(|id| self.core.lock().project(id).map(|p| p.path.clone()));
+        if let Some(folder) = folder {
+            self.git_history.warm_faces(&ctx, &folder);
+        }
         let (theme, background, background_strength, reduce_motion, zoom) = {
             let st = self.core.lock();
             crate::theme::set_reading(&st.settings.transcript_font, st.settings.transcript_size, st.settings.chat_width);
@@ -1681,7 +1685,7 @@ impl eframe::App for App {
             self.terminal_drawer(ui);
         }
         let changes_bottom = ui.available_rect_before_wrap().bottom();
-        egui::CentralPanel::default().frame(Frame::new().fill(p().page)).show(ui, |ui| {
+        let stage = egui::CentralPanel::default().frame(Frame::new().fill(p().page)).show(ui, |ui| {
             if remote_on {
                 self.side.card = false;
                 self.remote_main(ui);
@@ -1710,7 +1714,7 @@ impl eframe::App for App {
                 self.side.card = card;
                 self.main(ui, stop_shortcut);
             }
-        });
+        }).response.rect;
         let overlay_slide = ctx.animate_bool_responsive(
             egui::Id::new("changes-overlay").with("animation"),
             !remote_on && self.show_changes && overlay && !editor_workspace && !self.page_open(),
@@ -1726,7 +1730,7 @@ impl eframe::App for App {
         self.draw_toasts(&ctx);
         self.media_viewer_ui(&ctx);
         self.preview.settle(&ctx);
-        self.navigate(&ctx);
+        self.navigate(&ctx, stage);
         if self.draft_key() != self.draft_owner.as_deref() {
             ctx.request_repaint();
         }

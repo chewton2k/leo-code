@@ -1,5 +1,6 @@
 use crate::alerts::*;
 use egui::{Pos2, Vec2};
+pub use pulldown_cmark;
 use pulldown_cmark::Options;
 use std::ops::Range;
 

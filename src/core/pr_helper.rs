@@ -40,6 +40,7 @@ pub(crate) struct Edit {
     pub title: String,
     pub body: String,
     pub error: String,
+    pub tick: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -108,6 +108,8 @@ struct Detail {
     follow: bool,
     scroll_after: Option<Arc<PullInfo>>,
     edit: Option<helper::Edit>,
+    ticking: bool,
+    refs: Refs,
     confirm_merge: Option<(u64, String)>,
     merge_job: Option<MergeJob>,
     merge_error: Option<String>,
@@ -242,6 +244,99 @@ const BOX_TEXT: f32 = 40.0;
 const PULL_ROW_HEIGHT: f32 = 58.0;
 const FILE_ROW_HEIGHT: f32 = 34.0;
 const DETAIL_TABS: [(DetailTab, &str); 3] = [(DetailTab::Summary, "Summary"), (DetailTab::Timeline, "Timeline"), (DetailTab::Code, "Code")];
+
+pub(super) fn inset(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    Frame::new().inner_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        content(ui);
+    });
+}
+
+fn hash_word(text: &str, cursor: usize) -> Option<(usize, String)> {
+    let before: Vec<char> = text.chars().take(cursor).collect();
+    let start = before.iter().rposition(|c| c.is_whitespace() || *c == '(').map_or(0, |i| i + 1);
+    let query = before.get(start..)?.strip_prefix(&['#'])?;
+    (!query.is_empty() && !query.contains(&'#')).then(|| (start, query.iter().collect()))
+}
+
+#[derive(Default)]
+struct Refs {
+    job: Option<Job<Result<github::Listing, String>>>,
+    entries: Option<Vec<github::Entry>>,
+    sel: (String, usize),
+    dismissed: Option<usize>,
+}
+
+impl Refs {
+    fn menu(&mut self, ui: &Ui, id: egui::Id, text: &str, cwd: &str) -> Option<composer::Menu> {
+        let cursor = egui::TextEdit::load_state(ui.ctx(), id).and_then(|s| s.cursor.char_range()).map_or(text.chars().count(), |r| r.primary.index.into());
+        let Some((start, query)) = hash_word(text, cursor) else {
+            self.dismissed = None;
+            return None;
+        };
+        if self.dismissed == Some(start) {
+            return None;
+        }
+        if let Some(result) = self.job.as_ref().and_then(take) {
+            (self.job, self.entries) = (None, Some(result.map(|l| l.entries).unwrap_or_default()));
+        }
+        let Some(entries) = &self.entries else {
+            if self.job.is_none() {
+                let cwd = cwd.to_string();
+                self.job = Some(spawn_job(ui.ctx(), move || github::list(&cwd)));
+            }
+            return None;
+        };
+        let sel = if self.sel.0 == query { self.sel.1 } else { 0 };
+        composer::ref_menu(entries, start, cursor, &query, sel)
+    }
+
+    fn pick(ctx: &egui::Context, id: egui::Id, text: &mut String, menu: &composer::Menu, row: usize) {
+        let at = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(i, _)| i);
+        let (from, to) = (at(menu.start), at(menu.end));
+        let insert = menu.insert(row);
+        text.replace_range(from..to, insert);
+        if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+            let cursor = egui::text::CCursor::new(menu.start + insert.chars().count());
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+            state.store(ctx, id);
+        }
+    }
+
+    fn keys(&mut self, ui: &Ui, app: &App, id: egui::Id, text: &mut String, cwd: &str) {
+        if composer::ime_composing_for(ui, id) || !ui.memory(|m| m.has_focus(id)) && app.escape_text_edit != Some(id) {
+            return;
+        }
+        let Some(menu) = self.menu(ui, id, text, cwd) else { return };
+        let (up, down, pick, escape) = ui.input_mut(|i| {
+            let mut take = |key| i.consume_key(egui::Modifiers::NONE, key);
+            (take(Key::ArrowUp), take(Key::ArrowDown), take(Key::Enter) | take(Key::Tab), take(Key::Escape))
+        });
+        let count = menu.len();
+        let sel = (menu.sel + usize::from(down) + count - usize::from(up)) % count;
+        self.sel = (menu.key.clone(), sel);
+        if escape {
+            self.dismissed = Some(menu.start);
+        } else if pick {
+            Self::pick(ui.ctx(), id, text, &menu, sel);
+        }
+        if escape || pick {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+    }
+
+    fn popup(&mut self, ui: &Ui, app: &App, edit: &egui::Response, text: &mut String, cwd: &str) {
+        if !edit.has_focus() {
+            return;
+        }
+        let Some(menu) = self.menu(ui, edit.id, text, cwd) else { return };
+        composer::mark_menu_open(ui.ctx());
+        if let Some(row) = app.menu_popup(ui.ctx(), &menu, edit.rect.intersect(ui.clip_rect())) {
+            Self::pick(ui.ctx(), edit.id, text, &menu, row);
+            edit.request_focus();
+        }
+    }
+}
 
 fn compose_frame() -> Frame {
     Frame::new().stroke(Stroke::new(1.0, p().line)).fill(p().raised).corner_radius(12).inner_margin(Margin::symmetric(10, 8))
@@ -680,7 +775,7 @@ impl Browser {
         let pulls = self.list.as_ref().and_then(|r| r.as_ref().ok()).map(Vec::as_slice).unwrap_or_default();
         let mut picked = None;
         let mut refresh = false;
-        egui::ScrollArea::vertical().id_salt(("pulls-panel", &self.owner)).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("pulls-panel", &self.owner)).auto_shrink([false, true]).show(ui, |ui| inset(ui, |ui| {
             ui.horizontal(|ui| {
                 heading(ui, "This branch");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -775,7 +870,7 @@ impl Browser {
                     }
                 }
             }
-        });
+        }));
         if refresh {
             self.stale = true;
             self.list = self.list.take().filter(Result::is_ok);
@@ -857,6 +952,7 @@ impl Detail {
         }
         if self.preview.is_none()
             && self.edit.is_none()
+            && !self.ticking
             && self.loading.is_none()
             && self.checked.is_none_or(|at| self.error.is_none() && at.elapsed() > Duration::from_secs(60))
         {
@@ -894,12 +990,20 @@ impl Detail {
             (s.comment_posted.take(), s.unsent.take(), std::mem::take(&mut s.edited), s.edit_error.take(), s.clone())
         };
         if edited {
+            self.ticking = false;
             app.toast_as(Tone::Good, "Saved to GitHub");
             self.loading = None;
             self.checked = None;
         }
-        if edit_error.is_some() {
-            self.edit = edit_error;
+        match edit_error {
+            Some(failed) if failed.tick => {
+                (self.ticking, self.checked) = (false, None);
+                self.pull = Some(failed.original.clone());
+                app.toast_as(Tone::Bad, format!("Could not save the checkbox: {}", github::one_line(&failed.error, 200)));
+                ui.ctx().request_repaint();
+            }
+            Some(failed) => self.edit = Some(failed),
+            None => {}
         }
         if let Some(question) = unsent
             && self.question.is_empty()
@@ -939,7 +1043,7 @@ impl Detail {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
         let mut focus = false;
-        scroll.show(ui, |ui| {
+        scroll.show(ui, |ui| inset(ui, |ui| {
             ui.add_space(6.0);
             let title = github::clean_text(&pull.pr.title, 256);
             ui.add(egui::Label::new(RichText::new(&title).font(medium(16.0)).color(p().text)).wrap());
@@ -968,7 +1072,7 @@ impl Detail {
                 }
             }
             ui.add_space(8.0);
-        });
+        }));
         let top = ui.cursor().top();
         self.compose_box(ui, app, &target, &pull, &state, signed, busy, focus, &mut start);
         let used = ui.cursor().top() - top;
@@ -1273,41 +1377,28 @@ impl Detail {
             choice(ui, &mut self.asking, &[(false, "Comment"), (true, "Ask agent")]);
             ui.add_space(6.0);
             if self.asking {
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.question)
-                        .id_salt(("pr-ask", &pull.pr.url))
-                        .hint_text("Ask about this PR…")
-                        .frame(Frame::NONE)
-                        .min_size(egui::vec2(0.0, BOX_TEXT))
-                        .desired_width(f32::INFINITY),
-                );
+                let id = egui::Id::new(("pr-ask", &pull.pr.url));
+                let ready = !busy && !self.question.trim().is_empty();
+                let mut ask = !composer::ime_composing_for(ui, id)
+                    && ui.memory(|m| m.has_focus(id))
+                    && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, Key::Enter));
+                let edit = egui::ScrollArea::vertical().id_salt("pr-ask-scroll").max_height(120.0).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.question)
+                            .id(id)
+                            .hint_text("Ask about this PR…")
+                            .frame(Frame::NONE)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY),
+                    )
+                }).inner;
                 if self.question.is_empty() {
                     self.finding = None;
                 }
                 if focus {
                     edit.request_focus();
                 }
-                let ready = !busy && !self.question.trim().is_empty();
-                let mut ask = ready && edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for action in [Action::Explain, Action::Review] {
-                        let button = egui::Button::new(RichText::new(action.label()).size(12.0).color(p().muted))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::new(1.0, p().line))
-                            .corner_radius(13)
-                            .min_size(egui::vec2(0.0, 26.0));
-                        let response = ui.add_enabled(!busy, button);
-                        if response.clicked() && !response.double_clicked() {
-                            *start = Some((action, String::new()));
-                            self.to_top = true;
-                        }
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ask |= icon_button(ui, icon::ARROW_UP, "Ask", ready, ready).on_hover_text("Ask").clicked();
-                    });
-                });
                 let (allowed, mut choice) = {
                     let st = app.core.lock();
                     let t = target.thread.as_deref().and_then(|id| st.thread(id));
@@ -1326,7 +1417,31 @@ impl Detail {
                     (allowed, choice)
                 };
                 let before = choice.clone();
-                ui.push_id("pr-model", |ui| app.pick_from(ui, &mut choice, false, &allowed));
+                let one_line = ui.available_width() >= 300.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for action in [Action::Explain, Action::Review] {
+                        let button = egui::Button::new(RichText::new(action.label()).size(12.0).color(p().muted))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0, p().line))
+                            .corner_radius(13)
+                            .min_size(egui::vec2(0.0, 26.0));
+                        let response = ui.add_enabled(!busy, button);
+                        if response.clicked() && !response.double_clicked() {
+                            *start = Some((action, String::new()));
+                            self.to_top = true;
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ask |= icon_button(ui, icon::ARROW_UP, "Ask", ready, ready).on_hover_text("Ask").clicked();
+                        if one_line {
+                            ui.push_id("pr-model", |ui| app.pick_from(ui, &mut choice, false, &allowed));
+                        }
+                    });
+                });
+                if !one_line {
+                    ui.push_id("pr-model", |ui| app.pick_from(ui, &mut choice, false, &allowed));
+                }
                 if choice != before {
                     let mut settings = app.core.lock().settings.clone();
                     settings.pr_provider = (choice.1 != AUTO).then_some(choice.0);
@@ -1349,6 +1464,7 @@ impl Detail {
         let ready = !posting && !self.comment.trim().is_empty();
         let mut send = ready && ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
         ui.data_mut(|d| d.insert_temp(egui::Id::new(COMMENT_BOX), id));
+        self.refs.keys(ui, app, id, &mut self.comment, &target.cwd);
         let edit = egui::ScrollArea::vertical().id_salt("pr-comment-scroll").max_height(120.0).show(ui, |ui| {
             ui.add_enabled(
                 !posting,
@@ -1356,7 +1472,7 @@ impl Detail {
                     .id(id)
                     .hint_text("Write a comment…")
                     .frame(Frame::NONE)
-                    .desired_rows(1)
+                    .desired_rows(3)
                     .min_size(egui::vec2(0.0, BOX_TEXT))
                     .desired_width(f32::INFINITY),
             )
@@ -1364,6 +1480,7 @@ impl Detail {
         if std::mem::take(&mut self.focus_box) {
             edit.request_focus();
         }
+        self.refs.popup(ui, app, &edit, &mut self.comment, &target.cwd);
         if edit.changed() {
             self.adjusted = false;
         }
@@ -1433,13 +1550,14 @@ impl Detail {
                 let edit = ui.add_enabled(!busy, egui::Button::new(ico(icon::PENCIL_SIMPLE).size(13.0).color(p().muted)).frame_when_inactive(false));
                 edit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !busy, "Edit description"));
                 if edit.on_hover_text("Edit description").clicked() {
-                    self.edit = Some(helper::Edit { original: pull.clone(), title: pull.pr.title.clone(), body: pull.body.clone(), error: String::new() });
+                    self.edit = Some(helper::Edit { original: pull.clone(), title: pull.pr.title.clone(), body: pull.body.clone(), error: String::new(), tick: false });
                     focus_edit = true;
                 }
             }
         });
         if let Some(edit) = &mut self.edit {
             let id = egui::Id::new(("pr-description", &pull.pr.url));
+            self.refs.keys(ui, app, id, &mut edit.body, &target.cwd);
             let escape = app.escape_text_edit.is_some_and(|focused| focused == id || focused == id.with("title"))
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
             ui.add(egui::TextEdit::singleline(&mut edit.title).id(id.with("title")).hint_text("Title").margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY));
@@ -1448,6 +1566,7 @@ impl Detail {
                 if focus_edit {
                     body.request_focus();
                 }
+                self.refs.popup(ui, app, &body, &mut edit.body, &target.cwd);
             });
             if !edit.error.is_empty() {
                 ui.add(egui::Label::new(RichText::new(&edit.error).color(p().bad)).wrap());
@@ -1469,7 +1588,19 @@ impl Detail {
             if body.is_empty() {
                 ui.label(RichText::new("No description.").color(p().muted));
             } else {
-                rich(ui, &mut app.side_md, "pull-body", &body);
+                let cut = pull.body.len() > 16_000;
+                let tickable = pull.mine && !busy && !state.posting && !self.ticking && github::ticked(&pull.body, &body, cut, 0).is_some();
+                let mut clicked = None;
+                rich_ticking(ui, &mut app.side_md, "pull-body", &body, tickable.then_some(&mut clicked));
+                if let Some(next) = clicked.and_then(|at| github::ticked(&pull.body, &body, cut, at)) {
+                    let edit = helper::Edit { original: pull.clone(), title: pull.pr.title.clone(), body: next.clone(), error: String::new(), tick: true };
+                    if app.core.post_pull_edit(target.clone(), edit) {
+                        self.ticking = true;
+                        self.loading = None;
+                        self.pull = Some(Arc::new(PullInfo { body: next, ..(**pull).clone() }));
+                        ui.ctx().request_repaint();
+                    }
+                }
             }
         }
         section_end(ui);
@@ -2292,9 +2423,13 @@ fn delta_style(delta: Delta) -> Option<(&'static str, Color32)> {
 }
 
 pub(super) fn rich(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str) {
+    rich_ticking(ui, cache, id, text, None);
+}
+
+fn rich_ticking(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, tick: Option<&mut Option<usize>>) {
     ui.scope(|ui| {
         ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(13.0));
-        super::thread::markdown(ui, cache, id, text, p().text, false);
+        super::thread::markdown_ticking(ui, cache, id, text, p().text, false, tick);
     });
     ui.ctx().output_mut(|out| {
         out.commands.retain(|command| !matches!(command, egui::OutputCommand::OpenUrl(open) if !(open.url.starts_with("https://") || open.url.starts_with("http://"))));
@@ -2789,7 +2924,7 @@ mod tests {
         info.body = "## Why\n\n- **retries**".into();
         let shown = Arc::new(info.clone());
         let (mut app, mut browser, ctx) = opened(&dir, info, DetailTab::Summary, Arc::new((vec![], false)));
-        browser.detail.as_mut().unwrap().edit = Some(helper::Edit { original: shown.clone(), title: "Title".into(), body: shown.body.clone(), error: "GitHub said no".into() });
+        browser.detail.as_mut().unwrap().edit = Some(helper::Edit { original: shown.clone(), title: "Title".into(), body: shown.body.clone(), error: "GitHub said no".into(), tick: false });
         panel(&ctx, &mut app, &mut browser, vec![]);
         let text = panel(&ctx, &mut app, &mut browser, vec![]);
         assert!(["## Why", "**retries**", "Save", "Cancel", "GitHub said no"].iter().all(|word| text.contains(word)), "{text}");

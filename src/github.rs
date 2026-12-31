@@ -522,6 +522,32 @@ pub fn fix_request(pr: &Pr, logs: &[String], trusted_only: bool) -> String {
 }
 
 const BODY_CAP: usize = 16 << 10;
+
+pub fn tasks(markdown: &str) -> Vec<(bool, std::ops::Range<usize>)> {
+    use egui_commonmark::{parser_options, pulldown_cmark::{Event, Parser}};
+    Parser::new_ext(markdown, parser_options())
+        .into_offset_iter()
+        .filter_map(|(event, span)| match event {
+            Event::TaskListMarker(done) => Some((done, span)),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn ticked(body: &str, shown: &str, cut: bool, at: usize) -> Option<String> {
+    let (real, seen) = (tasks(body), tasks(shown));
+    if cut || real.len() != seen.len() || seen.iter().zip(&real).any(|(a, b)| a.0 != b.0) {
+        return None;
+    }
+    let (done, span) = real.get(at)?;
+    let mark = span.start + 1..span.start + 2;
+    if !matches!(body.as_bytes().get(span.start..span.start + 3), Some([b'[', _, b']'])) {
+        return None;
+    }
+    let mut body = body.to_string();
+    body.replace_range(mark, if *done { " " } else { "x" });
+    Some(body)
+}
 const LISTED: &str = "100";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -906,6 +932,17 @@ fn slug(number: u64, title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ticking_a_task_changes_only_its_own_marker() {
+        let body = "Do\r\n\r\n- [ ] one\r\n\r\n```\r\n- [ ] code\r\n```\r\n\r\n<!-- - [ ] hidden -->\r\n\r\n- [x] two\r\n- [ ] three\r\n";
+        let shown = readable(body, 16_000);
+        assert_eq!(ticked(body, &shown, false, 2), Some(body.replace("[ ] three", "[x] three")));
+        assert_eq!(ticked(body, &shown, false, 1), Some(body.replace("[x] two", "[ ] two")));
+        assert_eq!(ticked(body, &shown, false, 3), None);
+        assert_eq!(ticked(body, &shown, true, 0), None);
+        assert_eq!(ticked(body, "- [ ] one", false, 0), None);
+    }
 
     #[test]
     fn a_description_reads_as_markdown_without_html_or_loaded_pictures() {

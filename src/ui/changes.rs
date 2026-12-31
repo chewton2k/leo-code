@@ -1973,6 +1973,9 @@ impl App {
         });
         if let Some(surface) = close {
             self.close_surface(surface);
+            if self.editor.opened.is_empty() {
+                self.set_panel(false);
+            }
         }
     }
 

@@ -1145,7 +1145,7 @@ fn column_in(ui: &mut Ui, covered: f32, max: f32, f: impl FnOnce(&mut Ui)) {
     let rect = rect.with_min_x(min).with_max_x(max);
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.set_width(rect.width());
-        ui.set_clip_rect(rect.with_min_y(clip.top()).with_max_y(clip.bottom()).intersect(clip));
+        ui.set_clip_rect(rect.expand2(egui::vec2(10.0, 0.0)).with_min_y(clip.top()).with_max_y(clip.bottom()).intersect(clip));
         f(ui);
     });
 }

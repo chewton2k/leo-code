@@ -142,6 +142,14 @@ impl App {
         read.map_or_else(Vec::new, |(_, facts)| lines(facts, &checks, providers))
     }
 
+    pub(super) fn prefetch_setup(&mut self, ctx: &egui::Context, projects: &[crate::state::Project]) {
+        if self.setup.job.is_none()
+            && let Some(next) = projects.iter().find(|p| !self.setup.read.contains_key(&p.id))
+        {
+            self.setup_lines(ctx, &next.id);
+        }
+    }
+
     pub(super) fn setup_rows(&mut self, ui: &mut Ui, project: &str) {
         let lines = self.setup_lines(ui.ctx(), project);
         if lines.is_empty() {
