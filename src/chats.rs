@@ -514,7 +514,7 @@ fn workspace_path(uri: &str) -> Option<String> {
 
 const AGY_SUMMARIES: &str = "conversation_summaries.db";
 
-fn agy_summaries(home: &Path) -> Option<Vec<Value>> {
+fn agy_query(home: &Path) -> Option<Command> {
     plain_file(&home.join(AGY_SUMMARIES))?;
     let mut cmd = Command::new("/usr/bin/sqlite3");
     cmd.current_dir(home).args(["-safe", "-noinit", "-nofollow", "-readonly", "-json"]);
@@ -529,6 +529,11 @@ fn agy_summaries(home: &Path) -> Option<Vec<Value>> {
     }
     cmd.arg("SELECT conversation_id, substr(title, 1, 80) AS title, workspace_uris FROM conversation_summaries \
              WHERE non_top_level = 0 AND parent_conversation_id = '' AND spawner_conversation_id = '' AND length(workspace_uris) <= 16384");
+    Some(cmd)
+}
+
+fn agy_summaries(home: &Path) -> Option<Vec<Value>> {
+    let mut cmd = agy_query(home)?;
     let (status, out, _) = crate::env::run_capped(&mut cmd, std::time::Duration::from_secs(5), BYTES as usize).ok()?;
     if !status.success() {
         return None;
@@ -738,7 +743,8 @@ pub(crate) mod tests {
         agy_chat(&dir, "55555555-5555-4555-8555-555555555555", "vscode-remote://made-up/work", (0, "", ""));
 
         let found = find(&homes(&dir), &[]);
-        assert_eq!(found.unreadable, 0);
+        let why = agy_query(&dir.0.join(".gemini/antigravity-cli")).unwrap().output().unwrap();
+        assert_eq!(found.unreadable, 0, "{} {}", why.status, String::from_utf8_lossy(&why.stderr));
         let seen: Vec<_> = found.chats.iter().map(|c| (c.provider, c.session.as_str(), c.cwd.as_str(), c.title.as_str(), c.model.as_str(), c.messages)).collect();
         assert_eq!(seen, [(Provider::Agy, CLAUDE, "/work/made up", "Count files", "default", 2)]);
         assert_eq!(said_and_done(&found.chats[0]), [

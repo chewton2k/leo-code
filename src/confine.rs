@@ -69,7 +69,7 @@ pub(crate) fn reap(mark: &str) -> bool {
             if pid <= 1 || others.contains(&pid) {
                 continue;
             }
-            if allowed(pid, &inside) == Some(true) && allowed(pid, &outside) == Some(false) {
+            if allowed(pid, &outside) == Some(false) && allowed(pid, &inside) == Some(true) {
                 unsafe { libc::kill(pid, libc::SIGKILL) };
                 found_at = Instant::now();
             } else {
