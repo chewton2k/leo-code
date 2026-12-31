@@ -1,5 +1,5 @@
 use crate::core::{Core, TurnEnd, unix_now};
-use crate::state::{Item, Kind, Provider, QUESTION, Question, State, Status, Thread, thread_dir};
+use crate::state::{Item, Kind, Provider, QUESTION, Question, ShellCommand, State, Status, Step, StepStatus, Thread, thread_dir, truncate};
 use copilot_sdk::{self as sdk, Client, ClientMode, CreateSessionOptions, ResumeSessionOptions, SessionId, session::Session};
 use serde_json::{Value, json};
 use std::{
@@ -19,6 +19,10 @@ pub const EXHAUSTED: &str = "Monthly Copilot usage limit reached";
 const WAIT: Duration = Duration::from_secs(30);
 const COMPACTED: &str = "Compacted the earlier conversation";
 const COMPACT_LIMIT: Duration = Duration::from_secs(600);
+const DENIED: &str = "Denied by leo's tool gate";
+const TOOLS: [&str; 7] = ["view", "skill", "edit", "create", "bash", "ask_user", "exit_plan_mode"];
+const OPEN_TOOLS: [&str; 5] = ["grep", "glob", "web_fetch", "web_search", "sql"];
+const LEO_RUN: &str = "leo-leo_run";
 
 pub struct Account {
     pub login: String,
@@ -131,10 +135,15 @@ fn run<T>(path: &Path, track: Option<&Core>, host: Option<&Host>, work: impl Asy
             h.core.copilot.lock().unwrap().insert(h.id.clone(), Active { turn: h.turn, pid, pending: HashMap::new(), steering: None });
         }
         let result = async {
+            if host.is_some_and(|h| !h.active()) {
+                return Err("Copilot turn stopped".into());
+            }
             let client = Client::from_streams(ClientMode::Empty, child.stdout.take().unwrap(), child.stdin.take().unwrap(), "/".into())
                 .map_err(rpc("stdio"))?;
             let login = timeout(WAIT, async {
-                client.verify_protocol_version().await.map_err(rpc("connect / protocol negotiation"))?;
+                client.verify_protocol_version().await.map_err(|e| {
+                    format!("The Copilot CLI did not start for leo ({:?}). It may be too old. Run copilot update, then try again.", e.kind())
+                })?;
                 if client.protocol_version().is_none() {
                     return Err("Copilot did not report a protocol version".into());
                 }
@@ -283,6 +292,27 @@ async fn set_effort(session: &Session, effort: Option<String>) -> Result<(), Str
     Ok(())
 }
 
+fn spent(d: &Value) -> bool {
+    d["errorType"] == "quota"
+        || d["statusCode"] == 402
+        || d["errorType"] == "rate_limit" && d["errorCode"].as_str().is_some_and(|code| code.starts_with("user_")) && d["retryAfterSeconds"].as_f64().is_some_and(|s| s > 0.0)
+}
+
+fn exhausted(core: &Core, d: &Value) {
+    core.update(|st| {
+        if let Some(q) = &mut st.copilot {
+            q.left = 0.0;
+            if let Some(wait) = d["retryAfterSeconds"].as_f64().filter(|s| *s > 0.0) {
+                q.reset = unix_now() + wait.ceil() as i64;
+            }
+        }
+    });
+}
+
+pub(crate) fn reset_at(why: &str, stored: Option<i64>) -> Option<i64> {
+    stored.filter(|_| why == EXHAUSTED)
+}
+
 fn remember(core: &Core, result: Result<Account, String>) -> bool {
     if let Ok(q) = &result
         && q.unverified.is_none()
@@ -320,10 +350,12 @@ pub fn read_usage(core: &Arc<Core>) -> bool {
     remember(core, result)
 }
 
+type Answers = Vec<Vec<String>>;
+
 pub struct Active {
     pub turn: u64,
     pub pid: u32,
-    pending: HashMap<String, oneshot::Sender<Option<String>>>,
+    pending: HashMap<String, oneshot::Sender<Option<Answers>>>,
     steering: Option<mpsc::Sender<Steer>>,
 }
 
@@ -351,6 +383,7 @@ struct Host {
     walls: OnceLock<Vec<PathBuf>>,
     planning: AtomicBool,
     custom: bool,
+    servers: OnceLock<Vec<String>>,
 }
 
 pub fn interrupt(core: &Core, id: &str, turn: u64) {
@@ -361,21 +394,41 @@ pub fn interrupt(core: &Core, id: &str, turn: u64) {
     }
 }
 
-pub fn answer(core: &Core, id: &str, turn: u64, request: &str, allow: bool, answers: Option<Vec<Vec<String>>>) -> bool {
+pub fn answer(core: &Core, id: &str, turn: u64, request: &str, allow: bool, answers: Option<Answers>) -> bool {
     let tx = core.copilot.lock().unwrap().get_mut(id).filter(|a| a.turn == turn).and_then(|a| a.pending.remove(request));
     let answer = match answers {
-        Some(a) => a.into_iter().flatten().next().filter(|s| !s.is_empty()),
-        None => allow.then(String::new),
+        Some(a) => Some(a).filter(|a| a.iter().flatten().any(|s| !s.trim().is_empty())),
+        None => allow.then(Vec::new),
     };
     tx.is_some_and(|tx| tx.send(answer).is_ok())
 }
 
+fn user_servers(found: &[sdk::rpc::DiscoveredMcpServer]) -> Vec<(String, sdk::McpServerConfig)> {
+    use sdk::session_events::McpServerSource as Source;
+    found
+        .iter()
+        .filter(|s| s.enabled && s.name != "leo" && matches!(s.source, Source::User | Source::Plugin))
+        .filter_map(|s| {
+            let mut config = s.configuration.clone()?;
+            let kind = if config["url"].is_string() { "http" } else { "stdio" };
+            config.as_object_mut()?.entry("type").or_insert(json!(kind));
+            Some((s.name.clone(), serde_json::from_value(config).ok()?))
+        })
+        .collect()
+}
+
 async fn open(client: &Client, host: Option<Arc<Host>>, reader: Option<Arc<Reader>>, resume: Option<String>, cwd: &str, model: &str) -> Result<Session, String> {
     let custom = host.as_ref().is_some_and(|h| h.custom);
-    let request = sdk::rpc::McpDiscoverRequest { working_directory: Some(cwd.into()), ..Default::default() };
-    let found = client.rpc().mcp().discover(request).await.map_err(rpc("mcp.discover"))?;
+    let keep = host.as_ref().is_some_and(|h| h.keeps_servers());
+    let mut request = sdk::rpc::McpDiscoverOptions::new().working_directory(cwd);
+    if keep {
+        request = request.include_configuration(true);
+    }
+    let found = client.rpc().mcp().discover_with_options(request).await.map_err(rpc("mcp.discover"))?;
+    let kept = if keep { user_servers(&found.servers) } else { vec![] };
     let mut theirs: Vec<String> = vec!["github-mcp-server".into(), "github".into()];
     theirs.extend(found.servers.into_iter().map(|s| s.name).filter(|name| host.is_none() || name != "leo"));
+    theirs.retain(|name| !kept.iter().any(|(k, _)| k == name));
     macro_rules! configure {
         ($o:ident) => {{
             $o.working_directory = Some(cwd.into());
@@ -409,7 +462,13 @@ async fn open(client: &Client, host: Option<Arc<Host>>, reader: Option<Arc<Reade
                     $o.system_message = Some(sdk::SystemMessageConfig::new().with_content(hints));
                 }
                 drop(st);
+                let _ = h.servers.set(kept.iter().map(|(name, _)| name.clone()).collect());
                 h.configure(cwd, &mut $o.permissions, &mut $o.hooks, &mut $o.interaction, &mut $o.tools, &mut $o.mcp)?;
+                if !kept.is_empty() {
+                    $o.tools.search = Some(sdk::ToolSearchConfig::new().with_enabled(false));
+                    $o.mcp.oauth_token_storage = Some("persistent".into());
+                    $o.mcp.servers.get_or_insert_default().extend(kept);
+                }
             }
             if let Some(r) = reader {
                 r.configure(&mut $o.permissions, &mut $o.hooks, &mut $o.tools)?;
@@ -420,7 +479,10 @@ async fn open(client: &Client, host: Option<Arc<Host>>, reader: Option<Arc<Reade
         let mut options = ResumeSessionOptions::new(SessionId::new(id));
         options.continue_pending_work = Some(false);
         configure!(options);
-        client.resume_session(options).await.map_err(rpc("session.resume"))
+        client.resume_session(options).await.map_err(|e| match e.kind() {
+            sdk::ErrorKind::Session(sdk::SessionErrorKind::NotFound(_)) => format!("Copilot could not find the earlier conversation, {}", crate::core::LOST_SESSION),
+            _ => rpc("session.resume")(e),
+        })
     } else {
         let mut options = CreateSessionOptions::default();
         configure!(options);
@@ -429,14 +491,46 @@ async fn open(client: &Client, host: Option<Arc<Host>>, reader: Option<Arc<Reade
 }
 
 use crate::gate::{self, Verdict};
-use sdk::handler::{ExitPlanModeHandler, ExitPlanModeResult, PermissionHandler, PermissionResult, UserInputHandler, UserInputResponse};
+use sdk::handler::{ElicitationHandler, ExitPlanModeHandler, ExitPlanModeResult, PermissionHandler, PermissionResult, UserInputHandler, UserInputResponse};
 use sdk::hooks::{HookContext, PreToolUseInput, PreToolUseOutput, SessionHooks};
 
 fn field<'a>(input: &'a Value, name: &str) -> Option<&'a str> {
     input[name].as_str().filter(|s| !s.trim().is_empty() && !s.contains('\0'))
 }
 
-fn action(name: &str, input: &Value) -> Option<(&'static str, Value)> {
+fn user_tool(name: &str, servers: &[String]) -> Option<String> {
+    let same = |a: u8, b: u8| a == b || !a.is_ascii_alphanumeric() && !b.is_ascii_alphanumeric();
+    let hosts = |s: &&String| {
+        name.len() > s.len() + 1 && name.as_bytes()[s.len()] == b'-' && s.bytes().zip(name.bytes()).all(|(a, b)| same(a, b))
+    };
+    let server = servers.iter().filter(hosts).max_by_key(|s| s.len())?;
+    Some(format!("mcp__{server}__{}", &name[server.len() + 1..]))
+}
+
+fn todo_query(query: &str) -> bool {
+    let mut bare = String::new();
+    let mut quoted = false;
+    for c in query.chars() {
+        if c == '\'' {
+            quoted = !quoted;
+        } else if !quoted {
+            bare.push(c.to_ascii_lowercase());
+        }
+    }
+    let words = |s: &str| s.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>();
+    let mut statements = bare.split(';').map(words).filter(|w| !w.is_empty()).peekable();
+    !quoted
+        && !["--", "/*", "\"", "`", "["].iter().any(|mark| bare.contains(mark))
+        && statements.peek().is_some()
+        && statements.all(|w| {
+            ["insert", "update", "delete", "select"].contains(&w[0].as_str()) && w.iter().any(|w| w == "todos" || w == "todo_deps")
+        })
+}
+
+fn action(name: &str, input: &Value, servers: &[String]) -> Option<(String, Value)> {
+    if let Some(tool) = user_tool(name, servers) {
+        return Some((tool, input.clone()));
+    }
     let v = input.as_object()?;
     if ["requestSandboxBypass", "requestSandboxPermissive", "dangerouslyDisableSandbox", "run_in_background", "detach"]
         .iter()
@@ -445,7 +539,7 @@ fn action(name: &str, input: &Value) -> Option<(&'static str, Value)> {
     {
         return None;
     }
-    Some(match name {
+    let (tool, input) = match name {
         "bash" if !v.contains_key("cwd") && !v.contains_key("working_directory") && input["mode"] != "async" => {
             ("Bash", json!({"command":field(input,"command")?}))
         }
@@ -460,17 +554,47 @@ fn action(name: &str, input: &Value) -> Option<(&'static str, Value)> {
         "mcp" if input["serverName"] == "leo" && matches!(input["toolName"].as_str(), Some("leo_run" | "leo-leo_run")) => {
             ("mcp__leo__leo_run", json!({"code":field(&input["args"],"code")?}))
         }
-        "ask_user" if field(input, "question").is_some() => ("AskUserQuestion", input.clone()),
+        "mcp" => {
+            let server = field(input, "serverName").filter(|s| servers.iter().any(|known| known == s))?;
+            return Some((format!("mcp__{server}__{}", field(input, "toolName")?), input["args"].clone()));
+        }
+        "grep" | "glob" if !v.contains_key("paths") => {
+            let pattern = field(input, "pattern")?;
+            if name == "glob" && (pattern.starts_with(['/', '~']) || pattern.contains("..")) {
+                return None;
+            }
+            let path = if input["path"].is_null() { "." } else { field(input, "path")? };
+            (if name == "grep" { "Grep" } else { "Glob" }, json!({"pattern":pattern,"file_path":path}))
+        }
+        "web_fetch" | "url" => {
+            let url = field(input, "url").filter(|url| url.starts_with("https://") || url.starts_with("http://"))?;
+            ("WebFetch", json!({"url":url}))
+        }
+        "web_search" => ("WebSearch", json!({"query":field(input,"query")?})),
+        "sql" if input["database"].is_null() || input["database"] == "session" => {
+            ("TodoWrite", json!({"query":field(input,"query").filter(|q| todo_query(q))?}))
+        }
+        "ask_user" if field(input, "question").or(field(input, "message")).is_some() => ("AskUserQuestion", input.clone()),
         "exit_plan_mode" => ("ExitPlanMode", input.clone()),
         "skill" => ("Skill", input.clone()),
         _ => return None,
-    })
+    };
+    Some((tool.into(), input))
 }
 
-fn sandbox(cwd: &str, tokens: &Path, walls: &[PathBuf], fixing: bool) -> Result<sdk::rpc::SandboxConfig, String> {
+fn sandbox(cwd: &str, tokens: &Path, walls: &[PathBuf], reach: &crate::state::Reach, fixing: bool, open: bool) -> Result<sdk::rpc::SandboxConfig, String> {
     let folder = gate::resolve(Path::new(cwd));
-    let mut kept: Vec<_> = [".git", ".claude", ".codex", ".agents", ".copilot", ".mcp.json"].map(|name| folder.join(name)).into();
-    kept.extend([crate::state::git_entry(&folder), crate::state::git_common_dir(&folder)].into_iter().flatten().map(|p| gate::resolve(&p)));
+    let git: &[&str] = if open { &[".git/hooks", ".git/config"] } else { &[".git"] };
+    let mut kept: Vec<_> = git.iter().chain(&[".claude", ".codex", ".agents", ".copilot", ".mcp.json"]).map(|name| folder.join(name)).collect();
+    let mut writable = reach.open.clone();
+    let shared = crate::state::git_common_dir(&folder).map(|dir| gate::resolve(&dir));
+    if open {
+        kept.extend(shared.iter().flat_map(|dir| ["hooks", "config"].map(|name| dir.join(name))));
+        writable.extend(shared);
+    } else {
+        kept.extend(crate::state::git_entry(&folder).map(|entry| gate::resolve(&entry)).into_iter().chain(shared));
+    }
+    kept.extend(reach.read_only(git));
     if fixing {
         kept.extend(crate::git::guarded(cwd));
     }
@@ -478,12 +602,16 @@ fn sandbox(cwd: &str, tokens: &Path, walls: &[PathBuf], fixing: bool) -> Result<
     hidden.extend_from_slice(walls);
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         hidden.extend(crate::state::SECRETS.map(|name| home.join(name)));
-        kept.extend([".cargo", ".rustup"].map(|name| home.join(name)));
+        kept.extend([if open { ".cargo/bin" } else { ".cargo" }, ".cargo/config.toml", ".cargo/env", ".rustup"].map(|name| home.join(name)));
+        if open {
+            writable.extend(crate::claude::PACKAGE_CACHES.iter().filter_map(|path| Some(home.join(path.strip_prefix("~/")?))));
+        }
     }
-    confinement(&hidden, &kept, true)
+    let config = confinement(&hidden, &kept, &writable, true)?;
+    Ok(if open { online(config) } else { config })
 }
 
-fn confinement(hidden: &[PathBuf], kept: &[PathBuf], writable: bool) -> Result<sdk::rpc::SandboxConfig, String> {
+fn confinement(hidden: &[PathBuf], kept: &[PathBuf], repos: &[PathBuf], writable: bool) -> Result<sdk::rpc::SandboxConfig, String> {
     serde_json::from_value(json!({
         "enabled": true,
         "allowBypass": false,
@@ -491,12 +619,19 @@ fn confinement(hidden: &[PathBuf], kept: &[PathBuf], writable: bool) -> Result<s
         "addCurrentWorkingDirectory": writable,
         "sandboxMcpServers": false,
         "userPolicy": {
-            "filesystem": {"deniedPaths": hidden, "readonlyPaths": kept},
+            "filesystem": {"deniedPaths": hidden, "readonlyPaths": kept, "readwritePaths": repos},
             "network": {"allowOutbound": false, "allowLocalNetwork": false},
             "seatbelt": {"keychainAccess": false},
         },
     }))
     .map_err(|e| format!("Copilot sandbox settings: {e}"))
+}
+
+fn online(mut config: sdk::rpc::SandboxConfig) -> sdk::rpc::SandboxConfig {
+    if let Some(network) = config.user_policy.as_mut().and_then(|p| p.network.as_mut()) {
+        (network.allow_outbound, network.allow_local_network) = (Some(true), Some(true));
+    }
+    config
 }
 
 async fn billed(client: &Client, session: &Session) -> Result<(), String> {
@@ -525,6 +660,18 @@ fn own_plan(home: &Path, session: &str, file: &Path) -> bool {
 }
 
 impl Host {
+    fn servers(&self) -> &[String] {
+        self.servers.get().map_or(&[], Vec::as_slice)
+    }
+
+    fn keeps_servers(&self) -> bool {
+        self.custom && self.core.lock().thread(&self.id).is_some_and(|t| !t.is_worker() || t.connectors)
+    }
+
+    fn offers(&self, tool: &str) -> bool {
+        tool == LEO_RUN || TOOLS.contains(&tool) || self.custom && (OPEN_TOOLS.contains(&tool) || user_tool(tool, self.servers()).is_some())
+    }
+
     fn active(&self) -> bool {
         let st = self.core.lock();
         st.settings.copilot.enabled
@@ -546,34 +693,25 @@ impl Host {
         let (token, server) = endpoint.copilot_config(&self.id);
         self.bearer.set(token).map_err(|_| "Duplicate leo MCP setup")?;
         mcp.servers = Some([("leo".into(), server)].into_iter().collect());
-        tools.available_tools = Some(
-            [
-                "builtin:view",
-                "builtin:skill",
-                "builtin:edit",
-                "builtin:create",
-                "builtin:bash",
-                "builtin:ask_user",
-                "builtin:exit_plan_mode",
-                "mcp:leo-leo_run",
-            ]
-            .map(String::from)
-            .into(),
-        );
+        let builtin = TOOLS.iter().chain(OPEN_TOOLS.iter().filter(|_| self.custom)).map(|tool| format!("builtin:{tool}"));
+        let served = if self.servers().is_empty() { format!("mcp:{LEO_RUN}") } else { "mcp:*".into() };
+        tools.available_tools = Some(builtin.chain([served]).collect());
         let (walls, fixing) = {
             let st = self.core.lock();
             st.thread(&self.id).map(|t| (st.walls(t, self.core.store.dir()), t.fixing())).unwrap_or_default()
         };
-        permissions.sandbox = Some(sandbox(cwd, endpoint.dir(), &walls, fixing)?);
+        permissions.sandbox = Some(sandbox(cwd, endpoint.dir(), &walls, &self.core.reach(&self.id), fixing, self.custom)?);
         let _ = self.walls.set(walls);
         hooks.handlers = Some(self.clone());
         permissions.on_request = Some(self.clone());
         interaction.on_user_input_request = Some(self.clone());
+        interaction.ask_user_variant = Some(sdk::AskUserVariant::Elicitation);
+        interaction.on_elicitation_request = Some(self.clone());
         interaction.on_exit_plan_mode_request = Some(self);
         Ok(())
     }
 
-    async fn ask(&self, title: &str, detail: String) -> Option<String> {
+    async fn ask(&self, title: &str, detail: String, known: Option<ShellCommand>) -> Option<Answers> {
         if self.session.get().is_none() || !self.active() || !self.core.lock().may_ask(&self.id) {
             return None;
         }
@@ -587,6 +725,9 @@ impl Host {
             }
             let mut i = Item::new(Kind::Approval { request, answer: None }, title);
             i.detail = detail;
+            if let Some(cmd) = known.filter(|_| t.can_remember_command()) {
+                t.context.pending_commands.insert(i.id.clone(), cmd);
+            }
             t.items.push(i);
             t.status = Status::WaitingApproval;
             shown = true;
@@ -598,23 +739,30 @@ impl Host {
     }
 
     async fn permit(&self, name: &str, raw: &Value, human: bool) -> bool {
+        self.judge(name, raw, human).await.is_ok()
+    }
+
+    async fn judge(&self, name: &str, raw: &Value, human: bool) -> Result<(), String> {
+        let denied = || Err(DENIED.to_string());
         if self.session.get().is_none() || !self.active() {
-            return false;
+            return denied();
         }
-        let Some((tool, mut input)) = action(name, raw) else {
+        let Some((tool, mut input)) = action(name, raw, self.servers()) else {
             self.core.edit_turn(&self.id, self.turn, |t| {
                 t.items.push(Item::new(
                     Kind::Notice,
-                    format!("Copilot blocked an unsupported or malformed action: {}", crate::state::truncate(name, 80)),
+                    format!("Copilot blocked an unsupported or malformed action: {}", truncate(name, 80)),
                 ))
             });
-            return false;
+            return Err("leo does not support this tool or these arguments. Do it another way.".into());
         };
+        let tool = tool.as_str();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
         if matches!(tool, "Read" | "Write" | "Edit")
-            && let (Some(session), Some(file), Some(home)) = (self.session.get(), field(&input, "file_path"), std::env::var_os("HOME"))
-            && own_plan(Path::new(&home), session.as_ref(), Path::new(file))
+            && let (Some(session), Some(file), Some(home)) = (self.session.get(), field(&input, "file_path"), &home)
+            && own_plan(home, session.as_ref(), Path::new(file))
         {
-            return true;
+            return Ok(());
         }
         let walls = self.walls.get_or_init(|| {
             let st = self.core.lock();
@@ -622,24 +770,36 @@ impl Host {
         });
         let (mut t, cwd) = {
             let st = self.core.lock();
-            let Some(t) = st.thread(&self.id) else { return false };
+            let Some(t) = st.thread(&self.id) else { return denied() };
             (t.summary(), thread_dir(&st, t))
         };
+        let reach = self.core.reach(&self.id).open;
         t.scout |= self.planning.load(Ordering::Acquire);
         if cwd.is_empty()
             || (!raw["resolvedWorkingDirectory"].is_null()
                 && field(raw, "resolvedWorkingDirectory").is_none_or(|d| gate::resolve(Path::new(d)) != gate::resolve(Path::new(&cwd))))
         {
-            return false;
+            return denied();
         }
-        if let Some(file) = field(&input, "file_path") {
+        if !tool.starts_with("mcp__")
+            && let Some(file) = field(&input, "file_path")
+        {
             if file.starts_with('~') {
-                return false;
+                return denied();
             }
             let file = Path::new(&cwd).join(file);
             let real = gate::resolve(&file);
-            if walls.iter().any(|wall| real.starts_with(wall)) || self.core.mcp.get().is_some_and(|m| real.starts_with(gate::resolve(m.dir()))) {
-                return false;
+            let tokens = self.core.mcp.get().map(|m| gate::resolve(m.dir()));
+            if walls.iter().chain(&tokens).any(|closed| real.starts_with(closed)) {
+                return denied();
+            }
+            if matches!(tool, "Grep" | "Glob") {
+                let secrets = home.iter().flat_map(|home| crate::state::SECRETS.map(|name| gate::resolve(&home.join(name))));
+                if !std::iter::once(Path::new(&cwd)).chain(reach.iter().map(PathBuf::as_path)).any(|root| real.starts_with(gate::resolve(root)))
+                    || secrets.chain(walls.iter().chain(&tokens).cloned()).any(|closed| closed.starts_with(&real))
+                {
+                    return Err("leo only lets this tool search inside the project folder. Use bash for anything else.".into());
+                }
             }
             if (!raw["resolvedPath"].is_null()
                 && field(raw, "resolvedPath").is_none_or(|p| gate::resolve(Path::new(p)) != gate::resolve(&file)))
@@ -653,21 +813,36 @@ impl Host {
                     })
                 })
             {
-                return false;
+                return denied();
             }
             input["file_path"] = json!(file);
         }
         let cmd = input["command"].as_str().unwrap_or_default();
-        let verdict = gate::judge_for(&t, tool, &input, &cwd);
-        let verdict = if self.core.lock().auto_approves(&self.id) { gate::autonomous(verdict) } else { verdict };
-        match verdict.max(gate::publish_guard(&t, tool, cmd)).max(gate::fix_guard(&t, tool, &input, &cwd)) {
+        let verdict = gate::judge_for(&t, tool, &input, gate::Bounds::new(&cwd, &reach).closed(self.core.runs_foreign_code(&self.id)));
+        let free = self.core.runs_free(&self.id);
+        let known = (tool == "Bash" && !human)
+            .then(|| ShellCommand { provider: Provider::Copilot, command: cmd.into(), cwd: cwd.clone(), outside_sandbox: false });
+        let why = match gate::settle(verdict, free).max(gate::publish_guard(&t, tool, cmd)).max(gate::fix_guard(&t, tool, &input, &cwd)) {
             Verdict::Block(why) => {
                 self.core
                     .edit_turn(&self.id, self.turn, |t| t.items.push(Item::new(Kind::Notice, format!("Copilot blocked {tool}: {why}"))));
-                false
+                return Err(gate::refusal(why));
             }
-            Verdict::Allow if !human => self.active(),
-            _ => self.ask(&format!("Allow {tool}?"), if tool == "Bash" { cmd.into() } else { input.to_string() }).await.is_some(),
+            Verdict::Allow if !human => return if self.active() { Ok(()) } else { denied() },
+            Verdict::Allow => "is covered by your organization's Copilot policy",
+            Verdict::Ask(why) => why,
+        };
+        if known.as_ref().is_some_and(|cmd| self.core.lock().thread(&self.id).is_some_and(|t| t.command_allowed(cmd))) {
+            return if self.active() { Ok(()) } else { denied() };
+        }
+        let detail = match tool {
+            "Bash" => format!("{}{why}\n{}", crate::claude::NEEDS_APPROVAL, truncate(cmd, 8192)),
+            _ if tool.starts_with("mcp__") => truncate(&format!("{tool}\n{input}"), 8192),
+            _ => crate::claude::tool_summary(tool, &input),
+        };
+        match self.ask(&crate::claude::approval_title(tool), detail, known).await {
+            Some(_) => Ok(()),
+            None => Err("This needed the person's approval and did not get it. Do the task another way, or ask in your reply.".into()),
         }
     }
 }
@@ -681,17 +856,19 @@ impl PermissionHandler for Host {
             Some(K::Write) => "write",
             Some(K::Shell) => "shell",
             Some(K::Mcp) => "mcp",
+            Some(K::Url) if self.custom => "url",
             _ => return PermissionResult::reject(Some("leo does not allow this Copilot permission".into())),
         };
         let raw = Value::from(&data);
+        let human = !data.host_auto_approval_allowed();
         if self.session.get() == Some(&session)
-            && !data.host_auto_approval_allowed()
+            && (human || name == "url")
             && raw.get("kind").is_none_or(|k| k == name)
-            && self.permit(name, &raw, true).await
+            && self.permit(name, &raw, human).await
         {
             PermissionResult::approve_once()
         } else {
-            PermissionResult::reject(Some("Denied by leo's tool gate".into()))
+            PermissionResult::reject(Some(DENIED.into()))
         }
     }
 }
@@ -703,15 +880,15 @@ impl SessionHooks for Host {
             let st = self.core.lock();
             st.thread(&self.id).map(|t| (thread_dir(&st, t), t.is_worker())).unwrap_or_default()
         };
-        if self.session.get() != Some(&ctx.session_id)
-            || ctx.session_id != input.session_id.as_str()
-            || !matches!(input.tool_name.as_str(), "view" | "skill" | "edit" | "create" | "bash" | "ask_user" | "exit_plan_mode" | "leo-leo_run")
-            || gate::resolve(&input.working_directory) != gate::resolve(Path::new(&cwd))
-            || !self.permit(&input.tool_name, &input.tool_args, false).await
-        {
+        let ours = self.session.get() == Some(&ctx.session_id)
+            && ctx.session_id == input.session_id.as_str()
+            && self.offers(&input.tool_name)
+            && gate::resolve(&input.working_directory) == gate::resolve(Path::new(&cwd));
+        let judged = if ours { self.judge(&input.tool_name, &input.tool_args, false).await } else { Err(DENIED.into()) };
+        if let Err(why) = judged {
             return Some(PreToolUseOutput {
                 permission_decision: Some("deny".into()),
-                permission_decision_reason: Some("Denied by leo's tool gate".into()),
+                permission_decision_reason: Some(why),
                 ..Default::default()
             });
         }
@@ -735,9 +912,96 @@ impl UserInputHandler for Host {
         }
         let options = choices.unwrap_or_default().into_iter().map(|s| (s, String::new())).collect();
         let q = Question { id: "copilot".into(), question, options, multi: false };
-        let answer = self.ask(QUESTION, serde_json::to_string(&[&q]).ok()?).await?;
+        let answer = self.ask(QUESTION, serde_json::to_string(&[&q]).ok()?, None).await?.into_iter().flatten().next()?;
         let was_freeform = !q.options.iter().any(|(s, _)| s == &answer);
         (!was_freeform || allow_freeform != Some(false)).then_some(UserInputResponse { answer, was_freeform })
+    }
+}
+
+fn choices(field: &Value) -> Vec<(String, String)> {
+    if field["type"] == "boolean" {
+        return [("true", "Yes"), ("false", "No")].map(|(value, label)| (value.into(), label.into())).into();
+    }
+    let list = if field["type"] == "array" { &field["items"] } else { field };
+    let plain = list["enum"].as_array().into_iter().flatten().filter_map(|v| Some((v.as_str()?.into(), v.as_str()?.into())));
+    let titled = ["oneOf", "anyOf"].into_iter().filter_map(|key| list[key].as_array()).flatten().filter_map(|option| {
+        let value = option["const"].as_str()?;
+        Some((value.into(), option["title"].as_str().unwrap_or(value).into()))
+    });
+    plain.chain(titled).collect()
+}
+
+fn form(schema: &Value) -> Vec<Question> {
+    schema["properties"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, about)| Question {
+            id: name.clone(),
+            question: ["description", "title"].iter().find_map(|key| field(about, key)).unwrap_or(name).into(),
+            options: choices(about).into_iter().map(|(_, label)| (label, String::new())).collect(),
+            multi: about["type"] == "array",
+        })
+        .collect()
+}
+
+fn filled(schema: &Value, questions: &[Question], answers: &Answers, listed_only: bool) -> Option<Value> {
+    let mut content = serde_json::Map::new();
+    for (i, q) in questions.iter().enumerate() {
+        let about = &schema["properties"][&q.id];
+        let listed = choices(about);
+        let mut values = vec![];
+        for given in answers.get(i).into_iter().flatten().filter(|s| !s.trim().is_empty()) {
+            match listed.iter().find(|(_, label)| label == given) {
+                Some((value, _)) => values.push(value.clone()),
+                None if listed_only && !listed.is_empty() => return None,
+                None => values.push(given.trim().to_string()),
+            }
+        }
+        let Some(first) = values.first() else {
+            if schema["required"].as_array().is_some_and(|names| names.iter().any(|name| *name == q.id)) {
+                return None;
+            }
+            continue;
+        };
+        let value = match about["type"].as_str() {
+            Some("array") => json!(values),
+            Some("boolean") => json!(first.parse::<bool>().ok()?),
+            Some("integer") => json!(first.parse::<i64>().ok()?),
+            Some("number") => json!(first.parse::<f64>().ok()?),
+            _ => json!(values.join(", ")),
+        };
+        content.insert(q.id.clone(), value);
+    }
+    Some(Value::Object(content))
+}
+
+impl Host {
+    async fn fill(&self, session: SessionId, request: sdk::ElicitationRequest) -> Option<Value> {
+        if self.session.get() != Some(&session) || !matches!(request.mode, None | Some(sdk::ElicitationMode::Form)) {
+            return None;
+        }
+        let source = request.elicitation_source.as_deref();
+        let asked = source.map_or_else(|| request.message.clone(), |source| format!("{source} asks: {}", request.message));
+        let schema = request.requested_schema.unwrap_or_default();
+        let mut questions = form(&schema);
+        let Some(first) = questions.first_mut() else {
+            source?;
+            return self.ask("Answer a tool", asked, None).await.map(|_| json!({}));
+        };
+        if !asked.trim().is_empty() && asked != first.question {
+            first.question = format!("{asked}\n{}", first.question);
+        }
+        let answers = self.ask(QUESTION, serde_json::to_string(&questions).ok()?, None).await?;
+        filled(&schema, &questions, &answers, source.is_some())
+    }
+}
+
+#[async_trait::async_trait]
+impl ElicitationHandler for Host {
+    async fn handle(&self, session: SessionId, _: sdk::RequestId, request: sdk::ElicitationRequest) -> sdk::ElicitationResult {
+        let content = self.fill(session, request).await;
+        sdk::ElicitationResult { action: if content.is_some() { "accept" } else { "decline" }.into(), content }
     }
 }
 
@@ -750,7 +1014,7 @@ impl ExitPlanModeHandler for Host {
             && self.core.lock().thread(&self.id).is_some_and(|t| !t.scout)
             && !plan.trim().is_empty()
             && data.actions.iter().any(|a| a == "interactive")
-            && self.ask("Leave plan mode?", plan).await.is_some();
+            && self.ask("Leave plan mode?", plan, None).await.is_some();
         if approved {
             self.planning.store(false, Ordering::Release);
         }
@@ -767,22 +1031,42 @@ fn tier(t: &Thread) -> sdk::session_events::AutoTier {
     }
 }
 
-fn event(store: &crate::store::Store, t: &mut Thread, kind: &str, d: &Value) -> Result<(), String> {
+fn steps(rows: Vec<sdk::rpc::PlanSqlTodosRow>) -> Vec<Step> {
+    rows.into_iter()
+        .filter_map(|row| {
+            let text = row.title.or(row.description).filter(|s| !s.trim().is_empty())?;
+            let status = match row.status.as_deref() {
+                Some("in_progress") => StepStatus::Active,
+                Some("done" | "completed") => StepStatus::Done,
+                _ => StepStatus::Pending,
+            };
+            Some(Step { text, status })
+        })
+        .collect()
+}
+
+fn event(store: &crate::store::Store, t: &mut Thread, servers: &[String], kind: &str, d: &Value) -> Result<(), String> {
     let required = |key: &str| field(d, key).ok_or_else(|| format!("Copilot {kind} omitted {key}"));
     match kind {
-        "assistant.message_delta" | "assistant.message" => {
-            let id = required("messageId")?;
+        "assistant.message_delta" | "assistant.message" | "assistant.reasoning_delta" | "assistant.reasoning" => {
+            let (id, role) = if kind.starts_with("assistant.reasoning") {
+                (required("reasoningId")?, Kind::Thinking)
+            } else {
+                (required("messageId")?, Kind::Assistant)
+            };
             let delta = kind.ends_with("_delta");
             let content = d[if delta { "deltaContent" } else { "content" }].as_str().ok_or("Copilot message missing content")?;
-            if let Some(i) = t.item_mut(id).filter(|i| i.kind == Kind::Assistant) {
+            if let Some(i) = t.item_mut(id).filter(|i| i.kind == role) {
                 if delta {
                     i.text.push_str(content);
                 } else {
-                    i.text = content.into();
+                    if role == Kind::Assistant || !content.is_empty() {
+                        i.text = content.into();
+                    }
                     i.done = true;
                 }
             } else if !content.is_empty() {
-                let mut i = Item::new(Kind::Assistant, content);
+                let mut i = Item::new(role, content);
                 i.id = id.into();
                 i.done = !delta;
                 t.items.push(i);
@@ -825,25 +1109,44 @@ fn event(store: &crate::store::Store, t: &mut Thread, kind: &str, d: &Value) -> 
         }
         "tool.execution_start" => {
             let name = required("toolName")?;
-            if let Some((name, args)) = action(name, &d["arguments"]) {
-                let mut i = Item::new(Kind::Tool, crate::claude::tool_summary(name, &args));
+            if let Some((name, args)) = action(name, &d["arguments"], servers) {
+                let summary = match name.as_str() {
+                    "Grep" | "Glob" => format!("{name} {}", args["pattern"].as_str().unwrap_or_default()),
+                    "TodoWrite" => name.clone(),
+                    _ => crate::claude::tool_summary(&name, &args),
+                };
+                let mut i = Item::new(Kind::Tool, summary);
+                i.diff = crate::claude::edit_diff(&name, &args);
                 i.id = required("toolCallId")?.into();
                 i.done = false;
                 t.items.push(i);
             }
         }
+        "tool.shell_output" => {
+            if let (Some(id), Some(text)) = (field(d, "toolCallId"), d["text"].as_str())
+                && let Some(i) = t.item_mut(id).filter(|i| i.kind == Kind::Tool && !i.done)
+            {
+                i.detail.push_str(text);
+                let cut = i.detail.ceil_char_boundary(i.detail.len().saturating_sub(8192));
+                i.detail.drain(..cut);
+            }
+        }
         "tool.execution_complete" => {
-            if let Some(i) = t.item_mut(required("toolCallId")?).filter(|i| i.kind == Kind::Tool) {
+            let id = required("toolCallId")?;
+            if t.item_mut(id).is_some_and(|i| i.kind == Kind::Tool && i.text == "TodoWrite") {
+                t.items.retain(|i| i.id != id);
+            } else if let Some(i) = t.item_mut(id).filter(|i| i.kind == Kind::Tool) {
                 let failed = if d["success"] == true { "" } else { "[tool failed]\n" };
                 i.detail = format!(
                     "{failed}{}",
-                    crate::state::truncate(d["result"]["content"].as_str().or(d["error"]["message"].as_str()).unwrap_or_default(), 8192)
+                    truncate(d["result"]["content"].as_str().or(d["error"]["message"].as_str()).unwrap_or_default(), 8192)
                 );
                 i.done = true;
             } else if d["success"] == true {
                 return Err("Copilot ran a tool leo does not allow. Turn stopped.".into());
             }
         }
+        "session.error" if spent(d) => return Err(EXHAUSTED.into()),
         "session.error" => {
             return Err(format!(
                 "Copilot session.error: {} (code {}, HTTP {}, request {})",
@@ -1023,14 +1326,13 @@ impl Host {
                 if !aborted && !named {
                     return Err("Copilot omitted the actual model in assistant.usage. Independent review is unavailable.".into());
                 }
-                let refreshed = timeout(WAIT, account(client, &session, login))
-                    .await
-                    .unwrap_or_else(|_| Err("Copilot post-turn quota refresh timed out".into()));
-                if let Err(e) = &refreshed {
-                    self.core.edit_turn(&self.id, self.turn, |t| t.items.push(Item::new(Kind::Notice, e)));
+                if let Ok(refreshed) = timeout(Duration::from_secs(2), account(client, &session, login)).await {
+                    if let Err(e) = &refreshed {
+                        self.core.edit_turn(&self.id, self.turn, |t| t.items.push(Item::new(Kind::Notice, e)));
+                    }
+                    remember(&self.core, refreshed);
                 }
-                remember(&self.core, refreshed);
-                let _ = timeout(Duration::from_secs(3), session.disconnect()).await;
+                let _ = timeout(Duration::from_secs(1), session.disconnect()).await;
                 return Ok(());
             }
             if e.event_type == "assistant.message" && field(d, "content").is_some() {
@@ -1043,15 +1345,23 @@ impl Host {
                     self.core.record_touched(&self.id, self.turn, &paths);
                 }
             }
+            if e.event_type == "session.todos_changed"
+                && let Ok(Ok(todos)) = timeout(Duration::from_secs(3), session.rpc().plan().read_sql_todos()).await
+            {
+                self.core.apply_plan(&self.id, self.turn, |plan| *plan = steps(todos.rows));
+            }
             let mut result = Ok(());
-            if !self.core.edit_turn(&self.id, self.turn, |t| result = event(&self.core.store, t, &e.event_type, d)) {
+            if !self.core.edit_turn(&self.id, self.turn, |t| result = event(&self.core.store, t, self.servers(), &e.event_type, d)) {
                 return Err("Copilot turn expired".into());
             }
             if let Err(why) = &result
                 && e.event_type == "session.error"
-                && matches!(field(d, "errorType"), Some("authentication" | "authorization" | "quota" | "rate_limit"))
             {
-                remember(&self.core, Err(why.clone()));
+                if spent(d) {
+                    exhausted(&self.core, d);
+                } else if matches!(field(d, "errorType"), Some("authentication" | "authorization" | "rate_limit")) {
+                    remember(&self.core, Err(why.clone()));
+                }
             }
             result?;
             named |= e.event_type == "assistant.usage" && ["responseModel", "model"].iter().any(|k| field(d, k).is_some_and(|m| m != "auto"));
@@ -1096,6 +1406,10 @@ async fn with_skill(session: &Session, handoff: Option<&str>, text: &str) -> Res
     }
 }
 
+fn unlocked(core: &Core, t: &Thread) -> bool {
+    !t.walled && !t.fixing() && !core.runs_foreign_code(&t.id)
+}
+
 pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String], compact: bool) -> Result<(), String> {
     let (t, cwd, plan) = {
         let st = core.lock();
@@ -1113,7 +1427,8 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
         bearer: OnceLock::new(),
         walls: OnceLock::new(),
         planning: AtomicBool::new(plan),
-        custom: !t.walled && !t.fixing() && !core.runs_foreign_code(id),
+        custom: unlocked(core, &t),
+        servers: OnceLock::new(),
     });
     let mut connected = false;
     let result = binary(core).and_then(|path| {
@@ -1170,7 +1485,7 @@ impl Reader {
 
     fn allows(&self, name: &str, args: &Value) -> bool {
         let Some(folder) = &self.folder else { return false };
-        let Some(("Read", input)) = (name == "view").then(|| action(name, args)).flatten() else { return false };
+        let Some((_, input)) = (name == "view").then(|| action(name, args, &[])).flatten() else { return false };
         let Some(path) = input["file_path"].as_str() else { return false };
         if path.starts_with('~') || Path::new(path).components().any(|c| c == Component::ParentDir) {
             return false;
@@ -1187,7 +1502,7 @@ impl Reader {
         tools: &mut sdk::SessionToolOptions,
     ) -> Result<(), String> {
         tools.available_tools = Some(self.folder.iter().map(|_| "builtin:view".into()).collect());
-        permissions.sandbox = Some(confinement(&self.hidden, self.folder.as_slice(), false)?);
+        permissions.sandbox = Some(confinement(&self.hidden, self.folder.as_slice(), &[], false)?);
         hooks.handlers = Some(self.clone());
         permissions.on_request = Some(self);
         Ok(())
@@ -1255,7 +1570,7 @@ impl Reader {
                     return reply.map(|i| i.text.clone()).ok_or_else(|| "Copilot answered with no text".into());
                 }
                 "tool.execution_start" if !self.allows(field(&e.data, "toolName").unwrap_or_default(), &e.data["arguments"]) => {}
-                kind => event(&core.store, heard, kind, &e.data)?,
+                kind => event(&core.store, heard, &[], kind, &e.data)?,
             }
         }
     }
@@ -1370,7 +1685,7 @@ mod tests {
         let mut bare = Reader::new(None, Some(&home), &dir.0.join("mcp")).unwrap();
         bare.session = OnceLock::from(SessionId::new("test"));
         assert_eq!(hook(&bare, "test", &real, "view", json!({"path":"src/a.rs"})), "deny");
-        let sandboxed = serde_json::to_value(confinement(&r.hidden, r.folder.as_slice(), false).unwrap()).unwrap();
+        let sandboxed = serde_json::to_value(confinement(&r.hidden, r.folder.as_slice(), &[], false).unwrap()).unwrap();
         assert_eq!(sandboxed["addCurrentWorkingDirectory"], json!(false));
         assert!(sandboxed["userPolicy"]["filesystem"]["deniedPaths"].as_array().unwrap().contains(&json!(home.join(".ssh"))));
     }
@@ -1412,14 +1727,14 @@ mod tests {
         h.core.edit(&h.id, |t| t.walled = true);
         assert!(h.permit("view", &json!({"path": "notes"}), false).await);
         assert!(!h.permit("view", &theirs, false).await);
-        let config = serde_json::to_value(sandbox("/tmp", &other.0, &[other.0.join("wall")], true).unwrap()).unwrap();
+        let config = serde_json::to_value(sandbox("/tmp", &other.0, &[other.0.join("wall")], &Default::default(), true, false).unwrap()).unwrap();
         assert!(config["userPolicy"]["filesystem"]["deniedPaths"].as_array().unwrap().contains(&json!(other.0.join("wall"))));
     }
 
     #[test]
     fn the_sandbox_closes_developer_folders_and_secrets() {
         let dir = TestDir::new();
-        let config = serde_json::to_value(sandbox(dir.0.to_str().unwrap(), &dir.0, &[], false).unwrap()).unwrap();
+        let config = serde_json::to_value(sandbox(dir.0.to_str().unwrap(), &dir.0, &[], &Default::default(), false, false).unwrap()).unwrap();
         assert_eq!((&config["allowDevToolAccess"], &config["allowBypass"]), (&json!(false), &json!(false)));
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
         let listed = |key: &str, path: &str| config["userPolicy"]["filesystem"][key].as_array().unwrap().contains(&json!(home.join(path)));
@@ -1433,7 +1748,7 @@ mod tests {
         core.update(|st| st.settings.copilot.enabled = true);
         let id = core.new_thread(&project, Provider::Copilot, "copilot:auto", None);
         let turn = core.prepare_send(&id, "hello", vec![]).unwrap().1;
-        Host { core, id, turn, session: OnceLock::from(SessionId::new("test")), bearer: OnceLock::new(), walls: OnceLock::new(), planning: AtomicBool::new(false), custom: true }
+        Host { core, id, turn, session: OnceLock::from(SessionId::new("test")), bearer: OnceLock::new(), walls: OnceLock::new(), planning: AtomicBool::new(false), custom: true, servers: OnceLock::new() }
     }
 
     fn quota() -> Account {
@@ -1568,22 +1883,22 @@ mod tests {
         let h = host();
         h.core.edit_turn(&h.id, h.turn, |t| {
             t.session = Some("one".into());
-            event(&h.core.store, t, "assistant.message_delta", &json!({"messageId":"m","deltaContent":"Hi"})).unwrap();
-            event(&h.core.store, t, "assistant.message", &json!({"messageId":"m","content":"Hi!"})).unwrap();
-            event(&h.core.store, t, "assistant.usage", &json!({"model":"auto","responseModel":"claude-sonnet","inputTokens":9})).unwrap();
-            event(&h.core.store, t, "assistant.usage", &json!({"model":"gpt-5","outputTokens":5})).unwrap();
-            event(&h.core.store, t, "session.usage_info", &json!({"tokenLimit":1000,"currentTokens":55})).unwrap();
+            event(&h.core.store, t, &[], "assistant.message_delta", &json!({"messageId":"m","deltaContent":"Hi"})).unwrap();
+            event(&h.core.store, t, &[], "assistant.message", &json!({"messageId":"m","content":"Hi!"})).unwrap();
+            event(&h.core.store, t, &[], "assistant.usage", &json!({"model":"auto","responseModel":"claude-sonnet","inputTokens":9})).unwrap();
+            event(&h.core.store, t, &[], "assistant.usage", &json!({"model":"gpt-5","outputTokens":5})).unwrap();
+            event(&h.core.store, t, &[], "session.usage_info", &json!({"tokenLimit":1000,"currentTokens":55})).unwrap();
             assert_eq!(t.served_models, ["claude-sonnet", "gpt-5"]);
             assert_eq!(t.item_mut("m").unwrap().text, "Hi!");
             assert_eq!((t.usage.input, t.usage.output, t.context_tokens, t.context_window), (9, 5, 55, 1000));
             assert_eq!(t.model, "copilot:auto");
             assert_eq!(t.session.as_deref(), Some("one"));
-            event(&h.core.store, t, "assistant.message", &json!({"messageId":"empty","content":""})).unwrap();
+            event(&h.core.store, t, &[], "assistant.message", &json!({"messageId":"empty","content":""})).unwrap();
             assert!(t.item_mut("empty").is_none());
-            assert!(event(&h.core.store, t, "assistant.message", &json!({})).is_err());
-            event(&h.core.store, t, "session.compaction_complete", &json!({"success":false})).unwrap();
+            assert!(event(&h.core.store, t, &[], "assistant.message", &json!({})).is_err());
+            event(&h.core.store, t, &[], "session.compaction_complete", &json!({"success":false})).unwrap();
             assert!(!t.items.iter().any(|i| i.text == COMPACTED));
-            event(&h.core.store, t, "session.compaction_complete", &json!({"success":true})).unwrap();
+            event(&h.core.store, t, &[], "session.compaction_complete", &json!({"success":true})).unwrap();
             assert_eq!(t.items.last().unwrap().text, COMPACTED);
         });
     }
@@ -1721,7 +2036,311 @@ mod tests {
         assert_eq!(hook("skill", json!({"skill":"run"})), "allow");
         assert_eq!(hook("bash", json!({"command":"sleep 1","detach":true})), "deny");
         assert_eq!(hook("task", json!({"prompt":"x"})), "deny");
-        assert!(action("mcp", &json!({"serverName":"leo","toolName":"leo-leo_run","args":{"code":"return 1"}})).is_some());
+        assert!(action("mcp", &json!({"serverName":"leo","toolName":"leo-leo_run","args":{"code":"return 1"}}), &[]).is_some());
+    }
+
+    fn servers(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn hook(h: &Host, name: &str, args: Value) -> String {
+        let cwd = {
+            let st = h.core.lock();
+            thread_dir(&st, st.thread(&h.id).unwrap())
+        };
+        let input: PreToolUseInput =
+            serde_json::from_value(json!({"sessionId":"test","timestamp":0.0,"cwd":cwd,"toolName":name,"toolArgs":args})).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(h.on_pre_tool_use(input, HookContext { session_id: SessionId::new("test") })).unwrap().permission_decision.unwrap()
+    }
+
+    #[test]
+    fn only_ordinary_threads_get_the_network_and_your_servers() {
+        let mut h = host();
+        let dir = TestDir::new();
+        let base = |fixing, open| sandbox(dir.0.to_str().unwrap(), &dir.0, &[], &Default::default(), fixing, open).unwrap();
+        let network = |config| serde_json::to_value(config).unwrap()["userPolicy"]["network"].clone();
+        assert_eq!(network(base(false, true)), json!({"allowOutbound":true,"allowLocalNetwork":true}));
+        assert_eq!(network(base(false, false)), json!({"allowOutbound":false,"allowLocalNetwork":false}));
+        assert_eq!(network(base(true, false)), json!({"allowOutbound":false,"allowLocalNetwork":false}));
+        let paths = |config, key: &str| serde_json::to_value(config).unwrap()["userPolicy"]["filesystem"][key].to_string();
+        let real = gate::resolve(&dir.0);
+        let named = |name: &str| json!(real.join(name)).to_string();
+        for (open, commits) in [(true, true), (false, false)] {
+            assert_eq!(paths(base(false, open), "readonlyPaths").contains(&named(".git")), !commits);
+            assert_eq!(paths(base(false, open), "readwritePaths").contains(".cargo/registry"), commits);
+        }
+        assert!(paths(base(false, true), "readonlyPaths").contains(&named(".git/hooks")));
+        let thread = |h: &Host| h.core.lock().thread(&h.id).unwrap().summary();
+        assert!(unlocked(&h.core, &thread(&h)) && h.keeps_servers());
+        h.core.edit(&h.id, |t| t.walled = true);
+        assert!(!unlocked(&h.core, &thread(&h)));
+        h.core.edit(&h.id, |t| (t.walled, t.harness.pull.fixing) = (false, Some(Default::default())));
+        assert!(!unlocked(&h.core, &thread(&h)));
+        h.custom = false;
+        assert!(!h.keeps_servers());
+        let project = h.core.lock().thread(&h.id).unwrap().project.clone();
+        h.custom = true;
+        h.core.edit(&h.id, |t| t.harness.pull.fixing = None);
+        h.id = h.core.new_thread(&project, Provider::Copilot, "copilot:auto", Some(&h.id));
+        assert!(!h.keeps_servers());
+        h.core.edit(&h.id, |t| t.connectors = true);
+        assert!(h.keeps_servers());
+    }
+
+    #[test]
+    fn only_your_own_enabled_servers_are_kept() {
+        let found: Vec<sdk::rpc::DiscoveredMcpServer> = serde_json::from_value(json!([
+            {"name":"docs","enabled":true,"source":"user","configuration":{"url":"https://example.com/mcp"}},
+            {"name":"files","enabled":true,"source":"plugin","configuration":{"command":"files","args":["--stdio"]}},
+            {"name":"off","enabled":false,"source":"user","configuration":{"command":"off"}},
+            {"name":"repo","enabled":true,"source":"workspace","configuration":{"command":"repo"}},
+            {"name":"leo","enabled":true,"source":"user","configuration":{"command":"other"}},
+            {"name":"bare","enabled":true,"source":"user"},
+        ]))
+        .unwrap();
+        let kept = user_servers(&found);
+        assert_eq!(kept.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["docs", "files"]);
+        assert!(matches!(kept[0].1, sdk::McpServerConfig::Http(_)) && matches!(kept[1].1, sdk::McpServerConfig::Stdio(_)));
+    }
+
+    #[test]
+    fn a_sibling_repo_opens_for_writing_but_not_its_hooks() {
+        let dir = crate::core::tests::TestDir::new();
+        let (core, _, [api, _]) = crate::core::tests::shop(&dir);
+        let id = core.new_thread(&api, Provider::Copilot, "default", None);
+        let web = dir.0.join("shop/web").canonicalize().unwrap();
+        let own = dir.0.join("shop/api");
+        let files = |open| serde_json::to_value(sandbox(&own.to_string_lossy(), &dir.0.join("tokens"), &[], &core.reach(&id), false, open).unwrap()).unwrap()["userPolicy"]["filesystem"].clone();
+        let has = |files: &Value, list: &str, path: &Path| files[list].as_array().unwrap().contains(&json!(path));
+        let open = files(true);
+        assert!(has(&open, "readwritePaths", &web) && has(&open, "readonlyPaths", &web.join(".git/hooks")));
+        core.edit(&id, |t| t.walled = true);
+        let walled = files(false);
+        assert!(!has(&walled, "readwritePaths", &web));
+        let st = core.lock();
+        assert!(st.walls(st.thread(&id).unwrap(), &dir.0).iter().any(|wall| web.starts_with(wall)));
+    }
+
+    #[test]
+    fn calls_to_kept_servers_reach_the_gate_and_unknown_ones_are_refused() {
+        let named = |name: &str, known: &[&str]| user_tool(name, &servers(known));
+        assert_eq!(named("my-docs-find_page", &["my docs", "my"]).as_deref(), Some("mcp__my docs__find_page"));
+        assert_eq!(named("docs-", &["docs"]), None);
+        assert_eq!(named("docsfind", &["docs"]), None);
+        assert_eq!(named("bash", &["docs"]), None);
+        let mut h = host();
+        assert_eq!(hook(&h, "docs-find", json!({})), "deny");
+        h.servers = OnceLock::from(servers(&["docs", "github"]));
+        assert_eq!(hook(&h, "docs-find", json!({})), "allow");
+        assert_eq!(hook(&h, "other-find", json!({})), "deny");
+        h.core.edit(&h.id, |t| t.ask_push = true);
+        assert_eq!(hook(&h, "github-create_pull_request", json!({"title":"x"})), "deny");
+        assert_eq!(hook(&h, "docs-find", json!({})), "allow");
+        h.core.edit(&h.id, |t| (t.ask_push, t.harness.pull.fixing) = (false, Some(Default::default())));
+        assert_eq!(hook(&h, "docs-find", json!({})), "deny");
+        h.core.edit(&h.id, |t| t.harness.pull.fixing = None);
+        h.custom = false;
+        for (name, args) in [("docs-find", json!({})), ("grep", json!({"pattern":"x"})), ("web_fetch", json!({"url":"https://example.com"}))] {
+            assert_eq!(hook(&h, name, args), "deny", "{name}");
+        }
+        h.core.edit_turn(&h.id, h.turn, |t| {
+            let known = servers(&["docs"]);
+            let mut run = |id: &str, name: &str| {
+                event(&h.core.store, t, &known, "tool.execution_start", &json!({"toolCallId":id,"toolName":name})).unwrap();
+                event(&h.core.store, t, &known, "tool.execution_complete", &json!({"toolCallId":id,"success":true,"result":{"content":"found"}}))
+            };
+            assert!(run("known", "docs-find").is_ok());
+            assert!(run("unknown", "other-find").is_err());
+            let item = t.item_mut("known").unwrap();
+            assert_eq!((item.text.as_str(), item.detail.as_str(), item.done), ("mcp__docs__find", "found", true));
+        });
+    }
+
+    #[test]
+    fn searches_stay_in_the_folder_and_fetches_stay_on_the_web() {
+        let h = host();
+        let folder = PathBuf::from({
+            let st = h.core.lock();
+            thread_dir(&st, st.thread(&h.id).unwrap())
+        });
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        std::os::unix::fs::symlink("/", folder.join("root")).unwrap();
+        for (name, args, expected) in [
+            ("grep", json!({"pattern":"x"}), "allow"),
+            ("grep", json!({"pattern":"x","path":"src"}), "allow"),
+            ("grep", json!({"pattern":"x","path":folder}), "allow"),
+            ("grep", json!({"pattern":"x","path":"/etc"}), "deny"),
+            ("grep", json!({"pattern":"x","path":"root"}), "deny"),
+            ("grep", json!({"pattern":"x","path":"../"}), "deny"),
+            ("grep", json!({"pattern":"x","path":"~"}), "deny"),
+            ("grep", json!({"pattern":"x","path":7}), "deny"),
+            ("grep", json!({"pattern":"x","paths":["/etc"]}), "deny"),
+            ("glob", json!({"pattern":"**/*.rs"}), "allow"),
+            ("glob", json!({"pattern":"../**"}), "deny"),
+            ("glob", json!({"pattern":"/etc/*"}), "deny"),
+            ("web_fetch", json!({"url":"https://example.com"}), "allow"),
+            ("web_fetch", json!({"url":"file:///etc/hosts"}), "deny"),
+            ("web_search", json!({"query":"egui"}), "allow"),
+            ("sql", json!({"query":"UPDATE todos SET status = 'done' WHERE id = 'a'"}), "allow"),
+            ("sql", json!({"query":"SELECT * FROM todos","database":"session_store"}), "deny"),
+        ] {
+            assert_eq!(hook(&h, name, args.clone()), expected, "{name} {args}");
+        }
+    }
+
+    #[test]
+    fn only_todo_queries_count_as_a_plan() {
+        for query in [
+            "INSERT INTO todos (id, title) VALUES ('a', 'Drop; the -- table'), ('b', 'It''s fine');",
+            "select * from todos; delete from todo_deps where todo_id = 'a'",
+        ] {
+            assert!(todo_query(query), "{query}");
+        }
+        for query in [
+            "",
+            ";",
+            "SELECT * FROM turns",
+            "SELECT 'todos' FROM turns",
+            "SELECT * FROM turns -- todos",
+            "ATTACH DATABASE 'x' AS todos",
+            "DROP TABLE todos",
+            "SELECT * FROM todos; PRAGMA writable_schema = 1",
+            "SELECT * FROM todos WHERE id = 'a",
+        ] {
+            assert!(!todo_query(query), "{query}");
+        }
+    }
+
+    #[test]
+    fn thinking_live_output_edits_and_the_plan_are_shown() {
+        let h = host();
+        h.core.edit_turn(&h.id, h.turn, |t| {
+            let mut on = |kind: &str, d: Value| event(&h.core.store, t, &[], kind, &d).unwrap();
+            on("assistant.reasoning_delta", json!({"reasoningId":"r","deltaContent":"Look"}));
+            on("assistant.reasoning_delta", json!({"reasoningId":"r","deltaContent":"ing"}));
+            on("assistant.reasoning", json!({"reasoningId":"r","content":""}));
+            on("tool.execution_start", json!({"toolCallId":"b","toolName":"bash","arguments":{"command":"cargo test"}}));
+            on("tool.shell_output", json!({"toolCallId":"b","text":"é".repeat(5000),"sequence":0}));
+            on("tool.shell_output", json!({"toolCallId":"b","text":"last line","sequence":1}));
+            on("tool.execution_start", json!({"toolCallId":"e","toolName":"edit","arguments":{"path":"a","old_str":"one","new_str":"two"}}));
+            on("tool.execution_start", json!({"toolCallId":"s","toolName":"sql","arguments":{"query":"SELECT * FROM todos"}}));
+            on("tool.execution_complete", json!({"toolCallId":"s","success":true}));
+            assert!(t.item_mut("s").is_none());
+            let thought = t.item_mut("r").unwrap();
+            assert_eq!((&thought.kind, thought.text.as_str(), thought.done), (&Kind::Thinking, "Looking", true));
+            let shell = t.item_mut("b").unwrap();
+            assert!(shell.detail.ends_with("last line") && shell.detail.len() <= 8192 && !shell.done);
+            assert_eq!(t.item_mut("e").unwrap().diff, "- one\n+ two");
+            let mut on = |kind: &str, d: Value| event(&h.core.store, t, &[], kind, &d).unwrap();
+            on("tool.execution_complete", json!({"toolCallId":"b","success":true,"result":{"content":"ok"}}));
+            on("tool.shell_output", json!({"toolCallId":"b","text":"late","sequence":2}));
+            assert_eq!(t.item_mut("b").unwrap().detail, "ok");
+        });
+        let row = |title: &str, status: &str| serde_json::from_value(json!({"id":title,"title":title,"status":status})).unwrap();
+        let plan = steps(vec![row("a", "done"), row("b", "in_progress"), row("c", "blocked"), row(" ", "done")]);
+        assert_eq!(
+            plan.into_iter().map(|s| (s.text, s.status)).collect::<Vec<_>>(),
+            [("a".into(), StepStatus::Done), ("b".into(), StepStatus::Active), ("c".into(), StepStatus::Pending)]
+        );
+    }
+
+    #[test]
+    fn a_spent_allowance_mid_turn_is_a_usage_limit_with_a_reset() {
+        let h = host();
+        h.core.update(|st| st.copilot = Some(quota()));
+        let failed = |d: &Value| {
+            let mut result = Ok(());
+            h.core.edit_turn(&h.id, h.turn, |t| result = event(&h.core.store, t, &[], "session.error", d));
+            result.unwrap_err()
+        };
+        for d in [
+            json!({"errorType":"quota","message":"m"}),
+            json!({"errorType":"query","statusCode":402,"message":"m"}),
+            json!({"errorType":"rate_limit","errorCode":"user_weekly_rate_limited","message":"m","retryAfterSeconds":90}),
+        ] {
+            assert_eq!(failed(&d), EXHAUSTED);
+        }
+        assert_ne!(failed(&json!({"errorType":"rate_limit","message":"m"})), EXHAUSTED);
+        assert_ne!(failed(&json!({"errorType":"rate_limit","errorCode":"user_global_rate_limited","message":"m"})), EXHAUSTED);
+        let stored = h.core.lock().copilot.as_ref().unwrap().reset;
+        exhausted(&h.core, &json!({}));
+        assert_eq!(h.core.lock().copilot.as_ref().map(|q| (q.left, q.reset)), Some((0.0, stored)));
+        exhausted(&h.core, &json!({"retryAfterSeconds":90}));
+        let reset = h.core.lock().copilot.as_ref().unwrap().reset;
+        assert!((unix_now() + 80..=unix_now() + 90).contains(&reset));
+        assert!(!available(&h.core.lock()));
+        h.core.end_turn(&h.id, h.turn, TurnEnd::Failed(EXHAUSTED.into()));
+        assert_eq!(h.core.lock().thread(&h.id).unwrap().resume_at, Some(reset));
+    }
+
+    fn approve(h: &Host, name: &str, args: Value, then: impl FnOnce(&str)) -> (Result<(), String>, bool) {
+        let pending = Active { turn: h.turn, pid: i32::MAX as u32, pending: HashMap::new(), steering: None };
+        h.core.copilot.lock().unwrap().insert(h.id.clone(), pending);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut asked = false;
+        let result = rt.block_on(async {
+            let judged = h.judge(name, &args, false);
+            tokio::pin!(judged);
+            tokio::select! {
+                biased;
+                result = &mut judged => return result,
+                _ = tokio::task::yield_now() => {}
+            }
+            asked = true;
+            let item = h.core.lock().thread(&h.id).unwrap().items.last().unwrap().id.clone();
+            then(&item);
+            judged.await
+        });
+        (result, asked)
+    }
+
+    #[test]
+    fn allow_here_remembers_a_command_except_in_locked_threads() {
+        let h = host();
+        h.core.update(|st| st.settings.autonomous = false);
+        let command = || json!({"command":"rm -rf .git"});
+        assert_eq!(approve(&h, "bash", command(), |item| assert!(h.core.allow_here(&h.id, item))), (Ok(()), true));
+        assert_eq!(approve(&h, "bash", command(), |_| ()), (Ok(()), false));
+        h.core.edit(&h.id, |t| t.walled = true);
+        let refused = approve(&h, "bash", command(), |item| {
+            assert!(!h.core.allow_here(&h.id, item));
+            assert!(h.core.answer_approval(&h.id, item, false, None));
+        });
+        assert!(refused.0.is_err() && refused.1);
+        h.core.edit(&h.id, |t| (t.walled, t.harness.pull.fixing) = (false, Some(Default::default())));
+        assert!(!h.core.lock().thread(&h.id).unwrap().can_remember_command());
+    }
+
+    #[test]
+    fn a_form_becomes_questions_and_typed_answers() {
+        let schema = json!({"type":"object","required":["db"],"properties":{
+            "db":{"type":"string","description":"Which database?","enum":["sqlite","postgres"]},
+            "tier":{"type":"string","oneOf":[{"const":"s","title":"Small"},{"const":"l","title":"Large"}]},
+            "parts":{"type":"array","title":"Parts","items":{"anyOf":[{"const":"ui","title":"UI"},{"const":"api","title":"API"}]}},
+            "tests":{"type":"boolean"},
+            "count":{"type":"integer"},
+        }});
+        let questions = form(&schema);
+        let find = |id: &str| questions.iter().position(|q| q.id == id).unwrap();
+        assert_eq!(questions[find("db")].question, "Which database?");
+        assert!(questions[find("parts")].multi && !questions[find("db")].multi);
+        assert_eq!(questions[find("tests")].options.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), ["Yes", "No"]);
+        let answered = |given: &[(&str, &[&str])], strict| {
+            let mut answers = vec![vec![]; questions.len()];
+            for (id, values) in given {
+                answers[find(id)] = values.iter().map(|v| v.to_string()).collect();
+            }
+            filled(&schema, &questions, &answers, strict)
+        };
+        assert_eq!(
+            answered(&[("db", &["sqlite"]), ("tier", &["Large"]), ("parts", &["UI", "API"]), ("tests", &["No"]), ("count", &["3"])], true),
+            Some(json!({"db":"sqlite","tier":"l","parts":["ui","api"],"tests":false,"count":3}))
+        );
+        assert_eq!(answered(&[("db", &["mysql"])], false), Some(json!({"db":"mysql"})));
+        assert_eq!(answered(&[("db", &["mysql"])], true), None);
+        assert_eq!(answered(&[("tests", &["Yes"])], false), None);
+        assert_eq!(answered(&[("db", &["sqlite"]), ("count", &["many"])], false), None);
     }
 
     #[test]
@@ -1739,9 +2358,9 @@ mod tests {
     fn denied_tools_leave_the_turn_running_and_unexpected_success_stops_it() {
         let h = host();
         h.core.edit_turn(&h.id, h.turn, |t| {
-            event(&h.core.store, t, "tool.execution_start", &json!({"toolCallId":"a","toolName":"task","arguments":{}})).unwrap();
-            event(&h.core.store, t, "tool.execution_complete", &json!({"toolCallId":"a","success":false})).unwrap();
-            assert!(event(&h.core.store, t, "tool.execution_complete", &json!({"toolCallId":"a","success":true})).is_err());
+            event(&h.core.store, t, &[], "tool.execution_start", &json!({"toolCallId":"a","toolName":"task","arguments":{}})).unwrap();
+            event(&h.core.store, t, &[], "tool.execution_complete", &json!({"toolCallId":"a","success":false})).unwrap();
+            assert!(event(&h.core.store, t, &[], "tool.execution_complete", &json!({"toolCallId":"a","success":true})).is_err());
         });
     }
 

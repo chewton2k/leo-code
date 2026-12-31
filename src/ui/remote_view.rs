@@ -1500,8 +1500,8 @@ impl App {
                             }
                             if can_create {
                                 prow.context_menu(|ui| {
-                                    menu_rows(ui);
-                                    if ui.button("New thread").clicked() {
+                                    menu_list(ui);
+                                    if menu_item(ui, icon::PLUS, "New thread", "", p().text).clicked() {
                                         plus_clicked = true;
                                         ui.close();
                                     }
@@ -1559,8 +1559,8 @@ impl App {
             });
         });
         resp.context_menu(|ui| {
-            menu_rows(ui);
-            if ui.button("Copy title").clicked() {
+            menu_list(ui);
+            if menu_item(ui, icon::COPY, "Copy title", "", p().text).clicked() {
                 ui.ctx().copy_text(t.title.clone());
                 ui.close();
             }
@@ -1855,13 +1855,13 @@ impl App {
         egui::Popup::menu(&btn)
             .id(egui::Id::new(("remote-model-menu", mac_id, project_id)))
             .show(|ui| {
-                menu_rows(ui);
+                menu_list(ui);
                 egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                     for prov in providers {
-                        ui.label(RichText::new(&prov.label).font(medium(11.5)).color(p().faint));
+                        menu_heading(ui, &prov.label);
                         for model in &prov.models {
                             let selected = current.is_some_and(|c| c.provider == prov.id && c.model == model.id);
-                            if ui.selectable_label(selected, &model.label).clicked() {
+                            if menu_check(ui, &model.label, selected).clicked() {
                                 let (efforts, default) = prov.efforts_for(&model.id);
                                 let kept = current.filter(|_| prov.id == cur_prov.id).and_then(|c| c.effort.clone());
                                 let effort = kept.filter(|e| efforts.iter().any(|x| &x.id == e)).or_else(|| default.cloned());
@@ -1872,10 +1872,10 @@ impl App {
                         let efforts = prov.efforts_for(cur_model_id).0;
                         if prov.id == cur_prov.id && !efforts.is_empty() {
                             ui.separator();
-                            ui.label(RichText::new("Effort").font(medium(11.5)).color(p().faint));
+                            menu_heading(ui, "Effort");
                             for eff in efforts {
                                 let selected = cur_effort == Some(eff.id.as_str());
-                                if ui.selectable_label(selected, &eff.label).clicked() {
+                                if menu_check(ui, &eff.label, selected).clicked() {
                                     next = Some(RemoteModelChoice {
                                         provider: prov.id.clone(),
                                         model: cur_model_id.to_string(),
@@ -2909,8 +2909,8 @@ impl App {
         let resp = ui.add(if is_open { button.wrap() } else { button.truncate() });
         self.toggle_tool_default(&key, default_open, resp.clicked());
         resp.context_menu(|ui| {
-            menu_rows(ui);
-            if ui.button("Copy tool call").clicked() {
+            menu_list(ui);
+            if menu_item(ui, icon::COPY, "Copy tool call", "", p().text).clicked() {
                 ui.ctx().copy_text(item.text.clone());
                 ui.close();
             }

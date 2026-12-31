@@ -781,7 +781,7 @@ impl App {
     pub(super) fn open_in_editor(&mut self, ctx: &egui::Context, rel: String) {
         self.show_changes = true;
         self.editor.tab = RightTab::Code;
-        let root = self.git_dir();
+        let root = self.code_dir();
         self.editor.reset_root(ctx, root.clone());
         let Some(root) = root else { return };
         if self.editor.root.as_deref() == Some(root.as_str()) && self.editor.open_path.as_deref() == Some(rel.as_str()) {
@@ -921,25 +921,21 @@ impl App {
         self.hot.insert("editor-tools", more.rect);
         let mut revert = false;
         egui::Popup::menu(&more).show(|ui| {
-            menu_rows(ui);
-            ui.horizontal(|ui| {
-                ui.label("Wrap long lines");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let toggled = switch(ui, "Wrap long lines", &mut self.editor.wrap);
-                    self.hot.insert("editor-wrap", ui.min_rect());
-                    if toggled {
-                        ui.close();
-                    }
-                });
-            });
-            if ui.button("Copy path").clicked() {
+            menu_list(ui);
+            let (toggled, at) = menu_switch(ui, "Wrap long lines", &mut self.editor.wrap).inner;
+            self.hot.insert("editor-wrap", at);
+            if toggled {
+                ui.close();
+            }
+            if menu_item(ui, icon::COPY, "Copy path", "", p().text).clicked() {
                 ui.ctx().copy_text(rel.to_owned());
                 self.toast_as(Tone::Good, "Copied path");
                 ui.close();
             }
             for app in self.editors().into_iter().map(Some).chain([None]) {
                 let label = app.map_or("Show in Finder".to_owned(), |app| format!("Open in {}", details::editor_name(app)));
-                if ui.button(label).clicked() {
+                let glyph = if app.is_some() { icon::ARROW_SQUARE_OUT } else { icon::FOLDER_OPEN };
+                if menu_item(ui, glyph, &label, "", p().text).clicked() {
                     if let Some(root) = self.editor.root.clone() {
                         let rel = rel.to_owned();
                         std::thread::spawn(move || {
@@ -954,7 +950,7 @@ impl App {
                     ui.close();
                 }
             }
-            if can_revert && ui.button("Revert to the saved file").clicked() {
+            if can_revert && menu_item(ui, icon::ARROW_COUNTER_CLOCKWISE, "Revert to the saved file", "", p().text).clicked() {
                 revert = true;
                 ui.close();
             }
@@ -1077,12 +1073,10 @@ impl App {
 
     fn editor_tree(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let mut pick = None;
-        let git_status: HashMap<String, char> = self
-            .changes
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
-            .map(|v| v.staged.iter().chain(&v.files).map(|f| (f.path.clone(), f.status)).collect())
-            .unwrap_or_default();
+        let mut git_status = self.code_dir().map(|root| self.repo_marks(&root)).unwrap_or_default();
+        if let Some(Ok(v)) = &self.changes {
+            git_status.extend(v.staged.iter().chain(&v.files).map(|f| (self.in_code_dir(&f.path), f.status)));
+        }
         Frame::new().inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let pad = ((28.0 - ui.text_style_height(&egui::TextStyle::Body)) / 2.0).round() as i8;
@@ -1551,7 +1545,7 @@ impl App {
 
     fn code_content(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        let root = self.git_dir();
+        let root = self.code_dir();
         self.editor.reset_root(&ctx, root);
         self.tick_editor(&ctx);
         if self.editor.root.is_some() && !self.editor.files_loaded && self.editor.files_job.is_none() {
@@ -1581,13 +1575,33 @@ impl App {
         self.editor_surface(ui, &ctx, false);
     }
     /// The focused thread's own directory (an isolated worker's worktree), else the project path.
-    pub(super) fn git_dir(&self) -> Option<String> {
+    pub(super) fn work_dir(&self) -> Option<String> {
         let st = self.core.lock();
         if let Some(id) = &self.thread {
             let t = st.thread(id)?;
             return (!t.worktree_pending).then(|| thread_dir(&st, t)).filter(|dir| !dir.is_empty());
         }
         self.project.as_ref().and_then(|id| st.project(id)).map(|p| p.path.clone())
+    }
+
+    /// The repository the Git views show: the picked one in a project that holds several, else the working folder.
+    pub(super) fn git_dir(&self) -> Option<String> {
+        let own = self.work_dir()?;
+        Some(self.picked_repo(&self.core.lock()).map_or(own, |repo| repo.path.clone()))
+    }
+
+    fn code_dir(&self) -> Option<String> {
+        let (own, shown) = (self.work_dir()?, self.git_dir()?);
+        Some(if std::path::Path::new(&shown).starts_with(&own) { own } else { shown })
+    }
+
+    fn in_code_dir(&self, path: &str) -> String {
+        let inner = self.code_dir().zip(self.git_dir()).and_then(|(root, shown)| Some(std::path::Path::new(&shown).strip_prefix(root).ok()?.join(path)));
+        inner.map_or_else(|| path.to_owned(), |path| path.to_string_lossy().into_owned())
+    }
+
+    fn git_owner(&self) -> Option<String> {
+        self.thread.clone().filter(|_| self.picked_repo(&self.core.lock()).is_none())
     }
 
     pub(super) fn git_every(&self, fast: Duration) -> Duration {
@@ -1598,7 +1612,14 @@ impl App {
         let (input, returned) = ctx.input(|i| {
             (!i.raw.events.is_empty(), i.raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))))
         });
-        let busy = self.core.lock().threads.iter().any(Thread::busy);
+        let shown = self.git_dir();
+        let busy = shown.is_some_and(|dir| {
+            let st = self.core.lock();
+            let whole = st.projects.iter().find(|p| p.path == dir).map(|p| st.main_project(&p.id)).filter(|main| st.holds_repos(main));
+            st.threads.iter().any(|t| {
+                t.busy() && !t.worktree_pending && (thread_dir(&st, t) == dir || whole.is_some_and(|main| st.main_project(&t.project) == main))
+            })
+        });
         if input || busy {
             self.active_at = Instant::now();
         }
@@ -1612,11 +1633,16 @@ impl App {
         if self.remote_open() {
             return;
         }
+        self.poll_switch();
         self.note_activity(ctx);
+        if self.side.card || self.show_changes {
+            self.poll_repos(ctx);
+        }
         let path = self.git_dir();
-        if path != self.git_project || self.thread != self.git_thread {
+        let owner = self.git_owner();
+        if path != self.git_project || owner != self.git_thread {
             let previous = notes_id(&self.git_project, &self.git_thread).with("commit");
-            let next = notes_id(&path, &self.thread).with("commit");
+            let next = notes_id(&path, &owner).with("commit");
             ctx.data_mut(|data| {
                 if !self.commit_msg.is_empty() {
                     data.insert_temp(previous, std::mem::take(&mut self.commit_msg));
@@ -1624,7 +1650,7 @@ impl App {
                 self.commit_msg = data.remove_temp::<String>(next).unwrap_or_default();
             });
             self.git_project = path;
-            self.git_thread = self.thread.clone();
+            self.git_thread = owner;
             self.changes = None;
             self.changes_at = None;
             self.changes_job = None;
@@ -1761,11 +1787,7 @@ impl App {
     }
 
     pub(super) fn start_pull(&mut self, ctx: &egui::Context, path: String) {
-        let working = {
-            let st = self.core.lock();
-            st.threads.iter().any(|t| t.busy() && t.cwd.as_deref().or_else(|| st.project(&t.project).map(|p| p.path.as_str())) == Some(path.as_str()))
-        };
-        if working || self.git_job.is_some() || self.review.busy() {
+        if self.folder_busy(&path) || self.git_job.is_some() || self.review.busy() {
             self.toast_with_action("Wait for the work in this folder to finish, then pull", "Pull", toast::ToastAction::Pull(path));
             return;
         }
@@ -2132,6 +2154,28 @@ impl App {
             }
             RightTab::Changes => {}
         }
+        let (before, after) = self.repo_heads();
+        if !after.is_empty() {
+            egui::Panel::bottom("repos-after").frame(Frame::new().inner_margin(Margin::symmetric(8, 4))).show_separator_line(true).resizable(false).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(176.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    for repo in &after {
+                        self.repo_head(ui, repo, false);
+                    }
+                });
+            });
+        }
+        if let Some((open, closed)) = before.split_last() {
+            Frame::new().inner_margin(Margin { left: 8, right: 8, bottom: 6, ..Default::default() }).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                egui::ScrollArea::vertical().id_salt("repos-before").max_height(176.0).show(ui, |ui| {
+                    for repo in closed {
+                        self.repo_head(ui, repo, false);
+                    }
+                });
+                self.repo_head(ui, open, true);
+            });
+        }
         let wide = self.editor.expanded && ui.available_width() >= MASTER_DETAIL && !(files.is_empty() && staged.is_empty());
         let scope = store.with("all-changes");
         let all = ui.data(|d| d.get_temp::<bool>(scope)).unwrap_or(false);
@@ -2248,6 +2292,7 @@ impl App {
         }
         self.changes = changes;
         if let Some(path) = open_editor_path {
+            let path = self.in_code_dir(&path);
             self.open_in_editor(ui.ctx(), path);
         }
     }
@@ -2475,17 +2520,17 @@ impl App {
                     self.hot.entry(if staged { "staged-file" } else { "changed-file" }).or_insert(resp.rect);
                     let root = self.git_dir();
                     resp.context_menu(|ui| {
-                        menu_rows(ui);
-                        if f.status != 'D' && ui.button("Open in editor").clicked() {
+                        menu_list(ui);
+                        if f.status != 'D' && menu_item(ui, icon::ARROW_SQUARE_OUT, "Open in editor", "", p().text).clicked() {
                             *open_editor = Some(f.path.clone());
                             ui.close();
                         }
-                        if ui.button("Copy path").clicked() {
+                        if menu_item(ui, icon::COPY, "Copy path", "", p().text).clicked() {
                             ui.ctx().copy_text(f.path.clone());
                             ui.close();
                         }
                         if let Some(root) = &root
-                            && ui.button("Show in Finder").clicked()
+                            && menu_item(ui, icon::FOLDER_OPEN, "Show in Finder", "", p().text).clicked()
                         {
                             reveal_in_finder(format!("{root}/{}", f.path));
                             ui.close();
@@ -2581,9 +2626,11 @@ impl App {
                 let review = ui.add_enabled(available && enabled, egui::Button::new((RichText::new("Review").color(p().muted), ico(icon::CARET_DOWN).color(p().faint))).frame_when_inactive(false))
                     .on_disabled_hover_text(if enabled { "Wait for the current operation to finish" } else { "Enable this provider in Settings" });
                 egui::Popup::menu(&review).show(|ui| {
+                    menu_list(ui);
                     let last = crate::core::last_request(&t.items).is_some_and(|i| i.snapshot.is_some());
-                    for (label, scope) in [("Uncommitted changes", ""), ("Last turn", "last"), ("Current branch", "branch")] {
-                        if ui.add_enabled(enabled && available && (scope != "last" || last), egui::Button::new(label))
+                    for (glyph, label, scope) in [(icon::GIT_DIFF, "Uncommitted changes", ""), (icon::CLOCK_COUNTER_CLOCKWISE, "Last turn", "last"), (icon::GIT_BRANCH, "Current branch", "branch")] {
+                        if ui.add_enabled_ui(enabled && available && (scope != "last" || last), |ui| menu_item(ui, glyph, label, "", p().text))
+                            .inner
                             .on_disabled_hover_text("No checkpoint for the last turn").clicked()
                         {
                             self.core.review(&t.id, scope);
@@ -2805,7 +2852,7 @@ impl App {
             return self.git_thread.clone();
         }
         let (project, holder) = self.project_review.as_ref()?;
-        if self.project.as_ref() != Some(project) {
+        if self.git_project_id().as_ref() != Some(project) {
             return None;
         }
         self.core.ensure_loaded(holder);
@@ -2926,12 +2973,12 @@ impl App {
     }
 
     fn ask_reviewer(&mut self, by: Provider, own: Provider, view: &crate::git::ChangeView) {
-        let thread = match (self.review_thread(), &self.project) {
+        let thread = match (self.review_thread(), self.git_project_id()) {
             (Some(thread), _) => thread,
             (None, Some(project)) => {
-                let id = self.core.new_thread(project, own, "default", None);
+                let id = self.core.new_thread(&project, own, "default", None);
                 self.core.edit(&id, |t| t.title = "Review the changes".into());
-                self.project_review = Some((project.clone(), id.clone()));
+                self.project_review = Some((project, id.clone()));
                 id
             }
             (None, None) => return,
@@ -3062,7 +3109,8 @@ impl App {
                 self.toast_as(Tone::Warn, "Wait for the transcript to finish loading");
                 return false;
             }
-            self.core.send(&id, text);
+            let place = self.git_project.as_deref().filter(|_| self.picks_repo());
+            self.core.send(&id, &place.map_or_else(|| text.to_owned(), |path| format!("These changes are in {path:?}.\n\n{text}")));
             return true;
         }
         let Some(project) = self.project.clone() else { return false };
@@ -3371,19 +3419,23 @@ mod tests {
     }
 
     #[test]
-    fn git_reads_slow_down_when_idle_and_resume_at_a_turns_start_and_end() {
+    fn git_reads_slow_down_unless_an_agent_works_in_the_shown_folder() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
         let lock = store.lock().unwrap();
         let mut app = App::new(Core::new(store, || {}), lock, Default::default());
         let project = app.core.open_project(&dir.0.to_string_lossy());
         let id = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let elsewhere = app.core.new_thread(&project, Provider::Codex, "default", Some(&id));
+        app.core.edit(&elsewhere, |t| (t.status, t.cwd) = (Status::Running, Some("/elsewhere".into())));
+        app.project = Some(project);
         let ctx = egui::Context::default();
         let fast = Duration::from_secs(2);
         let idle = Instant::now().checked_sub(IDLE_AFTER * 2).unwrap();
         app.active_at = idle;
         app.changes_at = Some(Instant::now());
         app.note_activity(&ctx);
+        assert!(!app.agents_busy, "a worker in another folder changes nothing here");
         assert_eq!(app.git_every(fast), IDLE_GIT_EVERY);
         assert!(app.changes_at.is_some());
         app.core.edit(&id, |t| t.status = Status::Running);
@@ -3401,6 +3453,19 @@ mod tests {
         let _ = ctx.run_ui(egui::RawInput { events: vec![egui::Event::WindowFocused(true)], ..Default::default() }, |_| app.note_activity(&ctx));
         assert!(app.changes_at.is_none(), "coming back is read at once");
         assert_eq!(app.git_every(fast), fast);
+
+        let dir = crate::core::tests::TestDir::new();
+        let (core, main, [api, _]) = crate::core::tests::shop(&dir);
+        let whole = core.new_thread(&main, Provider::Codex, "default", None);
+        let own = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(own.0.clone());
+        let mut app = App::new(core, store.lock().unwrap(), Default::default());
+        app.project = Some(api);
+        app.note_activity(&ctx);
+        assert!(!app.agents_busy);
+        app.core.edit(&whole, |t| t.status = Status::Running);
+        app.note_activity(&ctx);
+        assert!(app.agents_busy, "a thread in the main project can edit the shown repo");
     }
 
     #[test]

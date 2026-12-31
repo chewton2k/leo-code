@@ -852,6 +852,172 @@ fn entry(v: &Value, pull: bool) -> Option<Entry> {
     Some(Entry { pull, number: v["number"].as_u64()?, title: one_line(v["title"].as_str()?, 200), tag, url: v["url"].as_str()?.into() })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shelf {
+    #[default]
+    Open,
+    Merged,
+    Closed,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Listed {
+    pub pull: bool,
+    pub pr: Pr,
+    pub repo: String,
+    pub author: String,
+    pub face: Option<String>,
+    pub labels: Vec<(String, [u8; 3])>,
+    pub added: u64,
+    pub removed: u64,
+    pub comments: u64,
+    pub created: i64,
+    pub updated: i64,
+    pub mine: bool,
+    pub asked: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    pub rows: Vec<Listed>,
+    pub notes: Vec<String>,
+    pub unlisted: u64,
+}
+
+const OWN_ROWS: &str = "query($repos:String!,$mine:String!,$asked:String!){viewer{login} repos:search(query:$repos,type:REPOSITORY,first:100){nodes{...on Repository{nameWithOwner}}} mine:search(query:$mine,type:ISSUE,first:30){nodes{...row}} asked:search(query:$asked,type:ISSUE,first:30){nodes{...row}}}";
+const ALL_ROWS: &str = "query($all:String!){all:search(query:$all,type:ISSUE,first:60){issueCount nodes{...row}}}";
+const SHARED_ROW: &str = "number title url state createdAt updatedAt author{login avatarUrl(size:64)} labels(first:6){nodes{name color}}";
+const PULL_ROW: &str = "isDraft additions deletions baseRefName headRefOid reviewDecision";
+const PULL_STANDING: &str = "mergeable mergeStateStatus commits(last:1){nodes{commit{statusCheckRollup{state}}}}";
+const ISSUE_ROW: &str = "comments{totalCount} assignees(first:10){nodes{login}}";
+
+pub fn browse(pull: bool, shelf: Shelf, repos: &[String]) -> Result<Found, String> {
+    let mut hosts = std::collections::BTreeMap::<&str, Vec<String>>::new();
+    for (host, owner, name) in repos.iter().filter_map(|url| repo_of(url)) {
+        hosts.entry(host).or_default().push(format!("{owner}/{name}"));
+    }
+    let (mut found, mut failed) = (Found::default(), None);
+    for (host, names) in hosts {
+        match browse_host(host, pull, shelf, &names) {
+            Ok(part) => {
+                found.rows.extend(part.rows);
+                found.notes.extend(part.notes);
+                found.unlisted += part.unlisted;
+            }
+            Err(why) => {
+                found.notes.push(format!("Could not read {}. {why}", names.join(", ")));
+                failed.get_or_insert(why);
+            }
+        }
+    }
+    match failed {
+        Some(why) if found.rows.is_empty() => Err(why),
+        _ => Ok(found),
+    }
+}
+
+fn browse_host(host: &str, pull: bool, shelf: Shelf, names: &[String]) -> Result<Found, String> {
+    let scope = names.iter().map(|name| format!("repo:{name}")).collect::<Vec<_>>().join(" ");
+    let (kind, asked) = if pull { ("is:pr", "review-requested:@me") } else { ("is:issue", "assignee:@me") };
+    let state = match shelf {
+        Shelf::Open => "is:open",
+        Shelf::Merged => "is:merged",
+        Shelf::Closed if pull => "is:closed is:unmerged",
+        Shelf::Closed => "is:closed",
+    };
+    let ask = |query: &str, vars: &[String]| {
+        let run = |standing: &str| {
+            let fields = if pull { format!("PullRequest{{{SHARED_ROW} {PULL_ROW} {standing}}}") } else { format!("Issue{{{SHARED_ROW} {ISSUE_ROW}}}") };
+            let query = format!("query={query} fragment row on {fields}");
+            let mut args = vec!["api", "graphql", "--hostname", host, "-f", &query];
+            for var in vars {
+                args.extend(["-f", var.as_str()]);
+            }
+            read_json("/", &args)
+        };
+        if !pull || shelf != Shelf::Open {
+            return run("");
+        }
+        run(PULL_STANDING).or_else(|why| if why == SIGNED_OUT { Err(why) } else { run("") })
+    };
+    let own_vars = [
+        format!("repos=fork:true {scope}"),
+        format!("mine={kind} {state} author:@me sort:updated-desc {scope}"),
+        format!("asked={kind} {state} {asked} sort:updated-desc {scope}"),
+    ];
+    let (own, all) = std::thread::scope(|s| {
+        let own = s.spawn(|| ask(OWN_ROWS, &own_vars));
+        let all = ask(ALL_ROWS, &[format!("all={kind} {state} sort:updated-desc {scope}")]);
+        (own.join().unwrap_or_else(|_| Err("gh stopped".into())), all)
+    });
+    found(pull, names, own, all)
+}
+
+fn found(pull: bool, names: &[String], own: Result<Value, String>, all: Result<Value, String>) -> Result<Found, String> {
+    let what = if pull { "pull requests" } else { "issues" };
+    let mut out = Found::default();
+    match (&own, &all) {
+        (Err(why), Err(_)) => return Err(why.clone()),
+        (Err(why), _) => out.notes.push(format!("Could not tell which {what} are yours. {why}")),
+        (_, Err(why)) => out.notes.push(format!("Could not load other people's {what}. {why}")),
+        _ => {}
+    }
+    let (own, all) = (own.unwrap_or_default(), all.unwrap_or_default());
+    if let Some(seen) = own["data"]["repos"]["nodes"].as_array() {
+        let missing: Vec<_> = names.iter().filter(|name| !seen.iter().any(|v| v["nameWithOwner"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))).map(String::as_str).collect();
+        if !missing.is_empty() {
+            out.notes.push(format!("Could not read {}. This GitHub account may not have access.", missing.join(", ")));
+        }
+    }
+    let viewer = own["data"]["viewer"]["login"].as_str().unwrap_or_default();
+    for (group, list) in [("mine", &own["data"]["mine"]), ("asked", &own["data"]["asked"]), ("all", &all["data"]["all"])] {
+        for v in list["nodes"].as_array().into_iter().flatten() {
+            let Some(mut row) = listed(v, pull, viewer) else { continue };
+            row.mine |= group == "mine";
+            row.asked |= group == "asked";
+            match out.rows.iter_mut().find(|r| r.pr.url == row.pr.url) {
+                Some(kept) => (kept.mine, kept.asked) = (kept.mine || row.mine, kept.asked || row.asked),
+                None => out.rows.push(row),
+            }
+        }
+    }
+    out.unlisted = all["data"]["all"]["issueCount"].as_u64().unwrap_or_default().saturating_sub(out.rows.len() as u64);
+    Ok(out)
+}
+
+fn listed(v: &Value, pull: bool, viewer: &str) -> Option<Listed> {
+    let mut v = v.clone();
+    v["statusCheckRollup"] = match v["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str() {
+        Some(state) => serde_json::json!([{ "state": state }]),
+        None => Value::Null,
+    };
+    let mut pr = crate::git::parse_pr(&v.to_string()).ok()?;
+    let (host, owner, name) = repo_of(&pr.url)?;
+    let repo = format!("{owner}/{name}");
+    if pr.url != format!("https://{host}/{repo}/{}/{}", if pull { "pull" } else { "issues" }, pr.number) {
+        return None;
+    }
+    (pr.title, pr.base) = (one_line(&pr.title, 256), one_line(&pr.base, 60));
+    let at = |key: &str| v[key].as_str().and_then(parse_iso_utc).unwrap_or(0);
+    let is_viewer = |login: &Value| !viewer.is_empty() && login.as_str().is_some_and(|login| login.eq_ignore_ascii_case(viewer));
+    let color = |v: &Value| u32::from_str_radix(v.as_str()?, 16).ok().map(|n| n.to_be_bytes()).map(|[_, r, g, b]| [r, g, b]);
+    Some(Listed {
+        pull,
+        repo,
+        author: one_line(v["author"]["login"].as_str().unwrap_or("ghost"), 80),
+        face: v["author"]["avatarUrl"].as_str().filter(|url| url.starts_with("https://avatars.githubusercontent.com/")).map(Into::into),
+        labels: v["labels"]["nodes"].as_array().into_iter().flatten().filter_map(|l| Some((one_line(l["name"].as_str()?, 40), color(&l["color"]).unwrap_or([128; 3])))).collect(),
+        added: v["additions"].as_u64().unwrap_or_default(),
+        removed: v["deletions"].as_u64().unwrap_or_default(),
+        comments: v["comments"]["totalCount"].as_u64().unwrap_or_default(),
+        created: at("createdAt"),
+        updated: at("updatedAt"),
+        mine: is_viewer(&v["author"]["login"]),
+        asked: v["assignees"]["nodes"].as_array().into_iter().flatten().any(|a| is_viewer(&a["login"])),
+        pr,
+    })
+}
+
 /// An issue or pull request link, or why it cannot be used from the repository at `home`.
 pub fn pasted(input: &str, home: &str) -> Option<Result<Entry, String>> {
     let text = input.trim();
@@ -979,6 +1145,33 @@ mod tests {
         let shown = without_links("[safe](https://evil.example) ![p](u) <https://x.dev> \\[a](u) `[code](u)` a ` [lone](u)");
         assert!(shown.starts_with(r"\[safe](https://evil.example) !\[p](u) \<https://x.dev>"), "{shown}");
         assert!(shown.contains(r"\\\[a](u)") && shown.contains(r"\[lone](u)"), "{shown}");
+    }
+
+    #[test]
+    fn listed_rows_keep_their_group_and_name_what_could_not_be_read() {
+        let pull = |number: u64, login: &str| serde_json::json!({
+            "number": number, "title": "Fix\u{200b} it", "url": format!("https://github.com/acme/web/pull/{number}"), "state": "OPEN", "isDraft": false,
+            "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z", "additions": 4, "deletions": 3, "baseRefName": "main", "headRefOid": "abc",
+            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": null, "author": {"login": login, "avatarUrl": "https://avatars.githubusercontent.com/u/1?s=64"},
+            "labels": {"nodes": [{"name": "bug", "color": "d73a4a"}]}, "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]}});
+        let mut waiting = pull(3, "hubot");
+        (waiting["mergeStateStatus"], waiting["commits"]) = ("BLOCKED".into(), Value::Null);
+        let mut forged = pull(9, "hubot");
+        forged["url"] = "https://github.com/acme/web/pull/10".into();
+        let own = serde_json::json!({"data": {"viewer": {"login": "octocat"}, "repos": {"nodes": [{"nameWithOwner": "Acme/Web"}]}, "mine": {"nodes": [pull(1, "octocat")]}, "asked": {"nodes": [pull(2, "hubot")]}}});
+        let all = serde_json::json!({"data": {"all": {"issueCount": 7, "nodes": [pull(1, "octocat"), pull(2, "hubot"), waiting, forged]}}});
+        let names = ["acme/web".to_string(), "acme/old".to_string()];
+        let got = found(true, &names, Ok(own.clone()), Ok(all.clone())).unwrap();
+        assert_eq!(got.rows.iter().map(|r| (r.pr.number, r.mine, r.asked, r.pr.can_merge())).collect::<Vec<_>>(), [(1, true, false, true), (2, false, true, true), (3, false, false, false)]);
+        assert_eq!((got.rows[0].pr.title.as_str(), got.rows[0].labels[0].clone(), got.unlisted), ("Fix it", ("bug".into(), [215, 58, 74]), 4));
+        assert!(got.notes.len() == 1 && got.notes[0].contains("acme/old") && !got.notes[0].contains("acme/web"), "{:?}", got.notes);
+        let half = found(true, &names[..1], Ok(own), Err("gh took longer than 30 s".into())).unwrap();
+        assert_eq!((half.rows.len(), half.notes.len()), (2, 1));
+        assert_eq!(found(true, &names, Err(SIGNED_OUT.into()), Err(SIGNED_OUT.into())).unwrap_err(), SIGNED_OUT);
+        let issue = serde_json::json!({"number": 5, "title": "Broken", "url": "https://github.com/acme/web/issues/5", "state": "OPEN", "author": null,
+            "comments": {"totalCount": 2}, "assignees": {"nodes": [{"login": "octocat"}]}});
+        let row = listed(&issue, false, "octocat").unwrap();
+        assert_eq!((row.author.as_str(), row.comments, row.asked, row.mine), ("ghost", 2, true, false));
     }
 
     #[test]

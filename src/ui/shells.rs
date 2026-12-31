@@ -231,7 +231,7 @@ fn home() -> String {
 impl App {
     pub(super) fn terminal_path(&self) -> Option<String> {
         if self.project.is_some() || self.thread.is_some() {
-            self.git_dir()
+            self.work_dir()
         } else {
             Some(home())
         }

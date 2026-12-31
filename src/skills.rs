@@ -283,6 +283,12 @@ fn load(project: &Path, home: Option<&Path>, provider: Provider, codex: Option<V
             }
         }
         Provider::Agy => {
+            out.push(built_in("compact", "Summarize the conversation to free up context"));
+            if has_project {
+                for d in [".gemini", ".agents", ".agent"] {
+                    skills_in(&project.join(d).join("skills"), "project", "", &mut out);
+                }
+            }
             if let Some(h) = home {
                 for d in [h.join(".gemini/config/skills"), h.join(".agents/skills")] {
                     skills_in(&d, "agy", "", &mut out);
@@ -622,6 +628,19 @@ mod tests {
             assert_eq!(slash_typo(&list, draft, draft.chars().count()), None, "expected quiet for {draft:?}");
         }
         assert_eq!(slash_typo(&list, "/deep-reveiw", 3), None);
+    }
+
+    #[test]
+    fn antigravity_lists_compaction_and_the_projects_own_skills() {
+        let dir = crate::core::tests::TestDir::new();
+        for (folder, name) in [(".gemini", "one"), (".agents", "two"), (".agent", "three")] {
+            let skill = dir.0.join(folder).join("skills").join(name);
+            fs::create_dir_all(&skill).unwrap();
+            fs::write(skill.join("SKILL.md"), format!("---\nname: {name}\ndescription: d\n---\n")).unwrap();
+        }
+        let list = load(&dir.0, None, Provider::Agy, None);
+        let named = |source: &str| list.iter().filter(|s| s.source == source).map(|s| s.name.as_str()).collect::<Vec<_>>();
+        assert_eq!((named("built-in"), named("project")), (vec!["compact"], vec!["one", "two", "three"]));
     }
 
     #[test]

@@ -147,6 +147,22 @@ pub(super) fn letter(name: &str) -> String {
     name.chars().find(|c| c.is_alphanumeric()).map_or_else(|| "?".into(), |c| c.to_uppercase().collect())
 }
 
+pub(super) fn cubes(painter: &egui::Painter, rect: egui::Rect) {
+    let scale = rect.width() / 16.0;
+    let edge = Stroke::new(0.35 * scale, Color32::from_gray(9));
+    for (x, top, bottom) in [(8.0, 1.4, 8.42), (4.2, 6.8, 13.82), (11.8, 6.8, 13.82)] {
+        let at = |dx: f32, y: f32| rect.min + egui::vec2(x + dx, y) * scale;
+        let faces = [
+            (239, [at(0.0, top), at(3.6, top + 1.8), at(0.0, top + 3.6), at(-3.6, top + 1.8)]),
+            (160, [at(-3.6, top + 1.8), at(0.0, top + 3.6), at(0.0, bottom), at(-3.6, bottom - 1.8)]),
+            (92, [at(3.6, top + 1.8), at(0.0, top + 3.6), at(0.0, bottom), at(3.6, bottom - 1.8)]),
+        ];
+        for (gray, points) in faces {
+            painter.add(egui::Shape::convex_polygon(points.to_vec(), Color32::from_gray(gray), edge));
+        }
+    }
+}
+
 impl App {
     pub(super) fn project_icon(&mut self, ui: &mut Ui, project: &Project, size: f32) -> egui::Response {
         self.project_badge(ui, project, size, Sense::click())
@@ -155,6 +171,10 @@ impl App {
     pub(super) fn project_badge(&mut self, ui: &mut Ui, project: &Project, size: f32, sense: Sense) -> egui::Response {
         let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), sense);
         if !ui.is_rect_visible(rect) {
+            return response;
+        }
+        if project.holds_repos {
+            cubes(ui.painter(), rect);
             return response;
         }
         let slot = self.project_icons.entry(project.path.clone()).or_insert_with(|| {

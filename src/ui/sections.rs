@@ -103,6 +103,7 @@ impl App {
         // Sections glide within one thread; opening another puts them straight in their places.
         let thread = self.focused.as_ref().map(|(_, t)| t.id.clone());
         let task = self.task_steps();
+        let several = self.picks_repo();
         for section in order.clone() {
             let no_project = self.focused.as_ref().is_some_and(|(_, t)| t.project.is_empty());
             if section == Section::Agent && self.focused.is_none()
@@ -141,7 +142,7 @@ impl App {
                             self.core.update(|st| st.settings.task_collapsed = open);
                         }
                     } else if section == Section::Git {
-                        ui.painter().text(start, egui::Align2::LEFT_CENTER, section.title(), medium(12.0), p().faint);
+                        ui.painter().text(start, egui::Align2::LEFT_CENTER, if several { "Repos" } else { section.title() }, medium(12.0), p().faint);
                     } else if section == Section::Agent && let Some((provider, label)) = self.agent_heading() {
                         ui.put(egui::Rect::from_center_size(start + egui::vec2(7.0, 0.0), egui::Vec2::splat(14.0)), provider_logo(provider, 14.0));
                         let room = (header.width() - 60.0).max(1.0);

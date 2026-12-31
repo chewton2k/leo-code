@@ -72,6 +72,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/compare.rs` | "Try two": the pair's comparison page and keeping one attempt |
 | `src/ui/import.rs` | ⌘O picker: new project, local folder, clone and its progress |
 | `src/ui/issues.rs` | starting a thread from a GitHub issue or pull request: the picker and the pick above the message |
+| `src/ui/lists.rs` | the Pull requests and Issues pages: their shared list, search, filters, groups and 60-second refresh |
 | `src/ui/captains.rs` | captains: standing threads with a role; sidebar rows and the create form |
 | `src/ui/sprites.rs` | pixel-art captain and crew characters |
 | `src/ui/animals.rs` | the pixel portrait for each thread's animal name |
@@ -79,6 +80,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/overview.rs` | what the Overview card shows and its menu, the branch selector, the thread's pull requests, local servers and other optional rows |
 | `src/ui/sections.rs` | the Overview card's sections and dragging them into a new order |
 | `src/ui/task.rs` | the Overview card's steps for the task in hand: build, check, review, fix, merge |
+| `src/ui/repos.rs` | a project that holds several repos: the picked repo behind the Git views, its rows and picker, pull requests from all of them |
 | `src/ui/setup.rs` | a project's setup check: agent instructions, check command, review, Git remote |
 | `src/ui/diff.rs` | diffs in the side panel: unified and split rows, line comments, hunk stage/unstage/discard and undo |
 | `src/ui/review.rs` | a thread's review page: verdict, diffs with comments, fix, ask and dismiss |
@@ -106,8 +108,9 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 - Provider failures become a per-thread `Notice` item and `Status::Failed`; there is no global error banner.
 - Persist with `store` only; never write state files directly.
 - UI colors and fonts come from `theme.rs` tokens; `p().running` (blue) marks work in progress and `p().warn` approvals; checks are `p().orange` while running, then `good` or `bad`; `good`, `bad`, `warn`, `merged` and `link` mark state (branches, PRs, checks, line counts, limits). Decorative icons stay muted, except the file-type icons in the file explorer. Commit authors in Git history each keep a color from `theme::author_color`.
+- A project may hold several repos (`Project::parent`, `holds_repos`): `Core::reach` gives a thread its sibling repos and `Core::runs_free` says whether nobody is asked, a person is, or the command is refused. Walled, scout, fix and fork threads get no sibling repos, and fix and fork threads never count as watched. Read a project's overrides through `State::over`, so a repo follows its project.
 - Global captains and their jobs are walled (`Thread.walled`): providers get `State::walls` as denied folders, and nothing auto-approves. Claude and Codex enforce this with their own sandboxes, Copilot with its sandbox and leo's hook, and Antigravity runs inside `confine`'s macOS sandbox, which lets it edit files in its folder and run no other program; leo runs the commands its gate allows, in a stricter sandbox of their own. Every new provider or way of creating a thread from another must keep this.
 - While leo fixes a pull request (`Thread::fixing`), strangers' text drives the agent: its sandbox has no network, `gate::fix_guard` refuses every way out of it, no project settings, hooks or rules load, and workers inherit all of it. The agent only edits files; leo commits (`git::commit_fix`) from the project's own Git folder, running nothing the agent could have written, and never pushes: the person reviews and pushes. The next request starts a new session (`lift_fix`). Walled, fork and fix threads on Antigravity share one `confine` profile: no other program, writes only to the folder and the thread's own state (`agy/<thread id>` in the data folder, passed as `--gemini-dir`), and never the shared `~/.gemini`. That state holds no allow rules, asks leo before every command, edit and MCP tool, refuses URLs, and starts with only that thread's conversation (a fix gets no MCP server). Commands leo runs for them have no network, Keychain or other processes, and cannot write to `.git` (`Confine::commands`). Antigravity keeps network for its own service and web search. Every new provider or tool must keep this.
-- Workers (threads with a parent) run lean: no user MCP servers; their Bash output is compacted by the RTK hook when `rtk` is installed, else by leo's own.
+- Workers (threads with a parent) run lean: no user MCP servers unless the lead asks with `connectors`, and never for walled, fix or fork threads; their Bash output is compacted by the RTK hook when `rtk` is installed, else by leo's own.
 - Tests use temp dirs they delete. Regular tests never spawn `claude` or `codex`. The ignored tests in `src/e2e.rs` exercise real providers.
 - Commit messages: imperative summary, no `Co-Authored-By` or AI attribution trailers.

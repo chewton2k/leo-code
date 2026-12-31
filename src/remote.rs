@@ -2074,7 +2074,7 @@ fn listing(state: &State, level: Level) -> Value {
         row
     };
     let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(row).collect();
-    let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": p.name, "worktree": p.overrides.worktree.unwrap_or(false)})).collect();
+    let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": state.full_name(p), "worktree": !p.holds_repos && state.over(&p.id, |o| o.worktree).unwrap_or(false)})).collect();
     json!({
         "api": 1,
         "threads": threads,
@@ -4940,10 +4940,10 @@ fn begin(core: &Arc<Core>, remote: &Remote, project: &str, body: &Value, peer: I
         let state = core.lock();
         let project = state.project(project).filter(|p| !p.archived).ok_or(404u16)?;
         let worktree = match body.get("worktree") {
-            None => project.overrides.worktree.unwrap_or(false),
+            None => state.over(&project.id, |o| o.worktree).unwrap_or(false),
             Some(Value::Bool(worktree)) => *worktree,
             Some(_) => return Err(400),
-        };
+        } && !project.holds_repos;
         let provider: Provider = serde_json::from_value(body["provider"].clone()).map_err(|_| 400u16)?;
         let model_opt = match body.get("model") {
             None | Some(Value::Null) => None,
@@ -6472,6 +6472,8 @@ mod tests {
                 checks: Default::default(),
                 muted: false,
                 overrides: Overrides::default(),
+                parent: None,
+                holds_repos: false, closed_with_main: false,
             });
             let t = st.thread_mut(&r.id).unwrap();
             t.walled = true;
@@ -6749,10 +6751,10 @@ mod tests {
 
         let project = r.core.lock().thread(&r.id).unwrap().project.clone();
         r.core.set_project_overrides(&project, Overrides { autonomous: Some(true), ..Default::default() });
-        assert!(r.core.lock().auto_approves(&r.id));
+        assert!(r.core.lock().runs_free(&r.id).is_some());
         assert_eq!(settings_row(&r.get("/api/settings").1, "autonomous")["value"], true);
         assert_eq!(patch(&r, json!({"field": "autonomous", "value": false, "was": true})).0, 200);
-        assert!(!r.core.lock().auto_approves(&r.id));
+        assert!(!r.core.lock().runs_free(&r.id).is_some());
         assert_eq!(r.core.lock().project(&project).unwrap().overrides.autonomous, None);
     }
 

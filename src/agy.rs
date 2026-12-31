@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(10);
-const MODEL_REFRESH_SECS: u64 = 300;
+const REFRESH_USED: Duration = Duration::from_secs(300);
+const REFRESH_UNUSED: Duration = Duration::from_secs(3600);
 const REPLY_LIMIT: Duration = Duration::from_secs(60);
 const STEER_LIMIT: Duration = Duration::from_secs(10);
 const CANCEL_LIMIT: Duration = Duration::from_secs(4);
@@ -28,6 +29,8 @@ const COMMAND_LIMIT: Duration = Duration::from_secs(600);
 const OUTPUT_KEPT: usize = 32 * 1024;
 const HOOK: &str = r#"{"leo":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"decision\":\"force_ask\",\"reason\":\"leo decides\"}'"}]}]}}"#;
 const GONE: &str = "Antigravity exited";
+const COMMANDS_LIMIT: Duration = Duration::from_secs(3);
+const BACKGROUND_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 type Reply = Result<Value, String>;
 
@@ -76,7 +79,10 @@ struct Live {
     finished: HashSet<String>,
     requests: HashMap<String, Pending>,
     asked: HashSet<String>,
-    open: HashSet<String>,
+    open: HashMap<String, Option<String>>,
+    background: HashMap<String, String>,
+    compacts: Option<bool>,
+    compacting: bool,
     clashed: HashSet<String>,
     ran: HashMap<String, (String, bool)>,
     commands: HashSet<u32>,
@@ -101,7 +107,10 @@ impl Live {
             finished: HashSet::new(),
             requests: HashMap::new(),
             asked: HashSet::new(),
-            open: HashSet::new(),
+            open: HashMap::new(),
+            background: HashMap::new(),
+            compacts: None,
+            compacting: false,
             clashed: HashSet::new(),
             ran: HashMap::new(),
             commands: HashSet::new(),
@@ -116,7 +125,8 @@ impl Live {
         let (mut asked, mut ran, finished) = (std::mem::take(&mut self.asked), std::mem::take(&mut self.ran), std::mem::take(&mut self.finished));
         asked.retain(|call| !finished.contains(call));
         ran.retain(|call, _| !finished.contains(call));
-        *self = Live { session, sandboxed, commands, asked, ran, busy: true, ..Live::new(turn) };
+        let (background, compacts) = (std::mem::take(&mut self.background), self.compacts);
+        *self = Live { session, sandboxed, commands, asked, ran, background, compacts, busy: true, ..Live::new(turn) };
     }
 }
 
@@ -477,9 +487,38 @@ pub fn read_usage(core: &Arc<Core>) -> bool {
             core.week_reading(Provider::Agy, *used, *reset);
         }
     }
+    *core.agy_read.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     core.note_plan_updated();
     core.update(|st| st.agy_limits = limits);
     true
+}
+
+fn used_lately(st: &State, now: i64) -> bool {
+    st.threads.iter().any(|t| t.provider == Provider::Agy && (t.busy() || now - t.last_active < REFRESH_UNUSED.as_secs() as i64))
+}
+
+fn refresh_due(core: &Core, every: Duration) -> bool {
+    if cfg!(test) || !core.lock().settings.agy.enabled {
+        return false;
+    }
+    let mut read = core.agy_read.lock().unwrap_or_else(|e| e.into_inner());
+    let due = read.elapsed() >= every;
+    if due {
+        *read = Instant::now();
+    }
+    due
+}
+
+pub(crate) fn refresh_for_auto(core: &Arc<Core>) {
+    if refresh_due(core, REFRESH_USED) {
+        load_models(core);
+    }
+}
+
+pub(crate) fn refresh_for_worker(core: &Arc<Core>) {
+    if refresh_due(core, REFRESH_USED) {
+        read_usage(core);
+    }
 }
 
 /// Fetch live models and quota off the UI thread; leaves fallback table intact when signed out.
@@ -638,7 +677,9 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
     } else {
         None
     };
-    let launched = launch_key(&thread, &dir, confine.as_ref());
+    let repos: Vec<String> = core.reach(id).open.iter().map(|repo| repo.display().to_string()).collect();
+    let mut launched = launch_key(&thread, &dir, confine.as_ref());
+    launched.extend(repos.iter().cloned());
     let gate = own.join("gate");
     let held = confine.is_some() || gate_untouched(&gate);
     if confine.is_none() {
@@ -671,6 +712,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
         }
         None => {
             argv.extend(["--add-dir".into(), gate.display().to_string()]);
+            argv.extend(repos.into_iter().flat_map(|repo| ["--add-dir".into(), repo]));
             hook = Some(gate);
             "agy"
         }
@@ -766,11 +808,7 @@ fn open(core: &Arc<Core>, id: &str, turn: u64, p: &AgyProc, t: &Thread, dir: &st
             return "Antigravity is not signed in. Run `agy` in a terminal and sign in, then send again".to_string();
         }
         if saved.is_some() && why.contains("Failed to read session") {
-            core.edit_turn(id, turn, |t| {
-                t.reset_context();
-                t.session = None;
-            });
-            return format!("{why}. The earlier conversation is gone, so the next send starts fresh");
+            return format!("{why}. The earlier conversation is gone, {}", crate::core::LOST_SESSION);
         }
         why
     })?;
@@ -884,14 +922,19 @@ fn prompt_over(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, number: u64, reply:
 }
 
 fn finish(core: &Arc<Core>, id: &str, p: &AgyProc, turn: u64, reply: Reply) {
-    let stopping = {
+    let (stopping, compacting) = {
         let mut live = p.live();
         if live.turn != turn || !std::mem::take(&mut live.busy) {
             return;
         }
         (live.alone, live.streaming) = (false, None);
-        live.open.clear();
-        live.stopping
+        let open = std::mem::take(&mut live.open);
+        if live.stopping {
+            live.background.clear();
+        } else {
+            live.background.extend(open.into_iter().filter_map(|(call, label)| Some((call, label?))));
+        }
+        (live.stopping, live.compacting)
     };
     let last = {
         let st = core.lock();
@@ -907,6 +950,13 @@ fn finish(core: &Arc<Core>, id: &str, p: &AgyProc, turn: u64, reply: Reply) {
                 Some((item, warning)) => {
                     core.edit_turn(id, turn, |t| t.items.retain(|i| i.id != item));
                     TurnEnd::Failed(refused(&warning, &core.lock().agy_limits, crate::core::unix_now()))
+                }
+                None if compacting => {
+                    core.edit_turn(id, turn, |t| {
+                        t.reset_context();
+                        t.items.push(Item::new(Kind::Notice, "Compacted the earlier conversation"));
+                    });
+                    TurnEnd::Completed(None)
                 }
                 None => TurnEnd::Completed(said),
             },
@@ -984,7 +1034,15 @@ fn update(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, u: &Value) {
         if kind == "current_mode_update" {
             live.sandboxed = u["currentModeId"] == "auto";
         }
+        if kind == "available_commands_update" {
+            live.compacts = u["availableCommands"].as_array().map(|all| all.iter().any(|c| c["name"] == "compact"));
+        }
         if !live.busy {
+            let ended = kind == "tool_call_update" && matches!(u["status"].as_str(), Some("completed" | "failed"));
+            if ended && live.background.remove(u["toolCallId"].as_str().unwrap_or_default()).is_some() {
+                drop(live);
+                core.update(|_| ());
+            }
             return;
         }
         if matches!(kind, "usage_update" | "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update") {
@@ -995,9 +1053,13 @@ fn update(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, u: &Value) {
     match kind {
         "agent_message_chunk" => {
             let block = u["messageId"].as_str().unwrap_or_default();
-            say(core, id, p, turn, block, u["content"]["text"].as_str().unwrap_or_default());
+            say(core, id, p, turn, Kind::Assistant, block, u["content"]["text"].as_str().unwrap_or_default());
         }
-        "agent_thought_chunk" => core.alive(id, turn),
+        "agent_thought_chunk" => {
+            core.alive(id, turn);
+            let block = format!("thought {}", u["messageId"].as_str().unwrap_or_default());
+            say(core, id, p, turn, Kind::Thinking, &block, u["content"]["text"].as_str().unwrap_or_default());
+        }
         "tool_call" | "tool_call_update" => tool(core, id, p, turn, u),
         "usage_update" => {
             let used = &u["_meta"]["antigravity"]["turnUsage"];
@@ -1027,7 +1089,7 @@ fn update(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, u: &Value) {
     }
 }
 
-fn say(core: &Core, id: &str, p: &AgyProc, turn: u64, block: &str, text: &str) {
+fn say(core: &Core, id: &str, p: &AgyProc, turn: u64, kind: Kind, block: &str, text: &str) {
     let (ended, item) = {
         let mut live = p.live();
         match &live.streaming {
@@ -1046,7 +1108,7 @@ fn say(core: &Core, id: &str, p: &AgyProc, turn: u64, block: &str, text: &str) {
         match t.item_mut(&item) {
             Some(i) => i.text.push_str(text),
             None => {
-                let mut i = Item::new(Kind::Assistant, text.trim_start());
+                let mut i = Item::new(kind, text.trim_start());
                 (i.id, i.done) = (item, false);
                 t.items.push(i);
             }
@@ -1068,9 +1130,19 @@ fn tool(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, turn: u64, u: &Value) {
         let mut live = p.live();
         if done || failed {
             live.open.remove(call);
+            live.background.remove(call);
             live.finished.insert(call.to_string());
-        } else {
-            live.open.insert(call.to_string());
+        } else if !live.background.contains_key(call) {
+            let label = match name {
+                "run_command" => first_text(&input, &["CommandLine"]),
+                "invoke_subagent" => first_text(&subagents(&input)[0], &["Role", "TypeName", "Prompt"]),
+                "schedule" => "Scheduled wake".into(),
+                _ => String::new(),
+            };
+            let open = live.open.entry(call.to_string()).or_default();
+            if !label.is_empty() {
+                *open = Some(label);
+            }
         }
         let typed = name == "manage_task" && input["Input"].is_string();
         let must_ask = name == "run_command" || name.starts_with("mcp_") || p.hook.is_some() && (typed || matches!(name, "write_file" | "edit_file" | "run_workflow"));
@@ -1163,10 +1235,10 @@ fn shared_tool(name: &str, input: &Value, outside: bool) -> (String, Value) {
     }
 }
 
-fn judged(t: &Thread, name: &str, shared: &str, fields: &Value, cwd: &str, autonomous: bool) -> Verdict {
+fn judged(t: &Thread, name: &str, shared: &str, fields: &Value, cwd: &str, bounds: crate::gate::Bounds, free: Option<bool>) -> Verdict {
     let role = if shared == "Agent" { name } else { shared };
-    let verdict = crate::gate::judge_for(t, role, fields, cwd);
-    let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
+    let verdict = crate::gate::judge_for(t, role, fields, bounds);
+    let verdict = crate::gate::settle(verdict, free);
     let command = fields["command"].as_str().unwrap_or_default();
     verdict.max(crate::gate::publish_guard(t, shared, command)).max(crate::gate::fix_guard(t, shared, fields, cwd))
 }
@@ -1180,11 +1252,12 @@ fn permission(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, cal
         live.settled = false;
         (live.turn, live.sandboxed)
     };
+    let free = core.runs_free(id);
     let ready = {
         let st = core.lock();
-        st.thread(id).filter(|t| t.active_turn(turn) && t.status != Status::Stopping).map(|t| (thread_dir(&st, t), t.summary(), st.auto_approves(id)))
+        st.thread(id).filter(|t| t.active_turn(turn) && t.status != Status::Stopping).map(|t| (thread_dir(&st, t), t.summary()))
     };
-    let Some((cwd, who, autonomous)) = ready.filter(|_| p.live().busy) else {
+    let Some((cwd, who)) = ready.filter(|_| p.live().busy) else {
         p.decide(request, false);
         return;
     };
@@ -1216,7 +1289,7 @@ fn permission(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, cal
         p.refuse(request, format!("{file} was just edited by {other}. Read it again and use edit_file, so both changes are kept."));
         return;
     }
-    let verdict = judged(&who, name, &shared, &fields, &cwd, autonomous);
+    let verdict = judged(&who, name, &shared, &fields, &cwd, crate::gate::Bounds::new(&cwd, &core.reach(id).open).closed(core.runs_foreign_code(id)), free);
     let command = fields["command"].as_str().filter(|cmd| !cmd.trim().is_empty());
     let unsandboxed = fields["dangerouslyDisableSandbox"] == true;
     let known = command.map(|cmd| ShellCommand { provider: Provider::Agy, command: cmd.into(), cwd, outside_sandbox: unsandboxed });
@@ -1232,7 +1305,7 @@ fn permission(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, cal
         Verdict::Block(why) => {
             core.log_event("approval", id, json!({"how": "block", "rule": why}));
             core.edit_turn(id, turn, |t| t.items.push(Item::new(Kind::Notice, format!("Blocked a command that {why}"))));
-            p.refuse(request, format!("leo blocked this because it {why}. It is never allowed here; do the task another way, or say what you need in your reply."));
+            p.refuse(request, crate::gate::refusal(why));
             return;
         }
         Verdict::Ask(why) if !allowed => why,
@@ -1427,7 +1500,28 @@ fn blocks(core: &Core, id: &str, turn: u64, text: &str, images: &[String]) -> Ve
     (!text.is_empty()).then(|| text_block(text)).into_iter().chain(pictures).collect()
 }
 
-pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]) -> Result<(), String> {
+pub(crate) fn background(core: &Core, id: &str) -> Vec<crate::claude::BgTask> {
+    let Some(p) = core.agy.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned() else { return vec![] };
+    let mut list: Vec<_> = p.live().background.iter()
+        .map(|(call, label)| crate::claude::BgTask { id: call.clone(), label: label.clone(), can_stop: false, item_id: Some(call.clone()) })
+        .collect();
+    list.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
+    list
+}
+
+fn offers_compaction(p: &AgyProc) -> bool {
+    let deadline = Instant::now() + COMMANDS_LIMIT;
+    loop {
+        let known = p.live().compacts;
+        if known.is_some() || Instant::now() >= deadline {
+            return known == Some(true);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String], compact: bool) -> Result<(), String> {
+    let text = if compact { "/compact" } else { text };
     if text.is_empty() && images.is_empty() {
         return Err("empty message".into());
     }
@@ -1444,7 +1538,14 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
         }
         other => return other.map(|_| ()),
     };
-    p.live().begin(turn);
+    if compact && !offers_compaction(&p) {
+        return Err("this Antigravity version does not offer it".into());
+    }
+    {
+        let mut live = p.live();
+        live.begin(turn);
+        live.compacting = compact;
+    }
     if !stopped() {
         p.prompt(blocks, None).inspect_err(|_| p.live().busy = false)?;
     }
@@ -1544,10 +1645,13 @@ pub fn answer_question(core: &Core, id: &str, turn: u64, request: &str, asked: &
     p.respond(&pending.id, json!({"action": "accept", "content": content}))
 }
 
+fn idle_out(live: &Live, limit: Duration) -> bool {
+    live.last_used.elapsed() >= if live.background.is_empty() { limit } else { limit.max(BACKGROUND_LIMIT) }
+}
+
 pub fn start_reaper(core: &Arc<Core>) {
     let weak = Arc::downgrade(core);
     std::thread::spawn(move || {
-        let mut refreshed = Instant::now();
         loop {
             std::thread::sleep(Duration::from_secs(30));
             let Some(core) = weak.upgrade() else { break };
@@ -1558,19 +1662,17 @@ pub fn start_reaper(core: &Arc<Core>) {
                 let ids: Vec<String> = procs
                     .iter()
                     .filter(|(id, p)| {
-                        let busy = st.thread(id).is_some_and(Thread::busy);
-                        !busy && p.live().last_used.elapsed() >= limit
+                        let busy = st.thread(id).is_some_and(|t| t.busy() || t.has_running_helpers());
+                        !busy && idle_out(&p.live(), limit)
                     })
                     .map(|(id, _)| id.clone())
                     .collect();
                 ids.into_iter().filter_map(|id| procs.remove(&id)).map(|p| p.pid).collect()
             };
             stale.into_iter().for_each(kill_group);
-            if refreshed.elapsed() >= Duration::from_secs(MODEL_REFRESH_SECS) {
-                refreshed = Instant::now();
-                if core.lock().settings.agy.enabled {
-                    load_models(&core);
-                }
+            let used = used_lately(&core.lock(), crate::core::unix_now());
+            if refresh_due(&core, if used { REFRESH_USED } else { REFRESH_UNUSED }) {
+                load_models(&core);
             }
         }
     });
@@ -1935,14 +2037,85 @@ next; echo 'fatal: out of luck' >&2; sleep 0.3
     }
 
     #[test]
-    fn a_missing_saved_session_is_dropped_so_the_next_send_starts_fresh() {
+    fn a_lost_conversation_is_answered_in_the_same_turn_from_a_handoff() {
         let rig = Rig::new(r#"ok() { case $line in *session/resume*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"Failed to read session x\"}}";; *) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$1}";; esac; }
 next; text step-1 fresh; end; next"#);
-        rig.core.edit(&rig.id, |t| t.session = Some("x".into()));
+        rig.core.edit(&rig.id, |t| {
+            t.session = Some("x".into());
+            t.items.push(Item::new(Kind::User, "add a parser"));
+        });
+        rig.done("test it");
+        let (t, log) = (rig.thread(), rig.log());
+        assert_eq!((t.status, t.turn, t.session.as_deref(), t.final_text.as_deref()), (Status::Idle, 1, Some("s"), Some("fresh")), "{:#?}\n{log}", rig.said());
+        assert_eq!((log.matches("session/resume").count(), log.matches("session/prompt").count()), (1, 1), "{log}");
+        assert!(log.contains("add a parser") && t.handoff.is_none(), "{log}");
+    }
+
+    const OFFERS: &str = r#"ok() { say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$1}"; case $line in *session/new*) up '{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"NAME"}]}';; esac; }
+"#;
+
+    #[test]
+    fn compaction_is_sent_only_to_a_session_that_offers_it() {
+        let rig = Rig::new(&(OFFERS.replace("NAME", "compact") + "next; text a answer; end; next; text b squeezed; end; next"));
         rig.done("go");
-        assert_eq!((rig.thread().status, rig.thread().session), (Status::Failed, None));
+        rig.done("/compact");
+        let t = rig.thread();
+        assert_eq!(t.status, Status::Idle, "{:?}", rig.said());
+        assert_eq!(rig.log().lines().rfind(|l| l.contains("session/prompt")).map(|l| serde_json::from_str::<Value>(l).unwrap()["params"]["prompt"].clone()), Some(json!([{"type": "text", "text": "/compact"}])));
+        assert_eq!(rig.said().last().map(|s| s.contains("Compacted the earlier conversation")), Some(true), "{:?}", rig.said());
+
+        let rig = Rig::new(&(OFFERS.replace("NAME", "plan") + "next; text a answer; end; next"));
         rig.done("go");
-        assert_eq!(rig.replies(), ["fresh"]);
+        rig.done("/compact");
+        assert_eq!(rig.thread().status, Status::Idle);
+        assert!(rig.said().iter().any(|s| s.contains("Compaction failed")) && !rig.log().contains("/compact"), "{:?}", rig.said());
+    }
+
+    #[test]
+    fn thinking_gets_its_own_items_between_replies() {
+        let rig = Rig::new(r#"next
+think() { up "{\"sessionUpdate\":\"agent_thought_chunk\",\"messageId\":\"$1\",\"content\":{\"type\":\"text\",\"text\":\"$2\"}}"; }
+think a ' '; think a 'Read '; think a 'first'; text a done; think b again; text b bye; end; next"#);
+        rig.done("go");
+        let items: Vec<_> = rig.thread().items.iter().filter(|i| i.kind != Kind::User).map(|i| (i.kind.clone(), i.text.clone(), i.done)).collect();
+        let row = |kind, text: &str| (kind, text.to_string(), true);
+        assert_eq!(items, [row(Kind::Thinking, "Read first"), row(Kind::Assistant, "done"), row(Kind::Thinking, "again"), row(Kind::Assistant, "bye")]);
+        assert_eq!(rig.thread().final_text.as_deref(), Some("bye"));
+    }
+
+    #[test]
+    fn a_command_that_outlives_its_turn_is_listed_and_keeps_the_process() {
+        let rig = Rig::new(r#"next
+ask b run_command '{"CommandLine":"sleep 900"}'; read -r line
+tool b run_command '{"CommandLine":"sleep 900"}' in_progress; tool r read_file '{"Path":"a"}' in_progress
+text a started; end
+until [ -e "${LOG%/log}/over" ]; do sleep 0.05; done
+tool b run_command '{"CommandLine":"sleep 900"}' completed
+next"#);
+        rig.done("serve it");
+        let listed = background(&rig.core, &rig.id);
+        assert_eq!(listed.iter().map(|b| (b.label.as_str(), b.can_stop)).collect::<Vec<_>>(), [("sleep 900", false)], "{:?}", rig.said());
+        let p = rig.core.agy.lock().unwrap().get(&rig.id).cloned().unwrap();
+        assert!(!idle_out(&p.live(), Duration::ZERO));
+        std::fs::write(rig.own.join("over"), "").unwrap();
+        assert!(soon(|| background(&rig.core, &rig.id).is_empty()));
+        assert!(idle_out(&p.live(), Duration::ZERO));
+    }
+
+    #[test]
+    fn usage_is_read_often_only_while_antigravity_is_used() {
+        let dir = TestDir::new();
+        let core = dir.core();
+        let project = core.open_project("/tmp");
+        let id = core.new_thread(&project, Provider::Agy, "default", None);
+        let used = |status, last| {
+            core.edit(&id, |t| (t.status, t.last_active) = (status, last));
+            used_lately(&core.lock(), 10_000)
+        };
+        assert!(used(Status::Running, 0) && used(Status::Idle, 7_000));
+        assert!(!used(Status::Idle, 6_000));
+        core.edit(&id, |t| t.provider = Provider::Claude);
+        assert!(!used(Status::Running, 9_999));
     }
 
     #[test]
@@ -2096,6 +2269,20 @@ read -r line; ok '{"stopReason":"end_turn","usage":{}}'; next
     }
 
     #[test]
+    fn a_delete_in_a_sibling_repo_is_judged_like_one_in_its_own() {
+        let dir = TestDir::new();
+        let core = dir.core();
+        let id = core.new_thread(&core.open_project("/opt/shop/api"), Provider::Agy, "default", None);
+        let thread = core.lock().thread(&id).unwrap().summary();
+        let judge = |repos: &[PathBuf]| {
+            let (shared, fields) = shared_tool("run_command", &json!({"CommandLine": "rm -rf /opt/shop/web/dist"}), false);
+            judged(&thread, "run_command", &shared, &fields, "/opt/shop/api", crate::gate::Bounds::new("/opt/shop/api", repos), None)
+        };
+        assert!(!matches!(judge(&["/opt/shop/web".into()]), Verdict::Block(_)));
+        assert!(matches!(judge(&[]), Verdict::Block(_)));
+    }
+
+    #[test]
     fn tools_are_judged_by_what_they_do() {
         let dir = TestDir::new();
         let core = dir.core();
@@ -2103,7 +2290,7 @@ read -r line; ok '{"stopReason":"end_turn","usage":{}}'; next
         let mut t = core.lock().thread(&id).unwrap().summary();
         let judge = |t: &Thread, name: &str, input: Value, outside: bool| {
             let (shared, fields) = shared_tool(name, &input, outside);
-            judged(t, name, &shared, &fields, "/tmp", false)
+            judged(t, name, &shared, &fields, "/tmp", "/tmp".into(), None)
         };
         assert_eq!(judge(&t, "run_command", json!({"CommandLine": "ls"}), false), Verdict::Allow);
         assert!(matches!(judge(&t, "run_command", json!({"CommandLine": "ls", "BypassSandbox": true}), false), Verdict::Ask(_)));

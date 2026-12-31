@@ -324,6 +324,13 @@ fn place(content: egui::Rect, composer: Option<egui::Rect>, panel: f32, card: f3
 }
 
 #[cfg(test)]
+impl App {
+    pub(super) fn shown_toast(&self, part: &str) -> bool {
+        self.toasts.iter().any(|t| t.text.contains(part))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

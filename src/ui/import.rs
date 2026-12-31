@@ -17,6 +17,7 @@ fn clone_progress(line: &str) -> Option<(u8, &str)> {
 #[derive(Clone, Debug, PartialEq)]
 enum Then {
     Add,
+    Project,
     Create(String),
     Clone(Source, String),
 }
@@ -28,6 +29,7 @@ enum Step {
     Address,
     Chats,
     Folder(Then),
+    Found(PathBuf, usize),
 }
 
 #[derive(Clone)]
@@ -37,6 +39,8 @@ enum Choice {
     Project(String),
     Enter(String),
     Chat(usize),
+    HoldRepos,
+    OnlyFolder,
 }
 
 pub(super) struct Import {
@@ -46,6 +50,7 @@ pub(super) struct Import {
     error: Option<String>,
     listing: Option<(PathBuf, Job<Listed>)>,
     path_check: Option<(PathBuf, Job<bool>)>,
+    counting: Option<(PathBuf, Job<usize>)>,
     branches: Option<Job<HashMap<String, Option<String>>>>,
     branch_map: HashMap<String, Option<String>>,
     branches_loaded: bool,
@@ -155,10 +160,11 @@ const FOLDER_ROW_HEIGHT: f32 = 34.0;
 const FIELD: &str = "import-query";
 const SHORTCUT_KEYS: [Key; 5] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
 
-fn way_in_buttons() -> [(&'static str, &'static str, &'static str, &'static str, Step); 4] {
+fn way_in_buttons() -> [(&'static str, &'static str, &'static str, &'static str, Step); 5] {
     [
         (icon::FOLDER_SIMPLE, "Folder", "Open a local folder", "import-folder", Step::Folder(Then::Add)),
-        (icon::FOLDER_PLUS, "New", "Create a new project", "import-new", Step::Name),
+        (icon::FOLDER_PLUS, "New repo", "Create a new Git repository", "import-new", Step::Name),
+        ("", "Project", "Open a folder that holds several repos", "import-project", Step::Folder(Then::Project)),
         (icon::GITHUB_LOGO, "Clone", "Clone a Git repository", "import-clone", Step::Address),
         (icon::TERMINAL_WINDOW, "Terminal chats", "Import terminal chats", "import-chats", Step::Chats),
     ]
@@ -173,6 +179,7 @@ impl Import {
             error: None,
             listing: None,
             path_check: None,
+            counting: None,
             branches: None,
             branch_map: HashMap::new(),
             branches_loaded: false,
@@ -182,7 +189,7 @@ impl Import {
     }
 
     fn show(&mut self, step: Step, query: String) {
-        (self.step, self.query, self.sel, self.error, self.cursor_to_end) = (step, query, 0, None, true);
+        (self.step, self.query, self.sel, self.error, self.cursor_to_end, self.counting) = (step, query, 0, None, true, None);
     }
 
     fn check_path(&mut self, ctx: &egui::Context, path: &Path) -> Option<bool> {
@@ -365,7 +372,13 @@ impl App {
     fn register_project(&mut self, path: &Path) -> String {
         let tidy: PathBuf = path.components().collect();
         let same = std::fs::canonicalize(&tidy).ok().and_then(|real| same_project(&real, &self.project_paths()));
-        self.core.open_project(&same.unwrap_or_else(|| tidy.to_string_lossy().into_owned()))
+        let id = self.core.open_project(&same.unwrap_or_else(|| tidy.to_string_lossy().into_owned()));
+        let main = self.core.lock().projects.iter().find(|p| p.holds_repos && p.id != id && tidy.starts_with(&p.path)).map(|p| p.id.clone());
+        if let Some(main) = main {
+            let core = self.core.clone();
+            std::thread::spawn(move || core.find_repos(&main, false));
+        }
+        id
     }
 
     fn project_paths(&self) -> Vec<String> {
@@ -376,6 +389,24 @@ impl App {
         let id = self.register_project(path);
         self.core.set_project_archived(&id, false);
         self.select_project(id);
+    }
+
+    fn add_main_project(&mut self, path: &Path) {
+        let tidy: PathBuf = path.components().collect();
+        let same = std::fs::canonicalize(&tidy).ok().and_then(|real| same_project(&real, &self.project_paths()));
+        let id = self.core.open_main_project(&same.unwrap_or_else(|| tidy.to_string_lossy().into_owned()));
+        let (core, main) = (self.core.clone(), id.clone());
+        std::thread::spawn(move || core.find_repos(&main, true));
+        self.select_project(id);
+    }
+
+    fn is_new_folder(&self, path: &Path) -> bool {
+        path.is_absolute() && path.is_dir() && std::fs::canonicalize(path).is_ok_and(|real| same_project(&real, &self.project_paths()).is_none())
+    }
+
+    fn count_repos(&self, ctx: &egui::Context, import: &mut Import, folder: PathBuf) {
+        let at = folder.to_string_lossy().into_owned();
+        import.counting = Some((folder, spawn_job(ctx, move || git::repos_in(&at).len())));
     }
 
     fn cloning_status(&mut self, ui: &mut Ui) {
@@ -440,18 +471,31 @@ impl App {
     }
 
     fn start_folder(&self, home: &str) -> String {
-        let recent = self.core.lock().projects.iter().rev().find(|p| !p.archived)
+        let st = self.core.lock();
+        let main = self.project.as_deref().and_then(|id| st.project(st.main_project(id))).filter(|p| p.holds_repos);
+        if let Some(main) = main {
+            return format!("{}/", tilde(&main.path, home).trim_end_matches('/'));
+        }
+        let recent = st.projects.iter().rev().find(|p| !p.archived)
             .and_then(|p| Path::new(&p.path).parent().map(|d| d.to_string_lossy().into_owned()));
         recent.filter(|dir| Path::new(dir).is_dir()).map_or_else(|| "~/".into(), |dir| format!("{}/", tilde(&dir, home).trim_end_matches('/')))
     }
 
     fn finish_import(&mut self, ctx: &egui::Context, then: Then, folder: PathBuf) -> Result<(), String> {
+        if then == Then::Project && folder.is_absolute() && !folder.exists() && folder.parent().is_some_and(Path::is_dir) {
+            std::fs::create_dir(&folder).map_err(|e| format!("Could not create this folder: {e}"))?;
+        }
         if !folder.is_absolute() || !folder.is_dir() {
             return Err("That folder does not exist".into());
         }
         let (name, dest, source) = match then {
             Then::Add => {
                 self.add_project(&folder);
+                return Ok(());
+            }
+            Then::Project if folder.join(".git").exists() => return Err("This folder is a repo itself. Choose the folder your repos are in.".into()),
+            Then::Project => {
+                self.add_main_project(&folder);
                 return Ok(());
             }
             Then::Create(name) => (name.clone(), folder.join(name), None),
@@ -616,9 +660,11 @@ impl App {
         let Some(mut import) = self.import.take() else { return };
         let home = std::env::var("HOME").unwrap_or_default();
         let now = crate::core::unix_now();
-        let (recent, current): (Vec<(Project, i64)>, Option<String>) = {
+        let current = self.project.clone();
+        let (recent, full_names): (Vec<(Project, i64)>, HashMap<String, String>) = {
             let st = self.core.lock();
-            (recent_projects(&st.projects, &st.threads), self.project.clone())
+            let nested = st.projects.iter().filter(|p| p.parent.is_some());
+            (recent_projects(&st.projects, &st.threads), nested.map(|p| (p.id.clone(), st.full_name(p))).collect())
         };
         let projects: Vec<Project> = recent.iter().map(|(pr, _)| pr.clone()).collect();
         let needle = import.query.trim().to_lowercase();
@@ -629,7 +675,16 @@ impl App {
         let mut folders_loading = false;
         let mut action = "";
         let mut go_step: Option<Step> = None;
+        if let Some((folder, count)) = import.counting.as_ref().and_then(|(folder, job)| Some((folder.clone(), job.lock().unwrap_or_else(|e| e.into_inner()).take()?))) {
+            import.counting = None;
+            if count < 2 {
+                self.add_project(&folder);
+                return;
+            }
+            import.show(Step::Found(folder, count), String::new());
+        }
         match &import.step {
+            Step::Found(..) => choices.extend([Choice::HoldRepos, Choice::OnlyFolder]),
             Step::Start => {
                 import.poll_branches(ctx, &recent);
                 match git::pasted_source(&import.query) {
@@ -650,7 +705,7 @@ impl App {
                         .iter()
                         .filter(|(p, _)| {
                             needle.is_empty()
-                                || p.name.to_lowercase().contains(&needle)
+                                || full_names.get(&p.id).unwrap_or(&p.name).to_lowercase().contains(&needle)
                                 || tilde(&p.path, &home).to_lowercase().contains(&needle)
                         })
                         .map(|(p, _)| Choice::Project(p.id.clone())),
@@ -690,6 +745,8 @@ impl App {
                 hint = "~/";
                 action = match then {
                     Then::Add => "Add",
+                    Then::Project if already_there(&expand(&import.query, &home), "").is_none() => "Create project",
+                    Then::Project => "Add project",
                     Then::Create(_) => "Create here",
                     Then::Clone(..) => "Clone here",
                 };
@@ -736,7 +793,7 @@ impl App {
         let mut picked = None;
         let mut leave = false;
         let mut browse = false;
-        let width = (ctx.content_rect().width() - 80.0).clamp(280.0, 500.0);
+        let width = (ctx.content_rect().width() - 80.0).clamp(280.0, 560.0);
         let height = (ctx.content_rect().height() - 320.0).clamp(120.0, 400.0);
         let frame = Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).corner_radius(16).shadow(pop());
         let id = egui::Id::new("import-project");
@@ -758,6 +815,13 @@ impl App {
                         if !action.is_empty() && ui.add_enabled(taken.is_none(), primary_button(action)).clicked() {
                             confirm = true;
                         }
+                        if let Step::Found(folder, repos) = &import.step {
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let name = folder.file_name().map_or_else(|| tilde(&folder.to_string_lossy(), &home), |name| name.to_string_lossy().into_owned());
+                                ui.add(egui::Label::new(RichText::new(format!("{name} holds {repos} repos")).font(medium(14.0)).color(p().text)).truncate());
+                            });
+                            return;
+                        }
                         let field = text_field(egui::TextEdit::singleline(&mut import.query)).id(egui::Id::new(FIELD)).hint_text(hint).desired_width(f32::INFINITY);
                         let edit = ui.add(field);
                         if ui.memory(|m| m.focused().is_none()) {
@@ -778,7 +842,7 @@ impl App {
                     let buttons = way_in_buttons();
                     let gap = 8.0;
                     let avail = ui.available_width();
-                    let cols = if avail >= 320.0 { 4 } else { 2 };
+                    let cols = if avail >= 400.0 { 5 } else { 2 };
                     let tile_w = ((avail - gap * (cols - 1) as f32) / cols as f32).max(40.0);
                     for chunk in buttons.chunks(cols) {
                         ui.horizontal(|ui| {
@@ -802,7 +866,12 @@ impl App {
                                 let icon_h = icon_g.size().y;
                                 let total_h = icon_h + 5.0 + label_g.size().y;
                                 let top = rect.center().y - total_h * 0.5;
-                                ui.painter().galley(egui::pos2(rect.center().x - icon_g.size().x * 0.5, top), icon_g, icon_color);
+                                if glyph.is_empty() {
+                                    let size = egui::Vec2::splat(20.0);
+                                    avatar::cubes(ui.painter(), egui::Rect::from_center_size(egui::pos2(rect.center().x, top + icon_h * 0.5), size));
+                                } else {
+                                    ui.painter().galley(egui::pos2(rect.center().x - icon_g.size().x * 0.5, top), icon_g, icon_color);
+                                }
                                 ui.painter().galley(egui::pos2(rect.center().x - label_g.size().x * 0.5, top + icon_h + 5.0), label_g, p().text);
                                 self.hot.insert(hot_key, rect);
                                 let resp = resp.on_hover_text(accessible).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -811,7 +880,7 @@ impl App {
                                 }
                             }
                         });
-                        if cols < 4 {
+                        if cols < 5 {
                             ui.add_space(gap);
                         }
                     }
@@ -849,6 +918,7 @@ impl App {
                             Choice::Paste(..) | Choice::PastePath(_) => "",
                             Choice::Project(_) => "Recent",
                             Choice::Enter(_) => "Folders",
+                            Choice::HoldRepos | Choice::OnlyFolder => "Open as",
                             Choice::Chat(_) => continue,
                         };
                         if title != heading {
@@ -866,7 +936,8 @@ impl App {
                                 };
                                 let age = compact_age(now, *last_active);
                                 let is_current = current.as_ref() == Some(id);
-                                row_of(ui, 48.0, &project.name, selected, 0.0, |ui| {
+                                let title = full_names.get(id).unwrap_or(&project.name);
+                                row_of(ui, 48.0, title, selected, 0.0, |ui| {
                                     self.project_icon(ui, project, 24.0);
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if is_current {
@@ -879,7 +950,7 @@ impl App {
                                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                             ui.spacing_mut().item_spacing.y = 1.0;
                                             ui.add_space(7.0);
-                                            ui.add(egui::Label::new(RichText::new(&project.name).color(p().text)).truncate());
+                                            ui.add(egui::Label::new(RichText::new(title).color(p().text)).truncate());
                                             ui.add(egui::Label::new(RichText::new(&detail).size(12.0).color(p().faint)).truncate());
                                         });
                                     });
@@ -908,6 +979,27 @@ impl App {
                                 ui.add_sized([20.0, 18.0], egui::Label::new(ico(icon::FOLDER_SIMPLE).color(p().muted)));
                                 ui.add(egui::Label::new(RichText::new(name).color(p().text)).truncate());
                             }),
+                            Choice::HoldRepos | Choice::OnlyFolder => {
+                                let Step::Found(_, repos) = &import.step else { continue };
+                                let holds = matches!(choice, Choice::HoldRepos);
+                                let (title, detail) = if holds { (format!("Project with {repos} repos"), "Threads can work in all of them") } else { ("One folder".into(), "Threads see it as a single folder") };
+                                let response = row_of(ui, 48.0, &title, selected, 0.0, |ui| {
+                                    let (mark, _) = ui.allocate_exact_size(egui::Vec2::splat(24.0), Sense::hover());
+                                    if holds {
+                                        avatar::cubes(ui.painter(), mark.shrink(1.0));
+                                    } else {
+                                        ui.painter().text(mark.center(), egui::Align2::CENTER_CENTER, icon::FOLDER_SIMPLE, icon_font(18.0), p().muted);
+                                    }
+                                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.add_space(7.0);
+                                        ui.add(egui::Label::new(RichText::new(&title).color(p().text)).truncate());
+                                        ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(p().faint)).truncate());
+                                    });
+                                });
+                                self.hot.insert(if holds { "import-holds" } else { "import-single" }, response.rect);
+                                response
+                            }
                             Choice::Chat(_) => continue,
                         };
                         if selected && (down || up) {
@@ -981,9 +1073,13 @@ impl App {
             && let Step::Folder(then) = import.step.clone()
             && let Some(folder) = rfd::FileDialog::new().set_title("Choose a folder").pick_folder()
         {
-            match self.finish_import(ctx, then, folder) {
-                Ok(()) => return,
-                Err(e) => import.error = Some(e),
+            if then == Then::Add && self.is_new_folder(&folder) {
+                self.count_repos(ctx, &mut import, folder);
+            } else {
+                match self.finish_import(ctx, then, folder) {
+                    Ok(()) => return,
+                    Err(e) => import.error = Some(e),
+                }
             }
         }
         if leave {
@@ -1006,9 +1102,13 @@ impl App {
             }
         } else if confirm && let Step::Folder(then) = import.step.clone() {
             let folder = expand(&import.query, &home);
-            match self.finish_import(ctx, then, folder) {
-                Ok(()) => return,
-                Err(e) => import.error = Some(e),
+            if then == Then::Add && self.is_new_folder(&folder) {
+                self.count_repos(ctx, &mut import, folder);
+            } else {
+                match self.finish_import(ctx, then, folder) {
+                    Ok(()) => return,
+                    Err(e) => import.error = Some(e),
+                }
             }
         } else if let Some(step) = go_step {
             let query = if matches!(step, Step::Folder(_)) { self.start_folder(&home) } else { String::new() };
@@ -1028,8 +1128,18 @@ impl App {
                     let query = self.start_folder(&home);
                     import.show(Step::Folder(Then::Clone(source, name)), query);
                 }
+                Choice::PastePath(path) if self.is_new_folder(&path) => self.count_repos(ctx, &mut import, path),
                 Choice::PastePath(path) => {
                     self.add_project(&path);
+                    return;
+                }
+                Choice::HoldRepos | Choice::OnlyFolder => {
+                    let Step::Found(folder, _) = &import.step else { return };
+                    if matches!(choice, Choice::HoldRepos) {
+                        self.add_main_project(folder);
+                    } else {
+                        self.add_project(folder);
+                    }
                     return;
                 }
                 Choice::Enter(name) => {
@@ -1261,35 +1371,65 @@ mod tests {
     }
 
     #[test]
-    fn import_ui_shows_four_ways_in_and_recognizes_pasted_path() {
+    fn import_ui_shows_every_way_in_and_opens_a_pasted_folder() {
         let dir = crate::core::tests::TestDir::new();
-        let target = dir.0.join("demo");
-        std::fs::create_dir_all(&target).unwrap();
+        let (single, shop) = (dir.0.join("demo"), dir.0.join("shop"));
+        std::fs::create_dir_all(single.join("a/.git")).unwrap();
+        std::fs::create_dir_all(shop.join("api/.git")).unwrap();
+        std::fs::create_dir_all(shop.join("web/.git")).unwrap();
         let mut app = app(&dir);
-        app.open_project();
-        if let Some(import) = &mut app.import {
-            import.branches_loaded = true;
-            import.query = target.to_string_lossy().into_owned();
-            import.path_check = Some((target.clone(), Arc::new(Mutex::new(Some(true)))));
-        }
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(940.0, 640.0));
         let run = |app: &mut App, events| {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |_ui| {
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |_ui| {
                 app.import_ui(&ctx);
-            })
+            });
         };
-        run(&mut app, vec![]);
-        for key in ["import-folder", "import-new", "import-clone", "import-chats", "import-paste"] {
-            assert!(screen.contains_rect(app.hot[key]), "missing or clipped {key}");
-        }
-        let paste = app.hot["import-paste"].center();
-        let ev = |pressed| egui::Event::PointerButton { pos: paste, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        run(&mut app, vec![egui::Event::PointerMoved(paste)]);
-        run(&mut app, vec![ev(true)]);
-        run(&mut app, vec![ev(false)]);
+        let click = |app: &mut App, key: &str| {
+            let pos = app.hot[key].center();
+            let ev = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            run(app, vec![egui::Event::PointerMoved(pos)]);
+            run(app, vec![ev(true)]);
+            run(app, vec![ev(false)]);
+        };
+        let paste = |app: &mut App, target: &Path| {
+            app.open_project();
+            if let Some(import) = &mut app.import {
+                import.branches_loaded = true;
+                import.query = target.to_string_lossy().into_owned();
+                import.path_check = Some((target.to_path_buf(), Arc::new(Mutex::new(Some(true)))));
+            }
+            run(app, vec![]);
+            for key in ["import-folder", "import-new", "import-project", "import-clone", "import-chats", "import-paste"] {
+                assert!(screen.contains_rect(app.hot[key]), "missing or clipped {key}");
+            }
+            click(app, "import-paste");
+            for _ in 0..400 {
+                run(app, vec![]);
+                if app.import.as_ref().is_none_or(|import| import.counting.is_none()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        paste(&mut app, &single);
         assert!(app.import.is_none());
         assert_eq!(app.core.lock().projects.len(), 1);
+
+        paste(&mut app, &shop);
+        assert!(matches!(&app.import.as_ref().unwrap().step, Step::Found(_, 2)));
+        click(&mut app, "import-holds");
+        assert!(app.import.is_none());
+        let main = app.project.clone().unwrap();
+        for _ in 0..400 {
+            if app.core.lock().repos(&main).count() == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let st = app.core.lock();
+        assert!(st.holds_repos(&main));
+        assert_eq!(st.repos(&main).map(|p| p.name.as_str()).collect::<Vec<_>>(), ["api", "web"]);
     }
 }

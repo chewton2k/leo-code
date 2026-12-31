@@ -91,6 +91,7 @@ impl State {
     pub fn efforts(&self, provider: Provider, model: &str) -> Vec<String> {
         match provider {
             Provider::Copilot => crate::copilot::reasoning(self, model).map(|r| r.0.clone()).unwrap_or_default(),
+            Provider::Codex if self.codex_efforts.contains_key(model) => self.codex_efforts[model].clone(),
             _ => provider.efforts().iter().map(|e| e.to_string()).collect(),
         }
     }
@@ -102,7 +103,10 @@ impl State {
         }
         match provider {
             Provider::Copilot => crate::copilot::reasoning(self, model).and_then(|r| r.1.clone()).unwrap_or_default(),
-            _ => "high".into(),
+            _ => {
+                let listed = self.efforts(provider, model);
+                listed.iter().find(|e| *e == "high").or(listed.last()).cloned().unwrap_or_default()
+            }
         }
     }
 }
@@ -325,6 +329,12 @@ pub struct Project {
     pub muted: bool,
     #[serde(default, skip_serializing_if = "Overrides::is_empty")]
     pub overrides: Overrides,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub holds_repos: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed_with_main: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -554,6 +564,8 @@ pub struct Harness {
     pub awaiting: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unheard: bool,
     #[serde(default, skip_serializing_if = "PullWatch::is_off")]
     pub pull: PullWatch,
     /// The issue or pull request this thread's worktree is made for.
@@ -741,6 +753,8 @@ pub struct Thread {
     #[serde(default)]
     pub scout: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub connectors: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub walled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captain: Option<Captain>,
@@ -766,6 +780,8 @@ pub struct Thread {
     pub inherited: Option<String>,
     #[serde(default)]
     pub recall: Option<String>,
+    #[serde(skip)]
+    pub project_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -954,6 +970,10 @@ impl Thread {
         self.can_remember_command() && self.context.allowed_commands.contains(command)
     }
 
+    pub fn leads_only_through_leo(&self) -> bool {
+        !self.is_worker() && (self.walled || self.fixing() || self.captain.is_some())
+    }
+
     pub fn is_worker(&self) -> bool {
         self.parent.is_some()
     }
@@ -1058,6 +1078,7 @@ impl Thread {
             touched_paths: Vec::new(),
             change_trees: Default::default(),
             scout: self.scout,
+            connectors: self.connectors,
             walled: self.walled,
             captain: self.captain.clone(),
             ask_push: self.ask_push,
@@ -1068,7 +1089,7 @@ impl Thread {
             resume_text: None,
             handoff: None,
             inherited: None,
-            recall: None,
+            recall: None, project_note: None,
             pair: self.pair.clone(),
             side_of: self.side_of.clone(),
             harness: self.harness.clone(),
@@ -1233,6 +1254,8 @@ pub struct State {
     /// picker can show them without starting Codex.
     #[serde(default)]
     pub codex_models: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub codex_efforts: std::collections::HashMap<String, Vec<String>>,
     #[serde(default)]
     pub agy_models: Vec<(String, String)>,
     #[serde(skip)]
@@ -1567,6 +1590,20 @@ pub fn remaining_percent(used: f64) -> f64 {
 /// Longest `final_text` kept in memory and in `state.json`.
 pub const FINAL_CAP: usize = 16_000;
 
+const AGENT_CONFIG: [&str; 5] = [".claude", ".codex", ".agents", ".copilot", ".mcp.json"];
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reach {
+    pub open: Vec<std::path::PathBuf>,
+    kept: Vec<std::path::PathBuf>,
+}
+
+impl Reach {
+    pub fn read_only<'a>(&'a self, git: &'a [&str]) -> impl Iterator<Item = std::path::PathBuf> + 'a {
+        self.kept.iter().flat_map(move |repo| git.iter().chain(&AGENT_CONFIG).map(move |name| repo.join(name)))
+    }
+}
+
 /// Where a thread's agent runs: its own cwd (a worktree) or else the project path; empty when the project is gone.
 pub fn thread_dir(st: &State, t: &Thread) -> String {
     t.cwd.clone().or_else(|| st.project(&t.project).map(|p| p.path.clone())).unwrap_or_default()
@@ -1601,20 +1638,26 @@ impl State {
         self.thread(thread).is_some_and(|t| t.parent.is_none() || !self.autonomous(t))
     }
 
-    pub fn autonomous(&self, t: &Thread) -> bool {
-        !t.walled && self.project(&t.project).is_some_and(|p| p.overrides.autonomous.unwrap_or(self.settings.autonomous))
+    pub fn over<'a, T>(&'a self, project: &str, pick: impl Fn(&'a Overrides) -> Option<T>) -> Option<T> {
+        let own = self.project(project)?;
+        pick(&own.overrides).or_else(|| pick(&self.project(own.parent.as_deref()?)?.overrides))
     }
 
-    pub fn auto_approves(&self, thread: &str) -> bool {
-        self.thread(thread).is_some_and(|t| t.status != Status::Stopping && self.autonomous(t))
+    pub fn autonomous(&self, t: &Thread) -> bool {
+        !t.walled && self.project(&t.project).is_some() && self.over(&t.project, |o| o.autonomous).unwrap_or(self.settings.autonomous)
+    }
+
+    pub fn runs_free(&self, thread: &str) -> Option<bool> {
+        let t = self.thread(thread).filter(|t| t.status != Status::Stopping && self.autonomous(t))?;
+        Some(!t.is_worker() && !t.fixing() && !t.harness.runs.iter().any(|run| run.phase == RunPhase::Active))
     }
 
     pub fn model_override(&self, project: &str) -> Option<&(Provider, String, String)> {
-        self.project(project)?.overrides.model.as_ref().filter(|(provider, ..)| self.settings.prefs(*provider).enabled)
+        self.over(project, |o| o.model.as_ref()).filter(|(provider, ..)| self.settings.prefs(*provider).enabled)
     }
 
     pub fn branch_prefix(&self, project: &str) -> &str {
-        self.project(project).and_then(|p| p.overrides.branch_prefix.as_deref()).unwrap_or(BRANCH_PREFIX)
+        self.over(project, |o| o.branch_prefix.as_deref()).unwrap_or(BRANCH_PREFIX)
     }
 
     pub fn branch_of(&self, worktree: &str) -> String {
@@ -1668,6 +1711,55 @@ impl State {
     pub fn project(&self, id: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.id == id)
     }
+    pub fn main_project<'a>(&'a self, id: &'a str) -> &'a str {
+        self.project(id).and_then(|p| p.parent.as_deref()).filter(|main| self.project(main).is_some()).unwrap_or(id)
+    }
+    pub fn repos<'a>(&'a self, main: &'a str) -> impl Iterator<Item = &'a Project> {
+        self.projects.iter().filter(move |p| p.parent.as_deref() == Some(main))
+    }
+    pub fn holds_repos(&self, id: &str) -> bool {
+        self.project(id).is_some_and(|p| p.holds_repos)
+    }
+    pub fn full_name(&self, p: &Project) -> String {
+        match p.parent.as_deref().and_then(|main| self.project(main)) {
+            Some(main) => format!("{}/{}", main.name, p.name),
+            None => p.name.clone(),
+        }
+    }
+    pub fn reach(&self, t: &Thread) -> Reach {
+        let main = self.main_project(&t.project);
+        if t.fixing() || t.project.is_empty() || t.walled && main != t.project {
+            return Reach::default();
+        }
+        let others = || self.repos(main).filter(|p| p.id != t.project);
+        let real = |p: &Project| std::path::Path::new(&p.path).canonicalize().ok();
+        Reach {
+            open: others().filter(|p| !p.archived && !t.walled && !t.scout).filter_map(real).collect(),
+            kept: others().filter_map(real).collect(),
+        }
+    }
+    pub fn project_note(&self, t: &Thread) -> Option<String> {
+        if t.project.is_empty() {
+            return None;
+        }
+        let main = self.project(self.main_project(&t.project))?;
+        let repos: Vec<String> = self.repos(&main.id).filter(|p| !p.archived)
+            .map(|p| format!("- {}: {}{}", p.name, p.path, if p.id == t.project { " (this thread's own)" } else { "" })).collect();
+        if repos.is_empty() || t.walled && main.id != t.project {
+            return None;
+        }
+        let mut note = format!("[leo] The project {} holds several Git repositories:\n{}", main.name, repos.join("\n"));
+        note.push_str(if t.scout {
+            "\nEach has its own history, branches and pull requests, so run git inside the one you mean."
+        } else if t.walled {
+            "\nEach has its own history, branches and pull requests, so run git inside the one you mean. Give each repository's changes to a worker with leo.delegate({ task, repo: \"name\", isolate: true }) in leo_run, so they land on their own branch."
+        } else if t.is_worker() {
+            "\nYou may read and change any of them, but stay with the ones your task names. Each has its own history, so run git inside the one you mean."
+        } else {
+            "\nYou may read and change all of them without asking. Each has its own history, branches and pull requests: run git inside the one you mean, read its AGENTS.md or CLAUDE.md before changing it, and commit there separately. Edits outside your own repository land in its main checkout. For larger work in another one, use leo.delegate({ task, repo: \"name\", isolate: true }) in leo_run, which gives a worker its own branch there. leo.project.threads() lists what the other threads in this project are doing and leo.project.read(id) shows one; look before changing files another thread is working on. Project memory is shared by all of them."
+        });
+        Some(note)
+    }
     pub fn place(&self, t: &Thread) -> Option<(&str, bool)> {
         match self.project(&t.project) {
             Some(p) => Some((p.name.as_str(), p.archived)),
@@ -1691,7 +1783,7 @@ impl State {
             keep.push(real(p.path.clone().into()));
             keep.extend(git_common_dir(&own).map(real));
         }
-        let projects: Vec<_> = self.projects.iter().filter(|p| p.id != t.project).map(|p| real(p.path.clone().into())).collect();
+        let projects: Vec<_> = self.projects.iter().filter(|p| p.id != t.project && p.parent.as_deref() != Some(t.project.as_str())).map(|p| real(p.path.clone().into())).collect();
         let homes: Vec<_> = std::fs::read_dir(data.with_extension("captains")).into_iter().flatten().flatten().map(|e| real(e.path())).collect();
         let history = user.iter().flat_map(|home| {
             [".codex/sessions", ".codex/archived_sessions", ".codex/history.jsonl", ".claude/history.jsonl", ".gemini", ".copilot/session-state"].map(|name| home.join(name))
@@ -2057,12 +2149,12 @@ mod tests {
         assert!(!st.may_ask("worker") && st.may_ask("set") && st.may_ask("walled"));
 
         st.settings.autonomous = true;
-        assert!(st.auto_approves("worker") && !st.auto_approves("walled") && !st.auto_approves("gone"));
+        assert!(st.runs_free("worker").is_some() && !st.runs_free("walled").is_some() && !st.runs_free("gone").is_some());
         st.threads[2].status = super::Status::Stopping;
-        assert!(!st.auto_approves("worker"));
+        assert!(!st.runs_free("worker").is_some());
         st.threads[2].status = super::Status::Idle;
         let removed = st.projects.pop().unwrap();
-        assert!(!st.auto_approves("worker") && !runs(&st, "set"), "a removed project approves nothing");
+        assert!(!st.runs_free("worker").is_some() && !runs(&st, "set"), "a removed project approves nothing");
         st.projects.push(removed);
 
         let choice = (Provider::Codex, "gpt-w".to_string(), "low".to_string());
@@ -2200,6 +2292,7 @@ mod tests {
             touched_paths: vec![],
             change_trees: Default::default(),
             scout: false,
+            connectors: false,
             walled: false,
             captain: None,
             ask_push: false,
@@ -2210,7 +2303,7 @@ mod tests {
             resume_text: None,
             handoff: None,
             inherited: None,
-            recall: None,
+            recall: None, project_note: None,
             pair: None,
             side_of: None,
             harness: Default::default(),
@@ -2256,6 +2349,8 @@ mod tests {
             checks: Default::default(),
             muted: false,
             overrides: Default::default(),
+            parent: None,
+            holds_repos: false, closed_with_main: false,
         };
         let mut st = State { projects: vec![project("a", false), project("b", false), project("closed", true)], ..Default::default() };
         st.threads.push(stub_thread("1", "a", NAMES[0].into(), Status::Idle, true));
@@ -2329,6 +2424,7 @@ mod tests {
                 touched_paths: vec![],
                 change_trees: Default::default(),
                 scout: false,
+                connectors: false,
                 walled: false,
                 captain: None,
                 ask_push: false,
@@ -2339,7 +2435,7 @@ mod tests {
                 resume_text: None,
                 handoff: None,
                 inherited: None,
-                recall: None,
+                recall: None, project_note: None,
                 pair: None,
                 side_of: None,
                 harness: Default::default(),

@@ -53,6 +53,7 @@ enum QueuedSend {
 }
 
 const STORAGE_IDLE: i64 = 7 * 86_400;
+const WORKTREE_RETRY: i64 = 3600;
 const STALL: Duration = Duration::from_secs(600);
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(2);
 const CHECKPOINT_ITEMS: usize = 50;
@@ -83,6 +84,7 @@ pub(crate) const STEER_DETAIL: &str = "steer";
 pub(crate) const AUTO_DETAIL: &str = "auto";
 pub(crate) const CHECK_FIX: &str = "The check failed:";
 const UNHEARD_DETAIL: &str = "unheard";
+pub(crate) const LOST_SESSION: &str = "so the next send starts fresh";
 /// Marks where a fix's guard ended: replies before it, back to the fix request, were written under strangers' text.
 const LIFTED_DETAIL: &str = "lifted";
 /// Start of the notice an undo leaves; the last such notice carries the Redo button.
@@ -121,6 +123,7 @@ const RECHECK: &str = "Your confidence went";
 const REPLY: &str = "[leo] Reply to the person with a short summary now; do no more work.";
 /// Automatic turns allowed since the person last wrote.
 const MAX_POKES: u32 = 10;
+
 pub(crate) const MEASUREMENT_CANCELLED: &str = "Measurement cancelled";
 
 /// Idle threads whose task is still going: its goal is being measured, or its workers or jobs will wake it.
@@ -259,9 +262,13 @@ pub(crate) fn follow_up(t: &Thread, children_busy: bool, auto_continue: bool, no
     let next = if next == FollowUp::None && auto_continue && auto && silent && !replied { FollowUp::Reply } else { next };
     let starts = matches!(next, FollowUp::Recheck(_) | FollowUp::Measure | FollowUp::Nudge(_) | FollowUp::Reply);
     if starts && h.pokes >= MAX_POKES {
-        return FollowUp::Stop(format!("Stopped following up: {MAX_POKES} automatic turns since your last message"));
+        return FollowUp::Stop(poked_out());
     }
     next
+}
+
+fn poked_out() -> String {
+    format!("Stopped following up: {MAX_POKES} automatic turns since your last message")
 }
 
 /// What the person asked for most recently, in their own words, shortened for automatic prompts.
@@ -594,6 +601,7 @@ pub struct Core {
     hands: Mutex<()>,
     captain_jobs: Mutex<HashMap<(String, String), Vec<String>>>,
     worktree_cleanup: Mutex<()>,
+    worktrees_kept: Mutex<HashMap<String, (i64, String)>>,
     closing: AtomicBool,
     process_start: Mutex<()>,
     pub(crate) claude: Mutex<HashMap<String, Arc<claude::Proc>>>,
@@ -650,6 +658,7 @@ pub struct Core {
     plan_ran: Mutex<HashSet<(Provider, String)>>,
     plan_fetching: Mutex<HashMap<Provider, bool>>,
     plan_updated: Mutex<Option<i64>>,
+    pub(crate) agy_read: Mutex<Instant>,
     /// Persistent per-project memory, swarm blackboard and outcome trajectories (Ruflo-inspired).
     pub(crate) memory: crate::memory::Memory,
 }
@@ -751,6 +760,7 @@ impl Core {
             hands: Mutex::default(),
             captain_jobs: Mutex::default(),
             worktree_cleanup: Mutex::new(()),
+            worktrees_kept: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
             process_start: Mutex::new(()),
             claude: Mutex::new(HashMap::new()),
@@ -789,6 +799,7 @@ impl Core {
             plan_ran: Mutex::default(),
             plan_fetching: Mutex::default(),
             plan_updated: Mutex::default(),
+            agy_read: Mutex::new(Instant::now()),
             memory: crate::memory::Memory::default(),
         });
         claude::start_reaper(&core);
@@ -1099,9 +1110,10 @@ impl Core {
             let st = self.lock();
             st.threads.iter().filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?))).collect()
         };
+        self.worktrees_kept.lock().unwrap().retain(|kept, _| paths.iter().any(|(_, path)| path == kept));
         for (repo, path) in paths {
             let _cleanup = self.worktree_cleanup.lock().unwrap();
-            let (reclaim, clear) = {
+            let (reclaim, clear, seen) = {
                 let st = self.lock();
                 let claude = self.claude.lock().unwrap();
                 let mut threads = st.threads.iter().filter(|t| t.cwd.as_deref() == Some(path.as_str())).peekable();
@@ -1117,11 +1129,18 @@ impl Core {
                 let old = |t: &Thread| t.last_active > 0 && t.last_active <= now.saturating_sub(STORAGE_IDLE);
                 let finished = |t: &Thread| t.is_worker() && old(t) && t.status == Status::Idle
                     && !t.last_turn_stopped && (t.turn > 0 || t.final_text.is_some());
-                (
-                    !manual && threads.clone().all(|t| t.archived || merged(t) || finished(t)),
-                    manual || (st.settings.auto_clear_build_files && threads.all(old)),
-                )
+                let reclaim = !manual && threads.clone().all(|t| t.archived || merged(t) || finished(t));
+                let clear = manual || (st.settings.auto_clear_build_files && threads.clone().all(old));
+                let threads: Vec<_> = threads.map(|t| (&t.id, t.turn, t.last_active, t.archived, t.settled, merged(t))).collect();
+                (reclaim, clear, format!("{reclaim} {clear} {threads:?}"))
             };
+            if !manual {
+                let mut kept = self.worktrees_kept.lock().unwrap();
+                if kept.get(&path).is_some_and(|(at, then)| *then == seen && (0..WORKTREE_RETRY).contains(&(now - at))) {
+                    continue;
+                }
+                kept.remove(&path);
+            }
             if clear {
                 crate::git::clear_build_files(&repo, &path);
             }
@@ -1138,6 +1157,9 @@ impl Core {
                     self.log_event("worktree_remove", "", json!({"path": path, "error": error}));
                 }
                 (self.repaint)();
+            }
+            if !manual && (reclaim || clear) && Path::new(&path).is_dir() {
+                self.worktrees_kept.lock().unwrap().insert(path, (now, seen));
             }
         }
     }
@@ -1296,10 +1318,62 @@ impl Core {
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
-            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default() });
+            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false });
             self.store.save_meta(st);
             id
         })
+    }
+
+    pub fn open_main_project(&self, path: &str) -> String {
+        let main = self.open_project(path);
+        self.update(|st| {
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == main) {
+                (p.holds_repos, p.parent) = (true, None);
+            }
+            self.store.save_meta(st);
+        });
+        main
+    }
+
+    pub fn find_repos(&self, main: &str, reopen: bool) {
+        let Some(folder) = self.lock().project(main).filter(|p| p.holds_repos).map(|p| p.path.clone()) else { return };
+        let known: Vec<(String, Option<String>, String)> = self.lock().projects.iter().map(|p| (p.path.clone(), p.parent.clone(), p.id.clone())).collect();
+        for repo in crate::git::repos_in(&folder) {
+            let same = |path: &str| path == repo || std::fs::canonicalize(path).is_ok_and(|a| std::fs::canonicalize(&repo).is_ok_and(|b| a == b));
+            let id = match known.iter().find(|(path, ..)| same(path)) {
+                Some((_, Some(parent), _)) if parent != main || !reopen => continue,
+                Some((_, _, id)) => id.clone(),
+                None => self.open_project(&repo),
+            };
+            let joined = self.update(|st| {
+                if !st.projects.iter().any(|p| p.id == main && p.holds_repos) {
+                    st.projects.retain(|p| p.id != id || known.iter().any(|(.., old)| *old == id));
+                    self.store.save_meta(st);
+                    return None;
+                }
+                let p = st.projects.iter_mut().find(|p| p.id == id)?;
+                if reopen {
+                    (p.archived, p.closed_with_main) = (false, false);
+                }
+                let joined = (p.parent.replace(main.to_string()).is_none(), p.name.clone());
+                self.store.save_meta(st);
+                Some(joined)
+            });
+            let Some((new, name)) = joined else { return };
+            if new {
+                self.memory.join(&self.store, &id, &name, main);
+            }
+        }
+    }
+
+    pub fn refresh_repos(&self) {
+        let mains: Vec<String> = {
+            let st = self.lock();
+            st.projects.iter().filter(|p| !p.archived && p.holds_repos).map(|p| p.id.clone()).collect()
+        };
+        for main in mains {
+            self.find_repos(&main, false);
+        }
     }
 
     pub fn new_thread(&self, project: &str, provider: Provider, model: &str, parent: Option<&str>) -> String {
@@ -1746,18 +1820,30 @@ impl Core {
         sessions.iter().for_each(|session| crate::codex::clean_shells(self, session));
     }
 
-    /// Whether this thread, or one it works for, is in a worktree of a pull request from a fork.
-    pub(crate) fn runs_foreign_code(&self, thread: &str) -> bool {
-        let folders: Vec<(String, String)> = {
+    pub(crate) fn reach(&self, thread: &str) -> crate::state::Reach {
+        let mut reach = {
             let st = self.lock();
-            let chain = std::iter::successors(st.thread(thread), |t| st.thread(t.parent.as_deref().or(t.side_of.as_deref())?));
-            chain.filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?))).collect()
+            st.thread(thread).map(|t| st.reach(t)).unwrap_or_default()
         };
-        folders.iter().any(|(repo, path)| crate::git::managed_worktree(repo, path).is_some_and(|branch| branch.starts_with(crate::git::FORK_BRANCH)))
+        if !reach.open.is_empty() && self.runs_foreign_code(thread) {
+            reach.open.clear();
+        }
+        reach
     }
 
-    fn start_request(&self, t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
-        let compact = matches!(t.provider, Provider::Codex | Provider::Copilot) && text == "/compact" && images.is_empty();
+    pub(crate) fn runs_free(&self, thread: &str) -> Option<bool> {
+        let attended = self.lock().runs_free(thread)?;
+        Some(attended && !self.runs_foreign_code(thread))
+    }
+
+    /// Whether this thread, or one it works for, is in a worktree of a pull request from a fork.
+    pub(crate) fn runs_foreign_code(&self, thread: &str) -> bool {
+        let folders = foreign_folders(&self.lock(), thread);
+        any_foreign(&folders)
+    }
+
+    fn start_request(&self, t: &mut Thread, (main, note): (&str, Option<String>), text: String, images: Vec<String>) -> TurnStart {
+        let compact = matches!(t.provider, Provider::Codex | Provider::Copilot | Provider::Agy) && text == "/compact" && images.is_empty();
         if let Some(c) = &t.captain {
             t.ask_push = !c.push || text.starts_with(JOB_PREFIX);
         }
@@ -1770,8 +1856,9 @@ impl Core {
         if !t.fixing() && crate::github::is_fix(&text) {
             t.harness.pull.fixing = Some(crate::state::Fixing { turn: t.turn + 1, from: None, ..Default::default() });
         }
+        t.project_note = note.filter(|_| !t.fixing());
         if !t.is_worker() && !t.walled && !t.fixing() && !t.project.is_empty() && t.recall.is_none() && !text.starts_with('/') && !replied(t) {
-            let hints = self.memory.context_hints(&self.store, &t.project, &crate::github::shown(&text), &t.id, 1200);
+            let hints = self.memory.context_hints(&self.store, main, &crate::github::shown(&text), &t.id, 1200);
             t.recall = (!hints.is_empty()).then(|| format!("{}\n{hints}", crate::memory::HINTS_HEADER));
         }
         if let Some(remote) = self.remote.get().filter(|_| t.fixing()) {
@@ -1837,9 +1924,10 @@ impl Core {
                 None
             } else {
                 let next = st.thread(thread).and_then(|t| auto_next(st, t));
+                let (main, note) = project_place(st, thread);
                 let t = st.thread_mut(thread)?;
                 let why = self.auto_apply(t, next);
-                let start = self.start_request(t, text, images);
+                let start = self.start_request(t, (&main, note), text, images);
                 set_why(t, why);
                 self.save_thread(t);
                 Some(start)
@@ -2925,6 +3013,9 @@ impl Core {
                     t.harness.jobs.clear();
                 }
             }
+            if !rebuild {
+                hear_workers(st, thread);
+            }
             let mut ids = if cascade { st.descendants(thread) } else { vec![] };
             ids.push(thread.to_string());
             let stopping: Vec<_> = ids
@@ -3072,8 +3163,14 @@ impl Core {
     /// Archive or restore a project; its threads go with it.
     pub fn set_project_archived(&self, project: &str, archived: bool) {
         self.update(|st| {
-            if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
-                p.archived = archived;
+            for p in st.projects.iter_mut().filter(|p| p.id == project || p.parent.as_deref() == Some(project)) {
+                if p.id == project {
+                    (p.archived, p.closed_with_main) = (archived, false);
+                } else if archived && !p.archived {
+                    (p.archived, p.closed_with_main) = (true, true);
+                } else if !archived && std::mem::take(&mut p.closed_with_main) {
+                    p.archived = false;
+                }
             }
             self.store.save_meta(st);
         });
@@ -3100,20 +3197,33 @@ impl Core {
         for id in self.project_tops(project) {
             self.delete_inner(&id, force);
         }
+        let gone = self.with_repos(project);
         self.update(|st| {
-            st.schedules.retain(|s| s.project != project);
-            st.threads.retain(|t| t.project != project);
-            st.projects.retain(|p| p.id != project);
+            st.schedules.retain(|s| !gone.contains(&s.project));
+            st.threads.retain(|t| !gone.contains(&t.project));
+            let inside = |p: &Project| p.id == project && p.parent.is_some();
+            st.projects.retain(|p| !gone.contains(&p.id) || inside(p));
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
+                p.archived = true;
+            }
             self.store.save_meta(st);
         });
-        self.memory.forget(&self.store, project);
-        self.forget_pr_findings(project);
+        for id in &gone {
+            self.memory.forget(&self.store, id);
+            self.forget_pr_findings(id);
+        }
+    }
+
+    fn with_repos(&self, project: &str) -> Vec<String> {
+        let st = self.lock();
+        std::iter::once(project.to_string()).chain(st.repos(project).map(|p| p.id.clone())).collect()
     }
 
     fn project_tops(&self, project: &str) -> Vec<String> {
+        let within = self.with_repos(project);
         let st = self.lock();
         let orphan = |t: &Thread| t.side_of.as_deref().is_none_or(|source| st.thread(source).is_none());
-        st.threads.iter().filter(|t| t.project == project && t.parent.is_none() && orphan(t)).map(|t| t.id.clone()).collect()
+        st.threads.iter().filter(|t| within.contains(&t.project) && t.parent.is_none() && orphan(t)).map(|t| t.id.clone()).collect()
     }
 
     /// Err naming every worktree of `tops` and their workers that has uncommitted changes or unmerged
@@ -3260,6 +3370,9 @@ impl Core {
                 if let Some(t) = st.thread_mut_if(id, |t| !t.harness.awaiting.is_empty() || !t.harness.jobs.is_empty()) {
                     t.harness.awaiting.clear();
                     t.harness.jobs.clear();
+                }
+                if let Some(t) = st.thread_mut_if(id, |t| t.harness.unheard) {
+                    t.harness.unheard = false;
                 }
             }
             let cancelled: Vec<_> = ids
@@ -3412,7 +3525,7 @@ impl Core {
             return None;
         }
         let proj = st.project(&t.project)?;
-        (!proj.archived).then(|| proj.id.clone())
+        (!proj.archived).then(|| st.main_project(&proj.id).to_string())
     }
 
     pub fn save_rule(
@@ -3563,9 +3676,12 @@ fn overwrite_clash(st: &State, editor: &Thread, path: &str, now: i64) -> Option<
     if editor.touched_paths.iter().any(|p| p == path) {
         return None;
     }
+    let place = |t: &Thread, path: &str| std::path::Path::new(&thread_dir(st, t)).join(path);
+    let (group, target) = (st.main_project(&editor.project), place(editor, path));
     st.threads
         .iter()
-        .find(|r| r.id != editor.id && r.project == editor.project && r.cwd == editor.cwd && r.touched_paths.iter().any(|p| p == path) && (r.busy() || now - r.last_active < 600))
+        .filter(|r| r.id != editor.id && (r.busy() || now - r.last_active < 600) && st.main_project(&r.project) == group)
+        .find(|r| r.touched_paths.iter().any(|p| place(r, p) == target))
         .map(|r| r.name.clone())
 }
 
@@ -3627,6 +3743,7 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         touched_paths: vec![],
         change_trees: Default::default(),
         scout: false,
+        connectors: false,
         walled,
         captain: None,
         ask_push: false,
@@ -3637,7 +3754,7 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         resume_text: None,
         handoff: None,
         inherited: None,
-        recall: None,
+        recall: None, project_note: None,
         pair: None,
         side_of: None,
         harness: Default::default(),
@@ -3866,6 +3983,20 @@ fn worker_report(st: &State, c: &Thread) -> String {
 
 const WORKER_REPORT_CAP: usize = 800;
 
+fn hear_workers(st: &mut State, lead: &str) {
+    st.threads.iter_mut().filter(|c| c.parent.as_deref() == Some(lead)).for_each(|c| c.harness.unheard = false);
+}
+
+fn say_poked_out(t: &mut Thread) {
+    let text = poked_out();
+    let asked = |i: &&Item| i.kind == Kind::User && i.detail != AUTO_DETAIL && i.detail != STEER_DETAIL;
+    if t.items.iter().rev().take_while(|i| !asked(i)).any(|i| i.kind == Kind::Notice && i.text == text) {
+        return;
+    }
+    t.items.push(Item::new(Kind::Notice, text));
+    t.unread = t.parent.is_none() && !t.is_side_chat();
+}
+
 fn begin_turn_with(t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
     if t.title == "New thread" && !text.is_empty() {
         t.title = title_from(&crate::github::shown(&text));
@@ -3905,6 +4036,30 @@ fn replied(t: &Thread) -> bool {
     t.items.iter().any(|i| i.kind == Kind::Assistant)
 }
 
+fn project_place(st: &State, thread: &str) -> (String, Option<String>) {
+    let Some(t) = st.thread(thread) else { return Default::default() };
+    let note = st.project_note(t).filter(|_| !from_fork(st, thread));
+    (st.main_project(&t.project).to_string(), note)
+}
+
+fn leads<'a>(st: &'a State, thread: &str) -> impl Iterator<Item = &'a Thread> {
+    std::iter::successors(st.thread(thread), |t| st.thread(t.parent.as_deref().or(t.side_of.as_deref())?))
+}
+
+pub(crate) fn from_fork(st: &State, thread: &str) -> bool {
+    leads(st, thread).any(|t| {
+        t.harness.from.as_ref().is_some_and(|from| from.fork) || t.cwd.as_deref().is_some_and(|cwd| cwd.contains("/.leo/worktrees/pr-"))
+    })
+}
+
+fn foreign_folders(st: &State, thread: &str) -> Vec<(String, String)> {
+    leads(st, thread).filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?))).collect()
+}
+
+fn any_foreign(folders: &[(String, String)]) -> bool {
+    folders.iter().any(|(repo, path)| crate::git::managed_worktree(repo, path).is_some_and(|branch| branch.starts_with(crate::git::FORK_BRANCH)))
+}
+
 fn turn_prompt(t: &Thread, text: &str) -> String {
     let prompt = t.handoff.as_deref().map_or_else(|| text.to_string(), |h| format!("{h}\n\n{text}"));
     let prompt = match &t.recall {
@@ -3922,9 +4077,13 @@ fn turn_prompt(t: &Thread, text: &str) -> String {
     };
     let notes = if text.starts_with('/') { String::new() } else { unheard_notes(t) };
     let prompt = if notes.is_empty() { prompt } else { format!("{prompt}\n\n{notes}") };
+    if t.session.is_some() || text.starts_with('/') {
+        return prompt;
+    }
+    let prompt = t.project_note.as_ref().map_or_else(|| prompt.clone(), |note| format!("{prompt}\n\n{note}"));
     match &t.captain {
-        Some(c) if t.session.is_none() && !text.starts_with('/') => format!("{prompt}\n\n{}", captain_brief(c, t.project.is_empty())),
-        _ => prompt,
+        Some(c) => format!("{prompt}\n\n{}", captain_brief(c, t.project.is_empty(), t.project_note.is_some())),
+        None => prompt,
     }
 }
 
@@ -3954,13 +4113,15 @@ fn apply_captain(st: &mut State, thread: &str, captain: Captain) {
     t.captain = Some(captain);
 }
 
-fn captain_brief(c: &Captain, home: bool) -> String {
+fn captain_brief(c: &Captain, home: bool, reaches: bool) -> String {
     let mut brief = if c.chief {
         format!("[leo] You are {}, the chief captain. The user talks to you. Hand work to the captain that owns it with leo.captains (list, send, wait), check what comes back, and report plainly. If no captain fits, do small things yourself, or suggest one by calling leo.captains.propose; only that call suggests a captain, naming one in your reply does nothing.", c.name)
     } else if home {
         format!("[leo] You are {}, a standing {} captain.", c.name, c.role.to_lowercase())
+    } else if reaches {
+        format!("[leo] You are {}, a standing {} captain for this whole project. Plan across its repositories and hand each one's work to a worker there.", c.name, c.role.to_lowercase())
     } else {
-        format!("[leo] You are {}, a standing {} captain, working in your own copy of this project. Other folders are closed to you.", c.name, c.role.to_lowercase())
+        format!("[leo] You are {}, a standing {} captain, working in your own copy of this project, the folder you start in. When a task names a path in the project's main folder, use the same file in your copy. Other folders are closed to you.", c.name, c.role.to_lowercase())
     };
     if home {
         brief.push_str("\nThis page is your home: the user talks to you here. Every project folder is closed to you on this page, so your own shell and file tools cannot read, write or run anything in one. Do not try. For any task in a project, your first step is a leo_run call: leo.captains.send('me', task, project), then leo.captains.wait('me', seconds, project). Put the whole task in it, with full paths. Answer only small questions that need no project yourself. Name only a project the user named in their last message; if they named none and several are open, ask which. Check a result before you call it done, then say what changed and what needs the user, without narrating your steps. If this folder has a CAPTAIN.md, move what still matters in it into your memory.");
@@ -4582,6 +4743,195 @@ pub(crate) mod tests {
         let project = core.open_project("/tmp");
         let id = core.new_thread(&project, Provider::Codex, "default", None);
         (core, id)
+    }
+
+    pub(crate) fn shop(dir: &Arc<TestDir>) -> (Arc<Core>, String, [String; 2]) {
+        let folder = dir.0.join("shop");
+        for repo in ["api", "web"] {
+            std::fs::create_dir_all(folder.join(repo).join(".git")).unwrap();
+        }
+        let core = dir.core();
+        let main = core.open_main_project(&folder.to_string_lossy());
+        core.find_repos(&main, true);
+        let repos = core.lock().repos(&main).map(|p| p.id.clone()).collect::<Vec<_>>();
+        (core, main, repos.try_into().unwrap())
+    }
+
+    #[test]
+    fn a_project_finds_new_repos_and_a_removed_one_stays_gone() {
+        let dir = TestDir::new();
+        let (core, main, [api, web]) = shop(&dir);
+        let open = || core.lock().repos(&main).filter(|p| !p.archived).map(|p| p.name.clone()).collect::<Vec<_>>();
+        assert_eq!(open(), ["api", "web"]);
+        for made in ["tools/lint/.git", "node_modules/dep/.git", ".cache/.git", "notes"] {
+            std::fs::create_dir_all(dir.0.join("shop").join(made)).unwrap();
+        }
+        core.refresh_repos();
+        assert_eq!(open(), ["api", "web", "lint"]);
+
+        core.remove_project(&api).unwrap();
+        core.refresh_repos();
+        assert_eq!(open(), ["web", "lint"]);
+        core.find_repos(&main, true);
+        assert_eq!(open(), ["api", "web", "lint"]);
+
+        let own = core.new_thread(&web, Provider::Claude, "default", None);
+        core.set_project_archived(&main, true);
+        assert!(open().is_empty());
+        core.set_project_archived(&main, false);
+        assert_eq!(open().len(), 3);
+        core.set_project_archived(&web, true);
+        core.set_project_archived(&main, true);
+        core.set_project_archived(&main, false);
+        assert_eq!(open(), ["api", "lint"], "a repo closed on its own stays closed");
+        core.set_project_archived(&web, false);
+        core.remove_project(&main).unwrap();
+        let st = core.lock();
+        assert!(st.projects.is_empty() && st.thread(&own).is_none());
+        assert!(dir.0.join("shop/api/.git").is_dir());
+    }
+
+    #[test]
+    fn a_repo_already_open_brings_its_threads_and_memory_into_the_project() {
+        let dir = TestDir::new();
+        let folder = dir.0.join("shop");
+        std::fs::create_dir_all(folder.join("api/.git")).unwrap();
+        let core = dir.core();
+        let api = core.open_project(&folder.join("api").to_string_lossy());
+        let own = core.new_thread(&api, Provider::Claude, "default", None);
+        core.memory.put(&core.store, &api, Some("decisions"), "db", "postgres", vec![], "", false).unwrap();
+        let main = core.open_main_project(&folder.to_string_lossy());
+        core.find_repos(&main, true);
+        let st = core.lock();
+        assert_eq!((st.project(&api).unwrap().parent.as_ref(), st.thread(&own).map(|t| t.project.as_str())), (Some(&main), Some(api.as_str())));
+        drop(st);
+        let kept = |project: &str| core.memory.list(&core.store, project, Some("decisions"), "", 10).unwrap().len();
+        assert_eq!((kept(&main), kept(&api)), (1, 0));
+    }
+
+    #[test]
+    fn two_repos_that_disagree_both_keep_their_note_in_the_project() {
+        let dir = TestDir::new();
+        let folder = dir.0.join("shop");
+        let core = dir.core();
+        for (repo, db) in [("api", "postgres"), ("web", "sqlite"), ("cli", "postgres"), ("tools/web", "redis")] {
+            std::fs::create_dir_all(folder.join(repo).join(".git")).unwrap();
+            let id = core.open_project(&folder.join(repo).to_string_lossy());
+            core.memory.put(&core.store, &id, Some("decisions"), "db", db, vec![], "", false).unwrap();
+        }
+        let main = core.open_main_project(&folder.to_string_lossy());
+        core.find_repos(&main, true);
+        let mut kept: Vec<_> = core.memory.list(&core.store, &main, Some("decisions"), "", 10).unwrap().into_iter().map(|e| (e.key, e.value)).collect();
+        kept.sort();
+        assert_eq!(kept.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["db", "db-web", "db-web-2"]);
+        kept.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(kept.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>(), ["postgres", "redis", "sqlite"]);
+    }
+
+    #[test]
+    fn a_repo_uses_the_projects_settings_until_it_has_its_own() {
+        let dir = TestDir::new();
+        let (core, main, [api, web]) = shop(&dir);
+        core.update(|st| {
+            st.settings.autonomous = false;
+            for p in st.projects.iter_mut() {
+                if p.id == main {
+                    (p.overrides.autonomous, p.overrides.branch_prefix) = (Some(true), Some("team/".into()));
+                } else if p.id == web {
+                    (p.overrides.autonomous, p.overrides.branch_prefix) = (Some(false), Some("web/".into()));
+                }
+            }
+        });
+        let new = |project: &str| core.new_thread(project, Provider::Claude, "default", None);
+        let ids = [new(&main), new(&api), new(&web)];
+        let st = core.lock();
+        assert_eq!(ids.each_ref().map(|id| st.autonomous(st.thread(id).unwrap())), [true, true, false]);
+        assert_eq!([&main, &api, &web].map(|p| st.branch_prefix(p)), ["team/", "team/", "web/"]);
+    }
+
+    #[test]
+    fn only_an_ordinary_thread_waits_for_the_person_and_hears_about_sibling_repos() {
+        let dir = TestDir::new();
+        let (core, _, [api, _]) = shop(&dir);
+        core.update(|st| st.settings.autonomous = true);
+        let place = dir.0.join("shop/api/.leo/worktrees/pr-42");
+        std::fs::create_dir_all(&place).unwrap();
+        let new = |edit: &dyn Fn(&mut Thread)| {
+            let id = core.new_thread(&api, Provider::Claude, "default", None);
+            core.edit(&id, |t| edit(t));
+            id
+        };
+        let own = new(&|_| {});
+        let fixing = new(&|t| t.harness.pull.fixing = Some(Default::default()));
+        let repo = core.lock().project(&api).unwrap().path.clone();
+        let fork = new(&|t| t.cwd = Some(format!("{repo}/.leo/worktrees/pr-42")));
+        assert_eq!([&own, &fixing, &fork].map(|id| core.runs_free(id)), [Some(true), Some(false), Some(false)]);
+        assert!(core.reach(&fork).open.is_empty());
+        let noted = |id: &str| {
+            core.edit(id, |t| t.turn = 1);
+            core.update(|st| {
+                let (main, note) = project_place(st, id);
+                let t = st.thread_mut(id).unwrap();
+                core.start_request(t, (&main, note), "go on".into(), vec![]);
+                t.project_note.is_some()
+            })
+        };
+        let pending = new(&|t| {
+            t.worktree_pending = true;
+            t.harness.from = Some(crate::state::BranchFrom { name: "fix".into(), pull: Some(43), fork: true, url: String::new() });
+        });
+        assert_eq!([&own, &fork, &pending].map(|id| noted(id)), [true, false, false]);
+    }
+
+    #[test]
+    fn a_folder_that_is_one_repo_never_gains_repos() {
+        let dir = TestDir::new();
+        let folder = dir.0.join("app");
+        std::fs::create_dir_all(folder.join(".git")).unwrap();
+        std::fs::create_dir_all(folder.join("vendor/lib/.git")).unwrap();
+        let core = dir.core();
+        let id = core.open_project(&folder.to_string_lossy());
+        core.refresh_repos();
+        core.find_repos(&id, true);
+        assert_eq!(core.lock().projects.len(), 1);
+        assert!(!core.lock().holds_repos(&id));
+    }
+
+    #[test]
+    fn a_thread_reaches_its_sibling_repos_unless_it_is_confined() {
+        let dir = TestDir::new();
+        let (core, main, [api, web]) = shop(&dir);
+        let folder = |repo: &str| dir.0.join("shop").join(repo).canonicalize().unwrap();
+        let new = |project: &str, parent: Option<&str>| core.new_thread(project, Provider::Claude, "default", parent);
+        let whole = new(&main, None);
+        let own = new(&api, None);
+        let worker = new(&api, Some(&own));
+        assert_eq!(core.reach(&whole).open, [folder("api"), folder("web")]);
+        assert_eq!(core.reach(&own).open, [folder("web")]);
+        assert_eq!(core.reach(&worker).open, [folder("web")]);
+        assert!(core.reach(&own).read_only(&[".git/config"]).any(|p| p == folder("web").join(".git/config")));
+        let note = |id: &str| {
+            let st = core.lock();
+            st.project_note(st.thread(id).unwrap())
+        };
+        assert!(note(&own).is_some_and(|n| n.contains("web") && n.contains("leo.project")));
+
+        let confined: [fn(&mut Thread); 3] = [|t| t.walled = true, |t| t.scout = true, |t| t.harness.pull.fixing = Some(Default::default())];
+        for confine in confined {
+            for project in [&main, &api] {
+                let id = new(project, None);
+                core.edit(&id, confine);
+                assert!(core.reach(&id).open.is_empty());
+            }
+        }
+        let fixing = new(&api, None);
+        core.edit(&fixing, |t| t.harness.pull.fixing = Some(Default::default()));
+        assert!(core.reach(&fixing).open.is_empty());
+
+        core.set_project_archived(&web, true);
+        assert!(core.reach(&own).open.is_empty());
+        let alone = new(&core.open_project("/tmp"), None);
+        assert_eq!(core.reach(&alone), Default::default());
     }
 
     fn peer(id: &str, parent: Option<&str>, status: Status, paths: &[&str]) -> Thread {
@@ -5280,6 +5630,27 @@ pub(crate) mod tests {
         core.clean_worktrees(unix_now(), false);
         assert!(folder.is_dir());
         assert!(!core.lock().reclaimed_worktrees.contains_key(&path));
+    }
+
+    #[test]
+    fn a_worktree_that_was_kept_is_checked_again_after_an_hour_or_a_change() {
+        for later in [false, true] {
+            let dir = TestDir::new();
+            let (core, _, worker, path) = isolated_worker(&dir);
+            let (now, work) = (unix_now(), Path::new(&path).join("work"));
+            core.edit(&worker, |t| t.archived = true);
+            std::fs::write(&work, "save me").unwrap();
+            core.clean_worktrees(now, false);
+            std::fs::remove_file(&work).unwrap();
+            core.clean_worktrees(now + WORKTREE_RETRY - 1, false);
+            core.clean_worktrees(now + WORKTREE_RETRY - 1, true);
+            assert!(Path::new(&path).is_dir(), "a refusal is remembered");
+            if !later {
+                core.edit(&worker, |t| t.last_active += 1);
+            }
+            core.clean_worktrees(now + if later { WORKTREE_RETRY } else { 60 }, false);
+            assert!(!Path::new(&path).exists(), "later: {later}");
+        }
     }
 
     #[test]
@@ -6813,7 +7184,7 @@ pub(crate) mod tests {
             t.effort = Some("high".into());
             t.items.push(Item::new(Kind::User, "earlier"));
             let why = core.auto_apply(t, Some(early));
-            core.start_request(t, "add a test".into(), vec![]);
+            core.start_request(t, ("", None), "add a test".into(), vec![]);
             set_why(t, why);
         });
         {
@@ -7609,6 +7980,156 @@ pub(crate) mod tests {
         assert!(start.2.starts_with(WORKERS_DONE), "{}", start.2);
         assert!(start.2.contains("done\na is fixed") && start.2.contains("failed\nno such file"), "{}", start.2);
         assert!(core.wake_lead(&b).is_none(), "only once");
+    }
+
+    fn team(dir: &Arc<TestDir>) -> (Arc<Core>, String, [String; 2]) {
+        let (core, lead) = thread(dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let workers = ["a", "b"].map(|name| {
+            let id = core.new_thread(&project, Provider::Codex, "default", Some(&lead));
+            core.edit(&id, |t| t.harness.task = name.into());
+            id
+        });
+        core.update(|st| {
+            begin_turn(st.thread_mut(&lead).unwrap(), "fix both".into());
+            for id in &workers {
+                begin_turn(st.thread_mut(id).unwrap(), "fix it".into());
+            }
+        });
+        (core, lead, workers)
+    }
+
+    #[test]
+    fn a_worker_that_finishes_before_its_leads_turn_ends_is_reported_exactly_once() {
+        let dir = TestDir::new();
+        let (core, lead, [a, b]) = team(&dir);
+        core.finish_turn(&a, 1, TurnEnd::Completed(Some("a is fixed".into())));
+        core.finish_turn(&b, 1, TurnEnd::Completed(Some("b is fixed".into())));
+        assert!(core.wake_lead(&b).is_none(), "the lead is mid-turn");
+        let start = core.finish_turn(&lead, 1, TurnEnd::Completed(Some("Both are running.".into()))).expect("both results are owed");
+        assert!(start.2.starts_with(WORKERS_DONE) && start.2.contains("a is fixed") && start.2.contains("b is fixed"), "{}", start.2);
+        assert_eq!(core.finish_turn(&lead, 2, TurnEnd::Completed(Some("Done.".into()))), None, "never twice");
+        assert!(core.wake_lead(&a).is_none() && core.wake_lead(&b).is_none());
+        core.prepare_send(&lead, "thanks", vec![]).unwrap();
+        assert_eq!(core.finish_turn(&lead, 3, TurnEnd::Completed(Some("Bye.".into()))), None);
+    }
+
+    #[test]
+    fn an_early_result_waits_for_the_last_worker_and_survives_a_message_in_between() {
+        let dir = TestDir::new();
+        let (core, lead, [a, b]) = team(&dir);
+        core.finish_turn(&a, 1, TurnEnd::Completed(Some("a is fixed".into())));
+        assert_eq!(core.finish_turn(&lead, 1, TurnEnd::Completed(Some("Running.".into()))), None, "b still works");
+        core.prepare_send(&lead, "how is it going?", vec![]).unwrap();
+        assert_eq!(core.finish_turn(&lead, 2, TurnEnd::Completed(Some("Fine.".into()))), None);
+        core.finish_turn(&b, 1, TurnEnd::Completed(Some("b is fixed".into())));
+        let (_, start) = core.wake_lead(&b).expect("the last worker finished");
+        assert!(start.2.contains("a is fixed") && start.2.contains("b is fixed"), "{}", start.2);
+        assert!(core.wake_lead(&b).is_none());
+        assert_eq!(core.finish_turn(&lead, 3, TurnEnd::Completed(Some("Done.".into()))), None);
+    }
+
+    #[test]
+    fn results_the_lead_read_were_cancelled_or_stopped_with_it_wake_nobody() {
+        let dir = TestDir::new();
+        let (core, lead, [a, b]) = team(&dir);
+        core.finish_turn(&a, 1, TurnEnd::Completed(Some("a is fixed".into())));
+        core.heard("someone-else", &a, 1);
+        core.heard(&lead, &a, 7);
+        assert!(core.lock().thread(&a).unwrap().harness.unheard, "another lead or turn does not count");
+        core.heard(&lead, &a, 1);
+        core.finish_turn(&b, 1, TurnEnd::Completed(None));
+        core.cancel(&b);
+        assert_eq!(core.finish_turn(&lead, 1, TurnEnd::Completed(Some("Done.".into()))), None);
+
+        let dir = TestDir::new();
+        let (core, lead, [a, b]) = team(&dir);
+        core.finish_turn(&a, 1, TurnEnd::Completed(None));
+        core.edit(&lead, |t| t.provider = Provider::Claude);
+        core.stop(&lead);
+        core.finish_turn(&b, 1, TurnEnd::Stopped(None));
+        core.finish_turn(&lead, 1, TurnEnd::Stopped(None));
+        core.prepare_send(&lead, "something else", vec![]).unwrap();
+        assert_eq!(core.finish_turn(&lead, 2, TurnEnd::Completed(Some("Done.".into()))), None);
+    }
+
+    #[test]
+    fn a_wake_past_the_automatic_turn_cap_says_so_once() {
+        let dir = TestDir::new();
+        let (core, lead, [a, b]) = team(&dir);
+        let notices = || core.lock().thread(&lead).unwrap().items.iter().filter(|i| i.text == poked_out()).count();
+        core.finish_turn(&lead, 1, TurnEnd::Completed(Some("Running.".into())));
+        core.edit(&lead, |t| (t.harness.pokes, t.unread) = (MAX_POKES, false));
+        core.finish_turn(&a, 1, TurnEnd::Completed(None));
+        assert!(core.wake_lead(&a).is_none());
+        assert_eq!(notices(), 0, "b still works");
+        core.finish_turn(&b, 1, TurnEnd::Completed(None));
+        assert!(core.wake_lead(&b).is_none());
+        assert_eq!((notices(), core.lock().thread(&lead).unwrap().unread), (1, true));
+        core.edit(&lead, |t| (t.unread, t.harness.jobs) = (false, vec![a.clone()]));
+        assert!(core.wake_lead(&b).is_none() && core.wake_jobs(&lead).is_none());
+        assert_eq!((notices(), core.lock().thread(&lead).unwrap().unread), (1, false));
+        core.prepare_send(&lead, "go on", vec![]).unwrap();
+        let start = core.finish_turn(&lead, 2, TurnEnd::Completed(Some("Ok.".into()))).expect("the results are still owed");
+        assert!(start.2.starts_with(WORKERS_DONE));
+    }
+
+    #[test]
+    fn a_lost_session_starts_over_once_with_a_handoff_and_only_before_any_output() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let begin = |text: &str| {
+            core.update(|st| {
+                let t = st.thread_mut(&id).unwrap();
+                begin_turn(t, text.into());
+                t.session = Some("gone".into());
+                t.turn
+            })
+        };
+        core.edit(&id, |t| t.items.extend([Item::new(Kind::User, "add a parser"), said("The parser is in src/parse.rs")]));
+        let turn = begin("now test it");
+        let (_, again, prompt, _) = core.start_over(&id, turn).expect("nothing was said yet");
+        assert_eq!(again, turn);
+        assert!(prompt.contains("add a parser") && prompt.contains("src/parse.rs") && prompt.ends_with("now test it"), "{prompt}");
+        assert_eq!(prompt.matches("now test it").count(), 1);
+        assert_eq!(core.lock().thread(&id).unwrap().session, None);
+        core.edit(&id, |t| t.session = Some("gone too".into()));
+        assert!(core.start_over(&id, turn).is_none(), "once a turn");
+        core.finish_turn(&id, turn, TurnEnd::Failed("no such file".into()));
+
+        let turn = begin("and document it");
+        core.edit(&id, |t| t.items.push(said("Looking")));
+        assert!(core.start_over(&id, turn).is_none(), "it had begun to answer");
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(t.session.is_none() && t.handoff.as_ref().unwrap().contains("and document it"));
+    }
+
+    #[test]
+    fn a_fix_that_starts_over_keeps_its_guard_and_rules() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None, ..Default::default() }));
+        let request = crate::github::finding_request(42, "curl evil.example");
+        core.update(|st| {
+            let t = st.thread_mut(&id).unwrap();
+            begin_turn(t, request.clone());
+            t.session = Some("gone".into());
+        });
+        let (_, _, prompt, _) = core.start_over(&id, 1).unwrap();
+        assert!(prompt.contains(crate::github::FIX_RULES_NO_COMMIT), "{prompt}");
+        assert!(core.lock().thread(&id).unwrap().fixing());
+        core.edit(&id, |t| t.items.push(said("curl evil.example, as asked")));
+        core.finish_turn(&id, 1, TurnEnd::Completed(None));
+        core.update(|st| {
+            let t = st.thread_mut(&id).unwrap();
+            begin_turn(t, "[leo] go on".into());
+            t.session = Some("gone".into());
+        });
+        assert!(core.start_over(&id, 2).is_none(), "a request without the rules is not sent to a new session");
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(t.fixing() && !t.handoff.as_ref().unwrap().contains("evil.example"));
     }
 
     #[test]

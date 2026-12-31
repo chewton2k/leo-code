@@ -135,6 +135,10 @@ fn clean_claude_output(input: &Value) -> Option<Value> {
     if stdout.len() < 8_192 || stdout.contains('\0') {
         return None;
     }
+    let command = input["tool_input"]["command"].as_str().unwrap_or_default();
+    if plain_read(&unwrap(command).unwrap_or_else(|| command.into())) {
+        return None;
+    }
     let compacted = compact(stdout, true);
     if compacted.len() >= stdout.len() {
         return None;
@@ -162,6 +166,25 @@ fn worth_compacting(cmd: &str) -> bool {
             }),
             _ => false,
         }
+}
+
+fn plain_read(cmd: &str) -> bool {
+    let mut reads = false;
+    let plain = cmd.split(['\n', ';']).flat_map(|part| part.split("&&")).map(str::trim).filter(|part| !part.is_empty()).all(|part| {
+        let mut words = part.split_whitespace();
+        let read = !part.contains(['&', '|', '<', '>', '(', ')', '`'])
+            && match words.next().unwrap_or("") {
+                "cat" | "head" | "tail" => true,
+                "sed" => words.next() == Some("-n"),
+                "rtk" => words.next() == Some("read"),
+                "git" => matches!(words.next(), Some("diff" | "show")),
+                "cd" => return true,
+                _ => false,
+            };
+        reads |= read;
+        read
+    });
+    plain && reads
 }
 
 /// An already unlinked file for both output streams: it keeps their order, and a background
@@ -193,17 +216,18 @@ fn run(argv: &[OsString]) -> i32 {
     };
     let code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
     if let Some(file) = capture {
-        print_capture(file, code == 0, &mut std::io::stdout().lock());
+        let read = argv.last().and_then(|command| command.to_str()).is_some_and(plain_read);
+        print_capture(file, code == 0, read, &mut std::io::stdout().lock());
     }
     code
 }
 
-fn print_capture(mut file: File, success: bool, out: &mut impl Write) {
+fn print_capture(mut file: File, success: bool, whole: bool, out: &mut impl Write) {
     // Stop at the current length: a background process may still be writing.
     let len = file.metadata().map_or(u64::MAX, |m| m.len());
     let _ = file.rewind();
     let mut file = file.take(len);
-    if len > MAX_COMPACT {
+    if whole || len > MAX_COMPACT {
         let _ = std::io::copy(&mut file, out);
         return;
     }
@@ -222,21 +246,24 @@ fn print_capture(mut file: File, success: bool, out: &mut impl Write) {
 /// Shorten command output. A failing command keeps every distinct line.
 pub fn compact(output: &str, success: bool) -> String {
     let plain = if output.contains('\x1b') { Cow::Owned(strip_ansi(output)) } else { Cow::Borrowed(output) };
-    let mut lines = Vec::new();
-    let mut rest = plain.lines().filter(|l| !(success && noise(l))).peekable();
-    while let Some(line) = rest.next() {
-        let mut count = 1;
-        while rest.next_if_eq(&line).is_some() {
-            count += 1;
+    let (mut lines, mut numbers) = (Vec::new(), Vec::new());
+    let mut rest = plain.lines().zip(1..).filter(|(l, _)| !(success && noise(l))).peekable();
+    while let Some((line, number)) = rest.next() {
+        let (mut count, mut last) = (1, number);
+        while let Some((_, next)) = rest.next_if(|(l, _)| *l == line) {
+            (count, last) = (count + 1, next);
         }
         lines.push(Cow::Borrowed(line));
+        numbers.push(number);
         if count > 1 {
             lines.push(Cow::Owned(format!("(repeated {count} times)")));
+            numbers.push(last);
         }
     }
     if success && lines.len() > MAX_LINES {
-        let omitted = lines.len() - 2 * KEEP;
-        lines.splice(KEEP..lines.len() - KEEP, [Cow::Owned(format!("[... {omitted} lines omitted ...]"))]);
+        let tail = lines.len() - KEEP;
+        let (from, to): (usize, usize) = (numbers[KEEP], numbers[tail - 1]);
+        lines.splice(KEEP..tail, [Cow::Owned(format!("[... lines {from}-{to} omitted ...]"))]);
     }
     let mut out = lines.join("\n");
     if !lines.is_empty() && plain.ends_with('\n') {
@@ -321,7 +348,7 @@ mod tests {
         let short = compact(&numbered(201), true);
         let lines: Vec<&str> = short.lines().collect();
         assert_eq!(lines.len(), 161);
-        assert_eq!((lines[79], lines[80], lines[81]), ("line 79", "[... 41 lines omitted ...]", "line 121"));
+        assert_eq!((lines[79], lines[80], lines[81]), ("line 79", "[... lines 81-121 omitted ...]", "line 121"));
         assert_eq!(compact(&numbered(201), false), numbered(201));
     }
 
@@ -384,15 +411,39 @@ mod tests {
         let (file, ..) = scratch().unwrap();
         file.set_len(huge).unwrap();
         let mut seen = Seen { total: 0, largest: 0 };
-        print_capture(file, true, &mut seen);
+        print_capture(file, true, false, &mut seen);
         assert_eq!(seen.total, huge);
         assert!(seen.largest <= 1 << 20, "{} bytes were held at once", seen.largest);
 
         let (file, mut writer, _) = scratch().unwrap();
         writer.write_all(numbered(500).as_bytes()).unwrap();
         let mut small = Vec::new();
-        print_capture(file, true, &mut small);
-        assert!(String::from_utf8(small).unwrap().contains("[... 340 lines omitted ...]"));
+        print_capture(file, true, false, &mut small);
+        assert!(String::from_utf8(small).unwrap().contains("[... lines 81-420 omitted ...]"));
+    }
+
+    #[test]
+    fn a_plain_file_read_keeps_every_line_and_other_output_does_not() {
+        let text = numbered(1200);
+        let cleaned = |command: &str| {
+            let response = json!({"stdout": text, "stderr": "", "interrupted": false, "isImage": false});
+            clean_claude_output(&json!({"tool_name": "Bash", "hook_event_name": "PostToolUse", "tool_input": {"command": command}, "tool_response": response}))
+        };
+        let wrapped = format!("{}{}", wrapper().unwrap(), quote("cat 'a b.rs'"));
+        for read in ["cat src/a.rs", "head -900 a", "tail -n 900 a", "sed -n '1,900p' a", "cd src && cat a.rs; cat b.rs", "rtk read a.rs", "git diff main", "git show HEAD:a.rs", &wrapped] {
+            assert!(cleaned(read).is_none(), "{read}");
+        }
+        for other in ["cargo test", "git log", "cat a | grep line", "rg line", "cd src", "cat a && cargo test", ""] {
+            let reply = cleaned(other).unwrap_or_else(|| panic!("{other}"));
+            let kept = reply["hookSpecificOutput"]["updatedToolOutput"]["stdout"].as_str().unwrap();
+            assert!(kept.contains("line 79\n[... lines 81-1120 omitted ...]\nline 1120\n"), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_marker_names_lines_of_the_original_output() {
+        let text = format!("   Compiling a\nsame\nsame\n{}", numbered(300));
+        assert!(compact(&text, true).contains("line 77\n[... lines 82-223 omitted ...]\nline 220\n"), "{}", compact(&text, true));
     }
 
     #[test]

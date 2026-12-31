@@ -190,13 +190,17 @@ pub(super) fn attention(st: &State) -> (usize, usize) {
     (st.schedules.iter().filter(waiting).count(), st.schedules.iter().filter(|s| s.missed_at.is_some()).count())
 }
 
-pub(super) fn badge(ui: &mut Ui, (approvals, missed): (usize, usize)) {
+pub(super) fn badge(ui: &mut Ui, counts: (usize, usize)) {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(badge_text(counts)));
+}
+
+pub(super) fn badge_text((approvals, missed): (usize, usize)) -> RichText {
     let (text, color) = match (approvals, missed) {
-        (0, 0) => return,
+        (0, 0) => return RichText::default(),
         (0, _) => (missed.to_string(), p().warn),
         _ => (format!("{approvals}!"), p().agent),
     };
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(text).font(medium(11.5)).color(color)));
+    RichText::new(text).font(medium(11.5)).color(color)
 }
 
 fn card(st: &State, s: &Schedule) -> Card {
@@ -262,7 +266,7 @@ fn action(ui: &mut Ui, glyph: &str, label: &str) -> egui::Response {
 }
 
 fn option(ui: &mut Ui, on: bool, label: &str) -> bool {
-    ui.add(Button::selectable(on, label).truncate()).clicked()
+    menu_check(ui, label, on).clicked()
 }
 
 fn section(ui: &mut Ui, label: &str) -> egui::Response {
@@ -293,8 +297,7 @@ fn dropdown(ui: &mut Ui, name: &str, chosen: &str, rows: impl FnOnce(&mut Ui)) {
     let response = ui.add(button);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, format!("{name}: {chosen}")));
     egui::Popup::menu(&response).show(|ui| {
-        ui.set_max_width(320.0);
-        menu_rows(ui);
+        menu_list(ui);
         egui::ScrollArea::vertical().max_height(240.0).show(ui, rows);
     });
 }
@@ -683,19 +686,19 @@ impl App {
         let more = tip_icon_button(ui, icon::DOTS_THREE, &format!("More for {}", s.name), true);
         self.hot.entry("schedule-more").or_insert(more.rect);
         egui::Popup::menu(&more).show(|ui| {
-            menu_rows(ui);
-            ui.set_min_width(140.0);
-            if ui.button("Duplicate").clicked() {
+            menu_list(ui);
+            if menu_item(ui, icon::COPY, "Duplicate", "", p().text).clicked() {
                 let copy = Schedule { id: uuid::Uuid::new_v4().to_string(), name: format!("{} copy", s.name), enabled: false, last_run_at: None, last_thread_id: None, missed_at: None, last_slot: None, ..s.clone() };
                 self.schedules_page_state.fresh = Some((copy.id.clone(), Instant::now()));
                 self.core.save_schedule(copy);
                 ui.close();
             }
-            if !s.spent() && ui.button(if s.enabled { "Pause" } else { "Resume" }).clicked() {
+            let (glyph, label) = if s.enabled { (icon::PAUSE, "Pause") } else { (icon::PLAY, "Resume") };
+            if !s.spent() && menu_item(ui, glyph, label, "", p().text).clicked() {
                 self.core.set_schedule_enabled(&s.id, !s.enabled);
                 ui.close();
             }
-            let delete = ui.button(RichText::new("Delete").color(p().danger));
+            let delete = menu_item(ui, icon::TRASH, "Delete", "", p().bad);
             self.hot.insert("schedule-delete", delete.rect);
             if delete.clicked() {
                 self.schedules_page_state.delete = Some(s.id.clone());
@@ -781,7 +784,7 @@ impl App {
             let mut threads: Vec<&Thread> = eligible(&st, &form.project).collect();
             threads.sort_by_key(|t| std::cmp::Reverse(t.last_active));
             let threads = threads.iter().map(|t| (t.id.clone(), t.title.clone(), shown_choice(&st, t))).collect();
-            let autonomous = st.project(&form.project).and_then(|p| p.overrides.autonomous).unwrap_or(st.settings.autonomous);
+            let autonomous = st.over(&form.project, |o| o.autonomous).unwrap_or(st.settings.autonomous);
             (Lists { projects, threads, branches }, autonomous)
         };
         if form.target.as_ref().is_some_and(|id| lists.threads.iter().all(|(t, ..)| t != id)) {
@@ -986,11 +989,11 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 match form.when {
                     When::Time => {
-                        line(ui, &mut form.time, "9:00", 56.0);
+                        line(ui, &mut form.time, "9:00", 72.0);
                     }
                     When::Once => {
-                        line(ui, &mut form.time, "9:00", 56.0);
-                        line(ui, &mut form.date, "2027-01-31", 92.0);
+                        line(ui, &mut form.time, "9:00", 72.0);
+                        line(ui, &mut form.date, "2027-01-31", 112.0);
                     }
                     When::Interval => {
                         ui.label(RichText::new("hours").color(p().muted));

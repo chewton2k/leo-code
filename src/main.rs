@@ -108,7 +108,10 @@ fn main() -> eframe::Result {
             let started = std::time::SystemTime::now();
             let core = core::Core::new(store, move || ctx.request_repaint_after(std::time::Duration::from_millis(33)));
             let cleanup = core.clone();
-            std::thread::spawn(move || cleanup.reconcile_storage(started));
+            std::thread::spawn(move || {
+                cleanup.reconcile_storage(started);
+                cleanup.refresh_repos();
+            });
             if let Err(e) = mcp::start(&core, dir.join("mcp")) {
                 eprintln!("leo: {e}");
             }

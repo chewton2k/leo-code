@@ -72,9 +72,11 @@ pub fn can_auto_stage_or_commit(cwd: &str) -> bool {
     }) {
         return false;
     }
-    const LOCAL_EXEC_KEYS: &str = r"^(core\.(sshCommand|pager|editor)|credential\.helper|diff\.external|diff\..+\.(textconv|command)|filter\..+\.(clean|smudge|process)|sequence\.editor|merge\..+\.driver|gpg\.program)$";
-    if !matches!(git_timed(cwd, &["config", "--local", "--get-regexp", LOCAL_EXEC_KEYS], limit), Err(e) if e.is_empty()) {
-        return false;
+    const EXEC_KEYS: &str = r"^(core\.(sshcommand|pager|editor|gitproxy|askpass)|credential\.(.+\.)?helper|diff\.external|diff\..+\.(textconv|command)|filter\..+\.(clean|smudge|process)|sequence\.editor|merge\..+\.driver|gpg\.(.+\.)?program|gpg\.ssh\.defaultkeycommand|hook\..+\.command|gc\.recentobjectshook|core\.alternaterefscommand|interactive\.difffilter|pager\..+|submodule\..+\.update|remote\..+\.(uploadpack|receivepack|vcs)|trailer\..+\.(command|cmd)|protocol\.(.+\.)?allow)$";
+    match git_timed(cwd, &["config", "--show-scope", "-z", "--get-regexp", EXEC_KEYS], limit) {
+        Err(e) if e.is_empty() => {}
+        Ok(found) if !found.split('\0').step_by(2).any(|scope| matches!(scope, "local" | "worktree")) => {}
+        _ => return false,
     }
     let Ok(hooks) = git_timed(cwd, &["rev-parse", "--path-format=absolute", "--git-path", "hooks"], limit) else { return false };
     let hooks = Path::new(hooks.trim_end_matches('\n'));
@@ -1086,6 +1088,45 @@ pub fn repo_url(cwd: &str) -> Option<String> {
     })
 }
 
+pub fn repos_in(folder: &str) -> Vec<String> {
+    const MOST: usize = 64;
+    fn folders(dir: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && e.file_name() != "node_modules")
+            .map(|e| e.path()).collect();
+        found.sort();
+        found
+    }
+    let is_repo = |dir: &PathBuf| dir.join(".git").is_dir();
+    if Path::new(folder).join(".git").exists() {
+        return vec![];
+    }
+    folders(Path::new(folder)).into_iter()
+        .flat_map(|dir| if is_repo(&dir) { vec![dir] } else { folders(&dir).into_iter().filter(is_repo).collect() })
+        .take(MOST)
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .collect()
+}
+
+pub fn gh_repo_url(cwd: &str) -> Option<String> {
+    let remotes = git_timed(cwd, &["remote", "-v"], READ_TIMEOUT).ok()?;
+    let chosen = git_timed(cwd, &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"], READ_TIMEOUT).unwrap_or_default();
+    base_repo(&remotes, &chosen)
+}
+
+fn base_repo(remotes: &str, chosen: &str) -> Option<String> {
+    let chosen = chosen.lines().find_map(|l| l.strip_prefix("remote.")?.strip_suffix(".gh-resolved base"));
+    let mut named: Vec<_> = remotes.lines().filter_map(|l| {
+        let (name, rest) = l.split_once('\t')?;
+        Some((name, canonical_repo_url(rest.split(' ').next()?)?))
+    }).collect();
+    named.sort_by_key(|(name, _)| if chosen == Some(*name) { 0 } else { ["upstream", "github", "origin"].iter().position(|n| n == name).map_or(4, |at| at + 1) });
+    let (_, url) = named.into_iter().next()?;
+    let (host, ..) = crate::github::repo_of(&url)?;
+    (host.contains("github") || host.ends_with(".ghe.com")).then_some(url)
+}
+
 /// Submodule paths in `git ls-files -s -z` output.
 fn submodules(staged: &str) -> impl Iterator<Item = &str> {
     staged.split_terminator('\0').filter(|e| e.starts_with("160000 ")).filter_map(|e| Some(e.split_once('\t')?.1))
@@ -1882,20 +1923,48 @@ pub fn merge_pr(cwd: &str, url: &str, head: &str) -> Result<(), String> {
 }
 
 pub fn branch_totals(cwd: &str) -> Result<(usize, usize), String> {
-    let base = merge_base(cwd)?;
-    let numstat = git_timed(cwd, &["diff", "--numstat", &base], READ_TIMEOUT)?;
-    let (mut added, mut removed) = (0, 0);
-    for line in numstat.lines() {
-        let mut fields = line.split('\t').map(|n| n.parse::<usize>().unwrap_or(0));
-        added += fields.next().unwrap_or(0);
-        removed += fields.next().unwrap_or(0);
+    let state = lines_since(cwd, &merge_base(cwd)?)?;
+    Ok((state.added, state.removed))
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RepoState {
+    pub branch: Option<String>,
+    pub url: Option<String>,
+    pub files: Vec<(String, char)>,
+    pub added: usize,
+    pub removed: usize,
+    pub changed_at: Option<std::time::SystemTime>,
+}
+
+pub fn repo_state(cwd: &str) -> RepoState {
+    RepoState { branch: current_branch(cwd), url: gh_repo_url(cwd).or_else(|| repo_url(cwd)), ..lines_since(cwd, "HEAD").unwrap_or_default() }
+}
+
+fn lines_since(cwd: &str, base: &str) -> Result<RepoState, String> {
+    let mut state = RepoState::default();
+    let tracked = git_timed(cwd, &["diff", "--raw", "--numstat", "--no-renames", "-z", base], READ_TIMEOUT)?;
+    let changed_at = |path: &str| std::fs::metadata(Path::new(cwd).join(path)).and_then(|m| m.modified()).ok();
+    let mut entries = tracked.split_terminator('\0');
+    while let Some(entry) = entries.next() {
+        if entry.starts_with(':') {
+            let Some(path) = entries.next() else { break };
+            state.changed_at = state.changed_at.max(changed_at(path));
+            state.files.push((path.into(), entry.chars().last().unwrap_or('M')));
+            continue;
+        }
+        let mut counts = entry.split('\t').map(|n| n.parse::<usize>().unwrap_or(0));
+        state.added += counts.next().unwrap_or(0);
+        state.removed += counts.next().unwrap_or(0);
     }
     let new = git_timed(cwd, &["ls-files", "--others", "--exclude-standard", "-z"], READ_TIMEOUT)?;
     for path in new.split('\0').filter(|p| !p.is_empty()) {
         let bytes = preview_prefix(&Path::new(cwd).join(path)).unwrap_or_default();
-        added += String::from_utf8_lossy(&bytes).lines().count();
+        state.added += String::from_utf8_lossy(&bytes).lines().count();
+        state.changed_at = state.changed_at.max(changed_at(path));
+        state.files.push((path.into(), 'A'));
     }
-    Ok((added, removed))
+    Ok(state)
 }
 
 /// The merge base of HEAD with the default branch: origin/HEAD, else main, else master.
@@ -2475,6 +2544,14 @@ mod pr_tests {
     }
 
     #[test]
+    fn a_fork_lists_the_repository_gh_would_use() {
+        let remotes = "origin\tgit@github.com:octocat/web.git (fetch)\norigin\tgit@github.com:octocat/web.git (push)\nupstream\thttps://github.com/acme/web (fetch)\n";
+        assert_eq!(base_repo(remotes, "").as_deref(), Some("https://github.com/acme/web"));
+        assert_eq!(base_repo(remotes, "remote.origin.gh-resolved base\n").as_deref(), Some("https://github.com/octocat/web"));
+        assert_eq!(base_repo("origin\thttps://gitlab.com/acme/web (fetch)\n", ""), None);
+    }
+
+    #[test]
     fn repo_url_parses_https_and_ssh_remotes() {
         assert_eq!(canonical_repo_url("https://github.com/orbit/web.git").as_deref(), Some("https://github.com/orbit/web"));
         assert_eq!(canonical_repo_url("git@github.com:orbit/web.git").as_deref(), Some("https://github.com/orbit/web"));
@@ -2921,6 +2998,24 @@ mod tests {
         assert_eq!(crate::git_log::uncommitted(cwd), Some(2));
         diff_bytes(cwd, &["HEAD"], &[], READ_TIMEOUT).unwrap();
         assert!(!ran("theirs") && !ran("swapped"), "the repository's filter ran");
+    }
+
+    #[test]
+    fn a_repos_state_lists_what_changed_since_its_last_commit() {
+        let dir = TestDir::new();
+        let path = repo(&dir);
+        let cwd = committed(&path, &[("a.txt", b"one\ntwo\n"), ("gone.txt", b"x\n")]);
+        assert!(repo_state(&cwd).files.is_empty());
+        std::fs::write(path.join("a.txt"), "one\n2\n3\n").unwrap();
+        std::fs::remove_file(path.join("gone.txt")).unwrap();
+        std::fs::write(path.join("b c.txt"), "new\n").unwrap();
+        git(&cwd, &["add", "b c.txt"]).unwrap();
+        std::fs::write(path.join("d.txt"), "new\nnew\n").unwrap();
+        let state = repo_state(&cwd);
+        let files: Vec<_> = state.files.iter().map(|(path, status)| (path.as_str(), *status)).collect();
+        assert_eq!(files, [("a.txt", 'M'), ("b c.txt", 'A'), ("gone.txt", 'D'), ("d.txt", 'A')]);
+        assert_eq!((state.added, state.removed), (5, 2));
+        assert!(state.changed_at.is_some());
     }
 
     fn initial_commit(cwd: &str) {

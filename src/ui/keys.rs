@@ -15,6 +15,8 @@ pub enum Action {
     Files,
     Symbols,
     Agents,
+    Pulls,
+    Issues,
     Sidebar,
     Filter,
     Find,
@@ -76,6 +78,8 @@ pub fn overlay_groups() -> [(&'static str, Vec<&'static (Bound, &'static str)>);
             "Window",
             vec![
                 find_action(Action::OpenProject),
+                find_action(Action::Pulls),
+                find_action(Action::Issues),
                 find_action(Action::Palette),
                 find_action(Action::Changes),
                 find_action(Action::Terminal),
@@ -121,6 +125,8 @@ pub const SHORTCUTS: &[(Bound, &str)] = &[
     (Bound::Set(Action::Files, M::COMMAND, Key::P), "Add a file to the draft"),
     (Bound::Set(Action::Symbols, SHIFT_CMD, Key::O), "Add a symbol to the draft"),
     (Bound::Set(Action::Agents, SHIFT_CMD, Key::A), "Agents overview"),
+    (Bound::Set(Action::Pulls, SHIFT_CMD, Key::P), "Pull requests"),
+    (Bound::Set(Action::Issues, SHIFT_CMD, Key::I), "Issues"),
     (Bound::Fixed("⌘Q"), "Hold or press twice to quit"),
     (Bound::Set(Action::Sidebar, M::COMMAND, Key::B), "Toggle sidebar"),
     (Bound::Set(Action::Filter, M::COMMAND, Key::F), "Filter threads and projects"),
@@ -232,7 +238,11 @@ impl Keys {
         Keys(actions()
             .map(|(action, _)| {
                 let chosen = saved.get(&format!("{action:?}")).and_then(|text| read(text));
-                (action, chosen.unwrap_or_else(|| default_of(action)))
+                (action, chosen.unwrap_or_else(|| {
+                    let usual = default_of(action);
+                    let taken = actions().any(|(other, _)| other != action && saved.get(&format!("{other:?}")).and_then(|text| read(text)) == Some(usual));
+                    if taken { KeyboardShortcut::new(usual.modifiers.plus(if usual.modifiers.alt { M::CTRL } else { M::ALT }), usual.logical_key) } else { usual }
+                }))
             })
             .collect())
     }
@@ -307,6 +317,14 @@ mod tests {
         assert!(keys.refusal(Action::Changes, chord(M::CTRL, Key::R)).is_some());
         assert_eq!(keys.refusal(Action::Changes, chord(M::NONE, Key::F5)), None);
         assert_eq!(keys.refusal(Action::Changes, chord(SHIFT_CMD, Key::D)), None);
+    }
+
+    #[test]
+    fn a_saved_shortcut_keeps_its_keys_when_another_action_defaults_to_them() {
+        let saved = BTreeMap::from([("Palette".to_owned(), "cmd+shift+P".to_owned())]);
+        let keys = Keys::new(&saved);
+        assert_eq!((keys.label(Action::Palette), keys.label(Action::Pulls)), ("⇧⌘P".to_owned(), "⌥⇧⌘P".to_owned()));
+        assert_eq!(keys.label(Action::Issues), "⇧⌘I");
     }
 
     #[test]

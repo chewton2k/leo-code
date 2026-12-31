@@ -111,15 +111,12 @@ pub(super) fn show(ui: &mut Ui, id: egui::Id, check: PlanCheck) -> Option<Choice
                     let caret = caret.on_hover_text("Choose who reviews");
                     caret.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Choose who reviews"));
                     egui::Popup::menu(&caret).show(|ui| {
-                        ui.set_min_width(180.0);
+                        menu_list(ui);
                         for provider in Provider::ALL {
                             let usable = reviewers.contains(&provider);
-                            let why = "unavailable";
-                            let name = RichText::new(provider.short_label());
-                            let button = egui::Button::new((provider_logo(provider, 14.0), name))
-                                .right_text(RichText::new(if usable { "" } else { why }).size(11.5).color(p().faint))
-                                .selected(provider == picked);
-                            if ui.add_enabled(usable, button).clicked() {
+                            let note = if usable { "" } else { "unavailable" };
+                            let row = |ui: &mut Ui| menu_choice(ui, Some(provider_logo(provider, 14.0).into()), super::limits::plan_name(provider), note, provider == picked);
+                            if ui.add_enabled_ui(usable, row).inner.clicked() {
                                 ui.data_mut(|d| d.insert_temp(id, provider));
                                 ui.close();
                             }

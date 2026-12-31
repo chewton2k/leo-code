@@ -9,6 +9,14 @@ impl Core {
             return;
         }
         if let TurnEnd::Failed(why) | TurnEnd::SendFailed(why) = &end
+            && why.contains(LOST_SESSION)
+            && let Some(start) = self.start_over(thread, turn)
+        {
+            self.kill_agent(thread);
+            self.launch_turn(thread, start);
+            return;
+        }
+        if let TurnEnd::Failed(why) | TurnEnd::SendFailed(why) = &end
             && let Some((text, images, delay)) = self.schedule_retry(thread, turn, why)
         {
             let (core, id) = (self.clone(), thread.to_string());
@@ -46,7 +54,19 @@ impl Core {
         }
     }
 
+    fn find_new_repos(self: &Arc<Self>, thread: &str) {
+        let main = {
+            let st = self.lock();
+            st.thread(thread).map(|t| st.main_project(&t.project).to_string()).filter(|main| st.holds_repos(main))
+        };
+        if let Some(main) = main {
+            let core = self.clone();
+            std::thread::spawn(move || core.find_repos(&main, false));
+        }
+    }
+
     fn settle_turn(self: &Arc<Self>, thread: &str, turn: u64, end: TurnEnd) {
+        self.find_new_repos(thread);
         // The turn's retries are over: its one notice says how they ended instead of a countdown.
         let retried = {
             let mut retries = self.retried.lock().unwrap();
@@ -118,7 +138,7 @@ impl Core {
         self.ensure_loaded(caller);
         self.update(|st| {
             let t = st.thread(caller)?;
-            if !t.loaded || !st.settings.auto_continue || t.busy() || !t.queue.is_empty() || t.archived || t.harness.pokes >= MAX_POKES || asks(&t.items) {
+            if !t.loaded || !st.settings.auto_continue || t.busy() || !t.queue.is_empty() || t.archived || asks(&t.items) {
                 return None;
             }
             if t.harness.jobs.iter().any(|job| st.working(job)) {
@@ -126,6 +146,12 @@ impl Core {
             }
             let report: String = t.harness.jobs.iter().filter_map(|job| st.thread(job)).map(|c| worker_report(st, c)).collect();
             let t = st.thread_mut(caller)?;
+            if t.harness.pokes >= MAX_POKES && !report.is_empty() {
+                say_poked_out(t);
+                self.save_thread(t);
+                self.store.save_meta(st);
+                return None;
+            }
             t.harness.jobs.clear();
             if report.is_empty() {
                 self.store.save_meta(st);
@@ -143,19 +169,68 @@ impl Core {
         self.ensure_loaded(&lead);
         self.update(|st| {
             let t = st.thread(&lead)?;
-            if !t.loaded || !st.settings.auto_continue || t.busy() || !t.queue.is_empty() || t.archived || t.harness.pokes >= MAX_POKES {
+            if !t.loaded || !st.settings.auto_continue || t.busy() || !t.queue.is_empty() || t.archived {
                 return None;
             }
             if t.harness.awaiting.is_empty() || st.children(&lead).any(Thread::busy) {
                 return None;
             }
-            let report: String = st.children(&lead).filter(|c| t.harness.awaiting.contains(&c.id)).map(|c| worker_report(st, c)).collect();
+            let report: String = st.children(&lead).filter(|c| c.harness.unheard || t.harness.awaiting.contains(&c.id)).map(|c| worker_report(st, c)).collect();
             let t = st.thread_mut(&lead)?;
+            if t.harness.pokes >= MAX_POKES {
+                say_poked_out(t);
+                self.save_thread(t);
+                self.store.save_meta(st);
+                return None;
+            }
             let start = self.auto_turn(t, format!("{WORKERS_DONE}{report}"));
             self.save_thread(t);
+            hear_workers(st, &lead);
             self.store.save_meta(st);
             Some((lead, start))
         })
+    }
+
+    pub(crate) fn start_over(&self, thread: &str, turn: u64) -> Option<TurnStart> {
+        self.update(|st| {
+            let t = st.thread_mut_if(thread, |t| t.active_turn(turn) && t.session.is_some())?;
+            let notice = format!("{} could not reopen the earlier conversation, so this turn starts fresh", t.provider.short_label());
+            let asked = turn_opening(&t.items).filter(|_| !t.harness.self_started);
+            let request = asked
+                .filter(|&at| t.status == Status::Running && !t.items[at + 1..].iter().any(|i| matches!(i.kind, Kind::Assistant | Kind::Tool | Kind::Thinking) || i.text == notice))
+                .map(|at| (at, t.items[at].text.clone(), t.items[at].attachments.clone()))
+                .filter(|(_, text, _)| text != "/compact" && (!t.fixing() || t.is_worker() || crate::github::has_data(text)));
+            t.handoff = Some(handoff(t, request.as_ref().map(|(_, text, _)| text.as_str())));
+            t.reset_context();
+            t.session = None;
+            let start = request.map(|(at, text, images)| {
+                t.context.start = at;
+                t.items.push(Item::new(Kind::Notice, notice));
+                (t.provider, turn, turn_prompt(t, &text), images)
+            });
+            self.save_thread(t);
+            self.store.save_meta(st);
+            start
+        })
+    }
+
+    pub(crate) fn heard(&self, lead: &str, worker: &str, turn: u64) {
+        let finished = |t: &Thread| t.parent.as_deref() == Some(lead) && t.turn == turn && !t.busy();
+        let owed = |st: &State| {
+            st.thread(worker).is_some_and(|t| finished(t) && t.harness.unheard)
+                || st.thread(worker).is_some_and(finished) && st.thread(lead).is_some_and(|t| t.harness.awaiting.iter().any(|id| id == worker))
+        };
+        if !owed(&self.lock()) {
+            return;
+        }
+        self.update(|st| {
+            let Some(t) = st.thread_mut_if(worker, finished) else { return };
+            t.harness.unheard = false;
+            if let Some(t) = st.thread_mut(lead) {
+                t.harness.awaiting.retain(|id| id != worker);
+            }
+            self.store.save_meta(st);
+        });
     }
 
     /// A transiently failed turn stays Running and is sent again after 5, 20, then 60 s, resuming its
@@ -167,6 +242,7 @@ impl Core {
         let live = crate::mcp::CODEX_TIERS.map(|(_, class, _)| crate::codex::codex_model(self, class));
         self.update(|st| {
             let codex_reset = st.codex_limits.as_ref().filter(|l| l.used_percent >= 100.0).and_then(|l| l.resets_at);
+            let copilot_reset = st.copilot.as_ref().map(|q| q.reset);
             let t = st.thread(thread).filter(|t| t.active_turn(turn) && t.status != Status::Stopping && t.context.rebuilding == 0)?;
             if self.compacting.lock().unwrap().get(thread) == Some(&turn) {
                 return None;
@@ -189,7 +265,7 @@ impl Core {
             } else if busy {
                 (waits < OVERLOAD_WAITS).then_some(OVERLOAD_WAIT)?
             } else {
-                let reset = provider::reset_at(t.provider, why, now, codex_reset);
+                let reset = provider::reset_at(t.provider, why, now, codex_reset, copilot_reset);
                 *transient(why, reset.map(|at| at - now)).then(|| RETRY_DELAYS.get(soft)).flatten()?
             };
             let asked = t.items.iter().rposition(|i| i.kind == Kind::User && i.detail != STEER_DETAIL)?;
@@ -305,6 +381,7 @@ impl Core {
             let copilot_ready = crate::copilot::available(st);
             let codex_on = settings.codex.enabled;
             let codex_reset = st.codex_limits.as_ref().and_then(|l| l.resets_at);
+            let copilot_reset = st.copilot.as_ref().map(|q| q.reset);
             let listed = if codex_on { st.codex_models.clone() } else { vec![] };
             let agy_listed = if settings.agy.enabled { st.agy_models.clone() } else { vec![] };
             let task_routing = settings.task_routing || st.thread(thread).is_some_and(|t| t.auto);
@@ -318,7 +395,13 @@ impl Core {
             });
             // Workers a self-started turn's lead was still waiting on that have finished since.
             let waited = st.thread(thread).map(|t| t.harness.awaiting.clone()).unwrap_or_default();
-            let unheard: String = st.children(thread).filter(|c| !c.busy() && waited.contains(&c.id)).map(|c| worker_report(st, c)).collect();
+            let (main, note) = super::project_place(st, thread);
+            let unheard: String =
+                st.children(thread).filter(|c| !c.busy() && (c.harness.unheard || waited.contains(&c.id))).map(|c| worker_report(st, c)).collect();
+            let owed = st.thread(thread).filter(|t| !t.harness.task.is_empty()).and_then(|t| st.thread(t.parent.as_deref()?)).is_some_and(|lead| {
+                lead.busy() && lead.status != Status::Stopping || lead.harness.awaiting.iter().any(|id| id == thread)
+            });
+            let mut reported = false;
             let t = st.thread_mut(thread).unwrap();
             // A provider may report completion while the MCP response is still being written.
             // Its stop acknowledgement or the existing stop timeout finishes the rebuild after the reply.
@@ -394,7 +477,7 @@ impl Core {
                     _ => return None,
                 };
                 Some((
-                    t.project.clone(),
+                    main.clone(),
                     crate::memory::Trajectory {
                         task: t.harness.task.clone(),
                         tier,
@@ -444,7 +527,9 @@ impl Core {
                     Some(start)
                 }
                 TurnEnd::Completed(text) => {
-                    t.handoff = None;
+                    if !compacted {
+                        t.handoff = None;
+                    }
                     t.status = Status::Idle;
                     t.last_turn_stopped = false;
                     // A worker's answer outlives the compaction turn that follows it.
@@ -466,10 +551,16 @@ impl Core {
                         } else {
                             next
                         };
-                        let start = if !unheard.is_empty() && !children_busy && !asking && !asks(&t.items) && auto_continue && t.harness.pokes < MAX_POKES {
+                        let report = !unheard.is_empty() && !children_busy && !asking && !asks(&t.items) && auto_continue;
+                        reported = report && t.harness.pokes < MAX_POKES;
+                        let start = if reported {
                             Some(self.auto_turn(t, format!("{WORKERS_DONE}{unheard}")))
                         } else {
-                            self.follow(t, next)
+                            let start = self.follow(t, next);
+                            if report && start.is_none() && !t.harness.measuring {
+                                say_poked_out(t);
+                            }
+                            start
                         };
                         // A worker nobody is watching frees its process; the next send resumes it.
                         if start.is_none()
@@ -494,7 +585,7 @@ impl Core {
                         let (text, images) = t.queue_take(0);
                         let scheduled = t.harness.runs.iter().any(|r| r.phase == RunPhase::Waiting && r.prompt == text);
                         let why = self.auto_apply(t, auto_next);
-                        let start = self.start_request(t, text, images);
+                        let start = self.start_request(t, (&main, note), text, images);
                         t.interactive_turn = (!scheduled).then_some(t.turn);
                         super::set_why(t, why);
                         t.items.last_mut().unwrap().promoted_turn = Some(t.turn);
@@ -538,7 +629,7 @@ impl Core {
                     t.status = Status::Failed;
                     t.final_text = Some(truncate(&why, FINAL_CAP));
                     let now = unix_now();
-                    let reset = usage_spent(&why).then(|| provider::resume_at(t.provider, &why, now, codex_reset)).flatten();
+                    let reset = usage_spent(&why).then(|| provider::resume_at(t.provider, &why, now, codex_reset, copilot_reset)).flatten();
                     if let Some(at) = reset
                         && !t.is_worker()
                         && !t.archived
@@ -559,7 +650,11 @@ impl Core {
                     None
                 }
             };
+            t.harness.unheard |= owed && start.is_none();
             self.save_thread(t);
+            if reported {
+                hear_workers(st, thread);
+            }
             if codex_spent {
                 st.codex_limits = Some(Limits { used_percent: 100.0, ..st.codex_limits.clone().unwrap_or_default() });
             }

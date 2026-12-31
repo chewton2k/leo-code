@@ -2,7 +2,7 @@
 
 # Leo Code
 
-**A native Mac app for running Claude Code and Codex agents side by side.** Give one agent a task, let it hand parts to others, and see everything they do before it reaches your branch.
+**A native Mac app for running Claude Code, Codex, Antigravity and GitHub Copilot agents side by side.** Give one agent a task, let it hand parts to others, and see everything they do before it reaches your branch.
 
 ![Leo Code running a Claude Code task in a sample project: typing the request, watching the commands and edit, reading the answer, reviewing the diff and opening the CPU graph](assets/leo-demo.gif)
 
@@ -10,22 +10,32 @@
 
 - **Light and quick.** Leo is written in Rust, with no Electron and no background server. In a one-run test against T3 Code and Orca, it used the least memory and finished first.
 - **Spends fewer tokens.** A lead agent delegates through one tool, and only each worker's result comes back into its context, not the worker's whole session. Long command output is trimmed before the model reads it.
-- **Uses the accounts you already have.** Sign in to Claude Code, Codex or both. What is left of each plan stays in view. Turn on auto-switch and Leo moves to the other provider when one runs out.
-- **Keeps you in charge.** A safety gate blocks commands such as `sudo` and `rm -rf ~`, and **Ask first** mode makes agents wait for your yes on risky ones such as a force push. You review the diff, undo a turn, or bring a worker's changes into your folder when you are ready.
+- **Uses the accounts you already have.** Sign in to Claude Code, Codex, Antigravity or Copilot, in any mix. What is left of each plan stays in view. Turn on auto-switch and Leo moves to another provider when one runs out.
+- **Keeps you in charge.** A safety gate blocks commands such as `sudo` and `rm -rf ~`, and asks you before risky ones such as a force push, even when a thread runs freely. You review the diff, undo a turn, or bring a worker's changes into your folder when you are ready.
+
+## How a task goes
+
+1. Open a project and describe the task, or start from a GitHub issue. Pick a model or leave it on Auto.
+2. The agent works in your folder or in a separate copy. It can hand parts to other agents, and each one shows up with its own pixel animal.
+3. The Overview beside the thread follows the steps: build, check, review, fix, merge. Your check command runs after a turn, and a second model can review the changes.
+4. Read the diff, comment on lines, commit and open the pull request. Leo watches its checks and can fix a failed one for you to push.
 
 ## What you get
 
+- **Projects with several repos:** open the folder that holds them, and an agent can work across all of them in one thread
+- **Pull requests and Issues** from every open project in one list, with checks, reviews and comments
 - **Parallel agents** in their own Git worktrees, with their tool calls open to inspect
 - **Try two:** give one task to two models, compare the diffs, keep the better one
 - **Captains:** standing agents with a role, ready across your projects
 - **Project memory** that carries decisions and past failures into new work
-- **Changes, commit and pull request** without leaving the app, including checks and merge
+- **Changes, Git history, commit and pull request** without leaving the app, and one click to open the folder in your own editor
+- **Scheduled tasks** that start a thread at the time you set
 - **Preview** of a local server or HTML file beside the thread
 - **Your phone:** you can also use [Tailscale](docs/phone.md) to read, message and approve your agents, start threads and add projects from your phone, use your Mac's terminals once you turn that on, and get told when one needs you
 
 ## Install
 
-You need an Apple Silicon Mac running macOS 13 or later, with Claude Code, Codex or both installed and signed in.
+You need an Apple Silicon Mac running macOS 13 or later, with at least one of Claude Code, Codex, Antigravity or GitHub Copilot installed and signed in. Copilot support is new and has had the least testing.
 
 ```sh
 curl -fsSL https://github.com/chewton2k/leo-code/releases/latest/download/install.sh | sh

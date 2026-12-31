@@ -27,6 +27,10 @@ impl IssueView {
         Self { url, job: None, issue: None }
     }
 
+    pub(super) fn url(&self) -> &str {
+        &self.url
+    }
+
     /// Returns true to go back.
     pub(super) fn show(&mut self, ui: &mut Ui, app: &mut App, cwd: &str) -> bool {
         if sub_header(ui, "Issue", Some(&self.url)).clicked() {

@@ -43,7 +43,7 @@ fn shortcut_group(bound: &Bound) -> usize {
         | Bound::Fixed("Ctrl+Tab" | "Ctrl+Shift+Tab") => 0,
         Bound::Set(Action::SendQueued | Action::Files | Action::Symbols | Action::Find | Action::PrevPrompt | Action::NextPrompt | Action::Details, ..)
         | Bound::Fixed("⌘↵" | "esc") => 1,
-        Bound::Set(Action::OpenProject | Action::Changes | Action::Terminal | Action::Settings | Action::Palette | Action::Sidebar | Action::Shortcuts, ..)
+        Bound::Set(Action::OpenProject | Action::Pulls | Action::Issues | Action::Changes | Action::Terminal | Action::Settings | Action::Palette | Action::Sidebar | Action::Shortcuts, ..)
         | Bound::Fixed(_) => 2,
     }
 }
@@ -679,9 +679,10 @@ fn cli_path_field(ui: &mut Ui, provider: Provider, saved: &str, hint: &str) {
 
 fn provider_default(ui: &mut Ui, id: (&str, &str), value: &mut String, selected: String, options: impl IntoIterator<Item = (String, String)>) {
     egui::ComboBox::from_id_salt(id).width(ui.available_width().min(180.0)).truncate().selected_text(selected).show_ui(ui, |ui| {
-        ui.selectable_value(value, String::new(), "CLI default");
+        menu_list(ui);
+        menu_pick(ui, value, String::new(), "CLI default");
         for (id, label) in options {
-            ui.selectable_value(value, id, label);
+            menu_pick(ui, value, id, &label);
         }
     });
 }
@@ -1169,8 +1170,9 @@ impl App {
                                         let button = ui.button("Sign out");
                                         egui::Popup::menu(&button)
                                             .show(|ui| {
-                                                ui.label(format!("Sign out of {name}?"));
-                                                ui.button("Sign out").clicked()
+                                                menu_list(ui);
+                                                menu_heading(ui, &format!("Sign out of {name}?"));
+                                                menu_item(ui, icon::SIGN_OUT, "Sign out", "", p().bad).clicked()
                                             })
                                             .is_some_and(|response| response.inner)
                                             .then_some(logout)
@@ -2690,7 +2692,7 @@ impl App {
                     setting_choice(
                         ui,
                         true,
-                        |ui| label_with_note(ui, "Command approvals", "Risky commands stay blocked. Run freely skips approval prompts for other commands."),
+                        |ui| label_with_note(ui, "Command approvals", "Run freely still asks before a command that could lose work or reach your secrets."),
                         |ui| {
                             choice(ui, &mut next.autonomous, &[(false, "Ask first"), (true, "Run freely")]);
                         },

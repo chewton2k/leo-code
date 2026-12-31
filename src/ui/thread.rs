@@ -354,15 +354,14 @@ pub(super) fn under_toggles(ui: &Ui) -> f32 {
 }
 
 /// Takes back a click on an issue or pull request link, so it opens in Leo.
-fn take_repo_link(ctx: &egui::Context, start: usize, home: Option<&str>) -> Option<crate::github::Entry> {
-    let home = home?;
+fn take_repo_link(ctx: &egui::Context, start: usize, homes: &[String]) -> Option<crate::github::Entry> {
     ctx.output_mut(|out| {
         let idx = out.commands.iter().enumerate().skip(start).find_map(|(i, cmd)| {
             let egui::OutputCommand::OpenUrl(open) = cmd else { return None };
-            match crate::github::pasted(&open.url, home) {
+            homes.iter().find_map(|home| match crate::github::pasted(&open.url, home) {
                 Some(Ok(entry)) if crate::github::same_repo(&entry.url, home) => Some((i, entry)),
                 _ => None,
-            }
+            })
         })?;
         out.commands.remove(idx.0);
         Some(idx.1)
@@ -541,10 +540,10 @@ impl App {
         }
         let jump = ui.data(|d| d.get_temp::<bool>(jump_id)).unwrap_or(false);
         let mut start_action = None;
-        let home_repo = {
+        let homes: Vec<String> = {
             let ctx = ui.ctx().clone();
             self.poll_repo_url(&ctx);
-            self.home_repo()
+            self.home_repo().into_iter().chain(self.repo_urls()).collect()
         };
         let mut clicked_link = None;
         let (scroll, resized) = transcript_area(ui, ("transcript", thread_id), |ui| {
@@ -556,7 +555,7 @@ impl App {
                     Some(t) if !t.items.is_empty() || t.busy() => self.transcript(ui, t),
                     _ => start_action = self.empty_state(ui),
                 }
-                clicked_link = take_repo_link(ui.ctx(), cmd_start, home_repo.as_deref());
+                clicked_link = take_repo_link(ui.ctx(), cmd_start, &homes);
                 ui.add_space(16.0);
                 if jump {
                     // Scroll to the real end of this frame's layout; rows measured on the way grow it, so the
@@ -1229,17 +1228,18 @@ impl App {
                         if t.is_none() {
                             self.overview_button(ui);
                         }
-                        let counts = match &self.changes {
-                            Some(Ok(c)) if c.totals().0 > 0 && ui.available_width() > 400.0 => {
-                                let (_, added, removed) = c.totals();
-                                line_counts(added, removed).into()
-                            }
+                        let changed = self.repos_changed().filter(|_| self.picks_repo()).filter(|(added, removed)| added + removed > 0).or_else(|| match &self.changes {
+                            Some(Ok(c)) if c.totals().0 > 0 => Some((c.totals().1, c.totals().2)),
+                            _ => None,
+                        });
+                        let counts = match changed {
+                            Some((added, removed)) if ui.available_width() > 400.0 => line_counts(added, removed).into(),
                             _ => egui::WidgetText::default(),
                         };
                         if toggle_button(ui, icon::GIT_DIFF, "Changes", counts, self.show_changes && self.editor.tab == super::changes::RightTab::Changes).clicked() {
                             self.toggle_changes();
                         }
-                        if let Some(pr) = self.branch_pr().filter(|_| ui.available_width() > 300.0) {
+                        if let Some(pr) = self.branch_pr().filter(|_| ui.available_width() > 300.0 && !self.picks_repo()) {
                             let label = format!("#{}", pr.number);
                             let (glyph, color) = match pr.state.as_str() {
                                 "MERGED" => (icon::GIT_MERGE, p().merged),
@@ -1557,7 +1557,7 @@ impl App {
                     self.editor.tab = super::changes::RightTab::Overview;
                     ui.close();
                 }
-                if let Some(pr) = self.branch_pr() {
+                if let Some(pr) = self.branch_pr().filter(|_| !self.picks_repo()) {
                     let label = format!("#{} {}", pr.number, crate::github::one_line(&pr.title, 80));
                     if ui.add(egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(p().link), tag(&label))).truncate().frame(false)).on_hover_text("Open pull request").clicked() {
                         self.open_pull(pr.url);
@@ -2421,7 +2421,7 @@ impl App {
         } else {
             p().muted
         };
-        let root = item.text.split_once(' ').is_some_and(|(_, argument)| argument.starts_with('/')).then(|| self.git_dir()).flatten();
+        let root = item.text.split_once(' ').is_some_and(|(_, argument)| argument.starts_with('/')).then(|| self.work_dir()).flatten();
         let (verb, argument) = tool_label(&item.text, root.as_deref());
         let is_edit = matches!(item.text.split(' ').next().unwrap_or(""), "Write" | "Edit" | "MultiEdit" | "NotebookEdit");
         let verb_text = RichText::new(&verb).font(medium(if table_verb.is_some() { 13.0 } else { 14.0 })).color(ink);
@@ -2472,20 +2472,20 @@ impl App {
         let path = tool_path(&item.text);
         if let Some(path) = path {
             resp.context_menu(|ui| {
-                menu_rows(ui);
+                menu_list(ui);
                 let abs = if path.starts_with('/') {
                     path
-                } else if let Some(root) = self.git_dir() {
+                } else if let Some(root) = self.work_dir() {
                     format!("{root}/{path}")
                 } else {
-                    ui.label("Worktree unavailable");
+                    menu_heading(ui, "Worktree unavailable");
                     return;
                 };
-                if ui.button("Copy path").clicked() {
+                if menu_item(ui, icon::COPY, "Copy path", "", p().text).clicked() {
                     ui.ctx().copy_text(abs.clone());
                     ui.close();
                 }
-                if ui.button("Show in Finder").clicked() {
+                if menu_item(ui, icon::FOLDER_OPEN, "Show in Finder", "", p().text).clicked() {
                     // A thread reaps the child; the UI never waits on it.
                     std::thread::spawn(move || {
                         let _ = std::process::Command::new("open").arg("-R").arg(abs).status();
@@ -2703,10 +2703,11 @@ impl App {
         if !self.in_side_chat && composer::pending_approval(t).is_some() && composer::pending_question(t).is_none() {
             return;
         }
-        let shells = if t.provider == Provider::Claude {
-            self.core.claude.lock().unwrap().get(&t.id).map_or_else(Vec::new, |proc| proc.background_list())
-        } else {
-            crate::codex::shells(&self.core, &t.id)
+        let shells = match t.provider {
+            Provider::Claude => self.core.claude.lock().unwrap().get(&t.id).map_or_else(Vec::new, |proc| proc.background_list()),
+            Provider::Codex => crate::codex::shells(&self.core, &t.id),
+            Provider::Agy => crate::agy::background(&self.core, &t.id),
+            Provider::Copilot => vec![],
         };
         let tasks = shells.len();
         if !t.busy() && tasks == 0 {
@@ -2822,11 +2823,11 @@ impl App {
                     for task in shells {
                         ui.horizontal(|ui| {
                             if task.can_stop && icon_button(ui, icon::STOP, "Stop", false, true).on_hover_text("Stop this task").clicked() {
-                                let (core, thread, process) = (self.core.clone(), t.id.clone(), task.id.clone());
-                                std::thread::spawn(move || if codex {
-                                    crate::codex::stop_shell(&core, &thread, &process);
-                                } else {
-                                    crate::claude::stop_task(&core, &thread, &process);
+                                let (core, thread, process, provider) = (self.core.clone(), t.id.clone(), task.id.clone(), t.provider);
+                                std::thread::spawn(move || match provider {
+                                    Provider::Claude => crate::claude::stop_task(&core, &thread, &process),
+                                    Provider::Codex => crate::codex::stop_shell(&core, &thread, &process),
+                                    Provider::Agy | Provider::Copilot => {}
                                 });
                             }
                             ui.vertical(|ui| {
@@ -5774,19 +5775,19 @@ mod tests {
     #[test]
     fn transcript_intercepts_issue_links_and_this_repositorys_pull_requests() {
         let ctx = egui::Context::default();
-        let home = Some("https://github.com/orbit/web");
+        let homes = ["https://github.com/orbit/api".to_string(), "https://github.com/orbit/web".to_string()];
         ctx.output_mut(|out| {
             out.commands.push(egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab("https://github.com/other/repo/pull/9")));
             out.commands.push(egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab("https://github.com/other/repo/issues/3")));
             out.commands.push(egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab("https://github.com/orbit/web/issues/5")));
             out.commands.push(egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab("https://github.com/orbit/web/pull/128/files")));
         });
-        let taken = || take_repo_link(&ctx, 0, home).map(|e| (e.pull, e.url));
+        let taken = || take_repo_link(&ctx, 0, &homes).map(|e| (e.pull, e.url));
         assert_eq!(taken(), Some((false, "https://github.com/orbit/web/issues/5".into())));
         assert_eq!(taken(), Some((true, "https://github.com/orbit/web/pull/128".into())));
         assert_eq!(ctx.output(|out| out.commands.len()), 2);
         assert_eq!(taken(), None);
-        assert!(take_repo_link(&ctx, 0, None).is_none());
+        assert!(take_repo_link(&ctx, 0, &[]).is_none());
     }
 
     #[test]

@@ -250,14 +250,26 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
     sections
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum Overview {
+    #[default]
+    Agents,
+    History,
+    Pulls,
+    Issues,
+}
+
 impl App {
     pub(super) fn toggle_agents(&mut self) {
-        self.toggle_overview(false);
+        self.toggle_overview(Overview::Agents);
     }
 
-    pub(super) fn toggle_overview(&mut self, history: bool) {
-        self.show_agents = !self.show_agents || self.show_settings || self.history != history;
-        self.history = history;
+    pub(super) fn toggle_overview(&mut self, page: Overview) {
+        self.show_agents = !self.show_agents || self.show_settings || self.overview != page;
+        if self.overview != page {
+            self.lists.opened = None;
+        }
+        self.overview = page;
         self.show_settings = false;
         if self.show_agents {
             self.clear_remote();
@@ -267,9 +279,10 @@ impl App {
     }
 
     pub(super) fn agents_page(&mut self, ui: &mut Ui) {
-        if self.history {
-            self.history_page(ui);
-            return;
+        match self.overview {
+            Overview::Agents => {}
+            Overview::History => return self.history_page(ui),
+            Overview::Pulls | Overview::Issues => return self.list_page(ui, self.overview == Overview::Pulls),
         }
         let sections = agent_sections(&self.core.lock(), &self.seen_turn);
         let board = self.core.lock().settings.agents_board;
@@ -647,7 +660,7 @@ mod tests {
             })).unwrap()
         };
         let projects = [("one", false), ("two", false), ("archive", true)].into_iter().map(|(name, archived)| Project {
-            id: name.into(), name: name.into(), path: "/tmp".into(), archived, setup: String::new(), muted: false, overrides: Default::default(), scripts: vec![], checks: Default::default(),
+            id: name.into(), name: name.into(), path: "/tmp".into(), archived, setup: String::new(), muted: false, overrides: Default::default(), scripts: vec![], checks: Default::default(), parent: None, holds_repos: false, closed_with_main: false,
         }).collect();
         let mut st = State {
             projects,

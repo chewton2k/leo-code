@@ -82,7 +82,7 @@ fn facts(dir: &str) -> Facts {
     Facts { agents: agents.is_some(), claude_shares, origin, commands: commands.len(), missing }
 }
 
-fn lines(facts: &Facts, checks: &Checks, providers: usize) -> Vec<Line> {
+fn lines(facts: &Facts, checks: &Checks, providers: usize, holds_repos: bool) -> Vec<Line> {
     let line = |tone, name, why: &str, button| Line { tone, name, why: why.to_string(), button };
     let rules = "Instructions for agents";
     let mut out = vec![match (facts.agents, facts.claude_shares) {
@@ -111,6 +111,9 @@ fn lines(facts: &Facts, checks: &Checks, providers: usize) -> Vec<Line> {
         ReviewBy::Auto => line(Tone::Good, review, "One provider is enabled, so it reviews its own work.", None),
         by => line(Tone::Good, review, &format!("{} reviews the changes.", by.label()), None),
     });
+    if holds_repos && facts.origin.is_none() {
+        return out;
+    }
     let remote = "Git remote";
     out.push(match &facts.origin {
         Some(url) if url.contains("github.com") => line(Tone::Good, remote, "origin is on GitHub, so pull requests work.", None),
@@ -129,17 +132,17 @@ impl App {
             self.setup.read.insert(id, (Instant::now(), facts));
             self.setup.job = None;
         }
-        let (dir, checks, providers) = {
+        let (dir, checks, providers, holds_repos) = {
             let st = self.core.lock();
             let Some(p) = st.project(project) else { return vec![] };
             let providers = Provider::ALL.into_iter().filter(|p| st.settings.prefs(*p).enabled).count();
-            (p.path.clone(), p.checks.clone(), providers)
+            (p.path.clone(), p.checks.clone(), providers, p.holds_repos)
         };
         let read = self.setup.read.get(project);
         if self.setup.job.is_none() && read.is_none_or(|(at, _)| at.elapsed() >= EVERY) {
             self.setup.job = Some((project.to_string(), spawn_job(ctx, move || facts(&dir))));
         }
-        read.map_or_else(Vec::new, |(_, facts)| lines(facts, &checks, providers))
+        read.map_or_else(Vec::new, |(_, facts)| lines(facts, &checks, providers, holds_repos))
     }
 
     pub(super) fn prefetch_setup(&mut self, ctx: &egui::Context, projects: &[crate::state::Project]) {
@@ -257,7 +260,7 @@ mod tests {
         std::fs::create_dir_all(&dir.0).unwrap();
         let tones = |facts: &Facts, command: &str| {
             let checks = Checks { command: command.into(), review: ReviewBy::Off };
-            lines(facts, &checks, 2).iter().filter(|l| l.tone == Tone::Warn).map(|l| l.name).collect::<Vec<_>>()
+            lines(facts, &checks, 2, false).iter().filter(|l| l.tone == Tone::Warn).map(|l| l.name).collect::<Vec<_>>()
         };
         let none = facts(&root);
         assert!(!none.agents && none.claude_shares.is_none() && none.commands == 0);

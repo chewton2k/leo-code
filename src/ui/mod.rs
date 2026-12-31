@@ -32,6 +32,7 @@ mod keys;
 mod import;
 mod issues;
 mod limits;
+mod lists;
 mod spend;
 mod task;
 mod media;
@@ -42,6 +43,7 @@ mod picker;
 mod preview;
 mod pr_helper;
 mod remote_view;
+mod repos;
 mod review;
 mod shells;
 mod activity;
@@ -67,6 +69,7 @@ mod toast;
 mod usage;
 mod widgets;
 
+use agents::Overview;
 use keys::{Action, Bound, Keys, SHORTCUTS};
 use settings::*;
 use toast::{Toast, ToastAction, Tone};
@@ -167,7 +170,8 @@ pub struct App {
     model: String,
     effort: String,
     show_agents: bool,
-    history: bool,
+    overview: Overview,
+    lists: lists::Lists,
     schedules_page_state: schedules::Page,
     show_settings: bool,
     settings_tab: usize,
@@ -272,6 +276,7 @@ pub struct App {
     pulls: activity::Pulls,
     pull_browser: pr_helper::Browser,
     git_history: git_history::GitHistory,
+    repos: repos::Repos,
     quitting: bool,
     quit_shortcut: QuitShortcut,
     first_frame: bool,
@@ -440,7 +445,8 @@ impl App {
             effort: settings.effort.clone(),
             default_seen: (settings.model.clone(), settings.effort.clone()),
             show_agents: false,
-            history: false,
+            overview: Default::default(),
+            lists: Default::default(),
             schedules_page_state: Default::default(),
             show_settings: false,
             settings_tab: 0,
@@ -536,6 +542,7 @@ impl App {
             pulls: Default::default(),
             pull_browser: Default::default(),
             git_history: Default::default(),
+            repos: Default::default(),
             quitting: false,
             quit_shortcut: QuitShortcut::default(),
             first_frame: true,
@@ -768,7 +775,7 @@ impl App {
         let project = self.project.clone().unwrap_or_default();
         let (choice, worktree) = {
             let st = self.core.lock();
-            let worktree = st.project(&project).and_then(|p| p.overrides.worktree);
+            let worktree = st.over(&project, |o| o.worktree);
             ((project.clone(), st.model_override(&project).cloned()), (project.clone(), worktree))
         };
         if self.seeded_choice.as_ref() != Some(&choice) {
@@ -811,6 +818,11 @@ impl App {
         self.preview.stop_pointing();
         self.draft.clear();
         self.pastes.clear();
+    }
+
+    fn can_copy(&self) -> bool {
+        let st = self.core.lock();
+        self.project.as_ref().and_then(|id| st.project(id)).is_none_or(|p| !p.holds_repos)
     }
 
     fn page_open(&self) -> bool {
@@ -873,6 +885,10 @@ impl App {
         if !self.provider_enabled() {
             return;
         }
+        let copies = self.can_copy();
+        if !copies {
+            self.second = None;
+        }
         if self.second.is_some() && self.thread.is_none() && self.project_path().is_none_or(|path| self.uncommitted.blocked(&path)) {
             self.toast_as(Tone::Warn, "Try two isn't ready in this folder. See the note under the models, or turn it off.");
             return;
@@ -892,10 +908,10 @@ impl App {
                 let effort = self.effort.clone();
                 self.core.edit(&t, |x| {
                     x.effort = Some(effort).filter(|e| !e.is_empty());
-                    x.worktree_pending = self.worktree;
+                    x.worktree_pending = self.worktree && copies;
                     if let Some(picked) = picked {
                         x.title = picked.title;
-                        x.harness.from = self.worktree.then_some(picked.from);
+                        x.harness.from = x.worktree_pending.then_some(picked.from);
                     }
                 });
                 self.thread = Some(t.clone());
@@ -995,11 +1011,13 @@ impl App {
             self.show_shortcuts = !self.show_shortcuts;
             return false;
         }
-        if self.keys.consume(ctx, Action::Agents) {
-            self.show_shortcuts = false;
-            self.close_palette();
-            self.toggle_agents();
-            return false;
+        for (action, page) in [(Action::Agents, Overview::Agents), (Action::Pulls, Overview::Pulls), (Action::Issues, Overview::Issues)] {
+            if self.keys.consume(ctx, action) {
+                self.show_shortcuts = false;
+                self.close_palette();
+                self.toggle_overview(page);
+                return false;
+            }
         }
         for (action, mode) in [
             (Action::Palette, palette::Mode::Commands),
@@ -1151,6 +1169,9 @@ impl App {
         }
         if esc && self.show_settings {
             self.show_settings = false;
+            return false;
+        }
+        if esc && self.listing() && self.lists.opened.take().is_some() {
             return false;
         }
         if esc && self.page_open() {
@@ -1655,7 +1676,7 @@ impl eframe::App for App {
         self.sidebar(ui);
         self.hold_view(&ctx);
         self.sync_draft();
-        let bare = (self.show_agents && self.history) || self.compare.is_some() || self.captain_form.is_some() || self.review_page.is_some();
+        let bare = self.on_page(Overview::History) || self.compare.is_some() || self.captain_form.is_some() || self.review_page.is_some();
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let sidebar_shown = ctx.animate_bool_responsive(egui::Id::new("sidebar").with("animation"), !self.sidebar_hidden);
         if bare && sidebar_shown < 1.0 && !full && cfg!(target_os = "macos") {

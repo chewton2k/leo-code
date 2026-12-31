@@ -8,6 +8,7 @@ pub(super) const CARD_WIDTH: f32 = 280.0;
 pub(super) const CARD_NEEDS: f32 = 760.0;
 const GIT_EVERY: Duration = Duration::from_secs(30);
 const CHECKS_EVERY: Duration = Duration::from_secs(10);
+const AWAY_EVERY: Duration = Duration::from_secs(60);
 const LOAD_EVERY: Duration = crate::machine::EVERY;
 const TEXT: f32 = 13.0;
 const SMALL: f32 = 12.0;
@@ -31,6 +32,7 @@ pub(super) struct Side {
     repo_loaded: bool,
     git: GitInfo,
     git_at: Option<Instant>,
+    away: bool,
     load: Option<Load>,
     chart: super::usage::Chart,
     pub(super) order: Option<Vec<super::sections::Section>>,
@@ -158,7 +160,7 @@ pub(super) fn name(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).color(p().text)).truncate());
 }
 
-fn counts(ui: &mut Ui, added: usize, removed: usize) {
+pub(super) fn counts(ui: &mut Ui, added: usize, removed: usize) {
     ui.label(RichText::new(format!("−{removed}")).font(mono(SMALL)).color(p().bad));
     ui.label(RichText::new(format!("+{added}")).font(mono(SMALL)).color(p().good));
 }
@@ -186,6 +188,7 @@ impl App {
 
     pub(super) fn refresh_side(&mut self) {
         self.side.git_at = None;
+        self.refresh_repos();
     }
 
     pub(super) fn pull_thread(&self) -> Option<Thread> {
@@ -206,6 +209,8 @@ impl App {
                 chart: self.side.chart,
                 load: self.side.load.take(),
                 fits: self.side.fits,
+                merge_job: self.side.merge_job.take(),
+                branches: self.side.branches.moved_on(),
                 ..Side::default()
             };
         }
@@ -249,7 +254,11 @@ impl App {
             self.side.git_at = None;
         }
         let running = self.side.git.pr.as_ref().is_some_and(|pr| pr.state == "OPEN" && pr.count(CheckState::Pending) > 0);
-        let every = if running { CHECKS_EVERY } else { GIT_EVERY };
+        let away = ctx.input(|i| i.viewport().focused == Some(false));
+        if std::mem::replace(&mut self.side.away, away) && !away {
+            self.side.git_at = None;
+        }
+        let every = if away { AWAY_EVERY } else if running { CHECKS_EVERY } else { GIT_EVERY };
         if self.side.git_job.is_none() && self.side.git_at.is_none_or(|at| at.elapsed() >= every) {
             self.side.git_at = Some(Instant::now());
             let cwd = dir.clone();
@@ -318,7 +327,7 @@ impl App {
     }
 
     fn folder_and_editor_rows(&mut self, ui: &mut Ui) {
-        let Some(dir) = self.side.dir.clone() else { return };
+        let Some(dir) = self.work_dir() else { return };
         let home = std::env::var("HOME").unwrap_or_default();
         let thread = self.focused.as_ref().map(|(_, t)| t);
         let own_folder = thread.is_some_and(|t| t.project.is_empty());
@@ -413,13 +422,13 @@ impl App {
                 ui.add(egui::Label::new(RichText::new(script).font(mono(TEXT)).color(p().text)).truncate());
             });
             if run.clicked() {
-                let dir = self.side.dir.as_deref().unwrap_or(".").replace('\'', "'\\''");
+                let dir = self.work_dir().unwrap_or_else(|| ".".into()).replace('\'', "'\\''");
                 self.terminal_cmd = Some(format!("cd '{dir}' && {script}"));
                 self.open_terminal_drawer();
             }
             run.context_menu(|ui| {
-                menu_rows(ui);
-                if ui.button("Remove script").clicked() {
+                menu_list(ui);
+                if menu_item(ui, icon::TRASH, "Remove script", "", p().bad).clicked() {
                     remove = Some(i);
                     ui.close();
                 }
@@ -452,7 +461,15 @@ impl App {
     }
 
     pub(super) fn git_rows(&mut self, ui: &mut Ui) {
-        self.poll_switch();
+        if self.picks_repo() {
+            if self.shows(Part::Changes) || self.shows(Part::Branch) {
+                self.repo_rows(ui);
+            }
+            if self.shows(Part::Branch) {
+                self.thread_pr_rows(ui);
+            }
+            return;
+        }
         if self.shows(Part::Branch) {
             self.branch_and_pr_rows(ui);
         }
@@ -909,5 +926,33 @@ impl App {
         if open && (opened || disclosure_openness(ui.ctx(), id, open) < 1.0) {
             ui.scroll_to_cursor_animation(None, egui::style::ScrollAnimation::none());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Core;
+
+    #[test]
+    fn a_pull_request_is_read_less_while_away_and_at_once_on_return() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.project = Some(app.core.open_project(&dir.0.to_string_lossy()));
+        (app.side.dir, app.side.repo_loaded) = (app.git_dir(), true);
+        let ctx = egui::Context::default();
+        let poll = |app: &mut App, focused| {
+            let mut input = egui::RawInput::default();
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
+            let _ = ctx.run_ui(input, |ui| app.poll_side(ui.ctx()));
+        };
+        app.side.git_at = Instant::now().checked_sub(GIT_EVERY * 3 / 2);
+        poll(&mut app, false);
+        assert!(app.side.git_job.is_none() && app.side.git_at.is_some());
+        app.side.git_job = Some(Job::default());
+        poll(&mut app, true);
+        assert!(app.side.git_at.is_none());
     }
 }

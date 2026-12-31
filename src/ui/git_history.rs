@@ -572,19 +572,16 @@ impl GitHistory {
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), TOOLBAR_HEIGHT), Layout::right_to_left(Align::Center), |ui| {
             let filter = toggle_button(ui, icon::FUNNEL_SIMPLE, "Git history filters and legend", "", self.fold);
             hot.insert("git-history-filter", filter.rect);
-            egui::Popup::menu(&filter).width(210.0).show(|ui| {
+            egui::Popup::menu(&filter).show(|ui| {
+                menu_list(ui);
                 if let Some(default) = default {
-                    ui.horizontal(|ui| {
-                        ui.label("Fold merged").on_hover_text(format!("Show only {} and work that is not merged yet", default.name));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            switch(ui, "Fold merged", &mut self.fold);
-                            hot.insert("git-history-fold", ui.min_rect());
-                        });
-                    });
+                    let row = menu_switch(ui, "Fold merged", &mut self.fold);
+                    hot.insert("git-history-fold", row.inner.1);
+                    row.response.on_hover_text(format!("Show only {} and work that is not merged yet", default.name));
                     ui.separator();
                 }
                 if let Some((_, _, view)) = &self.view {
-                    self.legend(ui, graph, view, p().raised);
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| self.legend(ui, graph, view, p().raised));
                 }
             });
             if let Some(default) = default {
@@ -599,10 +596,9 @@ impl GitHistory {
                         .truncate()
                         .selected_text(RichText::new(name).color(p().muted))
                         .show_ui(ui, |ui| {
+                            menu_list(ui);
                             for (value, label) in [(false, "All branches"), (true, only.as_str())] {
-                                if ui.selectable_value(&mut self.only_default, value, label).clicked() {
-                                    ui.close();
-                                }
+                                menu_pick(ui, &mut self.only_default, value, label);
                             }
                         })
                 })
@@ -1244,7 +1240,7 @@ impl App {
     fn thread_of(&self, branches: &[String]) -> Option<Made> {
         let [branch] = branches else { return None };
         let st = self.core.lock();
-        let project = self.project.as_deref()?;
+        let project = self.picked_repo(&st).map(|p| p.id.as_str()).or(self.project.as_deref())?;
         let found = st.threads.iter().filter(|t| t.project == project && !t.worktree_pending && !t.is_side_chat()).find(|t| {
             t.cwd.as_deref().is_some_and(|cwd| (cwd.contains("/.leo/worktrees/") || st.worktree_branches.contains_key(cwd)) && st.branch_of(cwd) == *branch)
         })?;
@@ -1252,9 +1248,12 @@ impl App {
     }
 
     pub(super) fn git_history_content(&mut self, ui: &mut Ui) {
+        if !self.project_repos().is_empty() {
+            Frame::new().inner_margin(Margin { left: 16, right: 16, bottom: 6, ..Default::default() }).show(ui, |ui| self.repo_picker(ui, false));
+        }
         let mut state = std::mem::take(&mut self.git_history);
         let mut hot = std::mem::take(&mut self.hot);
-        state.poll(ui.ctx(), self.git_dir(), self.project.clone().unwrap_or_default(), self.git_every(READ_EVERY));
+        state.poll(ui.ctx(), self.git_dir(), self.git_project_id().unwrap_or_default(), self.git_every(READ_EVERY));
         let act = self.git_history_ui(ui, &mut state, &mut hot);
         (self.git_history, self.hot) = (state, hot);
         match act {

@@ -139,7 +139,7 @@ impl App {
                 return false;
             }
         };
-        let Some(project) = self.project.clone() else { return false };
+        let Some(project) = self.git_project_id() else { return false };
         self.pull_browser.sync(project, self.thread.clone());
         (self.pull_browser.detail, self.pull_browser.issue) = (Some(Detail { number, command: Some((action, question)), ..Default::default() }), None);
         self.editor.tab = changes::RightTab::Pulls;
@@ -149,7 +149,8 @@ impl App {
 
     /// Opens a pull request on one of its failed checks or review comments.
     fn open_pull_at(&mut self, url: String, sub: Sub) {
-        let Some(project) = self.project.clone() else { return };
+        self.pick_repo_of(&url);
+        let Some(project) = self.git_project_id() else { return };
         self.pull_browser.sync(project, self.thread.clone());
         let kept = self.pull_browser.detail.take().filter(|d| d.url.as_deref() == Some(url.as_str()));
         self.open_pull(url);
@@ -171,6 +172,9 @@ impl App {
         show(&mut browser, self);
         let opened = std::mem::replace(&mut self.pull_browser, browser);
         if opened.detail.is_some() || opened.issue.is_some() {
+            if let Some((project, thread)) = opened.owner {
+                self.pull_browser.sync(project, thread);
+            }
             (self.pull_browser.detail, self.pull_browser.issue) = (opened.detail, opened.issue);
         }
     }
@@ -180,23 +184,32 @@ impl App {
     }
 
     pub(super) fn open_issue(&mut self, url: String) {
-        let Some(project) = self.project.clone() else { return };
-        self.pull_browser.sync(project, self.thread.clone());
-        (self.pull_browser.detail, self.pull_browser.issue) = (None, Some(IssueView::new(url)));
+        self.pick_repo_of(&url);
+        let Some(project) = self.git_project_id() else { return };
+        self.aim_browser(project, &url);
         self.editor.tab = changes::RightTab::Pulls;
         self.set_panel(true);
     }
 
     pub(super) fn open_pull(&mut self, url: String) {
-        let Some(project) = self.project.clone() else { return };
-        let Some(Ok(entry)) = github::pasted(&url, &url) else { return };
-        if !entry.pull {
+        self.pick_repo_of(&url);
+        let Some(project) = self.git_project_id() else { return };
+        if !matches!(github::pasted(&url, &url), Some(Ok(entry)) if entry.pull) {
             return;
         }
-        self.pull_browser.sync(project, self.thread.clone());
-        (self.pull_browser.detail, self.pull_browser.issue) = (Some(Detail { number: Some(entry.number), url: Some(entry.url), ..Default::default() }), None);
+        self.aim_browser(project, &url);
         self.editor.tab = changes::RightTab::Pulls;
         self.set_panel(true);
+    }
+
+    pub(super) fn aim_browser(&mut self, project: String, url: &str) {
+        let Some(Ok(entry)) = github::pasted(url, url) else { return };
+        self.pull_browser.sync(project, self.thread.clone());
+        (self.pull_browser.detail, self.pull_browser.issue) = if entry.pull {
+            (Some(Detail { number: Some(entry.number), url: Some(entry.url), ..Default::default() }), None)
+        } else {
+            (None, Some(IssueView::new(entry.url)))
+        };
     }
 }
 
@@ -614,25 +627,28 @@ fn timeline_tab(ui: &mut Ui, pull: &PullInfo) {
     }
 }
 
-fn pull_row(ui: &mut Ui, pull: &PullInfo) -> bool {
+pub(super) fn pull_row(ui: &mut Ui, pull: &PullInfo, tag: impl FnOnce(&mut Ui)) -> bool {
     let (icon, color, state) = status(&pull.pr);
     let title = github::one_line(&pull.pr.title, 256);
     let label = format!("#{} {title} by {}, {state}", pull.pr.number, pull.author);
     row_of(ui, PULL_ROW_HEIGHT, &label, false, 0.0, |ui| {
         ui.style_mut().interaction.selectable_labels = false;
         ui.label(ico(icon).color(color));
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.add_space(5.0);
-            ui.add(egui::Label::new(RichText::new(&title).font(medium(14.0)).color(p().text)).truncate());
-            meta(ui, pull);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            tag(ui);
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add_space(5.0);
+                ui.add(egui::Label::new(RichText::new(&title).font(medium(14.0)).color(p().text)).truncate());
+                meta(ui, pull);
+            });
         });
     })
     .on_hover_text(label)
     .clicked()
 }
 
-fn pull_rows_loading(ui: &mut Ui, skeleton: Skeleton, fractions: &[f32]) {
+pub(super) fn pull_rows_loading(ui: &mut Ui, skeleton: Skeleton, fractions: &[f32]) {
     for &fraction in fractions {
         skeleton.row(ui, PULL_ROW_HEIGHT, 0.0, |ui| {
             skeleton.block(ui, 16.0, 16.0, 5.0);
@@ -736,6 +752,12 @@ fn guide(ui: &mut Ui, working: bool, text: &str) {
 }
 
 impl Browser {
+    pub(super) fn showing(&self, project: &str, url: &str) -> bool {
+        let owned = self.owner.as_ref().is_some_and(|(id, thread)| id == project && thread.is_none());
+        let open = self.issue.as_ref().map(IssueView::url).or(self.detail.as_ref().and_then(|d| d.url.as_deref()));
+        owned && open.is_some_and(|open| open.eq_ignore_ascii_case(url))
+    }
+
     fn sync(&mut self, project: String, thread: Option<String>) {
         let owner = Some((project, thread));
         if owner != self.owner {
@@ -749,7 +771,7 @@ impl Browser {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, app: &mut App, branch: Option<&Pr>, links: &[String], loading: bool) {
-        let (Some(project), Some(cwd)) = (app.project.clone(), app.git_dir()) else {
+        let (Some(project), Some(cwd)) = (app.git_project_id(), app.git_dir()) else {
             return activity::empty(ui, "Choose a project", "Open a project with a GitHub remote to see its pull requests.");
         };
         self.sync(project.clone(), app.thread.clone());
@@ -768,6 +790,19 @@ impl Browser {
             }
             return;
         }
+        let several = !app.project_repos().is_empty();
+        if several && !app.repos.narrowed {
+            if std::mem::take(&mut self.stale) {
+                app.repos.pulls_at = None;
+            }
+            let mut picked = None;
+            egui::ScrollArea::vertical().id_salt("all-pulls").auto_shrink([false, true]).show(ui, |ui| inset(ui, |ui| picked = app.all_pulls(ui)));
+            if let Some((repo, url)) = picked {
+                app.pick_repo(&repo);
+                app.aim_browser(repo, &url);
+            }
+            return;
+        }
         if let Some(result) = self.listing.as_ref().and_then(take) {
             self.list = Some(result);
             self.listing = None;
@@ -780,6 +815,9 @@ impl Browser {
         let mut picked = None;
         let mut refresh = false;
         egui::ScrollArea::vertical().id_salt(("pulls-panel", &self.owner)).auto_shrink([false, true]).show(ui, |ui| inset(ui, |ui| {
+            if several {
+                app.repo_picker(ui, true);
+            }
             ui.horizontal(|ui| {
                 heading(ui, "This branch");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -790,7 +828,7 @@ impl Browser {
             });
             if let Some(pr) = branch {
                 if let Some(info) = pulls.iter().find(|p| p.pr.url == pr.url) {
-                    if pull_row(ui, info) {
+                    if pull_row(ui, info, |_| {}) {
                         picked = Some(pr.url.clone());
                     }
                 } else if ui.add(egui::Button::new(format!("#{} {}", pr.number, pr.title)).truncate()).clicked() {
@@ -819,7 +857,7 @@ impl Browser {
                     let mut open = 0;
                     for p in others.clone().filter(|p| p.pr.state == "OPEN") {
                         open += 1;
-                        if pull_row(ui, p) {
+                        if pull_row(ui, p, |_| {}) {
                             picked = Some(p.pr.url.clone());
                         }
                     }
@@ -836,7 +874,7 @@ impl Browser {
                         ui.label(RichText::new("None recently.").color(p().muted));
                     }
                     for p in closed {
-                        if pull_row(ui, p) {
+                        if pull_row(ui, p, |_| {}) {
                             picked = Some(p.pr.url.clone());
                         }
                     }
@@ -848,7 +886,7 @@ impl Browser {
             let home = app.home_repo().or_else(|| pulls.first().map(|p| p.pr.url.clone())).or_else(|| branch.map(|pr| pr.url.clone()));
             for link in links {
                 if let Some(info) = pulls.iter().find(|p| p.pr.url == *link) {
-                    if pull_row(ui, info) {
+                    if pull_row(ui, info, |_| {}) {
                         picked = Some(link.clone());
                     }
                     continue;
@@ -1115,18 +1153,19 @@ impl Detail {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let more = icon_button(ui, icon::DOTS_THREE, "Pull request actions", false, true);
                 egui::Popup::menu(&more).show(|ui| {
-                    if ui.button("Refresh").clicked() {
+                    menu_list(ui);
+                    if menu_item(ui, icon::ARROW_CLOCKWISE, "Refresh", "", p().text).clicked() {
                         menu = Some(Menu::Refresh);
                     }
                     if let Some(url) = &self.url
-                        && ui.button("Open on GitHub").clicked()
+                        && menu_item(ui, icon::GITHUB_LOGO, "Open on GitHub", "", p().text).clicked()
                     {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                     }
-                    if pull.is_some() && ui.button("Add comment").clicked() {
+                    if pull.is_some() && menu_item(ui, icon::CHAT_CIRCLE, "Add comment", "", p().text).clicked() {
                         menu = Some(Menu::Comment);
                     }
-                    if pull.as_ref().is_some_and(|p| !p.mine) && ui.button("Describe with AI").clicked() {
+                    if pull.as_ref().is_some_and(|p| !p.mine) && menu_item(ui, icon::SPARKLE, "Describe with AI", "", p().text).clicked() {
                         menu = Some(Menu::Describe);
                     }
                 });
