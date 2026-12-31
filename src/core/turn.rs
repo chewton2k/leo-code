@@ -118,7 +118,7 @@ impl Core {
         self.ensure_loaded(caller);
         self.update(|st| {
             let t = st.thread(caller)?;
-            if !t.loaded || !st.settings.auto_continue || t.busy() || !t.queue.is_empty() || t.archived || t.harness.pokes >= MAX_POKES || asks(&t.items) {
+            if !t.loaded || !st.settings.auto_continue || t.busy() || !t.queue.is_empty() || t.archived || asks(&t.items) {
                 return None;
             }
             if t.harness.jobs.iter().any(|job| st.working(job)) {
@@ -126,6 +126,9 @@ impl Core {
             }
             let report: String = t.harness.jobs.iter().filter_map(|job| st.thread(job)).map(|c| worker_report(st, c)).collect();
             let t = st.thread_mut(caller)?;
+            if self.out_of_pokes(t) {
+                return None;
+            }
             t.harness.jobs.clear();
             if report.is_empty() {
                 self.store.save_meta(st);
@@ -138,12 +141,24 @@ impl Core {
         })
     }
 
+    fn out_of_pokes(&self, t: &mut Thread) -> bool {
+        if t.harness.pokes < MAX_POKES {
+            return false;
+        }
+        let why = super::poke_limit();
+        if !t.items.iter().rev().take_while(|i| i.kind != Kind::User).any(|i| i.text == why) {
+            t.items.push(Item::new(Kind::Notice, why));
+            self.save_thread(t);
+        }
+        true
+    }
+
     pub(crate) fn wake_lead(&self, worker: &str) -> Option<(String, TurnStart)> {
         let lead = self.lock().thread(worker)?.parent.clone()?;
         self.ensure_loaded(&lead);
         self.update(|st| {
             let t = st.thread(&lead)?;
-            if !t.loaded || !st.settings.auto_continue || t.busy() || !t.queue.is_empty() || t.archived || t.harness.pokes >= MAX_POKES {
+            if !t.loaded || !st.settings.auto_continue || t.busy() || !t.queue.is_empty() || t.archived {
                 return None;
             }
             if t.harness.awaiting.is_empty() || st.children(&lead).any(Thread::busy) {
@@ -151,6 +166,9 @@ impl Core {
             }
             let report: String = st.children(&lead).filter(|c| t.harness.awaiting.contains(&c.id)).map(|c| worker_report(st, c)).collect();
             let t = st.thread_mut(&lead)?;
+            if self.out_of_pokes(t) {
+                return None;
+            }
             let start = self.auto_turn(t, format!("{WORKERS_DONE}{report}"));
             self.save_thread(t);
             self.store.save_meta(st);
@@ -319,6 +337,7 @@ impl Core {
             // Workers a self-started turn's lead was still waiting on that have finished since.
             let waited = st.thread(thread).map(|t| t.harness.awaiting.clone()).unwrap_or_default();
             let unheard: String = st.children(thread).filter(|c| !c.busy() && waited.contains(&c.id)).map(|c| worker_report(st, c)).collect();
+            let main = super::note_project(st, thread);
             let t = st.thread_mut(thread).unwrap();
             // A provider may report completion while the MCP response is still being written.
             // Its stop acknowledgement or the existing stop timeout finishes the rebuild after the reply.
@@ -394,7 +413,7 @@ impl Core {
                     _ => return None,
                 };
                 Some((
-                    t.project.clone(),
+                    main.clone(),
                     crate::memory::Trajectory {
                         task: t.harness.task.clone(),
                         tier,
@@ -494,7 +513,7 @@ impl Core {
                         let (text, images) = t.queue_take(0);
                         let scheduled = t.harness.runs.iter().any(|r| r.phase == RunPhase::Waiting && r.prompt == text);
                         let why = self.auto_apply(t, auto_next);
-                        let start = self.start_request(t, text, images);
+                        let start = self.start_request(t, &main, text, images);
                         t.interactive_turn = (!scheduled).then_some(t.turn);
                         super::set_why(t, why);
                         t.items.last_mut().unwrap().promoted_turn = Some(t.turn);

@@ -6472,6 +6472,7 @@ mod tests {
                 checks: Default::default(),
                 muted: false,
                 overrides: Overrides::default(),
+                parent: None,
             });
             let t = st.thread_mut(&r.id).unwrap();
             t.walled = true;
@@ -6749,10 +6750,10 @@ mod tests {
 
         let project = r.core.lock().thread(&r.id).unwrap().project.clone();
         r.core.set_project_overrides(&project, Overrides { autonomous: Some(true), ..Default::default() });
-        assert!(r.core.lock().auto_approves(&r.id));
+        assert!(r.core.lock().runs_free(&r.id).is_some());
         assert_eq!(settings_row(&r.get("/api/settings").1, "autonomous")["value"], true);
         assert_eq!(patch(&r, json!({"field": "autonomous", "value": false, "was": true})).0, 200);
-        assert!(!r.core.lock().auto_approves(&r.id));
+        assert!(!r.core.lock().runs_free(&r.id).is_some());
         assert_eq!(r.core.lock().project(&project).unwrap().overrides.autonomous, None);
     }
 

@@ -19,7 +19,9 @@ pub struct Proc {
     turn: Mutex<ProcTurn>,
     background: Mutex<BackgroundTasks>,
     walls: Vec<std::path::PathBuf>,
+    reach: crate::state::Reach,
     fixing: bool,
+    foreign: bool,
     backup: Option<(String, String)>,
 }
 
@@ -123,11 +125,18 @@ fn write_line(w: &mut ChildStdin, v: &Value) -> Result<(), String> {
 #[derive(Default)]
 pub struct Fence {
     pub walls: Vec<std::path::PathBuf>,
+    pub reach: crate::state::Reach,
     /// The Git folder and link that a fix may read but not change.
     pub git: Vec<std::path::PathBuf>,
     /// A stranger wrote the code in the folder.
     pub foreign: bool,
 }
+
+const PACKAGE_CACHES: [&str; 22] = [
+    "~/.cargo/registry", "~/.cargo/git", "~/.cargo/.package-cache", "~/.cargo/.package-cache-mutate", "~/.cargo/.global-cache", "~/.cargo/.global-cache-journal",
+    "~/.npm/_cacache", "~/.npm/_logs", "~/.cache/uv", "~/.cache/pip", "~/.cache/node-gyp", "~/.bun/install/cache", "~/go/pkg/mod", "~/.gradle/caches", "~/.m2/repository",
+    "~/Library/pnpm/store", "~/Library/Caches/pip", "~/Library/Caches/pnpm", "~/Library/Caches/Yarn", "~/Library/Caches/go-build", "~/Library/Caches/node-gyp", "~/Library/Caches/org.swift.swiftpm",
+];
 
 pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, token_dir: Option<&std::path::Path>, fence: &Fence, rtk: bool) -> Vec<String> {
     let mut a: Vec<String> = [
@@ -180,6 +189,13 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if !denied_paths.is_empty() {
         settings["permissions"] = json!({"deny": denied_paths});
     }
+    if !fence.reach.open.is_empty() {
+        settings["permissions"]["additionalDirectories"] = json!(fence.reach.open);
+    }
+    let kept: Vec<_> = fence.reach.read_only(&[".git/hooks", ".git/config"]).collect();
+    if !kept.is_empty() {
+        settings["sandbox"]["filesystem"]["denyWrite"] = json!(kept);
+    }
     if t.walled {
         settings["permissions"]["ask"] = json!(["Bash", "Edit", "Write", "NotebookEdit"]);
     }
@@ -189,6 +205,10 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if let Some(hints) = system_hints(prefs.terse_replies, t.is_worker()) {
         a.extend(["--append-system-prompt".into(), hints]);
     }
+    if !t.walled && !t.fixing() && !fence.foreign {
+        settings["sandbox"]["network"] = json!({"allowLocalBinding": true});
+        settings["sandbox"]["filesystem"]["allowWrite"] = json!(PACKAGE_CACHES);
+    }
     if t.fixing() {
         // Strangers' text started this: no network and no way out of the sandbox, whatever the person's or the project's settings allow.
         settings["sandbox"]["allowUnsandboxedCommands"] = json!(false);
@@ -197,7 +217,7 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
         // What it read must not reach later sessions as something Claude remembers.
         settings["autoMemoryEnabled"] = json!(false);
     }
-    if (t.walled || t.fixing()) && !t.is_worker() {
+    if (t.walled || t.fixing() || fence.foreign) && !t.is_worker() {
         a.push("--strict-mcp-config".into());
     }
     // A project's settings run hooks and helpers outside the sandbox, so never those a stranger could have written.
@@ -213,7 +233,9 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
         a.extend(["--setting-sources".into(), sources.into()]);
     }
     if t.is_worker() {
-        a.push("--strict-mcp-config".into());
+        if !t.connectors || t.walled || t.fixing() || fence.foreign {
+            a.push("--strict-mcp-config".into());
+        }
         // The user's rtk when installed, else leo's own output compaction.
         let hook = if rtk { Some("rtk hook claude".to_string()) } else { crate::compact::hook_command() };
         if !t.scout && let Some(command) = hook {
@@ -231,11 +253,12 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if let Some(command) = crate::compact::hook_command_for("claude-output") {
         settings["hooks"]["PostToolUse"] = json!([{"matcher": "^Bash$", "hooks": [{"type": "command", "command": command, "timeout": 10}]}]);
     }
-    // Leads delegate only through leo (the tool is `Agent`, once `Task`); scouts cannot edit.
+    // Captains and confined threads delegate only through leo (the tool is `Agent`, once `Task`); scouts cannot edit.
     let mut denied = vec![];
-    if !t.is_worker() {
+    if t.leads_only_through_leo() || !t.is_worker() && fence.foreign {
         denied.push("Agent,Task");
-    } else if t.scout {
+    }
+    if t.is_worker() && t.scout {
         denied.push("Write,Edit,MultiEdit,NotebookEdit");
     }
     if t.fixing() {
@@ -255,11 +278,12 @@ fn fix_denials(cwd: &str) -> Vec<std::path::PathBuf> {
 }
 
 fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, String> {
+    let reach = core.reach(id);
     let (t, cwd, prefs, walls) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(None) };
         let walls = st.walls(t, core.store.dir());
-        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls && p.fixing == t.fixing() && p.backup == t.overload.backup) {
+        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls && p.reach == reach && p.fixing == t.fixing() && p.backup == t.overload.backup) {
             *p.turn.lock().unwrap() = ProcTurn { number: turn, ..ProcTurn::default() };
             return Ok(Some(p.clone()));
         }
@@ -278,7 +302,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         _ => None,
     };
     let git = if t.fixing() { fix_denials(&cwd) } else { vec![] };
-    let fence = Fence { walls: walls.clone(), git, foreign: core.runs_foreign_code(id) };
+    let fence = Fence { walls: walls.clone(), reach: reach.clone(), git, foreign: core.runs_foreign_code(id) };
     let a = args(&t, &prefs, cfg.as_deref(), core.mcp.get().map(|m| m.dir()), &fence, crate::env::resolve("rtk", "").is_some());
     let (mut child, stderr) = match spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into()), ("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "0".into())]) {
         Ok(pair) => pair,
@@ -299,6 +323,8 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         turn: Mutex::new(ProcTurn { number: turn, ..ProcTurn::default() }),
         background: Mutex::default(),
         walls,
+        reach,
+        foreign: fence.foreign,
         fixing: t.fixing(),
         backup,
     });
@@ -788,9 +814,11 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     let _ = proc.write(&deny_response(&request, &msg));
                     continue;
                 }
-                let verdict = crate::gate::judge_for(&who, &name, &input, &cwd);
-                let autonomous = core.lock().auto_approves(id);
-                let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
+                let verdict = crate::gate::judge_for(&who, &name, &input, crate::gate::Bounds::new(&cwd, &proc.reach.open));
+                let free = core.lock().runs_free(id);
+                let verdict = crate::gate::settle(verdict, free);
+                let left = input["command"].as_str().filter(|_| input["dangerouslyDisableSandbox"] == true && proc.foreign);
+                let verdict = verdict.max(left.map_or(crate::gate::Verdict::Allow, |cmd| crate::gate::foreign_guard(true, free, cmd, &cwd)));
                 let verdict = verdict.max(crate::gate::publish_guard(&who, &name, input["command"].as_str().unwrap_or_default())).max(crate::gate::fix_guard(&who, &name, &input, &cwd));
                 let shell = input["command"].as_str().filter(|cmd| name == "Bash" && !cmd.trim().is_empty() && matches!(verdict, crate::gate::Verdict::Ask(_)))
                     .map(|cmd| crate::state::ShellCommand {
@@ -811,10 +839,8 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     }
                     crate::gate::Verdict::Block(why) => {
                         core.log_event("approval", id, json!({"how": "block", "rule": why}));
-                        let way = if why.ends_with("leo cannot read") { "change files with your edit tool instead of a generated script" } else { "do the task another way" };
-                        let msg = format!("leo blocked this because it {why}. It is never allowed here; {way}, or say what you need in your reply.");
                         core.edit_turn(id, turn, |t| t.items.push(Item::new(Kind::Notice, format!("Blocked a command that {why}"))));
-                        let _ = proc.write(&deny_response(&request, &msg));
+                        let _ = proc.write(&deny_response(&request, &crate::gate::refusal(why)));
                         continue;
                     }
                     crate::gate::Verdict::Ask(why) => why,
@@ -1416,8 +1442,9 @@ pub(crate) mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
             background: Mutex::default(),
-            walls: vec![],
+            walls: vec![], reach: Default::default(),
             fixing: false,
+            foreign: false,
             backup: None,
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
@@ -1447,8 +1474,9 @@ pub(crate) mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn::default()),
             background: Mutex::default(),
-            walls: vec![],
+            walls: vec![], reach: Default::default(),
             fixing: true,
+            foreign: false,
             backup: None,
         });
         core.claude.lock().unwrap().insert(worker.clone(), proc);
@@ -1468,8 +1496,9 @@ pub(crate) mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready: true, interrupt: Some("stop".into()), ..ProcTurn::default() }),
             background: Mutex::default(),
-            walls: vec![],
+            walls: vec![], reach: Default::default(),
             fixing: false,
+            foreign: false,
             backup: None,
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
@@ -1656,8 +1685,9 @@ pub(crate) mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
             background: Mutex::default(),
-            walls: vec![],
+            walls: vec![], reach: Default::default(),
             fixing: false,
+            foreign: false,
             backup: None,
         };
         core.edit(&id, |t| {
@@ -1714,6 +1744,7 @@ pub(crate) mod tests {
             touched_paths: vec![],
             change_trees: Default::default(),
             scout: false,
+            connectors: false,
             walled: false,
             captain: None,
             ask_push: false,
@@ -1724,7 +1755,7 @@ pub(crate) mod tests {
             resume_text: None,
             handoff: None,
             inherited: None,
-            recall: None,
+            recall: None, project_note: None,
             pair: None,
             side_of: None,
             harness: Default::default(),
@@ -1779,11 +1810,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn leads_cannot_spawn_subagents_and_scouts_cannot_edit() {
+    fn only_confined_leads_and_captains_lose_subagents_and_scouts_cannot_edit() {
         let denied = |t: &Thread| args(t, &Settings::default(), None, None, &Fence::default(), false).windows(2).find(|w| w[0] == "--disallowedTools").map(|w| w[1].clone());
         let mut lead = worker();
         lead.parent = None;
-        assert_eq!(denied(&lead).as_deref(), Some("Agent,Task"));
+        assert_eq!(denied(&lead), None);
+        for confine in [|t: &mut Thread| t.walled = true, |t: &mut Thread| t.captain = Some(Default::default()), |t: &mut Thread| t.harness.pull.fixing = Some(Default::default())] {
+            let mut t = lead.clone();
+            confine(&mut t);
+            assert!(denied(&t).is_some_and(|tools| tools.contains("Agent,Task")));
+        }
+        let foreign = Fence { foreign: true, ..Default::default() };
+        assert!(args(&lead, &Settings::default(), None, None, &foreign, false).windows(2).any(|w| w[0] == "--disallowedTools" && w[1].contains("Agent,Task")));
         assert_eq!(denied(&worker()), None);
         let mut scout = worker();
         scout.scout = true;
@@ -1793,6 +1831,18 @@ pub(crate) mod tests {
             let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
             assert!(settings["hooks"].get("PreToolUse").is_none());
             assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "^Bash$");
+        }
+    }
+
+    #[test]
+    fn a_worker_reaches_the_users_servers_only_when_asked_and_never_from_a_strangers_code() {
+        let strict = |t: &Thread, foreign| args(t, &Settings::default(), None, None, &Fence { foreign, ..Default::default() }, false).contains(&"--strict-mcp-config".to_string());
+        let asked = Thread { connectors: true, ..worker() };
+        assert_eq!([strict(&worker(), false), strict(&asked, false), strict(&asked, true)], [true, false, true]);
+        for confine in [|t: &mut Thread| t.walled = true, |t: &mut Thread| t.harness.pull.fixing = Some(Default::default())] {
+            let mut t = asked.clone();
+            confine(&mut t);
+            assert!(strict(&t, false));
         }
     }
 
@@ -1820,8 +1870,9 @@ pub(crate) mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready, ..ProcTurn::default() }),
             background: Mutex::default(),
-            walls: vec![],
+            walls: vec![], reach: Default::default(),
             fixing: false,
+            foreign: false,
             backup: None,
         });
         core.claude.lock().unwrap().insert(id.into(), proc.clone());
@@ -1946,7 +1997,8 @@ pub(crate) mod tests {
     fn a_fix_runs_without_network_user_settings_or_user_mcp_servers() {
         let mut t = worker();
         let sandbox = |t: &Thread| serde_json::from_str::<Value>(args(t, &Settings::default(), None, None, &Fence::default(), false).last().unwrap()).unwrap()["sandbox"].clone();
-        assert!(sandbox(&t).get("network").is_none());
+        assert_eq!(sandbox(&t)["network"], json!({"allowLocalBinding": true}));
+        assert_eq!(sandbox(&t)["filesystem"]["allowWrite"], json!(PACKAGE_CACHES));
         t.harness.pull.fixing = Some(Default::default());
         for parent in [None, Some("lead".to_string())] {
             t.parent = parent;
@@ -1956,6 +2008,7 @@ pub(crate) mod tests {
             assert!(a.windows(2).any(|w| w[0] == "--disallowedTools" && w[1].contains("WebFetch,WebSearch")));
             assert_eq!((&sandbox(&t)["allowUnsandboxedCommands"], &sandbox(&t)["network"]["deniedDomains"]), (&json!(false), &json!(["*"])));
             assert_eq!(sandbox(&t)["failIfUnavailable"], json!(true));
+            assert!(sandbox(&t)["network"].get("allowLocalBinding").is_none() && sandbox(&t)["filesystem"].get("allowWrite").is_none());
             let fence = Fence { git: fix_denials("/web"), ..Default::default() };
             let a = args(&t, &Settings::default(), None, None, &fence, false);
             let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();

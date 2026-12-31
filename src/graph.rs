@@ -419,8 +419,13 @@ fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
             return;
         }
         if ft.is_dir() {
-            if !SKIP.contains(&n) {
-                walk(base, &e.path(), out);
+            let path = e.path();
+            if SKIP.contains(&n) {
+                continue;
+            }
+            match path.strip_prefix(base) {
+                Ok(repo) if path.join(".git").is_dir() => out.extend(list(&path).0.iter().map(|p| repo.join(p).to_string_lossy().into_owned())),
+                _ => walk(base, &path, out),
             }
         } else if let (true, Ok(r)) = (ft.is_file(), e.path().strip_prefix(base)) {
             out.push(r.to_string_lossy().into_owned());

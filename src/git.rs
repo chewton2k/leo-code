@@ -1086,6 +1086,27 @@ pub fn repo_url(cwd: &str) -> Option<String> {
     })
 }
 
+pub fn repos_in(folder: &str) -> Vec<String> {
+    const MOST: usize = 64;
+    fn folders(dir: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && e.file_name() != "node_modules")
+            .map(|e| e.path()).collect();
+        found.sort();
+        found
+    }
+    let is_repo = |dir: &PathBuf| dir.join(".git").is_dir();
+    if Path::new(folder).join(".git").exists() {
+        return vec![];
+    }
+    folders(Path::new(folder)).into_iter()
+        .flat_map(|dir| if is_repo(&dir) { vec![dir] } else { folders(&dir).into_iter().filter(is_repo).collect() })
+        .take(MOST)
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .collect()
+}
+
 /// Submodule paths in `git ls-files -s -z` output.
 fn submodules(staged: &str) -> impl Iterator<Item = &str> {
     staged.split_terminator('\0').filter(|e| e.starts_with("160000 ")).filter_map(|e| Some(e.split_once('\t')?.1))

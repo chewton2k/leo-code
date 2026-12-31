@@ -1194,6 +1194,27 @@ impl Memory {
         store.remove_memory(project);
     }
 
+    pub fn join(&self, store: &Store, from: &str, into: &str) {
+        let old = self.with_project(store, from, std::mem::take);
+        if old.entries.is_empty() && old.trajectories.is_empty() {
+            return;
+        }
+        self.with_project(store, into, |mem| {
+            for e in old.entries {
+                if !mem.entries.iter().any(|m| m.namespace == e.namespace && m.key == e.key && m.scope == e.scope) {
+                    mem.entries.push(e);
+                }
+            }
+            mem.trajectories.extend(old.trajectories);
+            mem.trajectories.sort_by_key(|t| t.ts);
+            let spare = mem.trajectories.len().saturating_sub(MAX_TRAJECTORIES);
+            mem.trajectories.drain(..spare);
+            prune_entries(mem, now_secs());
+            persist(store, into, mem);
+        });
+        self.clear(store, from);
+    }
+
     /// Remove memory for a deleted project.
     pub fn forget(&self, store: &Store, project: &str) {
         self.clear(store, project);

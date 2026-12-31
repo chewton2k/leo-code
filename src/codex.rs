@@ -32,6 +32,8 @@ struct ActiveTurn {
 
 const TIMED_OUT: &str = "Codex timed out answering ";
 
+type Opened = (Vec<std::path::PathBuf>, crate::state::Reach, bool);
+
 /// One shared `codex app-server` hosts every Codex thread.
 pub struct Server {
     stdin: Mutex<ChildStdin>,
@@ -40,8 +42,8 @@ pub struct Server {
     pending: Mutex<HashMap<u64, Reply>>,
     turns: Mutex<HashMap<String, ActiveTurn>>,
     closed: AtomicBool,
-    /// codex threads loaded in this server process (resumed or started), with the walls and fix each was opened for
-    loaded: Mutex<HashMap<String, (Vec<std::path::PathBuf>, bool)>>,
+    /// codex threads loaded in this server process (resumed or started), with the walls, reach and fix each was opened for
+    loaded: Mutex<HashMap<String, Opened>>,
     restored_usage: Mutex<HashMap<String, [u64; 3]>>,
     shell_hook: OnceLock<Value>,
     models: OnceLock<HashMap<&'static str, String>>,
@@ -304,20 +306,20 @@ pub fn codex_model(core: &Core, class: &str) -> String {
     slot.as_ref().and_then(|server| server.models.get()?.get(class)).map_or_else(|| "default".into(), String::clone)
 }
 
-pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String]) -> Value {
+fn keeps_out_servers(t: &Thread, foreign: bool) -> bool {
+    t.is_worker() && !t.connectors || t.walled || t.fixing() || foreign
+}
+
+pub fn thread_config(t: &Thread, mcp: Option<&crate::mcp::Endpoint>, unused_servers: &[String]) -> Value {
     let mut servers = serde_json::Map::new();
-    if t.is_worker() || t.walled || t.fixing() {
-        // Lean worker: keep the user's MCP servers out of its process tree and its prompt.
-        for name in user_servers {
-            servers.insert(name.clone(), json!({"enabled": false}));
-        }
+    for name in unused_servers {
+        servers.insert(name.clone(), json!({"enabled": false}));
     }
     if let Some(m) = mcp {
         servers.insert("leo".into(), m.codex_config(&t.id));
     }
     let mut config = json!({"mcp_servers": servers});
-    if !t.is_worker() {
-        // Leads delegate only through leo: no built-in spawn_agent side door.
+    if t.leads_only_through_leo() {
         config["features"] = json!({"multi_agent": false, "multi_agent_v2": false});
     }
     if t.fixing() {
@@ -344,7 +346,7 @@ fn distrust(params: &mut Value, cwd: &str) {
     }
 }
 
-fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String], walls: &[std::path::PathBuf]) -> Value {
+fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String], walls: &[std::path::PathBuf], reach: &crate::state::Reach) -> Value {
     let mut p = json!({
         "cwd": cwd,
         // Commands run in Codex's OS sandbox without asking; Codex asks only to leave the sandbox,
@@ -362,6 +364,12 @@ fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user
     }
     for wall in walls {
         files[wall.to_string_lossy().as_ref()] = json!("none");
+    }
+    for repo in &reach.open {
+        files[repo.to_string_lossy().as_ref()] = json!("write");
+    }
+    for path in reach.read_only(&[".git"]) {
+        files[path.to_string_lossy().as_ref()] = json!("read");
     }
     if t.fixing() {
         files[SANDBOX_ANCHOR] = json!("none");
@@ -410,7 +418,8 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         return Ok(None);
     }
     let walls = core.lock().walls(&t, core.store.dir());
-    let opened = (walls.clone(), t.fixing());
+    let reach = core.reach(id);
+    let opened = (walls.clone(), reach.clone(), t.fixing());
     let live = t.session.as_ref().and_then(|sid| srv.loaded.lock().unwrap().get(sid).map(|seen| (sid.clone(), *seen == opened)));
     let borrowed = t.on_borrowed_session();
     if let Some((sid, true)) = &live
@@ -419,9 +428,12 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         core.checkpoint(id);
         return Ok(Some((srv, t, sid.clone())));
     }
-    let user_servers = if t.is_worker() || t.walled || t.fixing() { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
-    let mut params = thread_params(&t, &cwd, core.mcp.get(), &user_servers, &walls);
-    if core.runs_foreign_code(id) {
+    let foreign = core.runs_foreign_code(id);
+    let unused_servers = if keeps_out_servers(&t, foreign) { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
+    let mut params = thread_params(&t, &cwd, core.mcp.get(), &unused_servers, &walls, &reach);
+    if foreign {
+        params["config"]["features"]["multi_agent"] = json!(false);
+        params["config"]["features"]["multi_agent_v2"] = json!(false);
         params["config"]["permissions"]["leo"]["filesystem"][SANDBOX_ANCHOR] = json!("none");
         distrust(&mut params, &cwd);
     }
@@ -712,6 +724,13 @@ pub fn steer(core: &Core, id: &str, number: u64, text: &str) -> Result<(), Strin
         steer_params(session, turn.remote_id.as_deref().ok_or("Codex has not started this turn yet")?, text)
     };
     srv.request("turn/steer", params, Duration::from_secs(10)).map(|_| ())
+}
+
+fn explain_block(core: &Arc<Core>, id: &str, number: u64, why: &'static str) {
+    let (core, id) = (core.clone(), id.to_string());
+    std::thread::spawn(move || {
+        let _ = steer(&core, &id, number, &crate::gate::refusal(why));
+    });
 }
 
 pub fn interrupt(core: &Core, id: &str, number: u64) {
@@ -1006,7 +1025,7 @@ fn note_files(srv: &Server, id: &str, number: u64, v: &Value) {
 }
 
 /// The gate's verdict on a file-change approval; paths leo never saw or a session-wide grant need a person.
-fn file_verdict(paths: Option<&[String]>, grant_root: bool, project: &str) -> crate::gate::Verdict {
+fn file_verdict(paths: Option<&[String]>, grant_root: bool, project: crate::gate::Bounds) -> crate::gate::Verdict {
     match paths {
         Some(p) if !p.is_empty() && !grant_root => {
             p.iter().map(|path| crate::gate::judge("Edit", &json!({"file_path": path}), project)).fold(crate::gate::Verdict::Allow, crate::gate::Verdict::max)
@@ -1536,6 +1555,8 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 let t = st.thread(id);
                 (t.map(|t| thread_dir(&st, t)).unwrap_or_default(), t.is_some_and(|t| t.scout), t.is_none_or(|t| t.status == Status::Stopping))
             };
+            let reach = core.reach(id);
+            let bounds = crate::gate::Bounds::new(&project, &reach.open);
             if scout {
                 core.log_event("approval", id, json!({"how": "scout"}));
                 core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, "Declined: this worker is read-only")));
@@ -1546,6 +1567,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             let mut contained = Verdict::Allow;
             let mut asked = Vec::new();
             let mut shell = None;
+            let shell_asked = matches!(kind, ApprovalKind::Command { .. });
             let (title, detail, verdict, auto_rule) = match kind {
                 ApprovalKind::Command { cwd, actions, typed, escalates } => {
                     let cwd = cwd.as_deref().filter(|cwd| !cwd.is_empty());
@@ -1554,7 +1576,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     let walled = core.lock().thread(id).is_some_and(|t| t.walled);
                     let escape = if walled { crate::gate::walled_escape } else { crate::gate::sandbox_escape };
                     let outside = !base.canonicalize().is_ok_and(|b| Path::new(&project).canonicalize().is_ok_and(|own| b.starts_with(own)));
-                    let judge = |cmd: &str| judge_command_in(cmd, &project, Some(base.as_path())).max(escape(cmd, &base.to_string_lossy()));
+                    let judge = |cmd: &str| judge_command_in(cmd, bounds, Some(base.as_path())).max(escape(cmd, &base.to_string_lossy()));
                     let verdict = if detail.trim().is_empty() && actions.iter().all(|a| a.trim().is_empty()) {
                         Verdict::Ask("runs an unspecified command")
                     } else {
@@ -1580,7 +1602,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 }
                 ApprovalKind::FileChange { item, root } => {
                     let files = srv.turns.lock().unwrap().values().find(|t| t.leo_id == id && t.number == number).and_then(|t| t.files.get(&item).cloned());
-                    let verdict = file_verdict(files.as_deref(), root, &project);
+                    let verdict = file_verdict(files.as_deref(), root, bounds);
                     if let Some(t) = &fixing {
                         let edited = |path: &String| crate::gate::fix_guard(t, "Edit", &json!({"file_path": path}), &project);
                         contained = files.iter().flatten().map(edited).fold(contained, Verdict::max);
@@ -1592,8 +1614,9 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     ("Edit files", truncate(&detail, 8192), verdict, "file edit")
                 }
             };
-            let autonomous = core.lock().auto_approves(id);
-            let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
+            let free = core.lock().runs_free(id);
+            let foreign = shell_asked && core.runs_foreign_code(id);
+            let verdict = asked.iter().fold(crate::gate::settle(verdict, free), |verdict, cmd| verdict.max(crate::gate::foreign_guard(foreign, free, cmd, &project)));
             let verdict = verdict.max(core.lock().thread(id).map_or(Verdict::Allow, |t| crate::gate::publish_guard(t, "Bash", &asked.join("\n")))).max(contained);
             if verdict == Verdict::Allow {
                 core.log_event("approval", id, json!({"how": "auto", "rule": auto_rule}));
@@ -1604,6 +1627,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 core.log_event("approval", id, json!({"how": "block", "rule": why}));
                 core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, format!("Blocked a command that {why}"))));
                 answer(srv, &request, false);
+                explain_block(core, id, number, why);
                 return;
             }
             if let Some(cmd) = &shell
@@ -1637,7 +1661,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             let (verdict, stopping) = {
                 let st = core.lock();
                 let t = st.thread(id);
-                let verdict = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::publish_guard(t, &name, "").max(crate::gate::fix_guard(t, &name, &Value::Null, "")));
+                let verdict = t.map_or(crate::gate::Verdict::Allow, |t| crate::gate::settle(crate::gate::judge_for(t, &name, &Value::Null, ""), st.runs_free(id)).max(crate::gate::publish_guard(t, &name, "")).max(crate::gate::fix_guard(t, &name, &Value::Null, "")));
                 (verdict, t.is_none_or(|t| t.status == Status::Stopping))
             };
             match verdict {
@@ -1647,6 +1671,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 crate::gate::Verdict::Block(why) => {
                     core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, format!("Blocked a tool that {why}"))));
                     answer(srv, &request, false);
+                    explain_block(core, id, number, why);
                 }
                 crate::gate::Verdict::Ask(_) => {
                     let mut presented = false;
@@ -2293,6 +2318,7 @@ mod tests {
             touched_paths: vec![],
             change_trees: Default::default(),
             scout: false,
+            connectors: false,
             walled: false,
             captain: None,
             ask_push: false,
@@ -2303,7 +2329,7 @@ mod tests {
             resume_text: None,
             handoff: None,
             inherited: None,
-            recall: None,
+            recall: None, project_note: None,
             pair: None,
             side_of: None,
             harness: Default::default(),
@@ -2377,7 +2403,8 @@ mod tests {
         assert!(!core.allow_here(&id, &last()));
         core.codex.lock().unwrap().take();
         let written = replies(&core, srv, reader, &[]);
-        let replies: Vec<Value> = written.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+        let (steered, replies): (Vec<Value>, Vec<Value>) = written.lines().map(|s| serde_json::from_str(s).unwrap()).partition(|v: &Value| v["method"] == "turn/steer");
+        assert!(steered.iter().all(|v| v.to_string().contains("leo blocked this because it deletes files outside the project")));
         assert_eq!(replies, [
             json!({"id": 1, "result": {"decision": "accept"}}),
             json!({"id": 2, "result": {"decision": "accept"}}),
@@ -2460,7 +2487,7 @@ mod tests {
         let outside = repo.parent().unwrap();
         symlink(outside, sub.join("alias")).unwrap();
         for (command, cwd, action) in [("sudo ls", cwd, "ls"), ("ls", cwd, "sudo ls"), ("rm -rf alias", other_cwd, "ls"),
-            ("rm -rf target", outside.to_str().unwrap(), "ls")] {
+            ("rm -rf target", "/usr", "ls")] {
             let (written, status, card, blocked) = run(command, Some(cwd), action);
             assert_eq!((written.as_str(), status, card, blocked), (decline, Status::Running, None, true));
         }
@@ -2520,12 +2547,12 @@ mod tests {
             crate::gate::Verdict::Block(_) => "block",
         };
         let paths = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(kind(file_verdict(Some(&paths(&[inside])), false, project)), "allow");
-        assert_eq!(kind(file_verdict(Some(&paths(&[inside, git])), false, project)), "ask");
-        assert_eq!(kind(file_verdict(Some(&paths(&[inside, &rc])), false, project)), "block");
-        assert_eq!(kind(file_verdict(None, false, project)), "ask");
-        assert_eq!(kind(file_verdict(Some(&[]), false, project)), "ask");
-        assert_eq!(kind(file_verdict(Some(&paths(&[inside])), true, project)), "ask");
+        assert_eq!(kind(file_verdict(Some(&paths(&[inside])), false, project.into())), "allow");
+        assert_eq!(kind(file_verdict(Some(&paths(&[inside, git])), false, project.into())), "ask");
+        assert_eq!(kind(file_verdict(Some(&paths(&[inside, &rc])), false, project.into())), "block");
+        assert_eq!(kind(file_verdict(None, false, project.into())), "ask");
+        assert_eq!(kind(file_verdict(Some(&[]), false, project.into())), "ask");
+        assert_eq!(kind(file_verdict(Some(&paths(&[inside])), true, project.into())), "ask");
     }
 
     #[test]
@@ -2568,7 +2595,7 @@ mod tests {
     fn approvals_come_to_leo_and_outside_tools_are_answered_in_their_own_shape() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
-        assert_eq!(thread_params(core.lock().thread(&id).unwrap(), "/tmp", None, &[], &[])["approvalsReviewer"], "user");
+        assert_eq!(thread_params(core.lock().thread(&id).unwrap(), "/tmp", None, &[], &[], &Default::default())["approvalsReviewer"], "user");
         let call = json!({"id": 9, "method": "mcpServer/elicitation/request", "params": {"threadId": "s", "turnId": "r", "serverName": "notes",
             "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "create_pull_request", "tool_params": {"title": "x"}}}});
         let (srv, reader) = fake_server();
@@ -2613,22 +2640,23 @@ mod tests {
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert!(t.status == Status::Running && t.items.iter().any(|i| i.text.contains("read-only")));
-        assert_eq!(thread_params(t, "/tmp", None, &[], &[])["config"]["permissions"]["leo"]["extends"], ":read-only");
+        assert_eq!(thread_params(t, "/tmp", None, &[], &[], &Default::default())["config"]["permissions"]["leo"]["extends"], ":read-only");
         let mut plain = t.clone();
         plain.scout = false;
-        let p = thread_params(&plain, "/tmp", None, &[], &[]);
+        let p = thread_params(&plain, "/tmp", None, &[], &[], &Default::default());
         assert_eq!(p["config"]["default_permissions"], "leo");
         assert_eq!(p["config"]["permissions"]["leo"]["extends"], ":workspace");
         assert_eq!(p["config"]["permissions"]["leo"]["filesystem"][":project_roots"][".claude"], "read");
         assert_eq!(p["config"]["permissions"]["leo"]["filesystem"][":project_roots"][".git"], "read");
-        let walled = thread_params(&plain, "/tmp", None, &[], &["/other".into()]);
+        let walled = thread_params(&plain, "/tmp", None, &[], &["/other".into()], &Default::default());
         assert_eq!(walled["config"]["permissions"]["leo"]["filesystem"]["/other"], "none");
         let user = ["github".to_string()];
-        assert!(thread_config(&plain, None, &user)["mcp_servers"].get("github").is_none());
+        assert!(!keeps_out_servers(&plain, false) && keeps_out_servers(&plain, true));
         plain.walled = true;
+        assert!(keeps_out_servers(&plain, false));
         assert_eq!(thread_config(&plain, None, &user)["mcp_servers"]["github"]["enabled"], false);
         (plain.walled, plain.harness.pull.fixing) = (false, Some(Default::default()));
-        let params = thread_params(&plain, "/tmp/web", None, &user, &[]);
+        let params = thread_params(&plain, "/tmp/web", None, &user, &[], &Default::default());
         let denies = params["config"]["permissions"]["leo"]["filesystem"].as_object().unwrap().values().any(|v| v == "none");
         assert!(denies, "without a denied path Codex runs what its allow rules name outside the sandbox");
         assert_eq!((&params["config"]["web_search"], &params["config"]["projects"]["/tmp"]["trust_level"]), (&json!("disabled"), &json!("untrusted")));
@@ -2673,7 +2701,7 @@ mod tests {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         let t = core.lock().thread(&id).unwrap().clone();
-        assert!(thread_params(&t, "/tmp", None, &[], &[])["config"].get("model_auto_compact_token_limit").is_none());
+        assert!(thread_params(&t, "/tmp", None, &[], &[], &Default::default())["config"].get("model_auto_compact_token_limit").is_none());
     }
 
     #[test]
@@ -2683,7 +2711,7 @@ mod tests {
             let item = json!({"changes": [{"path": "/tmp/src/a.rs", "kind": {"type": "update", "move_path": dest}}]});
             let paths = changed_path_list(&item);
             assert_eq!(paths, ["/tmp/src/a.rs".to_string(), dest.to_string()]);
-            file_verdict(Some(&paths), false, "/tmp")
+            file_verdict(Some(&paths), false, "/tmp".into())
         };
         assert!(matches!(verdict(&format!("{home}/.zshrc")), crate::gate::Verdict::Block(_)));
         assert!(matches!(verdict("/tmp/.git/hooks/x"), crate::gate::Verdict::Ask(_)));
@@ -2693,13 +2721,16 @@ mod tests {
     }
 
     #[test]
-    fn only_leads_lose_the_builtin_spawn_tools() {
+    fn only_confined_leads_and_captains_lose_the_builtin_spawn_tools() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         let lead = core.lock().thread(&id).unwrap().clone();
         let mut worker = lead.clone();
         worker.parent = Some("x".into());
-        assert_eq!(thread_config(&lead, None, &[])["features"], json!({"multi_agent": false, "multi_agent_v2": false}));
+        assert!(thread_config(&lead, None, &[]).get("features").is_none());
+        let captain = Thread { captain: Some(Default::default()), ..lead.clone() };
+        assert_eq!(thread_config(&captain, None, &[])["features"], json!({"multi_agent": false, "multi_agent_v2": false}));
+        assert!(keeps_out_servers(&worker, false) && !keeps_out_servers(&Thread { connectors: true, ..worker.clone() }, false));
         assert!(thread_config(&worker, None, &[]).get("features").is_none());
     }
 

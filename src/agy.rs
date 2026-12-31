@@ -638,7 +638,9 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
     } else {
         None
     };
-    let launched = launch_key(&thread, &dir, confine.as_ref());
+    let repos: Vec<String> = core.reach(id).open.iter().map(|repo| repo.display().to_string()).collect();
+    let mut launched = launch_key(&thread, &dir, confine.as_ref());
+    launched.extend(repos.iter().cloned());
     let gate = own.join("gate");
     let held = confine.is_some() || gate_untouched(&gate);
     if confine.is_none() {
@@ -671,6 +673,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
         }
         None => {
             argv.extend(["--add-dir".into(), gate.display().to_string()]);
+            argv.extend(repos.into_iter().flat_map(|repo| ["--add-dir".into(), repo]));
             hook = Some(gate);
             "agy"
         }
@@ -1163,10 +1166,10 @@ fn shared_tool(name: &str, input: &Value, outside: bool) -> (String, Value) {
     }
 }
 
-fn judged(t: &Thread, name: &str, shared: &str, fields: &Value, cwd: &str, autonomous: bool) -> Verdict {
+fn judged(t: &Thread, name: &str, shared: &str, fields: &Value, cwd: &str, repos: &[PathBuf], free: Option<bool>) -> Verdict {
     let role = if shared == "Agent" { name } else { shared };
-    let verdict = crate::gate::judge_for(t, role, fields, cwd);
-    let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
+    let verdict = crate::gate::judge_for(t, role, fields, crate::gate::Bounds::new(cwd, repos));
+    let verdict = crate::gate::settle(verdict, free);
     let command = fields["command"].as_str().unwrap_or_default();
     verdict.max(crate::gate::publish_guard(t, shared, command)).max(crate::gate::fix_guard(t, shared, fields, cwd))
 }
@@ -1182,9 +1185,9 @@ fn permission(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, cal
     };
     let ready = {
         let st = core.lock();
-        st.thread(id).filter(|t| t.active_turn(turn) && t.status != Status::Stopping).map(|t| (thread_dir(&st, t), t.summary(), st.auto_approves(id)))
+        st.thread(id).filter(|t| t.active_turn(turn) && t.status != Status::Stopping).map(|t| (thread_dir(&st, t), t.summary(), st.runs_free(id)))
     };
-    let Some((cwd, who, autonomous)) = ready.filter(|_| p.live().busy) else {
+    let Some((cwd, who, free)) = ready.filter(|_| p.live().busy) else {
         p.decide(request, false);
         return;
     };
@@ -1216,7 +1219,7 @@ fn permission(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, cal
         p.refuse(request, format!("{file} was just edited by {other}. Read it again and use edit_file, so both changes are kept."));
         return;
     }
-    let verdict = judged(&who, name, &shared, &fields, &cwd, autonomous);
+    let verdict = judged(&who, name, &shared, &fields, &cwd, &core.reach(id).open, free);
     let command = fields["command"].as_str().filter(|cmd| !cmd.trim().is_empty());
     let unsandboxed = fields["dangerouslyDisableSandbox"] == true;
     let known = command.map(|cmd| ShellCommand { provider: Provider::Agy, command: cmd.into(), cwd, outside_sandbox: unsandboxed });
@@ -1232,7 +1235,7 @@ fn permission(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, cal
         Verdict::Block(why) => {
             core.log_event("approval", id, json!({"how": "block", "rule": why}));
             core.edit_turn(id, turn, |t| t.items.push(Item::new(Kind::Notice, format!("Blocked a command that {why}"))));
-            p.refuse(request, format!("leo blocked this because it {why}. It is never allowed here; do the task another way, or say what you need in your reply."));
+            p.refuse(request, crate::gate::refusal(why));
             return;
         }
         Verdict::Ask(why) if !allowed => why,
@@ -2103,7 +2106,7 @@ read -r line; ok '{"stopReason":"end_turn","usage":{}}'; next
         let mut t = core.lock().thread(&id).unwrap().summary();
         let judge = |t: &Thread, name: &str, input: Value, outside: bool| {
             let (shared, fields) = shared_tool(name, &input, outside);
-            judged(t, name, &shared, &fields, "/tmp", false)
+            judged(t, name, &shared, &fields, "/tmp", &[], None)
         };
         assert_eq!(judge(&t, "run_command", json!({"CommandLine": "ls"}), false), Verdict::Allow);
         assert!(matches!(judge(&t, "run_command", json!({"CommandLine": "ls", "BypassSandbox": true}), false), Verdict::Ask(_)));

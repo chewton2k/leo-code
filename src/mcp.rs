@@ -245,7 +245,8 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
             }
             let captain_api = t.and_then(|t| if is_chief(t) { Some(CHIEF_API) } else { is_home(t).then_some(HOME_API) });
             let journal_api = t.filter(|t| State::is_captain_lead(t)).map(|_| JOURNAL_API);
-            for extra in captain_api.into_iter().chain(journal_api) {
+            let project_api = t.filter(|t| in_group(&st, t)).map(|_| PROJECT_API);
+            for extra in captain_api.into_iter().chain(journal_api).chain(project_api) {
                 if let Some(api) = tool["description"].as_str() {
                     tool["description"] = format!("{api}\n\n{extra}").into();
                 }
@@ -305,18 +306,18 @@ const WORKER_CONTROL_API: &str = r#"  status(id: string): Result;
    *  {routing}
    *  Put an `Acceptance:` or `Check:` line in the task; without one the Result carries suggestion: "add an acceptance check".
    *  Unless pack: false, leo appends hints (likely files, outlines, git diff --stat) to the worker's
-   *  first message and lists the files as pack_files on the Result; verify them before relying on them.
+   *  first message and lists the files as pack_files on the Result; verify them first.
    *  Workers should look for an existing helper (leo.symbols, leo.similar) before adding one; the hints list likely ones.
    *  If the task names a file another running worker's pack also holds, the Result carries
-   *  predicted_overlap and a suggestion that includes "isolate: true".
+   *  predicted_overlap; use isolate: true.
    *  Replace the transcript with a short verified summary of files touched, the error and what was tried.
    *  A key reuses a still-active worker under this lead. isolate: true runs the worker in its
-   *  own git worktree and branch (see branch on its Result), for workers that edit files in
-   *  parallel; you merge their branches afterwards with git. scout: true makes a read-only
+   *  own git worktree and branch (see branch on its Result), for parallel edits;
+   *  you merge their branches with git. scout: true makes a read-only
    *  worker (no edits, shell limited to ls, cat, rg, grep, head, tail, wc, find, git status/log/diff/show).
-   *  profile: "name" applies a preset from Settings > Agents.
+   *  profile: "name" applies a preset from Settings > Agents. connectors: true adds the user's MCP servers.
    *  {provider_hint} */
-  delegate(o: { task: string;{tier_option} key?: string; isolate?: boolean; scout?: boolean; pack?: boolean; profile?: string{provider_option} }): string;
+  delegate(o: { task: string;{tier_option} key?: string; isolate?: boolean; scout?: boolean; pack?: boolean; profile?: string; connectors?: boolean{provider_option} }): string;
   /** Block until the worker finishes, reports (see reports on its Result; wait again for the rest), needs a newly reported approval, or `seconds` pass.
    *  The default is 600 seconds, limited by the remaining tool deadline.
    *  With {format: "json"}, json holds the worker's final text parsed as JSON when it parses. */
@@ -385,12 +386,22 @@ const JOURNAL_API: &str = r#"As a captain you also keep a running memory in leo.
   log(): { memory: string[]; summarize: { span: string; lines: string[] } | null };
 };"#;
 
+const PROJECT_API: &str = r#"This project holds several Git repositories, so you also have leo.project: {
+  repos(): { name: string; path: string; branch: string | null; threads: number }[];
+  /** The project's other threads, newest first, in every repository. */
+  threads(): { id: string; title: string; repo: string; status: "working" | "needs_user" | "failed" | "idle"; branch: string | null; touched: string[] }[];
+  /** What that thread was last asked, and its last answer. */
+  read(id: string): { id: string; title: string; repo: string; status: string; branch: string | null; touched: string[]; asked: string | null; answer: string | null; folder: string };
+};
+delegate also takes repo: "name", which runs the worker in that repository; with isolate: true it gets its own branch there."#;
+
 const CHIEF_SENDS: usize = 8;
 const LIST_REPORT: usize = 1500;
 const WAIT_REPORT: usize = 12_000;
 const ASKED: &str = "Asked ";
 const JOB_CARD: &str = "job · ";
 const PROPOSALS: usize = 4;
+const GROUP_THREADS: usize = 40;
 
 fn is_chief(t: &Thread) -> bool {
     !t.is_worker() && t.captain.as_ref().is_some_and(|c| c.chief)
@@ -427,12 +438,18 @@ fn user_named(t: &Thread, project: &str, open: &[&str]) -> bool {
         .is_some_and(|asked| t.items[asked..].iter().any(|i| from_user(i) && names(&i.text, project, open)))
 }
 
+fn known_as<'a>(project: &'a str, open: &[&'a str]) -> Vec<&'a str> {
+    let Some((main, repo)) = project.split_once('/') else { return vec![project] };
+    let shared = open.iter().any(|o| *o != project && o.rsplit('/').next().is_some_and(|name| spaced(name) == spaced(repo)));
+    [project, main].into_iter().chain((!shared).then_some(repo)).collect()
+}
+
 fn jobs_of(st: &State, home: &str) -> Vec<Value> {
     st.threads.iter()
         .filter(|t| !t.archived && t.captain.as_ref().is_some_and(|c| c.home.as_deref() == Some(home)))
         .filter_map(|t| {
             let mut job = captain_state(t, LIST_REPORT);
-            job["project"] = json!(st.project(&t.project)?.name);
+            job["project"] = json!(st.full_name(st.project(&t.project)?));
             Some(job)
         })
         .collect()
@@ -465,6 +482,70 @@ fn one_line<'a>(v: &'a Value, key: &str, max: usize) -> Result<&'a str, String> 
     Ok(text)
 }
 
+fn in_group(st: &State, t: &Thread) -> bool {
+    !t.walled && !t.fixing() && st.holds_repos(st.main_project(&t.project))
+}
+
+fn project_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
+    let alone = "this thread's project is a single repository";
+    if core.runs_foreign_code(thread) {
+        return Err("this thread runs code from a fork, so it stays apart from the other threads".into());
+    }
+    let state = |t: &Thread| match t.status {
+        Status::WaitingApproval => "needs_user",
+        Status::Failed => "failed",
+        _ if t.busy() => "working",
+        _ => "idle",
+    };
+    let (main, listed) = {
+        let st = core.lock();
+        let t = st.thread(thread).filter(|t| in_group(&st, t)).ok_or(alone)?;
+        let main = st.main_project(&t.project).to_string();
+        let listed: Vec<String> = st.threads.iter()
+            .filter(|o| o.id != thread && t.parent.as_deref() != Some(&o.id) && !o.archived && o.parent.is_none() && !o.is_side_chat() && in_group(&st, o) && st.main_project(&o.project) == main)
+            .map(|o| o.id.clone()).collect();
+        (main, listed)
+    };
+    let row = |st: &State, t: &Thread| {
+        let repo = st.project(&t.project).map(|p| p.name.clone());
+        let touched: Vec<_> = t.touched_paths.iter().take(TOUCHED_CAP).collect();
+        json!({"id": t.id, "title": t.title, "repo": repo, "status": state(t), "branch": st.own_worktree(t).map(|cwd| st.branch_of(cwd)), "touched": touched})
+    };
+    match v["op"].as_str().unwrap_or_default() {
+        "repos" => {
+            let repos: Vec<(String, String, usize)> = {
+                let st = core.lock();
+                st.repos(&main).filter(|p| !p.archived)
+                    .map(|p| (p.name.clone(), p.path.clone(), st.threads.iter().filter(|t| t.project == p.id && listed.contains(&t.id)).count())).collect()
+            };
+            Ok(repos.iter().map(|(name, path, threads)| json!({"name": name, "path": path, "branch": crate::git::current_branch(path), "threads": threads})).collect())
+        }
+        "threads" => {
+            let foreign: Vec<&String> = listed.iter().filter(|id| core.runs_foreign_code(id)).collect();
+            let st = core.lock();
+            let mut found: Vec<&Thread> = listed.iter().filter(|id| !foreign.contains(id)).filter_map(|id| st.thread(id)).collect();
+            found.sort_by_key(|t| std::cmp::Reverse(t.last_active));
+            Ok(found.iter().take(GROUP_THREADS).map(|t| row(&st, t)).collect())
+        }
+        "read" => {
+            let id = v["id"].as_str().unwrap_or_default();
+            if !listed.iter().any(|known| known == id) || core.runs_foreign_code(id) {
+                return Err("no such thread; use an id from leo.project.threads()".into());
+            }
+            core.ensure_loaded(id);
+            let st = core.lock();
+            let t = st.thread(id).filter(|t| in_group(&st, t)).ok_or("that thread is gone")?;
+            let asked = t.items.iter().rev().find(|i| i.kind == Kind::User && i.detail.is_empty()).map(|i| crate::state::truncate(&i.text, 2000));
+            let mut out = row(&st, t);
+            out["asked"] = json!(asked);
+            out["answer"] = json!(t.final_text.as_deref().map(|text| crate::state::truncate(text, 6000)));
+            out["folder"] = thread_dir(&st, t).into();
+            Ok(out)
+        }
+        _ => Err("unknown project operation".into()),
+    }
+}
+
 fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, launch: &dyn Fn(&Arc<Core>, &str, TurnStart)) -> Result<Value, String> {
     if core.lock().thread(thread).is_some_and(Thread::fixing) {
         return Err("leo is fixing a pull request here, so other captains stay out of it".into());
@@ -494,19 +575,21 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
     let open_project = || {
         let asked = v["project"].as_str().map(str::trim).unwrap_or_default();
         let st = core.lock();
-        let exact = st.projects.iter().any(|p| !p.archived && (p.id == asked || p.name.eq_ignore_ascii_case(asked)));
-        let mut found = st.projects.iter()
-            .filter(|p| !p.archived && (p.id == asked || if exact { p.name.eq_ignore_ascii_case(asked) } else { spaced(&p.name) == spaced(asked) }));
+        let is = |p: &Project, same: &dyn Fn(&str) -> bool| !p.archived && (p.id == asked || same(&p.name) || same(&st.full_name(p)));
+        let exact = |name: &str| name.eq_ignore_ascii_case(asked);
+        let loose = |name: &str| spaced(name) == spaced(asked);
+        let any_exact = st.projects.iter().any(|p| is(p, &exact));
+        let mut found = st.projects.iter().filter(|p| if any_exact { is(p, &exact) } else { is(p, &loose) });
         match (found.next(), found.next()) {
-            (Some(p), None) => Ok((p.id.clone(), p.name.clone())),
-            (Some(_), Some(_)) => Err("two open projects share that name; ask the user to close one"),
+            (Some(p), None) => Ok((p.id.clone(), st.full_name(p))),
+            (Some(_), Some(_)) => Err("two open projects share that name; use the full name from leo.captains.list().projects, or ask the user to close one"),
             _ => Err("name an open project; see leo.captains.list().projects"),
         }
     };
     match v["op"].as_str().unwrap_or_default() {
         "list" => {
             let st = core.lock();
-            let open = |id: &str| st.project(id).filter(|p| !p.archived).map(|p| p.name.clone());
+            let open = |id: &str| st.project(id).filter(|p| !p.archived).map(|p| st.full_name(p));
             let captains: Vec<Value> = known.iter().filter_map(|id| {
                 let t = st.thread(id)?;
                 let c = t.captain.as_ref()?;
@@ -520,7 +603,7 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
                 (entry["id"], entry["name"], entry["project"], entry["job"]) = (json!(id), json!(c.name), json!(project), json!(c.job));
                 Some(entry)
             }).collect();
-            let projects: Vec<&str> = st.projects.iter().filter(|p| !p.archived).map(|p| p.name.as_str()).collect();
+            let projects: Vec<String> = st.projects.iter().filter(|p| !p.archived).map(|p| st.full_name(p)).collect();
             Ok(json!({"captains": captains, "jobs": jobs_of(&st, thread), "projects": projects}))
         }
         "send" => {
@@ -547,11 +630,13 @@ fn captains_call(core: &Arc<Core>, thread: &str, v: &Value, deadline: Instant, l
                 if !st.settings.prefs(t.provider).enabled {
                     return Err(format!("that captain's provider, {}, is turned off in Settings", t.provider.short_label()));
                 }
-                let reaches = project.as_ref().map(|(_, name)| name.as_str())
-                    .or_else(|| home.then(|| st.project(&t.project).map(|p| p.name.as_str())).flatten());
+                let reaches = project.as_ref().map(|(_, name)| name.clone())
+                    .or_else(|| home.then(|| st.project(&t.project).map(|p| st.full_name(p))).flatten());
                 if let Some(name) = reaches {
-                    let open: Vec<&str> = st.projects.iter().filter(|p| !p.archived).map(|p| p.name.as_str()).collect();
-                    if open.len() != 1 && !user_named(caller, name, &open) {
+                    let open: Vec<String> = st.projects.iter().filter(|p| !p.archived).map(|p| st.full_name(p)).collect();
+                    let open: Vec<&str> = open.iter().map(String::as_str).collect();
+                    let only = st.projects.iter().filter(|p| !p.archived && p.parent.is_none()).count() == 1;
+                    if !only && !known_as(&name, &open).iter().any(|name| user_named(caller, name, &open)) {
                         return Err(format!("the user did not name {name} in their last message; ask them to type the project name before running anything there"));
                     }
                 }
@@ -1094,7 +1179,7 @@ fn has_room(st: &State, caller: &str) -> bool {
     st.threads.iter().filter(|t| t.busy()).count() < st.settings.max_procs || !running()
 }
 
-const DELEGATE_OPTIONS: [&str; 8] = ["task", "tier", "provider", "key", "isolate", "scout", "pack", "profile"];
+const DELEGATE_OPTIONS: [&str; 10] = ["task", "repo", "tier", "provider", "key", "isolate", "scout", "pack", "profile", "connectors"];
 
 const STOPPED: &str = "this thread was stopped";
 
@@ -1121,6 +1206,17 @@ fn wait_for_room(core: &Core, caller: &str, deadline: Instant) -> Result<(), Hos
         message: format!("leo is already running {busy} agents (limit {}); wait for one to finish", st.settings.max_procs),
         retryable: true,
     })
+}
+
+fn roams_repos(st: &State, t: &Thread) -> bool {
+    !t.fixing() && (!t.walled || st.holds_repos(&t.project))
+}
+
+fn repo_named<'a>(st: &'a State, t: &Thread, name: &str) -> Option<&'a Project> {
+    let main = st.project(st.main_project(&t.project))?;
+    st.projects.iter()
+        .filter(|p| roams_repos(st, t) && !p.archived && p.parent.as_ref() == Some(&main.id))
+        .find(|p| p.id == name || p.name.eq_ignore_ascii_case(name) || st.full_name(p).eq_ignore_ascii_case(name))
 }
 
 fn wait_to_start(core: &Core, caller: &str, target: &str, deadline: Instant) -> Result<(), String> {
@@ -1180,6 +1276,7 @@ fn delegate(
     scout: bool,
     pack: bool,
     profile: Option<&Profile>,
+    within: Option<&str>,
     deadline: Instant,
 ) -> Result<(String, Vec<String>, Option<TurnStart>), HostError> {
     if task.trim().is_empty() {
@@ -1191,12 +1288,31 @@ fn delegate(
     // A side question is read-only, so its workers are too.
     let scout = scout || core.lock().thread(parent).is_some_and(|p| p.scout);
     let stopped = stop_check(core, parent);
-    let (project_id, repo) = {
+    let foreign = within.is_some() && core.runs_foreign_code(parent);
+    let (project_id, repo, memory, elsewhere) = {
         let st = core.lock();
-        let proj = st.thread(parent).and_then(|p| st.project(&p.project));
+        let lead = st.thread(parent);
+        let own = lead.and_then(|p| st.project(&p.project));
+        let proj = match (lead, within) {
+            (Some(lead), Some(name)) => Some(repo_named(&st, lead, name).filter(|_| !foreign).ok_or_else(|| {
+                let known: Vec<&str> = st.repos(st.main_project(&lead.project)).filter(|p| !p.archived).map(|p| p.name.as_str()).collect();
+                if known.is_empty() || foreign || !roams_repos(&st, lead) {
+                    "this thread works in one repository: leave out repo".to_string()
+                } else {
+                    format!("no repository named {name:?} in this project; it has {}", known.join(", "))
+                }
+            })?),
+            _ => own,
+        };
+        if let Some(p) = proj.filter(|p| isolate && st.holds_repos(&p.id)) {
+            let known: Vec<&str> = st.repos(&p.id).filter(|p| !p.archived).map(|p| p.name.as_str()).collect();
+            return Err(format!("isolate needs one repository: add repo, one of {}", known.join(", ")).into());
+        }
         (
             proj.map(|p| p.id.clone()).unwrap_or_default(),
             proj.map(|p| p.path.clone()).unwrap_or_default(),
+            proj.map(|p| st.main_project(&p.id).to_string()).unwrap_or_default(),
+            proj.map(|p| &p.id) != own.map(|p| &p.id),
         )
     };
     let (mut asked, mut tier_source) = pick_tier(tier, task);
@@ -1206,7 +1322,7 @@ fn delegate(
         if let Some(up) = escalate(&asked, task, &prior) {
             (asked, tier_source) = (up.to_string(), "escalated");
         } else if !project_id.is_empty()
-            && let Some(advice) = core.memory.advise_tier(&core.store, &project_id, task, &asked)
+            && let Some(advice) = core.memory.advise_tier(&core.store, &memory, task, &asked)
         {
             route_note = Some(format!("Adjusted tier {asked} -> {} from past runs ({}).", advice.tier, advice.reason));
             asked = advice.tier;
@@ -1214,13 +1330,13 @@ fn delegate(
         }
     }
     let check = check_line(task);
-    let tree = core.lock().thread(parent).and_then(|p| p.cwd.clone()).filter(|_| !isolate).unwrap_or_else(|| repo.clone());
+    let tree = core.lock().thread(parent).and_then(|p| p.cwd.clone()).filter(|_| !isolate && !elsewhere).unwrap_or_else(|| repo.clone());
     route(&asked, provider, "default")?;
     let key = key.map(|key| (parent.to_string(), key.to_string()));
     let found = if pack && !repo.is_empty() { graph::relevant(&tree, task, 8) } else { vec![] };
     let parent_allows_memory = core.lock().thread(parent).is_some_and(|p| !p.walled && !p.fixing());
     let mem_hints = if pack && parent_allows_memory && !project_id.is_empty() {
-        core.memory.context_hints(&core.store, &project_id, task, parent, 700)
+        core.memory.context_hints(&core.store, &memory, task, parent, 700)
     } else {
         String::new()
     };
@@ -1252,13 +1368,13 @@ fn delegate(
             if let Some(c) = &p.captain {
                 let asked = p.items.iter().rposition(|i| i.kind == Kind::User && i.detail.is_empty()).unwrap_or(0);
                 let used = p.items[asked..].iter().filter(|i| matches!(i.kind, Kind::Child { .. })).count();
-                let reused = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).is_some_and(|w| w.scout == scout && w.fixing() == p.fixing());
+                let reused = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).is_some_and(|w| w.scout == scout && w.fixing() == p.fixing() && w.project == project_id);
                 if !reused && used >= usize::from(c.crew_limit) {
                     return Err(format!("this captain's crew limit is {} per task; finish with the crew you have or do it yourself", c.crew_limit).into());
                 }
             }
             // A read-only request never reuses a worker that can write, nor the reverse.
-            if let Some(worker) = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).filter(|w| w.scout == scout && w.fixing() == p.fixing()) {
+            if let Some(worker) = key.as_ref().and_then(|key| st.thread(keys.get(key)?)).filter(|w| w.scout == scout && w.fixing() == p.fixing() && w.project == project_id) {
                 let notice = provider
                     .filter(|p| !st.settings.prefs(*p).enabled)
                     .map(|p| format!("{} is disabled. Reusing the existing worker on {}.", p.name(), worker.provider.name()));
@@ -1272,7 +1388,7 @@ fn delegate(
             }
             // Isolated workers cannot collide with a shared-tree one, so only shared-tree siblings count.
             let siblings: Vec<(String, String)> =
-                st.children(parent).filter(|c| c.busy() && st.own_worktree(c).is_none()).map(|c| (c.id.clone(), c.name.clone())).collect();
+                st.children(parent).filter(|c| c.busy() && c.project == project_id && st.own_worktree(c).is_none()).map(|c| (c.id.clone(), c.name.clone())).collect();
             let auto = p.auto;
             let routing = st.settings.task_routing || auto;
             let busy_models: Vec<_> = st.children(parent).filter(|c| routing && c.busy()).map(|c| (c.provider, c.model.clone())).collect();
@@ -1280,7 +1396,7 @@ fn delegate(
             if fixed && !st.settings.prefs(p.provider).enabled {
                 return Err(format!("{} is disabled in settings", p.provider.name()).into());
             }
-            (p.project.clone(), siblings, p.provider, p.model.clone(), p.effort.clone(), fixed, busy_models, auto)
+            (project_id.clone(), siblings, p.provider, p.model.clone(), p.effort.clone(), fixed, busy_models, auto)
         };
         let lead = if fixed || auto { None } else { model_rank(core, lead_provider, &lead_model) };
         // Check while dispatch is serialized, including after any asynchronous worktree preparation.
@@ -1360,7 +1476,7 @@ fn delegate(
             t.ask_push = ask_push;
             t.effort = if fixed { lead_effort } else { Some(effort).filter(|e| !e.is_empty()) };
             t.tier = (!fixed).then(|| tier.into());
-            t.cwd = worktree.take().map(|(path, _)| path).or(shared);
+            t.cwd = worktree.take().map(|(path, _)| path).or(shared.filter(|_| !elsewhere));
             t.scout = scout;
             t.harness.task = task.to_string();
         });
@@ -1492,7 +1608,7 @@ fn overlaps(st: &State, t: &Thread) -> Vec<Value> {
     let Some(lead) = t.parent.as_deref() else { return vec![] };
     let mut out = vec![];
     for path in &t.touched_paths {
-        for other in st.children(lead).filter(|o| o.id != t.id && o.touched_paths.contains(path)) {
+        for other in st.children(lead).filter(|o| o.id != t.id && o.project == t.project && o.touched_paths.contains(path)) {
             out.push(json!({"path": path, "with": other.name}));
         }
     }
@@ -1526,7 +1642,7 @@ fn report(core: &Core, coordination: &Coordination, thread: &str, text: &str) ->
     let (project, lead, name, fixing) = {
         let st = core.lock();
         let t = st.thread(thread).ok_or("thread is gone")?;
-        (t.project.clone(), t.parent.clone().ok_or("only a worker has a lead to report to")?, t.name.clone(), t.fixing())
+        (st.main_project(&t.project).to_string(), t.parent.clone().ok_or("only a worker has a lead to report to")?, t.name.clone(), t.fixing())
     };
     let text = text.trim();
     if text.is_empty() || text.chars().count() > REPORT_CHARS {
@@ -1564,7 +1680,7 @@ fn judge(core: &Core, lead: &str, id: &str, passed: bool) -> Result<(), String> 
         if worker.busy() {
             return Err("wait for the worker to finish before judging its result".into());
         }
-        worker.project.clone()
+        st.main_project(&worker.project).to_string()
     };
     if !core.memory.judge(&core.store, &project, id, passed) {
         return Err("leo recorded no run for this worker, so there is nothing to judge".into());
@@ -1826,7 +1942,7 @@ fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
         let t = st.thread(thread).ok_or("thread is gone")?;
         // Workers share their lead's `swarm` blackboard scope; leads own their own scope.
         let scope = t.parent.clone().unwrap_or_else(|| t.id.clone());
-        (t.project.clone(), scope, t.scout || t.is_worker() || t.fixing(), t.fixing())
+        (st.main_project(&t.project).to_string(), scope, t.scout || t.is_worker() || t.fixing(), t.fixing())
     };
     if project.is_empty() {
         return Err("this thread has no project".into());
@@ -1973,6 +2089,12 @@ fn run_with(
             }
             Ok(value)
         })))?;
+        let (c, t, cap) = (core.clone(), thread.to_string(), return_cap.clone());
+        g.set("__project", host(Box::new(move |v| {
+            let value = project_call(&c, &t, &v)?;
+            cap.set(cap.get().max(value.to_string().len()));
+            Ok(value)
+        })))?;
         let (c, t) = (core.clone(), thread.to_string());
         let reports = coordination.clone();
         g.set(
@@ -2018,7 +2140,10 @@ fn run_with(
                 // LEO_NO_PACK turns default packs off for the bench/eval A/B.
                 let pack = v["pack"].as_bool().unwrap_or(std::env::var_os("LEO_NO_PACK").is_none());
                 let task = v["task"].as_str().unwrap_or_default();
-                let (id, notices, start) = delegate(&c, &shared, &t, task, tier, provider, v["key"].as_str(), isolate, scout, pack, profile.as_ref(), deadline)?;
+                let (id, notices, start) = delegate(&c, &shared, &t, task, tier, provider, v["key"].as_str(), isolate, scout, pack, profile.as_ref(), v["repo"].as_str(), deadline)?;
+                if v["connectors"].as_bool() == Some(true) {
+                    c.edit(&id, |t| t.connectors = !t.walled && !t.fixing());
+                }
                 if let Some(start) = start {
                     launch(&c, &id, start);
                 }
@@ -2219,6 +2344,11 @@ const leo = Object.freeze({
     wait: (id, seconds, project) => __call(__captains, { op: 'wait', id, seconds, project }),
     stop: (id, project) => __call(__captains, { op: 'stop', id, project }),
     propose: (o) => __call(__captains, { ...o, op: 'propose' }),
+  }),
+  project: Object.freeze({
+    repos: () => __call(__project, { op: 'repos' }),
+    threads: () => __call(__project, { op: 'threads' }),
+    read: (id) => __call(__project, { op: 'read', id }),
   }),
   delegate: (o) => __call(__delegate, o),
   wait: (id, seconds, o) => __call(__wait, { ids: [id], ...__opts(seconds, o) })[0],
@@ -2491,7 +2621,7 @@ mod tests {
         );
         let task = "Fix codex handshake timeout during server shutdown and verify all unit tests pass cleanly.";
         let coordination = Coordination::default();
-        let (child_id, notices, _) = delegate(&c, &coordination, &lead, task, None, None, None, false, false, true, None, Instant::now() + RUN_LIMIT).unwrap();
+        let (child_id, notices, _) = delegate(&c, &coordination, &lead, task, None, None, None, false, false, true, None, None, Instant::now() + RUN_LIMIT).unwrap();
         assert!(notices.iter().any(|n| n.contains("medium -> large")), "notices={notices:?}");
         let meta = coordination.meta.lock().unwrap().get(&child_id).cloned().unwrap();
         assert_eq!(meta["tier_source"], "learned");
@@ -2979,7 +3109,7 @@ mod tests {
         let lead = lead_in(&c, &repo);
         let coordination = Coordination::default();
         std::thread::scope(|scope| {
-            let isolated = scope.spawn(|| delegate(&c, &coordination, &lead, TASK, None, None, None, true, false, false, None, Instant::now() + RUN_LIMIT));
+            let isolated = scope.spawn(|| delegate(&c, &coordination, &lead, TASK, None, None, None, true, false, false, None, None, Instant::now() + RUN_LIMIT));
             let deadline = Instant::now() + Duration::from_secs(5);
             while !ready.exists() {
                 assert!(Instant::now() < deadline, "checkout hook did not start");

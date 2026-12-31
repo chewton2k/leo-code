@@ -467,10 +467,11 @@ fn action(name: &str, input: &Value) -> Option<(&'static str, Value)> {
     })
 }
 
-fn sandbox(cwd: &str, tokens: &Path, walls: &[PathBuf], fixing: bool) -> Result<sdk::rpc::SandboxConfig, String> {
+fn sandbox(cwd: &str, tokens: &Path, walls: &[PathBuf], reach: &crate::state::Reach, fixing: bool) -> Result<sdk::rpc::SandboxConfig, String> {
     let folder = gate::resolve(Path::new(cwd));
     let mut kept: Vec<_> = [".git", ".claude", ".codex", ".agents", ".copilot", ".mcp.json"].map(|name| folder.join(name)).into();
     kept.extend([crate::state::git_entry(&folder), crate::state::git_common_dir(&folder)].into_iter().flatten().map(|p| gate::resolve(&p)));
+    kept.extend(reach.read_only(&[".git"]));
     if fixing {
         kept.extend(crate::git::guarded(cwd));
     }
@@ -480,10 +481,10 @@ fn sandbox(cwd: &str, tokens: &Path, walls: &[PathBuf], fixing: bool) -> Result<
         hidden.extend(crate::state::SECRETS.map(|name| home.join(name)));
         kept.extend([".cargo", ".rustup"].map(|name| home.join(name)));
     }
-    confinement(&hidden, &kept, true)
+    confinement(&hidden, &kept, &reach.open, true)
 }
 
-fn confinement(hidden: &[PathBuf], kept: &[PathBuf], writable: bool) -> Result<sdk::rpc::SandboxConfig, String> {
+fn confinement(hidden: &[PathBuf], kept: &[PathBuf], repos: &[PathBuf], writable: bool) -> Result<sdk::rpc::SandboxConfig, String> {
     serde_json::from_value(json!({
         "enabled": true,
         "allowBypass": false,
@@ -491,7 +492,7 @@ fn confinement(hidden: &[PathBuf], kept: &[PathBuf], writable: bool) -> Result<s
         "addCurrentWorkingDirectory": writable,
         "sandboxMcpServers": false,
         "userPolicy": {
-            "filesystem": {"deniedPaths": hidden, "readonlyPaths": kept},
+            "filesystem": {"deniedPaths": hidden, "readonlyPaths": kept, "readwritePaths": repos},
             "network": {"allowOutbound": false, "allowLocalNetwork": false},
             "seatbelt": {"keychainAccess": false},
         },
@@ -564,7 +565,7 @@ impl Host {
             let st = self.core.lock();
             st.thread(&self.id).map(|t| (st.walls(t, self.core.store.dir()), t.fixing())).unwrap_or_default()
         };
-        permissions.sandbox = Some(sandbox(cwd, endpoint.dir(), &walls, fixing)?);
+        permissions.sandbox = Some(sandbox(cwd, endpoint.dir(), &walls, &self.core.reach(&self.id), fixing)?);
         let _ = self.walls.set(walls);
         hooks.handlers = Some(self.clone());
         permissions.on_request = Some(self.clone());
@@ -658,9 +659,10 @@ impl Host {
             input["file_path"] = json!(file);
         }
         let cmd = input["command"].as_str().unwrap_or_default();
-        let verdict = gate::judge_for(&t, tool, &input, &cwd);
-        let verdict = if self.core.lock().auto_approves(&self.id) { gate::autonomous(verdict) } else { verdict };
-        match verdict.max(gate::publish_guard(&t, tool, cmd)).max(gate::fix_guard(&t, tool, &input, &cwd)) {
+        let verdict = gate::judge_for(&t, tool, &input, gate::Bounds::new(&cwd, &self.core.reach(&self.id).open));
+        let free = self.core.lock().runs_free(&self.id);
+        let foreign = gate::foreign_guard(tool == "Bash" && self.core.runs_foreign_code(&self.id), free, cmd, &cwd);
+        match gate::settle(verdict, free).max(foreign).max(gate::publish_guard(&t, tool, cmd)).max(gate::fix_guard(&t, tool, &input, &cwd)) {
             Verdict::Block(why) => {
                 self.core
                     .edit_turn(&self.id, self.turn, |t| t.items.push(Item::new(Kind::Notice, format!("Copilot blocked {tool}: {why}"))));
@@ -1187,7 +1189,7 @@ impl Reader {
         tools: &mut sdk::SessionToolOptions,
     ) -> Result<(), String> {
         tools.available_tools = Some(self.folder.iter().map(|_| "builtin:view".into()).collect());
-        permissions.sandbox = Some(confinement(&self.hidden, self.folder.as_slice(), false)?);
+        permissions.sandbox = Some(confinement(&self.hidden, self.folder.as_slice(), &[], false)?);
         hooks.handlers = Some(self.clone());
         permissions.on_request = Some(self);
         Ok(())
@@ -1370,7 +1372,7 @@ mod tests {
         let mut bare = Reader::new(None, Some(&home), &dir.0.join("mcp")).unwrap();
         bare.session = OnceLock::from(SessionId::new("test"));
         assert_eq!(hook(&bare, "test", &real, "view", json!({"path":"src/a.rs"})), "deny");
-        let sandboxed = serde_json::to_value(confinement(&r.hidden, r.folder.as_slice(), false).unwrap()).unwrap();
+        let sandboxed = serde_json::to_value(confinement(&r.hidden, r.folder.as_slice(), &[], false).unwrap()).unwrap();
         assert_eq!(sandboxed["addCurrentWorkingDirectory"], json!(false));
         assert!(sandboxed["userPolicy"]["filesystem"]["deniedPaths"].as_array().unwrap().contains(&json!(home.join(".ssh"))));
     }
@@ -1412,14 +1414,14 @@ mod tests {
         h.core.edit(&h.id, |t| t.walled = true);
         assert!(h.permit("view", &json!({"path": "notes"}), false).await);
         assert!(!h.permit("view", &theirs, false).await);
-        let config = serde_json::to_value(sandbox("/tmp", &other.0, &[other.0.join("wall")], true).unwrap()).unwrap();
+        let config = serde_json::to_value(sandbox("/tmp", &other.0, &[other.0.join("wall")], &Default::default(), true).unwrap()).unwrap();
         assert!(config["userPolicy"]["filesystem"]["deniedPaths"].as_array().unwrap().contains(&json!(other.0.join("wall"))));
     }
 
     #[test]
     fn the_sandbox_closes_developer_folders_and_secrets() {
         let dir = TestDir::new();
-        let config = serde_json::to_value(sandbox(dir.0.to_str().unwrap(), &dir.0, &[], false).unwrap()).unwrap();
+        let config = serde_json::to_value(sandbox(dir.0.to_str().unwrap(), &dir.0, &[], &Default::default(), false).unwrap()).unwrap();
         assert_eq!((&config["allowDevToolAccess"], &config["allowBypass"]), (&json!(false), &json!(false)));
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
         let listed = |key: &str, path: &str| config["userPolicy"]["filesystem"][key].as_array().unwrap().contains(&json!(home.join(path)));

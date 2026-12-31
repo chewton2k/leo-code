@@ -121,6 +121,10 @@ const RECHECK: &str = "Your confidence went";
 const REPLY: &str = "[leo] Reply to the person with a short summary now; do no more work.";
 /// Automatic turns allowed since the person last wrote.
 const MAX_POKES: u32 = 10;
+
+fn poke_limit() -> String {
+    format!("Stopped following up: {MAX_POKES} automatic turns since your last message")
+}
 pub(crate) const MEASUREMENT_CANCELLED: &str = "Measurement cancelled";
 
 /// Idle threads whose task is still going: its goal is being measured, or its workers or jobs will wake it.
@@ -259,7 +263,7 @@ pub(crate) fn follow_up(t: &Thread, children_busy: bool, auto_continue: bool, no
     let next = if next == FollowUp::None && auto_continue && auto && silent && !replied { FollowUp::Reply } else { next };
     let starts = matches!(next, FollowUp::Recheck(_) | FollowUp::Measure | FollowUp::Nudge(_) | FollowUp::Reply);
     if starts && h.pokes >= MAX_POKES {
-        return FollowUp::Stop(format!("Stopped following up: {MAX_POKES} automatic turns since your last message"));
+        return FollowUp::Stop(poke_limit());
     }
     next
 }
@@ -1296,10 +1300,49 @@ impl Core {
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
-            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default() });
+            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None });
             self.store.save_meta(st);
             id
         })
+    }
+
+    pub fn open_main_project(&self, path: &str) -> String {
+        let main = self.open_project(path);
+        self.find_repos(&main, true);
+        main
+    }
+
+    pub fn find_repos(&self, main: &str, reopen: bool) {
+        let Some(folder) = self.lock().project(main).filter(|p| p.parent.is_none()).map(|p| p.path.clone()) else { return };
+        let known: Vec<(String, Option<String>, String)> = self.lock().projects.iter().map(|p| (p.path.clone(), p.parent.clone(), p.id.clone())).collect();
+        for repo in crate::git::repos_in(&folder) {
+            let same = |path: &str| path == repo || std::fs::canonicalize(path).is_ok_and(|a| std::fs::canonicalize(&repo).is_ok_and(|b| a == b));
+            let id = match known.iter().find(|(path, ..)| same(path)) {
+                Some((_, Some(parent), _)) if parent != main || !reopen => continue,
+                Some((_, _, id)) => id.clone(),
+                None => self.open_project(&repo),
+            };
+            let joined = self.update(|st| {
+                let p = st.projects.iter_mut().find(|p| p.id == id)?;
+                p.archived = false;
+                let new = p.parent.replace(main.to_string()).is_none();
+                self.store.save_meta(st);
+                Some(new)
+            });
+            if joined == Some(true) {
+                self.memory.join(&self.store, &id, main);
+            }
+        }
+    }
+
+    pub fn refresh_repos(&self) {
+        let mains: Vec<String> = {
+            let st = self.lock();
+            st.projects.iter().filter(|p| !p.archived && st.holds_repos(&p.id)).map(|p| p.id.clone()).collect()
+        };
+        for main in mains {
+            self.find_repos(&main, false);
+        }
     }
 
     pub fn new_thread(&self, project: &str, provider: Provider, model: &str, parent: Option<&str>) -> String {
@@ -1746,6 +1789,17 @@ impl Core {
         sessions.iter().for_each(|session| crate::codex::clean_shells(self, session));
     }
 
+    pub(crate) fn reach(&self, thread: &str) -> crate::state::Reach {
+        let mut reach = {
+            let st = self.lock();
+            st.thread(thread).map(|t| st.reach(t)).unwrap_or_default()
+        };
+        if !reach.open.is_empty() && self.runs_foreign_code(thread) {
+            reach.open.clear();
+        }
+        reach
+    }
+
     /// Whether this thread, or one it works for, is in a worktree of a pull request from a fork.
     pub(crate) fn runs_foreign_code(&self, thread: &str) -> bool {
         let folders: Vec<(String, String)> = {
@@ -1756,7 +1810,7 @@ impl Core {
         folders.iter().any(|(repo, path)| crate::git::managed_worktree(repo, path).is_some_and(|branch| branch.starts_with(crate::git::FORK_BRANCH)))
     }
 
-    fn start_request(&self, t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
+    fn start_request(&self, t: &mut Thread, main: &str, text: String, images: Vec<String>) -> TurnStart {
         let compact = matches!(t.provider, Provider::Codex | Provider::Copilot) && text == "/compact" && images.is_empty();
         if let Some(c) = &t.captain {
             t.ask_push = !c.push || text.starts_with(JOB_PREFIX);
@@ -1771,7 +1825,7 @@ impl Core {
             t.harness.pull.fixing = Some(crate::state::Fixing { turn: t.turn + 1, from: None, ..Default::default() });
         }
         if !t.is_worker() && !t.walled && !t.fixing() && !t.project.is_empty() && t.recall.is_none() && !text.starts_with('/') && !replied(t) {
-            let hints = self.memory.context_hints(&self.store, &t.project, &crate::github::shown(&text), &t.id, 1200);
+            let hints = self.memory.context_hints(&self.store, main, &crate::github::shown(&text), &t.id, 1200);
             t.recall = (!hints.is_empty()).then(|| format!("{}\n{hints}", crate::memory::HINTS_HEADER));
         }
         if let Some(remote) = self.remote.get().filter(|_| t.fixing()) {
@@ -1837,9 +1891,10 @@ impl Core {
                 None
             } else {
                 let next = st.thread(thread).and_then(|t| auto_next(st, t));
+                let main = note_project(st, thread);
                 let t = st.thread_mut(thread)?;
                 let why = self.auto_apply(t, next);
-                let start = self.start_request(t, text, images);
+                let start = self.start_request(t, &main, text, images);
                 set_why(t, why);
                 self.save_thread(t);
                 Some(start)
@@ -3072,7 +3127,7 @@ impl Core {
     /// Archive or restore a project; its threads go with it.
     pub fn set_project_archived(&self, project: &str, archived: bool) {
         self.update(|st| {
-            if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
+            for p in st.projects.iter_mut().filter(|p| p.id == project || p.parent.as_deref() == Some(project)) {
                 p.archived = archived;
             }
             self.store.save_meta(st);
@@ -3100,20 +3155,33 @@ impl Core {
         for id in self.project_tops(project) {
             self.delete_inner(&id, force);
         }
+        let gone = self.with_repos(project);
         self.update(|st| {
-            st.schedules.retain(|s| s.project != project);
-            st.threads.retain(|t| t.project != project);
-            st.projects.retain(|p| p.id != project);
+            st.schedules.retain(|s| !gone.contains(&s.project));
+            st.threads.retain(|t| !gone.contains(&t.project));
+            let inside = |p: &Project| p.id == project && p.parent.is_some();
+            st.projects.retain(|p| !gone.contains(&p.id) || inside(p));
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
+                p.archived = true;
+            }
             self.store.save_meta(st);
         });
-        self.memory.forget(&self.store, project);
-        self.forget_pr_findings(project);
+        for id in &gone {
+            self.memory.forget(&self.store, id);
+            self.forget_pr_findings(id);
+        }
+    }
+
+    fn with_repos(&self, project: &str) -> Vec<String> {
+        let st = self.lock();
+        std::iter::once(project.to_string()).chain(st.repos(project).map(|p| p.id.clone())).collect()
     }
 
     fn project_tops(&self, project: &str) -> Vec<String> {
+        let within = self.with_repos(project);
         let st = self.lock();
         let orphan = |t: &Thread| t.side_of.as_deref().is_none_or(|source| st.thread(source).is_none());
-        st.threads.iter().filter(|t| t.project == project && t.parent.is_none() && orphan(t)).map(|t| t.id.clone()).collect()
+        st.threads.iter().filter(|t| within.contains(&t.project) && t.parent.is_none() && orphan(t)).map(|t| t.id.clone()).collect()
     }
 
     /// Err naming every worktree of `tops` and their workers that has uncommitted changes or unmerged
@@ -3412,7 +3480,7 @@ impl Core {
             return None;
         }
         let proj = st.project(&t.project)?;
-        (!proj.archived).then(|| proj.id.clone())
+        (!proj.archived).then(|| st.main_project(&proj.id).to_string())
     }
 
     pub fn save_rule(
@@ -3563,9 +3631,12 @@ fn overwrite_clash(st: &State, editor: &Thread, path: &str, now: i64) -> Option<
     if editor.touched_paths.iter().any(|p| p == path) {
         return None;
     }
+    let place = |t: &Thread, path: &str| std::path::Path::new(&thread_dir(st, t)).join(path);
+    let (group, target) = (st.main_project(&editor.project), place(editor, path));
     st.threads
         .iter()
-        .find(|r| r.id != editor.id && r.project == editor.project && r.cwd == editor.cwd && r.touched_paths.iter().any(|p| p == path) && (r.busy() || now - r.last_active < 600))
+        .filter(|r| r.id != editor.id && (r.busy() || now - r.last_active < 600) && st.main_project(&r.project) == group)
+        .find(|r| r.touched_paths.iter().any(|p| place(r, p) == target))
         .map(|r| r.name.clone())
 }
 
@@ -3627,6 +3698,7 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         touched_paths: vec![],
         change_trees: Default::default(),
         scout: false,
+        connectors: false,
         walled,
         captain: None,
         ask_push: false,
@@ -3637,7 +3709,7 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         resume_text: None,
         handoff: None,
         inherited: None,
-        recall: None,
+        recall: None, project_note: None,
         pair: None,
         side_of: None,
         harness: Default::default(),
@@ -3905,6 +3977,15 @@ fn replied(t: &Thread) -> bool {
     t.items.iter().any(|i| i.kind == Kind::Assistant)
 }
 
+fn note_project(st: &mut State, thread: &str) -> String {
+    let Some(t) = st.thread(thread) else { return String::new() };
+    let (main, note) = (st.main_project(&t.project).to_string(), st.project_note(t));
+    if let Some(t) = st.thread_mut(thread) {
+        t.project_note = note;
+    }
+    main
+}
+
 fn turn_prompt(t: &Thread, text: &str) -> String {
     let prompt = t.handoff.as_deref().map_or_else(|| text.to_string(), |h| format!("{h}\n\n{text}"));
     let prompt = match &t.recall {
@@ -3922,9 +4003,13 @@ fn turn_prompt(t: &Thread, text: &str) -> String {
     };
     let notes = if text.starts_with('/') { String::new() } else { unheard_notes(t) };
     let prompt = if notes.is_empty() { prompt } else { format!("{prompt}\n\n{notes}") };
+    if t.session.is_some() || text.starts_with('/') {
+        return prompt;
+    }
+    let prompt = t.project_note.as_ref().map_or_else(|| prompt.clone(), |note| format!("{prompt}\n\n{note}"));
     match &t.captain {
-        Some(c) if t.session.is_none() && !text.starts_with('/') => format!("{prompt}\n\n{}", captain_brief(c, t.project.is_empty())),
-        _ => prompt,
+        Some(c) => format!("{prompt}\n\n{}", captain_brief(c, t.project.is_empty(), t.project_note.is_some())),
+        None => prompt,
     }
 }
 
@@ -3954,11 +4039,13 @@ fn apply_captain(st: &mut State, thread: &str, captain: Captain) {
     t.captain = Some(captain);
 }
 
-fn captain_brief(c: &Captain, home: bool) -> String {
+fn captain_brief(c: &Captain, home: bool, reaches: bool) -> String {
     let mut brief = if c.chief {
         format!("[leo] You are {}, the chief captain. The user talks to you. Hand work to the captain that owns it with leo.captains (list, send, wait), check what comes back, and report plainly. If no captain fits, do small things yourself, or suggest one by calling leo.captains.propose; only that call suggests a captain, naming one in your reply does nothing.", c.name)
     } else if home {
         format!("[leo] You are {}, a standing {} captain.", c.name, c.role.to_lowercase())
+    } else if reaches {
+        format!("[leo] You are {}, a standing {} captain for this whole project. Plan across its repositories and hand each one's work to a worker there.", c.name, c.role.to_lowercase())
     } else {
         format!("[leo] You are {}, a standing {} captain, working in your own copy of this project. Other folders are closed to you.", c.name, c.role.to_lowercase())
     };
@@ -6813,7 +6900,7 @@ pub(crate) mod tests {
             t.effort = Some("high".into());
             t.items.push(Item::new(Kind::User, "earlier"));
             let why = core.auto_apply(t, Some(early));
-            core.start_request(t, "add a test".into(), vec![]);
+            core.start_request(t, "", "add a test".into(), vec![]);
             set_why(t, why);
         });
         {
