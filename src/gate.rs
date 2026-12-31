@@ -670,6 +670,7 @@ pub(crate) fn judge_command_in(cmd: &str, project: &str, mut cwd: Option<&Path>)
     if let Some(inner) = crate::compact::unwrap(cmd) {
         return judge_command_in(&inner, project, cwd);
     }
+    let start = cwd;
     let readers = read_only(cmd);
     let own = if names_saved_state(cmd, cwd, readers) { Verdict::Block("touches Leo's saved state") } else { Verdict::Allow };
     // Keep backticks on their operands so a deletion using substitution stays unresolved.
@@ -685,7 +686,55 @@ pub(crate) fn judge_command_in(cmd: &str, project: &str, mut cwd: Option<&Path>)
     if cmd.replace(char::is_whitespace, "").contains(":(){") {
         verdict = verdict.max(Verdict::Block("is a fork bomb"));
     }
+    if let Some(bare) = unhidden(cmd) {
+        verdict = verdict.max(judge_command_in(&bare, project, start));
+    }
     verdict
+}
+
+/// The command as the shell reads it past what `shell_split` cannot: comments, `$'…'` and joined lines.
+/// None when there is nothing of the kind.
+fn unhidden(cmd: &str) -> Option<String> {
+    let mut out = String::with_capacity(cmd.len());
+    let mut chars = cmd.chars().peekable();
+    let mut quote = None;
+    let mut word_start = true;
+    while let Some(c) = chars.next() {
+        let starts = std::mem::replace(&mut word_start, false);
+        match (quote, c) {
+            (open, '\\') if open != Some('\'') => match chars.next() {
+                Some('\n') => word_start = starts,
+                Some(next) => out.extend(['\\', next]),
+                None => out.push('\\'),
+            },
+            (Some(open), close) if open == close => {
+                quote = None;
+                out.push(c);
+            }
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                out.push(c);
+            }
+            (None, '#') if starts => while chars.next_if(|c| *c != '\n').is_some() {},
+            (None, '$') if chars.next_if_eq(&'$').is_some() => out.push_str("$$"),
+            (None, '$') if chars.next_if_eq(&'\'').is_some() => {
+                out.push('\'');
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\'' => break,
+                        '\\' => out.extend(chars.next().filter(|c| !matches!(c, '\'' | '\\'))),
+                        c => out.push(c),
+                    }
+                }
+                out.push('\'');
+            }
+            _ => {
+                word_start = quote.is_none() && (c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>'));
+                out.push(c);
+            }
+        }
+    }
+    (out != cmd).then_some(out)
 }
 
 fn operand_parts(word: &str, dir: Option<&[String]>, data: &str) -> Option<Vec<String>> {
@@ -1005,9 +1054,9 @@ fn git_reads(args: &[&str]) -> bool {
 fn read_only(cmd: &str) -> bool {
     let cmd = without_discards(cmd);
     // ANSI-C quoting and a quote inside a comment both hide later commands from the lexer.
-    !cmd.contains('`') && !cmd.contains("$(") && !cmd.contains("${") && !cmd.contains("$'")
+    !cmd.contains('`') && !cmd.contains("$(") && !cmd.contains("${") && !cmd.contains("$'") && !cmd.contains("\\\n")
         && !(cmd.contains('#') && cmd.contains('\n'))
-        && shell_split(&cmd, |ch| matches!(ch, '<' | '>')).count() == 1
+        && shell_split(&cmd, |ch| matches!(ch, '<' | '>' | '(' | '{')).count() == 1
         && shell_split(&cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n')).all(reader)
 }
 
@@ -1017,7 +1066,7 @@ fn without_discards(cmd: &str) -> String {
         let mut from = 0;
         while let Some(at) = out[from..].find(discard).map(|n| n + from) {
             let end = at + discard.len();
-            if out[end..].chars().next().is_none_or(|c| c.is_whitespace() || matches!(c, ';' | '|' | '&')) {
+            if !out[..at].ends_with('\\') && out[end..].chars().next().is_none_or(|c| c.is_whitespace() || matches!(c, ';' | '|' | '&')) {
                 out.replace_range(at..end, "");
                 from = at;
             } else {
@@ -1344,6 +1393,7 @@ mod tests {
             "find . -\"exec\" touch x {} +", "find . -\\exec touch x {} +", "rg --p\"re\"=sh x", "git diff --o\"utput=f\"", "find . -'delete'",
             "sed -n 'w x' a", "sed -n '1p' -i a", "sed '1p' a", "git grep -Ovim x", "git grep -nO x", "git grep --open-files-in-pager=sh x", "git grep --textconv x",
             "ls 2>/dev/nullx", "echo x >/dev/null", "cat a >f", "cat a 2>err", "cat $'a\\'' ; rm x ; echo '", "ls # '\nrm x # '", "git blame --output=f a",
+            "ls \\ 2>&1;touch x", "cat \"$\\\n(touch x)\"", "cat =(touch x)", "ls *(e:'touch x':)", "find . -{delete,print}", "git grep --{open-files-in-pager=sh,} x",
         ] {
             assert_eq!(bash(bad), "block", "{bad}");
         }
@@ -1352,6 +1402,20 @@ mod tests {
         }
         let plain = thread(Some("x"), false);
         assert_eq!(judge_for(&plain, "Bash", &json!({"command": "sed -i s/a/b/ f"}), "/tmp"), Verdict::Allow);
+    }
+
+    #[test]
+    fn comments_ansi_quotes_and_joined_lines_hide_no_command() {
+        let p = Project::new();
+        let judged = |cmd: &str| kind(judge_command(cmd, &p.0.to_string_lossy()));
+        assert_eq!(judged("echo $'a\\'' ; git reset --hard ; echo \"'\""), "ask");
+        assert_eq!(judged("ls # '\nrm -rf ~"), "block");
+        assert_eq!(judged("git reset --ha\\\nrd"), "ask");
+        assert_eq!(judged("echo ${x:- #}; rm -rf ~"), "block");
+        assert_eq!(judged("$'rm' -rf ~"), "block");
+        for fine in ["git commit -m \"fix #12, don't retry\"", "echo $# ${#x} a#b # done", "printf $'a\\nb'"] {
+            assert_eq!(judged(fine), "allow", "{fine}");
+        }
     }
 
     struct Project(PathBuf);
