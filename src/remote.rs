@@ -1786,7 +1786,7 @@ fn set_cached_totals(remote: &Remote, cwd: &str, found: Option<(usize, usize)>) 
 fn plan_offer_json(state: &State, signed: [bool; Provider::ALL.len()], t: &Thread) -> Value {
     let Some(steps) = crate::core::opinion::plan_offer(t) else { return Value::Null };
     let mut reviewers = crate::core::pr_helper::available(&state.settings, signed);
-    reviewers.retain(|&p| t.independent(p));
+    reviewers.retain(|&p| t.independent(p, &state.settings.copilot.model));
     let Some(by) = crate::core::auto_reviewer(state, t.provider, |p| reviewers.contains(&p)) else {
         return Value::Null;
     };
@@ -4755,7 +4755,7 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                         let state = core.lock();
                         let t = visible(&state, id).ok_or(404u16)?;
                         let allowed = crate::core::pr_helper::available(&state.settings, signed);
-                        if !allowed.contains(&by) || !t.independent(by) {
+                        if !allowed.contains(&by) || !t.independent(by, &state.settings.copilot.model) {
                             return Err(409);
                         }
                         let offer = crate::core::opinion::plan_offer(t).is_some();

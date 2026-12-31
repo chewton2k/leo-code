@@ -988,6 +988,12 @@ mod tests {
 
     #[test]
     fn guarded_covers_leo_worktree_git_files_from_the_repo_root() {
+        for path in [".github/skills/run/SKILL.md", "a/.GitHub/Instructions/x.instructions.md", ".github/copilot-instructions.md", ".copilot/x"] {
+            assert!(crate::git::loads_by_name(Path::new(path)), "{path}");
+        }
+        for path in [".github/workflows/ci.yml", "skills/run.rs", "src/github/instructions.rs"] {
+            assert!(!crate::git::loads_by_name(Path::new(path)), "{path}");
+        }
         let rig = Rig::new();
         let real = |path: String| Path::new(&path).canonicalize().unwrap();
         let guarded = crate::git::guarded(&rig.at("repo"));

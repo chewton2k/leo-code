@@ -202,7 +202,12 @@ fn price_model(model: &str) -> &str {
 
 impl Row {
     fn price(&self) -> Option<Price> {
-        let model = price_model(&self.model);
+        let mut model = price_model(&self.model);
+        let normalized;
+        if self.provider == Provider::Copilot && model.starts_with("claude-") {
+            normalized = model.replace('.', "-");
+            model = &normalized;
+        }
         let (_, base) = PRICES.iter().find(|(name, _)| *name == model)?;
         let mut prompt = 1.0;
         let mut output = 1.0;
@@ -244,8 +249,7 @@ impl Row {
                 }
             }
             Provider::Agy if model == "gemini-3.8-flash" && self.at < GEMINI_38_FLASH_2027 => 0.5,
-            Provider::Agy => 1.0,
-            Provider::Copilot => return None,
+            Provider::Agy | Provider::Copilot => 1.0,
         };
         Some(Price {
             input: base.input * prompt * multiplier,
@@ -477,6 +481,17 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
     cache.files.retain(|path, _| seen.contains(path.as_str()));
     if dirty || cache.files.len() != before {
         save_cache(store, &cache);
+    }
+
+    let copilot = store.copilot_usage_path();
+    if copilot.try_exists()? {
+        for_each_line(&copilot, |line| {
+            if let Ok(row) = serde_json::from_slice::<Row>(line)
+                && row.provider == Provider::Copilot && row.at >= since_unix
+            {
+                rows.push(row);
+            }
+        })?;
     }
 
     rows.retain(|row| row.at >= since_unix && !row.tokens.is_empty());
@@ -1205,6 +1220,16 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn copilot_model_names_get_the_api_price() {
+        let cost = |model: &str| {
+            let tokens = Tokens { input: 1_000, output: 1_000, ..Default::default() };
+            Row { provider: Provider::Copilot, session: "s".into(), at: 0, model: model.into(), tokens, pricing: Default::default() }.cost()
+        };
+        assert!(cost("claude-sonnet-4.6").is_some());
+        assert!(cost("unknown").is_none());
+    }
 
     struct TempDir(PathBuf);
 

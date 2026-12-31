@@ -12205,7 +12205,7 @@ composer.addEventListener("submit", async (event) => {
   const reqId = draftId(draftKey(), text, isRemoteMac(targetMac) ? [] : attachments);
   const sendMode = altMode || chatPrefs().run;
   const hasImages = !isRemoteMac(targetMac) && files.some((f) => f.image);
-  const noSteer = sendMode === "steer" && activeThread?.busy && ["agy", "copilot"].includes(activeThread?.engine);
+  const noSteer = sendMode === "steer" && activeThread?.busy && activeThread?.engine === "agy";
   const effectiveMode = sendMode === "steer" && (hasImages || noSteer) ? "queue" : sendMode;
   const body = { text, id: reqId, mode: effectiveMode };
   if (!isRemoteMac(targetMac) && attachments.length) body.attachments = attachments;

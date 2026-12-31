@@ -779,7 +779,7 @@ impl App {
         let mut by = self.spend.by;
         let sum = rows.map(|rows| self.spend.summary(rows, period, now));
         if sum.is_some_and(|sum| sum.sessions == 0) {
-            empty_state(ui, icon::CHART_BAR, "Nothing in this range", "No Claude, Codex or Antigravity use was found on this Mac.", None);
+            empty_state(ui, icon::CHART_BAR, "Nothing in this range", "No Claude, Codex, Antigravity or Copilot use was found on this Mac.", None);
             return;
         }
         let headline = |ui: &mut Ui| {

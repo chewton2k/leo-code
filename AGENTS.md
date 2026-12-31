@@ -49,7 +49,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/e2e.rs` | ignored real-provider integration tests and routing evals |
 | `src/store.rs` | `state.json` + `threads/<id>.jsonl`, atomic writes |
 | `src/chats.rs` | reads Claude Code, Codex, Antigravity and Copilot terminal chats from disk, read-only, for import |
-| `src/skills.rs` | `/` menu entries: Claude and Codex skills, commands and enabled plugins, cached off the UI thread |
+| `src/skills.rs` | `/` menu entries: Claude, Codex, Copilot and Antigravity skills, commands and enabled plugins, cached off the UI thread |
 | `src/git.rs` | changes panel data, staging and discarding hunks, commit, PR via `gh` |
 | `src/github.rs` | what leo reads from GitHub through `gh`: check logs, review comments, issues; marks and caps text strangers wrote |
 | `src/terminal.rs` | egui_term drawer, and the running shells a paired phone can read and type into |

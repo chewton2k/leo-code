@@ -2863,7 +2863,10 @@ impl App {
             }
             Reviewed::Failed => {
                 let instead = if by == reviewer.own { self.picked_reviewer(reviewer) } else { reviewer.own };
-                let independent = self.git_thread.as_deref().is_none_or(|id| self.core.lock().thread(id).is_none_or(|t| t.independent(instead)));
+                let independent = self.git_thread.as_deref().is_none_or(|id| {
+                    let st = self.core.lock();
+                    st.thread(id).is_none_or(|t| t.independent(instead, &st.settings.copilot.model))
+                });
                 let offered = instead != by && independent && self.unready(instead).is_none();
                 Frame::new()
                     .fill(p().bad.gamma_multiply(0.12))
@@ -2890,7 +2893,7 @@ impl App {
     fn picked_reviewer(&self, reviewer: &Reviewer) -> Provider {
         let st = self.core.lock();
         let author = self.git_thread.as_deref().and_then(|id| st.thread(id));
-        auto_reviewer(&st, reviewer.own, |p| author.is_none_or(|t| t.independent(p))).unwrap_or(reviewer.own)
+        auto_reviewer(&st, reviewer.own, |p| author.is_none_or(|t| t.independent(p, &st.settings.copilot.model))).unwrap_or(reviewer.own)
     }
 
     fn review_action(&mut self, ui: &mut Ui, reviewer: &Reviewer, view: &crate::git::ChangeView) -> Option<String> {

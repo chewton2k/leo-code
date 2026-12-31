@@ -15,13 +15,13 @@ pub(super) fn plan(st: &State, t: &Thread) -> Option<Checks> {
 fn reviewer(st: &State, by: ReviewBy, author: &Thread) -> Option<Provider> {
     match by {
         ReviewBy::Off => None,
-        ReviewBy::Auto => super::auto_reviewer(st, author.provider, |p| author.independent(p))
+        ReviewBy::Auto => super::auto_reviewer(st, author.provider, |p| author.independent(p, &st.settings.copilot.model))
             .or_else(|| (author.provider != Provider::Copilot).then(|| super::review::reviewer_for(author.provider))),
         ReviewBy::Claude => Some(Provider::Claude),
         ReviewBy::Codex => Some(Provider::Codex),
         ReviewBy::Agy => Some(Provider::Agy),
         ReviewBy::Copilot => Some(Provider::Copilot),
-    }.filter(|&p| author.independent(p))
+    }.filter(|&p| author.independent(p, &st.settings.copilot.model))
 }
 
 pub(crate) fn fix_request(cmd: &str, output: &str) -> String {
@@ -259,7 +259,11 @@ mod tests {
             let st = core.lock();
             reviewer(&st, ReviewBy::Copilot, st.thread(id).unwrap())
         };
-        assert_eq!((fixed(&claude), fixed(&copilot)), (Some(Provider::Copilot), Some(Provider::Copilot)));
+        assert_eq!((fixed(&claude), fixed(&copilot)), (None, None));
+        core.update(|st| st.settings.copilot.model = "copilot:gpt-5".into());
+        assert_eq!((fixed(&claude), fixed(&copilot)), (Some(Provider::Copilot), None));
+        core.edit(&copilot, |t| t.served_models = vec!["claude-sonnet".into()]);
+        assert_eq!(fixed(&copilot), Some(Provider::Copilot));
         core.edit(&claude, |t| t.walled = true);
         assert_eq!(fixed(&claude), Some(Provider::Copilot));
     }

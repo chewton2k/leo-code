@@ -451,6 +451,7 @@ fn slash_source(provider: Provider, source: &str) -> &'static str {
     match (provider, source) {
         (_, "built-in" | "leo") => "",
         (Provider::Claude, "user") => "Claude",
+        (Provider::Copilot, "user") => "Copilot",
         (Provider::Codex, "codex") => "Codex",
         (Provider::Agy, "agy") => "Agy",
         (_, "project") => "Project",

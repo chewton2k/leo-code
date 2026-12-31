@@ -106,35 +106,49 @@ pub(crate) fn reviewer_for(provider: Provider) -> Provider {
     }
 }
 
+fn family(model: &str) -> Option<Provider> {
+    let name = model.to_ascii_lowercase();
+    let model = name.rsplit(['/', ':']).next().unwrap_or_default();
+    if model.starts_with("claude-") {
+        Some(Provider::Claude)
+    } else if model.starts_with("gpt-") || model.starts_with("codex-") || model.starts_with("o3") || model.starts_with("o4-") {
+        Some(Provider::Codex)
+    } else if model.starts_with("gemini-") {
+        Some(Provider::Agy)
+    } else {
+        None
+    }
+}
+
 impl Thread {
-    pub(crate) fn independent(&self, reviewer: Provider) -> bool {
-        if reviewer == Provider::Copilot {
+    pub(crate) fn independent(&self, reviewer: Provider, copilot_model: &str) -> bool {
+        let through_copilot = reviewer == Provider::Copilot;
+        if !through_copilot && self.provider != Provider::Copilot {
             return true;
         }
-        if self.provider != Provider::Copilot {
-            return true;
+        let reviewing = match reviewer {
+            Provider::Copilot => family(copilot_model),
+            Provider::Claude | Provider::Codex => Some(reviewer),
+            Provider::Agy => None,
+        };
+        let Some(reviewing) = reviewing else { return false };
+        let differs = |model: &String| family(model).is_some_and(|wrote| wrote != reviewing);
+        match self.provider {
+            Provider::Copilot => !self.served_models.is_empty() && self.served_models.iter().all(differs),
+            Provider::Agy => differs(&self.model),
+            own => own != reviewing,
         }
-        !self.served_models.is_empty() && self.served_models.iter().all(|id| {
-            let name = id.to_ascii_lowercase();
-            let model = name.rsplit('/').next().unwrap_or_default();
-            let family = if model.starts_with("claude-") {
-                Provider::Claude
-            } else if model.starts_with("gpt-") || model.starts_with("codex-") || model.starts_with("o3") || model.starts_with("o4-") {
-                Provider::Codex
-            } else if model.starts_with("gemini-") {
-                Provider::Agy
-            } else {
-                return false;
-            };
-            family != reviewer && matches!(reviewer, Provider::Claude | Provider::Codex)
-        })
     }
 }
 
 impl Core {
     pub fn second_review(self: &Arc<Self>, thread: &str, by: Provider, root: String, files: Vec<FileChange>, attended: bool) {
         self.ensure_loaded(thread);
-        if !self.lock().thread(thread).is_some_and(|t| t.independent(by)) {
+        let independent = {
+            let st = self.lock();
+            st.thread(thread).is_some_and(|t| t.independent(by, &st.settings.copilot.model))
+        };
+        if !independent {
             self.notice(thread, "Review skipped. Choose a reviewer from a verified different model family.");
             return;
         }

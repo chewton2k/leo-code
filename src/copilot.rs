@@ -12,10 +12,13 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::oneshot, time::timeout};
+use tokio::{sync::{mpsc, oneshot}, time::timeout};
+use crate::usage_log::{Row, Tokens};
 
 pub const EXHAUSTED: &str = "Monthly Copilot usage limit reached";
 const WAIT: Duration = Duration::from_secs(30);
+const COMPACTED: &str = "Compacted the earlier conversation";
+const COMPACT_LIMIT: Duration = Duration::from_secs(600);
 
 pub struct Account {
     pub login: String,
@@ -25,6 +28,7 @@ pub struct Account {
     pub left: f64,
     observed: i64,
     paid: bool,
+    windows: HashMap<String, u64>,
     vision: Vec<String>,
     tiers: Vec<String>,
 }
@@ -102,7 +106,7 @@ fn run<T>(path: &Path, track: Option<&Core>, host: Option<&Host>, work: impl Asy
             core.add_pid(pid);
         }
         if let Some(h) = host {
-            h.core.copilot.lock().unwrap().insert(h.id.clone(), Active { turn: h.turn, pid, pending: HashMap::new() });
+            h.core.copilot.lock().unwrap().insert(h.id.clone(), Active { turn: h.turn, pid, pending: HashMap::new(), steering: None });
         }
         let result = async {
             let client = Client::from_streams(ClientMode::Empty, child.stdout.take().unwrap(), child.stdin.take().unwrap(), "/".into())
@@ -205,12 +209,17 @@ async fn account(client: &Client, session: &Session, login: String) -> Result<Ac
     }
     let catalog = session.rpc().model().list().await.map_err(rpc("session.model.list"))?;
     let mut models = auto();
+    let mut windows = HashMap::new();
     let mut vision = vec![];
     let manual = !q.is_free_user && matches!(q.plan_tier, Plan::Pro | Plan::ProPlus | Plan::Max | Plan::Enterprise | Plan::Business);
     for m in catalog.list {
         let Some(id) = m["id"].as_str().filter(|s| !s.is_empty() && !s.contains(['/', ':'])) else { continue };
         if !m["customModel"].is_null() || !matches!(m["policy"]["state"].as_str(), None | Some("enabled" | "unconfigured")) {
             continue;
+        }
+        let limits = &m["capabilities"]["limits"];
+        if let Some(n) = limits["max_context_window_tokens"].as_u64().or_else(|| limits["maxContextWindowTokens"].as_u64()).filter(|&n| n > 0) {
+            windows.insert(id.into(), n);
         }
         if m["capabilities"]["supports"]["vision"] == true {
             vision.push(id.into());
@@ -235,12 +244,16 @@ async fn account(client: &Client, session: &Session, login: String) -> Result<Ac
         left: s.remaining_percentage.min(a.remaining_percentage),
         observed,
         paid,
+        windows,
         vision,
         tiers,
     })
 }
 
 fn remember(core: &Core, result: Result<Account, String>) -> bool {
+    if let Ok(q) = &result {
+        core.week_reading(Provider::Copilot, 100.0 - q.left, Some(q.reset));
+    }
     core.update(|st| match result {
         Ok(q) => {
             st.copilot = Some(q);
@@ -276,6 +289,22 @@ pub struct Active {
     pub turn: u64,
     pub pid: u32,
     pending: HashMap<String, oneshot::Sender<Option<String>>>,
+    steering: Option<mpsc::Sender<Steer>>,
+}
+
+struct Steer {
+    message: sdk::MessageOptions,
+    sent: oneshot::Sender<Result<(), String>>,
+}
+
+pub fn steer(core: &Core, id: &str, turn: u64, text: &str) -> Result<(), String> {
+    let mut message = sdk::MessageOptions::new(text);
+    message.mode = Some(sdk::DeliveryMode::Immediate);
+    let (sent, ack) = oneshot::channel();
+    core.copilot.lock().unwrap().get(id).filter(|a| a.turn == turn)
+        .and_then(|a| a.steering.as_ref()).ok_or("Copilot is not taking messages")?
+        .try_send(Steer { message, sent }).map_err(|_| "Copilot is busy or stopped")?;
+    ack.blocking_recv().map_err(|_| "Copilot stopped before delivery")?
 }
 
 struct Host {
@@ -286,6 +315,7 @@ struct Host {
     bearer: OnceLock<String>,
     walls: OnceLock<Vec<PathBuf>>,
     planning: AtomicBool,
+    custom: bool,
 }
 
 pub fn interrupt(core: &Core, id: &str, turn: u64) {
@@ -306,6 +336,7 @@ pub fn answer(core: &Core, id: &str, turn: u64, request: &str, allow: bool, answ
 }
 
 async fn open(client: &Client, host: Option<Arc<Host>>, reader: Option<Arc<Reader>>, resume: Option<String>, cwd: &str, model: &str) -> Result<Session, String> {
+    let custom = host.as_ref().is_some_and(|h| h.custom);
     let request = sdk::rpc::McpDiscoverRequest { working_directory: Some(cwd.into()), ..Default::default() };
     let found = client.rpc().mcp().discover(request).await.map_err(rpc("mcp.discover"))?;
     let mut theirs: Vec<String> = vec!["github-mcp-server".into(), "github".into()];
@@ -318,10 +349,16 @@ async fn open(client: &Client, host: Option<Arc<Host>>, reader: Option<Arc<Reade
             $o.enable_config_discovery = Some(false);
             $o.hooks.enable_repository_hooks = Some(false);
             $o.hooks.enable_host_hooks = Some(false);
-            $o.instructions.skip_custom_instructions = Some(true);
-            $o.instructions.on_demand_discovery = Some(false);
+            $o.instructions.skip_custom_instructions = Some(!custom);
+            $o.instructions.on_demand_discovery = Some(custom);
             $o.extensions.enabled = Some(false);
-            $o.skills.enabled = Some(false);
+            $o.skills.enabled = Some(custom);
+            $o.skills.directories = Some(if custom {
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                crate::skills::copilot_roots(Path::new(cwd), home.as_deref()).into_iter().map(|(path, _)| path).collect()
+            } else {
+                vec![]
+            });
             $o.agents.included_builtin_agents = Some(vec![]);
             $o.agents.directories = Some(vec![]);
             $o.plugins.directories = Some(vec![]);
@@ -390,6 +427,7 @@ fn action(name: &str, input: &Value) -> Option<(&'static str, Value)> {
         }
         "ask_user" if field(input, "question").is_some() => ("AskUserQuestion", input.clone()),
         "exit_plan_mode" => ("ExitPlanMode", input.clone()),
+        "skill" => ("Skill", input.clone()),
         _ => return None,
     })
 }
@@ -476,6 +514,7 @@ impl Host {
         tools.available_tools = Some(
             [
                 "builtin:view",
+                "builtin:skill",
                 "builtin:edit",
                 "builtin:create",
                 "builtin:bash",
@@ -631,7 +670,7 @@ impl SessionHooks for Host {
         };
         if self.session.get() != Some(&ctx.session_id)
             || ctx.session_id != input.session_id.as_str()
-            || !matches!(input.tool_name.as_str(), "view" | "edit" | "create" | "bash" | "ask_user" | "exit_plan_mode" | "leo-leo_run")
+            || !matches!(input.tool_name.as_str(), "view" | "skill" | "edit" | "create" | "bash" | "ask_user" | "exit_plan_mode" | "leo-leo_run")
             || gate::resolve(&input.working_directory) != gate::resolve(Path::new(&cwd))
             || !self.permit(&input.tool_name, &input.tool_args, false).await
         {
@@ -693,7 +732,7 @@ fn tier(t: &Thread) -> sdk::session_events::AutoTier {
     }
 }
 
-fn event(t: &mut Thread, kind: &str, d: &Value) -> Result<(), String> {
+fn event(store: &crate::store::Store, t: &mut Thread, kind: &str, d: &Value) -> Result<(), String> {
     let required = |key: &str| field(d, key).ok_or_else(|| format!("Copilot {kind} omitted {key}"));
     match kind {
         "assistant.message_delta" | "assistant.message" => {
@@ -724,9 +763,26 @@ fn event(t: &mut Thread, kind: &str, d: &Value) -> Result<(), String> {
                 t.items.push(Item::new(Kind::Notice, format!("Copilot used {model}")));
             }
             let count = |key: &str| d[key].as_u64().unwrap_or_default();
-            t.usage.input = t.usage.input.saturating_add(count("inputTokens"));
-            t.usage.cached = t.usage.cached.saturating_add(count("cacheReadTokens"));
-            t.usage.output = t.usage.output.saturating_add(count("outputTokens"));
+            let cache_read = count("cacheReadTokens");
+            let uncached = count("inputTokens").saturating_sub(cache_read);
+            let cache_write = count("cacheWriteTokens").min(uncached);
+            let tokens = Tokens {
+                input: uncached - cache_write,
+                cache_read,
+                cache_write,
+                output: count("outputTokens"),
+                thinking: count("reasoningTokens"),
+                ..Default::default()
+            };
+            t.usage.input = t.usage.input.saturating_add(uncached);
+            t.usage.cached = t.usage.cached.saturating_add(cache_read);
+            t.usage.output = t.usage.output.saturating_add(tokens.output);
+            if let Some(session) = &t.session && tokens.total() > 0 {
+                store.record_copilot_usage(&Row {
+                    provider: Provider::Copilot, session: session.clone(), at: unix_now(),
+                    model: model.into(), tokens, pricing: Default::default(),
+                });
+            }
         }
         "session.usage_info" => {
             t.context_window = d["tokenLimit"].as_u64().filter(|n| *n > 0).ok_or("Copilot session.usage_info missing tokenLimit")?;
@@ -765,6 +821,10 @@ fn event(t: &mut Thread, kind: &str, d: &Value) -> Result<(), String> {
         "session.model_change" if t.model != "copilot:auto" && t.model.strip_prefix("copilot:") != Some(required("newModel")?) => {
             return Err("Copilot changed a pinned model without approval".into());
         }
+        "session.compaction_complete" if d["success"] == true => {
+            t.reset_context();
+            t.items.push(Item::new(Kind::Notice, COMPACTED));
+        }
         "session.auto_tier_switch_failed" => return Err(format!("Copilot Auto tier switch failed ({})", d["reason"])),
         _ => {}
     }
@@ -772,13 +832,34 @@ fn event(t: &mut Thread, kind: &str, d: &Value) -> Result<(), String> {
 }
 
 impl Host {
+    async fn compact(&self, session: &Session) -> Result<(), String> {
+        let rpc_session = session.rpc();
+        let done = timeout(COMPACT_LIMIT, rpc_session.history().compact())
+            .await
+            .map_err(|_| "Copilot did not finish compacting in time")?
+            .map_err(rpc("session.history.compact"))?;
+        if !done.success {
+            return Err("Copilot could not compact".into());
+        }
+        self.core.edit_turn(&self.id, self.turn, |t| {
+            t.reset_context();
+            if let Some(now) = &done.context_window {
+                t.context_tokens = now.current_tokens.max(0) as u64;
+                t.context_window = now.token_limit.max(0) as u64;
+            }
+            t.items.push(Item::new(Kind::Notice, COMPACTED));
+        });
+        let _ = timeout(Duration::from_secs(3), session.disconnect()).await;
+        Ok(())
+    }
+
     async fn turn(
         self: &Arc<Self>,
         client: &Client,
         login: String,
         t: &Thread,
         cwd: &str,
-        text: &str,
+        text: Option<&str>,
         images: &[String],
     ) -> Result<(), String> {
         let model = t
@@ -789,6 +870,9 @@ impl Host {
         let unbound = t.on_borrowed_session() && t.copilot_account.is_none();
         if t.session.is_some() && !unbound && t.copilot_account.as_ref() != Some(&login) {
             return Err("Copilot account changed. Start a new thread or sign back in to the original account.".into());
+        }
+        if text.is_none() && t.session.is_none() {
+            return Err("Copilot has nothing to compact yet".into());
         }
         let setup = async {
             let session = open(client, Some(self.clone()), None, t.session.clone(), cwd, model).await?;
@@ -805,6 +889,9 @@ impl Host {
             let switch = model == "auto" && q.tiers.iter().any(|id| id == tier.as_str()) && current.auto_tier.as_ref() != Some(&tier);
             let verified = q.models.iter().any(|(id, _)| id == &t.model);
             let vision = q.vision.iter().any(|id| id == model);
+            if let Some(&window) = q.windows.get(model) {
+                self.core.edit_turn(&self.id, self.turn, |t| t.context_window = window);
+            }
             let consent = self.core.lock().settings.copilot_overage.clone();
             let admission = q.admit(t.interactive_turn == Some(self.turn) && !t.is_worker() && !t.harness.self_started, consent.as_deref());
             let low = q.left <= if t.harness.self_started || t.harness.pokes > 0 { 10.0 } else { 5.0 }
@@ -841,6 +928,8 @@ impl Host {
             t.copilot_account = Some(login.clone());
         });
         self.core.checkpoint(&self.id);
+        let Some(text) = text else { return self.compact(&session).await };
+        let text = if self.custom { timeout(WAIT, with_skill(&session, t.handoff.as_deref(), text)).await.map_err(|_| "Copilot skill lookup timed out")?? } else { text.into() };
         let mut message = sdk::MessageOptions::new(text);
         message.agent_mode = Some(if self.planning.load(Ordering::Acquire) { sdk::AgentMode::Plan } else { sdk::AgentMode::Interactive });
         if !images.is_empty() {
@@ -850,18 +939,33 @@ impl Host {
         let mut events = session.subscribe();
         self.session.set(session.id().clone()).map_err(|_| "Duplicate Copilot dispatch")?;
         timeout(WAIT, session.send(message)).await.map_err(|_| "Copilot session.send timed out")?.map_err(rpc("session.send"))?;
+        let (tx, mut steering) = mpsc::channel(8);
+        if let Some(a) = self.core.copilot.lock().unwrap().get_mut(&self.id).filter(|a| a.turn == self.turn) {
+            a.steering = Some(tx);
+        }
         let closed = client.connection_closed();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut replied = false;
         let mut named = false;
         loop {
             let e = tokio::select! {
+                biased;
                 _=closed.cancelled()=>{
                     let why = "Copilot stdio closed before session.idle".to_string();
                     if self.active(){remember(&self.core, Err(why.clone()));}
                     return Err(why)
                 },
                 result=events.recv()=>result.map_err(|e|format!("Copilot event stream stopped: {e:?}"))?,
+                Some(Steer { message, sent }) = steering.recv() => {
+                    if !self.active() {
+                        return Err("Copilot turn stopped".into());
+                    }
+                    let result = timeout(WAIT, session.send(message)).await
+                        .map_err(|_| "Copilot steering timed out".to_string())
+                        .and_then(|r| r.map(drop).map_err(rpc("steer")));
+                    let _ = sent.send(result);
+                    continue;
+                },
                 _=tokio::time::sleep(Duration::from_millis(250))=>{
                     if self.active(){continue}
                     let _=timeout(Duration::from_secs(2),session.abort()).await;
@@ -873,6 +977,8 @@ impl Host {
                 continue;
             }
             if e.event_type == "session.idle" {
+                drop(steering);
+                self.core.edit_turn(&self.id, self.turn, |t| t.usage.turns = t.usage.turns.saturating_add(1));
                 let aborted = d["aborted"] == true;
                 if !replied && !aborted {
                     return Err("Copilot session.idle arrived without an assistant reply".into());
@@ -901,7 +1007,7 @@ impl Host {
                 }
             }
             let mut result = Ok(());
-            if !self.core.edit_turn(&self.id, self.turn, |t| result = event(t, &e.event_type, d)) {
+            if !self.core.edit_turn(&self.id, self.turn, |t| result = event(&self.core.store, t, &e.event_type, d)) {
                 return Err("Copilot turn expired".into());
             }
             if let Err(why) = &result
@@ -919,11 +1025,41 @@ impl Host {
     }
 }
 
-fn planning(t: &Thread, handoff: Option<&str>, text: &str) -> bool {
-    t.scout || handoff.and_then(|h| text.strip_prefix(h)).map_or(text, str::trim_start).starts_with("/plan ")
+fn request<'a>(handoff: Option<&str>, text: &'a str) -> &'a str {
+    handoff.and_then(|h| text.strip_prefix(h)).map_or(text, str::trim_start)
 }
 
-pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]) -> Result<(), String> {
+fn planning(t: &Thread, handoff: Option<&str>, text: &str) -> bool {
+    t.scout || request(handoff, text).starts_with("/plan ")
+}
+
+fn slash(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix('/')?;
+    let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    Some((name, args.trim_start()))
+}
+
+fn invocable<'a>(skills: &'a [sdk::rpc::Skill], name: &str) -> Option<&'a sdk::rpc::Skill> {
+    skills.iter().find(|s| s.enabled && s.user_invocable && s.command_name.as_deref().unwrap_or(&s.name) == name)
+}
+
+async fn with_skill(session: &Session, handoff: Option<&str>, text: &str) -> Result<String, String> {
+    let asked = request(handoff, text);
+    let Some((name, args)) = slash(asked) else { return Ok(text.into()) };
+    let rpc_session = session.rpc();
+    rpc_session.skills().ensure_loaded().await.map_err(rpc("session.skills.ensureLoaded"))?;
+    let listed = rpc_session.skills().list().await.map_err(rpc("session.skills.list"))?;
+    if invocable(&listed.skills, name).is_none() {
+        return Ok(text.into());
+    }
+    let call = sdk::rpc::CommandsInvokeRequest { name: name.into(), input: (!args.is_empty()).then(|| args.into()), ..Default::default() };
+    match rpc_session.commands().invoke(call).await.map_err(rpc("session.commands.invoke"))? {
+        sdk::rpc::SlashCommandInvocationResult::AgentPrompt(p) => Ok(format!("{}{}", &text[..text.len() - asked.len()], p.prompt)),
+        _ => Err(format!("Copilot did not run the skill /{name}")),
+    }
+}
+
+pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String], compact: bool) -> Result<(), String> {
     let (t, cwd, plan) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(()) };
@@ -940,12 +1076,13 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
         bearer: OnceLock::new(),
         walls: OnceLock::new(),
         planning: AtomicBool::new(plan),
+        custom: !t.walled && !t.fixing() && !core.runs_foreign_code(id),
     });
     let mut connected = false;
     let result = binary(core).and_then(|path| {
         run(&path, Some(core), Some(&host), async |client, login| {
             connected = true;
-            host.turn(client, login, &t, &cwd, text, images).await
+            host.turn(client, login, &t, &cwd, (!compact).then_some(text), images).await
         })
     });
     if let (Some(endpoint), Some(token)) = (core.mcp.get(), host.bearer.get()) {
@@ -1065,6 +1202,7 @@ impl Reader {
         timeout(WAIT, session.send(message)).await.map_err(|_| "Copilot session.send timed out")?.map_err(rpc("session.send"))?;
         let mut scratch = State::default();
         let heard = crate::core::blank_thread(&mut scratch, "", Provider::Copilot, &format!("copilot:{model}"), None);
+        heard.session = Some(session.id().to_string());
         let mut seen = HashSet::new();
         loop {
             let e = events.recv().await.map_err(|e| format!("Copilot event stream stopped: {e:?}"))?;
@@ -1078,7 +1216,7 @@ impl Reader {
                     return reply.map(|i| i.text.clone()).ok_or_else(|| "Copilot answered with no text".into());
                 }
                 "tool.execution_start" if !self.allows(field(&e.data, "toolName").unwrap_or_default(), &e.data["arguments"]) => {}
-                kind => event(heard, kind, &e.data)?,
+                kind => event(&core.store, heard, kind, &e.data)?,
             }
         }
     }
@@ -1256,7 +1394,7 @@ mod tests {
         core.update(|st| st.settings.copilot.enabled = true);
         let id = core.new_thread(&project, Provider::Copilot, "copilot:auto", None);
         let turn = core.prepare_send(&id, "hello", vec![]).unwrap().1;
-        Host { core, id, turn, session: OnceLock::from(SessionId::new("test")), bearer: OnceLock::new(), walls: OnceLock::new(), planning: AtomicBool::new(false) }
+        Host { core, id, turn, session: OnceLock::from(SessionId::new("test")), bearer: OnceLock::new(), walls: OnceLock::new(), planning: AtomicBool::new(false), custom: true }
     }
 
     fn quota() -> Account {
@@ -1268,6 +1406,7 @@ mod tests {
             left: 50.0,
             observed: unix_now(),
             paid: false,
+            windows: HashMap::new(),
             vision: vec![],
             tiers: vec![],
         }
@@ -1349,19 +1488,23 @@ mod tests {
         let h = host();
         h.core.edit_turn(&h.id, h.turn, |t| {
             t.session = Some("one".into());
-            event(t, "assistant.message_delta", &json!({"messageId":"m","deltaContent":"Hi"})).unwrap();
-            event(t, "assistant.message", &json!({"messageId":"m","content":"Hi!"})).unwrap();
-            event(t, "assistant.usage", &json!({"model":"auto","responseModel":"claude-sonnet","inputTokens":9})).unwrap();
-            event(t, "assistant.usage", &json!({"model":"gpt-5","outputTokens":5})).unwrap();
-            event(t, "session.usage_info", &json!({"tokenLimit":1000,"currentTokens":55})).unwrap();
+            event(&h.core.store, t, "assistant.message_delta", &json!({"messageId":"m","deltaContent":"Hi"})).unwrap();
+            event(&h.core.store, t, "assistant.message", &json!({"messageId":"m","content":"Hi!"})).unwrap();
+            event(&h.core.store, t, "assistant.usage", &json!({"model":"auto","responseModel":"claude-sonnet","inputTokens":9})).unwrap();
+            event(&h.core.store, t, "assistant.usage", &json!({"model":"gpt-5","outputTokens":5})).unwrap();
+            event(&h.core.store, t, "session.usage_info", &json!({"tokenLimit":1000,"currentTokens":55})).unwrap();
             assert_eq!(t.served_models, ["claude-sonnet", "gpt-5"]);
             assert_eq!(t.item_mut("m").unwrap().text, "Hi!");
             assert_eq!((t.usage.input, t.usage.output, t.context_tokens, t.context_window), (9, 5, 55, 1000));
             assert_eq!(t.model, "copilot:auto");
             assert_eq!(t.session.as_deref(), Some("one"));
-            event(t, "assistant.message", &json!({"messageId":"empty","content":""})).unwrap();
+            event(&h.core.store, t, "assistant.message", &json!({"messageId":"empty","content":""})).unwrap();
             assert!(t.item_mut("empty").is_none());
-            assert!(event(t, "assistant.message", &json!({})).is_err());
+            assert!(event(&h.core.store, t, "assistant.message", &json!({})).is_err());
+            event(&h.core.store, t, "session.compaction_complete", &json!({"success":false})).unwrap();
+            assert!(!t.items.iter().any(|i| i.text == COMPACTED));
+            event(&h.core.store, t, "session.compaction_complete", &json!({"success":true})).unwrap();
+            assert_eq!(t.items.last().unwrap().text, COMPACTED);
         });
     }
 
@@ -1369,15 +1512,42 @@ mod tests {
     fn independent_review_uses_every_served_family() {
         let h = host();
         h.core.edit(&h.id, |t| {
-            assert!(!t.independent(Provider::Claude));
+            assert!(!t.independent(Provider::Claude, "copilot:auto"));
             t.served_models = vec!["claude-sonnet-4.6".into()];
-            assert!(t.independent(Provider::Codex));
-            assert!(!t.independent(Provider::Claude));
+            assert!(t.independent(Provider::Codex, "copilot:auto"));
+            assert!(!t.independent(Provider::Claude, "copilot:auto"));
+            assert!(t.independent(Provider::Copilot, "copilot:gpt-5"));
+            assert!(!t.independent(Provider::Copilot, "copilot:claude-opus"));
+            assert!(!t.independent(Provider::Copilot, "copilot:auto"));
             t.served_models.push("gpt-5".into());
-            assert!(!t.independent(Provider::Codex));
+            assert!(!t.independent(Provider::Codex, "copilot:auto"));
+            assert!(!t.independent(Provider::Copilot, "copilot:gpt-5"));
+            assert!(t.independent(Provider::Copilot, "copilot:gemini-3-pro"));
             t.served_models = vec!["unknown".into()];
-            assert_eq!(Provider::ALL.into_iter().filter(|&p| t.independent(p)).collect::<Vec<_>>(), [Provider::Copilot]);
+            assert!(!Provider::ALL.into_iter().any(|p| t.independent(p, "copilot:gpt-5")));
+            t.provider = Provider::Claude;
+            assert!(t.independent(Provider::Copilot, "copilot:gpt-5"));
+            assert!(!t.independent(Provider::Copilot, "copilot:claude-opus"));
+            assert!(!t.independent(Provider::Copilot, "copilot:auto"));
+            assert!(t.independent(Provider::Codex, "copilot:auto"));
         });
+    }
+
+    #[test]
+    fn only_an_enabled_user_invocable_skill_is_invoked() {
+        let skill = |name: &str, enabled: bool, user_invocable: bool| {
+            serde_json::from_value::<sdk::rpc::Skill>(json!({"name":name,"description":"","source":"project","enabled":enabled,"userInvocable":user_invocable})).unwrap()
+        };
+        let listed = [skill("run", true, true), skill("off", false, true), skill("hidden", true, false)];
+        fn asked(text: &str) -> Option<(&str, &str)> {
+            slash(request(Some("Earlier"), text))
+        }
+        let picked = |text: &'static str| asked(text).filter(|(name, _)| invocable(&listed, name).is_some());
+        assert_eq!(picked("Earlier\n\n/run the app"), Some(("run", "the app")));
+        assert_eq!(picked("/run"), Some(("run", "")));
+        for text in ["/off", "/hidden", "/missing", "run", "see /run"] {
+            assert_eq!(picked(text), None, "{text}");
+        }
     }
 
     #[test]
@@ -1468,6 +1638,7 @@ mod tests {
         };
         assert_eq!(hook("view", json!({"path":"Cargo.toml"})), "allow");
         assert_eq!(hook("leo-leo_run", json!({"code":"return 1"})), "allow");
+        assert_eq!(hook("skill", json!({"skill":"run"})), "allow");
         assert_eq!(hook("bash", json!({"command":"sleep 1","detach":true})), "deny");
         assert_eq!(hook("task", json!({"prompt":"x"})), "deny");
         assert!(action("mcp", &json!({"serverName":"leo","toolName":"leo-leo_run","args":{"code":"return 1"}})).is_some());
@@ -1488,9 +1659,9 @@ mod tests {
     fn denied_tools_leave_the_turn_running_and_unexpected_success_stops_it() {
         let h = host();
         h.core.edit_turn(&h.id, h.turn, |t| {
-            event(t, "tool.execution_start", &json!({"toolCallId":"a","toolName":"task","arguments":{}})).unwrap();
-            event(t, "tool.execution_complete", &json!({"toolCallId":"a","success":false})).unwrap();
-            assert!(event(t, "tool.execution_complete", &json!({"toolCallId":"a","success":true})).is_err());
+            event(&h.core.store, t, "tool.execution_start", &json!({"toolCallId":"a","toolName":"task","arguments":{}})).unwrap();
+            event(&h.core.store, t, "tool.execution_complete", &json!({"toolCallId":"a","success":false})).unwrap();
+            assert!(event(&h.core.store, t, "tool.execution_complete", &json!({"toolCallId":"a","success":true})).is_err());
         });
     }
 
@@ -1498,7 +1669,7 @@ mod tests {
     fn a_missing_cli_fails_the_turn() {
         let h = host();
         h.core.update(|st| st.settings.copilot.path = "/nonexistent/leo-copilot-test".into());
-        let why = send(&h.core, &h.id, h.turn, "test", &[]).unwrap_err();
+        let why = send(&h.core, &h.id, h.turn, "test", &[], false).unwrap_err();
         h.core.end_turn(&h.id, h.turn, TurnEnd::SendFailed(why));
         let st = h.core.lock();
         let t = st.thread(&h.id).unwrap();

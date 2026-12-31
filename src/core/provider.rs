@@ -38,7 +38,7 @@ impl Core {
             Provider::Claude => claude::send(self, thread, turn, text, images),
             Provider::Codex if compact => codex::compact(self, thread, turn),
             Provider::Codex => codex::send(self, thread, turn, text, images),
-            Provider::Copilot => crate::copilot::send(self, thread, turn, text, images),
+            Provider::Copilot => crate::copilot::send(self, thread, turn, text, images, compact),
             Provider::Agy => crate::agy::send(self, thread, turn, text, images),
         }
     }
@@ -47,7 +47,7 @@ impl Core {
         match provider {
             Provider::Claude => claude::steer(self, thread, turn, text),
             Provider::Codex => codex::steer(self, thread, turn, text),
-            Provider::Copilot => Err(provider.no_steer_reason().into()),
+            Provider::Copilot => crate::copilot::steer(self, thread, turn, text),
             Provider::Agy => crate::agy::steer(self, thread, turn, text),
         }
     }

@@ -275,7 +275,13 @@ fn load(project: &Path, home: Option<&Path>, provider: Provider, codex: Option<V
                 }
             }
         }
-        Provider::Copilot => {}
+        Provider::Copilot => {
+            out.push(built_in("compact", "Summarize the conversation to free up context"));
+            out.push(built_in("plan", "Plan the work before making changes"));
+            for (dir, source) in copilot_roots(project, home) {
+                skills_in(&dir, source, "", &mut out);
+            }
+        }
         Provider::Agy => {
             if let Some(h) = home {
                 for d in [h.join(".gemini/config/skills"), h.join(".agents/skills")] {
@@ -305,6 +311,23 @@ fn load(project: &Path, home: Option<&Path>, provider: Provider, codex: Option<V
     let mut seen = HashSet::new();
     out.retain(|s| seen.insert(s.name.clone()));
     out
+}
+
+pub(crate) fn copilot_roots(project: &Path, home: Option<&Path>) -> Vec<(PathBuf, &'static str)> {
+    let mut roots = vec![];
+    if !project.as_os_str().is_empty() {
+        for dir in [".github/skills", ".copilot/skills", ".agents/skills", ".claude/skills", ".codex/skills"] {
+            roots.push((project.join(dir), "project"));
+        }
+    }
+    if let Some(home) = home {
+        for dir in [".copilot/skills", ".agents/skills", ".claude/skills", ".codex/skills", ".codex/skills/.system", ".gemini/config/skills"] {
+            roots.push((home.join(dir), "user"));
+        }
+        roots.extend(plugins(project, home).into_iter().map(|(_, dir)| (dir.join("skills"), "plugin")));
+    }
+    roots.retain(|(dir, _)| dir.is_dir());
+    roots
 }
 
 /// Enabled plugins (user and project settings) with the directory of their installed copy.
@@ -423,6 +446,20 @@ mod tests {
 
     fn names(v: &[Skill]) -> Vec<(&str, &str)> {
         v.iter().map(|s| (s.name.as_str(), s.source)).collect()
+    }
+
+    #[test]
+    fn copilot_menu_uses_the_session_roots_with_project_precedence() {
+        let tmp = Tmp::new();
+        for path in ["repo/.github/skills/run", "home/.copilot/skills/run", "home/.copilot/skills/test",
+            "repo/.claude/skills/build", "repo/.codex/skills/deploy", "home/.agents/skills/lint", "home/.gemini/config/skills/review"] {
+            tmp.put(&format!("{path}/SKILL.md"), "do it");
+        }
+        let list = load(&tmp.0.join("repo"), Some(&tmp.0.join("home")), Provider::Copilot, None);
+        assert_eq!(list.iter().filter(|s| is_installed(s)).map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["run", "build", "deploy", "test", "lint", "review"]);
+        assert_eq!(list.iter().find(|s| s.name == "run").unwrap().source, "project");
+        assert!(["plan", "compact", "leo:review"].iter().all(|&name| list.iter().any(|s| s.name == name)));
     }
 
     #[test]

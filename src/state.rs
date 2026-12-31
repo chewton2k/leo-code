@@ -47,7 +47,7 @@ impl Provider {
         }
     }
     pub fn supports_steer(self) -> bool {
-        matches!(self, Self::Claude | Self::Codex)
+        matches!(self, Self::Claude | Self::Codex | Self::Copilot)
     }
     pub fn no_steer_reason(self) -> &'static str {
         match self {
@@ -892,7 +892,7 @@ impl Thread {
     }
 
     pub(crate) fn context_percent(&self) -> u64 {
-        (u128::from(self.context_tokens) * 100 / u128::from(self.effective_context_window())).min(u128::from(u64::MAX)) as u64
+        (u128::from(self.context_tokens) * 100).checked_div(u128::from(self.effective_context_window())).unwrap_or_default().min(u128::from(u64::MAX)) as u64
     }
 
     pub(crate) fn reset_context(&mut self) {
@@ -1149,6 +1149,8 @@ pub struct PlanUse {
     pub codex: WeekUse,
     #[serde(default)]
     pub agy: WeekUse,
+    #[serde(default)]
+    pub copilot: WeekUse,
 }
 
 impl PlanUse {
@@ -1156,7 +1158,7 @@ impl PlanUse {
         match provider {
             Provider::Claude => Some(&self.claude),
             Provider::Codex => Some(&self.codex),
-            Provider::Copilot => None,
+            Provider::Copilot => Some(&self.copilot),
             Provider::Agy => Some(&self.agy),
         }
     }
@@ -1164,7 +1166,7 @@ impl PlanUse {
         match provider {
             Provider::Claude => Some(&mut self.claude),
             Provider::Codex => Some(&mut self.codex),
-            Provider::Copilot => None,
+            Provider::Copilot => Some(&mut self.copilot),
             Provider::Agy => Some(&mut self.agy),
         }
     }

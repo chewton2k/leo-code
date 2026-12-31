@@ -402,6 +402,7 @@ impl App {
             }
             return;
         }
+        let period = if provider == Provider::Copilot { "monthly" } else { "weekly" };
         let days = last_week(now);
         let selected = self.usage_day.filter(|d| days.contains(d)).unwrap_or(days[6]);
         let shares = |day: i64| week.days.iter().find(|d| d.day == day).map_or(&[][..], |d| &d.shares[..]);
@@ -413,7 +414,7 @@ impl App {
             let label = if n == 6 { "Today" } else { &WEEKDAYS[crate::core::weekday(day)][..3] };
             let used = total(day);
             let hit = ui.interact(column, ui.id().with(("plan-day", n)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let spoken = format!("{label}, {} of the weekly plan", percent(used));
+            let spoken = format!("{label}, {} of the {period} plan", percent(used));
             hit.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, day == selected, &spoken));
             if hit.clicked() {
                 self.usage_day = Some(day);
@@ -438,7 +439,7 @@ impl App {
             let title = if selected == days[6] { "Today" } else { WEEKDAYS[crate::core::weekday(selected)] };
             ui.label(RichText::new(title).color(p().text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(format!("{} of the weekly plan", percent(total(selected)))).size(12.0).color(p().muted));
+                ui.label(RichText::new(format!("{} of the {period} plan", percent(total(selected)))).size(12.0).color(p().muted));
             });
         });
         let rows = shares(selected);

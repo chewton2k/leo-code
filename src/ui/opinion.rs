@@ -165,7 +165,8 @@ impl App {
             return;
         }
         let Some(steps) = plan_offer(t) else { return };
-        let reviewers: Vec<_> = self.reviewers().into_iter().filter(|&p| t.independent(p)).collect();
+        let model = self.core.lock().settings.copilot.model.clone();
+        let reviewers: Vec<_> = self.reviewers().into_iter().filter(|&p| t.independent(p, &model)).collect();
         let Some(by) = crate::core::auto_reviewer(&self.core.lock(), t.provider, |p| reviewers.contains(&p)) else { return };
         let opinion = Opinion { steps, ..Default::default() };
         let check = PlanCheck { by, state: None, running: false, opinion: &opinion, reviewers: &reviewers, act: true };

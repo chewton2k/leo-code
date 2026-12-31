@@ -1753,7 +1753,7 @@ impl Core {
     }
 
     fn start_request(&self, t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
-        let compact = t.provider == Provider::Codex && text == "/compact" && images.is_empty();
+        let compact = matches!(t.provider, Provider::Codex | Provider::Copilot) && text == "/compact" && images.is_empty();
         if let Some(c) = &t.captain {
             t.ask_push = !c.push || text.starts_with(JOB_PREFIX);
         }

@@ -642,7 +642,7 @@ pub(super) fn review_tries(st: &State, t: Option<&Thread>, action: Action, chose
         if let Some(Choice::Model(_, model, effort)) = &chosen {
             prefs.model.clone_from(model);
             prefs.effort.clone_from(effort);
-        } else if let Some(t) = t.filter(|t| t.provider == by) {
+        } else if let Some(t) = t.filter(|t| t.provider == by && (by != Provider::Copilot || action != Action::Review)) {
             prefs.model.clone_from(&t.model);
             prefs.effort = t.run_effort().cloned().unwrap_or_default();
         }
@@ -845,8 +845,12 @@ impl Core {
                             Some(Choice::Provider(by)) => *by,
                             Some(Choice::Model(by, ..)) => Some(*by),
                         };
-                        allowed.retain(|&p| author.independent(p));
-                        if allowed.is_empty() || selected.is_some_and(|p| !author.independent(p)) {
+                        let model = match &chosen {
+                            Some(Choice::Model(Provider::Copilot, model, _)) => model,
+                            _ => &st.settings.copilot.model,
+                        };
+                        allowed.retain(|&p| author.independent(p, model));
+                        if allowed.is_empty() || selected.is_some_and(|p| !author.independent(p, model)) {
                             return Err("Review needs a verified different model family. Choose another provider.".to_string());
                         }
                     }
