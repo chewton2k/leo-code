@@ -169,7 +169,8 @@ fn append(path: &Path, bytes: &[u8]) {
 struct Disk {
     count: usize,
     bytes: u64,
-    hash: u64,
+    hash: DefaultHasher,
+    marks: u64,
 }
 
 /// An item that can no longer change: done, and not an approval still waiting for an answer.
@@ -185,6 +186,15 @@ fn feed(h: &mut DefaultHasher, i: &Item) {
         Kind::Review { by, state } => (by, state).hash(h),
         _ => {}
     }
+}
+
+fn marks(items: &[Item]) -> u64 {
+    let mut h = DefaultHasher::new();
+    for i in items {
+        let answer = if let Kind::Approval { answer, .. } = &i.kind { *answer } else { None };
+        (&i.id, i.text.len(), i.detail.len(), i.diff.len(), i.done, i.attachments.len(), i.promoted_turn, i.snapshot.as_ref().map(|s| s.len()), std::mem::discriminant(&i.kind), answer).hash(&mut h);
+    }
+    h.finish()
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -545,16 +555,19 @@ impl Store {
         let keep = disk
             .get(&path)
             .filter(|d| {
-                d.count <= done && {
-                    items[..d.count].iter().for_each(|i| feed(&mut h, i));
-                    h.finish() == d.hash
-                }
+                d.count <= done
+                    && match durability {
+                        Durability::Ordered => marks(&items[..d.count]) == d.marks,
+                        Durability::Full => {
+                            items[..d.count].iter().for_each(|i| feed(&mut h, i));
+                            h.finish() == d.hash.finish()
+                        }
+                    }
             })
-            .map(|d| (d.count, d.bytes));
-        if keep.is_none() {
-            h = DefaultHasher::new();
-        }
-        let (from, offset) = keep.unwrap_or_default();
+            .map(|d| (d.count, d.bytes, d.hash.clone()));
+        h = keep.as_ref().map_or_else(DefaultHasher::new, |(.., hash)| hash.clone());
+        let spliced = keep.is_some();
+        let (from, offset) = keep.map(|(count, bytes, _)| (count, bytes)).unwrap_or_default();
         let mut bytes = offset;
         let mut out = Vec::new();
         for (n, i) in items.iter().enumerate().skip(from) {
@@ -566,8 +579,8 @@ impl Store {
                 bytes += line.len() as u64 + 1;
             }
         }
-        disk.insert(path.clone(), Disk { count: done, bytes, hash: h.finish() });
-        self.tx.send(if keep.is_some() { Job::Splice(path, offset, out, durability) } else { Job::Write(path, out, durability) });
+        disk.insert(path.clone(), Disk { count: done, bytes, hash: h, marks: marks(&items[..done]) });
+        self.tx.send(if spliced { Job::Splice(path, offset, out, durability) } else { Job::Write(path, out, durability) });
     }
 
     pub fn touch_attachments(&self, paths: &[String]) {
@@ -1395,6 +1408,34 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoint_sees_edited_items_and_the_final_save_sees_every_change() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let done = |text: &str| Item { done: true, ..Item::new(Kind::Assistant, text) };
+        let saved = || {
+            store.flush();
+            store.read_items("t").into_iter().map(|i| i.text).collect::<Vec<_>>()
+        };
+        let mut items = vec![done("one"), done("two")];
+        store.checkpoint_items("t", &items);
+        items.push(done("three"));
+        store.checkpoint_items("t", &items);
+        assert_eq!(saved(), ["one", "two", "three"]);
+        items[0].text = "one, edited".into();
+        store.checkpoint_items("t", &items);
+        assert_eq!(saved(), ["one, edited", "two", "three"]);
+        items[1].text = "TWO".into();
+        items.push(done("four"));
+        store.checkpoint_items("t", &items);
+        store.save_items("t", &items);
+        assert_eq!(saved(), ["one, edited", "TWO", "three", "four"]);
+        items.remove(1);
+        items.push(done("five"));
+        store.checkpoint_items("t", &items);
+        assert_eq!(saved(), ["one, edited", "three", "four", "five"]);
+    }
+
+    #[test]
     fn failed_rewrite_skips_dependent_splices_and_retries_the_full_transcript() {
         let dir = TestDir::new();
         let store = open(&dir);
@@ -1452,5 +1493,24 @@ mod tests {
         store.save_items("t", &items);
         store.flush();
         assert_eq!(store.read_items("t").len(), 4);
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_checkpoint() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = Store::open(dir.0.clone());
+        for (count, size) in [(200, 2_000), (3000, 3_000)] {
+            let mut items: Vec<Item> = (0..count).map(|n| Item { done: true, ..Item::new(Kind::Assistant, format!("{n} ").repeat(size / 4)) }).collect();
+            store.save_items("t", &items);
+            let mut times: Vec<u128> = (0..21).map(|n| {
+                items.push(Item { done: true, ..Item::new(Kind::Assistant, format!("new {n}")) });
+                let start = std::time::Instant::now();
+                store.checkpoint_items("t", &items);
+                start.elapsed().as_micros()
+            }).collect();
+            times.sort_unstable();
+            eprintln!("BENCH checkpoint of {count} items: median {} us, max {} us", times[10], times[20]);
+        }
     }
 }
