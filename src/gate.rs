@@ -665,12 +665,15 @@ pub fn judge_command(cmd: &str, project: &str) -> Verdict {
     judge_command_in(cmd, project, Some(Path::new(project)))
 }
 
-pub(crate) fn judge_command_in(cmd: &str, project: &str, mut cwd: Option<&Path>) -> Verdict {
+pub(crate) fn judge_command_in(cmd: &str, project: &str, cwd: Option<&Path>) -> Verdict {
+    readings(cmd).fold(judge_line(cmd, project, cwd), |verdict, bare| verdict.max(judge_line(&bare, project, cwd)))
+}
+
+fn judge_line(cmd: &str, project: &str, mut cwd: Option<&Path>) -> Verdict {
     // leo's compaction wrapper is judged as the command inside it.
     if let Some(inner) = crate::compact::unwrap(cmd) {
         return judge_command_in(&inner, project, cwd);
     }
-    let start = cwd;
     let readers = read_only(cmd);
     let own = if names_saved_state(cmd, cwd, readers) { Verdict::Block("touches Leo's saved state") } else { Verdict::Allow };
     // Keep backticks on their operands so a deletion using substitution stays unresolved.
@@ -686,19 +689,21 @@ pub(crate) fn judge_command_in(cmd: &str, project: &str, mut cwd: Option<&Path>)
     if cmd.replace(char::is_whitespace, "").contains(":(){") {
         verdict = verdict.max(Verdict::Block("is a fork bomb"));
     }
-    if let Some(bare) = unhidden(cmd) {
-        verdict = verdict.max(judge_command_in(&bare, project, start));
-    }
     verdict
 }
 
-/// The command as the shell reads it past what `shell_split` cannot: comments, `$'…'` and joined lines.
-/// None when there is nothing of the kind.
-fn unhidden(cmd: &str) -> Option<String> {
+/// The command as the shell reads it past what `shell_split` cannot: `$'…'`, joined lines and empty
+/// expansions, then also without comments and heredoc bodies. A `#` can be mistaken for a comment, so
+/// both readings are judged beside the written one and the strictest wins.
+fn readings(cmd: &str) -> impl Iterator<Item = String> + '_ {
+    [false, true].into_iter().map(|strip| reading(cmd, strip)).filter(move |read| read != cmd)
+}
+
+fn reading(cmd: &str, strip: bool) -> String {
     let mut out = String::with_capacity(cmd.len());
     let mut chars = cmd.chars().peekable();
-    let mut quote = None;
-    let mut word_start = true;
+    let (mut quote, mut word_start, mut ticks) = (None, true, false);
+    let mut heredocs: Vec<(String, bool)> = vec![];
     while let Some(c) = chars.next() {
         let starts = std::mem::replace(&mut word_start, false);
         match (quote, c) {
@@ -715,26 +720,75 @@ fn unhidden(cmd: &str) -> Option<String> {
                 quote = Some(c);
                 out.push(c);
             }
-            (None, '#') if starts => while chars.next_if(|c| *c != '\n').is_some() {},
-            (None, '$') if chars.next_if_eq(&'$').is_some() => out.push_str("$$"),
-            (None, '$') if chars.next_if_eq(&'\'').is_some() => {
-                out.push('\'');
-                while let Some(c) = chars.next() {
-                    match c {
-                        '\'' => break,
-                        '\\' => out.extend(chars.next().filter(|c| !matches!(c, '\'' | '\\'))),
-                        c => out.push(c),
+            (None, '#') if strip && starts => while chars.next_if(|c| *c != '\n' && !(ticks && *c == '`')).is_some() {},
+            (None, '<') if strip && chars.next_if_eq(&'<').is_some() => {
+                out.push_str("<<");
+                if chars.next_if_eq(&'<').is_some() {
+                    out.push('<');
+                    continue;
+                }
+                let tabbed = chars.next_if_eq(&'-').is_some();
+                while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
+                let mut word = String::new();
+                while let Some(c) = chars.next_if(|c| !matches!(c, ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')')) {
+                    word.push(c);
+                }
+                out.push_str(&word);
+                heredocs.push((clean(&word), tabbed));
+            }
+            (None, '\n') if !heredocs.is_empty() => {
+                out.push('\n');
+                word_start = true;
+                for (end, tabbed) in heredocs.drain(..) {
+                    while chars.peek().is_some() {
+                        let line: String = std::iter::from_fn(|| chars.next()).take_while(|c| *c != '\n').collect();
+                        if (if tabbed { line.trim_start_matches('\t') } else { &line }) == end {
+                            break;
+                        }
                     }
                 }
-                out.push('\'');
             }
+            (open, '$') if open != Some('\'') && chars.next_if(|c| matches!(c, '@' | '*')).is_some() => {}
+            (None, '$') if chars.next_if_eq(&'$').is_some() => out.push_str("$$"),
+            (None, '$') if chars.next_if_eq(&'\'').is_some() => ansi_quoted(&mut chars, &mut out),
             _ => {
-                word_start = quote.is_none() && (c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>'));
+                ticks ^= c == '`' && quote != Some('\'');
+                word_start = quote.is_none() && matches!(c, ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`');
                 out.push(c);
             }
         }
     }
-    (out != cmd).then_some(out)
+    out
+}
+
+/// The body of a `$'…'` word as a plain single-quoted one, with its character escapes decoded.
+fn ansi_quoted(chars: &mut std::iter::Peekable<std::str::Chars>, out: &mut String) {
+    out.push('\'');
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => break,
+            '\\' => {
+                let Some(kind) = chars.next() else { break };
+                let (radix, most, first) = match kind {
+                    'x' => (16, 2, None),
+                    'u' => (16, 4, None),
+                    'U' => (16, 8, None),
+                    '0'..='7' => (8, 3, Some(kind)),
+                    _ => {
+                        out.extend(Some(kind).filter(|c| !matches!(c, '\'' | '\\')));
+                        continue;
+                    }
+                };
+                let mut digits: String = first.into_iter().collect();
+                while digits.len() < most && let Some(digit) = chars.next_if(|c| c.is_digit(radix)) {
+                    digits.push(digit);
+                }
+                out.extend(u32::from_str_radix(&digits, radix).ok().and_then(char::from_u32).filter(|c| !matches!(c, '\'' | '\0')));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
 }
 
 fn operand_parts(word: &str, dir: Option<&[String]>, data: &str) -> Option<Vec<String>> {
@@ -941,6 +995,10 @@ fn git_config_risk(cmd: &str) -> bool {
 /// Leaving the sandbox waits for a person unless agents run on their own. Git with no hook
 /// installed is the exception: nothing of the repository's own would run unsandboxed.
 pub fn sandbox_escape(cmd: &str, cwd: &str) -> Verdict {
+    readings(cmd).fold(escape_line(cmd, cwd), |verdict, bare| verdict.max(escape_line(&bare, cwd)))
+}
+
+fn escape_line(cmd: &str, cwd: &str) -> Verdict {
     // Inline programs can't be fully checked, so they always run where the OS sandbox confines them.
     if runs_inline_code(cmd) {
         return Verdict::Ask("runs inline code outside the sandbox");
@@ -1052,10 +1110,11 @@ fn git_reads(args: &[&str]) -> bool {
 
 /// An allowlist that fails closed: every segment is a reader and nothing redirects or substitutes.
 fn read_only(cmd: &str) -> bool {
-    let cmd = without_discards(cmd);
-    // ANSI-C quoting and a quote inside a comment both hide later commands from the lexer.
-    !cmd.contains('`') && !cmd.contains("$(") && !cmd.contains("${") && !cmd.contains("$'") && !cmd.contains("\\\n")
+    let cmd = without_reflogs(&without_discards(cmd));
+    // A quote inside a comment hides later commands from the lexer.
+    !cmd.contains('`') && !cmd.contains("$(") && !cmd.contains("${") && !cmd.contains("\\\n")
         && !(cmd.contains('#') && cmd.contains('\n'))
+        && !expands(&cmd)
         && shell_split(&cmd, |ch| matches!(ch, '<' | '>' | '(' | '{')).count() == 1
         && shell_split(&cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n')).all(reader)
 }
@@ -1066,11 +1125,47 @@ fn without_discards(cmd: &str) -> String {
         let mut from = 0;
         while let Some(at) = out[from..].find(discard).map(|n| n + from) {
             let end = at + discard.len();
-            if !out[..at].ends_with('\\') && out[end..].chars().next().is_none_or(|c| c.is_whitespace() || matches!(c, ';' | '|' | '&')) {
+            if !out[..at].ends_with('\\') && out[end..].chars().next().is_none_or(|c| matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&')) {
                 out.replace_range(at..end, "");
                 from = at;
             } else {
                 from = end;
+            }
+        }
+    }
+    out
+}
+
+/// Whether the shell would replace part of a word, which can turn a harmless flag into another one.
+fn expands(cmd: &str) -> bool {
+    let (mut quote, mut escaped) = (None, false);
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
+        match (quote, c) {
+            (open, '\\') if open != Some('\'') => escaped = true,
+            (Some(open), close) if open == close => quote = None,
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '$') if chars.peek().is_some_and(|n| !matches!(n, ' ' | '\t' | '\n')) => return true,
+            (Some('"'), '$') if chars.peek() != Some(&'"') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Git's `@{0}` and `@{u}`, which hold no comma or range and so are not brace expansion.
+fn without_reflogs(cmd: &str) -> String {
+    let mut parts = cmd.split("@{");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        match part.split_once('}').filter(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric())) {
+            Some((_, rest)) => out.push_str(rest),
+            None => {
+                out.push_str("@{");
+                out.push_str(part);
             }
         }
     }
@@ -1112,13 +1207,14 @@ pub fn fix_guard(t: &Thread, tool: &str, input: &Value, project: &str) -> Verdic
 pub fn publish_guard(t: &Thread, tool: &str, cmd: &str) -> Verdict {
     let tool_publishes = tool.starts_with("mcp__")
         && (tool.contains("push") || tool.contains("pull_request") && ["create", "merge", "update"].iter().any(|w| tool.contains(w)));
-    let publishes = tool_publishes
-        || cmd.split([';', '&', '|', '\n', '(', ')']).any(|segment| {
-            let words: Vec<&str> = segment.split_whitespace().map(|w| w.trim_matches(['"', '\''])).collect();
-            let has = |program: &str| words.iter().position(|w| *w == program || w.ends_with(&format!("/{program}")));
-            has("git").is_some_and(|i| words[i..].contains(&"push"))
-                || has("gh").is_some_and(|i| words[i..].contains(&"pr") && words[i..].iter().any(|w| matches!(*w, "create" | "merge")))
-        });
+    let publishes = tool_publishes || std::iter::once(cmd.to_string()).chain(readings(cmd)).any(|line| {
+        line.split([';', '&', '|', '\n', '(', ')']).any(|segment| {
+            let words: Vec<String> = segment.split_whitespace().map(clean).collect();
+            let has = |program: &str| words.iter().position(|w| w == program || w.ends_with(&format!("/{program}")));
+            has("git").is_some_and(|i| words[i..].iter().any(|w| w == "push"))
+                || has("gh").is_some_and(|i| words[i..].iter().any(|w| w == "pr") && words[i..].iter().any(|w| w == "create" || w == "merge"))
+        })
+    });
     if t.ask_push && publishes { Verdict::Ask(PUBLISHES) } else { Verdict::Allow }
 }
 
@@ -1383,6 +1479,7 @@ mod tests {
         for ok in ["ls -la", "cat a.rs | head -5", "rg -n foo src && git status", "git log --oneline -5", "git diff HEAD~1", "find . -name '*.rs'", "grep -rn x .",
             "git grep -nE 'a|b' -- src", "git --no-pager show HEAD~1", "git rev-parse --short HEAD", "sed -n '1,80p' a.rs", "sed -n '5p;9,$p' a.rs",
             "ls 2>/dev/null | head", "cat a 2>&1", "grep -n 'a->b' src", "cat a.rs # note",
+            "git show stash@{0}", "git log @{u}..HEAD", "grep -n \"x$\" a.rs", "grep -n 'x$' a.rs",
         ] {
             assert_eq!(bash(ok), "allow", "{ok}");
         }
@@ -1394,6 +1491,8 @@ mod tests {
             "sed -n 'w x' a", "sed -n '1p' -i a", "sed '1p' a", "git grep -Ovim x", "git grep -nO x", "git grep --open-files-in-pager=sh x", "git grep --textconv x",
             "ls 2>/dev/nullx", "echo x >/dev/null", "cat a >f", "cat a 2>err", "cat $'a\\'' ; rm x ; echo '", "ls # '\nrm x # '", "git blame --output=f a",
             "ls \\ 2>&1;touch x", "cat \"$\\\n(touch x)\"", "cat =(touch x)", "ls *(e:'touch x':)", "find . -{delete,print}", "git grep --{open-files-in-pager=sh,} x",
+            "rg --p$@re=sh x", "find . -dele$@te", "ls delete; find . -$_", "find . -maxdepth 0 -ex$@ec touch x \\;", "git diff --o$@utput=f", "git grep --o$@pen-files-in-pager=sh x",
+            "find . \"-dele$@te\"", "cat a 2>&1\r", "cat a 2>&1\u{a0}", "git show @{u,x}",
         ] {
             assert_eq!(bash(bad), "block", "{bad}");
         }
@@ -1413,6 +1512,20 @@ mod tests {
         assert_eq!(judged("git reset --ha\\\nrd"), "ask");
         assert_eq!(judged("echo ${x:- #}; rm -rf ~"), "block");
         assert_eq!(judged("$'rm' -rf ~"), "block");
+        for risky in ["git reset $'\\x2d\\x2dhard'", "git $'\\x72eset' --hard", "git reset $'\\055\\055hard'", "git reset --ha$@rd"] {
+            assert_eq!(judged(risky), "ask", "{risky}");
+        }
+        for wipes in ["rm $'\\x2drf' ~", "echo `# '`; rm -rf ~", "echo ${x:- #} $'a\\'' ; rm -rf ~ ; echo \"'\"", "echo \u{a0}# $'a\\'' ; rm -rf ~ ; echo \"'\"", "cat <<E\n'\nE\nrm -rf ~", "cat <<-'E'\n\t'\n\tE\nrm -rf ~"] {
+            assert_eq!(judged(wipes), "block", "{wipes}");
+        }
+        for hidden in ["python3 \\\n-c 'print(1)'", "ls # '\npython3 -c 'print(1)'", "ls # '\ngit -c core.pager=x log"] {
+            assert_eq!(kind(autonomous(sandbox_escape(hidden, p.path()))), "block", "{hidden}");
+        }
+        let mut captain = thread(None, false);
+        captain.ask_push = true;
+        for push in ["git \\\npush", "git pu''sh", "git $'push'", "git p\\ush"] {
+            assert_eq!(kind(publish_guard(&captain, "Bash", push)), "ask", "{push}");
+        }
         for fine in ["git commit -m \"fix #12, don't retry\"", "echo $# ${#x} a#b # done", "printf $'a\\nb'"] {
             assert_eq!(judged(fine), "allow", "{fine}");
         }
