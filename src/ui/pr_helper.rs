@@ -304,7 +304,7 @@ impl Refs {
     }
 
     fn keys(&mut self, ui: &Ui, app: &App, id: egui::Id, text: &mut String, cwd: &str) {
-        if !ui.memory(|m| m.has_focus(id)) && app.escape_text_edit != Some(id) {
+        if composer::ime_composing_for(ui, id) || !ui.memory(|m| m.has_focus(id)) && app.escape_text_edit != Some(id) {
             return;
         }
         let Some(menu) = self.menu(ui, id, text, cwd) else { return };

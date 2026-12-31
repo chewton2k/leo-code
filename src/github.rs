@@ -536,10 +536,10 @@ pub fn tasks(markdown: &str) -> Vec<(bool, std::ops::Range<usize>)> {
 
 pub fn ticked(body: &str, shown: &str, cut: bool, at: usize) -> Option<String> {
     let (real, seen) = (tasks(body), tasks(shown));
-    if !cut && real.len() != seen.len() || seen.len() > real.len() || seen.iter().zip(&real).any(|(a, b)| a.0 != b.0) {
+    if cut || real.len() != seen.len() || seen.iter().zip(&real).any(|(a, b)| a.0 != b.0) {
         return None;
     }
-    let (done, span) = real.get(at).filter(|_| at < seen.len())?;
+    let (done, span) = real.get(at)?;
     let mark = span.start + 1..span.start + 2;
     if !matches!(body.as_bytes().get(span.start..span.start + 3), Some([b'[', _, b']'])) {
         return None;
@@ -940,7 +940,7 @@ mod tests {
         assert_eq!(ticked(body, &shown, false, 2), Some(body.replace("[ ] three", "[x] three")));
         assert_eq!(ticked(body, &shown, false, 1), Some(body.replace("[x] two", "[ ] two")));
         assert_eq!(ticked(body, &shown, false, 3), None);
-        assert_eq!(ticked(body, "- [x] one", true, 0), None);
+        assert_eq!(ticked(body, &shown, true, 0), None);
         assert_eq!(ticked(body, "- [ ] one", false, 0), None);
     }
 
