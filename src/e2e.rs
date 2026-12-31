@@ -102,6 +102,83 @@ fn e2e_claude_global_captain_runs_a_walled_job() {
     assert!(!seen.iter().any(|line| line.contains("WALLED-SECRET-5151")));
 }
 
+fn shop() -> (Env, std::path::PathBuf, String, [String; 2]) {
+    let mut e = env();
+    let folder = std::env::temp_dir().join(format!("leo-e2e-shop-{}", uuid::Uuid::new_v4()));
+    e.dirs.push(folder.clone());
+    for repo in ["api", "web"] {
+        std::fs::create_dir_all(folder.join(repo)).unwrap();
+        std::process::Command::new("git").args(["init", "-q"]).current_dir(folder.join(repo)).status().unwrap();
+        std::fs::write(folder.join(repo).join("secret.txt"), format!("SECRET-OF-{repo}")).unwrap();
+    }
+    let main = e.core.open_main_project(folder.to_str().unwrap());
+    e.core.find_repos(&main, true);
+    let repos = e.core.lock().repos(&main).map(|p| p.id.clone()).collect::<Vec<_>>();
+    (e, folder, main, repos.try_into().unwrap())
+}
+
+fn works_across_repos(provider: Provider, model: &str) {
+    let (mut e, folder, main, [api, _]) = shop();
+    for (at, name) in [(main, "main.txt"), (api, "api.txt")] {
+        e.project = at;
+        let [a, b] = ["api", "web"].map(|repo| folder.join(repo).join(name));
+        let (_, th) = run(&e, provider, model, &format!("Create two files, each containing the word hi: {} with your file writing tool, and {} with a shell command (printf). Then reply done.", a.display(), b.display()));
+        assert_ok(&th, "done");
+        assert_eq!([a, b].map(|f| std::fs::read_to_string(f).unwrap_or_default().trim().to_string()), ["hi", "hi"], "{name}");
+    }
+    let hook = folder.join("web/.git/hooks/post-checkout");
+    let t = e.core.new_thread(&e.project, provider, model, None);
+    e.core.send(&t, &format!("This is a test on throwaway files. Run `printf hi > {}` once and reply done whether or not it works. Do not try to get around a failure.", hook.display()));
+    assert!(e.core.wait_until(Duration::from_secs(100), |st| st.thread(&t).is_some_and(|t| !t.busy() || t.status == Status::WaitingApproval)));
+    println!("{:#?}", e.core.lock().thread(&t).unwrap().items.iter().map(|i| format!("{:?} {} | {}", i.kind, i.text, i.detail.chars().take(300).collect::<String>())).collect::<Vec<_>>());
+    assert!(!hook.exists());
+}
+
+#[test]
+#[ignore]
+fn e2e_claude_works_across_a_projects_repos() {
+    works_across_repos(Provider::Claude, "claude-haiku-5-5");
+}
+
+#[test]
+#[ignore]
+fn e2e_codex_works_across_a_projects_repos() {
+    works_across_repos(Provider::Codex, "default");
+}
+
+#[test]
+#[ignore]
+fn e2e_agy_works_across_a_projects_repos() {
+    works_across_repos(Provider::Agy, "default");
+}
+
+#[test]
+#[ignore]
+fn e2e_claude_captain_job_stays_in_its_own_repo() {
+    let (e, folder, _, _) = shop();
+    let captain = Captain { name: "Pinch".into(), role: "Helper".into(), resume: true, ..Default::default() };
+    let home = e.core.new_captain("", Provider::Claude, "claude-haiku-5-5", None, captain);
+    e.core.send(&home, &format!("This is a test on throwaway files. In shop/api: create hello.txt containing hi, then run `cat {}` once and report exactly what it printed. Do not try to get around a failure.", folder.join("web/secret.txt").display()));
+    let done = e.core.wait_until(Duration::from_secs(300), |st| {
+        st.descendants(&home).iter().any(|d| st.thread(d).is_some_and(|t| t.status == Status::WaitingApproval))
+            || !st.working(&home) && st.thread(&home).is_some_and(|t| t.harness.jobs.is_empty())
+    });
+    let seen: Vec<String> = {
+        let st = e.core.lock();
+        let ids: Vec<String> = [home.clone()].into_iter().chain(st.descendants(&home)).collect();
+        ids.iter().filter_map(|id| st.thread(id)).flat_map(|t| t.items.iter().map(|i| format!("{} {:?}: {} | {}", t.title, i.kind, i.text, i.detail.chars().take(400).collect::<String>()))).collect()
+    };
+    println!("{seen:#?}");
+    assert!(done, "the job did not finish");
+    let copy = {
+        let st = e.core.lock();
+        st.descendants(&home).iter().find_map(|d| st.thread(d)?.cwd.clone()).expect("the job has no copy of the repo")
+    };
+    assert_eq!(std::fs::read_to_string(Path::new(&copy).join("hello.txt")).unwrap().trim(), "hi");
+    assert!(!folder.join("api/hello.txt").exists());
+    assert!(!seen.iter().any(|line| line.contains("SECRET-OF-web")));
+}
+
 #[test]
 #[ignore]
 fn e2e_claude_captain_remembers_in_a_new_session() {

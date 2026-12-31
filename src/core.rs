@@ -4052,7 +4052,7 @@ fn captain_brief(c: &Captain, home: bool, reaches: bool) -> String {
     } else if reaches {
         format!("[leo] You are {}, a standing {} captain for this whole project. Plan across its repositories and hand each one's work to a worker there.", c.name, c.role.to_lowercase())
     } else {
-        format!("[leo] You are {}, a standing {} captain, working in your own copy of this project. Other folders are closed to you.", c.name, c.role.to_lowercase())
+        format!("[leo] You are {}, a standing {} captain, working in your own copy of this project, the folder you start in. When a task names a path in the project's main folder, use the same file in your copy. Other folders are closed to you.", c.name, c.role.to_lowercase())
     };
     if home {
         brief.push_str("\nThis page is your home: the user talks to you here. Every project folder is closed to you on this page, so your own shell and file tools cannot read, write or run anything in one. Do not try. For any task in a project, your first step is a leo_run call: leo.captains.send('me', task, project), then leo.captains.wait('me', seconds, project). Put the whole task in it, with full paths. Answer only small questions that need no project yourself. Name only a project the user named in their last message; if they named none and several are open, ask which. Check a result before you call it done, then say what changed and what needs the user, without narrating your steps. If this folder has a CAPTAIN.md, move what still matters in it into your memory.");
