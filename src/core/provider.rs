@@ -6,6 +6,30 @@ pub(super) struct Listed<'a> {
     pub(super) agy: &'a [(String, String)],
 }
 
+const PICTURE_SIDE: u32 = 8000;
+const PICTURE_PIXELS: u64 = 200_000_000;
+
+fn shrunk(dir: &std::path::Path, path: &str) -> Option<String> {
+    let heavy = std::fs::metadata(path).ok()?.len() > claude::IMAGE_CAP;
+    let (wide, tall) = image::image_dimensions(path).unwrap_or((2000, 2000));
+    if !heavy && wide.max(tall) <= PICTURE_SIDE || u64::from(wide) * u64::from(tall) > PICTURE_PIXELS {
+        return None;
+    }
+    let side = wide.max(tall).min(2000).to_string();
+    let dir = dir.join("attachments");
+    std::fs::create_dir_all(&dir).ok()?;
+    let out = dir.join(format!("{}.jpg", uuid::Uuid::new_v4()));
+    let mut sips = std::process::Command::new("/usr/bin/sips");
+    sips.args(["-Z", &side, "-s", "format", "jpeg", path, "--out"]).arg(&out);
+    let _ = crate::env::run_capped(&mut sips, std::time::Duration::from_secs(20), 4 << 10);
+    let made = std::fs::metadata(&out).is_ok_and(|m| m.len() > 0 && m.len() <= claude::IMAGE_CAP);
+    if !made {
+        let _ = std::fs::remove_file(&out);
+        return None;
+    }
+    Some(out.to_string_lossy().into_owned())
+}
+
 impl Core {
     pub fn load_enabled_usage(self: &Arc<Self>) {
         let enabled = Self::enabled_usage(&self.lock());
@@ -34,6 +58,7 @@ impl Core {
     }
 
     pub(super) fn send_turn(self: &Arc<Self>, provider: Provider, thread: &str, turn: u64, text: &str, images: &[String], compact: bool) -> Result<(), String> {
+        let images = &images.iter().map(|path| shrunk(self.store.dir(), path).unwrap_or_else(|| path.clone())).collect::<Vec<_>>();
         match provider {
             Provider::Claude => claude::send(self, thread, turn, text, images),
             Provider::Codex if compact => codex::compact(self, thread, turn),
@@ -243,6 +268,35 @@ pub(super) fn codex_for_tier(tier: &str, live: &[String; 3], listed: &[(String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_too_big_to_send_is_shrunk_and_the_rest_go_as_they_are() {
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let at = |name: &str| dir.0.join(name).to_string_lossy().into_owned();
+        let mut seed = 7u32;
+        let noise = image::RgbImage::from_fn(1700, 1300, |_, _| {
+            image::Rgb(std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            }))
+        });
+        noise.save(at("big.png")).unwrap();
+        image::RgbImage::new(9000, 40).save(at("wide.png")).unwrap();
+        image::RgbImage::new(40, 40).save(at("small.png")).unwrap();
+        std::fs::write(at("broken.png"), vec![1u8; claude::IMAGE_CAP as usize + 1]).unwrap();
+        assert!(std::fs::metadata(at("big.png")).unwrap().len() > claude::IMAGE_CAP);
+        for big in ["big.png", "wide.png"] {
+            let out = shrunk(&dir.0, &at(big)).expect(big);
+            assert!(std::fs::metadata(&out).unwrap().len() <= claude::IMAGE_CAP);
+            let (w, h) = image::image_dimensions(&out).unwrap();
+            assert_eq!(w.max(h), if big == "big.png" { 1700 } else { 2000 }, "{big}: {w}x{h}");
+        }
+        for kept in ["small.png", "broken.png", "missing.png"] {
+            assert_eq!(shrunk(&dir.0, &at(kept)), None, "{kept}");
+        }
+        assert_eq!(std::fs::read_dir(dir.0.join("attachments")).unwrap().count(), 2);
+    }
 
     #[test]
     fn each_provider_resumes_at_its_own_reset() {

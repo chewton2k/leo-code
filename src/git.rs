@@ -1,3 +1,4 @@
+use crate::state::MergeMethod;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -1645,13 +1646,29 @@ pub(crate) fn worktree_git_dir(repo: &str, path: &str) -> Result<PathBuf, String
     Err(format!("no Git worktree registered at {}", path.display()))
 }
 
+pub(crate) fn has_commits(path: &str) -> bool {
+    Path::new(path).ancestors().map(|dir| dir.join(".git")).find(|git| git.exists())
+        .is_some_and(|git| git.is_file() || ["logs/HEAD", "packed-refs", "reftable"].iter().any(|made| git.join(made).exists()))
+}
+
 /// (uncommitted paths incl. untracked, commits not reachable from the repo's HEAD) in a worktree.
 pub fn worktree_counts(repo: &str, path: &str) -> Result<(usize, usize), String> {
     let git_dir = worktree_git_dir(repo, path)?;
     let dirty = git_timed_at(path, &["status", "--porcelain", "--untracked-files=all"], READ_TIMEOUT, Some(&git_dir), None)?.lines().count();
     let base = git_timed(repo, &["rev-parse", "HEAD"], READ_TIMEOUT)?;
     let ahead = git_timed_at(path, &["rev-list", "--count", &format!("{}..HEAD", base.trim())], READ_TIMEOUT, Some(&git_dir), None)?;
-    Ok((dirty, ahead.trim().parse().map_err(|_| format!("unreadable commit count {ahead:?}"))?))
+    let ahead = ahead.trim().parse().map_err(|_| format!("unreadable commit count {ahead:?}"))?;
+    Ok((dirty, if ahead > 0 && landed_as_copy(path, &git_dir, base.trim()) { 0 } else { ahead }))
+}
+
+fn landed_as_copy(path: &str, git_dir: &Path, base: &str) -> bool {
+    let read = |args: &[&str]| git_timed_at(path, args, READ_TIMEOUT, Some(git_dir), None).ok();
+    let changed = |from: &str| {
+        let list = read(&["diff-tree", "-r", "-z", "--name-only", "--no-renames", from, "HEAD"])?;
+        Some(list.split_terminator('\0').map(str::to_string).collect::<std::collections::HashSet<_>>())
+    };
+    let own = read(&["merge-base", base, "HEAD"]).and_then(|fork| changed(fork.trim()));
+    own.zip(changed(base)).is_some_and(|(own, differs)| !own.is_empty() && own.is_disjoint(&differs))
 }
 
 /// (dirty, ahead) of a worktree; callers treat an error as dirty so nothing unlanded is deleted.
@@ -1915,11 +1932,40 @@ pub fn pr_status(cwd: &str, number: Option<u64>) -> Result<Option<Pr>, String> {
     Ok(Some(pr))
 }
 
-pub fn merge_pr(cwd: &str, url: &str, head: &str) -> Result<(), String> {
+pub fn merge_pr(cwd: &str, url: &str, head: &str, method: MergeMethod) -> Result<(), String> {
     if url.is_empty() || head.is_empty() {
         return Err("GitHub did not say which commit passed".into());
     }
-    gh(cwd, &["pr", "merge", url, "--merge", "--match-head-commit", head], ACTION_TIMEOUT).map(drop)
+    gh(cwd, &merge_args(url, head, method), ACTION_TIMEOUT).map(drop).map_err(|why| merge_refused(why, method))
+}
+
+fn merge_args<'a>(url: &'a str, head: &'a str, method: MergeMethod) -> [&'a str; 6] {
+    let flag = match method {
+        MergeMethod::Merge => "--merge",
+        MergeMethod::Squash => "--squash",
+        MergeMethod::Rebase => "--rebase",
+    };
+    ["pr", "merge", url, flag, "--match-head-commit", head]
+}
+
+fn merge_refused(why: String, method: MergeMethod) -> String {
+    if why.contains("not allowed on this repository") || why.contains("not allowed to be merged with") {
+        return format!("This repository does not allow \u{201c}{}\u{201d}. Choose another way in Settings, under Merge with.", method.action());
+    }
+    why
+}
+
+pub(crate) fn pr_template(cwd: &str) -> Option<String> {
+    const CAP: usize = 8 << 10;
+    let list = |folder: &[&str]| git_timed(cwd, &[&["ls-tree", "--full-tree", "HEAD"], folder].concat(), READ_TIMEOUT).unwrap_or_default();
+    let named = |files: String| files.lines().filter(|entry| entry.starts_with("100")).filter_map(|entry| entry.split_once('\t')).map(|(_, path)| path).find(|path| {
+        let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+        name == "pull_request_template.md" || name == "pull_request_template.txt"
+    }).map(str::to_string);
+    let path = [&[".github/"][..], &[], &["docs/"]].into_iter().find_map(|folder| named(list(folder)))?;
+    let text = git_timed(cwd, &["cat-file", "blob", &format!("HEAD:{path}")], READ_TIMEOUT).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text[..text.floor_char_boundary(CAP)].to_string())
 }
 
 pub fn branch_totals(cwd: &str) -> Result<(usize, usize), String> {
@@ -2541,6 +2587,43 @@ mod pr_tests {
         run(&["commit", "-qm", "second"]);
         let (_, diff) = branch_work(cwd).unwrap();
         assert!(diff.contains("fn a()") && !diff.contains("secret"), "{diff}");
+    }
+
+    #[test]
+    fn the_pull_request_template_comes_from_the_commit_and_github_folder_first() {
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(dir.0.join("docs")).unwrap();
+        std::fs::create_dir_all(dir.0.join("app")).unwrap();
+        let cwd = dir.0.to_str().unwrap();
+        let run = |args: &[&str]| assert!(Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).current_dir(cwd).status().unwrap().success());
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.0.join("docs/pull_request_template.md"), "## From docs\n").unwrap();
+        assert_eq!(pr_template(cwd), None);
+        std::fs::write(dir.0.join("app/a"), "a").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "docs"]);
+        assert_eq!(pr_template(dir.0.join("app").to_str().unwrap()).as_deref(), Some("## From docs"));
+        std::fs::create_dir_all(dir.0.join(".github")).unwrap();
+        std::fs::write(dir.0.join("secret"), "KEY=1").unwrap();
+        std::os::unix::fs::symlink(dir.0.join("secret"), dir.0.join(".github/PULL_REQUEST_TEMPLATE.md")).unwrap();
+        run(&["add", ".github"]);
+        run(&["commit", "-qm", "link"]);
+        assert_eq!(pr_template(cwd).as_deref(), Some("## From docs"), "a link is never followed");
+        std::fs::remove_file(dir.0.join(".github/PULL_REQUEST_TEMPLATE.md")).unwrap();
+        std::fs::write(dir.0.join(".github/PULL_REQUEST_TEMPLATE.md"), format!("## Why\n{}", "é".repeat(9000))).unwrap();
+        run(&["add", ".github"]);
+        run(&["commit", "-qm", "own"]);
+        let own = pr_template(cwd).unwrap();
+        assert!(own.starts_with("## Why") && own.len() <= 8 << 10);
+    }
+
+    #[test]
+    fn a_merge_method_the_repository_forbids_is_explained() {
+        let flags = MergeMethod::ALL.map(|(method, _)| merge_args("url", "abc", method)[3]);
+        assert_eq!(flags, ["--merge", "--squash", "--rebase"]);
+        let said = merge_refused("GraphQL: Squash merges are not allowed on this repository. (mergePullRequest)".into(), MergeMethod::Squash);
+        assert!(said.contains("Squash and merge") && said.contains("Settings"), "{said}");
+        assert_eq!(merge_refused("Head sha moved".into(), MergeMethod::Merge), "Head sha moved");
     }
 
     #[test]
@@ -3435,6 +3518,34 @@ mod tests {
         let files = review_view(&cwd, None).unwrap().files;
         let untracked: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.untracked)).collect();
         assert_eq!(untracked, [("empty", false), ("intent.bin", false), ("untracked", true)]);
+    }
+
+    #[test]
+    fn squashed_work_counts_as_landed_only_once_all_of_it_is_there() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let root = dir.to_str().unwrap();
+        assert!(!has_commits(root));
+        initial_commit(root);
+        assert!(has_commits(root) && has_commits(dir.join("src").to_str().unwrap()));
+        assert!(!has_commits(temp.0.to_str().unwrap()));
+        let (tree, _) = add_worktree(root, "fox-1", "leo/").unwrap();
+        for (name, text) in [("one.txt", "1"), ("two.txt", "2")] {
+            std::fs::write(Path::new(&tree).join(name), text).unwrap();
+            git(&tree, &["add", "."]).unwrap();
+            git(&tree, &["commit", "-qm", name]).unwrap();
+        }
+        assert_eq!(worktree_counts(root, &tree), Ok((0, 2)));
+        std::fs::write(dir.join("one.txt"), "1").unwrap();
+        git(root, &["add", "."]).unwrap();
+        git(root, &["commit", "-qm", "half"]).unwrap();
+        assert_eq!(worktree_counts(root, &tree), Ok((0, 2)));
+        std::fs::write(dir.join("two.txt"), "2").unwrap();
+        git(root, &["add", "."]).unwrap();
+        git(root, &["commit", "-qm", "rest"]).unwrap();
+        assert_eq!(worktree_counts(root, &tree), Ok((0, 0)));
+        std::fs::write(Path::new(&tree).join("two.txt"), "3").unwrap();
+        assert_eq!(worktree_counts(root, &tree), Ok((1, 0)));
     }
 
     #[test]

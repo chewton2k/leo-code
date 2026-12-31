@@ -1331,7 +1331,8 @@ pub fn events(v: &Value) -> Vec<Ev> {
             "commandExecution" => {
                 let out = item["aggregatedOutput"].as_str().unwrap_or("");
                 let code = item["exitCode"].as_i64().map(|c| format!("exit {c}")).unwrap_or_default();
-                vec![Ev::Completed { id, text: None, detail: Some(format!("{out}\n{code}").trim().to_string()) }]
+                let mark = if item["status"] == "declined" { "[tool failed]\n" } else { "" };
+                vec![Ev::Completed { id, text: None, detail: Some(format!("{mark}{}", format!("{out}\n{code}").trim())) }]
             }
             "reasoning" => {
                 let summary = item["summary"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n");
@@ -1344,9 +1345,13 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 let mut detail = item.get("result").or(item.get("error")).filter(|r| !r.is_null()).map(|r| r.to_string());
                 if item["type"] == "mcpToolCall" {
                     detail = detail.map(|result| {
-                        let input = call_input(item, 8192usize.saturating_sub(result.len() + 2));
+                        let input = call_input(item, 8192usize.saturating_sub(result.len() + 16));
                         if input.is_empty() { result } else { format!("{input}\n\n{result}") }
                     });
+                }
+                let status = item["status"].as_str().unwrap_or_default();
+                if matches!(status, "failed" | "declined") || !item["error"].is_null() {
+                    detail = Some(format!("[tool failed]\n{}", detail.unwrap_or_else(|| status.into())));
                 }
                 let mut evs = vec![Ev::Completed { id: id.clone(), text: None, detail }];
                 if item["type"] == "fileChange" {
@@ -2220,7 +2225,7 @@ mod tests {
         run(json!({"method": "item/started", "params": {"item": {"type": "mcpToolCall", "id": "m3", "server": "leo", "tool": "ping"}}}));
         assert_eq!(detail_of("m3"), "");
         run(json!({"method": "item/completed", "params": {"item": {"type": "mcpToolCall", "id": "m3", "server": "leo", "tool": "ping", "arguments": null, "error": "boom"}}}));
-        assert_eq!(detail_of("m3"), "\"boom\"");
+        assert_eq!(detail_of("m3"), "[tool failed]\n\"boom\"");
     }
 
     #[test]
@@ -2858,6 +2863,12 @@ mod tests {
         }
         let single = json!({"type": "fileChange", "id": "f2", "changes": [{"path": "a.rs", "kind": {"type": "update"}, "diff": "-x\n+y"}]});
         assert!(matches!(change_diff("f2", &single), Some(Ev::Diff { diff, .. }) if diff == "-x\n+y"));
+        for item in [json!({"type": "fileChange", "id": "f", "status": "declined"}), json!({"type": "mcpToolCall", "id": "f", "status": "failed", "error": {"message": "no"}}), json!({"type": "commandExecution", "id": "f", "status": "declined"})] {
+            let evs = events(&json!({"method": "item/completed", "params": {"item": item}}));
+            let Some(Ev::Completed { detail: Some(detail), .. }) = evs.first() else { panic!("{evs:?}") };
+            let shown = Item { detail: detail.clone(), done: true, ..Item::new(Kind::Tool, "Edit a.rs") };
+            assert!(shown.failed(Provider::Codex), "{detail}");
+        }
         assert_eq!(change_diff("f3", &json!({"type": "fileChange", "changes": [{"path": "a.rs", "kind": {"type": "update"}}]})), None);
     }
 

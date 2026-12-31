@@ -9425,7 +9425,7 @@ function openMergeSheet(pr, data) {
   mergeBtn.disabled = busy;
   actions.append(cancel, mergeBtn);
   const nodes = warnEl ? [ask, warnEl, card, actions] : [ask, card, actions];
-  sheetToken = openActionSheet(`Merge #${pr.number}?`, nodes);
+  sheetToken = openActionSheet(`${pr.mergeAs || "Merge"} #${pr.number}?`, nodes);
 }
 
 async function runPrFix(pr) {
@@ -10575,7 +10575,7 @@ function pullWatchControls(data) {
       }
     };
     if (action === "merge" && enabled) {
-      confirmSheet("Merge when ready?", `Merge #${pull.number} into ${pull.base} when its checks pass?`, "Turn on", "Cancel", run);
+      confirmSheet("Merge when ready?", `${pull.mergeAs || "Merge"} #${pull.number} into ${pull.base} when its checks pass?`, "Turn on", "Cancel", run);
     } else run();
   };
   for (const [key, title, allowed] of [

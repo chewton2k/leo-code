@@ -147,6 +147,7 @@ impl App {
         if self.draft.trim().is_empty() || self.draft == starter(true) || self.draft == starter(false) {
             self.draft = starter(picked.from.pull.is_some()).into();
         }
+        self.copy_picks.remove(&project);
         self.picked.insert(project, picked);
         (self.worktree, self.second, self.focus_composer) = (true, None, true);
     }

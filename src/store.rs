@@ -370,8 +370,12 @@ impl Store {
     pub fn lock(&self) -> Result<fs::File, String> {
         use std::os::fd::AsRawFd;
         let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.dir.join("lock")).map_err(|e| e.to_string())?;
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err("leo is already running".into());
+        let started = std::time::Instant::now();
+        while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if started.elapsed() > Duration::from_secs(1) {
+                return Err("leo is already running".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
         Ok(f)
     }
@@ -1405,6 +1409,20 @@ mod tests {
         let back = store.read_items("t");
         assert_eq!(back.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>());
         assert_eq!((back.len(), back[30].text.as_str()), (31, "reply 29"));
+    }
+
+    #[test]
+    fn a_restart_waits_for_the_old_app_to_let_go_but_a_second_app_is_refused() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let old = store.lock().unwrap();
+        assert_eq!(store.lock().unwrap_err(), "leo is already running");
+        let leaving = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(old);
+        });
+        assert!(store.lock().is_ok());
+        leaving.join().unwrap();
     }
 
     #[test]

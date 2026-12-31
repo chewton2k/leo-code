@@ -199,9 +199,7 @@ impl App {
                 if !next.remote {
                     ui.multiply_opacity(0.45);
                 }
-                setting(ui, false, |ui| label_with_note(ui, "Stay reachable while plugged in", "Stops this Mac sleeping so paired devices can connect. Closing the lid still sleeps it."), |ui| {
-                    switch(ui, "Stay reachable while plugged in", &mut next.stay_reachable);
-                });
+                super::settings::switch_setting(ui, false, "Stay reachable while plugged in", "Stops this Mac sleeping so paired devices can connect. Closing the lid still sleeps it.", &mut next.stay_reachable, super::settings::DEFAULTS.stay_reachable);
             });
         });
 

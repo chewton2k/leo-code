@@ -589,15 +589,16 @@ impl App {
             self.open_pull(pr.url.clone());
         }
         if self.side.confirm_merge.as_ref().is_some_and(|(n, head)| *n == pr.number && *head == pr.head) {
+            let method = self.core.lock().settings.merge_method;
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("Merge #{} into {}?", pr.number, pr.base)).size(SMALL).color(p().warn));
+                ui.label(RichText::new(format!("{} #{} into {}?", method.action(), pr.number, pr.base)).size(SMALL).color(p().warn));
                 if ui.button("Confirm merge").clicked() {
                     self.side.confirm_merge = None;
                     if let Some(dir) = self.side.dir.clone() {
                         let (number, url, head) = (pr.number, pr.url.clone(), pr.head.clone());
                         let (core, target) = (self.core.clone(), thread.as_ref().map(|t| t.id.clone()));
                         self.side.merge_job = Some((number, spawn_job(ui.ctx(), move || {
-                            crate::git::merge_pr(&dir, &url, &head)?;
+                            crate::git::merge_pr(&dir, &url, &head, method)?;
                             Ok(target.is_some_and(|id| core.settle_pull(&id, number)))
                         })));
                     }
@@ -726,8 +727,9 @@ impl App {
             ui.add(egui::Label::new(small("It has no checks yet, so leo will not merge it on its own.")).wrap());
         }
         if asking && merge && !watch.merge {
+            let method = self.core.lock().settings.merge_method;
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(format!("Merge #{} into {} as soon as its checks pass?", pr.number, pr.base)).size(SMALL).color(p().warn)).wrap());
+            ui.add(egui::Label::new(RichText::new(format!("{} #{} into {} as soon as its checks pass?", method.action(), pr.number, pr.base)).size(SMALL).color(p().warn)).wrap());
             ui.horizontal(|ui| {
                 let on = ui.add(primary_button("Turn on"));
                 self.hot.insert("pr-ready-yes", on.rect);

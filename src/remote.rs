@@ -108,7 +108,7 @@ type Totals = HashMap<String, (Instant, bool, Option<(usize, usize)>)>;
 enum GhCall<'a> {
     Status,
     Create { title: &'a str, body: &'a str },
-    Merge { number: u64, head: &'a str },
+    Merge { number: u64, head: &'a str, method: MergeMethod },
 }
 
 #[cfg(test)]
@@ -2074,7 +2074,7 @@ fn listing(state: &State, level: Level) -> Value {
         row
     };
     let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(row).collect();
-    let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": state.full_name(p), "worktree": !p.holds_repos && state.over(&p.id, |o| o.worktree).unwrap_or(false)})).collect();
+    let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": state.full_name(p), "worktree": !p.holds_repos && state.starts_in_copy(&p.id)})).collect();
     json!({
         "api": 1,
         "threads": threads,
@@ -2445,16 +2445,16 @@ fn gh_create_pr(remote: &Remote, cwd: &str, title: &str, body: &str) -> Result<S
     crate::git::create_pr_with(cwd, title, body)
 }
 
-fn gh_merge_pr(remote: &Remote, cwd: &str, pr: &crate::git::Pr) -> Result<(), String> {
+fn gh_merge_pr(remote: &Remote, cwd: &str, pr: &crate::git::Pr, method: MergeMethod) -> Result<(), String> {
     #[cfg(test)]
     if let Some(mock) = remote.gh_mock.lock().unwrap().clone() {
-        return match mock(cwd, &GhCall::Merge { number: pr.number, head: &pr.head })? {
+        return match mock(cwd, &GhCall::Merge { number: pr.number, head: &pr.head, method })? {
             GhReply::Merged => Ok(()),
             _ => Err("unexpected mock reply".into()),
         };
     }
     let _ = remote;
-    crate::git::merge_pr(cwd, &pr.url, &pr.head)
+    crate::git::merge_pr(cwd, &pr.url, &pr.head, method)
 }
 
 fn gh_check_log(remote: &Remote, cwd: &str, pr: &crate::git::Pr, name: &str) -> Result<crate::github::CheckLog, String> {
@@ -3077,7 +3077,7 @@ fn pr_check_log_json(core: &Core, remote: &Remote, id: &str, query: &str) -> Res
     }))
 }
 
-fn pr_json(pr: &crate::git::Pr) -> Value {
+fn pr_json(pr: &crate::git::Pr, method: MergeMethod) -> Value {
     let checks: Vec<Value> = pr
         .checks
         .iter()
@@ -3102,6 +3102,7 @@ fn pr_json(pr: &crate::git::Pr) -> Value {
         "draft": pr.draft,
         "conflicting": pr.conflicting,
         "canMerge": can_merge,
+        "mergeAs": method.action(),
         "checks": checks,
     })
 }
@@ -3273,7 +3274,7 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
         }
     };
     let (pr, pr_error) = match gh_pr_status(remote, &cwd) {
-        Ok(Some(pr)) => (pr_json(&pr), Value::Null),
+        Ok(Some(pr)) => (pr_json(&pr, core.lock().settings.merge_method), Value::Null),
         Ok(None) => (Value::Null, Value::Null),
         Err(e) => (Value::Null, json!(e)),
     };
@@ -3648,7 +3649,7 @@ fn pr_create(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &
     }
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
     let url = gh_create_pr(remote, &cwd, title, description).map_err(|e| err(502, &e))?;
-    let pr = gh_pr_status(remote, &cwd).ok().flatten().map(|p| pr_json(&p));
+    let pr = gh_pr_status(remote, &cwd).ok().flatten().map(|p| pr_json(&p, core.lock().settings.merge_method));
     core.log_event("remote", id, json!({"action": "pr create", "url": url, "peer": peer.ip.to_string()}));
     Ok(json!({"url": url, "pr": pr}))
 }
@@ -3782,7 +3783,8 @@ fn pr_merge(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &s
         return Err(err(409, "Cannot merge while checks are still running."));
     }
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
-    gh_merge_pr(remote, &cwd, &pr).map_err(|e| {
+    let method = core.lock().settings.merge_method;
+    gh_merge_pr(remote, &cwd, &pr, method).map_err(|e| {
         let code = if e.to_lowercase().contains("head") || e.to_lowercase().contains("conflict") { 409 } else { 502 };
         err(code, &e)
     })?;
@@ -3896,8 +3898,8 @@ fn pr_delta_key(delta: crate::core::pr_helper::Delta) -> &'static str {
     }
 }
 
-fn pull_summary_json(info: &crate::github::PullInfo) -> Value {
-    let mut pr = pr_json(&info.pr);
+fn pull_summary_json(info: &crate::github::PullInfo, method: MergeMethod) -> Value {
+    let mut pr = pr_json(&info.pr, method);
     pr["title"] = json!(crate::github::one_line(&info.pr.title, 256));
     pr["author"] = json!(info.author);
     pr["added"] = json!(info.added);
@@ -3918,7 +3920,8 @@ fn pr_pulls_json(core: &Core, remote: &Remote, id: &str, query: &str) -> Result<
         .first()
         .and_then(|p| crate::github::repo_of(&p.pr.url))
         .map(|(_, owner, name)| format!("{owner}/{name}"));
-    let rows: Vec<Value> = pulls.iter().map(pull_summary_json).collect();
+    let method = core.lock().settings.merge_method;
+    let rows: Vec<Value> = pulls.iter().map(|pull| pull_summary_json(pull, method)).collect();
     Ok(json!({
         "repo": repo,
         "branchUrl": branch_url,
@@ -4102,7 +4105,7 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
             "error": error,
         })
     });
-    let mut pull_out = pull_summary_json(&pull);
+    let mut pull_out = pull_summary_json(&pull, core.lock().settings.merge_method);
     pull_out["body"] = json!(crate::github::clean_text(&pull.body, 16_000));
     pull_out["repo"] = json!(repo);
     Ok(json!({
@@ -4940,7 +4943,7 @@ fn begin(core: &Arc<Core>, remote: &Remote, project: &str, body: &Value, peer: I
         let state = core.lock();
         let project = state.project(project).filter(|p| !p.archived).ok_or(404u16)?;
         let worktree = match body.get("worktree") {
-            None => state.over(&project.id, |o| o.worktree).unwrap_or(false),
+            None => state.starts_in_copy(&project.id),
             Some(Value::Bool(worktree)) => *worktree,
             Some(_) => return Err(400),
         } && !project.holds_repos;
@@ -7308,6 +7311,7 @@ mod tests {
         r.core.edit(&r.id, |t| t.cwd = Some(expected_cwd.clone()));
 
         let pr_state = Arc::new(Mutex::new(Ok::<Option<crate::git::Pr>, String>(None)));
+        r.core.update(|st| st.settings.merge_method = MergeMethod::Squash);
         let merged = Arc::new(Mutex::new(Vec::<(u64, String)>::new()));
         let created = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let (ps, mg, cr) = (pr_state.clone(), merged.clone(), created.clone());
@@ -7319,7 +7323,8 @@ mod tests {
                     cr.lock().unwrap().push((title.to_string(), body.to_string()));
                     Ok(GhReply::Created("https://github.com/org/repo/pull/42".into()))
                 }
-                GhCall::Merge { number, head } => {
+                GhCall::Merge { number, head, method } => {
+                    assert_eq!(*method, MergeMethod::Squash);
                     mg.lock().unwrap().push((*number, head.to_string()));
                     Ok(GhReply::Merged)
                 }

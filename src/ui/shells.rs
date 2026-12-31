@@ -224,6 +224,41 @@ fn halves(rect: egui::Rect, beside: bool) -> (egui::Rect, egui::Rect) {
     }
 }
 
+fn closing_terminal(trash: &egui::Response, shells: &Shells, path: &str, active: u64, hot: &mut HashMap<&'static str, egui::Rect>) -> Option<(String, u64)> {
+    let busy = trash.clicked().then(|| shells.live.get(&active).and_then(Terminal::busy_with));
+    if busy == Some(None) {
+        return Some((path.into(), active));
+    }
+    let popup = egui::Popup::from_response(trash)
+        .open_memory(busy.is_some().then_some(egui::SetOpenCommand::Bool(true)))
+        .frame(Frame::popup(&trash.ctx.global_style()).inner_margin(14))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let id = popup.get_id();
+    if let Some(Some(command)) = busy {
+        trash.ctx.data_mut(|d| d.insert_temp(id, (path.to_string(), active, command)));
+    }
+    let mut closed = None;
+    popup.show(|ui| {
+        let Some((path, shell, command)) = ui.data(|d| d.get_temp::<(String, u64, String)>(id)) else { return };
+        ui.set_width(244.0);
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.label(RichText::new("Close this terminal?").font(medium(14.0)).color(p().text));
+        ui.add(egui::Label::new(RichText::new(format!("{command} is still running and will stop.")).size(12.5).color(p().muted)).wrap());
+        ui.add_space(4.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let close = ui.add(egui::Button::new(RichText::new("Close").font(medium(13.0)).color(p().page)).fill(p().danger).stroke(Stroke::NONE).corner_radius(8).min_size(egui::vec2(0.0, 28.0)));
+            hot.insert("term-close-confirm", close.rect);
+            if close.clicked() {
+                closed = Some((path, shell));
+            }
+            if ui.add(egui::Button::new(RichText::new("Cancel").font(medium(13.0)).color(p().text)).corner_radius(8).min_size(egui::vec2(0.0, 28.0))).clicked() || closed.is_some() {
+                egui::Popup::close_id(ui.ctx(), id);
+            }
+        });
+    });
+    closed
+}
+
 fn home() -> String {
     std::env::var("HOME").ok().filter(|home| !home.is_empty()).unwrap_or_else(|| "/".into())
 }
@@ -358,7 +393,7 @@ impl App {
             }
         }
         let (groups, group, active) = path.and_then(|path| shells.folders.get(path)).map(|f| (f.groups.clone(), f.group, f.active)).unwrap_or_default();
-        let (mut show, mut divide, mut add, mut trash, mut close, mut first) = (None, None, false, false, false, None);
+        let (mut show, mut divide, mut add, mut trash, mut close, mut first) = (None, None, false, None, false, None);
         let shell = std::env::var("SHELL").ok().and_then(|path| path.rsplit('/').next().map(str::to_string)).unwrap_or_else(|| "shell".into());
         let margin = if drawer { Margin::ZERO } else { Margin::symmetric(12, 4) };
         Frame::new().inner_margin(margin).show(ui, |ui| {
@@ -372,27 +407,27 @@ impl App {
             };
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(compact), |ui| {
-                    let mut tool = |ui: &mut Ui, glyph: &str, label: &str, hot: [&'static str; 2]| {
+                    let mut button = |ui: &mut Ui, glyph: &str, label: &str, hot: [&'static str; 2]| {
                         let response = toggle_button(ui, glyph, label, "", false);
                         self.hot.insert(hot[usize::from(drawer)], response.rect);
-                        response.clicked()
+                        response
                     };
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if drawer {
                         ui.spacing_mut().button_padding.x = 5.0;
-                        close = tool(ui, icon::X, "Hide terminal drawer", ["", "drawer-term-hide"]);
+                        close = button(ui, icon::X, "Hide terminal drawer", ["", "drawer-term-hide"]).clicked();
                     }
                     if !groups.is_empty() {
-                        trash = tool(ui, icon::TRASH, "Kill this terminal", ["term-trash", "drawer-term-trash"]);
-                        if tool(ui, icon::ROWS, "Split down", ["term-split-down", "drawer-term-split-down"]) {
+                        trash = Some(button(ui, icon::TRASH, "Close this terminal", ["term-trash", "drawer-term-trash"]));
+                        if button(ui, icon::ROWS, "Split down", ["term-split-down", "drawer-term-split-down"]).clicked() {
                             divide = Some(false);
                         }
-                        if tool(ui, icon::COLUMNS, "Split right", ["term-split-right", "drawer-term-split-right"]) {
+                        if button(ui, icon::COLUMNS, "Split right", ["term-split-right", "drawer-term-split-right"]).clicked() {
                             divide = Some(true);
                         }
                     }
                     if !drawer || compact {
-                        add = tool(ui, icon::PLUS, "New terminal", ["term-new", "drawer-term-new"]);
+                        add = button(ui, icon::PLUS, "New terminal", ["term-new", "drawer-term-new"]).clicked();
                     }
                     if compact {
                         ui.end_row();
@@ -432,7 +467,7 @@ impl App {
                             });
                         }
                         if drawer && !compact && path.is_some() {
-                            add = tool(ui, icon::PLUS, "New terminal", ["term-new", "drawer-term-new"]);
+                            add = button(ui, icon::PLUS, "New terminal", ["term-new", "drawer-term-new"]).clicked();
                             ui.add_space(8.0);
                             folder_label(ui);
                         }
@@ -501,8 +536,8 @@ impl App {
                 folder.show_group(at);
                 shells.grab = true;
             }
-            if trash {
-                shells.kill(path, active);
+            if let Some((path, id)) = trash.and_then(|trash| closing_terminal(&trash, shells, path, active, &mut self.hot)) {
+                shells.kill(&path, id);
                 if drawer && !shells.has_shell() {
                     shells.wants_focus = false;
                     self.focus_composer = true;
@@ -612,6 +647,46 @@ mod tests {
         click(&mut app, "drawer-term-trash");
         assert!(app.show_terminal);
         assert_eq!(shared.list(), [side_shell]);
+    }
+
+    #[test]
+    fn closing_a_terminal_asks_only_while_something_runs_in_it() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.project = Some(app.core.open_project("/"));
+        let shared = app.core.terminals.clone();
+        app.drawer_shells.adopt(shared.add(crate::terminal::scripted(&ctx, "set -m; sleep 47; exec cat")));
+        app.open_terminal_drawer();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 360.0));
+        let frame = |app: &mut App, events| {
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| app.terminal_drawer(ui));
+        };
+        let click = |app: &mut App, target| {
+            let pos = app.hot[target].center();
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                frame(app, vec![egui::Event::PointerMoved(pos), button]);
+            }
+            frame(app, vec![]);
+        };
+        let busy = |app: &App| app.drawer_shells.live.values().next().and_then(Terminal::busy_with);
+        let until = Instant::now() + Duration::from_secs(5);
+        while busy(&app).as_deref() != Some("sleep 47") {
+            assert!(Instant::now() < until, "saw {:?}", busy(&app));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        frame(&mut app, vec![]);
+        click(&mut app, "drawer-term-trash");
+        assert_eq!(shared.list().len(), 1, "it asks first");
+        assert!(screen.contains_rect(app.hot["term-close-confirm"]));
+        click(&mut app, "term-close-confirm");
+        assert!(shared.list().is_empty());
+        assert!(!egui::Popup::is_any_open(&ctx));
     }
 
     #[test]

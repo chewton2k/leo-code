@@ -656,8 +656,9 @@ impl App {
         let (Some(find), Some(t)) = (self.find.as_mut(), t) else { return };
         let docked = composer::pending_approval(t).map(|i| i.id.as_str());
         let failure = composer::shown_failure(ui, t).map(|i| i.id.as_str());
+        let hide = self.tools_hidden && !self.details;
         let shown: Vec<&Item> = t.items.iter().filter(|i| {
-            (self.details || i.kind != Kind::Thinking) && docked != Some(i.id.as_str())
+            (self.details || i.kind != Kind::Thinking) && !(hide && i.kind == Kind::Tool && !i.failed(t.provider)) && docked != Some(i.id.as_str())
                 && failure != Some(i.id.as_str()) && !resume_notice(i)
         }).collect();
         let (close, jump) = find.bar(ui, &shown, FIND_EDIT);
@@ -1606,7 +1607,7 @@ impl App {
         ui.style_mut().interaction.selectable_labels = true;
         read_regular(ui);
         ui.spacing_mut().item_spacing.y = TRANSCRIPT_SPACING;
-        let cache_id = ui.make_persistent_id(("row-heights", &t.id, self.details, self.tools_open, code_size(13.0).to_bits()));
+        let cache_id = ui.make_persistent_id(("row-heights", &t.id, self.details, self.tools_open, self.tools_hidden, code_size(13.0).to_bits()));
         let mut rows: RowHeights = ui.data_mut(|d| d.remove_temp(cache_id)).unwrap_or_default();
         let width = ui.available_width().round() as u32;
         if rows.width != width {
@@ -1635,8 +1636,9 @@ impl App {
         // Hidden thinking is dropped first so it neither leaves a gap nor splits a run of tool calls.
         let docked = (!self.in_side_chat).then(|| composer::pending_approval(t).map(|i| i.id.as_str())).flatten();
         let failure = (!self.in_side_chat).then(|| composer::shown_failure(ui, t).map(|i| i.id.as_str())).flatten();
+        let hide = self.tools_hidden && !self.details;
         let shown: Vec<&Item> = t.items.iter().filter(|i| {
-            (self.details || i.kind != Kind::Thinking) && docked != Some(i.id.as_str()) && !resume_notice(i)
+            (self.details || i.kind != Kind::Thinking) && !(hide && i.kind == Kind::Tool && !i.failed(t.provider)) && docked != Some(i.id.as_str()) && !resume_notice(i)
         }).collect();
         let anchor = flash.as_ref().filter(|(_, at)| now - at < FIND_FLASH).and_then(|(id, _)| shown.iter().position(|i| &i.id == id));
         let replies = last_replies(&t.items, t.busy());
@@ -4620,6 +4622,37 @@ mod tests {
         assert!(!app.toggle_tool("tool:b", true));
         app.tools_open = false;
         assert!(app.tool_open("tool:a") && !app.tool_open("tool:b"));
+    }
+
+    #[test]
+    fn hidden_tool_activity_leaves_replies_and_problems() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let tool = |name: &str, detail: &str| Item { detail: detail.into(), ..Item::new(Kind::Tool, format!("$ {name}")) };
+        app.core.edit(&id, |t| t.items = vec![
+            Item::new(Kind::User, "go"),
+            tool("quiet-step", "ok"),
+            Item::new(Kind::Assistant, "Half way."),
+            tool("broken-step", "[tool failed]\nExit code 1"),
+            Item::new(Kind::Assistant, "All done."),
+        ]);
+        let thread = app.core.lock().thread(&id).unwrap().clone();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let seen = |app: &mut App| {
+            let out = ctx.run_ui(Default::default(), |ui| app.transcript(ui, &thread));
+            let text: String = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string() + "\n") } else { None }).collect();
+            ["quiet-step", "broken-step", "Half way.", "All done."].map(|part| text.contains(part))
+        };
+        assert_eq!(seen(&mut app), [true; 4]);
+        app.tools_hidden = true;
+        assert_eq!(seen(&mut app), [false, true, true, true]);
+        app.details = true;
+        assert_eq!(seen(&mut app), [true; 4]);
     }
 
     #[test]

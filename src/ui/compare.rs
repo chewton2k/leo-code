@@ -330,6 +330,7 @@ impl App {
 
     pub(super) fn send_both(&mut self, project: &str, second: (Provider, String, String), text: &str, images: Vec<PathBuf>) {
         let picked = self.picked.remove(project);
+        self.copy_picks.remove(project);
         let text = picked.as_ref().map_or_else(|| text.to_string(), |p| format!("{}\n\n{text}", p.block));
         let first = (self.provider, self.model.as_str(), self.effort.as_str());
         let ids = self.core.new_pair(project, [first, (second.0, second.1.as_str(), second.2.as_str())]);

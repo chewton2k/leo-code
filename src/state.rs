@@ -277,7 +277,8 @@ impl Item {
     pub(crate) fn failed(&self, provider: Provider) -> bool {
         self.done
             && match provider {
-                Provider::Claude | Provider::Agy | Provider::Copilot => self.detail.starts_with("[tool failed]\n"),
+                _ if self.detail.starts_with("[tool failed]\n") => true,
+                Provider::Claude | Provider::Agy | Provider::Copilot => false,
                 Provider::Codex => self.text.starts_with("$ ") && self
                     .detail
                     .lines()
@@ -1300,6 +1301,7 @@ pub struct Settings {
     pub accent: String,
     pub compact_sidebar: bool,
     pub tools_open: bool,
+    pub tools_hidden: bool,
     pub code_size: String,
     pub sidebar_usage: bool,
     pub clock_24h: bool,
@@ -1373,7 +1375,31 @@ pub struct Settings {
     pub favorite_models: Vec<String>,
     pub shortcuts: std::collections::BTreeMap<String, String>,
     pub diff_split: bool,
+    pub diff_wrap: bool,
+    pub separate_copy: bool,
+    pub merge_method: MergeMethod,
+    pub pr_template: bool,
     pub agents_board: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub enum MergeMethod {
+    #[default]
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl MergeMethod {
+    pub const ALL: [(MergeMethod, &'static str); 3] = [(MergeMethod::Merge, "Merge"), (MergeMethod::Squash, "Squash"), (MergeMethod::Rebase, "Rebase")];
+
+    pub fn action(self) -> &'static str {
+        match self {
+            MergeMethod::Merge => "Merge",
+            MergeMethod::Squash => "Squash and merge",
+            MergeMethod::Rebase => "Rebase and merge",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1427,6 +1453,7 @@ impl Default for Settings {
             accent: "default".into(),
             compact_sidebar: false,
             tools_open: false,
+            tools_hidden: false,
             code_size: "medium".into(),
             sidebar_usage: true,
             clock_24h: false,
@@ -1485,6 +1512,10 @@ impl Default for Settings {
             favorite_models: Vec::new(),
             shortcuts: Default::default(),
             diff_split: false,
+            diff_wrap: false,
+            separate_copy: false,
+            merge_method: MergeMethod::default(),
+            pr_template: true,
             agents_board: false,
             profiles: vec![],
         }
@@ -1641,6 +1672,11 @@ impl State {
     pub fn over<'a, T>(&'a self, project: &str, pick: impl Fn(&'a Overrides) -> Option<T>) -> Option<T> {
         let own = self.project(project)?;
         pick(&own.overrides).or_else(|| pick(&self.project(own.parent.as_deref()?)?.overrides))
+    }
+
+    pub fn starts_in_copy(&self, project: &str) -> bool {
+        self.over(project, |o| o.worktree)
+            .unwrap_or_else(|| self.settings.separate_copy && self.project(project).is_some_and(|p| crate::git::has_commits(&p.path)))
     }
 
     pub fn autonomous(&self, t: &Thread) -> bool {
