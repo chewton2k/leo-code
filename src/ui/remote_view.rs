@@ -222,6 +222,24 @@ impl RemoteUi {
     }
 }
 
+fn error_card(ui: &mut Ui, err: &str, can_retry: bool) -> (bool, bool) {
+    let (mut dismiss, mut retry) = (false, false);
+    card(p().raised).stroke(Stroke::new(1.0, p().line)).shadow(lift()).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(ico(icon::WARNING_CIRCLE).color(p().bad));
+            ui.add(egui::Label::new(RichText::new(err).size(13.0).color(p().text)).wrap());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                dismiss = ui.small_button("Dismiss").clicked();
+                if can_retry {
+                    retry = ui.button("Retry").clicked();
+                }
+            });
+        });
+    });
+    (dismiss, retry)
+}
+
 fn level_notice_line(mac_name: &str, level: Level) -> String {
     format!("{mac_name} allows {}. Change it on {mac_name} in Settings → Environments.", level.label())
 }
@@ -1683,20 +1701,7 @@ impl App {
             (d.is_some_and(|d| d.sending), d.and_then(|d| d.error.clone()))
         };
         if let Some(err) = error {
-            let (mut retry, mut dismiss) = (false, false);
-            card(p().raised).stroke(Stroke::new(1.0, p().line)).shadow(lift()).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(ico(icon::WARNING_CIRCLE).color(p().bad));
-                    ui.add(egui::Label::new(RichText::new(&err).size(13.0).color(p().text)).wrap());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        dismiss = ui.small_button("Dismiss").clicked();
-                        if !offline && !sending {
-                            retry = ui.button("Retry").clicked();
-                        }
-                    });
-                });
-            });
+            let (dismiss, retry) = error_card(ui, &err, !offline && !sending);
             ui.add_space(8.0);
             if dismiss && let Some(d) = self.remote_ui.drafts.get_mut(&key) {
                 d.error = None;
@@ -2059,20 +2064,7 @@ impl App {
             (s.is_some_and(|s| s.sending), s.and_then(|s| s.error.clone()))
         };
         if let Some(err) = error {
-            let (mut retry, mut dismiss) = (false, false);
-            card(p().raised).stroke(Stroke::new(1.0, p().line)).shadow(lift()).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(ico(icon::WARNING_CIRCLE).color(p().bad));
-                    ui.add(egui::Label::new(RichText::new(&err).size(13.0).color(p().text)).wrap());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        dismiss = ui.small_button("Dismiss").clicked();
-                        if !offline && !sending {
-                            retry = ui.button("Retry").clicked();
-                        }
-                    });
-                });
-            });
+            let (dismiss, retry) = error_card(ui, &err, !offline && !sending);
             ui.add_space(8.0);
             if dismiss && let Some(d) = self.remote_ui.drafts.get_mut(&key) {
                 d.error = None;
@@ -2082,17 +2074,7 @@ impl App {
             }
         }
         if let Some(err) = stop_error {
-            let mut dismiss = false;
-            card(p().raised).stroke(Stroke::new(1.0, p().line)).shadow(lift()).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(ico(icon::WARNING_CIRCLE).color(p().bad));
-                    ui.add(egui::Label::new(RichText::new(&err).size(13.0).color(p().text)).wrap());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        dismiss = ui.small_button("Dismiss").clicked();
-                    });
-                });
-            });
+            let dismiss = error_card(ui, &err, false).0;
             ui.add_space(8.0);
             if dismiss && let Some(s) = self.remote_ui.stops.get_mut(&(mac_id.to_string(), thread_id.to_string())) {
                 s.error = None;
@@ -2271,16 +2253,7 @@ impl App {
             });
         }
         if let Some(err) = error {
-            card(p().raised).stroke(Stroke::new(1.0, p().line)).shadow(lift()).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(ico(icon::WARNING_CIRCLE).color(p().bad));
-                    ui.add(egui::Label::new(RichText::new(&err).size(13.0).color(p().text)).wrap());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        dismiss_err = ui.small_button("Dismiss").clicked();
-                    });
-                });
-            });
+            dismiss_err = error_card(ui, &err, false).0;
             ui.add_space(8.0);
         }
         Frame::new()

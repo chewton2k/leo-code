@@ -153,7 +153,6 @@ const AGENT_GROUPS = [
   { key: "idle", heading: "Idle", muted: true, icon: "circle" },
 ];
 const TAB_INDEX = { home: 0, agents: 1, history: 1, usage: 2, settings: 3, setting: 3 };
-const SCENES = [["constellation", "Constellation"], ["galaxy", "Galaxy"], ["moonrise", "Moonrise"], ["bamboo", "Bamboo"], ["temple", "Temple"], ["none", "Plain"]];
 const THEMES = [["system", "Auto"], ["light", "Light"], ["dark", "Dark"]];
 const ACCENTS = [
   ["default", "Default", "#e8e8e8", "#2e2e2e"],
@@ -4568,7 +4567,6 @@ function settingsScreens() {
   const macRows = macScreenById("rows");
   const macStorage = macScreenById("storage");
   const macNotify = macScreenById("notifications");
-  const macPhone = macScreenById("phone");
   const macArchived = macScreenById("archived");
 
   const phoneScreens = [

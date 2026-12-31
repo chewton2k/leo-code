@@ -86,22 +86,6 @@ fn finding_key(f: &Finding) -> FindingKey {
     (f.path.clone(), f.line, f.note.clone())
 }
 
-fn fix_message(f: &Finding) -> String {
-    let mut msg = format!("{} in `{}:{}`", super::task::REVIEW_FIX, f.path, f.line);
-    if !f.title.is_empty() {
-        msg.push_str(&format!(" — {}", f.title));
-    }
-    msg.push_str(":\n\n");
-    if !f.text.is_empty() {
-        msg.push_str(&format!("```\n{}\n```\n\n", f.text));
-    }
-    msg.push_str(&f.note);
-    if let Some(suggestion) = f.suggestion.as_deref().filter(|s| !s.is_empty()) {
-        msg.push_str(&format!("\n\nSuggested change:\n```\n{suggestion}\n```"));
-    }
-    msg
-}
-
 fn ask_quote(f: &Finding) -> String {
     let mut q = format!("`{}:{}`", f.path, f.line);
     if !f.title.is_empty() {
@@ -926,7 +910,7 @@ impl App {
                         if let Some(page) = self.review_page.as_mut() {
                             page.sent.insert(key);
                         }
-                        self.core.send(&thread_id, &fix_message(finding));
+                        self.core.send(&thread_id, &finding.fix_message());
                         self.toast_as(Tone::Good, format!("Sent fix to {}", thread_provider.short_label()));
                     }
                 }

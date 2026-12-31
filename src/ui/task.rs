@@ -1,8 +1,6 @@
 use super::*;
-use crate::core::{AUTO_DETAIL, CHECK_FIX, STEER_DETAIL};
+use crate::core::{AUTO_DETAIL, CHECK_FIX, REVIEW_FIX, STEER_DETAIL};
 use crate::state::{Checked, ReviewBy, Reviewed};
-
-pub(super) const REVIEW_FIX: &str = "Fix this review finding";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Mark {

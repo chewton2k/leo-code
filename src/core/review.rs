@@ -39,6 +39,26 @@ pub struct Finding {
     pub suggestion: Option<String>,
 }
 
+pub(crate) const REVIEW_FIX: &str = "Fix this review finding";
+
+impl Finding {
+    pub(crate) fn fix_message(&self) -> String {
+        let mut msg = format!("{REVIEW_FIX} in `{}:{}`", self.path, self.line);
+        if !self.title.is_empty() {
+            msg.push_str(&format!(" — {}", self.title));
+        }
+        msg.push_str(":\n\n");
+        if !self.text.is_empty() {
+            msg.push_str(&format!("```\n{}\n```\n\n", self.text));
+        }
+        msg.push_str(&self.note);
+        if let Some(suggestion) = self.suggestion.as_deref().filter(|s| !s.is_empty()) {
+            msg.push_str(&format!("\n\nSuggested change:\n```\n{suggestion}\n```"));
+        }
+        msg
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReviewFile {

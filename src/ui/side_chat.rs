@@ -365,17 +365,7 @@ impl App {
                 let plain_enter_sends = (busy || enter_sends)
                     && !composing
                     && focused
-                    && ui.input_mut(|input| {
-                        let mut enter = false;
-                        input.events.retain(|event| {
-                            let plain_enter = matches!(event, egui::Event::Key {
-                                key: Key::Enter, pressed: true, modifiers, ..
-                            } if *modifiers == egui::Modifiers::NONE);
-                            enter |= plain_enter;
-                            !plain_enter
-                        });
-                        enter
-                    });
+                    && ui.input_mut(|input| composer::consume_bare(input, Key::Enter));
                 let cmd_enter_sends = focused
                     && ui.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::Enter)));
 

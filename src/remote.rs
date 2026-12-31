@@ -4579,22 +4579,6 @@ fn pr_post(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &st
     Ok(json!({"posting": true}))
 }
 
-fn review_fix_message(f: &crate::core::Finding) -> String {
-    let mut msg = format!("Fix this review finding in `{}:{}`", f.path, f.line);
-    if !f.title.is_empty() {
-        msg.push_str(&format!(" — {}", f.title));
-    }
-    msg.push_str(":\n\n");
-    if !f.text.is_empty() {
-        msg.push_str(&format!("```\n{}\n```\n\n", f.text));
-    }
-    msg.push_str(&f.note);
-    if let Some(suggestion) = f.suggestion.as_deref().filter(|s| !s.is_empty()) {
-        msg.push_str(&format!("\n\nSuggested change:\n```\n{suggestion}\n```"));
-    }
-    msg
-}
-
 fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> {
     core.ensure_loaded(id);
     let (mut out, is_running_state) = {
@@ -4861,7 +4845,7 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                                     .into_iter()
                                     .find(|f| (f.path.as_str(), f.line, f.note.as_str()) == (path, line, note))
                             });
-                        found.map(|f| review_fix_message(&f))
+                        found.map(|f| f.fix_message())
                     };
                     core.send(id, &message.ok_or(409u16)?);
                 }
@@ -7854,7 +7838,7 @@ mod tests {
         let mut item = Item::new(Kind::Review { by: Provider::Codex, state: Reviewed::Found(1) }, "Review the changes");
         item.detail = serde_json::to_string(&data).unwrap();
         let item_id = item.id.clone();
-        let expected_fix = review_fix_message(&data.comments[0]);
+        let expected_fix = data.comments[0].fix_message();
         r.core.edit(&r.id, |t| t.items.push(item));
 
         assert_eq!(devices::needs("GET", &["api", "threads", "t1", "review", "r1"]), Level::Look);
