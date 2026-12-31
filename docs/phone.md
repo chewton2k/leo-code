@@ -49,7 +49,7 @@ The **Settings** tab splits phone preferences from Mac settings. Under **This ph
 - Leo keeps only a fingerprint of each key on disk. It blocks commands naming the folder that holds it when the agent has to ask Leo first. Codex runs commands inside its sandbox without asking, and the check reads command text, so it is not a sandbox of its own.
 - After **Copy link**, the link stays on the clipboard until you copy something else, where any program on the Mac can read it.
 - Anyone holding a link on your tailnet can do what its level allows. At **Send and approve** that is to read your chats, upload attachments (images or text/code/PDF files up to 5 MB each, 4 files / 10 MB per message), send messages, change models on idle threads, change the settings listed above, approve commands and start agents. They can also see folder names in your home folder and make any of those folders a project, then have an agent work there. Hidden folders and `Library` are refused.
-- Walled threads (global captains and their jobs) stay walled, reject changing their model to Antigravity, and cannot read non-image attachments because the data directory is a denied folder. Uploading or sending a non-image attachment on a walled thread is refused with `403`.
+- Walled threads (global captains and their jobs) stay walled, and cannot read non-image attachments because the data directory is a denied folder. Uploading or sending a non-image attachment on a walled thread is refused with `403`.
 
 ## API
 
@@ -118,7 +118,7 @@ An item is `{id, kind, text, detail, diff, attachments, failed, thread, question
 
 A request above the device's level gets `403` with `{needs, error}` and changes nothing; a route Leo does not list counts as **Send and approve**.
 
-Errors: 400 wrong request, unsupported model/effort/file type, too many attachments, or a `/leo:` command, 401 bad or removed key, 403 turned off, level too low, refused folder, Antigravity requested on a walled thread, or non-image attachment on a walled thread, 404 no such thread, item, project, icon, scene or folder, 409 already answered, expired, thread is busy, the provider is turned off or the folder already exists, 413 body over 64 KB (over 5 MB on `POST /api/attachments`, or over 10 MB total attachments per message), 431 headers over 32 KB, 500 a new folder or attachment could not be saved.
+Errors: 400 wrong request, unsupported model/effort/file type, too many attachments, or a `/leo:` command, 401 bad or removed key, 403 turned off, level too low, refused folder, or non-image attachment on a walled thread, 404 no such thread, item, project, icon, scene or folder, 409 already answered, expired, thread is busy, the provider is turned off or the folder already exists, 413 body over 64 KB (over 5 MB on `POST /api/attachments`, or over 10 MB total attachments per message), 431 headers over 32 KB, 500 a new folder or attachment could not be saved.
 
 Without **Terminal** on, the API has no terminal and no way to read arbitrary files, though a thread's items include the diffs and tool output the agent produced. Creating captains and renaming stay on the Mac.
 

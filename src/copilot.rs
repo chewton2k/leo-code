@@ -284,6 +284,7 @@ struct Host {
     turn: u64,
     session: OnceLock<SessionId>,
     bearer: OnceLock<String>,
+    walls: OnceLock<Vec<PathBuf>>,
     planning: AtomicBool,
 }
 
@@ -490,6 +491,7 @@ impl Host {
             st.thread(&self.id).map(|t| (st.walls(t, self.core.store.dir()), t.fixing())).unwrap_or_default()
         };
         permissions.sandbox = Some(sandbox(cwd, endpoint.dir(), &walls, fixing)?);
+        let _ = self.walls.set(walls);
         hooks.handlers = Some(self.clone());
         permissions.on_request = Some(self.clone());
         interaction.on_user_input_request = Some(self.clone());
@@ -540,10 +542,14 @@ impl Host {
         {
             return true;
         }
-        let (mut t, cwd, walls) = {
+        let walls = self.walls.get_or_init(|| {
+            let st = self.core.lock();
+            st.thread(&self.id).map(|t| st.walls(t, self.core.store.dir())).unwrap_or_default()
+        });
+        let (mut t, cwd) = {
             let st = self.core.lock();
             let Some(t) = st.thread(&self.id) else { return false };
-            (t.summary(), thread_dir(&st, t), st.walls(t, self.core.store.dir()))
+            (t.summary(), thread_dir(&st, t))
         };
         t.scout |= self.planning.load(Ordering::Acquire);
         if cwd.is_empty()
@@ -931,6 +937,7 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
         turn,
         session: OnceLock::new(),
         bearer: OnceLock::new(),
+        walls: OnceLock::new(),
         planning: AtomicBool::new(plan),
     });
     let mut connected = false;
@@ -1224,8 +1231,8 @@ mod tests {
         std::fs::write(other.0.join("notes"), "n").unwrap();
         h.core.open_project(other.0.to_str().unwrap());
         let theirs = json!({"path": other.0.join("notes")});
-        assert!(h.permit("view", &theirs, false).await);
         h.core.edit(&h.id, |t| t.walled = true);
+        assert!(h.permit("view", &json!({"path": "notes"}), false).await);
         assert!(!h.permit("view", &theirs, false).await);
         let config = serde_json::to_value(sandbox("/tmp", &other.0, &[other.0.join("wall")], true).unwrap()).unwrap();
         assert!(config["userPolicy"]["filesystem"]["deniedPaths"].as_array().unwrap().contains(&json!(other.0.join("wall"))));
@@ -1248,7 +1255,7 @@ mod tests {
         core.update(|st| st.settings.copilot.enabled = true);
         let id = core.new_thread(&project, Provider::Copilot, "copilot:auto", None);
         let turn = core.prepare_send(&id, "hello", vec![]).unwrap().1;
-        Host { core, id, turn, session: OnceLock::from(SessionId::new("test")), bearer: OnceLock::new(), planning: AtomicBool::new(false) }
+        Host { core, id, turn, session: OnceLock::from(SessionId::new("test")), bearer: OnceLock::new(), walls: OnceLock::new(), planning: AtomicBool::new(false) }
     }
 
     fn quota() -> Account {

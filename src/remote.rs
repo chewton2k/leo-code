@@ -1410,6 +1410,8 @@ fn providers_json(state: &State) -> Vec<Value> {
                 "id": p.name(),
                 "label": p.label(),
                 "short": p.short_label(),
+                "canWall": true,
+                "canFix": true,
                 "canSteer": p.supports_steer(),
                 "models": model_rows,
                 "efforts": effort_rows,

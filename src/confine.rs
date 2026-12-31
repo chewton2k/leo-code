@@ -8,33 +8,60 @@ pub(crate) struct Confine {
     pub hidden: Vec<PathBuf>,
     pub readable: Vec<PathBuf>,
     pub state: Vec<PathBuf>,
-    pub locked: Option<Locked>,
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct Locked {
     pub writable: Vec<PathBuf>,
     pub guarded: Vec<PathBuf>,
     pub runs: Vec<PathBuf>,
+    pub unloadable: Vec<PathBuf>,
 }
 
 fn real(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| crate::gate::resolve(path))
 }
 
+fn unfollowed(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => real(parent).join(name),
+        _ => real(path),
+    }
+}
+
+fn pattern(path: &Path) -> String {
+    real(path)
+        .display()
+        .to_string()
+        .chars()
+        .map(|c| match c {
+            '"' => ".".into(),
+            c if "\\.^$*+?()[]{}|".contains(c) => format!("\\{c}"),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+fn loaded_names() -> String {
+    let any_case = |c: char| match c {
+        '.' => "\\.".into(),
+        c if c.is_ascii_alphabetic() => format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase()),
+        c => c.to_string(),
+    };
+    crate::git::LOADED.map(|name| name.chars().map(any_case).collect::<String>()).join("|")
+}
+
 impl Confine {
     pub fn wrap(&self, program: &Path, args: Vec<String>) -> Vec<String> {
         let mut defines = Vec::new();
-        let mut params = |paths: &[PathBuf], kind: &str| -> String {
+        let mut params = |paths: Vec<PathBuf>, kind: &str| -> String {
             paths
-                .iter()
+                .into_iter()
                 .map(|path| {
                     let key = format!("P{}", defines.len() / 2);
-                    defines.extend(["-D".to_string(), format!("{key}={}", real(path).display())]);
+                    defines.extend(["-D".to_string(), format!("{key}={}", path.display())]);
                     format!(" ({kind} (param \"{key}\"))")
                 })
                 .collect()
         };
+        let resolved = |paths: &[PathBuf]| paths.iter().map(|path| real(path)).collect::<Vec<_>>();
+        let guarded: Vec<PathBuf> = self.guarded.iter().flat_map(|path| [real(path), unfollowed(path)]).collect::<BTreeSet<_>>().into_iter().collect();
         let mut rules = vec![
             "(version 1)".to_string(),
             "(allow default)".into(),
@@ -44,37 +71,30 @@ impl Confine {
             "(deny network-outbound (remote unix-socket))".into(),
             "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))".into(),
             "(deny network-outbound (remote ip \"localhost:22\"))".into(),
+            "(deny process-exec* (regex #\"^/\"))".into(),
         ];
         let mut rule = |head: &str, filters: String| {
             if !filters.is_empty() {
                 rules.push(format!("({head}{filters})"));
             }
         };
-        let mut fixed: Vec<&PathBuf> = self.hidden.iter().collect();
-        match &self.locked {
-            Some(locked) => {
-                rule("deny process-exec*", " (regex #\"^/\")".into());
-                rule("allow process-exec*", params(&locked.runs, "literal"));
-                rule("deny file-write*", " (subpath \"/\")".into());
-                rule("allow file-write*", params(&locked.writable, "subpath") + " (subpath \"/dev\")");
-                rule("deny file-write*", params(&locked.guarded, "subpath"));
-                fixed.extend(&locked.guarded);
-            }
-            None => {
-                let agent: Vec<PathBuf> = std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from).into_iter().collect();
-                rule("allow network-outbound", params(&agent, "literal"));
-            }
-        }
-        rule("deny file-read* file-write*", params(&self.hidden, "subpath"));
-        rule("allow file-read*", params(&self.readable, "subpath"));
-        rule("allow file-read* file-write*", params(&self.state, "subpath"));
-        let above: Vec<PathBuf> = fixed
-            .into_iter()
-            .flat_map(|path| real(path).ancestors().skip(1).filter(|a| a.parent().is_some()).map(Path::to_path_buf).collect::<Vec<_>>())
+        rule("allow process-exec*", params(resolved(&self.runs), "literal"));
+        rule("deny file-write*", " (subpath \"/\")".into());
+        rule("allow file-write*", params(resolved(&self.writable), "subpath") + " (subpath \"/dev\")");
+        rule("deny file-write*", params(guarded.clone(), "subpath"));
+        let names = loaded_names();
+        rule("deny file-write*", self.unloadable.iter().map(|folder| format!(" (regex #\"^{}(/.*)?/({names})($|/)\")", pattern(folder))).collect());
+        rule("deny file-read* file-write*", params(resolved(&self.hidden), "subpath"));
+        rule("allow file-read*", params(resolved(&self.readable), "subpath"));
+        rule("allow file-read* file-write*", self.state.iter().map(|path| format!(" (regex #\"^{}($|[-./])\")", pattern(path))).collect());
+        let above: Vec<PathBuf> = resolved(&self.hidden)
+            .iter()
+            .chain(&guarded)
+            .flat_map(|path| path.ancestors().skip(1).filter(|a| a.parent().is_some()).map(Path::to_path_buf).collect::<Vec<_>>())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        rule("deny file-write-unlink", params(&above, "literal"));
+        rule("deny file-write-unlink", params(above, "literal"));
         let mut out = vec!["-p".to_string(), rules.join("\n")];
         out.extend(defines);
         out.push(program.display().to_string());
@@ -103,7 +123,13 @@ mod tests {
             std::fs::write(folder.join("key"), "k").unwrap();
         }
         std::os::unix::fs::symlink(&other, own.join("link")).unwrap();
-        let confine = Confine { hidden: vec![other.clone()], readable: vec![other.join("shared")], ..Default::default() };
+        let confine = Confine {
+            hidden: vec![other.clone()],
+            readable: vec![other.join("shared")],
+            writable: vec![root.clone()],
+            runs: ["/bin/sh", "/bin/bash", "/bin/cat", "/bin/ln", "/bin/mv"].map(PathBuf::from).into(),
+            ..Default::default()
+        };
         let at = |path: &Path| format!("'{}'", path.display());
         let (own_key, key) = (at(&own.join("key")), at(&other.join("key")));
         assert!(run(&confine, &format!("cat {own_key} && echo x > {}", at(&own.join("new")))));
@@ -122,20 +148,39 @@ mod tests {
     }
 
     #[test]
-    fn a_locked_process_runs_nothing_else_and_writes_only_its_folder() {
+    fn a_confined_process_runs_nothing_else_and_writes_only_where_it_may() {
         let dir = crate::core::tests::TestDir::new();
         std::fs::create_dir_all(&dir.0).unwrap();
         let root = dir.0.canonicalize().unwrap();
-        let (own, outside) = (root.join("own"), root.join("outside"));
-        for folder in [&own.join(".git"), &outside] {
+        let (own, outside, state) = (root.join("own"), root.join("outside"), root.join("state (1)"));
+        for folder in [&own.join(".git"), &own.join("web"), &outside, &state.join("chats")] {
             std::fs::create_dir_all(folder).unwrap();
         }
-        let locked = Locked { writable: vec![own.clone()], guarded: vec![own.join(".git")], runs: vec!["/bin/sh".into(), "/bin/bash".into()] };
-        let confine = Confine { locked: Some(locked), ..Default::default() };
+        std::fs::write(own.join("notes.md"), "n").unwrap();
+        std::os::unix::fs::symlink("notes.md", own.join("CLAUDE.md")).unwrap();
+        let confine = Confine {
+            readable: vec![state.clone()],
+            state: vec![state.join("chats"), state.join("log.db")],
+            writable: vec![own.clone()],
+            guarded: vec![own.join(".git"), own.join("CLAUDE.md")],
+            unloadable: vec![own.clone()],
+            runs: ["/bin/sh", "/bin/bash"].map(PathBuf::from).into(),
+            ..Default::default()
+        };
         let into = |path: PathBuf| format!("echo x > '{}'", path.display());
-        assert!(run(&confine, &into(own.join("edit"))));
-        assert!(!run(&confine, &into(own.join(".git/config"))));
-        assert!(!run(&confine, &into(outside.join("leak"))));
+        for allowed in [own.join("edit"), own.join("web/page.html"), state.join("chats/new"), state.join("log.db-wal")] {
+            assert!(run(&confine, &into(allowed.clone())), "{allowed:?}");
+        }
+        for denied in [
+            own.join(".git/config"),
+            own.join("notes.md"),
+            own.join("web/claude.local.md"),
+            own.join("web/.claude/settings.json"),
+            state.join("hooks.json"),
+            outside.join("leak"),
+        ] {
+            assert!(!run(&confine, &into(denied.clone())), "{denied:?}");
+        }
         assert!(!run(&confine, "/usr/bin/true && /bin/echo ran"));
     }
 }

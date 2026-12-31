@@ -1808,9 +1808,9 @@ fn carve(wall: std::path::PathBuf, keep: &[std::path::PathBuf], walls: &mut Vec<
 }
 
 /// Credentials under the home folder. A fix has no network, but what it reads could end up in the commit the person pushes.
-pub(crate) const SECRETS: [&str; 16] = [
+pub(crate) const SECRETS: [&str; 17] = [
     ".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker/config.json", ".config/gcloud", ".config/gh", ".netrc", ".git-credentials",
-    ".npmrc", ".cargo/credentials.toml", ".codex/auth.json", ".copilot", ".claude/.credentials.json", "Library/Keychains",
+    ".npmrc", ".cargo/credentials.toml", ".codex/auth.json", ".copilot", ".claude/.credentials.json", ".gemini", "Library/Keychains",
 ];
 
 pub(crate) fn git_entry(dir: &std::path::Path) -> Option<std::path::PathBuf> {
