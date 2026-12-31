@@ -12211,19 +12211,16 @@ composer.addEventListener("submit", async (event) => {
   const reqId = draftId(draftKey(), text, isRemoteMac(targetMac) ? [] : attachments);
   const sendMode = altMode || chatPrefs().run;
   const hasImages = !isRemoteMac(targetMac) && files.some((f) => f.image);
-  const noSteer = sendMode === "steer" && activeThread?.busy && activeThread?.engine === "agy";
-  const effectiveMode = sendMode === "steer" && (hasImages || noSteer) ? "queue" : sendMode;
+  const effectiveMode = sendMode === "steer" && hasImages ? "queue" : sendMode;
   const body = { text, id: reqId, mode: effectiveMode };
   if (!isRemoteMac(targetMac) && attachments.length) body.attachments = attachments;
-  if (altMode || noSteer) {
+  if (altMode) {
     const msg = effectiveMode === "steer"
       ? "Sent as Steer"
       : sendMode === "steer" && hasImages
         ? "Queued (messages with images cannot steer)"
-        : noSteer
-          ? "Queued until the turn ends"
-          : "Sent as Queue";
-    note(msg, noSteer ? undefined : "good");
+        : "Sent as Queue";
+    note(msg, "good");
     noteClearTimer = setTimeout(() => note(""), 2200);
   }
   const savedDraftText = message.value;

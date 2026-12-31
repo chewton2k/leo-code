@@ -53,7 +53,7 @@ impl Core {
     }
 
     pub(super) fn send_answer(
-        &self,
+        self: &Arc<Self>,
         thread: &str,
         (provider, turn, request): (Provider, u64, String),
         asked: Option<(Vec<Question>, Vec<Vec<String>>)>,

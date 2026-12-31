@@ -30,7 +30,7 @@ Workers see only their task. They start without your MCP servers or personal Cla
 
 Before starting a worker, Leo counts busy agents across all projects. At the limit (4, 10 or 20 in Settings → Agents), a new worker or a message to a finished one waits for a slot, and automatic resumes stay due. A lead with nothing running may always start one. Claude runs one process per active thread and closes it after 5, 10 or 30 idle minutes; the next message resumes it. All Codex threads share one `codex app-server`.
 
-Antigravity runs one process per active thread. It still loads your own Antigravity MCP servers, and Leo's command gate does not see its tool calls: a read-only worker is denied writes and commands, and a worker that must ask before pushing is denied `git push` and `gh pr`. In a captain job, a pull request fix or a fork's worktree, Antigravity can read and edit files but runs no commands.
+Antigravity runs one process per active thread. It still loads your own Antigravity MCP servers. Its commands, edits and MCP tools go through Leo's safety gate, so approvals and questions show the same cards as for Claude and Codex, and a message sent while it works joins the running turn. In a captain job, a pull request fix or a fork's worktree, it keeps its history in a folder of its own, and Leo runs the commands you or the gate allow in a separate sandbox: no network, no Keychain, no writes to `.git`, and at most 10 minutes each, so a dev server cannot stay up there.
 
 ## Project memory and swarm blackboard
 

@@ -1059,7 +1059,7 @@ impl App {
         Ok((snap.mac.name, offline))
     }
 
-    fn submit_remote_message(&mut self, mac_id: &str, thread_id: &str, provider: Provider, busy: bool, steer: bool, retry: bool) {
+    fn submit_remote_message(&mut self, mac_id: &str, thread_id: &str, steer: bool, retry: bool) {
         let (mac_name, offline) = match self.remote_mac_allows(mac_id, Level::Send) {
             Ok(info) => info,
             Err(Some(msg)) => {
@@ -1086,8 +1086,7 @@ impl App {
                 return;
             }
         };
-        let wants_steer = if retry { entry.last_steer } else { steer };
-        let effective_steer = wants_steer && (!busy || provider.supports_steer());
+        let effective_steer = if retry { entry.last_steer } else { steer };
         if entry.msg_id.is_empty() {
             entry.msg_id = uuid::Uuid::new_v4().simple().to_string();
         }
@@ -2079,7 +2078,7 @@ impl App {
                 d.error = None;
             }
             if retry {
-                self.submit_remote_message(mac_id, thread_id, tr.summary.provider, tr.summary.busy, last_steer, true);
+                self.submit_remote_message(mac_id, thread_id, last_steer, true);
             }
         }
         if let Some(err) = stop_error {
@@ -2104,8 +2103,7 @@ impl App {
             (st.settings.send_on_enter, st.settings.steer_mid_turn)
         };
         let busy = tr.summary.busy;
-        let can_steer = tr.summary.provider.supports_steer();
-        let steer_first = busy && steer_mid_turn && can_steer;
+        let steer_first = busy && steer_mid_turn;
         let mut send_mode: Option<bool> = None;
         let mut stop_now = false;
         remote_composer_frame().show(ui, |ui| {
@@ -2191,7 +2189,7 @@ impl App {
                                 if queue.clicked() {
                                     send_mode = Some(false);
                                 }
-                                if has_draft && can_steer && icon_button(ui, icon::LIGHTNING, "Send now", false, can_send).on_hover_text("Send now: delivered after the agent's current step").clicked() {
+                                if has_draft && icon_button(ui, icon::LIGHTNING, "Send now", false, can_send).on_hover_text("Send now: delivered after the agent's current step").clicked() {
                                     send_mode = Some(true);
                                 }
                             }
@@ -2222,7 +2220,7 @@ impl App {
             self.submit_remote_stop(mac_id, thread_id);
         }
         if let Some(steer) = send_mode {
-            self.submit_remote_message(mac_id, thread_id, tr.summary.provider, busy, steer, false);
+            self.submit_remote_message(mac_id, thread_id, steer, false);
         }
     }
 
@@ -3348,7 +3346,7 @@ mod tests {
 
         let look_key = DraftKey::Thread(look_id.clone(), "t1".into());
         app.remote_ui.drafts.insert(look_key.clone(), RemoteDraft { text: "hi".into(), ..Default::default() });
-        app.submit_remote_message(&look_id, "t1", Provider::Claude, false, false, false);
+        app.submit_remote_message(&look_id, "t1", false, false);
         assert!(app.remote_ui.in_flight.is_empty());
         assert_eq!(app.remote_ui.drafts[&look_key].text, "hi");
         assert!(app.remote_ui.drafts[&look_key].error.as_deref().unwrap().contains("Look only"));
@@ -3360,11 +3358,11 @@ mod tests {
         // Retry with an existing draft keeps its msg_id; in-flight sending blocks a second submit.
         let appr_key = DraftKey::Thread(appr_id.clone(), "t1".into());
         app.remote_ui.drafts.insert(appr_key.clone(), RemoteDraft { text: "keep id".into(), msg_id: "fixed-id".into(), sending: false, error: Some("prev".into()), last_steer: true });
-        app.submit_remote_message(&appr_id, "t1", Provider::Claude, true, false, true);
+        app.submit_remote_message(&appr_id, "t1", false, true);
         assert_eq!(app.remote_ui.drafts[&appr_key].msg_id, "fixed-id");
         assert!(app.remote_ui.drafts[&appr_key].last_steer);
         assert_eq!(app.remote_ui.in_flight.len(), 1);
-        app.submit_remote_message(&appr_id, "t1", Provider::Claude, true, false, true);
+        app.submit_remote_message(&appr_id, "t1", false, true);
         assert_eq!(app.remote_ui.in_flight.len(), 1);
 
         // Already-decided approval blocks a second click.

@@ -1448,7 +1448,7 @@ impl App {
                     ui.memory_mut(|m| m.set_focus_lock_filter(edit_id, keep_tab));
                 }
                 if plain_enter_sends {
-                    if busy && enter_sends && steer_mid_turn && !self.draft.trim_start().starts_with('/') && t.is_some_and(|t| t.provider.supports_steer()) {
+                    if busy && enter_sends && steer_mid_turn && !self.draft.trim_start().starts_with('/') && t.is_some() {
                         self.steer();
                     } else {
                         self.send();
@@ -1670,7 +1670,7 @@ impl App {
             let stop = icon_button(ui, icon::STOP, label, false, !stopping).on_hover_text("Stop").on_disabled_hover_text(label);
             self.stop_prompt(t, &stop, !stopping && stop_shortcut);
             let command = is_leo_command(&self.draft);
-            let can_steer = !has_images && !command && t.provider.supports_steer();
+            let can_steer = !has_images && !command;
             let steer_first = steer_mid_turn && can_steer;
             if steer_first {
                 let now = icon_button(ui, icon::LIGHTNING, "Send now", true, has_draft)

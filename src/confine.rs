@@ -12,7 +12,22 @@ pub(crate) struct Confine {
     pub guarded: Vec<PathBuf>,
     pub runs: Vec<PathBuf>,
     pub unloadable: Vec<PathBuf>,
+    pub commands: bool,
 }
+
+const COMMAND_RULES: [&str; 11] = [
+    "(deny network*)",
+    "(deny mach-lookup)",
+    "(allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\") (global-name \"com.apple.system.logger\") (global-name \"com.apple.system.notification_center\"))",
+    "(deny mach-register)",
+    "(deny mach-priv*)",
+    "(deny iokit-open*)",
+    "(deny signal)",
+    "(allow signal (target same-sandbox))",
+    "(deny process-info*)",
+    "(allow process-info* (target same-sandbox))",
+    "(deny file-read* file-write* file-ioctl (regex #\"^/dev/(tty|pty|r?disk|bpf)\"))",
+];
 
 fn real(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| crate::gate::resolve(path))
@@ -71,8 +86,10 @@ impl Confine {
             "(deny network-outbound (remote unix-socket))".into(),
             "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))".into(),
             "(deny network-outbound (remote ip \"localhost:22\"))".into(),
-            "(deny process-exec* (regex #\"^/\"))".into(),
         ];
+        if !self.commands {
+            rules.push("(deny process-exec* (regex #\"^/\"))".into());
+        }
         let mut rule = |head: &str, filters: String| {
             if !filters.is_empty() {
                 rules.push(format!("({head}{filters})"));
@@ -86,6 +103,8 @@ impl Confine {
         rule("deny file-write*", self.unloadable.iter().map(|folder| format!(" (regex #\"^{}(/.*)?/({names})($|/)\")", pattern(folder))).collect());
         rule("deny file-read* file-write*", params(resolved(&self.hidden), "subpath"));
         rule("allow file-read*", params(resolved(&self.readable), "subpath"));
+        let reached: BTreeSet<PathBuf> = resolved(&self.state).iter().flat_map(|path| path.ancestors().skip(1).map(Path::to_path_buf).collect::<Vec<_>>()).collect();
+        rule("allow file-read-metadata", params(reached.into_iter().collect(), "literal"));
         rule("allow file-read* file-write*", self.state.iter().map(|path| format!(" (regex #\"^{}($|[-./])\")", pattern(path))).collect());
         let above: Vec<PathBuf> = resolved(&self.hidden)
             .iter()
@@ -95,6 +114,9 @@ impl Confine {
             .into_iter()
             .collect();
         rule("deny file-write-unlink", params(above, "literal"));
+        if self.commands {
+            rules.extend(COMMAND_RULES.map(String::from));
+        }
         let mut out = vec!["-p".to_string(), rules.join("\n")];
         out.extend(defines);
         out.push(program.display().to_string());
@@ -182,5 +204,56 @@ mod tests {
             assert!(!run(&confine, &into(denied.clone())), "{denied:?}");
         }
         assert!(!run(&confine, "/usr/bin/true && /bin/echo ran"));
+    }
+
+    #[test]
+    fn a_confined_command_runs_programs_but_reaches_no_network_keychain_terminal_or_other_process() {
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let root = dir.0.canonicalize().unwrap();
+        let (own, hidden) = (root.join("own"), root.join("hidden"));
+        for folder in [&own.join(".git"), &hidden] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("key"), "k").unwrap();
+        }
+        let confine = Confine {
+            hidden: vec![hidden.clone()],
+            writable: vec![own.clone()],
+            guarded: vec![own.join(".git")],
+            unloadable: vec![own.clone()],
+            commands: true,
+            ..Default::default()
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut other = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let own_file = own.join("made");
+        let kept = hidden.join("mine/state");
+        std::fs::create_dir_all(&kept).unwrap();
+        let state = Confine { state: vec![kept.clone()], ..confine };
+        assert!(run(&state, &format!("/bin/realpath '{0}' && echo x > '{0}/new'", kept.display())), "SQLite looks at every folder above its file");
+        assert!(!run(&state, &format!("/bin/ls '{}'", hidden.display())));
+        let confine = Confine { state: vec![], ..state };
+        assert!(run(&confine, &format!("/usr/bin/touch '{}' && /bin/ls / | /usr/bin/grep -q usr && sleep 5 & kill $!", own_file.display())));
+        assert!(run(&confine, &format!("/usr/bin/touch '{}'", own_file.display())));
+        for escape in [
+            format!("/usr/bin/nc -z 127.0.0.1 {port}"),
+            "/usr/bin/security authorizationdb read system.preferences".into(),
+            "/bin/launchctl list".into(),
+            format!("kill -0 {}", other.id()),
+            format!("/bin/cat '{}'", hidden.join("key").display()),
+            format!("echo x > '{}'", own.join(".git/key").display()),
+            format!("echo x > '{}'", own.join("AGENTS.md").display()),
+            format!("echo x > '{}'", root.join("outside").display()),
+            "exec 3<>/dev/tty".into(),
+            format!("/usr/bin/sandbox-exec -p '(version 1)(allow default)' /bin/cat '{}'", hidden.join("key").display()),
+        ] {
+            assert!(!run(&confine, &escape), "{escape}");
+        }
+        let free = Confine { commands: true, writable: vec!["/".into()], ..Default::default() };
+        assert!(run(&free, &format!("/bin/cat '{}'", hidden.join("key").display())), "the control must be able to read it");
+        assert!(std::process::Command::new("/usr/bin/nc").args(["-z", "127.0.0.1", &port.to_string()]).status().unwrap().success());
+        other.kill().unwrap();
+        other.wait().unwrap();
     }
 }

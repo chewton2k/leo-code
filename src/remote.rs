@@ -1416,7 +1416,7 @@ fn providers_json(state: &State) -> Vec<Value> {
                 "short": p.short_label(),
                 "canWall": true,
                 "canFix": true,
-                "canSteer": p.supports_steer(),
+                "canSteer": true,
                 "models": model_rows,
                 "efforts": effort_rows,
                 "defaultModel": default_model,
@@ -4641,10 +4641,10 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
         core.log_event("remote", id, json!({"action": "unarchive", "peer": peer.to_string()}));
         return Ok(());
     }
-    let (provider, provider_on, busy, walled) = {
+    let (provider_on, busy, walled) = {
         let state = core.lock();
         let t = visible(&state, id).ok_or(404u16)?;
-        (t.provider, state.settings.prefs(t.provider).enabled, t.busy(), t.walled)
+        (state.settings.prefs(t.provider).enabled, t.busy(), t.walled)
     };
     let name = match action {
         ["messages"] if body.get("retryTurn").is_some() => {
@@ -4682,7 +4682,7 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                 return Ok(());
             }
             mark_uploads_sent(remote, body);
-            if steer && images.is_empty() && !(busy && !provider.supports_steer()) {
+            if steer && images.is_empty() {
                 core.steer(id, &text).map_err(|_| {
                     remote.forget(id, body);
                     409u16
@@ -5822,21 +5822,6 @@ mod tests {
             t.items.iter().filter(|i| i.text.contains("steer me")).count()
         };
         assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn steer_mode_on_agy_queues_without_returning_409() {
-        let r = Running::new();
-        r.core.update(|st| st.settings.agy.enabled = true);
-        r.core.edit(&r.id, |t| {
-            t.provider = Provider::Agy;
-            t.status = Status::Running;
-        });
-        assert_eq!(r.post("messages", json!({"text": "wait for turn", "id": "agy1", "mode": "steer"})), 202);
-        let st = r.core.lock();
-        let t = st.thread(&r.id).unwrap();
-        assert_eq!(t.queue, ["wait for turn"]);
-        assert!(t.items.is_empty());
     }
 
     #[test]

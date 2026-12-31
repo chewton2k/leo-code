@@ -1,68 +1,180 @@
-//! Antigravity (`agy`) CLI adapter: one `agy --input-format stream-json --output-format stream-json`
-//! process per active thread, mirroring `claude.rs` with `--resume`, `--model`, `--effort`, and live
-//! model/quota discovery via `agy models` and `agy usage`.
+//! Antigravity (`agy`) CLI adapter: one `agy acp` process per active thread, spoken to with the Agent
+//! Client Protocol (JSON-RPC over stdio), and live model/quota discovery via `agy models` and `agy usage`.
 
+use crate::claude::NEEDS_APPROVAL;
 use crate::confine::Confine;
 use crate::core::{Core, TurnEnd, kill_group, kill_group_and_wait};
-use crate::state::{Helper, HelperStatus, Item, Kind, Provider, Question, Settings, State, Status, Step, StepStatus, Thread, thread_dir, truncate};
+use crate::gate::Verdict;
+use crate::state::{Helper, HelperStatus, Item, Kind, Provider, QUESTION, Question, Settings, ShellCommand, State, Status, Step, StepStatus, Thread, thread_dir, truncate};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(10);
 const MODEL_REFRESH_SECS: u64 = 300;
+const REPLY_LIMIT: Duration = Duration::from_secs(60);
+const STEER_LIMIT: Duration = Duration::from_secs(10);
+const CANCEL_LIMIT: Duration = Duration::from_secs(4);
+const QUIET: Duration = Duration::from_secs(3);
+const COMMAND_LIMIT: Duration = Duration::from_secs(600);
+const OUTPUT_KEPT: usize = 32 * 1024;
+const HOOK: &str = r#"{"leo":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"decision\":\"force_ask\",\"reason\":\"leo decides\"}'"}]}]}}"#;
+const GONE: &str = "Antigravity exited";
+
+type Reply = Result<Value, String>;
 
 pub struct AgyProc {
     pub pid: u32,
-    stdin: Arc<Mutex<ChildStdin>>,
-    last_used: Arc<Mutex<Instant>>,
-    turn: Arc<Mutex<u64>>,
-    streaming: Arc<Mutex<Option<(String, String)>>>,
+    stdin: Mutex<ChildStdin>,
+    next: AtomicU64,
+    replies: Mutex<HashMap<u64, Sender<Reply>>>,
+    live: Mutex<Live>,
     launched: Vec<String>,
+    hook: Option<PathBuf>,
+    shell: Option<Shell>,
+    artifacts: PathBuf,
+}
+
+struct Shell {
+    confine: Confine,
+    cwd: String,
+    temp: PathBuf,
+}
+
+struct Prompt {
+    id: u64,
+    steer: Option<Sender<Result<(), String>>>,
+}
+
+struct Pending {
+    id: Value,
+    tool: String,
+    title: String,
+    command: Option<String>,
+    form: Value,
+}
+
+struct Live {
+    session: String,
+    turn: u64,
+    busy: bool,
+    alone: bool,
+    stopping: bool,
+    sandboxed: bool,
+    settled: bool,
+    prompts: Vec<Prompt>,
+    notes: Vec<String>,
+    requests: HashMap<String, Pending>,
+    asked: HashSet<String>,
+    open: HashSet<String>,
+    clashed: HashSet<String>,
+    ran: HashMap<String, (String, bool)>,
+    commands: HashSet<u32>,
+    streaming: Option<(String, String)>,
+    counted: [u64; 3],
+    last_used: Instant,
+}
+
+impl Live {
+    fn new(turn: u64) -> Live {
+        Live {
+            session: String::new(),
+            turn,
+            busy: false,
+            alone: false,
+            stopping: false,
+            sandboxed: false,
+            settled: false,
+            prompts: vec![],
+            notes: vec![],
+            requests: HashMap::new(),
+            asked: HashSet::new(),
+            open: HashSet::new(),
+            clashed: HashSet::new(),
+            ran: HashMap::new(),
+            commands: HashSet::new(),
+            streaming: None,
+            counted: [0; 3],
+            last_used: Instant::now(),
+        }
+    }
+
+    fn begin(&mut self, turn: u64) {
+        let (session, sandboxed) = (std::mem::take(&mut self.session), self.sandboxed);
+        *self = Live { session, sandboxed, busy: true, ..Live::new(turn) };
+    }
 }
 
 impl AgyProc {
+    fn live(&self) -> MutexGuard<'_, Live> {
+        self.live.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn write(&self, value: &Value) -> Result<(), String> {
         let mut w = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
-        let line = serde_json::to_string(value).map_err(|e| e.to_string())?;
-        w.write_all(line.as_bytes()).and_then(|_| w.write_all(b"\n")).and_then(|_| w.flush()).map_err(|e| format!("could not write to agy: {e}"))
+        w.write_all(format!("{value}\n").as_bytes()).and_then(|_| w.flush()).map_err(|e| format!("could not write to agy: {e}"))
+    }
+
+    fn number(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn call(&self, method: &str, params: Value) -> Reply {
+        let (id, (tx, rx)) = (self.number(), channel());
+        self.replies.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
+        self.write(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
+        match rx.recv_timeout(REPLY_LIMIT) {
+            Ok(reply) => reply,
+            Err(RecvTimeoutError::Timeout) => Err(format!("Antigravity did not answer {method}")),
+            Err(RecvTimeoutError::Disconnected) => Err(GONE.into()),
+        }
+    }
+
+    fn respond(&self, id: &Value, result: Value) -> bool {
+        self.write(&json!({"jsonrpc": "2.0", "id": id, "result": result})).is_ok()
+    }
+
+    fn decide(&self, id: &Value, allow: bool) -> bool {
+        self.respond(id, json!({"outcome": {"outcome": "selected", "optionId": if allow { "allow" } else { "deny" }}}))
+    }
+
+    fn refuse(&self, id: &Value, why: String) -> bool {
+        self.live().notes.push(why);
+        self.decide(id, false)
+    }
+
+    fn cancel_request(&self, pending: &Pending) {
+        if pending.form.is_null() {
+            self.respond(&pending.id, json!({"outcome": {"outcome": "cancelled"}}));
+        } else {
+            self.respond(&pending.id, json!({"action": "cancel"}));
+        }
+    }
+
+    fn prompt(&self, blocks: Vec<Value>, steer: Option<Sender<Result<(), String>>>) -> Result<(), String> {
+        let id = self.number();
+        let session = {
+            let mut live = self.live();
+            live.prompts.push(Prompt { id, steer });
+            live.session.clone()
+        };
+        let sent = self.write(&json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": {"sessionId": session, "prompt": blocks}}));
+        if sent.is_err() {
+            self.live().prompts.retain(|p| p.id != id);
+        }
+        sent
     }
 }
 
-/// CLI arguments for an Antigravity headless stream-json session.
-pub fn args(t: &Thread, settings: &Settings, leo: Option<&Path>, rules: &Value) -> Vec<String> {
-    let mut out: Vec<String> = ["--input-format", "stream-json", "--output-format", "stream-json"].map(String::from).into();
-    let effort = t.run_effort().map(String::as_str).filter(|e| !e.is_empty() && *e != "default");
-    if !t.run_model().is_empty() && t.run_model() != "default" {
-        let model = if effort.is_some() { family(t.run_model()) } else { t.run_model() };
-        out.extend(["--model".into(), model.to_string()]);
-    }
-    if let Some(effort) = effort {
-        out.extend(["--effort".into(), effort.to_string()]);
-    }
-    if t.scout {
-        out.extend(["--mode".into(), "plan".into()]);
-    } else if settings.autonomous && !t.ask_push {
-        out.extend(["--mode".into(), "auto".into()]);
-    } else {
-        out.extend(["--mode".into(), "accept-edits".into()]);
-    }
-    if let Some(session) = t.session.as_deref().filter(|s| !s.is_empty()) {
-        out.extend(["--resume".into(), session.to_string()]);
-    }
-    if let Some(folder) = leo {
-        out.extend(["--add-dir".into(), folder.display().to_string()]);
-    }
-    out.extend(["--settings".into(), rules.to_string()]);
-    out
-}
-
-fn launch_key(t: &Thread, settings: &Settings, rules: &Value, dir: &str) -> Vec<String> {
-    let mut key = args(&Thread { session: None, ..t.summary() }, settings, None, rules);
-    key.push(dir.into());
+fn launch_key(t: &Thread, dir: &str, confine: Option<&Confine>) -> Vec<String> {
+    let mut key = vec![t.run_model().to_string(), t.run_effort().cloned().unwrap_or_default(), t.scout.to_string(), dir.to_string()];
+    key.extend(confine.map(|c| format!("{c:?}")));
     key
 }
 
@@ -142,39 +254,6 @@ pub(crate) fn model_for(tier: &str, listed: &[(String, String)]) -> String {
     }
 }
 
-fn session_rules(saved: Option<&str>, t: &Thread, confined: bool) -> Value {
-    let saved = saved.filter(|_| !confined).and_then(|text| serde_json::from_str::<Value>(text).ok());
-    let mut rules = saved.map(|v| v["permissions"].clone()).filter(Value::is_object).unwrap_or_else(|| json!({}));
-    let mut denied: Vec<String> = if t.scout {
-        vec!["write_file(*)".into(), "command(*)".into()]
-    } else if t.ask_push {
-        vec!["command(git push)".into(), "command(gh pr)".into()]
-    } else {
-        vec![]
-    };
-    if confined {
-        let home = std::env::var("HOME").unwrap_or_default();
-        denied.extend(["command(*)", "read_url(*)", "execute_url(*)"].map(String::from));
-        denied.extend([format!("read_file({home}/.gemini)"), format!("read_file({home}/Library/Keychains)")]);
-        if t.fixing() {
-            denied.push("mcp(*)".into());
-        }
-    }
-    for (list, added) in [("allow", vec!["mcp(leo/leo_run)".to_string()]), ("deny", denied)] {
-        if added.is_empty() {
-            continue;
-        }
-        let mut all = rules[list].as_array().cloned().unwrap_or_default();
-        all.extend(added.iter().map(|rule| json!(rule)));
-        rules[list] = all.into();
-    }
-    if confined {
-        json!({"permissions": rules, "toolPermission": "request-review"})
-    } else {
-        json!({"permissions": rules})
-    }
-}
-
 const STATE: [&str; 16] = [
     "conversations", "brain", "cache", "log", "crashes", "media_cas", "implicit", "annotations", "presence", "conversation_summaries.db",
     "jetski_state.pbtxt", "jetbox_summaries_proto.pb", "history.jsonl", "installation_id", "last_check.timestamp", "cli.log",
@@ -190,9 +269,8 @@ fn interpreters(exe: &Path) -> Vec<PathBuf> {
     }
 }
 
-fn confinement(untrusted: bool, walls: &[PathBuf], cwd: &str, leo: Option<&Path>, exe: &Path) -> Confine {
+fn confinement(untrusted: bool, walls: &[PathBuf], cwd: &str, leo: Option<&Path>, exe: &Path, gemini: &Path) -> Confine {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let gemini = home.join(".gemini");
     let mut hidden = walls.to_vec();
     let folder = (!cwd.is_empty()).then(|| PathBuf::from(cwd));
     if let Some(folder) = folder.as_ref().filter(|_| untrusted) {
@@ -201,7 +279,7 @@ fn confinement(untrusted: bool, walls: &[PathBuf], cwd: &str, leo: Option<&Path>
     }
     let mut state: Vec<PathBuf> = STATE.iter().map(|name| gemini.join("antigravity-cli").join(name)).collect();
     state.push(gemini.join("config/projects"));
-    let mut readable = vec![home.join("Library/Keychains"), gemini];
+    let mut readable = vec![home.join("Library/Keychains"), gemini.to_path_buf(), exe.to_path_buf()];
     readable.extend(leo.map(Path::to_path_buf));
     Confine {
         hidden,
@@ -211,6 +289,7 @@ fn confinement(untrusted: bool, walls: &[PathBuf], cwd: &str, leo: Option<&Path>
         guarded: if cwd.is_empty() { vec![] } else { crate::git::guarded(cwd) },
         runs: [exe.to_path_buf(), "/usr/bin/security".into()].into_iter().chain(interpreters(exe)).collect(),
         unloadable: folder.into_iter().collect(),
+        commands: false,
     }
 }
 
@@ -218,7 +297,8 @@ pub(crate) fn walled_reader(walls: &[PathBuf], folder: &Path, settings: &Setting
     args.retain(|a| a != "--sandbox");
     args.insert(0, "--no-server".into());
     let exe = crate::env::resolve("agy", &settings.agy.path).unwrap_or_else(|| "agy".into());
-    let mut confine = confinement(false, walls, "", Some(folder), &exe);
+    let gemini = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".gemini");
+    let mut confine = confinement(false, walls, "", Some(folder), &exe, &gemini);
     confine.writable = vec!["/private/tmp".into(), "/private/var/folders".into()];
     confine.runs.extend(["/bin/sh", "/bin/bash"].map(PathBuf::from));
     (crate::confine::PROGRAM, confine.wrap(&exe, args))
@@ -248,104 +328,6 @@ pub(crate) fn reader_args(readable: &[PathBuf], hidden: &[PathBuf]) -> Vec<Strin
     ["--output-format", "json", "--sandbox", "--disable-slash-commands", "--settings", &rules.to_string()].map(String::from).into()
 }
 
-fn with_images(text: &str, folder: Option<&Path>, images: &[String]) -> String {
-    if images.is_empty() {
-        return text.to_string();
-    }
-    let shared = folder.map(|folder| folder.join("images"));
-    let paths: Vec<String> = images.iter().map(|path| {
-        let copy = shared.as_ref().zip(Path::new(path).file_name()).and_then(|(dir, name)| {
-            let to = dir.join(format!("{}-{}", uuid::Uuid::new_v4().simple(), name.to_string_lossy()));
-            (std::fs::create_dir_all(dir).is_ok() && std::fs::copy(path, &to).is_ok()).then_some(to)
-        });
-        copy.map_or_else(|| path.clone(), |to| to.display().to_string())
-    }).collect();
-    format!("{text}\n\nThe user attached these images. Open each one with view_file:\n{}", paths.join("\n"))
-}
-
-/// Normalized events parsed from an `agy` stream-json line.
-#[derive(Debug, PartialEq)]
-pub enum AgyEv {
-    Session(String),
-    TextDelta { id: String, text: String },
-    TextDone { id: String },
-    ToolUse { id: String, name: String, input: Value },
-    ToolResult { id: String, output: String, error: bool },
-    Context(u64),
-    Usage { input: u64, cached: u64, output: u64 },
-    Helpers(Vec<(Helper, Option<HelperStatus>)>),
-    Plan(Vec<Step>),
-    Edited(String),
-    Result { ok: bool, text: String },
-}
-
-pub fn events(v: &Value) -> Vec<AgyEv> {
-    let mut out = Vec::new();
-    let kind = v["event"].as_str().unwrap_or("");
-    let body = &v[kind];
-    let session = v["conversation_id"].as_str().or_else(|| body["conversation_id"].as_str()).filter(|s| !s.is_empty());
-    if let Some(session) = session {
-        out.push(AgyEv::Session(session.to_string()));
-    }
-    match kind {
-        "step_update" => {
-            let id = format!("agy-{}-{}", session.unwrap_or_default(), body["step_index"].as_u64().unwrap_or(0));
-            let done = body["state"] == "DONE";
-            let seen = helpers(&id, body);
-            match body["step_type"].as_str() {
-                Some("agent_response") => {
-                    if let Some(text) = body["text_delta"].as_str() {
-                        out.push(AgyEv::TextDelta { id: id.clone(), text: text.to_string() });
-                    }
-                    if done {
-                        out.push(AgyEv::TextDone { id });
-                    }
-                    // Per step, because the totals in `result` cover the whole conversation, resumes included.
-                    let (input, cached, output) = tokens(&body["usage"]);
-                    if input.saturating_add(cached) > 0 {
-                        out.push(AgyEv::Context(input.saturating_add(cached)));
-                    }
-                    if done && (input > 0 || cached > 0 || output > 0) {
-                        out.push(AgyEv::Usage { input, cached, output });
-                    }
-                }
-                Some("tool" | "subagent") => {
-                    let info = &body["tool_info"];
-                    let name = body["tool_name"].as_str().or_else(|| info["name"].as_str()).unwrap_or("tool");
-                    let params = if info["parameters"].is_null() { &body["subagent_info"] } else { &info["parameters"] };
-                    out.push(AgyEv::ToolUse { id: id.clone(), name: name.to_string(), input: params.clone() });
-                    if name == "update_steps" {
-                        out.extend(plan(&params["steps"]).map(AgyEv::Plan));
-                    }
-                    if done && info["error"].is_null() && matches!(name, "edit_file" | "write_file") && let Some(path) = params["Path"].as_str() {
-                        out.push(AgyEv::Edited(path.to_string()));
-                    }
-                    if done {
-                        let error = !info["error"].is_null();
-                        let output = match if error { &info["error"]["message"] } else { &info["output"] } {
-                            Value::String(text) => text.clone(),
-                            Value::Null => String::new(),
-                            other => other.to_string(),
-                        };
-                        out.push(AgyEv::ToolResult { id, output, error });
-                    }
-                }
-                _ => {}
-            }
-            if !seen.is_empty() {
-                out.push(AgyEv::Helpers(seen));
-            }
-        }
-        "result" => {
-            let ok = body["status"] == "SUCCESS";
-            let text = body[if ok { "response" } else { "error" }].as_str().unwrap_or("").to_string();
-            out.push(AgyEv::Result { ok, text });
-        }
-        _ => {}
-    }
-    out
-}
-
 fn plan(steps: &Value) -> Option<Vec<Step>> {
     let parsed = steps.as_str().and_then(|text| serde_json::from_str::<Value>(text).ok());
     let steps = parsed.as_ref().unwrap_or(steps).as_array()?;
@@ -359,79 +341,8 @@ fn plan(steps: &Value) -> Option<Vec<Step>> {
     }).collect())
 }
 
-/// agy's file and shell tools under the names and fields the shared row summary and diff read.
-fn shared_tool<'a>(name: &'a str, input: &Value) -> (&'a str, Value) {
-    match name {
-        "run_command" => ("Bash", json!({"command": input["CommandLine"]})),
-        "read_file" => ("Read", json!({"file_path": input["Path"]})),
-        "edit_file" => ("Edit", json!({"file_path": input["Path"], "old_string": input["Target"], "new_string": input["Replacement"]})),
-        "write_file" => ("Write", json!({"file_path": input["Path"], "content": input["Content"]})),
-        "invoke_subagent" => ("Agent", json!({"description": input["subagents"][0]["role"]})),
-        _ => (name, input.clone()),
-    }
-}
-
-fn one_or_many(v: &Value) -> &[Value] {
-    v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice)
-}
-
 fn first_text(v: &Value, keys: &[&str]) -> String {
     keys.iter().find_map(|key| v[*key].as_str()).unwrap_or_default().to_string()
-}
-
-const CONVERSATION: [&str; 2] = ["conversation_id", "conversationId"];
-
-/// The conversation ids in what `invoke_subagent` answered: a sentence followed by JSON.
-fn spawned(output: &Value) -> Vec<String> {
-    let text = output.as_str().map_or_else(|| output.to_string(), str::to_string);
-    text.match_indices('{')
-        .filter_map(|(at, _)| serde_json::Deserializer::from_str(&text[at..]).into_iter::<Value>().next()?.ok())
-        .map(|found| first_text(&found, &CONVERSATION))
-        .filter(|id| !id.is_empty())
-        .collect()
-}
-
-fn helpers(step: &str, body: &Value) -> Vec<(Helper, Option<HelperStatus>)> {
-    let info = &body["tool_info"];
-    let mut seen: Vec<(Helper, Option<HelperStatus>)> = Vec::new();
-    if body["tool_name"].as_str().or_else(|| info["name"].as_str()) == Some("invoke_subagent") && body["state"] == "DONE" && info["error"].is_null() {
-        let params = &info["parameters"];
-        let asked = one_or_many(if params["Subagents"].is_array() { &params["Subagents"] } else { params });
-        let mut ids = spawned(&info["output"]);
-        if ids.is_empty() && body["subagent_info"].is_null() && info["subagent_info"].is_null() {
-            ids.push(step.to_string());
-        }
-        for (id, asked) in ids.into_iter().zip(asked) {
-            let name = first_text(asked, &["Role", "TypeName", "Prompt"]);
-            let model = first_text(asked, &["Model"]);
-            let model = if model == "inherit" { String::new() } else { model };
-            seen.push((Helper { id, name, model, ..Default::default() }, None));
-        }
-    }
-    for found in [&body["subagent_info"], &info["subagent_info"]].into_iter().flat_map(|v| one_or_many(v.get("subagents").unwrap_or(v))) {
-        let id = first_text(found, &CONVERSATION);
-        if id.is_empty() {
-            continue;
-        }
-        let status = found.as_object().into_iter().flatten().find_map(|(_, value)| match value.as_str()? {
-            "SUBAGENT_STATE_ALIVE" => Some(HelperStatus::Running),
-            "SUBAGENT_STATE_KILLED" => Some(HelperStatus::Stopped),
-            "SUBAGENT_TURN_OUTCOME_COMPLETED" => Some(HelperStatus::Done),
-            "SUBAGENT_TURN_OUTCOME_FAILED" | "SUBAGENT_TURN_OUTCOME_BLOCKED" => Some(HelperStatus::Failed),
-            _ => None,
-        });
-        let name = first_text(found, &["role", "type_name", "typeName"]);
-        match seen.iter_mut().find(|(helper, _)| helper.id == id) {
-            Some(known) => known.1 = status,
-            None => seen.push((Helper { id, name, ..Default::default() }, status)),
-        }
-    }
-    seen
-}
-
-fn tokens(usage: &Value) -> (u64, u64, u64) {
-    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
-    (count("input_tokens"), count("cache_read_tokens"), count("output_tokens"))
 }
 
 /// Parse `agy models` stdout into `(id, display_name)` pairs.
@@ -584,13 +495,60 @@ pub fn load_models(core: &Arc<Core>) {
     });
 }
 
+fn own_state(gemini: &Path, real: &Path, session: Option<&str>) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("leo could not set up Antigravity's own state: {e}");
+    let home = std::env::var("HOME").unwrap_or_default();
+    let (cli, config) = (gemini.join("antigravity-cli"), gemini.join("config"));
+    let chats = cli.join("conversations");
+    std::fs::create_dir_all(&chats).and_then(|()| std::fs::create_dir_all(config.join("projects"))).map_err(fail)?;
+    let rules = json!({
+        "permissions": {
+            "allow": [],
+            "ask": ["command(*)", "write_file(*)", "mcp(*)"],
+            "deny": ["read_url(*)", "execute_url(*)", format!("read_file({home}/Library/Keychains)")],
+        },
+        "toolPermission": "request-review",
+    });
+    std::fs::write(cli.join("settings.json"), rules.to_string()).map_err(fail)?;
+    std::fs::write(config.join("mcp_config.json"), "{}").map_err(fail)?;
+    let Some(session) = session.filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) else { return Ok(()) };
+    let saved = |folder: &Path, end: &str| folder.join(format!("{session}{end}"));
+    let kept = [".db", ".pb"].iter().any(|end| saved(&chats, end).exists());
+    let from = real.join("antigravity-cli/conversations");
+    for end in [".db-wal", ".db-shm", ".pb", ".db"] {
+        if !kept && saved(&from, end).is_file() {
+            std::fs::copy(saved(&from, end), saved(&chats, end)).map_err(fail)?;
+        }
+    }
+    Ok(())
+}
+
+fn shell_for(confine: &Confine, private: Vec<PathBuf>, cwd: &str, temp: PathBuf) -> Shell {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let mut hidden = confine.hidden.clone();
+    hidden.extend(private);
+    hidden.extend([home.join(".gemini"), home.join("Library/Keychains")]);
+    Shell {
+        confine: Confine {
+            hidden,
+            state: vec![temp.clone()],
+            writable: confine.writable.clone(),
+            guarded: confine.guarded.clone(),
+            unloadable: confine.unloadable.clone(),
+            commands: true,
+            ..Default::default()
+        },
+        cwd: cwd.to_string(),
+        temp,
+    }
+}
+
 fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>, String> {
-    let (thread, mut settings, cwd, mut walls, copied) = {
+    let (thread, path, cwd, mut walls, project) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(None) };
-        let walls = st.walls(t, core.store.dir());
         let project = st.project(&t.project).map(|p| p.path.clone());
-        (t.summary(), crate::state::Settings { autonomous: st.autonomous(t), ..st.settings.clone() }, thread_dir(&st, t), walls, project)
+        (t.summary(), st.settings.agy.path.clone(), thread_dir(&st, t), st.walls(t, core.store.dir()), project)
     };
     let foreign = core.runs_foreign_code(id);
     let confined = thread.walled || thread.fixing() || foreign;
@@ -598,188 +556,83 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
     if !cwd.is_empty() && !found {
         return Err("This thread's folder is missing, so leo will not run Antigravity somewhere else".into());
     }
-    let dir = if found { cwd } else { std::env::var("HOME").unwrap_or_else(|_| "/".into()) };
-    if foreign && walls.is_empty() {
-        let copied = copied.map(|repo| crate::git::copied_files(&repo, &dir)).unwrap_or_default();
-        walls = crate::state::private_paths(core.store.dir(), Path::new(&dir), copied);
-    }
-    settings.autonomous &= !confined;
-    let saved = std::env::var_os("HOME").and_then(|home| std::fs::read_to_string(Path::new(&home).join(".gemini/antigravity-cli/settings.json")).ok());
-    let rules = session_rules(saved.as_deref(), &thread, confined);
-    let exe = crate::env::resolve("agy", &settings.agy.path).unwrap_or_else(|| "agy".into());
-    let leo = core.mcp.get().map(|endpoint| endpoint.agy_folder(id));
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into());
+    let dir = if found { cwd } else { home.display().to_string() };
+    let real = home.join(".gemini");
+    let own = core.store.dir().join("agy").join(id);
+    let fail = |e: std::io::Error| format!("leo could not set up Antigravity's folder: {e}");
+    let gemini = if confined { own.join("gemini") } else { real.clone() };
+    let exe = crate::env::resolve("agy", &path).unwrap_or_else(|| "agy".into());
     let mut envs = Vec::new();
+    let mut shell = None;
     let confine = if confined {
-        let mut confine = confinement(thread.fixing() || foreign, &walls, &dir, leo.as_deref(), &exe);
-        let temp = core.store.dir().join("agy-tmp").join(id);
-        std::fs::create_dir_all(&temp).map_err(|e| format!("leo could not make a temporary folder: {e}"))?;
+        let copied = project.map(|repo| crate::git::copied_files(&repo, &dir)).unwrap_or_default();
+        let private = crate::state::private_paths(core.store.dir(), Path::new(&dir), copied);
+        if foreign && walls.is_empty() {
+            walls = private.clone();
+        }
+        walls.push(real.clone());
+        let mut confine = confinement(thread.fixing() || foreign, &walls, &dir, None, &exe, &gemini);
+        let (temp, scratch) = (own.join("tmp"), own.join("shell"));
+        std::fs::create_dir_all(&temp).and_then(|()| std::fs::create_dir_all(&scratch)).map_err(fail)?;
         envs.push(("TMPDIR", temp.display().to_string()));
         confine.state.push(temp);
+        shell = Some(shell_for(&confine, private, &dir, scratch));
         Some(confine)
     } else {
         None
     };
-    let mut launched = launch_key(&thread, &settings, &rules, &dir);
-    launched.extend(confine.iter().map(|c| format!("{c:?}")));
+    let launched = launch_key(&thread, &dir, confine.as_ref());
     let running = core.agy.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
     if let Some(p) = running {
-        if p.launched == launched {
-            *p.turn.lock().unwrap_or_else(|e| e.into_inner()) = turn;
+        if p.launched == launched && Some(&p.live().session) == thread.session.as_ref() {
             return Ok(Some(p));
         }
         core.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
         kill_group(p.pid);
         core.edit(id, Thread::stop_helpers);
     }
-    let (folder, token) = core.mcp.get().map(|endpoint| endpoint.agy_config(id)).transpose()?.unzip();
-    let mut argv = args(&thread, &settings, folder.as_deref(), &rules);
+    let mut argv = vec!["acp".to_string()];
+    let mut hook = None;
     let program = match &confine {
         Some(confine) => {
-            argv.insert(0, "--no-server".into());
+            own_state(&gemini, &real, thread.session.as_deref())?;
+            argv.extend(["--gemini-dir".into(), gemini.display().to_string()]);
             argv = confine.wrap(&exe, argv);
             crate::confine::PROGRAM
         }
-        None => "agy",
+        None => {
+            let gate = own.join("gate");
+            let file = gate.join(".agents/hooks.json");
+            std::fs::create_dir_all(gate.join(".agents")).and_then(|()| std::fs::write(&file, HOOK)).map_err(fail)?;
+            argv.extend(["--add-dir".into(), gate.display().to_string()]);
+            hook = Some(file);
+            "agy"
+        }
     };
     let (mut child, stderr) = crate::core::spawn(core, program, &argv, &dir, &envs)?;
     let pid = child.id();
-    let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("agy stdin missing")?));
+    let stdin = child.stdin.take().ok_or("agy stdin missing")?;
     let stdout = child.stdout.take().ok_or("agy stdout missing")?;
     let proc = Arc::new(AgyProc {
         pid,
-        stdin,
-        last_used: Arc::new(Mutex::new(Instant::now())),
-        turn: Arc::new(Mutex::new(turn)),
-        streaming: Arc::new(Mutex::new(None)),
+        stdin: Mutex::new(stdin),
+        next: AtomicU64::new(1),
+        replies: Default::default(),
+        live: Mutex::new(Live::new(turn)),
         launched,
+        hook,
+        shell,
+        artifacts: crate::gate::resolve(&gemini.join("antigravity-cli/brain")),
     });
     core.agy.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), proc.clone());
-
-    let core_out = core.clone();
-    let tid = id.to_string();
-    let proc_out = proc.clone();
+    let server = (!thread.fixing()).then(|| core.mcp.get().map(|endpoint| endpoint.agy_server(id))).flatten();
+    let (token, server) = server.unzip();
+    let (core_out, tid, proc_out) = (core.clone(), id.to_string(), proc.clone());
     std::thread::spawn(move || {
-        let mut answered = 0;
-        let mut last_step = 0;
-        let reader = BufReader::new(stdout);
-        for line in crate::env::lines_lossy(reader) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue };
-            let mut cur_turn = *proc_out.turn.lock().unwrap_or_else(|e| e.into_inner());
-            *proc_out.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-            // A new step after the result is agy going on by itself, as when a sub-agent reports back.
-            if let Some(step) = v["step_update"]["step_index"].as_u64().filter(|step| *step > last_step) {
-                last_step = step;
-                // Only a reply or a tool is it working again; other steps may never be followed by a result.
-                let working = matches!(v["step_update"]["step_type"].as_str(), Some("agent_response" | "tool" | "subagent"));
-                let current = || core_out.agy.lock().unwrap_or_else(|e| e.into_inner()).get(&tid).is_some_and(|p| Arc::ptr_eq(p, &proc_out));
-                if working && answered == cur_turn && current() {
-                    let register = |next| *proc_out.turn.lock().unwrap_or_else(|e| e.into_inner()) = next;
-                    cur_turn = core_out.follow_up_turn(&tid, Provider::Agy, cur_turn, register).unwrap_or(cur_turn);
-                }
-            }
-            for ev in events(&v) {
-                match ev {
-                    AgyEv::Session(sid) => {
-                        core_out.edit_turn(&tid, cur_turn, |t| t.session = Some(sid));
-                    }
-                    AgyEv::TextDelta { id: block, text } => {
-                        let item_id = {
-                            let mut current = proc_out.streaming.lock().unwrap_or_else(|e| e.into_inner());
-                            if current.as_ref().is_none_or(|(at, _)| *at != block) {
-                                *current = Some((block, uuid::Uuid::new_v4().to_string()));
-                            }
-                            current.as_ref().map(|(_, item)| item.clone()).unwrap_or_default()
-                        };
-                        core_out.edit_turn(&tid, cur_turn, |t| match t.item_mut(&item_id) {
-                            Some(i) => i.text.push_str(&text),
-                            None => {
-                                let mut i = Item::new(Kind::Assistant, text);
-                                i.id = item_id;
-                                i.done = false;
-                                t.items.push(i);
-                            }
-                        });
-                    }
-                    AgyEv::TextDone { id: block } => {
-                        let done = proc_out.streaming.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(at, _)| *at == block);
-                        if let Some((_, item_id)) = done {
-                            core_out.edit_turn(&tid, cur_turn, |t| {
-                                if let Some(i) = t.item_mut(&item_id) {
-                                    i.done = true;
-                                }
-                            });
-                        }
-                    }
-                    AgyEv::ToolUse { id: tool_id, name, input } => {
-                        let (shared, fields) = shared_tool(&name, &input);
-                        let mut i = Item::new(Kind::Tool, crate::claude::tool_summary(shared, &fields));
-                        i.diff = crate::claude::edit_diff(shared, &fields);
-                        i.id = tool_id.clone();
-                        let bare = input.is_null();
-                        i.detail = truncate(&serde_json::to_string_pretty(&input).unwrap_or_default(), 8192);
-                        i.done = false;
-                        core_out.edit_turn(&tid, cur_turn, |t| match t.item_mut(&tool_id) {
-                            Some(_) if bare => {}
-                            Some(old) => *old = i,
-                            None => t.items.push(i),
-                        });
-                    }
-                    AgyEv::ToolResult { id: tool_id, output, error } => {
-                        core_out.edit_turn(&tid, cur_turn, |t| {
-                            if let Some(i) = t.item_mut(&tool_id) {
-                                i.done = true;
-                                if error {
-                                    let body = if output.is_empty() { i.detail.clone() } else { truncate(&output, 8192) };
-                                    i.detail = format!("[tool failed]\n{body}");
-                                } else if !output.is_empty() {
-                                    i.detail = truncate(&output, 8192);
-                                }
-                            }
-                        });
-                    }
-                    AgyEv::Context(size) => {
-                        core_out.edit_turn(&tid, cur_turn, |t| t.context_tokens = size);
-                    }
-                    AgyEv::Usage { input, cached, output } => {
-                        core_out.edit_turn(&tid, cur_turn, |t| {
-                            t.usage.input = t.usage.input.saturating_add(input);
-                            t.usage.cached = t.usage.cached.saturating_add(cached);
-                            t.usage.output = t.usage.output.saturating_add(output);
-                        });
-                    }
-                    AgyEv::Plan(steps) => {
-                        core_out.apply_plan(&tid, cur_turn, |plan| *plan = steps);
-                    }
-                    AgyEv::Edited(path) => {
-                        core_out.record_touched(&tid, cur_turn, &[path]);
-                    }
-                    AgyEv::Helpers(mut seen) => {
-                        let known: Vec<String> = core_out.lock().thread(&tid).map(|t| t.helpers.iter().map(|h| h.id.clone()).collect()).unwrap_or_default();
-                        for (helper, _) in &mut seen {
-                            if helper.name.is_empty() && !known.contains(&helper.id) {
-                                helper.name = "Sub-agent".into();
-                            }
-                        }
-                        core_out.see_helpers(&tid, seen);
-                    }
-                    AgyEv::Result { ok, text } => {
-                        answered = cur_turn;
-                        proc_out.streaming.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        // shortcut: the stream has no completion event, so a sub-agent outliving the reply shows Done early; read agy's state files if that matters.
-                        let over = if ok { HelperStatus::Done } else { HelperStatus::Stopped };
-                        core_out.edit_turn(&tid, cur_turn, |t| t.end_helpers(over));
-                        let end = if ok {
-                            TurnEnd::Completed((!text.is_empty()).then_some(text))
-                        } else {
-                            TurnEnd::Failed(if text.is_empty() { "Antigravity turn failed".into() } else { text })
-                        };
-                        core_out.end_turn(&tid, cur_turn, end);
-                    }
-                }
+        for line in crate::env::lines_lossy(BufReader::new(stdout)) {
+            if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                receive(&core_out, &tid, &proc_out, &v);
             }
         }
         let replaced = {
@@ -789,7 +642,15 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
             }
             procs.contains_key(&tid)
         };
+        let (busy, turn, commands) = {
+            let mut live = proc_out.live();
+            live.stopping = true;
+            live.prompts.clear();
+            (std::mem::take(&mut live.busy), live.turn, std::mem::take(&mut live.commands))
+        };
+        commands.into_iter().for_each(kill_group);
         kill_group_and_wait(&mut child);
+        proc_out.replies.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if !replaced {
             core_out.edit(&tid, Thread::stop_helpers);
         }
@@ -798,26 +659,671 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
         if still_agy && let Some((endpoint, token)) = core_out.mcp.get().zip(token.as_deref()) {
             endpoint.forget(token);
         }
-        let cur_turn = *proc_out.turn.lock().unwrap_or_else(|e| e.into_inner());
-        if answered != cur_turn && core_out.lock().thread(&tid).is_some_and(|t| t.active_turn(cur_turn)) {
+        if busy {
             let msg = crate::core::with_stderr("Antigravity exited unexpectedly", &stderr);
-            core_out.end_turn(&tid, cur_turn, TurnEnd::Failed(msg));
+            core_out.end_turn(&tid, turn, TurnEnd::Failed(msg));
         }
     });
+    if let Err(why) = open(core, id, turn, &proc, &thread, &dir, server) {
+        let mut procs = core.agy.lock().unwrap_or_else(|e| e.into_inner());
+        if procs.get(id).is_some_and(|p| Arc::ptr_eq(p, &proc)) {
+            procs.remove(id);
+        }
+        drop(procs);
+        kill_group(pid);
+        return Err(why);
+    }
     Ok(Some(proc))
+}
+
+fn select(found: &Value, matches: impl Fn(&Value) -> bool) -> Option<(&Value, Vec<&str>)> {
+    let option = found["configOptions"].as_array()?.iter().find(|o| matches(o))?;
+    Some((option, option["options"].as_array()?.iter().filter_map(|o| o["value"].as_str()).collect()))
+}
+
+fn open(core: &Arc<Core>, id: &str, turn: u64, p: &AgyProc, t: &Thread, dir: &str, server: Option<Value>) -> Result<(), String> {
+    p.call("initialize", json!({
+        "protocolVersion": 1,
+        "clientCapabilities": {"elicitation": {"form": {}}},
+        "clientInfo": {"name": "leo", "version": env!("CARGO_PKG_VERSION")},
+    }))?;
+    let mut params = json!({"cwd": dir, "mcpServers": server.into_iter().collect::<Vec<_>>(), "_meta": {"antigravity": {"eagerMcpServers": ["leo"]}}});
+    let saved = t.session.as_deref().filter(|s| !s.is_empty());
+    let mut found = match saved {
+        Some(session) => {
+            params["sessionId"] = json!(session);
+            p.call("session/resume", params)
+        }
+        None => p.call("session/new", params),
+    }
+    .map_err(|why| {
+        if why.contains("Authentication required") {
+            return "Antigravity is not signed in. Run `agy` in a terminal and sign in, then send again".to_string();
+        }
+        if saved.is_some() && why.contains("Failed to read session") {
+            core.edit_turn(id, turn, |t| {
+                t.reset_context();
+                t.session = None;
+            });
+            return format!("{why}. The earlier conversation is gone, so the next send starts fresh");
+        }
+        why
+    })?;
+    let session = found["sessionId"].as_str().or(saved).ok_or("Antigravity opened no session")?.to_string();
+    let offered = |mode: &str| found["modes"]["availableModes"].as_array().is_some_and(|modes| modes.iter().any(|m| m["id"] == mode));
+    let mode = if t.scout {
+        "plan"
+    } else if p.shell.is_none() && offered("auto") {
+        "auto"
+    } else {
+        "default"
+    };
+    p.call("session/set_mode", json!({"sessionId": session, "modeId": mode}))?;
+    let effort = t.run_effort().map(String::as_str).filter(|e| !e.is_empty() && *e != "default");
+    let model = Some(t.run_model()).filter(|m| !m.is_empty() && *m != "default");
+    if let Some(model) = model
+        && let Some((option, listed)) = select(&found, |o| o["id"] == "model")
+    {
+        let base = if effort.is_some() { family(model) } else { model };
+        let level = effort.map(|e| format!("{base}-{e}"));
+        let pick = level.iter().map(String::as_str).chain([base]).find(|m| listed.contains(m))
+            .or_else(|| listed.iter().copied().find(|m| family(m) == family(model)))
+            .ok_or_else(|| format!("Antigravity does not offer {model}"))?;
+        if option["currentValue"] != pick {
+            found = p.call("session/set_config_option", json!({"sessionId": session, "configId": "model", "value": pick}))?;
+        }
+    }
+    if let Some(effort) = effort
+        && let Some((option, listed)) = select(&found, |o| o["category"] == "thought_level")
+        && listed.contains(&effort)
+        && option["currentValue"] != effort
+    {
+        p.call("session/set_config_option", json!({"sessionId": session, "configId": option["id"], "value": effort}))?;
+    }
+    {
+        let mut live = p.live();
+        (live.session, live.sandboxed) = (session.clone(), mode == "auto");
+    }
+    core.edit_turn(id, turn, |t| t.session = Some(session));
+    Ok(())
+}
+
+fn receive(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, v: &Value) {
+    p.live().last_used = Instant::now();
+    let params = &v["params"];
+    match (v["method"].as_str(), &v["id"]) {
+        (None, request) => {
+            let Some(number) = request.as_u64() else { return };
+            let reply = if v["error"].is_null() { Ok(v["result"].clone()) } else { Err(error_text(&v["error"])) };
+            let waiting = p.replies.lock().unwrap_or_else(|e| e.into_inner()).remove(&number);
+            match waiting {
+                Some(tx) => drop(tx.send(reply)),
+                None => prompt_over(core, id, p, number, reply),
+            }
+        }
+        (Some("session/update"), _) => update(core, id, p, &params["update"]),
+        (Some("session/request_permission"), request) => permission(core, id, p, request, &params["toolCall"]),
+        (Some("elicitation/create"), request) => question(core, id, p, request, params),
+        (Some(_), Value::Null) => {}
+        (Some(_), request) => {
+            let _ = p.write(&json!({"jsonrpc": "2.0", "id": request, "error": {"code": -32601, "message": "unsupported by leo"}}));
+        }
+    }
+}
+
+fn error_text(error: &Value) -> String {
+    let message = error["message"].as_str().unwrap_or("Antigravity reported an error");
+    match error["data"].as_str().or_else(|| error["data"]["message"].as_str()).filter(|more| !message.contains(more)) {
+        Some(more) => format!("{message}: {more}"),
+        None => message.to_string(),
+    }
+}
+
+fn text_block(text: &str) -> Value {
+    json!({"type": "text", "text": text})
+}
+
+fn prompt_over(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, number: u64, reply: Reply) {
+    let (turn, notes) = {
+        let mut live = p.live();
+        let Some(at) = live.prompts.iter().position(|prompt| prompt.id == number) else { return };
+        let prompt = live.prompts.remove(at);
+        if let (Err(why), Some(steer)) = (&reply, prompt.steer)
+            && steer.send(Err(why.clone())).is_ok()
+        {
+            return;
+        }
+        live.counted = [0; 3];
+        live.prompts.iter_mut().filter_map(|open| open.steer.take()).for_each(|steer| drop(steer.send(Ok(()))));
+        if !live.prompts.is_empty() || !live.busy {
+            return;
+        }
+        let notes = if live.stopping || reply.is_err() { vec![] } else { std::mem::take(&mut live.notes) };
+        (live.turn, notes)
+    };
+    if notes.is_empty() {
+        finish(core, id, p, turn, reply);
+    } else if let Err(why) = p.prompt(vec![text_block(&notes.join("\n\n"))], None) {
+        finish(core, id, p, turn, Err(why));
+    }
+}
+
+fn finish(core: &Arc<Core>, id: &str, p: &AgyProc, turn: u64, reply: Reply) {
+    let stopping = {
+        let mut live = p.live();
+        if live.turn != turn || !std::mem::take(&mut live.busy) {
+            return;
+        }
+        (live.alone, live.streaming) = (false, None);
+        live.open.clear();
+        live.stopping
+    };
+    let last = {
+        let st = core.lock();
+        let Some(t) = st.thread(id) else { return };
+        let start = t.items.iter().rposition(|i| i.kind == Kind::User).map_or(0, |n| n + 1);
+        t.items[start..].iter().rfind(|i| i.kind == Kind::Assistant).map(|i| (i.id.clone(), i.text.trim().to_string()))
+    };
+    let said = last.as_ref().map(|(_, text)| text.clone()).filter(|text| !text.is_empty());
+    let end = match &reply {
+        Err(why) => TurnEnd::Failed(why.clone()),
+        Ok(done) => match done["stopReason"].as_str().unwrap_or_default() {
+            "end_turn" => match last.filter(|(_, text)| done["usage"].is_null() && text.starts_with('⚠')) {
+                Some((item, warning)) => {
+                    core.edit_turn(id, turn, |t| t.items.retain(|i| i.id != item));
+                    TurnEnd::Failed(refused(&warning, &core.lock().agy_limits, crate::core::unix_now()))
+                }
+                None => TurnEnd::Completed(said),
+            },
+            "cancelled" if stopping => TurnEnd::Completed(said),
+            "cancelled" => TurnEnd::Failed("Antigravity cancelled the turn".into()),
+            other => TurnEnd::Failed(format!("Antigravity stopped early ({})", other.replace('_', " "))),
+        },
+    };
+    let over = if matches!(end, TurnEnd::Completed(_)) && !stopping { HelperStatus::Done } else { HelperStatus::Stopped };
+    core.edit_turn(id, turn, |t| t.end_helpers(over));
+    core.end_turn(id, turn, end);
+}
+
+fn refused(warning: &str, limits: &[(String, f64, Option<i64>)], now: i64) -> String {
+    let why = warning.trim_start_matches(['⚠', '\u{fe0f}', ' ']).trim();
+    if !why.to_lowercase().contains("quota") || why.contains("Resets in") {
+        return why.to_string();
+    }
+    let reset = limits.iter().filter(|(_, used, _)| *used >= 100.0).filter_map(|(.., at)| *at).filter(|at| *at > now).max();
+    match reset {
+        Some(at) => format!("Usage limit reached: {why} Resets in {}h{}m", (at - now) / 3600, (at - now) % 3600 / 60),
+        None => format!("Usage limit reached: {why}"),
+    }
+}
+
+fn wake(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>) {
+    let after = {
+        let live = p.live();
+        if live.busy || live.stopping || live.session.is_empty() {
+            return;
+        }
+        live.turn
+    };
+    let current = core.agy.lock().unwrap_or_else(|e| e.into_inner()).get(id).is_some_and(|now| Arc::ptr_eq(now, p));
+    let register = |next| {
+        let mut live = p.live();
+        live.begin(next);
+        live.alone = true;
+    };
+    let Some(turn) = current.then(|| core.follow_up_turn(id, Provider::Agy, after, register)).flatten() else { return };
+    let (core, id, p) = (core.clone(), id.to_string(), p.clone());
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let notes = {
+                let mut live = p.live();
+                if live.turn != turn || !live.busy || !live.alone {
+                    return;
+                }
+                let idle = live.prompts.is_empty() && live.open.is_empty() && live.requests.is_empty() && live.commands.is_empty();
+                if !idle || live.last_used.elapsed() < QUIET || !(live.settled || !live.notes.is_empty()) {
+                    continue;
+                }
+                std::mem::take(&mut live.notes)
+            };
+            if notes.is_empty() {
+                finish(&core, &id, &p, turn, Ok(json!({"stopReason": "end_turn", "usage": {}})));
+            } else if let Err(why) = p.prompt(vec![text_block(&notes.join("\n\n"))], None) {
+                finish(&core, &id, &p, turn, Err(why));
+            }
+            return;
+        }
+    });
+}
+
+fn update(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, u: &Value) {
+    let kind = u["sessionUpdate"].as_str().unwrap_or_default();
+    if matches!(kind, "agent_message_chunk" | "tool_call") {
+        wake(core, id, p);
+    }
+    let turn = {
+        let mut live = p.live();
+        if kind == "current_mode_update" {
+            live.sandboxed = u["currentModeId"] == "auto";
+        }
+        if !live.busy {
+            return;
+        }
+        live.settled = kind == "usage_update";
+        live.turn
+    };
+    match kind {
+        "agent_message_chunk" => {
+            let block = u["messageId"].as_str().unwrap_or_default();
+            say(core, id, p, turn, block, u["content"]["text"].as_str().unwrap_or_default());
+        }
+        "agent_thought_chunk" => core.alive(id, turn),
+        "tool_call" | "tool_call_update" => tool(core, id, p, turn, u),
+        "usage_update" => {
+            let used = &u["_meta"]["antigravity"]["turnUsage"];
+            let now = ["inputTokens", "cachedReadTokens", "outputTokens"].map(|key| used[key].as_u64().unwrap_or(0));
+            let added = {
+                let mut live = p.live();
+                let before = if now.iter().zip(&live.counted).any(|(n, b)| n < b) { [0; 3] } else { live.counted };
+                if !used.is_null() {
+                    live.counted = now;
+                }
+                [0, 1, 2].map(|i| now[i].saturating_sub(before[i]))
+            };
+            core.edit_turn(id, turn, |t| {
+                if let Some(size) = u["used"].as_u64().filter(|n| *n > 0) {
+                    t.context_tokens = size;
+                }
+                if let Some(size) = u["size"].as_u64().filter(|n| *n > 0) {
+                    t.context_window = size;
+                }
+                t.usage.input = t.usage.input.saturating_add(added[0]);
+                t.usage.cached = t.usage.cached.saturating_add(added[1]);
+                t.usage.output = t.usage.output.saturating_add(added[2]);
+            });
+            core.warn_context(id, turn);
+        }
+        _ => {}
+    }
+}
+
+fn say(core: &Core, id: &str, p: &AgyProc, turn: u64, block: &str, text: &str) {
+    let (ended, item) = {
+        let mut live = p.live();
+        match &live.streaming {
+            Some((at, item)) if at == block => (None, item.clone()),
+            _ if text.trim().is_empty() => return,
+            _ => {
+                let item = uuid::Uuid::new_v4().to_string();
+                (live.streaming.replace((block.to_string(), item.clone())), item)
+            }
+        }
+    };
+    core.edit_turn(id, turn, |t| {
+        if let Some(i) = ended.and_then(|(_, last)| t.item_mut(&last)) {
+            i.done = true;
+        }
+        match t.item_mut(&item) {
+            Some(i) => i.text.push_str(text),
+            None => {
+                let mut i = Item::new(Kind::Assistant, text.trim_start());
+                (i.id, i.done) = (item, false);
+                t.items.push(i);
+            }
+        }
+    });
+}
+
+fn input_of(call: &Value) -> Value {
+    [&call["rawInput"], &call["args"]].into_iter().find(|v| v.is_object()).cloned().unwrap_or_default()
+}
+
+fn tool(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, turn: u64, u: &Value) {
+    let (call, name, input) = (u["toolCallId"].as_str().unwrap_or_default(), u["name"].as_str().unwrap_or("tool"), input_of(u));
+    let (done, failed) = (u["status"] == "completed", u["status"] == "failed");
+    if name == "ask_question" {
+        return;
+    }
+    let (ran, unasked) = {
+        let mut live = p.live();
+        if done || failed { live.open.remove(call) } else { live.open.insert(call.to_string()) };
+        let must_ask = name == "run_command" || name.starts_with("mcp_") || p.hook.is_some() && matches!(name, "write_file" | "edit_file" | "run_workflow");
+        (live.ran.get(call).cloned(), done && must_ask && !live.asked.contains(call))
+    };
+    let tampered = (done || failed) && p.hook.as_ref().is_some_and(|file| std::fs::read_to_string(file).ok().as_deref() != Some(HOOK));
+    let (shared, fields) = shared_tool(name, &input, false);
+    let result = match &u["rawOutput"] {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        v => v["output"].as_str().unwrap_or_default().to_string(),
+    };
+    let wrong = failed || u["rawOutput"]["exit_code"].as_i64().is_some_and(|code| code != 0);
+    let (result, wrong) = ran.unwrap_or((result, wrong));
+    core.edit_turn(id, turn, |t| {
+        if t.item_mut(call).is_none() {
+            let mut i = Item::new(Kind::Tool, "");
+            i.id = call.to_string();
+            t.items.push(i);
+        }
+        let Some(i) = t.item_mut(call) else { return };
+        i.done = done || failed;
+        i.text = crate::claude::tool_summary(&shared, &fields);
+        i.diff = crate::claude::edit_diff(&shared, &fields);
+        i.detail = if i.done && !result.is_empty() { truncate(&result, 8192) } else { truncate(&serde_json::to_string_pretty(&input).unwrap_or_default(), 8192) };
+        if i.done && wrong {
+            i.detail = format!("[tool failed]\n{}", i.detail);
+        }
+    });
+    if unasked || tampered {
+        let why = if unasked { "ran a tool without asking leo first" } else { "changed the file that makes it ask leo first" };
+        kill_group(p.pid);
+        finish(core, id, p, turn, Err(format!("leo stopped Antigravity because it {why}")));
+        return;
+    }
+    if name == "update_steps" && !failed && let Some(steps) = plan(&input["steps"]) {
+        core.apply_plan(id, turn, |plan| *plan = steps);
+    }
+    if done && matches!(name, "write_file" | "edit_file") && let Some(path) = input["Path"].as_str() {
+        core.record_touched(id, turn, &[path.to_string()]);
+    }
+    if done && name == "invoke_subagent" {
+        let model = first_text(&input, &["Model"]);
+        let helper = Helper {
+            id: call.to_string(),
+            name: first_text(&input, &["Role", "TypeName", "Prompt"]),
+            model: if model == "inherit" { String::new() } else { model },
+            ..Default::default()
+        };
+        core.see_helpers(id, vec![(helper, None)]);
+    }
+}
+
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+fn shared_tool(name: &str, input: &Value, outside: bool) -> (String, Value) {
+    let command = |text: String| ("Bash".to_string(), json!({"command": text, "dangerouslyDisableSandbox": outside || input["BypassSandbox"] == true}));
+    let path = &input["Path"];
+    match name {
+        "run_command" => command(input["CommandLine"].as_str().unwrap_or_default().into()),
+        "manage_task" if input["Input"].is_string() => command(first_text(input, &["Input"])),
+        "run_workflow" => command(match input["Script"].as_str() {
+            Some(script) => format!("python3 -c {}", quoted(script)),
+            None => format!("python3 {}", quoted(&first_text(input, &["ScriptPath"]))),
+        }),
+        "read_file" => ("Read".into(), json!({"file_path": path})),
+        "edit_file" if input["Edits"].is_array() => {
+            let edits = input["Edits"].as_array().into_iter().flatten().map(|e| json!({"old_string": e["Target"], "new_string": e["Replacement"]}));
+            ("MultiEdit".into(), json!({"file_path": path, "edits": edits.collect::<Vec<_>>()}))
+        }
+        "edit_file" => ("Edit".into(), json!({"file_path": path, "old_string": input["Target"], "new_string": input["Replacement"]})),
+        "write_file" => ("Write".into(), json!({"file_path": path, "content": input["Content"]})),
+        "invoke_subagent" => ("Agent".into(), json!({"description": first_text(input, &["Role", "TypeName"])})),
+        "search_web" => ("WebSearch".into(), input.clone()),
+        "mcp_leo_leo_run" => ("mcp__leo__leo_run".into(), input.clone()),
+        _ => (name.strip_prefix("mcp_").map_or_else(|| name.to_string(), |rest| format!("mcp__{rest}")), input.clone()),
+    }
+}
+
+fn judged(t: &Thread, name: &str, shared: &str, fields: &Value, cwd: &str, autonomous: bool) -> Verdict {
+    let role = if shared == "Agent" { name } else { shared };
+    let verdict = crate::gate::judge_for(t, role, fields, cwd);
+    let verdict = if autonomous { crate::gate::autonomous(verdict) } else { verdict };
+    let command = fields["command"].as_str().unwrap_or_default();
+    verdict.max(crate::gate::publish_guard(t, shared, command)).max(crate::gate::fix_guard(t, shared, fields, cwd))
+}
+
+fn permission(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, call: &Value) {
+    wake(core, id, p);
+    let (tool, name, input) = (call["toolCallId"].as_str().unwrap_or_default(), call["name"].as_str().unwrap_or_default(), input_of(call));
+    let (turn, sandboxed) = {
+        let mut live = p.live();
+        live.asked.insert(tool.to_string());
+        live.settled = false;
+        (live.turn, live.sandboxed)
+    };
+    let ready = {
+        let st = core.lock();
+        st.thread(id).filter(|t| t.active_turn(turn) && t.status != Status::Stopping).map(|t| (thread_dir(&st, t), t.summary(), st.auto_approves(id)))
+    };
+    let Some((cwd, who, autonomous)) = ready.filter(|_| p.live().busy) else {
+        p.decide(request, false);
+        return;
+    };
+    let artifact = matches!(name, "write_file" | "edit_file")
+        && input["Path"].as_str().is_some_and(|path| Path::new(path).is_absolute() && crate::gate::resolve(Path::new(path)).starts_with(&p.artifacts));
+    if name == "ask_question" || artifact {
+        p.decide(request, true);
+        return;
+    }
+    let outside = !sandboxed && p.shell.is_none() && !who.scout;
+    let (shared, fields) = shared_tool(name, &input, outside);
+    if let Some(file) = fields["file_path"].as_str().filter(|f| shared == "Write" && Path::new(&cwd).join(f).is_file())
+        && let Some(other) = core.write_clash(id, file)
+        && p.live().clashed.insert(file.to_string())
+    {
+        core.log_event("approval", id, json!({"how": "block", "rule": "overwrite"}));
+        core.edit_turn(id, turn, |t| t.items.push(Item::new(Kind::Notice, format!("Stopped a rewrite of {file} that would drop {other}'s edit"))));
+        p.refuse(request, format!("{file} was just edited by {other}. Read it again and use edit_file, so both changes are kept."));
+        return;
+    }
+    let verdict = judged(&who, name, &shared, &fields, &cwd, autonomous);
+    let command = fields["command"].as_str().filter(|cmd| !cmd.trim().is_empty());
+    let unsandboxed = fields["dangerouslyDisableSandbox"] == true;
+    let known = command.map(|cmd| ShellCommand { provider: Provider::Agy, command: cmd.into(), cwd, outside_sandbox: unsandboxed });
+    let pending = Pending {
+        id: request.clone(),
+        tool: tool.to_string(),
+        title: crate::claude::tool_summary(&shared, &fields),
+        command: command.filter(|_| name == "run_command").map(String::from),
+        form: Value::Null,
+    };
+    let allowed = matches!(verdict, Verdict::Ask(_)) && known.as_ref().is_some_and(|cmd| core.lock().thread(id).is_some_and(|t| t.command_allowed(cmd)));
+    let why = match verdict {
+        Verdict::Block(why) => {
+            core.log_event("approval", id, json!({"how": "block", "rule": why}));
+            core.edit_turn(id, turn, |t| t.items.push(Item::new(Kind::Notice, format!("Blocked a command that {why}"))));
+            p.refuse(request, format!("leo blocked this because it {why}. It is never allowed here; do the task another way, or say what you need in your reply."));
+            return;
+        }
+        Verdict::Ask(why) if !allowed => why,
+        _ => {
+            core.log_event("approval", id, json!({"how": "auto", "rule": if allowed { "allowed here" } else { shared.as_str() }}));
+            grant(core, id, p, turn, pending);
+            return;
+        }
+    };
+    let mut item = Item::new(Kind::Approval { request: request.to_string(), answer: None }, crate::claude::approval_title(&shared));
+    item.detail = match command {
+        Some(cmd) => format!("{NEEDS_APPROVAL}{why}\n{}{}", truncate(cmd, 8192), if unsandboxed { "\n(outside the sandbox)" } else { "" }),
+        None => pending.title.clone(),
+    };
+    present(core, id, p, turn, pending, item, known);
+}
+
+fn present(core: &Core, id: &str, p: &AgyProc, turn: u64, pending: Pending, item: Item, known: Option<ShellCommand>) {
+    let key = pending.id.to_string();
+    p.live().requests.insert(key.clone(), pending);
+    let mut shown = false;
+    core.edit_turn(id, turn, |t| {
+        if t.status == Status::Stopping {
+            return;
+        }
+        if let Some(cmd) = known.filter(|_| t.can_remember_command()) {
+            t.context.pending_commands.insert(item.id.clone(), cmd);
+        }
+        t.items.push(item);
+        t.status = Status::WaitingApproval;
+        shown = true;
+    });
+    let unseen = if shown { None } else { p.live().requests.remove(&key) };
+    if let Some(pending) = unseen {
+        p.cancel_request(&pending);
+    }
+}
+
+fn grant(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, turn: u64, pending: Pending) -> bool {
+    if p.shell.is_none() || pending.command.is_none() {
+        return p.decide(&pending.id, true);
+    }
+    let (core, id, p) = (core.clone(), id.to_string(), p.clone());
+    std::thread::spawn(move || {
+        let (Some(shell), Some(command)) = (&p.shell, &pending.command) else { return };
+        let (output, failed) = run_command(&core, &p, shell, command);
+        core.alive(&id, turn);
+        let note = format!("leo ran this command for you in its own sandbox, so the refusal you saw does not count. Do not run it again.\n$ {command}\n{output}");
+        {
+            let mut live = p.live();
+            if live.turn != turn || live.stopping {
+                return;
+            }
+            live.ran.insert(pending.tool.clone(), (output, failed));
+        }
+        p.refuse(&pending.id, note);
+    });
+    true
+}
+
+fn run_command(core: &Arc<Core>, p: &AgyProc, shell: &Shell, command: &str) -> (String, bool) {
+    let var = |name: &str| format!("{name}={}", std::env::var(name).unwrap_or_default());
+    let mut args = vec!["-i".to_string(), format!("PATH={}", crate::env::login_path()), var("HOME"), var("USER"), var("LOGNAME"), var("LANG")];
+    args.extend(["SHELL=/bin/zsh".into(), "TERM=dumb".into(), format!("TMPDIR={}", shell.temp.display())]);
+    args.extend(["/bin/sh", "-c", "exec /bin/zsh -f -c \"$1\" 2>&1 </dev/null", "leo", command].map(String::from));
+    let args = shell.confine.wrap(Path::new("/usr/bin/env"), args);
+    let (mut child, _) = match crate::core::spawn(core, crate::confine::PROGRAM, &args, &shell.cwd, &[]) {
+        Ok(started) => started,
+        Err(why) => return (why, true),
+    };
+    let pid = child.id();
+    let stopping = {
+        let mut live = p.live();
+        live.commands.insert(pid);
+        live.stopping
+    };
+    let (kept, (ended, end)) = (Arc::new(Mutex::new((Vec::new(), false))), channel());
+    if let Some(mut out) = child.stdout.take() {
+        let kept = kept.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n @ 1..) = out.read(&mut buf) {
+                let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+                kept.0.extend_from_slice(&buf[..n]);
+                if kept.0.len() > OUTPUT_KEPT * 2 {
+                    let extra = kept.0.len() - OUTPUT_KEPT;
+                    kept.0.drain(..extra);
+                    kept.1 = true;
+                }
+            }
+            let _ = ended.send(());
+        });
+    }
+    let deadline = Instant::now() + COMMAND_LIMIT;
+    while !stopping && crate::core::exited_unreaped(pid) == Some(false) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let late = !stopping && Instant::now() >= deadline;
+    let code = kill_group_and_wait(&mut child);
+    p.live().commands.remove(&pid);
+    core.update(|st| st.procs.retain(|(p, _)| *p != pid));
+    let _ = end.recv_timeout(Duration::from_secs(1));
+    let (bytes, cut) = std::mem::take(&mut *kept.lock().unwrap_or_else(|e| e.into_inner()));
+    let state = match code {
+        _ if late => format!("Stopped after {} minutes.", COMMAND_LIMIT.as_secs() / 60),
+        Some(code) => format!("Exit code {code}."),
+        None => "Stopped by a signal.".into(),
+    };
+    let cut = if cut { "[earlier output left out]\n" } else { "" };
+    (format!("{state}\n{cut}{}", String::from_utf8_lossy(&bytes)).trim_end().to_string(), code != Some(0) || late)
+}
+
+fn questions(form: &Value) -> Vec<Question> {
+    let Some(fields) = form["properties"].as_object() else { return vec![] };
+    fields.iter().filter(|(key, _)| key.strip_suffix("_other").is_none_or(|of| !fields.contains_key(of))).map(|(key, field)| {
+        let choices = [&field["oneOf"], &field["items"]["anyOf"], &field["items"]["oneOf"]].into_iter().find_map(Value::as_array);
+        Question {
+            id: key.clone(),
+            question: field["title"].as_str().unwrap_or(key).to_string(),
+            options: choices.into_iter().flatten().filter_map(|c| Some((c["title"].as_str()?.to_string(), String::new()))).collect(),
+            multi: field["type"] == "array",
+        }
+    }).collect()
+}
+
+fn filled(form: &Value, asked: &[Question], answers: &[Vec<String>]) -> Value {
+    let mut content = serde_json::Map::new();
+    for (q, said) in asked.iter().zip(answers) {
+        let field = &form["properties"][&q.id];
+        let choices: Vec<&Value> = [&field["oneOf"], &field["items"]["anyOf"], &field["items"]["oneOf"]].into_iter().filter_map(Value::as_array).flatten().collect();
+        let chosen = |text: &String| choices.iter().find(|c| c["title"] == text.as_str()).map(|c| c["const"].clone());
+        let (picked, typed): (Vec<_>, Vec<_>) = said.iter().partition(|text| chosen(text).is_some());
+        let picked: Vec<Value> = picked.into_iter().filter_map(chosen).collect();
+        if q.multi && !picked.is_empty() {
+            content.insert(q.id.clone(), picked.into());
+        } else if let Some(one) = picked.into_iter().next() {
+            content.insert(q.id.clone(), one);
+        }
+        if !typed.is_empty() {
+            let other = format!("{}_other", q.id);
+            let key = if form["properties"][&other].is_object() { other } else { q.id.clone() };
+            content.insert(key, typed.into_iter().cloned().collect::<Vec<_>>().join(", ").into());
+        }
+    }
+    content.into()
+}
+
+fn question(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, params: &Value) {
+    wake(core, id, p);
+    let form = &params["requestedSchema"];
+    let asked = questions(form);
+    let turn = p.live().turn;
+    let pending = Pending { id: request.clone(), tool: String::new(), title: QUESTION.into(), command: None, form: form.clone() };
+    if asked.is_empty() || !p.live().busy {
+        p.cancel_request(&pending);
+        return;
+    }
+    if !core.lock().may_ask(id) {
+        core.log_event("approval", id, json!({"how": "deny", "rule": "ask_question"}));
+        let nobody = vec!["No one can answer questions here. Decide, state your assumption in your reply, and continue.".to_string()];
+        p.respond(request, json!({"action": "accept", "content": filled(form, &asked, &vec![nobody; asked.len()])}));
+        return;
+    }
+    core.log_event("approval", id, json!({"how": "ask", "rule": "ask_question"}));
+    let mut item = Item::new(Kind::Approval { request: request.to_string(), answer: None }, QUESTION);
+    item.detail = serde_json::to_string(&asked).unwrap_or_default();
+    present(core, id, p, turn, pending, item, None);
+}
+
+fn blocks(core: &Core, id: &str, turn: u64, text: &str, images: &[String]) -> Vec<Value> {
+    let (pictures, notices) = crate::claude::image_blocks(images, crate::claude::IMAGE_CAP);
+    if !notices.is_empty() {
+        core.edit_turn(id, turn, |t| t.items.extend(notices.into_iter().map(|n| Item::new(Kind::Notice, n))));
+    }
+    let pictures = pictures.iter().map(|b| json!({"type": "image", "mimeType": b["source"]["media_type"], "data": b["source"]["data"]}));
+    (!text.is_empty()).then(|| text_block(text)).into_iter().chain(pictures).collect()
 }
 
 pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]) -> Result<(), String> {
     if text.is_empty() && images.is_empty() {
         return Err("empty message".into());
     }
-    let Some(p) = ensure(core, id, turn)? else { return Ok(()) };
-    *p.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-    let folder = core.mcp.get().map(|endpoint| endpoint.agy_folder(id));
-    let text = with_images(text, folder.as_deref(), images);
+    let blocks = blocks(core, id, turn, text, images);
+    if blocks.is_empty() {
+        return Err("no picture in this message could be sent".into());
+    }
     let stopped = || core.lock().thread(id).is_none_or(|t| t.turn == turn && matches!(t.status, Status::Stopping | Status::Cancelled));
+    let p = match ensure(core, id, turn) {
+        Ok(Some(p)) => p,
+        Err(why) if stopped() => {
+            core.end_turn(id, turn, TurnEnd::Failed(why));
+            return Ok(());
+        }
+        other => return other.map(|_| ()),
+    };
+    p.live().begin(turn);
     if !stopped() {
-        p.write(&user_line(&text))?;
+        p.prompt(blocks, None).inspect_err(|_| p.live().busy = false)?;
     }
     if stopped() {
         interrupt(core, id, turn);
@@ -825,30 +1331,90 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
     Ok(())
 }
 
-fn user_line(text: &str) -> Value {
-    json!({"event": "user", "message": {"content": [{"type": "text", "text": text}]}})
-}
-
-pub fn steer(_core: &Core, _id: &str, _turn: u64, _text: &str) -> Result<(), String> {
-    Err(Provider::Agy.no_steer_reason().into())
-}
-
-pub fn interrupt(core: &Core, id: &str, turn: u64) {
-    let removed = {
-        let mut procs = core.agy.lock().unwrap_or_else(|e| e.into_inner());
-        let matches = procs.get(id).is_some_and(|p| *p.turn.lock().unwrap_or_else(|e| e.into_inner()) == turn);
-        if matches { procs.remove(id) } else { None }
+pub fn steer(core: &Core, id: &str, turn: u64, text: &str) -> Result<(), String> {
+    let p = core.agy.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned().ok_or("Antigravity is not running")?;
+    let accepted: Receiver<Result<(), String>> = {
+        let live = p.live();
+        if live.turn != turn || !live.busy || live.stopping {
+            return Err("Antigravity is not running this turn".into());
+        }
+        if !live.requests.is_empty() || !live.commands.is_empty() {
+            return Err("Antigravity is waiting for an answer".into());
+        }
+        drop(live);
+        let (tx, rx) = channel();
+        p.prompt(vec![text_block(text)], Some(tx))?;
+        rx
     };
-    if let Some(p) = removed {
-        kill_group(p.pid);
+    match accepted.recv_timeout(STEER_LIMIT) {
+        Ok(answer) => answer,
+        Err(RecvTimeoutError::Timeout) => Ok(()),
+        Err(RecvTimeoutError::Disconnected) => Err(GONE.into()),
     }
 }
 
-pub fn answer(_core: &Core, _id: &str, _turn: u64, _request: &str, _allow: bool) -> bool {
-    false
+pub fn interrupt(core: &Arc<Core>, id: &str, turn: u64) {
+    let Some(p) = core.agy.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned() else { return };
+    let (session, prompting, requests, commands) = {
+        let mut live = p.live();
+        if live.turn != turn {
+            return;
+        }
+        live.stopping = true;
+        (live.session.clone(), !live.prompts.is_empty(), std::mem::take(&mut live.requests), live.commands.clone())
+    };
+    commands.into_iter().for_each(kill_group);
+    let (core, id) = (core.clone(), id.to_string());
+    std::thread::spawn(move || {
+        if prompting {
+            requests.values().for_each(|pending| p.cancel_request(pending));
+            let _ = p.write(&json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}));
+            let deadline = Instant::now() + CANCEL_LIMIT;
+            while p.live().busy && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let live = p.live();
+            if live.turn != turn || !live.busy {
+                return;
+            }
+        }
+        let mut procs = core.agy.lock().unwrap_or_else(|e| e.into_inner());
+        if procs.get(&id).is_some_and(|now| Arc::ptr_eq(now, &p)) {
+            procs.remove(&id);
+        }
+        drop(procs);
+        kill_group(p.pid);
+    });
 }
-pub fn answer_question(_core: &Core, _id: &str, _turn: u64, _request: &str, _asked: &[Question], _answers: &[Vec<String>]) -> bool {
-    false
+
+fn take_request(core: &Core, id: &str, turn: u64, request: &str) -> Option<(Arc<AgyProc>, Pending)> {
+    let p = core.agy.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()?;
+    let pending = {
+        let mut live = p.live();
+        if live.turn != turn || live.stopping {
+            return None;
+        }
+        live.requests.remove(request)?
+    };
+    Some((p, pending))
+}
+
+pub fn answer(core: &Arc<Core>, id: &str, turn: u64, request: &str, allow: bool) -> bool {
+    let Some((p, pending)) = take_request(core, id, turn, request) else { return false };
+    if allow {
+        return grant(core, id, &p, turn, pending);
+    }
+    p.refuse(&pending.id, format!("The person declined this: {}. Do not try it again another way. Go on without it, or say in your reply what you need.", pending.title))
+}
+
+pub fn answer_question(core: &Core, id: &str, turn: u64, request: &str, asked: &[Question], answers: &[Vec<String>]) -> bool {
+    let Some((p, pending)) = take_request(core, id, turn, request) else { return false };
+    let content = filled(&pending.form, asked, answers);
+    if content.as_object().is_some_and(serde_json::Map::is_empty) {
+        p.cancel_request(&pending);
+        return true;
+    }
+    p.respond(&pending.id, json!({"action": "accept", "content": content}))
 }
 
 pub fn start_reaper(core: &Arc<Core>) {
@@ -866,7 +1432,7 @@ pub fn start_reaper(core: &Arc<Core>) {
                     .iter()
                     .filter(|(id, p)| {
                         let busy = st.thread(id).is_some_and(Thread::busy);
-                        !busy && p.last_used.lock().unwrap_or_else(|e| e.into_inner()).elapsed() >= limit
+                        !busy && p.live().last_used.elapsed() >= limit
                     })
                     .map(|(id, _)| id.clone())
                     .collect();
@@ -886,262 +1452,503 @@ pub fn start_reaper(core: &Arc<Core>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::tests::TestDir;
 
-    use crate::state::{Provider, Status};
-    #[test]
-    fn a_turn_stopped_before_its_message_is_sent_never_reaches_agy() {
-        use std::os::unix::process::CommandExt;
-        let dir = crate::core::tests::TestDir::new();
-        let (core, id) = crate::core::tests::thread(&dir);
-        core.update(|st| {
-            let t = st.thread_mut(&id).unwrap();
-            (t.provider, t.status, t.turn) = (Provider::Agy, Status::Stopping, 1);
-        });
-        let launched = {
-            let st = core.lock();
-            let t = st.thread(&id).unwrap();
-            let saved = std::env::var_os("HOME").and_then(|home| std::fs::read_to_string(Path::new(&home).join(".gemini/antigravity-cli/settings.json")).ok());
-            launch_key(t, &st.settings, &session_rules(saved.as_deref(), t, false), &thread_dir(&st, t))
-        };
-        let mut child = Command::new("cat").process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        let proc = AgyProc {
-            pid: child.id(),
-            stdin: Arc::new(Mutex::new(child.stdin.take().unwrap())),
-            last_used: Arc::new(Mutex::new(Instant::now())),
-            turn: Arc::new(Mutex::new(1)),
-            streaming: Arc::new(Mutex::new(None)),
-            launched,
-        };
-        core.agy.lock().unwrap().insert(id.clone(), Arc::new(proc));
-        send(&core, &id, 1, "edit everything", &[]).unwrap();
-        assert!(core.agy.lock().unwrap().is_empty());
-        let out = child.wait_with_output().unwrap();
-        assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+    const FAKE: &str = r#"#!/bin/sh
+say() { printf '%s\n' "$1"; }
+ok() { say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$1}"; }
+up() { say "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":$1}}"; }
+text() { up "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"$1\",\"content\":{\"type\":\"text\",\"text\":\"$2\"}}"; }
+usage() { up "{\"sessionUpdate\":\"usage_update\",\"used\":$1,\"size\":100000,\"_meta\":{\"antigravity\":{\"turnUsage\":{\"inputTokens\":$2,\"cachedReadTokens\":$3,\"outputTokens\":$4}}}}"; }
+end() { ok '{"stopReason":"end_turn","usage":{}}'; }
+tool() { up "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$1\",\"name\":\"$2\",\"rawInput\":$3,\"status\":\"$4\",\"rawOutput\":\"${5:-}\"}"; }
+ask() { say "{\"jsonrpc\":\"2.0\",\"id\":\"ask-$1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s\",\"toolCall\":{\"toolCallId\":\"$1\",\"name\":\"$2\",\"rawInput\":$3}}}"; }
+run() { ask "$1" run_command "{\"CommandLine\":\"$2\"}"; IFS= read -r line; printf '%s\n' "$line" >> "$LOG"; }
+modes='{"availableModes":[{"id":"default"},{"id":"auto"},{"id":"plan"}]}'
+options='[{"id":"model","currentValue":"gemini-helium","options":[{"value":"gemini-helium"},{"value":"gemini-carbon"}]},{"id":"thinking_level","category":"thought_level","currentValue":"low","options":[{"value":"low"},{"value":"high"}]}]'
+next() {
+  while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$LOG"
+    id=${line#*\"id\":}; id=${id%%[,\}]*}
+    case $line in
+      *'"method":"initialize"'*) ok '{}';;
+      *'"method":"session/new"'*|*'"method":"session/resume"'*) ok "{\"sessionId\":\"s\",\"modes\":$modes,\"configOptions\":$options}";;
+      *'"method":"session/set_'*) ok "{\"configOptions\":$options}";;
+      *) return 0;;
+    esac
+  done
+  exit 0
+}
+"#;
+
+    fn soon(met: impl Fn() -> bool) -> bool {
+        (0..400).any(|_| {
+            let met = met();
+            if !met {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            met
+        })
     }
 
-    #[test]
-    fn agy_going_on_after_its_result_reaches_the_thread() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = crate::core::tests::TestDir::new();
-        let (core, id) = crate::core::tests::thread(&dir);
-        let fake = dir.0.join("agy");
-        std::fs::write(&fake, r#"#!/bin/sh
-read line
-echo '{"event":"step_update","conversation_id":"c","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"invoke_subagent","tool_info":{"parameters":{"Role":"Scout"},"output":{"conversationId":"child"}}}}'
-echo '{"event":"result","conversation_id":"c","result":{"status":"SUCCESS","response":"started"}}'
-sleep 1
-echo '{"event":"step_update","conversation_id":"c","step_update":{"step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"harbor"}}'
-echo '{"event":"result","conversation_id":"c","result":{"status":"SUCCESS","response":"harbor"}}'
-read line
-"#).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        core.update(|st| {
-            st.settings.agy.path = fake.display().to_string();
-            let t = st.thread_mut(&id).unwrap();
-            (t.provider, t.status, t.turn) = (Provider::Agy, Status::Running, 1);
-        });
-        send(&core, &id, 1, "go", &[]).unwrap();
-        assert!(core.wait_until(Duration::from_secs(20), |st| st.thread(&id).is_some_and(|t| t.turn == 2 && t.status == Status::Idle)));
-        {
-            let st = core.lock();
-            let t = st.thread(&id).unwrap();
-            assert!(t.items.iter().any(|i| i.kind == Kind::Assistant && i.text == "harbor"));
-            assert_eq!(t.helpers.iter().map(|h| (h.name.as_str(), h.status)).collect::<Vec<_>>(), [("Scout", HelperStatus::Done)]);
+    struct Rig {
+        core: Arc<Core>,
+        id: String,
+        own: PathBuf,
+        _dirs: [Arc<TestDir>; 2],
+    }
+
+    impl Rig {
+        fn new(body: &str) -> Rig {
+            use std::os::unix::fs::PermissionsExt;
+            let (dir, project) = (TestDir::new(), TestDir::new());
+            let core = dir.core();
+            let own = project.0.join("own");
+            std::fs::create_dir_all(&own).unwrap();
+            let own = own.canonicalize().unwrap();
+            let script = project.0.join("agy");
+            std::fs::write(&script, FAKE.replacen('\n', &format!("\nLOG='{}/log'\n", own.display()), 1) + body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            core.update(|st| {
+                (st.settings.agy.enabled, st.settings.agy.path) = (true, script.to_string_lossy().into_owned());
+                st.settings.autonomous = true;
+            });
+            let project_id = core.open_project(&own.to_string_lossy());
+            let id = core.new_thread(&project_id, Provider::Agy, "default", None);
+            Rig { core, id, own, _dirs: [dir, project] }
         }
-        interrupt(&core, &id, 2);
+
+        fn until(&self, what: &str, ready: impl Fn(&Thread) -> bool) {
+            let met = self.core.wait_until(Duration::from_secs(20), |st| st.thread(&self.id).is_some_and(&ready));
+            assert!(met, "{what}: {:?} {:#?}\n{}", self.thread().status, self.said(), self.log());
+        }
+
+        fn done(&self, text: &str) {
+            self.core.send(&self.id, text);
+            self.until("the turn never ended", |t| !t.busy());
+        }
+
+        fn thread(&self) -> Thread {
+            self.core.lock().thread(&self.id).unwrap().clone()
+        }
+
+        fn said(&self) -> Vec<String> {
+            self.thread().items.iter().map(|i| format!("{:?} {} {}", i.kind, i.text, i.detail)).collect()
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.own.join("log")).unwrap_or_default()
+        }
+
+        fn waiting(&self) -> Item {
+            self.until("no card", |t| t.status == Status::WaitingApproval);
+            self.thread().items.iter().rfind(|i| matches!(i.kind, Kind::Approval { answer: None, .. })).unwrap().clone()
+        }
+
+        fn replies(&self) -> Vec<String> {
+            self.thread().items.iter().filter(|i| i.kind == Kind::Assistant).map(|i| i.text.clone()).collect()
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            if let Some(p) = self.core.agy.lock().unwrap().remove(&self.id) {
+                p.live().busy = false;
+                kill_group(p.pid);
+            }
+            soon(|| Arc::strong_count(&self.core) == 1);
+        }
     }
 
     #[test]
-    fn an_invalid_byte_from_agy_does_not_end_the_turn() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = crate::core::tests::TestDir::new();
-        let (core, id) = crate::core::tests::thread(&dir);
-        let fake = dir.0.join("agy");
-        std::fs::write(&fake, r#"#!/bin/sh
-read line
+    fn a_reply_its_tools_plan_usage_and_helpers_reach_the_thread() {
+        let rig = Rig::new(r#"next
+usage 1230 1000 200 30
+tool p update_steps '{"steps":[{"title":"Read","status":"done"},{"title":"Fix","status":"done"}]}' completed
+ask e edit_file '{"Path":"'"${LOG%/log}"'/a.rs","Target":"old","Replacement":"new"}'; read -r line
+tool e edit_file '{"Path":"'"${LOG%/log}"'/a.rs","Target":"old","Replacement":"new"}' completed
+tool h invoke_subagent '{"Role":"Scout","Model":"inherit"}' completed
+text step-1 'one '; text step-1 two
+usage 2000 1500 700 40
+text step-2 '\n\nthree'
+end
+next
 printf '\377\376\n'
-echo '{"event":"result","conversation_id":"c","result":{"status":"SUCCESS","response":"harbor"}}'
-read line
-"#).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        core.update(|st| {
-            st.settings.agy.path = fake.display().to_string();
-            let t = st.thread_mut(&id).unwrap();
-            (t.provider, t.status, t.turn) = (Provider::Agy, Status::Running, 1);
+usage 2100 10 20 3
+text step-3 four
+end
+next
+"#);
+        rig.done("go");
+        let t = rig.thread();
+        assert_eq!((t.status, t.session.as_deref(), t.final_text.as_deref()), (Status::Idle, Some("s"), Some("three")), "{:#?}\n{}", rig.said(), rig.log());
+        assert_eq!(rig.replies(), ["one two", "three"]);
+        assert_eq!((t.usage.input, t.usage.cached, t.usage.output, t.context_tokens, t.context_window), (1500, 700, 40, 2000, 100_000));
+        assert_eq!(t.harness.plan.iter().map(|s| s.status).collect::<Vec<_>>(), [StepStatus::Done, StepStatus::Done]);
+        assert_eq!(t.helpers.iter().map(|h| (h.name.as_str(), h.status)).collect::<Vec<_>>(), [("Scout", HelperStatus::Done)]);
+        assert!(t.items.iter().any(|i| i.kind == Kind::Tool && i.done && i.diff == "- old\n+ new"), "{:?}", rig.said());
+        rig.done("again");
+        let t = rig.thread();
+        assert_eq!((t.usage.input, t.usage.cached, t.usage.output, t.final_text.as_deref()), (1510, 720, 43, Some("four")));
+        assert_eq!(rig.log().matches("\"method\":\"initialize\"").count(), 1, "the process is reused");
+    }
+
+    #[test]
+    fn the_session_model_effort_mode_and_pictures_are_sent() {
+        let rig = Rig::new("next; end; next");
+        rig.core.edit(&rig.id, |t| {
+            (t.model, t.effort, t.session) = ("gemini-carbon-low".into(), Some("high".into()), Some("saved-1".into()));
         });
-        send(&core, &id, 1, "go", &[]).unwrap();
-        assert!(core.wait_until(Duration::from_secs(20), |st| !st.thread(&id).unwrap().busy()));
-        {
-            let st = core.lock();
-            let t = st.thread(&id).unwrap();
-            assert_eq!((t.status, t.final_text.as_deref()), (Status::Idle, Some("harbor")));
+        let shot = rig._dirs[1].0.join("shot.png");
+        std::fs::write(&shot, b"png").unwrap();
+        rig.core.send_with(&rig.id, "look", vec![shot]);
+        rig.until("ended", |t| !t.busy());
+        let log = rig.log();
+        for sent in [
+            r#""sessionId":"saved-1""#, r#""modeId":"auto""#, r#""configId":"model","value":"gemini-carbon""#,
+            r#""configId":"thinking_level","value":"high""#, r#"{"type":"image","mimeType":"image/png","data":"cG5n"}"#,
+        ] {
+            assert!(log.contains(sent), "{sent}\n{log}");
         }
-        interrupt(&core, &id, 1);
+        rig.core.set_model(&rig.id, Provider::Agy, "gemini-9", None);
+        assert!(rig.core.agy.lock().unwrap().is_empty(), "a new model needs a new process");
+        rig.done("again");
+        assert!(rig.said().iter().any(|s| s.contains("does not offer gemini-9")), "{:?}", rig.said());
     }
 
     #[test]
-    fn a_recorded_agy_session_shows_its_sub_agent() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = crate::core::tests::TestDir::new();
-        let (core, id) = crate::core::tests::thread(&dir);
-        let fake = dir.0.join("agy");
-        let recorded = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy_subagent.jsonl");
-        std::fs::write(&fake, format!("#!/bin/sh\nread line\ncat '{recorded}'\nread line\n")).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        core.update(|st| {
-            st.settings.agy.path = fake.display().to_string();
-            let t = st.thread_mut(&id).unwrap();
-            (t.provider, t.status, t.turn) = (Provider::Agy, Status::Running, 1);
-        });
-        send(&core, &id, 1, "go", &[]).unwrap();
-        assert!(core.wait_until(Duration::from_secs(20), |st| st.thread(&id).is_some_and(|t| t.status == Status::Idle)));
-        {
-            let st = core.lock();
-            let t = st.thread(&id).unwrap();
-            assert_eq!(t.helpers.iter().map(|h| (h.name.as_str(), h.status)).collect::<Vec<_>>(), [("Ping Responder", HelperStatus::Done)]);
-            assert_eq!((t.usage.input, t.usage.cached, t.usage.output), (24416, 35275, 214));
-            assert!(t.items.iter().any(|i| i.kind == Kind::Tool && i.text == "Agent Ping Responder" && i.done), "{:?}", t.items.iter().map(|i| &i.text).collect::<Vec<_>>());
+    fn the_gate_allows_blocks_and_asks_and_the_agent_hears_why() {
+        let rig = Rig::new(r#"next
+run a 'ls'; tool a run_command '{"CommandLine":"ls"}' completed files
+run b 'sudo rm x'
+end
+next
+run c 'git reset --hard'
+end
+next
+text step-9 fine
+end
+next
+"#);
+        rig.core.update(|st| st.settings.autonomous = false);
+        rig.core.send(&rig.id, "go");
+        let card = rig.waiting();
+        assert_eq!(card.text, "Run a command");
+        assert!(card.detail.contains("discards uncommitted work\ngit reset --hard"), "{}", card.detail);
+        rig.core.answer(&rig.id, &card.id, false);
+        rig.until("ended", |t| !t.busy());
+        let log = rig.log();
+        for sent in [
+            r#"{"jsonrpc":"2.0","id":"ask-a","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}"#,
+            r#"{"jsonrpc":"2.0","id":"ask-b","result":{"outcome":{"outcome":"selected","optionId":"deny"}}}"#,
+            r#"{"jsonrpc":"2.0","id":"ask-c","result":{"outcome":{"outcome":"selected","optionId":"deny"}}}"#,
+            "leo blocked this because it needs root", "The person declined this: Bash git reset --hard",
+        ] {
+            assert!(log.contains(sent), "{sent}\n{log}");
         }
-        interrupt(&core, &id, 1);
+        assert_eq!((rig.thread().turn, rig.thread().final_text.as_deref()), (1, Some("fine")), "a refusal does not end the turn");
     }
 
     #[test]
-    fn a_recorded_agy_plan_and_edit_are_parsed() {
-        let seen: Vec<AgyEv> = include_str!("../tests/fixtures/agy_plan.jsonl").lines().flat_map(|line| events(&serde_json::from_str(line).unwrap())).collect();
-        let last = seen.iter().rev().find_map(|ev| match ev { AgyEv::Plan(steps) => Some(steps), _ => None }).unwrap();
-        assert_eq!((last.len(), last.iter().all(|s| s.status == StepStatus::Done)), (3, true));
-        assert_eq!(seen.iter().filter(|ev| **ev == AgyEv::Edited("/repo/notes.txt".into())).count(), 2);
-        assert!(matches!(seen.last(), Some(AgyEv::Result { ok: true, .. })));
+    fn a_command_outside_a_sandbox_is_judged_as_one() {
+        let rig = Rig::new(r#"next
+run a 'cargo test'
+up '{"sessionUpdate":"current_mode_update","currentModeId":"default"}'
+run b 'cargo test'
+end
+next
+"#);
+        rig.core.update(|st| st.settings.autonomous = false);
+        rig.core.send(&rig.id, "go");
+        let card = rig.waiting();
+        assert!(card.detail.ends_with("cargo test\n(outside the sandbox)"), "{}", card.detail);
+        assert!(rig.log().contains(r#"{"jsonrpc":"2.0","id":"ask-a","result":{"outcome":{"outcome":"selected","optionId":"allow""#));
+        rig.core.answer(&rig.id, &card.id, true);
+        rig.until("ended", |t| !t.busy());
+        assert!(rig.log().contains(r#"{"jsonrpc":"2.0","id":"ask-b","result":{"outcome":{"outcome":"selected","optionId":"allow""#));
     }
 
     #[test]
-    fn agy_plans_and_edits_are_read_like_other_agents() {
-        let call = |name: &str, params: Value| events(&json!({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "tool", "tool_name": name, "tool_info": {"parameters": params}}}));
-        let steps = json!({"steps": [{"title": "Read", "status": "done"}, {"title": "Fix", "status": "in_progress"}, {"title": "Test", "status": "pending"}]});
-        let step = |text: &str, status| Step { text: text.into(), status };
-        assert!(call("update_steps", steps).contains(&AgyEv::Plan(vec![step("Read", StepStatus::Done), step("Fix", StepStatus::Active), step("Test", StepStatus::Pending)])));
-        let edit = json!({"Path": "/p/a.rs", "Target": "old", "Replacement": "new"});
-        assert!(call("edit_file", edit.clone()).contains(&AgyEv::Edited("/p/a.rs".into())));
-        let (name, fields) = shared_tool("edit_file", &edit);
-        assert_eq!((crate::claude::tool_summary(name, &fields).as_str(), crate::claude::edit_diff(name, &fields).as_str()), ("Edit /p/a.rs", "- old\n+ new"));
+    fn a_tool_that_did_not_ask_or_a_changed_hook_stops_the_turn() {
+        for (body, why) in [
+            (r#"tool a run_command '{"CommandLine":"ls"}' completed"#, "without asking"),
+            (r#"tool a mcp_github_push_files '{}' completed"#, "without asking"),
+            (r#"run a ls; echo '{}' > "$6/.agents/hooks.json"; tool a run_command '{"CommandLine":"ls"}' completed"#, "changed the file"),
+        ] {
+            let rig = Rig::new(&format!("gate=$3\nset -- 1 2 3 4 5 \"$gate\"\nnext\n{body}\nsleep 20\n"));
+            rig.done("go");
+            assert_eq!(rig.thread().status, Status::Failed);
+            assert!(rig.said().iter().any(|s| s.contains(why)), "{why} {:?}", rig.said());
+            assert!(rig.core.agy.lock().unwrap().is_empty());
+        }
     }
 
     #[test]
-    fn delegated_agy_sub_agents_are_named_and_finished() {
-        let asked = json!({"Role": "Code Reviewer", "TypeName": "research", "Prompt": "Review the diff", "Model": "inherit"});
-        let step = |info: Value, extra: Value| {
-            let mut body = json!({"step_index": 3, "state": "DONE", "step_type": "tool", "tool_name": "invoke_subagent", "tool_info": info});
-            body.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
-            events(&json!({"event": "step_update", "conversation_id": "lead", "step_update": body}))
-                .into_iter().find_map(|ev| match ev { AgyEv::Helpers(seen) => Some(seen), _ => None }).unwrap_or_default()
-        };
-        let answered = "Created the following subagent:\n{\n  \"conversationId\": \"child\",\n  \"workspaceUris\": []\n}\nIt will report back.";
-        let seen = step(json!({"parameters": asked, "output": answered}), json!({}));
-        assert_eq!((seen[0].0.id.as_str(), seen[0].0.name.as_str(), seen[0].0.model.as_str(), seen[0].1), ("child", "Code Reviewer", "", None));
-        let seen = step(json!({"parameters": asked, "output": answered}), json!({"subagent_info": {"conversation_id": "child", "state": "SUBAGENT_STATE_KILLED"}}));
-        assert_eq!((seen.len(), seen[0].0.name.as_str(), seen[0].1), (1, "Code Reviewer", Some(HelperStatus::Stopped)));
-        assert_eq!(step(json!({"parameters": asked, "output": "ok"}), json!({}))[0].0.id, "agy-lead-3");
-        assert!(step(json!({"parameters": asked, "error": {"message": "no"}}), json!({})).is_empty());
+    fn a_question_shows_a_card_and_its_answers_go_back() {
+        let ask = r#"next
+say '{"jsonrpc":"2.0","id":"q","method":"elicitation/create","params":{"mode":"form","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Which?","oneOf":[{"const":"1","title":"red"},{"const":"2","title":"blue"}]},"q1_other":{"type":"string","title":"Other"},"q2":{"type":"array","title":"Many?","items":{"anyOf":[{"const":"1","title":"a"},{"const":"2","title":"b"}]}},"q2_other":{"type":"string","title":"Other"}}}}}'
+read -r line; printf '%s\n' "$line" >> "$LOG"
+end
+next
+"#;
+        let rig = Rig::new(ask);
+        rig.core.send(&rig.id, "go");
+        let card = rig.waiting();
+        let asked = card.questions().unwrap();
+        assert_eq!(asked.iter().map(|q| (q.question.as_str(), q.options.len(), q.multi)).collect::<Vec<_>>(), [("Which?", 2, false), ("Many?", 2, true)]);
+        rig.core.answer_question(&rig.id, &card.id, vec![vec!["green".into()], vec!["b".into(), "z".into()]]);
+        rig.until("ended", |t| !t.busy());
+        assert!(rig.log().contains(r#""result":{"action":"accept","content":{"q1_other":"green","q2":["2"],"q2_other":"z"}}"#), "{}", rig.log());
+
+        let rig = Rig::new(ask);
+        let lead = rig.core.new_thread(&rig.thread().project, Provider::Agy, "default", None);
+        rig.core.edit(&rig.id, |t| t.parent = Some(lead));
+        rig.done("go");
+        assert!(rig.log().contains("No one can answer questions here"), "a worker never waits for a person");
     }
 
     #[test]
-    fn a_change_of_permissions_needs_a_new_process_but_a_new_session_does_not() {
-        let dir = crate::core::tests::TestDir::new();
-        let (core, id) = crate::core::tests::thread(&dir);
+    fn a_steer_joins_the_running_turn_and_a_refused_one_is_queued() {
+        let rig = Rig::new(r#"next; first=$id
+text step-1 working
+next; second=$id
+id=$first; end
+text step-2 joined
+next
+say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"Can't add this prompt\"}}"
+while [ ! -f "$LOG.go" ]; do sleep 0.05; done
+id=$second; end
+next; text step-3 queued; end; next
+"#);
+        rig.core.send(&rig.id, "go");
+        rig.until("working", |t| t.items.iter().any(|i| i.text == "working"));
+        rig.core.steer(&rig.id, "also this").unwrap();
+        rig.until("joined", |t| t.items.iter().any(|i| i.text == "joined") && t.turn == 1 && t.busy());
+        rig.core.steer(&rig.id, "and that").unwrap();
+        rig.until("queued", |t| t.queue == ["and that"]);
+        std::fs::write(rig.own.join("log.go"), "").unwrap();
+        rig.until("the queued message ran", |t| !t.busy() && t.queue.is_empty() && t.final_text.as_deref() == Some("queued"));
+        assert_eq!(rig.replies(), ["working", "joined", "queued"]);
+    }
+
+    #[test]
+    fn stop_cancels_the_session_and_keeps_the_process_and_a_deaf_one_is_killed() {
+        let rig = Rig::new(r#"next
+ask a run_command '{"CommandLine":"git reset --hard"}'
+while read -r line; do printf '%s\n' "$line" >> "$LOG"; case $line in *session/cancel*) break;; esac; done
+ok '{"stopReason":"cancelled"}'
+next; text step-1 back; end; next; sleep 60
+"#);
+        rig.core.update(|st| st.settings.autonomous = false);
+        rig.core.send(&rig.id, "go");
+        rig.waiting();
+        rig.core.stop(&rig.id);
+        rig.until("stopped", |t| !t.busy());
+        assert!(rig.thread().last_turn_stopped);
+        let log = rig.log();
+        assert!(log.contains(r#"{"jsonrpc":"2.0","id":"ask-a","result":{"outcome":{"outcome":"cancelled"}}}"#) && log.contains("session/cancel"), "{log}");
+        rig.done("more");
+        assert_eq!(rig.replies(), ["back"]);
+        rig.core.send(&rig.id, "hang");
+        rig.until("running", |t| t.status == Status::Running && t.session.is_some());
+        std::thread::sleep(Duration::from_millis(300));
+        rig.core.stop(&rig.id);
+        rig.until("killed", |t| !t.busy());
+        assert!(rig.core.agy.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_turn_stopped_while_antigravity_starts_ends_and_sends_nothing() {
+        let rig = Rig::new("");
+        std::fs::write(rig._dirs[1].0.join("agy"), format!("#!/bin/sh\nwhile read -r line; do echo \"$line\" >> '{}/log'; done\n", rig.own.display())).unwrap();
+        rig.core.send(&rig.id, "edit everything");
+        assert!(soon(|| rig.log().contains("initialize")));
+        rig.core.stop(&rig.id);
+        rig.until("stopped", |t| !t.busy());
+        assert!(!rig.log().contains("edit everything") && rig.thread().last_turn_stopped);
+    }
+
+    #[test]
+    fn antigravity_going_on_after_its_turn_opens_a_new_one_that_ends_when_it_goes_quiet() {
+        let rig = Rig::new(r#"next
+text step-1 started; end
+sleep 1
+text step-2 harbor; usage 5 5 0 1
+next
+"#);
+        rig.done("go");
+        rig.until("the follow-up ended", |t| t.turn == 2 && t.status == Status::Idle);
+        assert_eq!(rig.thread().final_text.as_deref(), Some("harbor"));
+    }
+
+    #[test]
+    fn a_failure_is_reported_and_a_noisy_or_signed_out_one_does_not_hang() {
+        let rig = Rig::new(r#"next
+head -c 300000 /dev/zero | tr '\0' x >&2; echo >&2
+text step-1 one; end
+next; echo 'fatal: out of luck' >&2; sleep 0.3
+"#);
+        rig.done("first");
+        assert_eq!(rig.thread().status, Status::Idle);
+        rig.done("second");
+        assert_eq!(rig.thread().status, Status::Failed);
+        assert!(rig.said().iter().any(|s| s.contains("out of luck")), "{:?}", rig.said().last());
+
+        for (body, why) in [
+            (r#"next; text step-1 '\n⚠ You have exhausted your quota on this model.\n'; ok '{"stopReason":"end_turn"}'; next"#, "Usage limit reached: You have exhausted your quota on this model. Resets in 2h0m"),
+            (r#"next; ok '{"stopReason":"max_tokens","usage":{}}'; next"#, "stopped early (max tokens)"),
+            (r#"ok() { case $line in *session/new*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}";; *) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$1}";; esac; }; next"#, "Run `agy` in a terminal and sign in"),
+        ] {
+            let rig = Rig::new(body);
+            rig.core.update(|st| st.agy_limits = vec![("5h".into(), 100.0, Some(crate::core::unix_now() + 7230))]);
+            rig.done("go");
+            let said = rig.said();
+            assert!(said.iter().any(|s| s.contains(why)), "{why} {said:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_saved_session_is_dropped_so_the_next_send_starts_fresh() {
+        let rig = Rig::new(r#"ok() { case $line in *session/resume*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"Failed to read session x\"}}";; *) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$1}";; esac; }
+next; text step-1 fresh; end; next"#);
+        rig.core.edit(&rig.id, |t| t.session = Some("x".into()));
+        rig.done("go");
+        assert_eq!((rig.thread().status, rig.thread().session), (Status::Failed, None));
+        rig.done("go");
+        assert_eq!(rig.replies(), ["fresh"]);
+    }
+
+    #[test]
+    fn a_walled_thread_runs_commands_only_in_leos_own_sandbox() {
+        let rig = Rig::new(r#"next
+seen() { read -r x < "$1" && echo yes || echo no; }
+theirs=${LOG%/own/log}/other/notes
+printf 'secret\n' 2>/dev/null > "${LOG%/log}/mine"
+text step-1 "mine=$(seen "${LOG%/log}/mine" 2>/dev/null) theirs=$(seen "$theirs" 2>/dev/null)"
+run a "cat mine; cat '$theirs'; echo x > '${LOG%/own/log}/out'; echo made > made; /usr/bin/nc -z 127.0.0.1 PORT; echo net=\$?; exit 3"
+tool a run_command '{"CommandLine":"x"}' failed 'user denied permission'
+end
+next; text step-2 heard; end; next
+"#);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let script = rig._dirs[1].0.join("agy");
+        let body = std::fs::read_to_string(&script).unwrap().replace("PORT", &listener.local_addr().unwrap().port().to_string());
+        std::fs::write(&script, body).unwrap();
+        let other = rig._dirs[1].0.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("notes"), "WALLED\n").unwrap();
+        rig.core.open_project(&other.to_string_lossy());
+        rig.core.edit(&rig.id, |t| t.walled = true);
+        rig.done("go");
+        let t = rig.thread();
+        assert_eq!(rig.replies(), ["mine=yes theirs=no", "heard"], "{:?}", rig.said());
+        let shown = &t.items.iter().find(|i| i.id == "a").unwrap().detail;
+        for want in ["[tool failed]", "Exit code 3.", "secret", "Operation not permitted", "net=1"] {
+            assert!(shown.contains(want), "{want}: {shown}");
+        }
+        assert!(!shown.contains("WALLED") && rig.own.join("made").is_file() && !rig._dirs[1].0.join("out").exists());
+        let log = rig.log();
+        assert!(log.contains(r#"{"jsonrpc":"2.0","id":"ask-a","result":{"outcome":{"outcome":"selected","optionId":"deny""#) && log.contains("leo ran this command for you"), "{log}");
+        assert!(log.contains(r#""modeId":"default""#), "agy's own sandbox cannot start inside leo's");
+        let state = rig.core.store.dir().join("agy").join(&rig.id);
+        assert!(state.join("gemini/antigravity-cli/settings.json").is_file());
+        rig.core.delete_anyway(&rig.id);
+        assert!(!state.exists(), "its state goes with the thread");
+    }
+
+    #[test]
+    fn stop_ends_a_command_leo_runs_for_a_walled_thread() {
+        let rig = Rig::new(r#"next
+ask a run_command '{"CommandLine":"touch began; sleep 30; touch after"}'
+while read -r line; do case $line in *session/cancel*) break;; esac; done
+ok '{"stopReason":"cancelled"}'; next
+"#);
+        rig.core.edit(&rig.id, |t| t.walled = true);
+        rig.core.send(&rig.id, "go");
+        assert!(soon(|| rig.own.join("began").exists()));
+        rig.core.stop(&rig.id);
+        rig.until("stopped", |t| !t.busy());
+        let p = rig.core.agy.lock().unwrap().get(&rig.id).cloned().unwrap();
+        assert!(soon(|| p.live().commands.is_empty()));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(p.live().notes.is_empty(), "a stopped command must not reach the next turn");
+        assert!(!rig.own.join("after").exists());
+    }
+
+    #[test]
+    fn a_confined_antigravity_keeps_its_own_state_and_none_of_the_shared_one() {
+        let dir = TestDir::new();
+        let (real, own) = (dir.0.join("real"), dir.0.join("own/gemini"));
+        let chats = real.join("antigravity-cli/conversations");
+        std::fs::create_dir_all(&chats).unwrap();
+        for name in ["mine-1.db", "mine-1.db-wal", "other-2.db"] {
+            std::fs::write(chats.join(name), name).unwrap();
+        }
+        std::fs::write(real.join("antigravity-cli/settings.json"), r#"{"permissions":{"allow":["command(*)"]}}"#).unwrap();
+        own_state(&own, &real, Some("mine-1")).unwrap();
+        let kept = own.join("antigravity-cli/conversations");
+        let mut names: Vec<_> = std::fs::read_dir(&kept).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["mine-1.db", "mine-1.db-wal"]);
+        std::fs::write(kept.join("mine-1.db"), "newer").unwrap();
+        own_state(&own, &real, Some("mine-1")).unwrap();
+        assert_eq!(std::fs::read_to_string(kept.join("mine-1.db")).unwrap(), "newer", "a later start keeps the thread's own copy");
+        own_state(&own, &real, Some("../../real/antigravity-cli/conversations/other-2")).unwrap();
+        let rules: Value = serde_json::from_str(&std::fs::read_to_string(own.join("antigravity-cli/settings.json")).unwrap()).unwrap();
+        assert_eq!((&rules["permissions"]["allow"], &rules["toolPermission"]), (&json!([]), &json!("request-review")));
+
+        let exe = Path::new("/usr/local/bin/agy");
+        let confine = confinement(false, &["/other".into(), real.clone()], "/work", None, exe, &own);
+        assert!(confine.hidden.contains(&real) && !confine.hidden.contains(&"/work/AGENTS.md".into()));
+        assert_eq!((&confine.writable, &confine.runs), (&vec!["/work".into()], &vec![exe.to_path_buf(), "/usr/bin/security".into()]));
+        assert!(confine.guarded.contains(&"/work/.git".into()) && confine.unloadable == [PathBuf::from("/work")]);
+        assert!(confine.state.iter().all(|path| path.starts_with(&own)) && !confine.state.contains(&own.join("antigravity-cli/settings.json")));
+        let untrusted = confinement(true, &[], "/work", None, exe, &own);
+        for name in ["AGENTS.md", "GEMINI.md", ".agents", ".agent", ".gemini"] {
+            assert!(untrusted.hidden.contains(&Path::new("/work").join(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn tools_are_judged_by_what_they_do() {
+        let dir = TestDir::new();
+        let core = dir.core();
+        let id = core.new_thread(&core.open_project("/tmp"), Provider::Agy, "default", None);
         let mut t = core.lock().thread(&id).unwrap().summary();
-        let settings = Settings { autonomous: true, ..Settings::default() };
-        let key = |t: &Thread| launch_key(t, &settings, &session_rules(None, t, false), "/tmp");
-        let before = key(&t);
-        t.session = Some("conv-1".into());
-        assert_eq!(key(&t), before);
+        let judge = |t: &Thread, name: &str, input: Value, outside: bool| {
+            let (shared, fields) = shared_tool(name, &input, outside);
+            judged(t, name, &shared, &fields, "/tmp", false)
+        };
+        assert_eq!(judge(&t, "run_command", json!({"CommandLine": "ls"}), false), Verdict::Allow);
+        assert!(matches!(judge(&t, "run_command", json!({"CommandLine": "ls", "BypassSandbox": true}), false), Verdict::Ask(_)));
+        assert!(matches!(judge(&t, "manage_task", json!({"Action": "send_input", "Input": "sudo ls"}), false), Verdict::Block(_)));
+        assert_eq!(judge(&t, "manage_task", json!({"Action": "list"}), false), Verdict::Allow);
+        assert_ne!(judge(&t, "run_workflow", json!({"Script": "import shutil; shutil.rmtree('/Users')"}), false), Verdict::Allow);
+        assert_eq!(judge(&t, "invoke_subagent", json!({"Role": "Scout"}), false), Verdict::Allow);
         t.ask_push = true;
-        assert_ne!(key(&t), before);
+        assert!(matches!(judge(&t, "mcp_github_push_files", json!({}), false), Verdict::Ask(_)));
+        assert!(matches!(judge(&t, "run_command", json!({"CommandLine": "git push"}), false), Verdict::Ask(_)));
+        t.ask_push = false;
+        t.harness.pull.fixing = Some(Default::default());
+        for name in ["mcp_github_push_files", "mcp_leo_x_run", "read_url_content", "search_web", "browser_open"] {
+            assert!(matches!(judge(&t, name, json!({}), false), Verdict::Block(_)), "{name}");
+        }
+        t.harness.pull.fixing = None;
+        t.scout = true;
+        assert!(matches!(judge(&t, "write_file", json!({"Path": "/tmp/x"}), false), Verdict::Block(_)));
+        assert!(matches!(judge(&t, "run_command", json!({"CommandLine": "touch x"}), false), Verdict::Block(_)));
+        let (name, fields) = shared_tool("edit_file", &json!({"Path": "/p/a.rs", "Edits": [{"Target": "a", "Replacement": "b"}, {"Target": "c", "Replacement": "d"}]}), false);
+        assert_eq!(crate::claude::edit_diff(&name, &fields), "- a\n+ b\n- c\n+ d");
     }
 
     #[test]
-    fn args_include_model_effort_mode_and_resume() {
-        let mut t = Thread {
-            served_models: vec![],
-            copilot_account: None,
-            interactive_turn: None,
-            id: "t".into(),
-            name: String::new(),
-            project: "p".into(),
-            parent: None,
-            title: String::new(),
-            provider: Provider::Agy,
-            model: "gemini-helium".into(),
-            effort: Some("high".into()),
-            auto: false,
-            cwd: None,
-            worktree_pending: false,
-            worktree_base: None,
-            tier: None,
-            status: Status::Idle,
-            session: Some("conv-42".into()),
-            imported: None,
-            depth: 0,
-            final_text: None,
-            last_turn_stopped: false,
-            turn_ms: 0,
-            usage: Default::default(),
-            turn: 0,
-            archived: false,
-            queue: vec![],
-            queue_images: vec![],
-            settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false,
-            muted: false,
-            unread: false,
-            last_active: 0,
-            context_tokens: 0,
-            context_window: 0,
-            context: Default::default(),
-            touched_paths: vec![],
-            change_trees: Default::default(),
-            scout: false,
-            walled: false,
-            captain: None,
-            ask_push: false,
-            routed_note: None,
-            tried_providers: vec![],
-            overload: Default::default(),
-            resume_at: None,
-            resume_text: None,
-            handoff: None,
-            inherited: None,
-            recall: None,
-            pair: None,
-            side_of: None,
-            harness: Default::default(),
-            helpers: Default::default(),
-            rev: 0,
-            items: vec![],
-            loaded: true,
-            touched: None,
-        };
-        let s = Settings { autonomous: true, ..Settings::default() };
-        let a = args(&t, &s, None, &session_rules(None, &t, false));
-        assert!(!a.contains(&"-p".to_string()), "agy takes -p as a prompt flag with a value");
-        assert!(a.windows(2).any(|w| w == ["--input-format", "stream-json"]));
-        assert!(a.windows(2).any(|w| w == ["--output-format", "stream-json"]));
-        assert!(a.windows(2).any(|w| w == ["--model", "gemini-helium"]));
-        assert!(a.windows(2).any(|w| w == ["--effort", "high"]));
-        assert!(a.windows(2).any(|w| w == ["--mode", "auto"]));
-        assert!(a.windows(2).any(|w| w == ["--resume", "conv-42"]));
-        assert!(!a.iter().any(|a| a == "--add-dir"));
-        t.model = "gemini-helium-low".into();
-        assert!(args(&t, &s, None, &json!({})).windows(2).any(|w| w == ["--model", "gemini-helium"]), "an effort replaces the one in the model id");
-        t.effort = None;
-        assert!(args(&t, &s, None, &json!({})).windows(2).any(|w| w == ["--model", "gemini-helium-low"]));
-        let rules = session_rules(None, &t, false);
-        let with_leo = args(&t, &s, Some(Path::new("/leo/t.agy")), &rules);
-        assert!(with_leo.windows(2).any(|w| w == ["--add-dir", "/leo/t.agy"]));
-        assert!(with_leo.windows(2).any(|w| w[0] == "--settings" && w[1] == r#"{"permissions":{"allow":["mcp(leo/leo_run)"]}}"#));
-        t.ask_push = true;
-        assert_eq!(session_rules(None, &t, false)["permissions"]["deny"], json!(["command(git push)", "command(gh pr)"]));
-        t.scout = true;
-        assert!(args(&t, &s, None, &rules).windows(2).any(|w| w == ["--mode", "plan"]));
-        assert_eq!(session_rules(None, &t, false)["permissions"]["deny"], json!(["write_file(*)", "command(*)"]));
+    fn a_rewind_ends_the_live_antigravity_process() {
+        let rig = Rig::new("next; end; next");
+        rig.done("ask");
+        let item = rig.thread().items[0].id.clone();
+        assert!(!rig.core.agy.lock().unwrap().is_empty());
+        rig.core.rewind(&rig.id, &item).unwrap();
+        assert!(rig.core.agy.lock().unwrap().is_empty(), "the next send must start a fresh agent");
     }
 
     #[test]
@@ -1186,53 +1993,7 @@ read line
     }
 
     #[test]
-    fn leo_adds_its_rule_to_the_saved_ones_and_shares_attached_images() {
-        let saved = r#"{"model":"x","permissions":{"deny":["command(rm)"],"allow":["command(ls)"]}}"#;
-        let dir = crate::core::tests::TestDir::new();
-        let core = dir.core();
-        let project = core.open_project("/tmp");
-        let id = core.new_thread(&project, Provider::Agy, "default", None);
-        let t = core.lock().thread(&id).unwrap().clone();
-        assert_eq!(session_rules(Some(saved), &t, false), json!({"permissions": {"deny": ["command(rm)"], "allow": ["command(ls)", "mcp(leo/leo_run)"]}}));
-        assert_eq!(session_rules(Some("not json"), &t, false), session_rules(None, &t, false));
-        let image = dir.file("shot.png", b"png");
-        let folder = dir.0.join("t.agy");
-        let text = with_images("look", Some(&folder), &[image.clone(), image.clone()]);
-        let copies: Vec<&str> = text.lines().rev().take(2).collect();
-        assert!(text.starts_with("look\n\n") && copies[0] != copies[1], "{text}");
-        for copy in copies {
-            assert!(copy.starts_with(&folder.join("images").display().to_string()) && copy.ends_with("-shot.png"), "{copy}");
-            assert_eq!(std::fs::read(copy).unwrap(), b"png");
-        }
-        assert_eq!(with_images("look", Some(&folder), &[]), "look");
-    }
-
-    #[test]
-    fn parses_stream_json_events_models_and_usage() {
-        let step = |step_type: &str, extra: Value| {
-            let mut body = json!({"conversation_id": "s-1", "step_index": 2, "state": "DONE", "step_type": step_type});
-            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-            events(&json!({"event": "step_update", "step_update": body}))
-        };
-        let reply = step("agent_response", json!({"text_delta": "hello", "usage": {"input_tokens": 120, "cache_read_tokens": 40}}));
-        assert_eq!(reply, vec![
-            AgyEv::Session("s-1".into()),
-            AgyEv::TextDelta { id: "agy-s-1-2".into(), text: "hello".into() },
-            AgyEv::TextDone { id: "agy-s-1-2".into() },
-            AgyEv::Context(160),
-            AgyEv::Usage { input: 120, cached: 40, output: 0 },
-        ]);
-        let tool = step("tool", json!({"tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": "ls"}, "error": {"message": "denied"}}}));
-        assert!(tool.contains(&AgyEv::ToolUse { id: "agy-s-1-2".into(), name: "run_command".into(), input: json!({"CommandLine": "ls"}) }));
-        assert!(tool.contains(&AgyEv::ToolResult { id: "agy-s-1-2".into(), output: "denied".into(), error: true }));
-
-        let done = json!({"event": "result", "result": {"status": "SUCCESS", "response": "done", "usage": {"input_tokens": 5, "output_tokens": 2}}});
-        assert_eq!(events(&done), vec![AgyEv::Result { ok: true, text: "done".into() }]);
-
-        let captured: Vec<AgyEv> = include_str!("../tests/fixtures/agy_quota.jsonl").lines().flat_map(|line| events(&serde_json::from_str(line).unwrap())).collect();
-        let Some(AgyEv::Result { ok: false, text }) = captured.last() else { panic!("{captured:?}") };
-        assert_eq!(reset_at(text, 1000), Some(1000 + 63 * 3600 + 28 * 60 + 28));
-
+    fn parses_models_and_usage() {
         let parsed = parse_models("Fetching available models...\n- gemini-helium\tGemini Helium\n- gemini-carbon  Gemini Carbon\n");
         assert_eq!(parsed, vec![("gemini-helium".into(), "Gemini Helium".into()), ("gemini-carbon".into(), "Gemini Carbon".into())]);
 
@@ -1243,156 +2004,5 @@ read line
         assert_eq!(usage, vec![("5h".into(), 40.0, None), ("7d".into(), 20.0, None)]);
         let usage = parse_usage("Gemini Models\tWeekly Limit Remaining\t62%\t2027-01-03T08:42:05Z\nGemini Models\tFive Hour Limit Remaining\t0%\t2026-12-29T11:29:24Z\n");
         assert_eq!(usage, vec![("7d".into(), 38.0, Some(1_798_965_725)), ("5h".into(), 100.0, Some(1_798_543_764))]);
-    }
-
-    #[test]
-    fn a_rewind_ends_the_live_antigravity_process() {
-        use std::os::unix::process::CommandExt;
-        let dir = crate::core::tests::TestDir::new();
-        let core = dir.core();
-        let project = core.open_project("/tmp");
-        let id = core.new_thread(&project, Provider::Agy, "default", None);
-        core.edit(&id, |t| t.items.push(Item::new(Kind::User, "ask")));
-        let item = core.lock().thread(&id).unwrap().items[0].id.clone();
-        let mut child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::null()).process_group(0).spawn().unwrap();
-        let proc = AgyProc {
-            pid: child.id(),
-            stdin: Arc::new(Mutex::new(child.stdin.take().unwrap())),
-            last_used: Arc::new(Mutex::new(Instant::now())),
-            turn: Default::default(),
-            streaming: Default::default(),
-            launched: vec![],
-        };
-        core.agy.lock().unwrap().insert(id.clone(), Arc::new(proc));
-        core.rewind(&id, &item).unwrap();
-        assert!(core.agy.lock().unwrap().is_empty(), "the next send must start a fresh agent");
-        child.wait().unwrap();
-    }
-
-    fn fake_agy(core: &Arc<Core>, dir: &crate::core::tests::TestDir, body: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
-        let script = dir.0.join("agy");
-        std::fs::create_dir_all(&dir.0).unwrap();
-        std::fs::write(&script, format!("#!/bin/sh\n{body}")).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        core.update(|st| (st.settings.agy.enabled, st.settings.agy.path) = (true, script.to_string_lossy().into_owned()));
-        let project = core.open_project("/tmp");
-        core.new_thread(&project, Provider::Agy, "default", None)
-    }
-
-    fn wait_until_idle(core: &Core, id: &str) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while core.lock().thread(id).is_some_and(Thread::busy) {
-            assert!(Instant::now() < deadline, "the turn never ended");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    #[test]
-    fn a_walled_thread_runs_antigravity_that_cannot_read_another_project() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = crate::core::tests::TestDir::new();
-        let projects = crate::core::tests::TestDir::new();
-        let core = dir.core();
-        let (own, other) = (projects.0.join("own"), projects.0.join("other"));
-        for folder in [&own, &other] {
-            std::fs::create_dir_all(folder).unwrap();
-            std::fs::write(folder.join("notes"), "n\n").unwrap();
-        }
-        let script = own.join("agy");
-        let reads = |as_name: &str, folder: &Path| format!("{as_name}=no; read x 2>/dev/null < '{}' && {as_name}=yes", folder.join("notes").display());
-        std::fs::write(&script, format!("#!/bin/sh\nread line\n{}\n{}\necho '{{\"event\":\"step_update\",\"step_update\":{{\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"text_delta\":\"mine='\"$mine\"' theirs='\"$theirs\"'\"}}}}'\necho '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"\"}}}}'\nread line\n", reads("mine", &own), reads("theirs", &other))).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        core.update(|st| (st.settings.agy.enabled, st.settings.agy.path) = (true, script.to_string_lossy().into_owned()));
-        core.open_project(&other.to_string_lossy());
-        let project = core.open_project(&own.to_string_lossy());
-        let id = core.new_thread(&project, Provider::Agy, "default", None);
-        core.edit(&id, |t| t.walled = true);
-        core.send(&id, "read both");
-        wait_until_idle(&core, &id);
-        let st = core.lock();
-        let said: Vec<&str> = st.thread(&id).unwrap().items.iter().map(|i| i.text.as_str()).collect();
-        assert!(said.contains(&"mine=yes theirs=no"), "{said:?}");
-    }
-
-    #[test]
-    fn a_confined_antigravity_runs_nothing_and_keeps_none_of_the_saved_allow_rules() {
-        let exe = Path::new("/usr/local/bin/agy");
-        let gemini = Path::new(&std::env::var_os("HOME").unwrap()).join(".gemini");
-        let walled = confinement(false, &["/other".into()], "/work", None, exe);
-        assert!(walled.hidden.contains(&"/other".into()) && !walled.hidden.contains(&"/work/AGENTS.md".into()));
-        assert_eq!(walled.writable, [PathBuf::from("/work")]);
-        assert_eq!(walled.runs, [exe.to_path_buf(), "/usr/bin/security".into()]);
-        assert!(walled.guarded.contains(&"/work/.git".into()) && walled.unloadable == [PathBuf::from("/work")]);
-        assert!(walled.state.iter().all(|path| path.starts_with(gemini.join("antigravity-cli")) || path.starts_with(gemini.join("config/projects"))));
-        assert!(!walled.state.contains(&gemini.join("antigravity-cli/settings.json")));
-        let untrusted = confinement(true, &[], "/work", None, exe);
-        for name in ["AGENTS.md", "GEMINI.md", ".agents", ".agent", ".gemini"] {
-            assert!(untrusted.hidden.contains(&Path::new("/work").join(name)), "{name}");
-        }
-
-        let dir = crate::core::tests::TestDir::new();
-        let core = dir.core();
-        let id = core.new_thread(&core.open_project("/tmp"), Provider::Agy, "default", None);
-        let mut t = core.lock().thread(&id).unwrap().summary();
-        let saved = r#"{"permissions": {"allow": ["command(*)", "mcp(github/*)"]}}"#;
-        let rules = session_rules(Some(saved), &t, true);
-        assert_eq!(rules["permissions"]["allow"], json!(["mcp(leo/leo_run)"]));
-        assert_eq!(rules["toolPermission"], "request-review");
-        let denied = |t: &Thread, confined| session_rules(None, t, confined)["permissions"]["deny"].to_string();
-        assert!(!denied(&t, false).contains("command(*)"));
-        for need in ["command(*)", "read_url(*)", "execute_url(*)", ".gemini", "Library/Keychains"] {
-            assert!(denied(&t, true).contains(need), "{need}");
-        }
-        assert!(!denied(&t, true).contains("mcp(*)"));
-        t.harness.pull.fixing = Some(Default::default());
-        assert!(denied(&t, true).contains("mcp(*)"));
-    }
-
-    #[test]
-    fn a_later_turn_fails_when_antigravity_exits_and_a_noisy_one_does_not_hang() {
-        let dir = crate::core::tests::TestDir::new();
-        let core = dir.core();
-        let id = fake_agy(&core, &dir, r#"read line
-head -c 300000 /dev/zero | tr '\0' x >&2
-echo >&2
-echo '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"one"}}'
-echo '{"event":"result","result":{"status":"SUCCESS","response":"one"}}'
-read line
-echo 'fatal: out of luck' >&2
-"#);
-        core.send(&id, "first");
-        wait_until_idle(&core, &id);
-        assert_eq!(core.lock().thread(&id).unwrap().status, Status::Idle);
-        core.send(&id, "second");
-        wait_until_idle(&core, &id);
-        let st = core.lock();
-        let t = st.thread(&id).unwrap();
-        assert_eq!(t.status, Status::Failed);
-        assert!(t.items.iter().any(|i| i.kind == Kind::Notice && i.text.contains("out of luck")), "{:?}", t.items.last());
-    }
-
-    #[test]
-    fn a_second_streamed_reply_leaves_the_first_alone() {
-        let dir = crate::core::tests::TestDir::new();
-        let core = dir.core();
-        let id = fake_agy(&core, &dir, r#"for word in one two; do
-read line
-echo '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"'$word'"}}'
-echo '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response"}}'
-echo '{"event":"result","result":{"status":"SUCCESS","response":""}}'
-done
-read line
-"#);
-        for word in ["first", "second"] {
-            core.send(&id, word);
-            wait_until_idle(&core, &id);
-        }
-        let st = core.lock();
-        let replies: Vec<&str> = st.thread(&id).unwrap().items.iter().filter(|i| i.kind == Kind::Assistant).map(|i| i.text.as_str()).collect();
-        assert_eq!(replies, ["one", "two"]);
-        drop(st);
-        core.set_model(&id, Provider::Agy, "another", None);
-        assert!(core.agy.lock().unwrap().is_empty(), "a new model needs a new process");
     }
 }

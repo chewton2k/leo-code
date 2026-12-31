@@ -1883,9 +1883,6 @@ impl Core {
             if self.turn_ending(t) {
                 return Ok(None);
             }
-            if !t.provider.supports_steer() {
-                return Err(t.provider.no_steer_reason().into());
-            }
             Ok(Some(record_steer(t, text)))
         })
     }
@@ -2290,8 +2287,6 @@ impl Core {
             Some("Commands wait for their own turn")
         } else if self.turn_ending(t) {
             Some("The current turn is finishing")
-        } else if !t.provider.supports_steer() {
-            Some(t.provider.no_steer_reason())
         } else {
             None
         }
@@ -3208,6 +3203,7 @@ impl Core {
             for id in &ids {
                 self.store.remove_items(id);
                 self.store.remove_captain_home(id);
+                let _ = std::fs::remove_dir_all(self.store.dir().join("agy").join(id));
             }
             let worktrees: Vec<_> = worktrees.into_iter().filter(|(_, path)| !st.threads.iter().any(|t| t.cwd.as_ref() == Some(path))).collect();
             for (_, path) in &worktrees {
@@ -3287,7 +3283,7 @@ impl Core {
         self.wake(thread);
     }
 
-    pub(crate) fn allow_here(&self, thread: &str, item: &str) -> bool {
+    pub(crate) fn allow_here(self: &Arc<Self>, thread: &str, item: &str) -> bool {
         let command = self.lock().thread(thread).filter(|t| t.can_remember_command())
             .and_then(|t| t.context.pending_commands.get(item)).cloned();
         let Some(command) = command else { return false };
@@ -3313,7 +3309,7 @@ impl Core {
         std::thread::spawn(move || core.answer_approval(&thread, &item, false, Some(answers)));
     }
 
-    pub(crate) fn answer_approval(&self, thread: &str, item: &str, allow: bool, reply: Option<Vec<Vec<String>>>) -> bool {
+    pub(crate) fn answer_approval(self: &Arc<Self>, thread: &str, item: &str, allow: bool, reply: Option<Vec<Vec<String>>>) -> bool {
         let provider = self.lock().thread(thread).map(|t| t.provider);
         let server = if provider == Some(Provider::Codex) { self.codex.lock().unwrap().clone() } else { None };
         let mut target = None;
@@ -3332,7 +3328,7 @@ impl Core {
                 if let Kind::Approval { request, answer } = &mut i.kind
                     && answer.is_none()
                 {
-                    let valid = matches!(provider, Provider::Claude | Provider::Copilot) || server.as_ref().is_some_and(|s| i.approval_generation == Some(s.generation));
+                    let valid = provider != Provider::Codex || server.as_ref().is_some_and(|s| i.approval_generation == Some(s.generation));
                     *answer = Some(valid && allow);
                     logged = Some((if !valid { "expired" } else if allow { "user" } else { "deny" }, i.text.clone()));
                     if valid {
@@ -4407,7 +4403,7 @@ pub fn kill_group_and_wait(child: &mut Child) -> Option<i32> {
     child.wait().ok().and_then(|s| s.code())
 }
 
-fn exited_unreaped(pid: u32) -> Option<bool> {
+pub(crate) fn exited_unreaped(pid: u32) -> Option<bool> {
     let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
     let found = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
     (found == 0).then(|| unsafe { info.si_pid() } != 0)
@@ -6946,18 +6942,12 @@ pub(crate) mod tests {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         core.edit(&id, |t| {
-            t.provider = Provider::Agy;
+            t.provider = Provider::Copilot;
             t.turn = 1;
             t.status = Status::Running;
             t.queue_insert(0, "follow up".into(), vec![]);
             t.queue_insert(1, "  /compact".into(), vec![]);
         });
-        assert_eq!(
-            core.send_queued_now(&id, 0, "follow up"),
-            Err(Some("Antigravity reads new messages when the turn ends".into()))
-        );
-        assert_eq!(core.lock().thread(&id).unwrap().queue, ["follow up", "  /compact"]);
-        assert!(core.lock().thread(&id).unwrap().items.is_empty());
         assert_eq!(
             core.send_queued_now(&id, 1, "  /compact"),
             Err(Some("Commands wait for their own turn".into()))

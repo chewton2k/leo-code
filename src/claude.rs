@@ -373,7 +373,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
 }
 
 /// Largest image file sent to Claude, in bytes.
-const IMAGE_CAP: u64 = 5 * 1024 * 1024;
+pub(crate) const IMAGE_CAP: u64 = 5 * 1024 * 1024;
 
 fn base64(bytes: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -388,7 +388,7 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 /// One image content block per readable file; a file that is too big or unreadable is skipped with a notice.
-fn image_blocks(paths: &[String], cap: u64) -> (Vec<Value>, Vec<String>) {
+pub(crate) fn image_blocks(paths: &[String], cap: u64) -> (Vec<Value>, Vec<String>) {
     let (mut blocks, mut notices) = (vec![], vec![]);
     for p in paths {
         let name = std::path::Path::new(p).file_name().map_or(p.clone(), |n| n.to_string_lossy().into_owned());
@@ -1311,7 +1311,7 @@ pub fn tool_summary(name: &str, input: &Value) -> String {
     }
 }
 
-fn approval_title(name: &str) -> String {
+pub(crate) fn approval_title(name: &str) -> String {
     match name {
         "Bash" => "Run a command".into(),
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => "Edit a file".into(),
