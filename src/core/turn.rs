@@ -9,6 +9,14 @@ impl Core {
             return;
         }
         if let TurnEnd::Failed(why) | TurnEnd::SendFailed(why) = &end
+            && why.contains(LOST_SESSION)
+            && let Some(start) = self.start_over(thread, turn)
+        {
+            self.kill_agent(thread);
+            self.launch_turn(thread, start);
+            return;
+        }
+        if let TurnEnd::Failed(why) | TurnEnd::SendFailed(why) = &end
             && let Some((text, images, delay)) = self.schedule_retry(thread, turn, why)
         {
             let (core, id) = (self.clone(), thread.to_string());
@@ -138,7 +146,10 @@ impl Core {
             }
             let report: String = t.harness.jobs.iter().filter_map(|job| st.thread(job)).map(|c| worker_report(st, c)).collect();
             let t = st.thread_mut(caller)?;
-            if self.out_of_pokes(t) {
+            if t.harness.pokes >= MAX_POKES && !report.is_empty() {
+                say_poked_out(t);
+                self.save_thread(t);
+                self.store.save_meta(st);
                 return None;
             }
             t.harness.jobs.clear();
@@ -153,18 +164,6 @@ impl Core {
         })
     }
 
-    fn out_of_pokes(&self, t: &mut Thread) -> bool {
-        if t.harness.pokes < MAX_POKES {
-            return false;
-        }
-        let why = super::poke_limit();
-        if !t.items.iter().rev().take_while(|i| i.kind != Kind::User).any(|i| i.text == why) {
-            t.items.push(Item::new(Kind::Notice, why));
-            self.save_thread(t);
-        }
-        true
-    }
-
     pub(crate) fn wake_lead(&self, worker: &str) -> Option<(String, TurnStart)> {
         let lead = self.lock().thread(worker)?.parent.clone()?;
         self.ensure_loaded(&lead);
@@ -176,16 +175,62 @@ impl Core {
             if t.harness.awaiting.is_empty() || st.children(&lead).any(Thread::busy) {
                 return None;
             }
-            let report: String = st.children(&lead).filter(|c| t.harness.awaiting.contains(&c.id)).map(|c| worker_report(st, c)).collect();
+            let report: String = st.children(&lead).filter(|c| c.harness.unheard || t.harness.awaiting.contains(&c.id)).map(|c| worker_report(st, c)).collect();
             let t = st.thread_mut(&lead)?;
-            if self.out_of_pokes(t) {
+            if t.harness.pokes >= MAX_POKES {
+                say_poked_out(t);
+                self.save_thread(t);
+                self.store.save_meta(st);
                 return None;
             }
             let start = self.auto_turn(t, format!("{WORKERS_DONE}{report}"));
             self.save_thread(t);
+            hear_workers(st, &lead);
             self.store.save_meta(st);
             Some((lead, start))
         })
+    }
+
+    pub(crate) fn start_over(&self, thread: &str, turn: u64) -> Option<TurnStart> {
+        self.update(|st| {
+            let t = st.thread_mut_if(thread, |t| t.active_turn(turn) && t.session.is_some())?;
+            let notice = format!("{} could not reopen the earlier conversation, so this turn starts fresh", t.provider.short_label());
+            let asked = turn_opening(&t.items).filter(|_| !t.harness.self_started);
+            let request = asked
+                .filter(|&at| t.status == Status::Running && !t.items[at + 1..].iter().any(|i| matches!(i.kind, Kind::Assistant | Kind::Tool | Kind::Thinking) || i.text == notice))
+                .map(|at| (at, t.items[at].text.clone(), t.items[at].attachments.clone()))
+                .filter(|(_, text, _)| text != "/compact" && (!t.fixing() || t.is_worker() || crate::github::has_data(text)));
+            t.handoff = Some(handoff(t, request.as_ref().map(|(_, text, _)| text.as_str())));
+            t.reset_context();
+            t.session = None;
+            let start = request.map(|(at, text, images)| {
+                t.context.start = at;
+                t.items.push(Item::new(Kind::Notice, notice));
+                (t.provider, turn, turn_prompt(t, &text), images)
+            });
+            self.save_thread(t);
+            self.store.save_meta(st);
+            start
+        })
+    }
+
+    pub(crate) fn heard(&self, lead: &str, worker: &str, turn: u64) {
+        let finished = |t: &Thread| t.parent.as_deref() == Some(lead) && t.turn == turn && !t.busy();
+        let owed = |st: &State| {
+            st.thread(worker).is_some_and(|t| finished(t) && t.harness.unheard)
+                || st.thread(worker).is_some_and(finished) && st.thread(lead).is_some_and(|t| t.harness.awaiting.iter().any(|id| id == worker))
+        };
+        if !owed(&self.lock()) {
+            return;
+        }
+        self.update(|st| {
+            let Some(t) = st.thread_mut_if(worker, finished) else { return };
+            t.harness.unheard = false;
+            if let Some(t) = st.thread_mut(lead) {
+                t.harness.awaiting.retain(|id| id != worker);
+            }
+            self.store.save_meta(st);
+        });
     }
 
     /// A transiently failed turn stays Running and is sent again after 5, 20, then 60 s, resuming its
@@ -350,8 +395,13 @@ impl Core {
             });
             // Workers a self-started turn's lead was still waiting on that have finished since.
             let waited = st.thread(thread).map(|t| t.harness.awaiting.clone()).unwrap_or_default();
-            let unheard: String = st.children(thread).filter(|c| !c.busy() && waited.contains(&c.id)).map(|c| worker_report(st, c)).collect();
             let main = super::note_project(st, thread);
+            let unheard: String =
+                st.children(thread).filter(|c| !c.busy() && (c.harness.unheard || waited.contains(&c.id))).map(|c| worker_report(st, c)).collect();
+            let owed = st.thread(thread).filter(|t| !t.harness.task.is_empty()).and_then(|t| st.thread(t.parent.as_deref()?)).is_some_and(|lead| {
+                lead.busy() && lead.status != Status::Stopping || lead.harness.awaiting.iter().any(|id| id == thread)
+            });
+            let mut reported = false;
             let t = st.thread_mut(thread).unwrap();
             // A provider may report completion while the MCP response is still being written.
             // Its stop acknowledgement or the existing stop timeout finishes the rebuild after the reply.
@@ -477,7 +527,9 @@ impl Core {
                     Some(start)
                 }
                 TurnEnd::Completed(text) => {
-                    t.handoff = None;
+                    if !compacted {
+                        t.handoff = None;
+                    }
                     t.status = Status::Idle;
                     t.last_turn_stopped = false;
                     // A worker's answer outlives the compaction turn that follows it.
@@ -499,10 +551,16 @@ impl Core {
                         } else {
                             next
                         };
-                        let start = if !unheard.is_empty() && !children_busy && !asking && !asks(&t.items) && auto_continue && t.harness.pokes < MAX_POKES {
+                        let report = !unheard.is_empty() && !children_busy && !asking && !asks(&t.items) && auto_continue;
+                        reported = report && t.harness.pokes < MAX_POKES;
+                        let start = if reported {
                             Some(self.auto_turn(t, format!("{WORKERS_DONE}{unheard}")))
                         } else {
-                            self.follow(t, next)
+                            let start = self.follow(t, next);
+                            if report && start.is_none() && !t.harness.measuring {
+                                say_poked_out(t);
+                            }
+                            start
                         };
                         // A worker nobody is watching frees its process; the next send resumes it.
                         if start.is_none()
@@ -592,7 +650,11 @@ impl Core {
                     None
                 }
             };
+            t.harness.unheard |= owed && start.is_none();
             self.save_thread(t);
+            if reported {
+                hear_workers(st, thread);
+            }
             if codex_spent {
                 st.codex_limits = Some(Limits { used_percent: 100.0, ..st.codex_limits.clone().unwrap_or_default() });
             }

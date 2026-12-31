@@ -797,7 +797,7 @@ pub(crate) fn tool_definition(settings: &Settings, worker: bool) -> Value {
         "name": "leo_run",
         "description": format!(
             "Run a short JavaScript program. {lead}Returned \
-             text and print() output share a {RETURN_CAP}-byte cap, extended for context reads. JavaScript has no filesystem or network access.\n\n{api}{example}"
+             text and print() output share a {RETURN_CAP}-byte cap, longer for context or one worker. JavaScript has no filesystem or network access.\n\n{api}{example}"
         ),
         "inputSchema": {"type": "object", "properties": {"code": {"type": "string", "description": "JavaScript function body; use `return` for the result"}}, "required": ["code"]},
         // Claude Code defers MCP tools behind tool search; delegation is leo's core move, so keep it loaded.
@@ -1580,7 +1580,7 @@ fn result_of(st: &State, id: &str, cap: usize, json: bool) -> Value {
     let sealed = sealed(st, t);
     let said = t.final_text.as_deref().filter(|_| !sealed);
     let fin = said.or(failure.filter(|_| !sealed).map(|i| i.text.as_str())).map(|text| worker_excerpt(text, cap));
-    let mut out = json!({"id": id, "name": t.name, "status": status, "final": fin, "retryable": retryable});
+    let mut out = json!({"id": id, "name": t.name, "status": status, "final": fin, "retryable": retryable, "turn": t.turn});
     let mut touched: Vec<String> = t.touched_paths.iter().take(TOUCHED_CAP).cloned().collect();
     if t.touched_paths.len() > TOUCHED_CAP {
         touched.push(format!("+{} more", t.touched_paths.len() - TOUCHED_CAP));
@@ -1724,7 +1724,7 @@ fn wait_ids(
         core.ensure_loaded(id);
     }
     // Leave room for newlines when the results are joined.
-    let cap = ((RETURN_CAP + 1) / ids.len().max(1)).saturating_sub(1);
+    let cap = if ids.len() == 1 { FINAL_CAP } else { ((RETURN_CAP + 1) / ids.len().max(1)).saturating_sub(1) };
     let results = |st: &State| -> Vec<Value> { ids.iter().map(|id| result_of(st, id, cap, json)).collect() };
     let mut ready = None;
     let stopped = stop_check(core, parent);
@@ -1746,12 +1746,12 @@ fn wait_ids(
         new_approval(&st, coordination, ids);
         results(&st)
     });
-    decorate(core, coordination, &mut out);
+    decorate(core, coordination, parent, &mut out);
     Ok(out)
 }
 
 /// Fields that need git or dispatch-time data, added after the state lock is released.
-fn decorate(core: &Core, coordination: &Coordination, results: &mut [Value]) {
+fn decorate(core: &Core, coordination: &Coordination, caller: &str, results: &mut [Value]) {
     add_worktree_state(core, results);
     for r in results.iter_mut() {
         let Some(id) = r["id"].as_str().map(str::to_string) else { continue };
@@ -1771,8 +1771,12 @@ fn decorate(core: &Core, coordination: &Coordination, results: &mut [Value]) {
         if r["confidence"][0].as_u64().is_some_and(|c| c < 60) {
             add_suggestion(r, "verify");
         }
+        let seen = r.as_object_mut().and_then(|r| r.remove("turn")).and_then(|turn| turn.as_u64());
         if !matches!(r["status"].as_str(), Some("done" | "failed" | "cancelled")) {
             continue;
+        }
+        if let Some(turn) = seen {
+            core.heard(caller, &id, turn);
         }
         let at = {
             let st = core.lock();
@@ -2154,7 +2158,7 @@ fn run_with(
             })),
         )?;
         let status_coordination = coordination.clone();
-        let (c, t) = (core.clone(), thread.to_string());
+        let (c, t, cap) = (core.clone(), thread.to_string(), return_cap.clone());
         g.set(
             "__wait",
             host(Box::new(move |v| {
@@ -2162,10 +2166,14 @@ fn run_with(
                     .as_array()
                     .and_then(|ids| ids.iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<Vec<_>>>())
                     .ok_or_else(|| "worker ids must be strings".to_string())?;
-                Ok(Value::from(wait_ids(&c, &coordination, &t, &ids, v["seconds"].as_f64().unwrap_or(0.0), deadline, v["format"] == "json")?))
+                let out = Value::from(wait_ids(&c, &coordination, &t, &ids, v["seconds"].as_f64().unwrap_or(0.0), deadline, v["format"] == "json")?);
+                if ids.len() == 1 {
+                    cap.set(cap.get().max(out.to_string().len()));
+                }
+                Ok(out)
             })),
         )?;
-        let (c, t) = (core.clone(), thread.to_string());
+        let (c, t, cap) = (core.clone(), thread.to_string(), return_cap.clone());
         g.set(
             "__status",
             host(Box::new(move |v| {
@@ -2173,8 +2181,9 @@ fn run_with(
                 owned_child(&c, &t, id)?;
                 c.ensure_loaded(id);
                 let mut out = [result_of(&c.lock(), id, FINAL_CAP, false)];
-                decorate(&c, &status_coordination, &mut out);
+                decorate(&c, &status_coordination, &t, &mut out);
                 let [out] = out;
+                cap.set(cap.get().max(out.to_string().len()));
                 Ok(out)
             })),
         )?;
@@ -3998,6 +4007,26 @@ mod tests {
     }
 
     #[test]
+    fn one_workers_long_result_arrives_whole_with_its_reports_and_counts_as_heard() {
+        let (c, dir) = core();
+        let lead = parent(&c, 0);
+        let project = c.lock().thread(&lead).unwrap().project.clone();
+        let worker = c.new_thread(&project, Provider::Claude, "default", Some(&lead));
+        assert!(c.mcp.set(Endpoint { port: 0, tokens: Mutex::default(), coordination: Arc::default(), dir: dir.0.join("mcp") }).is_ok());
+        c.edit(&worker, |t| t.status = Status::Running);
+        run(&c, &worker, "leo.report('The bug is in src/a.rs')").unwrap();
+        c.turn_done(&worker, Some("word ".repeat(2400)));
+        c.edit(&worker, |t| t.harness.unheard = true);
+        for call in ["wait", "status"] {
+            let all: Value = serde_json::from_str(&run(&c, &lead, &format!("return leo.{call}('{worker}')")).unwrap()).unwrap();
+            assert_eq!(all["final"].as_str().unwrap().trim(), "word ".repeat(2400).trim());
+            assert_eq!(all["reports"].is_array(), call == "wait");
+            assert!(all.get("turn").is_none());
+            assert!(!c.lock().thread(&worker).unwrap().harness.unheard);
+        }
+    }
+
+    #[test]
     fn delegation_limits() {
         let (c, _dir) = core();
         let t = parent(&c, 0);
@@ -4259,7 +4288,9 @@ mod tests {
                 child
             })
             .collect();
-        for n in [1, 3, 12] {
+        let whole = run(&c, &t, &format!("return leo.waitAll({}).map(r => r.final).join('')", json!(&ids[..1]))).unwrap();
+        assert_eq!(whole.chars().count(), 3000);
+        for n in [3, 12] {
             let selected = json!(&ids[..n]);
             let reply = run(&c, &t, &format!("return leo.waitAll({selected}).map(r => r.final).join('\\n')")).unwrap();
             assert!(reply.len() <= RETURN_CAP);

@@ -558,6 +558,8 @@ pub struct Harness {
     pub awaiting: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unheard: bool,
     #[serde(default, skip_serializing_if = "PullWatch::is_off")]
     pub pull: PullWatch,
     /// The issue or pull request this thread's worktree is made for.

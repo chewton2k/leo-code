@@ -769,11 +769,7 @@ fn open(core: &Arc<Core>, id: &str, turn: u64, p: &AgyProc, t: &Thread, dir: &st
             return "Antigravity is not signed in. Run `agy` in a terminal and sign in, then send again".to_string();
         }
         if saved.is_some() && why.contains("Failed to read session") {
-            core.edit_turn(id, turn, |t| {
-                t.reset_context();
-                t.session = None;
-            });
-            return format!("{why}. The earlier conversation is gone, so the next send starts fresh");
+            return format!("{why}. The earlier conversation is gone, {}", crate::core::LOST_SESSION);
         }
         why
     })?;
@@ -1938,14 +1934,18 @@ next; echo 'fatal: out of luck' >&2; sleep 0.3
     }
 
     #[test]
-    fn a_missing_saved_session_is_dropped_so_the_next_send_starts_fresh() {
+    fn a_lost_conversation_is_answered_in_the_same_turn_from_a_handoff() {
         let rig = Rig::new(r#"ok() { case $line in *session/resume*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"Failed to read session x\"}}";; *) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$1}";; esac; }
 next; text step-1 fresh; end; next"#);
-        rig.core.edit(&rig.id, |t| t.session = Some("x".into()));
-        rig.done("go");
-        assert_eq!((rig.thread().status, rig.thread().session), (Status::Failed, None));
-        rig.done("go");
-        assert_eq!(rig.replies(), ["fresh"]);
+        rig.core.edit(&rig.id, |t| {
+            t.session = Some("x".into());
+            t.items.push(Item::new(Kind::User, "add a parser"));
+        });
+        rig.done("test it");
+        let (t, log) = (rig.thread(), rig.log());
+        assert_eq!((t.status, t.turn, t.session.as_deref(), t.final_text.as_deref()), (Status::Idle, 1, Some("s"), Some("fresh")), "{:#?}\n{log}", rig.said());
+        assert_eq!((log.matches("session/resume").count(), log.matches("session/prompt").count()), (1, 1), "{log}");
+        assert!(log.contains("add a parser") && t.handoff.is_none(), "{log}");
     }
 
     #[test]

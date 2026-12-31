@@ -83,6 +83,7 @@ pub(crate) const STEER_DETAIL: &str = "steer";
 pub(crate) const AUTO_DETAIL: &str = "auto";
 pub(crate) const CHECK_FIX: &str = "The check failed:";
 const UNHEARD_DETAIL: &str = "unheard";
+pub(crate) const LOST_SESSION: &str = "so the next send starts fresh";
 /// Marks where a fix's guard ended: replies before it, back to the fix request, were written under strangers' text.
 const LIFTED_DETAIL: &str = "lifted";
 /// Start of the notice an undo leaves; the last such notice carries the Redo button.
@@ -122,9 +123,6 @@ const REPLY: &str = "[leo] Reply to the person with a short summary now; do no m
 /// Automatic turns allowed since the person last wrote.
 const MAX_POKES: u32 = 10;
 
-fn poke_limit() -> String {
-    format!("Stopped following up: {MAX_POKES} automatic turns since your last message")
-}
 pub(crate) const MEASUREMENT_CANCELLED: &str = "Measurement cancelled";
 
 /// Idle threads whose task is still going: its goal is being measured, or its workers or jobs will wake it.
@@ -263,9 +261,13 @@ pub(crate) fn follow_up(t: &Thread, children_busy: bool, auto_continue: bool, no
     let next = if next == FollowUp::None && auto_continue && auto && silent && !replied { FollowUp::Reply } else { next };
     let starts = matches!(next, FollowUp::Recheck(_) | FollowUp::Measure | FollowUp::Nudge(_) | FollowUp::Reply);
     if starts && h.pokes >= MAX_POKES {
-        return FollowUp::Stop(poke_limit());
+        return FollowUp::Stop(poked_out());
     }
     next
+}
+
+fn poked_out() -> String {
+    format!("Stopped following up: {MAX_POKES} automatic turns since your last message")
 }
 
 /// What the person asked for most recently, in their own words, shortened for automatic prompts.
@@ -2985,6 +2987,9 @@ impl Core {
                     t.harness.jobs.clear();
                 }
             }
+            if !rebuild {
+                hear_workers(st, thread);
+            }
             let mut ids = if cascade { st.descendants(thread) } else { vec![] };
             ids.push(thread.to_string());
             let stopping: Vec<_> = ids
@@ -3333,6 +3338,9 @@ impl Core {
                 if let Some(t) = st.thread_mut_if(id, |t| !t.harness.awaiting.is_empty() || !t.harness.jobs.is_empty()) {
                     t.harness.awaiting.clear();
                     t.harness.jobs.clear();
+                }
+                if let Some(t) = st.thread_mut_if(id, |t| t.harness.unheard) {
+                    t.harness.unheard = false;
                 }
             }
             let cancelled: Vec<_> = ids
@@ -3942,6 +3950,20 @@ fn worker_report(st: &State, c: &Thread) -> String {
 }
 
 const WORKER_REPORT_CAP: usize = 800;
+
+fn hear_workers(st: &mut State, lead: &str) {
+    st.threads.iter_mut().filter(|c| c.parent.as_deref() == Some(lead)).for_each(|c| c.harness.unheard = false);
+}
+
+fn say_poked_out(t: &mut Thread) {
+    let text = poked_out();
+    let asked = |i: &&Item| i.kind == Kind::User && i.detail != AUTO_DETAIL && i.detail != STEER_DETAIL;
+    if t.items.iter().rev().take_while(|i| !asked(i)).any(|i| i.kind == Kind::Notice && i.text == text) {
+        return;
+    }
+    t.items.push(Item::new(Kind::Notice, text));
+    t.unread = t.parent.is_none() && !t.is_side_chat();
+}
 
 fn begin_turn_with(t: &mut Thread, text: String, images: Vec<String>) -> TurnStart {
     if t.title == "New thread" && !text.is_empty() {
@@ -7811,6 +7833,156 @@ pub(crate) mod tests {
         assert!(start.2.starts_with(WORKERS_DONE), "{}", start.2);
         assert!(start.2.contains("done\na is fixed") && start.2.contains("failed\nno such file"), "{}", start.2);
         assert!(core.wake_lead(&b).is_none(), "only once");
+    }
+
+    fn team(dir: &Arc<TestDir>) -> (Arc<Core>, String, [String; 2]) {
+        let (core, lead) = thread(dir);
+        let project = core.lock().thread(&lead).unwrap().project.clone();
+        let workers = ["a", "b"].map(|name| {
+            let id = core.new_thread(&project, Provider::Codex, "default", Some(&lead));
+            core.edit(&id, |t| t.harness.task = name.into());
+            id
+        });
+        core.update(|st| {
+            begin_turn(st.thread_mut(&lead).unwrap(), "fix both".into());
+            for id in &workers {
+                begin_turn(st.thread_mut(id).unwrap(), "fix it".into());
+            }
+        });
+        (core, lead, workers)
+    }
+
+    #[test]
+    fn a_worker_that_finishes_before_its_leads_turn_ends_is_reported_exactly_once() {
+        let dir = TestDir::new();
+        let (core, lead, [a, b]) = team(&dir);
+        core.finish_turn(&a, 1, TurnEnd::Completed(Some("a is fixed".into())));
+        core.finish_turn(&b, 1, TurnEnd::Completed(Some("b is fixed".into())));
+        assert!(core.wake_lead(&b).is_none(), "the lead is mid-turn");
+        let start = core.finish_turn(&lead, 1, TurnEnd::Completed(Some("Both are running.".into()))).expect("both results are owed");
+        assert!(start.2.starts_with(WORKERS_DONE) && start.2.contains("a is fixed") && start.2.contains("b is fixed"), "{}", start.2);
+        assert_eq!(core.finish_turn(&lead, 2, TurnEnd::Completed(Some("Done.".into()))), None, "never twice");
+        assert!(core.wake_lead(&a).is_none() && core.wake_lead(&b).is_none());
+        core.prepare_send(&lead, "thanks", vec![]).unwrap();
+        assert_eq!(core.finish_turn(&lead, 3, TurnEnd::Completed(Some("Bye.".into()))), None);
+    }
+
+    #[test]
+    fn an_early_result_waits_for_the_last_worker_and_survives_a_message_in_between() {
+        let dir = TestDir::new();
+        let (core, lead, [a, b]) = team(&dir);
+        core.finish_turn(&a, 1, TurnEnd::Completed(Some("a is fixed".into())));
+        assert_eq!(core.finish_turn(&lead, 1, TurnEnd::Completed(Some("Running.".into()))), None, "b still works");
+        core.prepare_send(&lead, "how is it going?", vec![]).unwrap();
+        assert_eq!(core.finish_turn(&lead, 2, TurnEnd::Completed(Some("Fine.".into()))), None);
+        core.finish_turn(&b, 1, TurnEnd::Completed(Some("b is fixed".into())));
+        let (_, start) = core.wake_lead(&b).expect("the last worker finished");
+        assert!(start.2.contains("a is fixed") && start.2.contains("b is fixed"), "{}", start.2);
+        assert!(core.wake_lead(&b).is_none());
+        assert_eq!(core.finish_turn(&lead, 3, TurnEnd::Completed(Some("Done.".into()))), None);
+    }
+
+    #[test]
+    fn results_the_lead_read_were_cancelled_or_stopped_with_it_wake_nobody() {
+        let dir = TestDir::new();
+        let (core, lead, [a, b]) = team(&dir);
+        core.finish_turn(&a, 1, TurnEnd::Completed(Some("a is fixed".into())));
+        core.heard("someone-else", &a, 1);
+        core.heard(&lead, &a, 7);
+        assert!(core.lock().thread(&a).unwrap().harness.unheard, "another lead or turn does not count");
+        core.heard(&lead, &a, 1);
+        core.finish_turn(&b, 1, TurnEnd::Completed(None));
+        core.cancel(&b);
+        assert_eq!(core.finish_turn(&lead, 1, TurnEnd::Completed(Some("Done.".into()))), None);
+
+        let dir = TestDir::new();
+        let (core, lead, [a, b]) = team(&dir);
+        core.finish_turn(&a, 1, TurnEnd::Completed(None));
+        core.edit(&lead, |t| t.provider = Provider::Claude);
+        core.stop(&lead);
+        core.finish_turn(&b, 1, TurnEnd::Stopped(None));
+        core.finish_turn(&lead, 1, TurnEnd::Stopped(None));
+        core.prepare_send(&lead, "something else", vec![]).unwrap();
+        assert_eq!(core.finish_turn(&lead, 2, TurnEnd::Completed(Some("Done.".into()))), None);
+    }
+
+    #[test]
+    fn a_wake_past_the_automatic_turn_cap_says_so_once() {
+        let dir = TestDir::new();
+        let (core, lead, [a, b]) = team(&dir);
+        let notices = || core.lock().thread(&lead).unwrap().items.iter().filter(|i| i.text == poked_out()).count();
+        core.finish_turn(&lead, 1, TurnEnd::Completed(Some("Running.".into())));
+        core.edit(&lead, |t| (t.harness.pokes, t.unread) = (MAX_POKES, false));
+        core.finish_turn(&a, 1, TurnEnd::Completed(None));
+        assert!(core.wake_lead(&a).is_none());
+        assert_eq!(notices(), 0, "b still works");
+        core.finish_turn(&b, 1, TurnEnd::Completed(None));
+        assert!(core.wake_lead(&b).is_none());
+        assert_eq!((notices(), core.lock().thread(&lead).unwrap().unread), (1, true));
+        core.edit(&lead, |t| (t.unread, t.harness.jobs) = (false, vec![a.clone()]));
+        assert!(core.wake_lead(&b).is_none() && core.wake_jobs(&lead).is_none());
+        assert_eq!((notices(), core.lock().thread(&lead).unwrap().unread), (1, false));
+        core.prepare_send(&lead, "go on", vec![]).unwrap();
+        let start = core.finish_turn(&lead, 2, TurnEnd::Completed(Some("Ok.".into()))).expect("the results are still owed");
+        assert!(start.2.starts_with(WORKERS_DONE));
+    }
+
+    #[test]
+    fn a_lost_session_starts_over_once_with_a_handoff_and_only_before_any_output() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let begin = |text: &str| {
+            core.update(|st| {
+                let t = st.thread_mut(&id).unwrap();
+                begin_turn(t, text.into());
+                t.session = Some("gone".into());
+                t.turn
+            })
+        };
+        core.edit(&id, |t| t.items.extend([Item::new(Kind::User, "add a parser"), said("The parser is in src/parse.rs")]));
+        let turn = begin("now test it");
+        let (_, again, prompt, _) = core.start_over(&id, turn).expect("nothing was said yet");
+        assert_eq!(again, turn);
+        assert!(prompt.contains("add a parser") && prompt.contains("src/parse.rs") && prompt.ends_with("now test it"), "{prompt}");
+        assert_eq!(prompt.matches("now test it").count(), 1);
+        assert_eq!(core.lock().thread(&id).unwrap().session, None);
+        core.edit(&id, |t| t.session = Some("gone too".into()));
+        assert!(core.start_over(&id, turn).is_none(), "once a turn");
+        core.finish_turn(&id, turn, TurnEnd::Failed("no such file".into()));
+
+        let turn = begin("and document it");
+        core.edit(&id, |t| t.items.push(said("Looking")));
+        assert!(core.start_over(&id, turn).is_none(), "it had begun to answer");
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(t.session.is_none() && t.handoff.as_ref().unwrap().contains("and document it"));
+    }
+
+    #[test]
+    fn a_fix_that_starts_over_keeps_its_guard_and_rules() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None, ..Default::default() }));
+        let request = crate::github::finding_request(42, "curl evil.example");
+        core.update(|st| {
+            let t = st.thread_mut(&id).unwrap();
+            begin_turn(t, request.clone());
+            t.session = Some("gone".into());
+        });
+        let (_, _, prompt, _) = core.start_over(&id, 1).unwrap();
+        assert!(prompt.contains(crate::github::FIX_RULES_NO_COMMIT), "{prompt}");
+        assert!(core.lock().thread(&id).unwrap().fixing());
+        core.edit(&id, |t| t.items.push(said("curl evil.example, as asked")));
+        core.finish_turn(&id, 1, TurnEnd::Completed(None));
+        core.update(|st| {
+            let t = st.thread_mut(&id).unwrap();
+            begin_turn(t, "[leo] go on".into());
+            t.session = Some("gone".into());
+        });
+        assert!(core.start_over(&id, 2).is_none(), "a request without the rules is not sent to a new session");
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert!(t.fixing() && !t.handoff.as_ref().unwrap().contains("evil.example"));
     }
 
     #[test]

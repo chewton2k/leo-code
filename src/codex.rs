@@ -403,7 +403,7 @@ fn user_mcp_servers(srv: &Server, cwd: &str) -> Result<Vec<String>, String> {
 }
 
 /// Start the shared server if needed and open the thread's Codex session in it.
-fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, Thread, String)>, String> {
+fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, Thread, String, Option<String>)>, String> {
     let (mut t, cwd) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(number)) else { return Ok(None) };
@@ -426,7 +426,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         && !borrowed
     {
         core.checkpoint(id);
-        return Ok(Some((srv, t, sid.clone())));
+        return Ok(Some((srv, t, sid.clone(), None)));
     }
     let foreign = core.runs_foreign_code(id);
     let unused_servers = if keeps_out_servers(&t, foreign) { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
@@ -443,6 +443,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     {
         params["config"]["hooks"] = hook.clone();
     }
+    let mut fresh = None;
     let codex_id = match &t.session {
         Some(sid) => {
             params["threadId"] = json!(sid);
@@ -458,13 +459,14 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
                 }
                 Ok(_) => sid.clone(),
                 Err(e) if live.is_some() || thread_missing(&e) => {
-                    core.edit_turn(id, number, |t| {
-                        t.reset_context();
-                        t.items.push(Item::new(Kind::Notice, "Codex could not reopen the earlier conversation, so this turn starts fresh"))
-                    });
                     params.as_object_mut().unwrap().remove("threadId");
                     t.session = None;
-                    start(core, &srv, params)?
+                    let new = start(core, &srv, params)?;
+                    fresh = core.start_over(id, number).map(|(_, _, prompt, _)| prompt);
+                    if fresh.is_none() {
+                        core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, "Codex could not reopen the earlier conversation, so this turn starts fresh")));
+                    }
+                    new
                 }
                 Err(e) => return Err(e),
             }
@@ -485,12 +487,12 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
         core.notice(id, "Codex could not keep this fix out of its memories. Turn Codex memories off if you use them.");
     }
     core.checkpoint(id);
-    Ok(Some((srv, t, codex_id)))
+    Ok(Some((srv, t, codex_id, fresh)))
 }
 
 /// Compact the thread's context and end the turn once Codex reports it done.
 pub fn compact(core: &Arc<Core>, id: &str, number: u64) -> Result<(), String> {
-    let Some((srv, _, codex_id)) = open(core, id, number)? else { return Ok(()) };
+    let Some((srv, _, codex_id, _)) = open(core, id, number)? else { return Ok(()) };
     let (tx, rx) = mpsc::channel();
     srv.compacting.lock().unwrap().insert(codex_id.clone(), tx);
     let done = srv
@@ -586,7 +588,8 @@ fn enabled_skills(listed: &Value) -> impl Iterator<Item = &Value> {
 }
 
 pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str, images: &[String]) -> Result<(), String> {
-    let Some((srv, t, codex_id)) = open(core, id, number)? else { return Ok(()) };
+    let Some((srv, t, codex_id, fresh)) = open(core, id, number)? else { return Ok(()) };
+    let text = fresh.as_deref().unwrap_or(text);
     let cwd = thread_dir(&core.lock(), &t);
     let skill = text
         .starts_with('/')
@@ -1877,7 +1880,7 @@ mod tests {
             t.usage.seen = [10, 4, 2];
         });
         assert!(open(&core, &id, 1).unwrap().is_none());
-        let (reused, _, session) = open(&core, &id, 2).unwrap().unwrap();
+        let (reused, _, session, _) = open(&core, &id, 2).unwrap().unwrap();
         assert!(Arc::ptr_eq(&reused, &srv));
         assert_eq!(session, "warm");
         assert_eq!(core.lock().thread(&id).unwrap().usage.seen, [10, 4, 2]);

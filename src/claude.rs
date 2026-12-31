@@ -1,4 +1,4 @@
-use crate::core::{Core, TurnEnd, kill_group, spawn, with_stderr};
+use crate::core::{Core, LOST_SESSION, TurnEnd, kill_group, spawn, with_stderr};
 use crate::state::*;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -373,12 +373,11 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         if let Some(turn) = turn {
             let gone = session_missing(&stderr.lock().unwrap_or_else(|e| e.into_inner()));
             let base = if gone {
-                core2.edit_turn(&id2, turn, |t| { t.reset_context(); t.session = None; });
-                "Claude could not find the earlier conversation, so the next send starts fresh"
+                format!("Claude could not find the earlier conversation, {LOST_SESSION}")
             } else {
-                "Claude stopped during this turn. Send again to continue"
+                "Claude stopped during this turn. Send again to continue".into()
             };
-            core2.end_turn(&id2, turn, TurnEnd::Failed(with_stderr(base, &stderr)));
+            core2.end_turn(&id2, turn, TurnEnd::Failed(with_stderr(&base, &stderr)));
         }
     });
     if !registered {
@@ -902,10 +901,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     (finished.ready, finished.answered) = (false, true);
                 }
                 let end = match error {
-                    Some(e) if session_missing(&e) => {
-                        core.edit_turn(id, turn, |t| { t.reset_context(); t.session = None; });
-                        TurnEnd::Failed(format!("{e}. The earlier conversation is gone, so the next send starts fresh"))
-                    }
+                    Some(e) if session_missing(&e) => TurnEnd::Failed(format!("{e}. The earlier conversation is gone, {LOST_SESSION}")),
                     Some(e) => TurnEnd::Failed(e),
                     None => TurnEnd::Completed(text),
                 };
