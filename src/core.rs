@@ -3203,7 +3203,10 @@ impl Core {
             for id in &ids {
                 self.store.remove_items(id);
                 self.store.remove_captain_home(id);
-                let _ = std::fs::remove_dir_all(self.store.dir().join("agy").join(id));
+            }
+            let states: Vec<_> = ids.iter().map(|id| self.store.dir().join("agy").join(id)).filter(|state| state.exists()).collect();
+            if !states.is_empty() {
+                std::thread::spawn(move || states.iter().for_each(|state| drop(std::fs::remove_dir_all(state))));
             }
             let worktrees: Vec<_> = worktrees.into_iter().filter(|(_, path)| !st.threads.iter().any(|t| t.cwd.as_ref() == Some(path))).collect();
             for (_, path) in &worktrees {

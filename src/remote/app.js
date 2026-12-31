@@ -2435,7 +2435,7 @@ async function flushModelQueue(threadId) {
 }
 
 function applyModelChoice(providerId, modelId, effortId) {
-  const prov = providerInfo(providerId);
+  const prov = forModel(providerInfo(providerId), modelId);
   if (!prov) return;
   const effort = prov.efforts.some((e) => e.id === effortId)
     ? effortId
