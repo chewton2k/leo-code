@@ -5,6 +5,11 @@ use serde_json::Value;
 use std::sync::mpsc::Receiver;
 
 const LISTING_POLL_EVERY: Duration = Duration::from_secs(30);
+fn remote_composer_frame() -> Frame {
+    Frame::new().fill(p().raised).shadow(lift()).corner_radius(14)
+        .inner_margin(Margin::same(12)).outer_margin(Margin { bottom: 16, ..Default::default() })
+}
+
 const TRANSCRIPT_POLL_ONLINE: Duration = Duration::from_secs(5);
 const TRANSCRIPT_POLL_OFFLINE: Duration = Duration::from_secs(30);
 const MAX_REMOTE_PROJECTS: usize = 100;
@@ -1322,6 +1327,42 @@ impl App {
         !self.remote_ui.this_mac_collapsed
     }
 
+    fn remote_list_loading(&self, ui: &mut Ui, snap: &MacSnapshot) {
+        let skeleton = Skeleton::new(ui, ui.id().with(("remote-list-loading", &snap.mac.id)));
+        skeleton.row(ui, self.remote_project_height(), 0.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), Sense::hover());
+            skeleton.paint(ui, egui::Rect::from_center_size(rect.center(), egui::vec2(8.0, 9.0)), 3.0);
+            skeleton.block(ui, 18.0, 18.0, 5.0);
+            ui.add_space(4.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if snap.mac.level >= Level::Send {
+                    skeleton.block(ui, 23.0, 20.0, 5.0);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    skeleton.label(ui, ui.available_width() * 0.59, egui::FontId::proportional(14.0));
+                });
+            });
+        });
+        for fraction in [0.70, 0.52] {
+            skeleton.row(ui, self.remote_thread_height(false), 0.0, |ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
+                skeleton.paint(ui, egui::Rect::from_center_size(rect.center(), egui::vec2(8.0, 8.0)), 4.0);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 20.0), Sense::hover());
+                skeleton.paint(ui, egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 1.0), egui::Vec2::splat(18.0)), 5.0);
+                skeleton.label(ui, ui.available_width() * fraction, egui::TextStyle::Body.resolve(ui.style()));
+            });
+        }
+    }
+
+    fn remote_project_height(&self) -> f32 {
+        if self.compact_sidebar { 26.0 } else { 30.0 }
+    }
+
+    fn remote_thread_height(&self, asks: bool) -> f32 {
+        if asks { 46.0 } else if self.compact_sidebar { 25.0 } else { ROW_HEIGHT }
+    }
+
     pub(super) fn remote_mac_sections(&mut self, ui: &mut Ui, filter: &str) -> usize {
         let Some(remote) = self.core.remote.get() else { return 0 };
         let snaps = remote.desktop_snapshots();
@@ -1350,9 +1391,7 @@ impl App {
                 match listing {
                     None => {
                         if snap.listing_loading {
-                            Frame::new().inner_margin(Margin::symmetric(14, 6)).show(ui, |ui| {
-                                skeleton_rows(ui, ui.id().with(("remote-list-loading", &snap.mac.id)), 2);
-                            });
+                            self.remote_list_loading(ui, &snap);
                         } else {
                             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), Layout::left_to_right(Align::Center), |ui| {
                                 ui.add_space(14.0);
@@ -1400,7 +1439,7 @@ impl App {
                                 == Some(&RemoteTarget::NewThread { mac_id: snap.mac.id.clone(), project_id: proj.id.clone() });
                             let mut plus_clicked = false;
                             let mut plus_rect = None;
-                            let prow = row_of(ui, if self.compact_sidebar { 26.0 } else { 30.0 }, &proj.name, new_selected, 0.0, |ui| {
+                            let prow = row_of(ui, self.remote_project_height(), &proj.name, new_selected, 0.0, |ui| {
                                 ui.spacing_mut().interact_size.y = 20.0;
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 let (space, _) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), Sense::hover());
@@ -1460,7 +1499,7 @@ impl App {
     fn remote_thread_row(&mut self, ui: &mut Ui, mac_id: &str, t: &RemoteThreadSummary, offline: bool) {
         let selected = self.remote_ui.selected_thread() == Some((mac_id, t.id.as_str()));
         let asks = t.status == Status::WaitingApproval && !offline;
-        let height = if asks { 46.0 } else if self.compact_sidebar { 25.0 } else { 32.0 };
+        let height = self.remote_thread_height(asks);
         let color = if selected { p().text } else { p().muted };
         let resp = row_of(ui, height, &t.title, selected, 0.0, |ui| {
             if t.busy && !offline {
@@ -1912,14 +1951,15 @@ impl App {
                 ui.add_space(24.0);
                 match &transcript {
                     None => {
-                        ui.add_space(32.0);
                         let listed = self.remote_ui.parsed_listings.get(mac_id);
                         if !offline && listed.is_some_and(|(_, l)| !l.threads.iter().any(|t| t.id == thread_id)) {
+                            ui.add_space(32.0);
                             empty_state(ui, icon::CHAT_CIRCLE_TEXT, "Thread unavailable", &format!("This thread is no longer on {mac_name}."), None);
                         } else if offline {
+                            ui.add_space(32.0);
                             empty_state(ui, icon::WIFI_SLASH, "No cached transcript", &format!("No cached transcript from {mac_name} yet."), None);
                         } else {
-                            skeleton_lines(ui, ui.id().with(("remote-transcript-loading", mac_id, thread_id)), &[0.80, 0.55, 0.68]);
+                            thread::transcript_loading(ui, ui.id().with(("remote-transcript-loading", mac_id, thread_id)), false);
                         }
                     }
                     Some(tr) => {
@@ -1954,15 +1994,26 @@ impl App {
     }
 
     fn remote_level_bar_loading(&self, ui: &mut Ui, snap: &MacSnapshot) {
-        Frame::new()
-            .fill(p().tint)
-            .corner_radius(12)
-            .inner_margin(Margin::symmetric(14, 10))
-            .outer_margin(Margin { bottom: 16, ..Default::default() })
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(format!("Loading from {}…", snap.mac.name)).size(13.0).color(p().muted));
+        let skeleton = Skeleton::new(ui, ui.id().with(("remote-composer-loading", &snap.mac.id)));
+        remote_composer_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(ui.spacing().button_padding.y);
+                skeleton.label(ui, ui.available_width() * 0.58, writing(15.0));
+                let line = ui.fonts_mut(|f| f.row_height(&writing(15.0)));
+                ui.add_space(line);
+                ui.add_space(ui.spacing().button_padding.y);
             });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(32.0);
+                skeleton.block(ui, 112.0, 26.0, 8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    icon_button(ui, icon::ARROW_UP, "Send", true, false);
+                });
+            });
+        });
     }
 
     fn remote_queue_banner(&self, ui: &mut Ui, mac_id: &str, thread_id: &str, queue: &[String]) {
@@ -2045,13 +2096,7 @@ impl App {
         let steer_first = busy && steer_mid_turn && can_steer;
         let mut send_mode: Option<bool> = None;
         let mut stop_now = false;
-        Frame::new()
-            .fill(p().raised)
-            .shadow(lift())
-            .corner_radius(14)
-            .inner_margin(Margin::same(12))
-            .outer_margin(Margin { bottom: 16, ..Default::default() })
-            .show(ui, |ui| {
+        remote_composer_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 self.focus_remote_composer(ui, edit_id);
                 let composing = composer::ime_composing_for(ui, edit_id);
@@ -2565,7 +2610,7 @@ impl App {
             // Its own child, so one row's spacing cannot leak into the next.
             ui.push_id(&item.id, |ui| match &item.kind {
                 Kind::User => {
-                    let width = (ui.available_width() * 0.86 - 24.0).max(0.0);
+                    let width = thread::prompt_width(ui);
                     let galley = ui.painter().layout_job(composer::skill_layout(&item.text, &Default::default(), true, p().text, width));
                     let note = (first.attachment_count > 0).then(|| {
                         let noun = if first.attachment_count == 1 { "attachment" } else { "attachments" };
@@ -2573,7 +2618,7 @@ impl App {
                     });
                     let note_width = note.as_ref().map_or(0.0, |note| ui.painter().layout_no_wrap(note.clone(), mono(11.0), p().faint).size().x);
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        Frame::new().fill(p().prompt).corner_radius(14).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                        thread::prompt_bubble().show(ui, |ui| {
                             // Hugs its words, as a message typed here does.
                             ui.set_width(galley.size().x.max(note_width).min(width));
                             ui.vertical(|ui| {

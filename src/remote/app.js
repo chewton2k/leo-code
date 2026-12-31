@@ -1256,11 +1256,179 @@ function icon(name, cls) {
   return svg;
 }
 
-function loadingSkeleton() {
-  const box = el("div", "loading-bars");
+function loadingBlock(...children) {
+  const box = el("div", "loading-preview");
+  box.setAttribute("role", "status");
   box.setAttribute("aria-label", "Loading");
-  box.append(el("div", "loading-bar"), el("div", "loading-bar short"), el("div", "loading-bar"));
+  const preview = el("div", "loading-content");
+  preview.inert = true;
+  preview.setAttribute("aria-hidden", "true");
+  preview.append(...children);
+  box.append(preview);
   return box;
+}
+
+function loadingMark(width, className = "") {
+  const mark = el("span", `loading-bar ${className}`);
+  mark.style.width = width;
+  return mark;
+}
+
+function loadingLine(width, className = "") {
+  const line = el("span", `loading-line ${className}`);
+  line.append(loadingMark(width));
+  return line;
+}
+
+function loadingLabel(title, meta) {
+  const label = el("span", "label");
+  label.append(loadingLine(title, "name"));
+  if (meta) label.append(loadingLine(meta, "meta"));
+  return label;
+}
+
+function loadingRows(kind) {
+  return ["72%", "56%", "64%"].map((width) => {
+    const agent = kind === "thread";
+    const files = kind === "file" || kind === "file-search" || kind === "changed";
+    const cls = files && kind !== "changed" ? "file-entry" : kind === "setting" ? "s-row" : kind;
+    const row = el("div", `row ${cls}${agent && rowPrefs().height === "same" ? " is-same" : ""}`);
+    const details = agent || kind === "pr-list-row" || kind === "script" || kind === "file-search" || kind === "setting";
+    const label = loadingLabel(width, details && "46%");
+    if (kind === "pr-list-row") {
+      const cells = el("span", "pr-row-meta");
+      cells.append(loadingMark("45px"), loadingMark("39px", "pr-chip"), loadingMark("41px", "diff-counts"));
+      label.replaceChildren(label.firstChild, cells);
+    }
+    if (kind === "changed") {
+      const trailing = el("span", "row-trailing");
+      trailing.append(loadingMark("45px"), loadingMark("16px", "row-chevron"));
+      row.append(loadingMark("20px", "glyph"), label, trailing);
+    } else {
+      row.append(loadingMark(agent ? "38px" : "20px", agent ? "agent" : "glyph"), label);
+      if (kind !== "file-search" && !files) row.append(loadingMark("16px", "row-chevron"));
+    }
+    return row;
+  });
+}
+
+function loadingGroup(rows, heading) {
+  const block = el("section", "block");
+  if (heading) block.append(sectionLabel(heading));
+  const group = el("div", "group");
+  group.append(...rows);
+  block.append(group);
+  return block;
+}
+
+function loadingTranscript() {
+  const turn = el("div", "user-turn");
+  const bubble = el("div", "user");
+  bubble.append(loadingLine("19ch"));
+  turn.append(bubble);
+  const reply = el("div", "assistant");
+  const paragraph = el("p");
+  paragraph.append(...["94%", "81%", "57%"].map((width) => loadingLine(width)));
+  reply.append(paragraph);
+  const tool = el("details", "tool-item");
+  const wrap = el("summary");
+  wrap.append(loadingMark("18px", "tool-ico"), loadingMark("58%", "tool-label"), loadingMark("14px", "tool-chevron"));
+  tool.append(wrap);
+  return loadingBlock(turn, reply, tool);
+}
+
+function loadingUsage() {
+  const card = el("section", "usage-card");
+  const head = el("div", "usage-head");
+  head.append(loadingMark("18px", "logo"), loadingLine("95px"));
+  card.append(head);
+  for (const width of ["52%", "71%"]) {
+    const window = el("div", "usage-window");
+    const row = el("div", "usage-row");
+    row.append(loadingMark("72px"), loadingMark("63px"));
+    const track = el("div", "usage-track");
+    track.append(loadingMark(width, "usage-fill"));
+    const meta = el("div", "usage-meta");
+    meta.append(loadingMark("86px"), loadingMark("51px"));
+    window.append(row, track, meta);
+    card.append(window);
+  }
+  return loadingBlock(card);
+}
+
+function loadingPair() {
+  const screen = el("section", "pair-screen");
+  const options = el("div", "pair-options");
+  for (const width of ["55%", "68%"]) {
+    const row = el("div", "pair-option");
+    row.append(loadingMark("24px", "glyph"), loadingLabel(width, "65%"), loadingMark("38px"));
+    options.append(row);
+  }
+  const finish = el("div", "sheet-btn pair-finish");
+  finish.append(loadingMark("105px"));
+  screen.append(loadingMark("64px", "paired-check"), loadingLine("69%"), loadingLine("87%"), options, finish);
+  return loadingBlock(screen);
+}
+
+function loadingPage(page) {
+  switch (page) {
+    case "thread":
+      return loadingTranscript();
+    case "usage":
+      return loadingUsage();
+    case "home":
+    case "agents":
+      return loadingBlock(loadingGroup(loadingRows("thread")));
+    case "history": {
+      const { root, list } = historyParts();
+      list.replaceChildren(loadingBlock(loadingGroup(loadingRows("thread"))));
+      return root;
+    }
+    case "pulls":
+      return loadingBlock(loadingGroup(loadingRows("pr-list-row"), "Open"), loadingGroup(loadingRows("pr-list-row").slice(0, 2), "Recently closed"));
+    case "pr": {
+      const card = el("div", "group pr-head-card");
+      const meta = el("div", "pr-row-meta");
+      meta.append(loadingMark("20px", "glyph"), loadingMark("48px", "pr-chip"), loadingMark("72px"), loadingMark("50px", "diff-counts"));
+      const actions = el("div", "pr-head-links");
+      actions.append(loadingMark("44%", "pull-branch"), loadingMark("58px", "pr-pill-btn"), loadingMark("71px", "pr-pill-btn"));
+      card.append(loadingLine("82%", "pr-title"), meta, actions);
+      const block = el("section", "block");
+      block.append(card);
+      const commands = el("div", "pr-action-bar");
+      commands.append(...["Explain", "Review", "Describe"].map((name) => {
+        const control = el("button", "pr-action-btn", name);
+        control.disabled = true;
+        return control;
+      }));
+      return loadingBlock(block, loadingGroup(loadingRows("script").slice(0, 2), "Checks"), commands);
+    }
+    case "review": {
+      const section = el("section", "card rv-summary");
+      const head = el("div", "rv-summary-head");
+      const verdict = el("div", "rv-verdict");
+      verdict.append(loadingMark("24px", "glyph"), loadingLine("38%"));
+      head.append(verdict);
+      section.append(head, ...["86%", "69%"].map((width) => loadingLine(width)));
+      return loadingBlock(section);
+    }
+    case "run": {
+      const box = el("section", "block run-view");
+      const live = el("div", "run-live");
+      live.append(loadingMark("8px", "run-dot"), loadingMark("56px"));
+      const output = el("div", "run-output");
+      output.append(...["47%", "74%", "62%", "39%"].map((width) => loadingLine(width)));
+      box.append(live, output);
+      return loadingBlock(box);
+    }
+    case "new":
+      return loadingBlock(landing());
+    case "add":
+      return loadingBlock(loadingGroup(loadingRows("folder"), "Folders"));
+    case "settings":
+    case "setting":
+      return loadingBlock(loadingGroup(loadingRows("setting")));
+  }
 }
 
 function stateCard(title, body, iconNode, extra) {
@@ -3455,7 +3623,7 @@ function showHome(data) {
       } else if (isOff) {
         listEl.append(el("p", "hint", `${mac.name} did not answer.`));
       } else if (!entry) {
-        listEl.append(el("p", "hint", `Loading threads from ${mac.name}…`));
+        listEl.append(loadingBlock(...loadingRows("thread")));
       } else {
         listEl.append(el("p", "hint", "No threads yet."));
       }
@@ -7047,7 +7215,14 @@ function openPortSheet() {
 
 async function openPreview(port) {
   const thread = current;
-  const loading = openActionSheet("Open a running app", [loadingSkeleton()]);
+  const copy = el("p", "sheet-ask");
+  copy.append(loadingLine("96%"), loadingLine("78%"), loadingLine("42%"));
+  const controls = ["Open app", "Stop sharing"].map((text, i) => {
+    const control = el("button", i ? "sheet-btn danger" : "sheet-btn primary", text);
+    control.disabled = true;
+    return control;
+  });
+  const loading = openActionSheet("Open a running app", [loadingBlock(copy, ...controls)]);
   let data;
   try {
     data = await apiAction(`/api/threads/${thread}/preview`, { port });
@@ -7234,9 +7409,9 @@ function jobCard(item) {
 
 async function openRunSheet() {
   const thread = current;
-  const loading = openActionSheet("Run on your Mac", [loadingSkeleton()]);
   const showTerm = terminalAllowed;
   const canFetchRun = mayOn("approve", activeMac()) && Boolean(activeThread?.canRun);
+  const loading = openActionSheet("Run on your Mac", [loadingBlock(loadingGroup(loadingRows("script").slice(0, canFetchRun ? 3 : 1)))]);
   const [runRes, termRes] = await Promise.allSettled([
     canFetchRun ? apiAction(`/api/threads/${thread}/run`) : Promise.resolve(null),
     showTerm ? apiAction("/api/terminals") : Promise.resolve(null),
@@ -7509,9 +7684,11 @@ function syncTerminalTabs() {
 }
 
 function renderTermLoading() {
-  const wrap = el("div", "term-empty-wrap");
-  wrap.append(loadingSkeleton());
-  content.replaceChildren(wrap);
+  const screen = el("div", "term-screen");
+  const lines = el("div", "term-lines");
+  lines.append(...["35%", "72%", "61%", "48%", "28%", "38%"].map((width) => loadingLine(width, "term-line")));
+  screen.append(loadingBlock(lines));
+  content.replaceChildren(screen);
   termEls.screen = null;
   termEls.lines = null;
   termEls.probe = null;
@@ -8454,7 +8631,18 @@ async function closeTerminalById(id) {
 }
 
 async function openTerminalsSheet() {
-  const loading = openActionSheet("Terminals", [loadingSkeleton()]);
+  const rows = ["65%", "49%"].map((width) => {
+    const row = el("div", "term-sheet-row");
+    const pick = el("div", "term-sheet-pick");
+    const meta = el("div", "term-sheet-meta");
+    meta.append(loadingLine(width, "name"), loadingLine("74%", "meta"));
+    pick.append(loadingMark("18px", "term-sheet-ico"), meta);
+    const close = el("div", "term-row-close");
+    close.append(loadingMark("16px"));
+    row.append(pick, close);
+    return row;
+  });
+  const loading = openActionSheet("Terminals", [loadingBlock(loadingLine("72px"), loadingGroup(rows))]);
   let list = termState.list;
   try {
     const data = await fetchTerminals();
@@ -8666,7 +8854,7 @@ function renderFilesList(entries, query, more, depth = 0) {
       children.hidden = !children.hidden;
       expand.setAttribute("aria-expanded", String(!children.hidden));
       if (children.hidden || children.childElementCount) return;
-      children.append(loadingSkeleton());
+      children.append(filesLoading(false));
       try {
         const data = await apiAction(`/api/threads/${current}/files?dir=${encodeURIComponent(entry.path)}`);
         children.replaceChildren(renderFilesList(data.entries || [], "", Boolean(data.more), depth + 1));
@@ -8689,37 +8877,39 @@ function renderFilesList(entries, query, more, depth = 0) {
   return frag;
 }
 
+function filesLoading(searching) {
+  const rows = loadingRows(searching ? "file-search" : "file");
+  if (!searching) {
+    const first = el("div", "file-list-line");
+    first.append(loadingMark("36px", "file-fold"), rows[0]);
+    rows[0] = first;
+  }
+  return loadingBlock(loadingGroup(rows));
+}
+
 function showFilesSkeleton() {
-  const search = el("div", "group");
-  const bar = el("div", "loading-bars skel-group");
-  bar.append(el("div", "loading-bar short"));
-  search.append(bar);
-  const card = el("div", "group");
-  const bars = el("div", "loading-bars skel-group");
-  bars.append(el("div", "loading-bar"), el("div", "loading-bar short"), el("div", "loading-bar"), el("div", "loading-bar short"));
-  card.append(bars);
-  content.replaceChildren(search, card);
+  const search = el("div", "files-search");
+  if (filesQuery) search.append(loadingMark("50%"));
+  content.replaceChildren(...(filesQuery ? [search] : []), filesLoading(Boolean(filesQuery)));
 }
 
 function showFileSkeleton() {
-  const card = el("div", "group");
-  const bars = el("div", "loading-bars skel-group");
-  bars.append(el("div", "loading-bar short"), el("div", "loading-bar"), el("div", "loading-bar"), el("div", "loading-bar short"), el("div", "loading-bar"));
-  card.append(bars);
-  content.replaceChildren(card);
+  const viewer = el("div", "file-view");
+  for (const [indent, width] of [[0, "66%"], [0, "45%"], [2, "69%"], [4, "53%"], [2, "37%"], [0, "25%"]]) {
+    const row = el("div", "file-line");
+    const body = loadingLine(width, "file-code");
+    body.style.paddingInlineStart = `${indent}ch`;
+    row.append(loadingLine("2ch", "file-ln"), body);
+    viewer.append(row);
+  }
+  content.replaceChildren(loadingBlock(viewer));
 }
 
 async function fetchFilesResults(q) {
   const seq = ++filesReqSeq;
   const thread = current;
   const dir = filesDir;
-  if (filesResultsEl) {
-    const skel = el("div", "group");
-    const bars = el("div", "loading-bars skel-group");
-    bars.append(el("div", "loading-bar"), el("div", "loading-bar short"), el("div", "loading-bar"));
-    skel.append(bars);
-    filesResultsEl.replaceChildren(skel);
-  }
+  if (filesResultsEl) filesResultsEl.replaceChildren(filesLoading(Boolean(q)));
   try {
     const params = new URLSearchParams();
     if (!q && dir) params.set("dir", dir);
@@ -8816,9 +9006,9 @@ function renderCheckLogContent(box, name) {
   box.replaceChildren();
   const state = changesCheckLogs.get(name);
   if (!state || state.status === "loading") {
-    const bars = el("div", "loading-bars skel-group");
-    bars.append(el("div", "loading-bar"), el("div", "loading-bar short"));
-    box.append(bars);
+    const text = el("div", "check-log-text");
+    text.append(...["90%", "65%", "78%", "51%"].map((width) => loadingLine(width)));
+    box.append(loadingBlock(loadingLine("71px", "check-log-note"), text));
     return;
   }
   if (state.status === "error") {
@@ -9085,17 +9275,20 @@ function showChanges(data) {
 }
 
 function showChangesSkeleton() {
-  const mkSkel = (heading) => {
-    const section = el("section", "block");
-    section.append(sectionLabel(heading));
-    const card = el("div", "group");
-    const bars = el("div", "loading-bars skel-group");
-    bars.append(el("div", "loading-bar short"), el("div", "loading-bar"), el("div", "loading-bar short"));
-    card.append(bars);
-    section.append(card);
-    return section;
-  };
-  content.replaceChildren(mkSkel("Pull request"), mkSkel("Files"));
+  const files = loadingRows("changed");
+  const body = el("div", "change-file-body");
+  const diff = el("div", "diff-view");
+  diff.append(...["43%", "71%", "54%", "64%"].map((width, i) => loadingLine(width, i === 0 ? "diff-line is-hunk" : "diff-line")));
+  body.append(diff);
+  files.splice(1, 0, body);
+  const scope = segments("change-scope", "File changes", [["thread", "This thread"], ["all", "All"]], changesScope, () => {});
+  scope.inert = true;
+  content.replaceChildren(loadingBlock(
+    scope,
+    loadingGroup(files, "Files"),
+    loadingGroup(loadingRows("script").slice(0, 2), "Pull request"),
+    loadingGroup(loadingRows("folder").slice(0, 2)),
+  ));
 }
 
 function openCreatePrSheet(data) {
@@ -11252,7 +11445,7 @@ function route() {
         setTabbarVisible(false);
         setComposerVisible(false);
         headerActions.hidden = true;
-        content.replaceChildren(loadingSkeleton());
+        content.replaceChildren(loadingPair());
       }
       pairFromHash(candidate);
       return;
@@ -11472,14 +11665,15 @@ function route() {
     } else if (view.name === "file") {
       showFileSkeleton();
     } else {
-      content.replaceChildren(loadingSkeleton());
+      const preview = loadingPage(view.name);
+      content.replaceChildren(...(preview ? [preview] : []));
     }
     if (prevView.name !== view.name || prevView.arg !== view.arg) {
       if (!chatView) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
     }
   } else if (pairing) {
     byId("title").textContent = "Leo Code";
-    content.replaceChildren(loadingSkeleton());
+    content.replaceChildren(loadingPair());
   } else {
     byId("title").textContent = "Leo Code";
     content.replaceChildren(

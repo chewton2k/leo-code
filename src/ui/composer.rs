@@ -2196,7 +2196,9 @@ fn image_preview(ui: &mut Ui, id: egui::Id, name: &str, path: &Path, texture: Op
                 let max = ui.ctx().content_rect().size() * 0.8;
                 ui.add(egui::Image::from_texture(source).max_size(max));
             } else if loading {
-                blot(ui, 18.0, p().agent);
+                let max = ui.ctx().content_rect().size() * 0.8;
+                let width = max.x.min(max.y * 1.6).min(640.0);
+                Skeleton::new(ui, id.with("image-loading")).block(ui, width, width / 1.6, 8.0);
             } else {
                 ui.label("Preview unavailable");
             }

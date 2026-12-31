@@ -279,7 +279,7 @@ impl App {
                 ui.set_width(ui.available_width());
                 match side_thread {
                     Some(t) if !t.loaded => {
-                        skeleton_lines(ui, ui.id().with("side-transcript-loading"), &[0.80, 0.55, 0.68]);
+                        thread::transcript_loading(ui, ui.id().with(("side-transcript-loading", &t.id)), false);
                     }
                     Some(t) if !t.items.is_empty() || t.busy() => {
                         std::mem::swap(&mut self.md, &mut self.side_md);

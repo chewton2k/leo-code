@@ -268,7 +268,7 @@ impl App {
                         refresh = true;
                     }
                     if tab != UsageTab::Limits && self.spend.loading() {
-                        ui.spinner();
+                        ui.spinner().on_hover_text("Reading this Mac's agent logs. The first time can take a minute.");
                     }
                     if wide {
                         ui.add_space(8.0);
