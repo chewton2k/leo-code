@@ -1201,17 +1201,20 @@ impl Memory {
         }
         self.with_project(store, into, |mem| {
             for mut e in old.entries {
-                let held = |mem: &ProjectMemory, e: &Entry| mem.entries.iter().find(|m| m.namespace == e.namespace && m.key == e.key && m.scope == e.scope).map(|m| m.value.clone());
-                if held(mem, &e).is_some_and(|value| value == e.value) {
-                    continue;
+                let (key, mut tries) = (e.key.clone(), 0);
+                loop {
+                    let Some(held) = mem.entries.iter().find(|m| m.namespace == e.namespace && m.key == e.key && m.scope == e.scope) else {
+                        mem.entries.push(e);
+                        break;
+                    };
+                    if held.value == e.value {
+                        break;
+                    }
+                    tries += 1;
+                    let from: String = name.chars().take(MAX_KEY_LEN / 2).collect();
+                    let tail = if tries == 1 { format!("-{from}") } else { format!("-{from}-{tries}") };
+                    e.key = key.chars().take(MAX_KEY_LEN - tail.chars().count()).chain(tail.chars()).collect();
                 }
-                if held(mem, &e).is_some() {
-                    let key: String = e.key.chars().take(MAX_KEY_LEN / 2).collect();
-                    let from: String = name.chars().take(MAX_KEY_LEN / 2 - 1).collect();
-                    e.key = format!("{key}-{from}");
-                }
-                mem.entries.retain(|m| m.namespace != e.namespace || m.key != e.key || m.scope != e.scope);
-                mem.entries.push(e);
             }
             mem.trajectories.extend(old.trajectories);
             mem.trajectories.sort_by_key(|t| t.ts);

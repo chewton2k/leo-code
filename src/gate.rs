@@ -1936,6 +1936,13 @@ mod tests {
         ] {
             assert_ne!(go(&cmd), "allow", "{cmd}");
         }
+        let set = |args: &[&str]| assert!(std::process::Command::new("git").arg("config").args(args).current_dir(&own).status().unwrap().success());
+        for key in ["gpg.ssh.defaultKeyCommand", "hook.lint.command", "gc.recentObjectsHook", "core.sshCommand"] {
+            set(&[key, "touch /tmp/x"]);
+            assert_ne!(go("git commit -m done"), "allow", "{key}");
+            set(&["--unset", key]);
+        }
+        assert_eq!(go("git commit -m done"), "allow");
         let extra = own.join("extra.cfg");
         std::fs::write(&extra, "[filter \"x\"]\n\tclean = touch /tmp/x\n").unwrap();
         let mut config = std::fs::read_to_string(own.join(".git/config")).unwrap();

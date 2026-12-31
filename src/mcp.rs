@@ -245,7 +245,7 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
             }
             let captain_api = t.and_then(|t| if is_chief(t) { Some(CHIEF_API) } else { is_home(t).then_some(HOME_API) });
             let journal_api = t.filter(|t| State::is_captain_lead(t)).map(|_| JOURNAL_API);
-            let project_api = t.filter(|t| in_group(&st, t) && !crate::core::any_foreign(&crate::core::foreign_folders(&st, thread))).map(|_| PROJECT_API);
+            let project_api = t.filter(|t| in_group(&st, t) && !crate::core::from_fork(&st, thread)).map(|_| PROJECT_API);
             for extra in captain_api.into_iter().chain(journal_api).chain(project_api) {
                 if let Some(api) = tool["description"].as_str() {
                     tool["description"] = format!("{api}\n\n{extra}").into();

@@ -4038,16 +4038,25 @@ fn replied(t: &Thread) -> bool {
 
 fn project_place(st: &State, thread: &str) -> (String, Option<String>) {
     let Some(t) = st.thread(thread) else { return Default::default() };
-    let note = st.project_note(t).filter(|_| !any_foreign(&foreign_folders(st, thread)));
+    let note = st.project_note(t).filter(|_| !from_fork(st, thread));
     (st.main_project(&t.project).to_string(), note)
 }
 
-pub(crate) fn foreign_folders(st: &State, thread: &str) -> Vec<(String, String)> {
-    let chain = std::iter::successors(st.thread(thread), |t| st.thread(t.parent.as_deref().or(t.side_of.as_deref())?));
-    chain.filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?))).collect()
+fn leads<'a>(st: &'a State, thread: &str) -> impl Iterator<Item = &'a Thread> {
+    std::iter::successors(st.thread(thread), |t| st.thread(t.parent.as_deref().or(t.side_of.as_deref())?))
 }
 
-pub(crate) fn any_foreign(folders: &[(String, String)]) -> bool {
+pub(crate) fn from_fork(st: &State, thread: &str) -> bool {
+    leads(st, thread).any(|t| {
+        t.harness.from.as_ref().is_some_and(|from| from.fork) || t.cwd.as_deref().is_some_and(|cwd| cwd.contains("/.leo/worktrees/pr-"))
+    })
+}
+
+fn foreign_folders(st: &State, thread: &str) -> Vec<(String, String)> {
+    leads(st, thread).filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?))).collect()
+}
+
+fn any_foreign(folders: &[(String, String)]) -> bool {
     folders.iter().any(|(repo, path)| crate::git::managed_worktree(repo, path).is_some_and(|branch| branch.starts_with(crate::git::FORK_BRANCH)))
 }
 
@@ -4805,7 +4814,7 @@ pub(crate) mod tests {
         let dir = TestDir::new();
         let folder = dir.0.join("shop");
         let core = dir.core();
-        for (repo, db) in [("api", "postgres"), ("web", "sqlite"), ("cli", "postgres")] {
+        for (repo, db) in [("api", "postgres"), ("web", "sqlite"), ("cli", "postgres"), ("tools/web", "redis")] {
             std::fs::create_dir_all(folder.join(repo).join(".git")).unwrap();
             let id = core.open_project(&folder.join(repo).to_string_lossy());
             core.memory.put(&core.store, &id, Some("decisions"), "db", db, vec![], "", false).unwrap();
@@ -4814,8 +4823,9 @@ pub(crate) mod tests {
         core.find_repos(&main, true);
         let mut kept: Vec<_> = core.memory.list(&core.store, &main, Some("decisions"), "", 10).unwrap().into_iter().map(|e| (e.key, e.value)).collect();
         kept.sort();
-        let row = |key: &str, value: &str| (key.to_string(), value.to_string());
-        assert_eq!(kept, [row("db", "postgres"), row("db-web", "sqlite")]);
+        assert_eq!(kept.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["db", "db-web", "db-web-2"]);
+        kept.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(kept.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>(), ["postgres", "redis", "sqlite"]);
     }
 
     #[test]
@@ -4866,7 +4876,11 @@ pub(crate) mod tests {
                 t.project_note.is_some()
             })
         };
-        assert_eq!([&own, &fork].map(|id| noted(id)), [true, false]);
+        let pending = new(&|t| {
+            t.worktree_pending = true;
+            t.harness.from = Some(crate::state::BranchFrom { name: "fix".into(), pull: Some(43), fork: true, url: String::new() });
+        });
+        assert_eq!([&own, &fork, &pending].map(|id| noted(id)), [true, false, false]);
     }
 
     #[test]

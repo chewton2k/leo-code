@@ -72,7 +72,7 @@ pub fn can_auto_stage_or_commit(cwd: &str) -> bool {
     }) {
         return false;
     }
-    const EXEC_KEYS: &str = r"^(core\.(sshcommand|pager|editor|gitproxy|askpass)|credential\.(.+\.)?helper|diff\.external|diff\..+\.(textconv|command)|filter\..+\.(clean|smudge|process)|sequence\.editor|merge\..+\.driver|gpg\.(.+\.)?program|interactive\.difffilter|pager\..+|submodule\..+\.update|remote\..+\.(uploadpack|receivepack|vcs)|trailer\..+\.(command|cmd)|protocol\.(.+\.)?allow)$";
+    const EXEC_KEYS: &str = r"^(core\.(sshcommand|pager|editor|gitproxy|askpass)|credential\.(.+\.)?helper|diff\.external|diff\..+\.(textconv|command)|filter\..+\.(clean|smudge|process)|sequence\.editor|merge\..+\.driver|gpg\.(.+\.)?program|gpg\.ssh\.defaultkeycommand|hook\..+\.command|gc\.recentobjectshook|core\.alternaterefscommand|interactive\.difffilter|pager\..+|submodule\..+\.update|remote\..+\.(uploadpack|receivepack|vcs)|trailer\..+\.(command|cmd)|protocol\.(.+\.)?allow)$";
     match git_timed(cwd, &["config", "--show-scope", "-z", "--get-regexp", EXEC_KEYS], limit) {
         Err(e) if e.is_empty() => {}
         Ok(found) if !found.split('\0').step_by(2).any(|scope| matches!(scope, "local" | "worktree")) => {}
