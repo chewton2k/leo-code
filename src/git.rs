@@ -1035,12 +1035,24 @@ pub fn free_name(repo: &str, name: &str, prefix: &str, spare: &str) -> String {
 fn remote_of(repo: &str, pull: &str, way: &str) -> Result<String, String> {
     let wanted = crate::github::repo_of(pull).ok_or("unreadable pull request link")?;
     let remotes = git_timed(repo, &["remote", "-v"], READ_TIMEOUT)?;
-    let found = remotes.lines().find_map(|l| {
+    let listed: Vec<_> = remotes.lines().filter_map(|l| {
         let (name, rest) = l.split_once('\t')?;
-        let mut words = rest.split(' ');
-        (points_at(words.next()?, wanted) && words.next() == Some(way)).then(|| name.to_string())
-    });
-    found.ok_or_else(|| format!("No remote of this project is {}/{} on {}", wanted.1, wanted.2, wanted.0))
+        let (url, seen) = rest.split_once(' ')?;
+        (seen.split(' ').next() == Some(way)).then_some((name, url))
+    }).collect();
+    let found = listed.iter().find(|(_, url)| points_at(url, wanted)).or_else(|| listed.iter().find(|(_, url)| {
+        let Some(own) = canonical_repo_url(url) else { return false };
+        let Some((_, owner, name)) = crate::github::repo_of(&own) else { return false };
+        points_at(url, (wanted.0, owner, name)) && now_named(&format!("https://{}/{owner}/{name}", wanted.0)).is_some_and(|now| crate::github::same_repo(&now, pull))
+    }));
+    found.map(|(name, _)| name.to_string()).ok_or_else(|| format!("No remote of this project is {}/{} on {}", wanted.1, wanted.2, wanted.0))
+}
+
+fn now_named(url: &str) -> Option<String> {
+    #[cfg(test)]
+    return Some(crate::github::known(url.into()));
+    #[cfg(not(test))]
+    crate::github::renamed(url)
 }
 
 fn points_at(url: &str, (host, owner, name): (&str, &str, &str)) -> bool {
@@ -2664,6 +2676,22 @@ pub(crate) mod pull_worktree_tests {
         for (key, value) in [("core.sshCommand", ssh.to_str().unwrap()), ("ssh.variant", "ssh"), ("remote.origin.url", "git@github.com:orbit/web.git")] {
             git(repo, &["config", key, value]).unwrap();
         }
+    }
+
+    #[test]
+    fn a_remote_that_still_has_the_old_name_is_found_after_a_rename() {
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let repo = dir.0.to_str().unwrap();
+        git(repo, &["init", "-q"]).unwrap();
+        git(repo, &["remote", "add", "origin", "https://github.com/leo-remote-test/old.git"]).unwrap();
+        let pull = "https://github.com/leo-remote-test/new/pull/7";
+        assert!(remote_of(repo, pull, "(push)").is_err());
+        crate::github::moved("https://github.com/leo-remote-test/old", "leo-remote-test/new").unwrap();
+        assert_eq!(remote_of(repo, pull, "(push)").as_deref(), Ok("origin"));
+        assert!(remote_of(repo, "https://github.com/leo-remote-test/other/pull/7", "(push)").is_err());
+        git(repo, &["remote", "set-url", "origin", "http://github.com/leo-remote-test/old.git"]).unwrap();
+        assert!(remote_of(repo, pull, "(push)").is_err(), "a rename never makes an unencrypted remote count");
     }
 
     #[test]

@@ -164,10 +164,11 @@ fn groups(state: &State, facts: &Facts) -> Value {
         SidebarSort::Created => "Newest",
         SidebarSort::Alphabetical => "A–Z",
         SidebarSort::Status => "Status",
+        SidebarSort::Manual => "Your order",
     };
     let thread_rows = vec![
         choice("settle_days", "Settle finished threads", "After this long with nothing new. A merged or closed pull request settles at once.", vec![(json!(0), "Never"), (json!(1), "1 day"), (json!(3), "3 days"), (json!(7), "7 days")]),
-        choice("sidebar_sort", "Sort by", "", vec![(json!(SidebarSort::Recent), "Recent"), (json!(SidebarSort::Created), "Newest"), (json!(SidebarSort::Alphabetical), "A–Z"), (json!(SidebarSort::Status), "Status")]),
+        choice("sidebar_sort", "Sort by", "", vec![(json!(SidebarSort::Recent), "Recent"), (json!(SidebarSort::Created), "Newest"), (json!(SidebarSort::Alphabetical), "A–Z"), (json!(SidebarSort::Status), "Status"), (json!(SidebarSort::Manual), "Your order")]),
         toggle("row_status", "Status word", ""),
         toggle("row_plan", "Plan progress", ""),
         toggle("row_branch", "Worktree branch", ""),

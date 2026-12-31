@@ -183,7 +183,7 @@ impl App {
     }
 
     pub(super) fn home_repo(&self) -> Option<String> {
-        self.side.repo_url.clone()
+        self.side.repo_url.clone().map(crate::github::known)
     }
 
     pub(super) fn refresh_side(&mut self) {

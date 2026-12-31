@@ -1376,6 +1376,16 @@ impl App {
         });
         for fraction in [0.70, 0.52] {
             skeleton.row(ui, self.remote_thread_height(false), 0.0, |ui| {
+                if !self.compact_sidebar {
+                    let inner = ui.max_rect();
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let width = inner.width() - 42.0;
+                    let at = |y: f32, w: f32, h: f32| egui::Rect::from_min_size(egui::pos2(inner.left() + 42.0, inner.top() + y), egui::vec2(w, h));
+                    skeleton.paint(ui, egui::Rect::from_min_size(inner.min + egui::vec2(2.0, 9.0), egui::Vec2::splat(24.0)), 6.0);
+                    skeleton.paint(ui, at(12.0, width * fraction, font.size * 0.7), 4.0);
+                    skeleton.paint(ui, at(31.0, width * 0.45, 8.0), 4.0);
+                    return;
+                }
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
                 skeleton.paint(ui, egui::Rect::from_center_size(rect.center(), egui::vec2(8.0, 8.0)), 4.0);
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 20.0), Sense::hover());
@@ -1390,7 +1400,7 @@ impl App {
     }
 
     fn remote_thread_height(&self, asks: bool) -> f32 {
-        if asks { 46.0 } else if self.compact_sidebar { 25.0 } else { ROW_HEIGHT }
+        if !self.compact_sidebar { sidebar::CARD_ROW } else if asks { 46.0 } else { 25.0 }
     }
 
     pub(super) fn remote_mac_sections(&mut self, ui: &mut Ui, filter: &str) -> usize {
@@ -1447,7 +1457,7 @@ impl App {
                                 ui.label(RichText::new("Captains").size(12.5).color(p().faint));
                             });
                             for t in captains {
-                                self.remote_thread_row(ui, &snap.mac.id, t, offline);
+                                self.remote_thread_row(ui, &snap.mac, t, offline);
                             }
                         }
                         for proj in projects {
@@ -1514,7 +1524,7 @@ impl App {
                             }
                             if !p_collapsed {
                                 for t in proj_threads {
-                                    self.remote_thread_row(ui, &snap.mac.id, t, offline);
+                                    self.remote_thread_row(ui, &snap.mac, t, offline);
                                 }
                             }
                         }
@@ -1526,12 +1536,37 @@ impl App {
         matched_threads
     }
 
-    fn remote_thread_row(&mut self, ui: &mut Ui, mac_id: &str, t: &RemoteThreadSummary, offline: bool) {
-        let selected = self.remote_ui.selected_thread() == Some((mac_id, t.id.as_str()));
+    fn remote_thread_row(&mut self, ui: &mut Ui, mac: &crate::remote::LinkedMac, t: &RemoteThreadSummary, offline: bool) {
+        let selected = self.remote_ui.selected_thread() == Some((mac.id.as_str(), t.id.as_str()));
         let asks = t.status == Status::WaitingApproval && !offline;
         let height = self.remote_thread_height(asks);
         let color = if selected { p().text } else { p().muted };
+        let steps = |ui: &mut Ui| {
+            if let Some((done, total)) = t.steps.filter(|(done, total)| t.busy || done < total) {
+                ui.label(RichText::new(format!("{done}/{total}")).size(12.0).color(p().faint)).on_hover_text("Plan steps done");
+            }
+        };
         let resp = row_of(ui, height, &t.title, selected, 0.0, |ui| {
+            if !self.compact_sidebar {
+                let (word, ink) = match t.status {
+                    _ if offline => ("Offline", p().faint),
+                    Status::WaitingApproval => ("Needs you", p().warn),
+                    Status::Running | Status::Stopping => ("Working", p().running),
+                    Status::Failed => ("Failed", p().bad),
+                    Status::Cancelled => ("Stopped", p().faint),
+                    _ if t.turn == 0 => ("New", p().faint),
+                    _ => ("Done", p().faint),
+                };
+                let text = sidebar::CardText { status: Some((word.into(), ink)), place: &mac.name, branch: None };
+                return sidebar::thread_card(ui, &remote_face(t), t.provider, text, |ui| {
+                    let age = if t.busy && !offline { "now".into() } else { compact_age(crate::core::unix_now(), t.last_active) };
+                    ui.label(RichText::new(age).size(12.0).color(p().faint));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let title = RichText::new(&t.title).font(medium(egui::TextStyle::Body.resolve(ui.style()).size)).color(p().text);
+                        ui.add(egui::Label::new(title).truncate().selectable(false));
+                    });
+                }, steps);
+            }
             if t.busy && !offline {
                 blot(ui, 10.0, p().agent);
             } else {
@@ -1539,9 +1574,7 @@ impl App {
             }
             agent_mark(ui, &remote_face(t), t.provider, None);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some((done, total)) = t.steps.filter(|(done, total)| t.busy || done < total) {
-                    ui.label(RichText::new(format!("{done}/{total}")).size(12.0).color(p().faint)).on_hover_text("Plan steps done");
-                }
+                steps(ui);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let title = egui::Label::new(RichText::new(&t.title).color(color)).truncate().selectable(false);
                     if asks {
@@ -1566,7 +1599,7 @@ impl App {
             }
         });
         if resp.clicked() {
-            self.open_remote_thread(mac_id.to_string(), t.id.clone());
+            self.open_remote_thread(mac.id.clone(), t.id.clone());
         }
     }
 

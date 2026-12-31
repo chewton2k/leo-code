@@ -16,6 +16,7 @@ mod avatar;
 pub(crate) use avatar::find as project_icon;
 use avatar::{login_face, person};
 mod captains;
+mod carry;
 mod changes;
 mod checks;
 mod opinion;
@@ -252,6 +253,7 @@ pub struct App {
     tools_hidden: bool,
     tool_toggles: HashMap<String, bool>,
     compact_sidebar: bool,
+    slots: Vec<carry::Slot>,
     md: egui_commonmark::CommonMarkCache,
     project_icons: HashMap<String, avatar::ProjectIcon>,
     /// The focused thread as of `rev`, re-cloned only when it changes.
@@ -473,6 +475,7 @@ impl App {
             zoom: 1.0,
             row_fields: (true, true, false),
             compact_sidebar: settings.compact_sidebar,
+            slots: vec![],
             pinned_at: None,
             toasts: Vec::new(),
             seen_busy: Default::default(),

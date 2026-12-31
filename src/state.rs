@@ -311,7 +311,7 @@ impl Item {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
     pub name: String,
@@ -336,6 +336,14 @@ pub struct Project {
     pub holds_repos: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed_with_main: bool,
+}
+
+pub const COMBINED: &str = "project-groups";
+
+impl Project {
+    pub fn combined(&self) -> bool {
+        self.holds_repos && std::path::Path::new(&self.path).parent().is_some_and(|dir| dir.ends_with(COMBINED))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -723,6 +731,8 @@ pub struct Thread {
     pub merged: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    #[serde(default)]
+    pub place: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1068,6 +1078,7 @@ impl Thread {
             settled_pull: self.settled_pull,
             merged: self.merged,
             pinned: self.pinned,
+            place: self.place,
             muted: self.muted,
             unread: self.unread,
             queue: self.queue.clone(),
@@ -1409,6 +1420,7 @@ pub enum SidebarSort {
     Created,
     Alphabetical,
     Status,
+    Manual,
 }
 
 /// A reusable worker: unset fields leave the delegation's own choice.
@@ -1757,6 +1769,10 @@ impl State {
     }
     pub fn repos<'a>(&'a self, main: &'a str) -> impl Iterator<Item = &'a Project> {
         self.projects.iter().filter(move |p| p.parent.as_deref() == Some(main))
+    }
+    pub fn may_leave(&self, repo: &Project) -> bool {
+        let main = repo.parent.as_deref().and_then(|id| self.project(id));
+        main.is_some_and(|main| !std::path::Path::new(&repo.path).starts_with(&main.path))
     }
     pub fn holds_repos(&self, id: &str) -> bool {
         self.project(id).is_some_and(|p| p.holds_repos)
@@ -2323,7 +2339,7 @@ mod tests {
             archived,
             queue: vec![],
             queue_images: vec![],
-            settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false,
+            settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
             muted: false,
             unread: false,
             last_active: 0,
@@ -2455,7 +2471,7 @@ mod tests {
                 archived: false,
                 queue: vec![],
                 queue_images: vec![],
-                settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false,
+                settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
                 muted: false,
                 unread: false,
                 last_active: 0,

@@ -562,32 +562,34 @@ impl App {
                                     sprite(ui, &form.captain.sprite, 84.0, Pose::Still);
                                 });
                                 ui.add_space(22.0);
-                                let row_w = PICKS.len() as f32 * 42.0 + (PICKS.len() - 1) as f32 * 10.0;
-                                let lead = ((ui.available_width() - row_w) * 0.5).max(0.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
-                                    if lead > 0.0 {
-                                        ui.add_space((lead - 10.0).max(0.0));
-                                    }
-                                    for name in PICKS {
-                                        let chosen = form.captain.sprite == name;
-                                        let (rect, cell) = ui.allocate_exact_size(egui::Vec2::splat(42.0), Sense::click());
-                                        if chosen {
-                                            ui.painter().rect_filled(rect, 9, p().tint);
-                                            ui.painter().rect_stroke(rect, 9, Stroke::new(1.0, p().muted), egui::StrokeKind::Inside);
-                                        } else if cell.hovered() {
-                                            ui.painter().rect_filled(rect, 9, p().wash);
+                                let columns = (((ui.available_width() + 10.0) / 52.0) as usize).clamp(1, 7);
+                                let lead = ((ui.available_width() + 10.0 - columns as f32 * 52.0) * 0.5).max(0.0);
+                                for line in PICKS.chunks(columns) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        ui.add_space(lead);
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        for &name in line {
+                                            let chosen = form.captain.sprite == name;
+                                            let (rect, cell) = ui.allocate_exact_size(egui::Vec2::splat(42.0), Sense::click());
+                                            if chosen {
+                                                ui.painter().rect_filled(rect, 9, p().tint);
+                                                ui.painter().rect_stroke(rect, 9, Stroke::new(1.0, p().muted), egui::StrokeKind::Inside);
+                                            } else if cell.hovered() {
+                                                ui.painter().rect_filled(rect, 9, p().wash);
+                                            }
+                                            if cell.has_focus() {
+                                                ui.painter().rect_stroke(rect, 9, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                                            }
+                                            sprites::paint(ui, rect.shrink(5.0), name, Pose::Still);
+                                            cell.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, chosen, name));
+                                            if cell.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                                form.captain.sprite = name.into();
+                                            }
                                         }
-                                        if cell.has_focus() {
-                                            ui.painter().rect_stroke(rect, 9, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
-                                        }
-                                        sprites::paint(ui, rect.shrink(5.0), name, Pose::Still);
-                                        cell.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, chosen, name));
-                                        if cell.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                            form.captain.sprite = name.into();
-                                        }
-                                    }
-                                });
+                                    });
+                                    ui.add_space(8.0);
+                                }
                                 ui.add_space(28.0);
                                 ui.label(RichText::new("Name").font(medium(12.0)).color(p().faint));
                                 ui.add_space(6.0);
@@ -879,7 +881,7 @@ impl App {
         let mut ordered = captains.to_vec();
         ordered.sort_by_key(|t| !t.captain.as_ref().is_some_and(|c| c.chief));
         let used: Vec<&str> = captains.iter().filter_map(|t| t.captain.as_ref()).map(|c| c.sprite.as_str()).collect();
-        let mut free = PICKS.iter().skip(1).filter(|art| !used.contains(*art)).cycle();
+        let mut free = PICKS.iter().filter(|art| **art != "leo" && !used.contains(*art)).cycle();
         let mut blocks: Vec<Result<&Thread, Box<(String, Captain)>>> = ordered.into_iter().map(Ok).collect();
         blocks.extend(proposals.into_iter().map(|(project, captain)| {
             let sprite = free.next().copied().unwrap_or(PICKS[1]).to_string();

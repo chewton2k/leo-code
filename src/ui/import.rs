@@ -30,6 +30,7 @@ enum Step {
     Chats,
     Folder(Then),
     Found(PathBuf, usize),
+    Together(Then, String),
 }
 
 #[derive(Clone)]
@@ -37,14 +38,22 @@ enum Choice {
     Paste(Source, String),
     PastePath(PathBuf),
     Project(String),
-    Enter(String),
+    Enter(Folder),
     Chat(usize),
     HoldRepos,
     OnlyFolder,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct Folder {
+    name: String,
+    repo: bool,
+    branch: Option<String>,
+}
+
 pub(super) struct Import {
     step: Step,
+    ticked: Vec<PathBuf>,
     query: String,
     sel: usize,
     error: Option<String>,
@@ -80,6 +89,11 @@ struct Listing {
 /// Leo's own data and the walled captain homes, which no imported thread may work in.
 fn private(data: &Path) -> [PathBuf; 2] {
     [data.with_extension("captains"), data.to_path_buf()]
+}
+
+fn foot(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    let size = egui::vec2(ui.available_width(), 28.0);
+    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), content);
 }
 
 /// The project already open on this folder, however either path is written.
@@ -145,7 +159,7 @@ impl Cloning {
     }
 }
 
-type Listed = Result<Vec<String>, String>;
+type Listed = Result<Vec<Folder>, String>;
 
 fn folder_heading(ui: &mut Ui, title: &str) {
     ui.add_space(6.0);
@@ -174,6 +188,7 @@ impl Import {
     pub(super) fn new() -> Self {
         Self {
             step: Step::Start,
+            ticked: vec![],
             query: String::new(),
             sel: 0,
             error: None,
@@ -220,12 +235,12 @@ impl Import {
         }
     }
 
-    fn folders(&mut self, ctx: &egui::Context, home: &str) -> Option<Result<Vec<String>, String>> {
+    fn folders(&mut self, ctx: &egui::Context, home: &str) -> Option<Listed> {
         let (dir, partial) = split_path(&self.query);
         let dir = expand(dir, home);
         if self.listing.as_ref().is_none_or(|(at, _)| *at != dir) {
-            let at = dir.clone();
-            self.listing = Some((dir, spawn_job(ctx, move || list_folders(&at))));
+            let (at, top) = (dir.clone(), expand("~/", home) == dir);
+            self.listing = Some((dir, spawn_job(ctx, move || list_folders(&at, top))));
         }
         let (_, job) = self.listing.as_ref()?;
         let listed = job.lock().unwrap_or_else(|e| e.into_inner());
@@ -233,27 +248,47 @@ impl Import {
     }
 }
 
-fn list_folders(dir: &Path) -> Result<Vec<String>, String> {
+const GUARDED: [&str; 8] = ["Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures", "Public"];
+
+fn list_folders(dir: &Path, home: bool) -> Listed {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(format!("Could not read this folder: {e}")),
     };
-    let mut names: Vec<String> = entries.flatten()
+    let mut folders: Vec<Folder> = entries.flatten()
         .filter(|entry| entry.path().is_dir())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let git = entry.path().join(".git");
+            let repo = !(home && GUARDED.contains(&name.as_str())) && git.exists();
+            let head = repo.then(|| std::fs::read_to_string(git.join("HEAD")).ok()).flatten();
+            Folder { branch: head.and_then(|head| Some(head.trim().strip_prefix("ref: refs/heads/")?.to_string())), name, repo }
+        })
         .collect();
-    names.sort_by_key(|name| name.to_lowercase());
-    Ok(names)
+    folders.sort_by_key(|folder| folder.name.to_lowercase());
+    Ok(folders)
 }
 
-fn matching(names: &[String], partial: &str) -> Vec<String> {
+fn matching(folders: &[Folder], partial: &str) -> Vec<Folder> {
     let partial = partial.to_lowercase();
-    names.iter()
-        .filter(|name| name.to_lowercase().starts_with(&partial) && (partial.starts_with('.') || !name.starts_with('.')))
+    folders.iter()
+        .filter(|folder| folder.name.to_lowercase().starts_with(&partial) && (partial.starts_with('.') || !folder.name.starts_with('.')))
         .take(200)
         .cloned()
         .collect()
+}
+
+fn short_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |name| name.to_string_lossy().into_owned())
+}
+
+fn shared_name(repos: &[PathBuf], home: &str) -> String {
+    let parent = repos.first().and_then(|repo| repo.parent()).filter(|dir| *dir != Path::new(home) && repos.iter().all(|repo| repo.parent() == Some(dir)));
+    parent.and_then(Path::file_name).map_or_else(
+        || repos.iter().take(2).map(|repo| short_name(repo)).collect::<Vec<_>>().join(" and "),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 fn split_path(query: &str) -> (&str, &str) {
@@ -470,15 +505,37 @@ impl App {
         ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
     }
 
-    fn start_folder(&self, home: &str) -> String {
-        let st = self.core.lock();
-        let main = self.project.as_deref().and_then(|id| st.project(st.main_project(id))).filter(|p| p.holds_repos);
-        if let Some(main) = main {
-            return format!("{}/", tilde(&main.path, home).trim_end_matches('/'));
+    fn add_together(&mut self, repos: &[PathBuf], name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Give the project a name".into());
         }
-        let recent = st.projects.iter().rev().find(|p| !p.archived)
-            .and_then(|p| Path::new(&p.path).parent().map(|d| d.to_string_lossy().into_owned()));
-        recent.filter(|dir| Path::new(dir).is_dir()).map_or_else(|| "~/".into(), |dir| format!("{}/", tilde(&dir, home).trim_end_matches('/')))
+        for repo in repos {
+            let st = self.core.lock();
+            let real = std::fs::canonicalize(repo).map_err(|_| format!("{} is no longer there", short_name(repo)))?;
+            let held = same_project(&real, &st.projects.iter().filter(|p| p.parent.is_some() && !p.archived).map(|p| p.path.clone()).collect::<Vec<_>>());
+            let main = held.and_then(|path| st.projects.iter().find(|p| p.path == path)?.parent.clone())
+                .or_else(|| st.projects.iter().find(|p| p.holds_repos && !p.archived && real.starts_with(&p.path)).map(|p| p.id.clone()));
+            if let Some(main) = main.and_then(|id| st.project(&id)) {
+                return Err(format!("{} is already in {}. Take it out of that project first.", short_name(repo), main.name));
+            }
+        }
+        let mut ids: Vec<String> = vec![];
+        for repo in repos {
+            let id = self.register_project(repo);
+            self.core.leave_project(&id);
+            self.core.set_project_archived(&id, false);
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let mut main = ids.first().cloned().ok_or("Choose at least two repos")?;
+        for id in ids.iter().skip(1) {
+            main = self.core.combine_projects(id, &main)?;
+        }
+        self.core.rename_project(&main, name);
+        self.select_project(main);
+        Ok(())
     }
 
     fn finish_import(&mut self, ctx: &egui::Context, then: Then, folder: PathBuf) -> Result<(), String> {
@@ -668,6 +725,7 @@ impl App {
         };
         let projects: Vec<Project> = recent.iter().map(|(pr, _)| pr.clone()).collect();
         let needle = import.query.trim().to_lowercase();
+        let picks = matches!(import.step, Step::Folder(Then::Add | Then::Project));
         let mut choices: Vec<Choice> = Vec::new();
         let mut hint = "Search, or paste a path or Git URL";
         let mut note: Option<String> = None;
@@ -685,6 +743,10 @@ impl App {
         }
         match &import.step {
             Step::Found(..) => choices.extend([Choice::HoldRepos, Choice::OnlyFolder]),
+            Step::Together(..) => {
+                hint = "Project name";
+                action = "Create project";
+            }
             Step::Start => {
                 import.poll_branches(ctx, &recent);
                 match git::pasted_source(&import.query) {
@@ -744,6 +806,7 @@ impl App {
             Step::Folder(then) => {
                 hint = "~/";
                 action = match then {
+                    _ if picks && !import.ticked.is_empty() => "",
                     Then::Add => "Add",
                     Then::Project if already_there(&expand(&import.query, &home), "").is_none() => "Create project",
                     Then::Project => "Add project",
@@ -751,7 +814,7 @@ impl App {
                     Then::Clone(..) => "Clone here",
                 };
                 match import.folders(ctx, &home) {
-                    Some(Ok(names)) => choices.extend(names.into_iter().map(Choice::Enter)),
+                    Some(Ok(folders)) => choices.extend(folders.into_iter().map(Choice::Enter)),
                     Some(Err(error)) => note = Some(error),
                     None => folders_loading = true,
                 }
@@ -793,6 +856,7 @@ impl App {
         let mut picked = None;
         let mut leave = false;
         let mut browse = false;
+        let mut toggle: Option<PathBuf> = None;
         let width = (ctx.content_rect().width() - 80.0).clamp(280.0, 560.0);
         let height = (ctx.content_rect().height() - 320.0).clamp(120.0, 400.0);
         let frame = Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).corner_radius(16).shadow(pop());
@@ -975,9 +1039,30 @@ impl App {
                                 self.hot.insert("import-paste", response.rect);
                                 response
                             }
-                            Choice::Enter(name) => row_of(ui, FOLDER_ROW_HEIGHT, name, selected, 0.0, |ui| {
-                                ui.add_sized([20.0, 18.0], egui::Label::new(ico(icon::FOLDER_SIMPLE).color(p().muted)));
-                                ui.add(egui::Label::new(RichText::new(name).color(p().text)).truncate());
+                            Choice::Enter(Folder { name, repo, branch }) => row_of(ui, FOLDER_ROW_HEIGHT, name, selected, 0.0, |ui| {
+                                let repo = *repo && picks;
+                                let path = expand(split_path(&import.query).0, &home).join(name);
+                                if repo {
+                                    let mut on = import.ticked.contains(&path);
+                                    let tick = ui.checkbox(&mut on, "");
+                                    tick.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, format!("Choose {name}")));
+                                    if tick.on_hover_text("Choose for a project with several repos").clicked() {
+                                        toggle = Some(path);
+                                    }
+                                }
+                                let glyph = if repo { icon::GIT_BRANCH } else { icon::FOLDER_SIMPLE };
+                                ui.add_sized([20.0, 18.0], egui::Label::new(ico(glyph).color(p().muted)));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if let Some(branch) = branch.as_ref().filter(|_| repo) {
+                                        let size = egui::vec2(ui.available_width() * 0.4, 18.0);
+                                        ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                                            ui.add(egui::Label::new(RichText::new(branch).font(mono(12.0)).color(p().faint)).truncate());
+                                        });
+                                    }
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(egui::Label::new(RichText::new(name).color(p().text)).truncate());
+                                    });
+                                });
                             }),
                             Choice::HoldRepos | Choice::OnlyFolder => {
                                 let Step::Found(_, repos) = &import.step else { continue };
@@ -1009,6 +1094,27 @@ impl App {
                             picked = Some(i);
                         }
                     }
+                    if let Step::Together(..) = &import.step {
+                        folder_heading(ui, "In this project");
+                        for repo in &import.ticked {
+                            let (name, dir) = (short_name(repo), repo.parent().map(|dir| tilde(&dir.to_string_lossy(), &home)).unwrap_or_default());
+                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), FOLDER_ROW_HEIGHT), Layout::left_to_right(Align::Center), |ui| {
+                                ui.add_space(8.0);
+                                ui.add_sized([20.0, 18.0], egui::Label::new(ico(icon::GIT_BRANCH).color(p().muted)));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add_space(8.0);
+                                    let size = egui::vec2(ui.available_width() * 0.6, 18.0);
+                                    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                                        ui.add(egui::Label::new(RichText::new(dir).size(12.0).color(p().faint)).truncate());
+                                    });
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(egui::Label::new(RichText::new(name).color(p().text)).truncate());
+                                    });
+                                });
+                            });
+                        }
+                        return;
+                    }
                     if message.is_none() && choices.is_empty() && enter_step.is_none() {
                         Frame::new().inner_margin(Margin::symmetric(8, 8)).show(ui, |ui| {
                             ui.label(RichText::new(if matches!(import.step, Step::Folder(_)) { "No folders here" } else { "No matches" }).color(p().muted));
@@ -1029,7 +1135,7 @@ impl App {
                 let line = ui.cursor();
                 ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
                 Frame::new().inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    foot(ui, |ui| {
                         let ticked = import.chats.ticked.len();
                         let busy = import.chats.reading.is_some();
                         let label = if busy { "Importing…".into() } else if ticked == 0 { "Import".into() } else { format!("Import {ticked}") };
@@ -1047,12 +1153,40 @@ impl App {
                 let line = ui.cursor();
                 ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
                 Frame::new().inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        browse = ui.add(egui::Button::new(tag("Choose in Finder")).frame_when_inactive(false)).clicked();
+                    if picks && !import.ticked.is_empty() {
+                        ui.horizontal(|ui| {
+                            let count = import.ticked.len();
+                            let label = if count == 1 { "Add 1 repo".into() } else { format!("Combine {count}") };
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let button = ui.add(primary_button(&label));
+                                self.hot.insert("import-combine", button.rect);
+                                confirm |= button.clicked();
+                                ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                    for repo in &import.ticked {
+                                        let name = short_name(repo);
+                                        let chip = egui::Button::new((RichText::new(&name).size(12.0).color(p().text), ico(icon::X).size(11.0).color(p().faint)))
+                                            .fill(p().tint).corner_radius(7).min_size(egui::vec2(0.0, 24.0));
+                                        let chip = ui.add(chip);
+                                        chip.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Leave out {name}")));
+                                        if chip.on_hover_text(tilde(&repo.to_string_lossy(), &home)).clicked() {
+                                            toggle = Some(repo.clone());
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                        return;
+                    }
+                    foot(ui, |ui| {
+                        let button = ui.add(egui::Button::new(tag("Choose in Finder")).frame_when_inactive(false));
+                        self.hot.insert("import-finder", button.rect);
+                        browse = button.clicked();
                     });
                 });
             }
         });
+        self.hot.insert("import-window", modal.response.rect);
         if modal.backdrop_response.clicked() {
             leave = true;
         }
@@ -1062,6 +1196,20 @@ impl App {
 
         if enter && picked.is_none() && count > 0 {
             picked = Some(import.sel);
+        }
+        confirm |= enter && matches!(import.step, Step::Together(..));
+        if let Some(Choice::Enter(folder)) = picked.and_then(|i| choices.get(i))
+            && picks && folder.repo && (!import.ticked.is_empty() || import.step == Step::Folder(Then::Project))
+        {
+            toggle = Some(expand(split_path(&import.query).0, &home).join(&folder.name));
+            picked = None;
+        }
+        if let Some(path) = toggle {
+            match import.ticked.iter().position(|held| *held == path) {
+                Some(at) => { import.ticked.remove(at); }
+                None => import.ticked.push(path),
+            }
+            import.error = None;
         }
         if let Some(n) = jump
             && let Some(id) = choices.iter().filter_map(|c| match c { Choice::Project(id) => Some(id.clone()), _ => None }).nth(n)
@@ -1087,7 +1235,8 @@ impl App {
         }
         if back {
             import.chats = Chats::default();
-            match &import.step {
+            match import.step.clone() {
+                Step::Together(then, query) => import.show(Step::Folder(then), query),
                 Step::Folder(_) if parent_path(&import.query).is_some() => {
                     let up = parent_path(&import.query).unwrap_or("~/").to_string();
                     import.show(import.step.clone(), up);
@@ -1100,6 +1249,18 @@ impl App {
                 let (data, known) = (self.core.store.dir().to_path_buf(), self.project_paths());
                 import.chats.reading = Some(spawn_job(ctx, move || read_chats(chosen, &data, known)));
             }
+        } else if confirm && matches!(import.step, Step::Together(..)) {
+            match self.add_together(&import.ticked, &import.query) {
+                Ok(()) => return,
+                Err(e) => import.error = Some(e),
+            }
+        } else if confirm && picks && let Step::Folder(then) = import.step.clone() && let [first, rest @ ..] = &import.ticked[..] {
+            if rest.is_empty() {
+                self.add_project(&first.clone());
+                return;
+            }
+            let name = shared_name(&import.ticked, &home);
+            import.show(Step::Together(then, import.query.clone()), name);
         } else if confirm && let Step::Folder(then) = import.step.clone() {
             let folder = expand(&import.query, &home);
             if then == Then::Add && self.is_new_folder(&folder) {
@@ -1111,7 +1272,8 @@ impl App {
                 }
             }
         } else if let Some(step) = go_step {
-            let query = if matches!(step, Step::Folder(_)) { self.start_folder(&home) } else { String::new() };
+            let query = if matches!(step, Step::Folder(_)) { "~/".into() } else { String::new() };
+            import.ticked.clear();
             if step == Step::Chats {
                 let data = self.core.store.dir().to_path_buf();
                 import.chats = Chats { looking: Some(spawn_job(ctx, move || find_chats(data))), ..Default::default() };
@@ -1125,8 +1287,7 @@ impl App {
                     return;
                 }
                 Choice::Paste(source, name) => {
-                    let query = self.start_folder(&home);
-                    import.show(Step::Folder(Then::Clone(source, name)), query);
+                    import.show(Step::Folder(Then::Clone(source, name)), "~/".into());
                 }
                 Choice::PastePath(path) if self.is_new_folder(&path) => self.count_repos(ctx, &mut import, path),
                 Choice::PastePath(path) => {
@@ -1142,7 +1303,7 @@ impl App {
                     }
                     return;
                 }
-                Choice::Enter(name) => {
+                Choice::Enter(Folder { name, .. }) => {
                     let query = format!("{}{name}/", split_path(&import.query).0);
                     import.show(import.step.clone(), query);
                 }
@@ -1156,8 +1317,7 @@ impl App {
                 }
             }
         } else if enter && let Some(step) = enter_step {
-            let query = self.start_folder(&home);
-            import.show(step, query);
+            import.show(step, "~/".into());
         }
         if std::mem::take(&mut import.cursor_to_end) {
             let id = egui::Id::new(FIELD);
@@ -1200,12 +1360,19 @@ mod tests {
             std::fs::create_dir_all(dir.0.join(name)).unwrap();
         }
         std::fs::write(dir.0.join("file"), "x").unwrap();
-        let names = list_folders(&dir.0).unwrap();
+        let names = list_folders(&dir.0, false).unwrap();
         for (typed, shown) in [("", vec!["Desk", "docs"]), ("do", vec!["docs"]), (".", vec![".secret"])] {
-            assert_eq!(matching(&names, typed), shown, "{typed}");
+            assert_eq!(matching(&names, typed).iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), shown, "{typed}");
         }
-        assert_eq!(list_folders(&dir.0.join("missing")), Ok(vec![]));
-        assert!(list_folders(&dir.0.join("file")).is_err());
+        assert_eq!(list_folders(&dir.0.join("missing"), false), Ok(vec![]));
+        assert!(list_folders(&dir.0.join("file"), false).is_err());
+        for name in ["Desktop", "app"] {
+            std::fs::create_dir_all(dir.0.join(name).join(".git")).unwrap();
+            std::fs::write(dir.0.join(name).join(".git/HEAD"), "ref: refs/heads/fix/one\n").unwrap();
+        }
+        let repos = |home: bool| list_folders(&dir.0, home).unwrap().into_iter().filter(|f| f.repo).map(|f| (f.name, f.branch.unwrap())).collect::<Vec<_>>();
+        assert_eq!(repos(true), [("app".to_string(), "fix/one".to_string())], "Desktop is not looked into from the home folder");
+        assert_eq!(repos(false).len(), 2);
     }
 
     #[test]
@@ -1417,6 +1584,18 @@ mod tests {
         assert!(app.import.is_none());
         assert_eq!(app.core.lock().projects.len(), 1);
 
+        app.open_project();
+        if let Some(import) = &mut app.import {
+            import.show(Step::Folder(Then::Add), format!("{}/", shop.display()));
+        }
+        for _ in 0..3 {
+            run(&mut app, vec![]);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let gap = app.hot["import-window"].bottom() - app.hot["import-finder"].bottom();
+        assert!(gap < 16.0, "{gap} points of empty space under the footer");
+        app.import = None;
+
         paste(&mut app, &shop);
         assert!(matches!(&app.import.as_ref().unwrap().step, Step::Found(_, 2)));
         click(&mut app, "import-holds");
@@ -1431,5 +1610,51 @@ mod tests {
         let st = app.core.lock();
         assert!(st.holds_repos(&main));
         assert_eq!(st.repos(&main).map(|p| p.name.as_str()).collect::<Vec<_>>(), ["api", "web"]);
+    }
+
+    #[test]
+    fn ticked_repos_from_different_folders_become_one_named_project() {
+        let dir = crate::core::tests::TestDir::new();
+        let [api, web, own] = ["one/api", "two/web", "shop/own"].map(|at| dir.0.join(at));
+        for repo in [&api, &web, &own] {
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+        }
+        let mut app = app(&dir);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let run = |app: &mut App, keys: &[Key]| {
+            let events = keys.iter().map(|&key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }).collect();
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(940.0, 640.0)));
+            let _ = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |_ui| app.import_ui(&ctx));
+        };
+        app.open_project();
+        for folder in ["one", "two"] {
+            app.import.as_mut().unwrap().show(Step::Folder(Then::Project), format!("{}/", dir.0.join(folder).display()));
+            for _ in 0..200 {
+                run(&mut app, &[]);
+                if app.import.as_ref().unwrap().listing.as_ref().is_some_and(|(at, job)| at.ends_with(folder) && job.lock().unwrap().is_some()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            run(&mut app, &[Key::Enter]);
+        }
+        let import = app.import.as_ref().unwrap();
+        assert_eq!(import.ticked, [api.clone(), web.clone()]);
+        assert_eq!(shared_name(&import.ticked, ""), "api and web");
+        assert_eq!(shared_name(&[dir.0.join("one/a"), dir.0.join("one/b")], ""), "one");
+        app.import.as_mut().unwrap().show(Step::Together(Then::Project, "~/".into()), "School".into());
+        run(&mut app, &[Key::Enter]);
+        assert!(app.import.is_none());
+        let main = app.project.clone().unwrap();
+        {
+            let st = app.core.lock();
+            assert_eq!(st.project(&main).unwrap().name, "School");
+            assert_eq!(st.repos(&main).map(|p| p.name.as_str()).collect::<Vec<_>>(), ["api", "web"]);
+        }
+        let taken = app.add_together(&[own.clone(), api], "Other").unwrap_err();
+        assert!(taken.contains("already in School"), "{taken}");
+        assert_eq!(app.core.lock().projects.len(), 3, "nothing is added when one repo is taken");
+        assert!(app.add_together(&[own], "  ").is_err());
     }
 }

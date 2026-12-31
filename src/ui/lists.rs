@@ -365,12 +365,12 @@ impl App {
         }
         (fetch.at, fetch.projects) = (Some(Instant::now()), projects.clone());
         fetch.job = Some(spawn_job(ctx, move || {
-            let homes: Homes = projects.into_iter().filter_map(|(id, path)| Some((id, crate::git::gh_repo_url(&path)?))).collect();
+            let homes: Homes = projects.into_iter().filter_map(|(id, path)| Some((id, github::known(crate::git::gh_repo_url(&path)?)))).collect();
             let mut repos: Vec<String> = homes.iter().map(|(_, url)| url.clone()).collect();
             repos.sort_by_key(|url| url.to_lowercase());
             repos.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
             let found = github::browse(pull, shelf, &repos);
-            (homes, found)
+            (homes.into_iter().map(|(id, url)| (id, github::known(url))).collect(), found)
         }));
     }
 
