@@ -805,7 +805,14 @@ impl Core {
                     let walls = t.map(|t| st.walls(t, core.store.dir())).unwrap_or_default();
                     let own = t.map_or_else(|| settings.provider(), |t| t.provider);
                     let selected = chosen.unwrap_or(settings.pr_provider);
-                    let tries: Vec<(Provider, Settings)> = providers(&st, action, own, selected, &available(&settings, signed, !walls.is_empty()))?
+                    let mut allowed = available(&settings, signed, !walls.is_empty());
+                    if let Some(author) = t.filter(|_| action == Action::Review) {
+                        allowed.retain(|&p| author.independent(p));
+                        if allowed.is_empty() || selected.is_some_and(|p| !author.independent(p)) {
+                            return Err("Review needs a verified different model family. Choose another provider.".to_string());
+                        }
+                    }
+                    let tries: Vec<(Provider, Settings)> = providers(&st, action, own, selected, &allowed)?
                         .into_iter()
                         .map(|by| {
                             let mut settings = settings.clone();
@@ -1222,8 +1229,8 @@ mod tests {
         assert_eq!(first(&st, Action::Explain, Codex, &[Claude, Codex]), Ok(Claude));
         assert_eq!(first(&st, Action::Explain, Codex, &[Codex]), Ok(Codex));
         assert_eq!(providers(&st, Action::Explain, Claude, Some(Codex), &[Claude, Codex]), Ok(vec![Codex]));
-        assert_eq!(super::super::auto_reviewer(&st, Claude, |_| true), Some(Claude));
-        assert_eq!(super::super::auto_reviewer(&st, Agy, |p| p != Claude), Some(Agy));
+        assert_eq!(super::super::auto_reviewer(&st, Claude, |_| true), Some(Agy));
+        assert_eq!(super::super::auto_reviewer(&st, Agy, |p| p != Claude), Some(Codex));
     }
 
     #[test]

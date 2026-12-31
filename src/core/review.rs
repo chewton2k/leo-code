@@ -106,9 +106,38 @@ pub(crate) fn reviewer_for(provider: Provider) -> Provider {
     }
 }
 
+impl Thread {
+    pub(crate) fn independent(&self, reviewer: Provider) -> bool {
+        if reviewer == Provider::Copilot || reviewer == self.provider {
+            return false;
+        }
+        if self.provider != Provider::Copilot {
+            return true;
+        }
+        !self.served_models.is_empty() && self.served_models.iter().all(|id| {
+            let name = id.to_ascii_lowercase();
+            let model = name.rsplit('/').next().unwrap_or_default();
+            let family = if model.starts_with("claude-") {
+                Provider::Claude
+            } else if model.starts_with("gpt-") || model.starts_with("codex-") || model.starts_with("o3") || model.starts_with("o4-") {
+                Provider::Codex
+            } else if model.starts_with("gemini-") {
+                Provider::Agy
+            } else {
+                return false;
+            };
+            family != reviewer && matches!(reviewer, Provider::Claude | Provider::Codex)
+        })
+    }
+}
+
 impl Core {
     pub fn second_review(self: &Arc<Self>, thread: &str, by: Provider, root: String, files: Vec<FileChange>) {
         self.ensure_loaded(thread);
+        if !self.lock().thread(thread).is_some_and(|t| t.independent(by)) {
+            self.notice(thread, "Review skipped. Choose a reviewer from a verified different model family.");
+            return;
+        }
         let mut item = Item::new(Kind::Review { by, state: Reviewed::Running }, REVIEW_TITLE);
         let pending = ReviewData {
             files: files.iter().map(|f| ReviewFile { path: f.path.clone(), added: f.added, removed: f.removed, ..Default::default() }).collect(),

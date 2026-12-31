@@ -1691,7 +1691,6 @@ fn usage_json(state: &State, core: &Core) -> Value {
                 "id": p.name(),
                 "label": p.label(),
                 "short": p.short_label(),
-                "canWall": p.can_wall(), "canFix": p.can_fix(), "canSteer": p.supports_steer(),
                 "limits": limits,
             })
         })
@@ -1784,7 +1783,8 @@ fn set_cached_totals(remote: &Remote, cwd: &str, found: Option<(usize, usize)>) 
 
 fn plan_offer_json(state: &State, signed: [bool; Provider::ALL.len()], t: &Thread) -> Value {
     let Some(steps) = crate::core::opinion::plan_offer(t) else { return Value::Null };
-    let reviewers = crate::core::pr_helper::available(&state.settings, signed, false);
+    let mut reviewers = crate::core::pr_helper::available(&state.settings, signed, false);
+    reviewers.retain(|&p| t.independent(p));
     let Some(by) = crate::core::auto_reviewer(state, t.provider, |p| reviewers.contains(&p)) else {
         return Value::Null;
     };
@@ -4760,7 +4760,7 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                         let state = core.lock();
                         let t = visible(&state, id).ok_or(404u16)?;
                         let allowed = crate::core::pr_helper::available(&state.settings, signed, false);
-                        if !allowed.contains(&by) {
+                        if !allowed.contains(&by) || !t.independent(by) {
                             return Err(409);
                         }
                         let offer = crate::core::opinion::plan_offer(t).is_some();
@@ -6141,6 +6141,13 @@ mod tests {
         assert_eq!(code, 200);
         let providers = listed["providers"].as_array().unwrap();
         assert_eq!(providers.len(), 3);
+        r.core.update(|st| st.settings.copilot.enabled = true);
+        let rows = r.get("/api/threads").1;
+        let copilot = rows["providers"].as_array().unwrap().iter().find(|p|p["id"]=="copilot").unwrap();
+        assert_eq!(copilot["models"][0]["id"], "copilot:auto");
+        assert_eq!(copilot["canWall"], false);
+        assert_eq!(r.post("model", json!({"provider":"copilot","model":"copilot:auto"})), 202);
+        assert_eq!(r.post("model", json!({"provider":"copilot","model":"gpt-test"})), 400);
         assert!(providers.iter().any(|p| p["id"] == "claude" && p["models"].as_array().unwrap().iter().any(|m| m["id"] == "claude-sonnet-5-6")));
         assert!(providers.iter().any(|p| p["id"] == "codex" && p["models"][0]["id"] == "gpt-test"));
         assert!(providers.iter().any(|p| p["id"] == "agy" && p["efforts"].as_array().unwrap().iter().any(|e| e["id"] == "medium")));
@@ -6170,6 +6177,7 @@ mod tests {
         r.core.cancel(&created);
 
         r.core.edit(&r.id, |t| t.walled = true);
+        assert_eq!(r.post("model", json!({"provider":"copilot","model":"copilot:auto"})), 403);
         assert_eq!(r.post("model", json!({"provider": "agy", "model": "gemini-helium", "effort": "medium"})), 403);
         assert_eq!(r.core.lock().thread(&r.id).unwrap().provider, Provider::Claude);
         r.core.edit(&r.id, |t| t.status = Status::Running);
@@ -7954,11 +7962,11 @@ mod tests {
             t.items = vec![Item::new(Kind::User, "Plan this change"), Item::new(Kind::Assistant, plan_reply)];
         });
         let offer = r.read()["thread"]["planOffer"].clone();
-        assert_eq!(offer, json!({"steps": ["First step", "Second step"], "by": "claude", "reviewers": ["claude", "codex"]}));
+        assert_eq!(offer, json!({"steps": ["First step", "Second step"], "by": "claude", "reviewers": ["claude"]}));
         assert_eq!(r.post("plan", json!({"action": "ask", "by": "agy"})), 409);
         r.core.update(|st| st.settings.claude.enabled = false);
         assert_eq!(r.post("plan", json!({"action": "ask", "by": "claude"})), 409);
-        assert_eq!(r.read()["thread"]["planOffer"]["by"], json!("codex"));
+        assert!(r.read()["thread"]["planOffer"].is_null());
         r.core.update(|st| st.settings.claude.enabled = true);
         r.core.edit(&r.id, |t| t.walled = true);
         assert_eq!(r.post("plan", json!({"action": "build"})), 403);

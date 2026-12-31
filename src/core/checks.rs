@@ -11,14 +11,14 @@ pub(super) fn plan(st: &State, t: &Thread) -> Option<Checks> {
     t.harness.once.clone().or_else(|| Some(project.checks.clone())).filter(|c| !c.is_off())
 }
 
-fn reviewer(st: &State, by: ReviewBy, author: Provider) -> Option<Provider> {
+fn reviewer(st: &State, by: ReviewBy, author: &Thread) -> Option<Provider> {
     match by {
         ReviewBy::Off => None,
-        ReviewBy::Auto => super::auto_reviewer(st, author, |_| true).or(Some(super::review::reviewer_for(author))),
+        ReviewBy::Auto => super::auto_reviewer(st, author.provider, |p| author.independent(p)),
         ReviewBy::Claude => Some(Provider::Claude),
         ReviewBy::Codex => Some(Provider::Codex),
         ReviewBy::Agy => Some(Provider::Agy),
-    }
+    }.filter(|&p| st.settings.prefs(p).enabled && author.independent(p))
 }
 
 pub(crate) fn fix_request(cmd: &str, output: &str) -> String {
@@ -122,7 +122,7 @@ impl Core {
                 return;
             }
             let base = last_request(&t.items).and_then(|i| i.snapshot.as_deref()).and_then(|s| s.split('@').next()).map(str::to_owned);
-            let then = reviewer(&st, plan.review, t.provider);
+            let then = reviewer(&st, plan.review, t);
             (plan, dir, base, t.harness.edited, then)
         };
         let (core, thread) = (self.clone(), thread.to_string());
@@ -133,6 +133,9 @@ impl Core {
             }
             if !plan.command.is_empty() && !core.run_check(&thread, turn, &dir, None, &plan.command, then) {
                 return;
+            }
+            if then.is_none() && plan.review != ReviewBy::Off && core.still(&thread, turn) {
+                core.notice(&thread, "Review skipped. No enabled reviewer with a verified different model family.");
             }
             if let (Some(by), Some(files)) = (then, files)
                 && core.still(&thread, turn)

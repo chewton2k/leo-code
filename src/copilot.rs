@@ -878,6 +878,21 @@ mod tests {
     }
 
     #[test]
+    fn independent_review_uses_every_served_family() {
+        let h = host();
+        h.core.edit(&h.id, |t| {
+            assert!(!t.independent(Provider::Claude));
+            t.served_models = vec!["claude-sonnet-4.6".into()];
+            assert!(t.independent(Provider::Codex));
+            assert!(!t.independent(Provider::Claude));
+            t.served_models.push("gpt-5".into());
+            assert!(!t.independent(Provider::Codex));
+            t.served_models = vec!["unknown".into()];
+            assert!(!Provider::ALL.into_iter().any(|p|t.independent(p)));
+        });
+    }
+
+    #[test]
     fn gate_denies_malformed_unknown_restricted_and_cancelled_calls() {
         let h = host();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
