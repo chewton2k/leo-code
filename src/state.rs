@@ -1352,7 +1352,7 @@ pub struct Settings {
     pub codex: ProviderPrefs,
     pub agy: ProviderPrefs,
     pub copilot: ProviderPrefs,
-    pub copilot_overage: Option<String>,
+    pub copilot_unattended: Option<String>,
     /// Ordered priority chain for default provider choice and automatic fallback on limits/errors.
     pub provider_order: Vec<Provider>,
     /// Automatically move to the next enabled provider in `provider_order` when a limit or send error hits.
@@ -1496,7 +1496,7 @@ impl Default for Settings {
             usage_warn: 90,
             claude: ProviderPrefs::default(),
             codex: ProviderPrefs::default(),
-            copilot_overage: None,
+            copilot_unattended: None,
             copilot: ProviderPrefs { enabled: false, ..ProviderPrefs::default() },
             agy: ProviderPrefs { enabled: false, ..ProviderPrefs::default() },
             provider_order: Provider::ALL.into_iter().filter(|&p| p != Provider::Copilot).collect(),
@@ -1660,7 +1660,7 @@ impl State {
         match provider {
             Provider::Claude => self.claude_limits.iter().any(|(window, used, at)| matches!(window.as_str(), "five_hour" | "seven_day") && full(*used, *at)),
             Provider::Codex => self.codex_limits.as_ref().is_some_and(|l| full(l.used_percent, l.resets_at)),
-            Provider::Copilot => self.copilot.as_ref().is_some_and(|q| q.fresh(now) && q.left <= 0.0),
+            Provider::Copilot => self.copilot.as_ref().is_some_and(|q| q.at_most(0.0, now)),
             Provider::Agy => self.agy_limits.iter().any(|(_, used, at)| full(*used, *at)),
         }
     }

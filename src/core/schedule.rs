@@ -158,10 +158,10 @@ impl Core {
             let target = s.target.as_ref().and_then(|t| st.thread(t));
             let provider = target.map_or(s.provider, |t| t.provider);
             let moves = target.map_or(s.model == AUTO, |t| if retargets(t, s) && !t.busy() && t.resume_at.is_none() { s.model == AUTO } else { t.auto });
-            if moves && !st.settings.auto_providers().into_iter().any(|p| running_out(&st,p).is_none() && (p != Provider::Copilot || crate::copilot::available(&st))) {
+            if moves && !st.settings.auto_providers().into_iter().any(|p| if p == Provider::Copilot { crate::copilot::available(&st) } else { running_out(&st, p).is_none() }) {
                 Some("Skipped a run: Auto has no eligible provider with more than 5% left.".into())
-            } else if !moves && provider == Provider::Copilot && !crate::copilot::available(&st) {
-                Some("Skipped a run: Copilot needs fresh monthly quota above 5% and additional paid usage disabled at GitHub.".into())
+            } else if !moves && provider == Provider::Copilot {
+                crate::copilot::refusal(&st).map(|why| format!("Skipped a run: {why}"))
             } else {
                 running_out(&st, provider)
                     .filter(|_| !moves && !matches!(s.cadence, Cadence::Once { .. }))
@@ -827,7 +827,26 @@ mod tests {
         run.model = "copilot:auto".into();
         let slot = create(&core, run, 1_800_000_000);
         assert!(core.fire_due(slot).is_empty());
-        assert!(get(&core).note.contains("fresh monthly quota"));
+        assert!(get(&core).note.contains("not known yet"));
+    }
+
+    #[test]
+    fn an_auto_run_goes_ahead_on_a_spent_copilot_only_with_unattended_use_on() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        core.update(|st| {
+            st.settings.claude.enabled = false;
+            st.settings.codex.enabled = false;
+            st.settings.agy.enabled = false;
+            st.settings.copilot.enabled = true;
+            st.copilot = Some(crate::copilot::tests::spent_but_paid());
+        });
+        let auto = Schedule { provider: Provider::Copilot, model: AUTO.into(), ..schedule(&project, Cadence::Hours(1), None) };
+        assert!(!core.plan_left(&auto));
+        core.update(|st| st.settings.copilot_unattended = Some("me@github.com".into()));
+        assert!(core.plan_left(&auto));
+        core.update(|st| st.settings.claude.enabled = true);
+        assert_eq!(super::super::auto_start(&core.lock()).unwrap().0, Provider::Claude);
     }
 
     #[test]

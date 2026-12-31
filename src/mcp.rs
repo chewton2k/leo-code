@@ -840,11 +840,11 @@ fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, auto: bool)
     let st = core.lock();
     let mut enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled && (p != Provider::Copilot || crate::copilot::available(&st)) && !(auto && st.settings.auto_skip.contains(&p))).collect();
     if enabled.is_empty() {
-        return Err("delegation is disabled in settings".into());
+        return Err(crate::copilot::refusal(&st).filter(|_| st.settings.copilot.enabled).unwrap_or_else(|| "delegation is disabled in settings".into()));
     }
     let now = unix_now();
     if enabled.iter().any(|&p| !st.spent(p, now)) {
-        enabled.retain(|&p| !st.spent(p, now));
+        enabled.retain(|&p| !st.spent(p, now) || (p == Provider::Copilot && provider == Some(p) && crate::copilot::may_overspend(&st)));
     }
     let forced = match provider {
         Some(p) if enabled.contains(&p) => Some(p),
@@ -859,6 +859,9 @@ fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, auto: bool)
         let why = if !st.settings.prefs(p).enabled {
             "is disabled"
         } else if !enabled.contains(&p) {
+            if let Some(why) = crate::copilot::refusal(&st).filter(|_| p == Provider::Copilot) {
+                return Some(format!("{}. Routed this worker to {}.", why.trim_end_matches('.'), routed.name()));
+            }
             "is at its usage limit"
         } else {
             return None;
@@ -1446,11 +1449,10 @@ fn delegate(
             .and_then(|p| p.effort.clone())
             .filter(|e| core.lock().efforts(prov, &model).contains(e))
             .unwrap_or_else(|| effort.into());
-        if prov == Provider::Copilot {
-            let st = core.lock();
-            if !crate::copilot::available(&st) {
-                return Err("Copilot workers require fresh monthly quota above 5% and paid overage disabled at GitHub".to_string().into());
-            }
+        if prov == Provider::Copilot
+            && let Some(why) = crate::copilot::refusal(&core.lock())
+        {
+            return Err(why.into());
         }
         if isolate && worktree.is_none() {
             // A checkout can run hooks. Check the key and limits again when it returns.
@@ -2968,6 +2970,17 @@ mod tests {
         assert_eq!(routed("large", None), (Codex, None));
         c.update(|st| st.codex_limits = full(later));
         assert_eq!(routed("small", None), (Codex, None), "with every provider spent the usual pick stands");
+        c.update(|st| {
+            (st.codex_limits, st.claude_limits) = (None, vec![]);
+            st.settings.copilot.enabled = true;
+            st.copilot = Some(crate::copilot::tests::spent_but_paid());
+        });
+        let (provider, note) = routed("small", Some(Provider::Copilot));
+        assert_eq!(provider, Codex);
+        assert!(note.unwrap().contains("Unattended use"));
+        c.update(|st| st.settings.copilot_unattended = Some("me@github.com".into()));
+        assert_eq!(routed("small", Some(Provider::Copilot)), (Provider::Copilot, None));
+        assert_eq!(routed("small", None), (Codex, None));
     }
 
     #[test]
