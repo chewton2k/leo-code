@@ -7,17 +7,20 @@ pub(super) struct Listed<'a> {
 }
 
 const PICTURE_SIDE: u32 = 8000;
+const PICTURE_PIXELS: u64 = 200_000_000;
 
 fn shrunk(dir: &std::path::Path, path: &str) -> Option<String> {
     let heavy = std::fs::metadata(path).ok()?.len() > claude::IMAGE_CAP;
-    if !heavy && !image::image_dimensions(path).is_ok_and(|(w, h)| w.max(h) > PICTURE_SIDE) {
+    let (wide, tall) = image::image_dimensions(path).unwrap_or((2000, 2000));
+    if !heavy && wide.max(tall) <= PICTURE_SIDE || u64::from(wide) * u64::from(tall) > PICTURE_PIXELS {
         return None;
     }
+    let side = wide.max(tall).min(2000).to_string();
     let dir = dir.join("attachments");
     std::fs::create_dir_all(&dir).ok()?;
     let out = dir.join(format!("{}.jpg", uuid::Uuid::new_v4()));
     let mut sips = std::process::Command::new("/usr/bin/sips");
-    sips.args(["-Z", "2000", "-s", "format", "jpeg", path, "--out"]).arg(&out);
+    sips.args(["-Z", &side, "-s", "format", "jpeg", path, "--out"]).arg(&out);
     let _ = crate::env::run_capped(&mut sips, std::time::Duration::from_secs(20), 4 << 10);
     let made = std::fs::metadata(&out).is_ok_and(|m| m.len() > 0 && m.len() <= claude::IMAGE_CAP);
     if !made {
@@ -287,7 +290,7 @@ mod tests {
             let out = shrunk(&dir.0, &at(big)).expect(big);
             assert!(std::fs::metadata(&out).unwrap().len() <= claude::IMAGE_CAP);
             let (w, h) = image::image_dimensions(&out).unwrap();
-            assert!(w.max(h) <= 2000, "{big}: {w}x{h}");
+            assert_eq!(w.max(h), if big == "big.png" { 1700 } else { 2000 }, "{big}: {w}x{h}");
         }
         for kept in ["small.png", "broken.png", "missing.png"] {
             assert_eq!(shrunk(&dir.0, &at(kept)), None, "{kept}");

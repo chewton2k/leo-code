@@ -473,15 +473,16 @@ fn split(ui: &mut Ui, file: &FileChange, range: Range<usize>, gutter: f32, wrap:
     let offset = (view.left() - ui.cursor().left()).max(0.0);
     let single = ui.fonts_mut(|f| f.row_height(&code_mono(12.0))) + 4.0;
     for (old, new) in pairs {
-        let galleys = [old, new].map(|idx| idx.map(|idx| {
+        let lay = |ui: &Ui, idx: usize| {
             let line = &file.lines[idx];
             let mut job = code(line.get(1..).unwrap_or(""), changes::diff_colors(line).0, marks.get(&idx).cloned());
             if wrap {
                 job.wrap.max_width = text_width;
             }
             ui.fonts_mut(|f| f.layout_job(job))
-        }));
-        let height = galleys.iter().flatten().filter(|_| wrap).map(|g| g.size().y + 4.0).fold(single, f32::max);
+        };
+        let wrapped = [old, new].map(|idx| idx.filter(|_| wrap).map(|idx| lay(ui, idx)));
+        let height = wrapped.iter().flatten().map(|g| g.size().y + 4.0).fold(single, f32::max);
         let (slot, _) = ui.allocate_exact_size(vec2(view.width() + overflow, height), Sense::hover());
         let row = Rect::from_min_size(pos2(view.left(), slot.top()), vec2(view.width(), height));
         for (side, idx) in [old, new].into_iter().enumerate() {
@@ -499,9 +500,8 @@ fn split(ui: &mut Ui, file: &FileChange, range: Range<usize>, gutter: f32, wrap:
                 continue;
             }
             let text = Rect::from_min_max(pos2(column.left() + gutter + 8.0, column.top()), pos2(column.right() - 6.0, column.bottom()));
-            if let Some(galley) = galleys[side].clone() {
-                ui.painter().with_clip_rect(text.intersect(ui.clip_rect())).galley(pos2(text.left() - offset, column.top() + 2.0), galley, fg);
-            }
+            let galley = wrapped[side].clone().unwrap_or_else(|| lay(ui, idx));
+            ui.painter().with_clip_rect(text.intersect(ui.clip_rect())).galley(pos2(text.left() - offset, column.top() + 2.0), galley, fg);
             if side == 1 || line.starts_with('-') {
                 let plus = Rect::from_min_size(column.left_top() + vec2(2.0, 0.0), vec2(20.0, single));
                 notes.add(ui, file, idx, column, plus, p().tint);

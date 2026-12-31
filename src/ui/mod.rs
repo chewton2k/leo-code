@@ -141,6 +141,7 @@ pub struct App {
     worktree: bool,
     seeded_choice: Option<(String, Option<composer::Choice>)>,
     seeded_worktree: Option<(String, bool)>,
+    copy_picks: HashMap<String, bool>,
     own_choice: Option<composer::Choice>,
     /// ⌃O: thinking rows and expanded tool output. Per session, not a setting.
     details: bool,
@@ -419,6 +420,7 @@ impl App {
             worktree: false,
             seeded_choice: None,
             seeded_worktree: None,
+            copy_picks: HashMap::new(),
             own_choice: None,
             details: false,
             draft: String::new(),
@@ -720,6 +722,7 @@ impl App {
             self.drawer_shells.discard_shown();
         }
         drop(st);
+        self.copy_picks.remove(self.project.as_deref().unwrap_or_default());
         self.unseed();
         self.show_agents = false;
         self.show_settings = false;
@@ -775,7 +778,7 @@ impl App {
         let project = self.project.clone().unwrap_or_default();
         let (choice, worktree) = {
             let st = self.core.lock();
-            let worktree = self.picked().is_some() || st.starts_in_copy(&project);
+            let worktree = self.copy_picks.get(&project).copied().unwrap_or_else(|| self.picked().is_some() || st.starts_in_copy(&project));
             ((project.clone(), st.model_override(&project).cloned()), (project.clone(), worktree))
         };
         if self.seeded_choice.as_ref() != Some(&choice) {
@@ -790,6 +793,11 @@ impl App {
             self.worktree = worktree.1;
             self.seeded_worktree = Some(worktree);
         }
+    }
+
+    fn pick_copy(&mut self, worktree: bool) {
+        self.worktree = worktree;
+        self.copy_picks.insert(self.project.clone().unwrap_or_default(), worktree);
     }
 
     fn unseed(&mut self) {
@@ -889,6 +897,9 @@ impl App {
             return;
         }
         let picked = self.project.as_ref().filter(|_| self.thread.is_none()).and_then(|p| self.picked.remove(p));
+        if self.thread.is_none() {
+            self.copy_picks.remove(&project);
+        }
         let raw_text = text.clone();
         let text = picked.as_ref().map_or_else(|| text.clone(), |p| format!("{}\n\n{text}", p.block));
         let id = match &self.thread {
@@ -2457,10 +2468,22 @@ mod tests {
 
         app.core.update(|st| st.settings.separate_copy = true);
         app.sync_draft();
+        assert!(!app.worktree, "a folder without Git cannot start in a copy");
+        let folder = app.core.lock().project(&plain).unwrap().path.clone();
+        std::fs::create_dir_all(format!("{folder}/.git")).unwrap();
+        app.sync_draft();
+        assert!(!app.worktree, "nor can a repository with no commit");
+        std::fs::write(format!("{folder}/.git/packed-refs"), "").unwrap();
+        app.sync_draft();
         assert!(app.worktree, "the global default reaches a project with no choice of its own");
-        app.worktree = false;
+        app.pick_copy(false);
         app.sync_draft();
         assert!(!app.worktree, "your pick for this thread stays");
+        app.select_project(set.clone());
+        app.sync_draft();
+        app.select_project(plain.clone());
+        app.sync_draft();
+        assert!(!app.worktree, "and it is still there when you come back to the project");
         app.new_thread();
         app.sync_draft();
         assert!(app.worktree, "the next thread starts from the default again");

@@ -727,8 +727,9 @@ impl App {
             ui.add(egui::Label::new(small("It has no checks yet, so leo will not merge it on its own.")).wrap());
         }
         if asking && merge && !watch.merge {
+            let method = self.core.lock().settings.merge_method;
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(format!("Merge #{} into {} as soon as its checks pass?", pr.number, pr.base)).size(SMALL).color(p().warn)).wrap());
+            ui.add(egui::Label::new(RichText::new(format!("{} #{} into {} as soon as its checks pass?", method.action(), pr.number, pr.base)).size(SMALL).color(p().warn)).wrap());
             ui.horizontal(|ui| {
                 let on = ui.add(primary_button("Turn on"));
                 self.hot.insert("pr-ready-yes", on.rect);

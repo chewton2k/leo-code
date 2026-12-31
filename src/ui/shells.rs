@@ -224,10 +224,10 @@ fn halves(rect: egui::Rect, beside: bool) -> (egui::Rect, egui::Rect) {
     }
 }
 
-fn closing_terminal(trash: &egui::Response, shells: &Shells, active: u64, hot: &mut HashMap<&'static str, egui::Rect>) -> Option<u64> {
+fn closing_terminal(trash: &egui::Response, shells: &Shells, path: &str, active: u64, hot: &mut HashMap<&'static str, egui::Rect>) -> Option<(String, u64)> {
     let busy = trash.clicked().then(|| shells.live.get(&active).and_then(Terminal::busy_with));
     if busy == Some(None) {
-        return Some(active);
+        return Some((path.into(), active));
     }
     let popup = egui::Popup::from_response(trash)
         .open_memory(busy.is_some().then_some(egui::SetOpenCommand::Bool(true)))
@@ -235,11 +235,11 @@ fn closing_terminal(trash: &egui::Response, shells: &Shells, active: u64, hot: &
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     let id = popup.get_id();
     if let Some(Some(command)) = busy {
-        trash.ctx.data_mut(|d| d.insert_temp(id, (active, command)));
+        trash.ctx.data_mut(|d| d.insert_temp(id, (path.to_string(), active, command)));
     }
     let mut closed = None;
     popup.show(|ui| {
-        let Some((shell, command)) = ui.data(|d| d.get_temp::<(u64, String)>(id)) else { return };
+        let Some((path, shell, command)) = ui.data(|d| d.get_temp::<(String, u64, String)>(id)) else { return };
         ui.set_width(244.0);
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.label(RichText::new("Close this terminal?").font(medium(14.0)).color(p().text));
@@ -249,7 +249,7 @@ fn closing_terminal(trash: &egui::Response, shells: &Shells, active: u64, hot: &
             let close = ui.add(egui::Button::new(RichText::new("Close").font(medium(13.0)).color(p().page)).fill(p().danger).stroke(Stroke::NONE).corner_radius(8).min_size(egui::vec2(0.0, 28.0)));
             hot.insert("term-close-confirm", close.rect);
             if close.clicked() {
-                closed = Some(shell);
+                closed = Some((path, shell));
             }
             if ui.add(egui::Button::new(RichText::new("Cancel").font(medium(13.0)).color(p().text)).corner_radius(8).min_size(egui::vec2(0.0, 28.0))).clicked() || closed.is_some() {
                 egui::Popup::close_id(ui.ctx(), id);
@@ -536,8 +536,8 @@ impl App {
                 folder.show_group(at);
                 shells.grab = true;
             }
-            if let Some(id) = trash.and_then(|trash| closing_terminal(&trash, shells, active, &mut self.hot)) {
-                shells.kill(path, id);
+            if let Some((path, id)) = trash.and_then(|trash| closing_terminal(&trash, shells, path, active, &mut self.hot)) {
+                shells.kill(&path, id);
                 if drawer && !shells.has_shell() {
                     shells.wants_focus = false;
                     self.focus_composer = true;

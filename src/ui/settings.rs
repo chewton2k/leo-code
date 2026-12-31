@@ -211,6 +211,10 @@ fn reset_arrow(ui: &mut Ui, label: &str, changed: bool) -> bool {
 }
 
 fn reset_label(ui: &mut Ui, label: &str, note: &str, changed: bool) -> bool {
+    if note.is_empty() && !changed {
+        label_with_note(ui, label, note);
+        return false;
+    }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add(egui::Label::new(RichText::new(label).color(p().text)).wrap());
@@ -1383,7 +1387,15 @@ impl App {
     fn appearance_page(&mut self, ui: &mut Ui) {
         let saved = self.core.lock().settings.clone();
         let mut next = saved.clone();
-        section(ui, "Theme", |ui| {
+        ui.add_space(24.0);
+        ui.horizontal(|ui| {
+            settings_label(ui, "Theme");
+            if reset_arrow(ui, "Theme", next.theme != DEFAULTS.theme) {
+                next.theme = DEFAULTS.theme.clone();
+            }
+        });
+        ui.add_space(8.0);
+        settings_rows(ui, |ui| {
             ui.add_space(14.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(14.0, 14.0);
@@ -1422,7 +1434,9 @@ impl App {
             let r = ui.cursor();
             ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
             ui.add_space(12.0);
-            label_with_note(ui, "Background", "Scene shown behind threads in dark mode");
+            if reset_label(ui, "Background", "Scene shown behind threads in dark mode", saved.background != DEFAULTS.background) {
+                next.background = DEFAULTS.background.clone();
+            }
             ui.add_space(10.0);
             let gap = 12.0;
             let cols = if ui.available_width() < 420.0 { 2 } else { 3 };

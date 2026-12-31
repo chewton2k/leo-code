@@ -1775,11 +1775,11 @@ impl App {
                     menu_list(ui);
                     let lead = |glyph| Some(ico(glyph).size(14.0).color(p().muted).into());
                     if menu_choice(ui, lead(icon::FOLDER), "This folder", "", !self.worktree).on_hover_text("Run directly in the project folder").clicked() {
-                        self.worktree = false;
+                        self.pick_copy(false);
                         ui.close();
                     }
                     if menu_choice(ui, lead(icon::GIT_BRANCH), "Separate copy", "", self.worktree).on_hover_text("Run in its own git worktree and branch").clicked() {
-                        self.worktree = true;
+                        self.pick_copy(true);
                         ui.close();
                     }
                 });

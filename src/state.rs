@@ -277,7 +277,8 @@ impl Item {
     pub(crate) fn failed(&self, provider: Provider) -> bool {
         self.done
             && match provider {
-                Provider::Claude | Provider::Agy | Provider::Copilot => self.detail.starts_with("[tool failed]\n"),
+                _ if self.detail.starts_with("[tool failed]\n") => true,
+                Provider::Claude | Provider::Agy | Provider::Copilot => false,
                 Provider::Codex => self.text.starts_with("$ ") && self
                     .detail
                     .lines()
@@ -1674,7 +1675,8 @@ impl State {
     }
 
     pub fn starts_in_copy(&self, project: &str) -> bool {
-        self.over(project, |o| o.worktree).unwrap_or(self.settings.separate_copy)
+        self.over(project, |o| o.worktree)
+            .unwrap_or_else(|| self.settings.separate_copy && self.project(project).is_some_and(|p| crate::git::has_commits(&p.path)))
     }
 
     pub fn autonomous(&self, t: &Thread) -> bool {
