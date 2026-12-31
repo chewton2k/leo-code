@@ -188,6 +188,9 @@ impl App {
             centres.push((section, rect.center().y));
             covered = covered.union(rect);
         }
+        if let Some(line) = self.setup_line(ui) {
+            covered = covered.union(line);
+        }
         if covered.is_positive() {
             ui.painter().set(sheet, egui::Shape::Vec(vec![
                 lift().as_shape(covered, 14).into(),
@@ -214,7 +217,6 @@ impl App {
             let keys: Vec<String> = order.iter().map(|section| section.key().to_string()).collect();
             self.core.update(|st| st.settings.panel_order = keys);
         }
-        self.setup_line(ui);
     }
 }
 

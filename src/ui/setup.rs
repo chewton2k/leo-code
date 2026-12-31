@@ -205,29 +205,36 @@ impl App {
         }
     }
 
-    pub(super) fn setup_line(&mut self, ui: &mut Ui) {
-        let Some(project) = self.focused.as_ref().map(|(_, t)| t.project.clone()).filter(|p| !p.is_empty()) else { return };
+    pub(super) fn setup_line(&mut self, ui: &mut Ui) -> Option<egui::Rect> {
+        let project = self.focused.as_ref().map(|(_, t)| t.project.clone()).filter(|p| !p.is_empty())?;
         let open = self.setup_lines(ui.ctx(), &project).iter().filter(|l| l.tone == Tone::Warn).count();
         if open == 0 {
-            return;
+            return None;
         }
         let words = format!("{open} setup item{} to fix", if open == 1 { "" } else { "s" });
-        ui.add_space(8.0);
-        let line = row_of(ui, 34.0, &words, false, 0.0, |ui| {
-            ui.style_mut().interaction.selectable_labels = false;
-            ui.label(ico(icon::WARNING).color(p().warn));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("Open").size(12.0).color(p().muted));
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(&words).size(12.5).color(p().muted)).truncate());
+        let card = Frame::new().stroke(Stroke::new(1.0, Color32::TRANSPARENT)).inner_margin(Margin::symmetric(6, 4));
+        let shown = card.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let top = ui.cursor().top() - 2.0;
+            ui.painter().hline(ui.max_rect().x_range().shrink(8.0), top, Stroke::new(1.0, p().line));
+            ui.add_space(4.0);
+            let line = row_of(ui, 30.0, &words, false, 0.0, |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
+                ui.label(ico(icon::WARNING).color(p().warn));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("Open").size(12.0).color(p().muted));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&words).size(12.5).color(p().text)).truncate());
+                    });
                 });
             });
+            self.hot.insert("setup-line", line.rect);
+            if line.clicked() {
+                let ctx = ui.ctx().clone();
+                self.open_project_settings(&ctx, &project);
+            }
         });
-        self.hot.insert("setup-line", line.rect);
-        if line.clicked() {
-            let ctx = ui.ctx().clone();
-            self.open_project_settings(&ctx, &project);
-        }
+        Some(shown.response.rect)
     }
 }
 
