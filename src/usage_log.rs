@@ -364,6 +364,12 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
 
     let mut agy_files = Vec::new();
     collect_files(&home.join(".gemini/antigravity-cli/conversations"), "db", false, &mut agy_files)?;
+    let mut confined = Vec::new();
+    for thread in fs::read_dir(store.dir().join("agy")).into_iter().flatten().flatten() {
+        collect_files(&thread.path().join("gemini/antigravity-cli/conversations"), "db", false, &mut confined)?;
+    }
+    confined.sort();
+    agy_files.extend(confined);
     let seen: HashSet<_> = claude_files.iter().chain(&codex_files).chain(&agy_files).map(|path| path.to_string_lossy()).collect();
 
     let mut claude: HashMap<u64, Row> = HashMap::new();
@@ -458,6 +464,7 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
         rows.extend(rollout.counts[inherited..].iter().map(|count| count.row.clone()));
     }
 
+    let mut counted = HashSet::new();
     for path in &agy_files {
         let Ok((stamp, wal)) = sqlite_stamp(path) else { continue };
         let modified = wal.map_or(stamp.mtime_secs, |wal| wal.mtime_secs.max(stamp.mtime_secs));
@@ -473,7 +480,7 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
             Ok(CachedData::Rows(rows))
         });
         if let Some(CachedData::Rows(parsed)) = data {
-            rows.extend(parsed.iter().cloned());
+            rows.extend(parsed.iter().filter(|row| counted.insert((row.session.clone(), row.at, row.model.clone()))).cloned());
         }
     }
 
@@ -1678,6 +1685,14 @@ mod tests {
         assert_eq!(r.tokens.cache_write, 30);
         assert_eq!(r.tokens.cache_read, 400);
         assert_eq!(r.tokens.thinking, 25);
+
+        let private = store.dir().join("agy/thread/gemini/antigravity-cli/conversations");
+        fs::create_dir_all(&private).unwrap();
+        fs::copy(&db_path, private.join("conv-42.db")).unwrap();
+        assert_eq!(scan_fixture(home, &store, since).len(), 1);
+        fs::copy(&db_path, private.join("conv-7.db")).unwrap();
+        assert_eq!(scan_fixture(home, &store, since).len(), 2);
+        fs::remove_dir_all(store.dir().join("agy")).unwrap();
 
         build_sqlite_fixture(&db_path, "PRAGMA journal_mode=WAL;");
         let before = scan_fixture(home, &store, since);
