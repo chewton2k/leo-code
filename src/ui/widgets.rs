@@ -1205,7 +1205,7 @@ pub(super) fn reported_plan_limits(st: &State, provider: Provider) -> Vec<(Strin
         Provider::Agy => st.agy_limits.clone(),
         Provider::Codex => {
             let windows = if st.codex_windows.is_empty() { st.codex_limits.iter().collect::<Vec<_>>() } else { st.codex_windows.iter().collect() };
-            windows.into_iter().map(|l| (match l.window_mins { Some(300) => "5h".into(), Some(10080) => "7d".into(), Some(n) => format!("{n}m"), None => "plan".into() }, l.used_percent, l.resets_at)).collect()
+            windows.into_iter().map(|l| (match l.window_mins { Some(300) => "5h".into(), Some(10080) => "7d".into(), Some(1440) => "24h".into(), Some(n) => format!("{n}m"), None => "plan".into() }, l.used_percent, l.resets_at)).collect()
         }
     };
     let mut rows: Vec<_> = ["5h", "7d"].into_iter().map(|window| {

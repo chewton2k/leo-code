@@ -502,6 +502,8 @@ pub struct Until {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Harness {
     #[serde(default)]
+    pub runs: Vec<ScheduledRun>,
+    #[serde(default)]
     pub plan: Vec<Step>,
     #[serde(default)]
     pub goal: Option<Goal>,
@@ -945,6 +947,23 @@ impl Thread {
     pub fn busy(&self) -> bool {
         matches!(self.status, Status::Running | Status::WaitingApproval | Status::Stopping)
     }
+    pub fn did_not_finish(&self) -> bool {
+        matches!(self.status, Status::Failed | Status::Cancelled) || self.last_turn_stopped
+    }
+    pub(crate) fn take_over_runs(&mut self, request: &str, images: &[String]) {
+        let failed = self.did_not_finish();
+        for run in &mut self.harness.runs {
+            match run.phase {
+                RunPhase::Active => run.phase = RunPhase::Ended { failed },
+                RunPhase::Waiting if run.prompt == request && images.is_empty() => run.phase = RunPhase::Active,
+                _ => {}
+            }
+        }
+    }
+    pub fn mid_step(&self) -> bool {
+        let asked = self.items.iter().rposition(|i| i.kind == Kind::User && i.detail != crate::core::STEER_DETAIL).map_or(0, |n| n + 1);
+        self.items[asked..].iter().any(|i| i.kind == Kind::Tool && !i.done)
+    }
     pub(crate) fn active_turn(&self, turn: u64) -> bool {
         self.turn == turn && self.busy()
     }
@@ -1087,6 +1106,25 @@ pub struct Schedule {
     pub only_if: Option<String>,
     #[serde(default)]
     pub checking: Option<i64>,
+    #[serde(default)]
+    pub max_minutes: Option<u32>,
+    #[serde(default)]
+    pub failures: u8,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScheduledRun {
+    pub schedule: String,
+    pub prompt: String,
+    pub ran: u64,
+    pub phase: RunPhase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum RunPhase {
+    Waiting,
+    Active,
+    Ended { failed: bool },
 }
 
 impl Schedule {
@@ -1491,6 +1529,19 @@ pub fn thread_dir(st: &State, t: &Thread) -> String {
 }
 
 impl State {
+    pub fn silence(&self, t: &Thread, limit: std::time::Duration) -> Option<std::time::Duration> {
+        let silence = t.touched.filter(|_| t.status == Status::Running).map(|at| at.elapsed()).filter(|s| *s >= limit)?;
+        let waiting = self.threads.iter().filter(|c| c.busy()).any(|c| {
+            let above = |id: &&str| self.thread(id).and_then(|x| x.parent.as_deref());
+            std::iter::successors(c.parent.as_deref(), above).take(self.threads.len()).any(|id| id == t.id)
+        });
+        (!waiting).then_some(silence)
+    }
+
+    pub fn quiet_minutes(&self, t: &Thread) -> Option<u64> {
+        self.silence(t, crate::core::stall_limit()).filter(|_| !t.mid_step()).map(|s| s.as_secs() / 60)
+    }
+
     /// Workers that run freely never stop to ask; the person's own threads always may.
     pub fn spent(&self, provider: Provider, now: i64) -> bool {
         let full = |used: f64, resets_at: Option<i64>| used >= 100.0 && resets_at.is_some_and(|at| at > now);
