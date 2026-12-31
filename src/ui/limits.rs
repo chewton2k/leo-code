@@ -359,7 +359,7 @@ impl App {
             provider_limits(ui, provider, &rows, now);
             ui.add_space(22.0);
         }
-        let available: Vec<_> = Provider::ALL.into_iter().zip(signed_in).filter_map(|(provider, signed)| (signed && provider != Provider::Copilot).then_some(provider)).collect();
+        let available: Vec<_> = Provider::ALL.into_iter().zip(signed_in).filter_map(|(provider, signed)| signed.then_some(provider)).collect();
         let (tracked, current) = {
             let st = self.core.lock();
             let tracked = available.iter().any(|&provider| st.plan_use.week(provider).is_some_and(|week| week.reading.is_some()));

@@ -46,15 +46,6 @@ impl Provider {
             Provider::Agy => &["low", "medium", "high", "xhigh"],
         }
     }
-    pub fn supports_steer(self) -> bool {
-        matches!(self, Self::Claude | Self::Codex)
-    }
-    pub fn no_steer_reason(self) -> &'static str {
-        match self {
-            Provider::Agy => "Antigravity reads new messages when the turn ends",
-            _ => "This provider cannot take mid-turn messages",
-        }
-    }
 }
 
 /// Default Antigravity model aliases shown before `agy models` returns live entries.
@@ -94,6 +85,26 @@ pub fn model_label(st: &State, id: &str) -> String {
         .or_else(|| st.agy_models.iter().find(|(m, _)| m == id).map(|(_, label)| label.clone()))
         .or_else(|| AGY_MODELS.iter().find(|(m, _)| *m == id).map(|(_, label)| label.to_string()))
         .unwrap_or_else(|| if id == "default" { "Default".into() } else { id.to_string() })
+}
+
+impl State {
+    pub fn efforts(&self, provider: Provider, model: &str) -> Vec<String> {
+        match provider {
+            Provider::Copilot => crate::copilot::reasoning(self, model).map(|r| r.0.clone()).unwrap_or_default(),
+            _ => provider.efforts().iter().map(|e| e.to_string()).collect(),
+        }
+    }
+
+    pub fn fit_effort(&self, provider: Provider, model: &str, effort: &str) -> String {
+        let unread = provider == Provider::Copilot && self.copilot.is_none();
+        if unread || self.efforts(provider, model).iter().any(|e| e == effort) {
+            return effort.into();
+        }
+        match provider {
+            Provider::Copilot => crate::copilot::reasoning(self, model).and_then(|r| r.1.clone()).unwrap_or_default(),
+            _ => "high".into(),
+        }
+    }
 }
 
 pub fn effort_label(effort: &str) -> String {
@@ -892,7 +903,7 @@ impl Thread {
     }
 
     pub(crate) fn context_percent(&self) -> u64 {
-        (u128::from(self.context_tokens) * 100 / u128::from(self.effective_context_window())).min(u128::from(u64::MAX)) as u64
+        (u128::from(self.context_tokens) * 100).checked_div(u128::from(self.effective_context_window())).unwrap_or_default().min(u128::from(u64::MAX)) as u64
     }
 
     pub(crate) fn reset_context(&mut self) {
@@ -1149,6 +1160,8 @@ pub struct PlanUse {
     pub codex: WeekUse,
     #[serde(default)]
     pub agy: WeekUse,
+    #[serde(default)]
+    pub copilot: WeekUse,
 }
 
 impl PlanUse {
@@ -1156,7 +1169,7 @@ impl PlanUse {
         match provider {
             Provider::Claude => Some(&self.claude),
             Provider::Codex => Some(&self.codex),
-            Provider::Copilot => None,
+            Provider::Copilot => Some(&self.copilot),
             Provider::Agy => Some(&self.agy),
         }
     }
@@ -1164,7 +1177,7 @@ impl PlanUse {
         match provider {
             Provider::Claude => Some(&mut self.claude),
             Provider::Codex => Some(&mut self.codex),
-            Provider::Copilot => None,
+            Provider::Copilot => Some(&mut self.copilot),
             Provider::Agy => Some(&mut self.agy),
         }
     }

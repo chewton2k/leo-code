@@ -167,7 +167,7 @@ impl Core {
         self.ensure_loaded(thread);
         let started = self.update(|st| {
             let t = st.thread(thread)?;
-            if !may_check(t) || !t.independent(by) || !st.settings.prefs(by).enabled {
+            if !may_check(t) || !t.independent(by, &st.settings.copilot.model) || !st.settings.prefs(by).enabled {
                 return None;
             }
             let at = request_at(&t.items)?;

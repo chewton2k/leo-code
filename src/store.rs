@@ -688,6 +688,16 @@ impl Store {
         }
     }
 
+    pub(crate) fn copilot_usage_path(&self) -> PathBuf {
+        self.dir.join("copilot-usage.jsonl")
+    }
+
+    pub(crate) fn record_copilot_usage(&self, row: &crate::usage_log::Row) {
+        let mut line = serde_json::to_vec(row).unwrap();
+        line.push(b'\n');
+        self.tx.send(Job::Append(self.copilot_usage_path(), line));
+    }
+
     pub(crate) fn load_usage_cache(&self) -> Option<Vec<u8>> {
         fs::read(self.dir.join("usage-cache.json")).ok()
     }

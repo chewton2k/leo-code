@@ -21,6 +21,7 @@ const RETURN_CAP: usize = 4000;
 const MIN_TASK: usize = 80;
 const TOUCHED_CAP: usize = 30;
 const RUN_LIMIT: Duration = Duration::from_secs(1500);
+const AGY_RUN_LIMIT: Duration = Duration::from_secs(170);
 const WAIT_RESERVE: Duration = Duration::from_secs(30);
 const REPORT_CHARS: usize = 500;
 const REPORTS_MAX: usize = 5;
@@ -67,9 +68,6 @@ pub struct Endpoint {
 impl Endpoint {
     pub fn revoke(&self, thread: &str, workers: &[String]) {
         self.tokens.lock().unwrap().retain(|_, id| id != thread && !workers.contains(id));
-        for id in workers {
-            let _ = std::fs::remove_dir_all(self.agy_folder(id));
-        }
     }
 
     /// Folder holding the Claude MCP config files, which carry bearer tokens; agents are denied reads here.
@@ -99,15 +97,9 @@ impl Endpoint {
         Ok(path)
     }
 
-    pub fn agy_folder(&self, thread: &str) -> std::path::PathBuf {
-        self.dir.join(format!("{thread}.agy"))
-    }
-
-    pub fn agy_config(&self, thread: &str) -> Result<(std::path::PathBuf, String), String> {
-        let folder = self.agy_folder(thread);
-        let leo = json!({"url": self.url(), "headers": self.fresh_headers(thread), "timeoutSeconds": 1800});
-        write_private(&self.dir, &folder.join(".agents/mcp_config.json"), &claude_mcp_json(leo))?;
-        Ok((folder, self.token_for(thread)))
+    pub fn agy_server(&self, thread: &str) -> (String, Value) {
+        let bearer = self.fresh_headers(thread)["Authorization"].clone();
+        (self.token_for(thread), json!({"type": "http", "name": "leo", "url": self.url(), "headers": [{"name": "Authorization", "value": bearer}]}))
     }
 
     pub fn forget(&self, token: &str) {
@@ -1308,7 +1300,6 @@ fn delegate(
         };
         let profile_model = routed_profile.and_then(|p| p.model.as_deref());
         let profile_capped = profile_model.is_some_and(|m| !allowed(prov, m));
-        let effort = routed_profile.and_then(|p| p.effort.as_deref()).filter(|e| prov.efforts().contains(e)).unwrap_or(effort);
         let (prov, model, effort) = if let Some(m) = profile_model.filter(|m| allowed(prov, m)) {
             (prov, m.to_string(), effort)
         } else if allowed(prov, &model) {
@@ -1328,6 +1319,10 @@ fn delegate(
                 (lead_provider, model, effort)
             }
         };
+        let effort = routed_profile
+            .and_then(|p| p.effort.clone())
+            .filter(|e| core.lock().efforts(prov, &model).contains(e))
+            .unwrap_or_else(|| effort.into());
         if prov == Provider::Copilot {
             let st = core.lock();
             if !crate::copilot::available(&st) {
@@ -1363,7 +1358,7 @@ fn delegate(
         core.edit(&child, |t| {
             t.harness.pull.fixing = fixing.map(|_| crate::state::Fixing::default());
             t.ask_push = ask_push;
-            t.effort = if fixed { lead_effort } else { Some(effort.into()) };
+            t.effort = if fixed { lead_effort } else { Some(effort).filter(|e| !e.is_empty()) };
             t.tier = (!fixed).then(|| tier.into());
             t.cwd = worktree.take().map(|(path, _)| path).or(shared);
             t.scout = scout;
@@ -1723,7 +1718,11 @@ fn cap_return(mut text: String) -> String {
 
 /// Execute agent-written JavaScript with the `leo` API bound to the calling thread.
 pub fn run(core: &Arc<Core>, thread: &str, code: &str) -> Result<String, String> {
-    run_with(core, thread, code, RUN_LIMIT, Core::launch_turn)
+    let limit = match core.lock().thread(thread) {
+        Some(t) if t.provider == Provider::Agy => AGY_RUN_LIMIT,
+        _ => RUN_LIMIT,
+    };
+    run_with(core, thread, code, limit, Core::launch_turn)
 }
 
 fn event_index(v: &Value) -> Result<usize, String> {
@@ -3789,16 +3788,11 @@ mod tests {
         c.update(|st| (st.settings.task_routing, st.settings.agy.enabled) = (true, true));
         assert!(c.mcp.set(Endpoint { port: 4, tokens: Mutex::default(), coordination: Arc::default(), dir: dir.0.join("mcp") }).is_ok());
         let endpoint = c.mcp.get().unwrap();
-        let (folder, token) = endpoint.agy_config(&lead).unwrap();
-        assert_eq!(folder, endpoint.agy_folder(&lead));
-        let file = folder.join(".agents/mcp_config.json");
-        let config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        let auth = config["mcpServers"]["leo"]["headers"]["Authorization"].as_str().unwrap();
+        let (token, server) = endpoint.agy_server(&lead);
+        let auth = server["headers"][0]["value"].as_str().unwrap();
         assert_eq!(endpoint.thread_for(Some(auth)).as_deref(), Some(lead.as_str()));
-        assert_eq!(config["mcpServers"]["leo"]["timeoutSeconds"], 1800);
-        assert_eq!(auth, format!("Bearer {token}"));
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!((auth, server["name"].as_str()), (format!("Bearer {token}").as_str(), Some("leo")));
+        assert!(!dir.0.join("mcp").exists(), "the token stays out of the disk");
         let code = format!("return leo.delegate({{task: '{TASK}', provider: 'agy', pack: false}})");
         let child = run_with(&c, &lead, &code, RUN_LIMIT, |_, _, _| {}).unwrap();
         assert_eq!(c.lock().thread(&child).unwrap().provider, Provider::Agy);

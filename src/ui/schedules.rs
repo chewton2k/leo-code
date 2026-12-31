@@ -780,7 +780,7 @@ impl App {
             let projects = st.projects.iter().filter(|p| !p.archived).map(|p| (p.id.clone(), p.name.clone())).collect();
             let mut threads: Vec<&Thread> = eligible(&st, &form.project).collect();
             threads.sort_by_key(|t| std::cmp::Reverse(t.last_active));
-            let threads = threads.iter().map(|t| (t.id.clone(), t.title.clone(), shown_choice(t))).collect();
+            let threads = threads.iter().map(|t| (t.id.clone(), t.title.clone(), shown_choice(&st, t))).collect();
             let autonomous = st.project(&form.project).and_then(|p| p.overrides.autonomous).unwrap_or(st.settings.autonomous);
             (Lists { projects, threads, branches }, autonomous)
         };

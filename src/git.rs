@@ -1038,10 +1038,14 @@ fn submodules(staged: &str) -> impl Iterator<Item = &str> {
 }
 
 /// What Claude, Codex or Antigravity (or a captain) loads into a new session by itself, by name at any depth.
-pub const LOADED: [&str; 12] = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", "CAPTAIN.md", ".claude", ".codex", ".agents", ".agent", ".gemini", ".mcp.json"];
+pub const LOADED: [&str; 16] = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", "CAPTAIN.md", ".claude", ".codex", ".agents", ".agent", ".gemini", ".mcp.json", ".copilot", "copilot-instructions.md", ".github/instructions", ".github/skills"];
 
 pub fn loads_by_name(path: &Path) -> bool {
-    path.components().any(|part| LOADED.iter().any(|name| part.as_os_str().eq_ignore_ascii_case(name)))
+    let parts: Vec<_> = path.components().collect();
+    LOADED.iter().any(|name| {
+        let name: Vec<_> = Path::new(name).components().collect();
+        parts.windows(name.len()).any(|at| at.iter().zip(&name).all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str())))
+    })
 }
 
 /// What a new session in the repository at `top` loads by itself: the names above, what their links lead to and what

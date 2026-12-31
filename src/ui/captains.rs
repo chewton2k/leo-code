@@ -155,6 +155,7 @@ impl App {
     fn edit_captain(&mut self, thread: &Thread) {
         let Some(captain) = thread.captain.clone() else { return };
         let (skills, notes) = (captain.skills.clone(), captain.notes.join("\n"));
+        let choice = shown_choice(&self.core.lock(), thread);
         self.show_captain_form(Form {
             editing: Some(thread.id.clone()),
             captain,
@@ -162,7 +163,7 @@ impl App {
             skill_input: String::new(),
             notes,
             proposal: None,
-            choice: shown_choice(thread),
+            choice,
             step: 0,
             step_dir: 1.0,
             step_started: Instant::now(),

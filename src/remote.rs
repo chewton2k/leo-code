@@ -1387,13 +1387,9 @@ fn default_model_for(state: &State, provider: Provider, models: &[(String, Strin
     }
 }
 
-fn default_effort_for(state: &State, provider: Provider) -> Option<String> {
-    let prefs = state.settings.prefs(provider);
-    if provider == state.settings.model_provider() {
-        Some(state.settings.effort.clone()).filter(|e| provider.efforts().contains(&e.as_str()))
-    } else {
-        (!prefs.effort.is_empty()).then(|| prefs.effort.clone()).filter(|e| provider.efforts().contains(&e.as_str()))
-    }
+fn default_effort_for(state: &State, provider: Provider, model: &str) -> Option<String> {
+    let effort = if provider == state.settings.model_provider() { &state.settings.effort } else { &state.settings.prefs(provider).effort };
+    Some(effort.clone()).filter(|e| state.efforts(provider, model).contains(e))
 }
 
 fn providers_json(state: &State) -> Vec<Value> {
@@ -1403,16 +1399,24 @@ fn providers_json(state: &State) -> Vec<Value> {
         .map(|p| {
             let models = valid_models(state, p);
             let default_model = default_model_for(state, p, &models);
-            let default_effort = default_effort_for(state, p);
-            let model_rows: Vec<Value> = models.iter().map(|(id, label)| json!({"id": id, "label": label})).collect();
-            let effort_rows: Vec<Value> = p.efforts().iter().map(|&e| json!({"id": e, "label": effort_label(e)})).collect();
+            let default_effort = default_effort_for(state, p, &default_model);
+            let rows = |model: &str| -> Vec<Value> { state.efforts(p, model).iter().map(|e| json!({"id": e, "label": effort_label(e)})).collect() };
+            let model_rows: Vec<Value> = models
+                .iter()
+                .map(|(id, label)| match p {
+                    Provider::Copilot => json!({"id": id, "label": label, "efforts": rows(id),
+                        "defaultEffort": default_effort_for(state, p, id).or_else(|| crate::copilot::reasoning(state, id)?.1.clone())}),
+                    _ => json!({"id": id, "label": label}),
+                })
+                .collect();
+            let effort_rows = rows("");
             json!({
                 "id": p.name(),
                 "label": p.label(),
                 "short": p.short_label(),
                 "canWall": true,
                 "canFix": true,
-                "canSteer": p.supports_steer(),
+                "canSteer": true,
                 "models": model_rows,
                 "efforts": effort_rows,
                 "defaultModel": default_model,
@@ -1436,8 +1440,8 @@ fn validate_choice(state: &State, provider: Provider, model: Option<&str>, effor
         None => default_model_for(state, provider, &models),
     };
     let chosen_effort = match effort {
-        None | Some(Value::Null) => default_effort_for(state, provider),
-        Some(Value::String(e)) if provider.efforts().contains(&e.as_str()) => Some(e.clone()),
+        None | Some(Value::Null) => default_effort_for(state, provider, &chosen_model),
+        Some(Value::String(e)) if state.efforts(provider, &chosen_model).contains(e) => Some(e.clone()),
         Some(_) => return Err(400),
     };
     Ok((chosen_model, chosen_effort))
@@ -1786,7 +1790,7 @@ fn set_cached_totals(remote: &Remote, cwd: &str, found: Option<(usize, usize)>) 
 fn plan_offer_json(state: &State, signed: [bool; Provider::ALL.len()], t: &Thread) -> Value {
     let Some(steps) = crate::core::opinion::plan_offer(t) else { return Value::Null };
     let mut reviewers = crate::core::pr_helper::available(&state.settings, signed);
-    reviewers.retain(|&p| t.independent(p));
+    reviewers.retain(|&p| t.independent(p, &state.settings.copilot.model));
     let Some(by) = crate::core::auto_reviewer(state, t.provider, |p| reviewers.contains(&p)) else {
         return Value::Null;
     };
@@ -4637,10 +4641,10 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
         core.log_event("remote", id, json!({"action": "unarchive", "peer": peer.to_string()}));
         return Ok(());
     }
-    let (provider, provider_on, busy, walled) = {
+    let (provider_on, busy, walled) = {
         let state = core.lock();
         let t = visible(&state, id).ok_or(404u16)?;
-        (t.provider, state.settings.prefs(t.provider).enabled, t.busy(), t.walled)
+        (state.settings.prefs(t.provider).enabled, t.busy(), t.walled)
     };
     let name = match action {
         ["messages"] if body.get("retryTurn").is_some() => {
@@ -4678,7 +4682,7 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                 return Ok(());
             }
             mark_uploads_sent(remote, body);
-            if steer && images.is_empty() && !(busy && !provider.supports_steer()) {
+            if steer && images.is_empty() {
                 core.steer(id, &text).map_err(|_| {
                     remote.forget(id, body);
                     409u16
@@ -4755,7 +4759,7 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                         let state = core.lock();
                         let t = visible(&state, id).ok_or(404u16)?;
                         let allowed = crate::core::pr_helper::available(&state.settings, signed);
-                        if !allowed.contains(&by) || !t.independent(by) {
+                        if !allowed.contains(&by) || !t.independent(by, &state.settings.copilot.model) {
                             return Err(409);
                         }
                         let offer = crate::core::opinion::plan_offer(t).is_some();
@@ -5818,21 +5822,6 @@ mod tests {
             t.items.iter().filter(|i| i.text.contains("steer me")).count()
         };
         assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn steer_mode_on_agy_queues_without_returning_409() {
-        let r = Running::new();
-        r.core.update(|st| st.settings.agy.enabled = true);
-        r.core.edit(&r.id, |t| {
-            t.provider = Provider::Agy;
-            t.status = Status::Running;
-        });
-        assert_eq!(r.post("messages", json!({"text": "wait for turn", "id": "agy1", "mode": "steer"})), 202);
-        let st = r.core.lock();
-        let t = st.thread(&r.id).unwrap();
-        assert_eq!(t.queue, ["wait for turn"]);
-        assert!(t.items.is_empty());
     }
 
     #[test]

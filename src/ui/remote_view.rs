@@ -79,6 +79,7 @@ struct RemoteQuestionState {
 pub(super) struct RemoteModelOption {
     pub(super) id: String,
     pub(super) label: String,
+    pub(super) own: Option<(Vec<RemoteModelOption>, Option<String>)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +91,15 @@ pub(super) struct RemoteProvider {
     pub(super) efforts: Vec<RemoteModelOption>,
     pub(super) default_model: String,
     pub(super) default_effort: Option<String>,
+}
+
+impl RemoteProvider {
+    fn efforts_for(&self, model: &str) -> (&[RemoteModelOption], Option<&String>) {
+        match self.models.iter().find(|m| m.id == model).and_then(|m| m.own.as_ref()) {
+            Some((efforts, default)) => (efforts, default.as_ref()),
+            None => (&self.efforts, self.default_effort.as_ref()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -337,7 +347,11 @@ fn parse_model_option(v: &Value) -> Option<RemoteModelOption> {
     }
     let label = clean_line(v["label"].as_str().unwrap_or(&id), MAX_NAME_CHARS);
     let label = if label.is_empty() { id.clone() } else { label };
-    Some(RemoteModelOption { id, label })
+    let own = v["efforts"].as_array().map(|efforts| {
+        let efforts = efforts.iter().take(MAX_REMOTE_EFFORTS).filter_map(parse_model_option).collect();
+        (efforts, v["defaultEffort"].as_str().map(|s| clean_line(s, 32)).filter(|s| !s.is_empty()))
+    });
+    Some(RemoteModelOption { id, label, own })
 }
 
 pub(super) fn parse_listing(val: &Value) -> ParsedListing {
@@ -1045,7 +1059,7 @@ impl App {
         Ok((snap.mac.name, offline))
     }
 
-    fn submit_remote_message(&mut self, mac_id: &str, thread_id: &str, provider: Provider, busy: bool, steer: bool, retry: bool) {
+    fn submit_remote_message(&mut self, mac_id: &str, thread_id: &str, steer: bool, retry: bool) {
         let (mac_name, offline) = match self.remote_mac_allows(mac_id, Level::Send) {
             Ok(info) => info,
             Err(Some(msg)) => {
@@ -1072,8 +1086,7 @@ impl App {
                 return;
             }
         };
-        let wants_steer = if retry { entry.last_steer } else { steer };
-        let effective_steer = wants_steer && (!busy || provider.supports_steer());
+        let effective_steer = if retry { entry.last_steer } else { steer };
         if entry.msg_id.is_empty() {
             entry.msg_id = uuid::Uuid::new_v4().simple().to_string();
         }
@@ -1251,10 +1264,11 @@ impl App {
         } else {
             prov.models.first().map(|m| m.id.clone()).unwrap_or_else(|| "default".into())
         };
-        let effort = if !listing.default_effort.is_empty() && prov.efforts.iter().any(|e| e.id == listing.default_effort) {
+        let (efforts, default) = prov.efforts_for(&model);
+        let effort = if !listing.default_effort.is_empty() && efforts.iter().any(|e| e.id == listing.default_effort) {
             Some(listing.default_effort.clone())
         } else {
-            prov.default_effort.clone()
+            default.cloned()
         };
         Some(RemoteModelChoice { provider: prov.id.clone(), model, effort })
     }
@@ -1814,7 +1828,7 @@ impl App {
             .unwrap_or(cur_model_id);
         let cur_effort = current.and_then(|c| c.effort.as_deref());
         let cur_effort_label = cur_effort
-            .and_then(|e| cur_prov.efforts.iter().find(|x| x.id == e).map(|x| x.label.as_str()))
+            .and_then(|e| cur_prov.efforts_for(cur_model_id).0.iter().find(|x| x.id == e).map(|x| x.label.as_str()))
             .or(cur_effort);
         let label = match cur_effort_label {
             Some(e) if !e.is_empty() => format!("{cur_model_label} · {e}"),
@@ -1843,19 +1857,18 @@ impl App {
                         for model in &prov.models {
                             let selected = current.is_some_and(|c| c.provider == prov.id && c.model == model.id);
                             if ui.selectable_label(selected, &model.label).clicked() {
-                                let effort = if prov.id == cur_prov.id {
-                                    current.and_then(|c| c.effort.clone()).or_else(|| prov.default_effort.clone())
-                                } else {
-                                    prov.default_effort.clone()
-                                };
+                                let (efforts, default) = prov.efforts_for(&model.id);
+                                let kept = current.filter(|_| prov.id == cur_prov.id).and_then(|c| c.effort.clone());
+                                let effort = kept.filter(|e| efforts.iter().any(|x| &x.id == e)).or_else(|| default.cloned());
                                 next = Some(RemoteModelChoice { provider: prov.id.clone(), model: model.id.clone(), effort });
                                 ui.close();
                             }
                         }
-                        if prov.id == cur_prov.id && !prov.efforts.is_empty() {
+                        let efforts = prov.efforts_for(cur_model_id).0;
+                        if prov.id == cur_prov.id && !efforts.is_empty() {
                             ui.separator();
                             ui.label(RichText::new("Effort").font(medium(11.5)).color(p().faint));
-                            for eff in &prov.efforts {
+                            for eff in efforts {
                                 let selected = cur_effort == Some(eff.id.as_str());
                                 if ui.selectable_label(selected, &eff.label).clicked() {
                                     next = Some(RemoteModelChoice {
@@ -2065,7 +2078,7 @@ impl App {
                 d.error = None;
             }
             if retry {
-                self.submit_remote_message(mac_id, thread_id, tr.summary.provider, tr.summary.busy, last_steer, true);
+                self.submit_remote_message(mac_id, thread_id, last_steer, true);
             }
         }
         if let Some(err) = stop_error {
@@ -2090,8 +2103,7 @@ impl App {
             (st.settings.send_on_enter, st.settings.steer_mid_turn)
         };
         let busy = tr.summary.busy;
-        let can_steer = tr.summary.provider.supports_steer();
-        let steer_first = busy && steer_mid_turn && can_steer;
+        let steer_first = busy && steer_mid_turn;
         let mut send_mode: Option<bool> = None;
         let mut stop_now = false;
         remote_composer_frame().show(ui, |ui| {
@@ -2177,7 +2189,7 @@ impl App {
                                 if queue.clicked() {
                                     send_mode = Some(false);
                                 }
-                                if has_draft && can_steer && icon_button(ui, icon::LIGHTNING, "Send now", false, can_send).on_hover_text("Send now: delivered after the agent's current step").clicked() {
+                                if has_draft && icon_button(ui, icon::LIGHTNING, "Send now", false, can_send).on_hover_text("Send now: delivered after the agent's current step").clicked() {
                                     send_mode = Some(true);
                                 }
                             }
@@ -2208,7 +2220,7 @@ impl App {
             self.submit_remote_stop(mac_id, thread_id);
         }
         if let Some(steer) = send_mode {
-            self.submit_remote_message(mac_id, thread_id, tr.summary.provider, busy, steer, false);
+            self.submit_remote_message(mac_id, thread_id, steer, false);
         }
     }
 
@@ -3334,7 +3346,7 @@ mod tests {
 
         let look_key = DraftKey::Thread(look_id.clone(), "t1".into());
         app.remote_ui.drafts.insert(look_key.clone(), RemoteDraft { text: "hi".into(), ..Default::default() });
-        app.submit_remote_message(&look_id, "t1", Provider::Claude, false, false, false);
+        app.submit_remote_message(&look_id, "t1", false, false);
         assert!(app.remote_ui.in_flight.is_empty());
         assert_eq!(app.remote_ui.drafts[&look_key].text, "hi");
         assert!(app.remote_ui.drafts[&look_key].error.as_deref().unwrap().contains("Look only"));
@@ -3346,11 +3358,11 @@ mod tests {
         // Retry with an existing draft keeps its msg_id; in-flight sending blocks a second submit.
         let appr_key = DraftKey::Thread(appr_id.clone(), "t1".into());
         app.remote_ui.drafts.insert(appr_key.clone(), RemoteDraft { text: "keep id".into(), msg_id: "fixed-id".into(), sending: false, error: Some("prev".into()), last_steer: true });
-        app.submit_remote_message(&appr_id, "t1", Provider::Claude, true, false, true);
+        app.submit_remote_message(&appr_id, "t1", false, true);
         assert_eq!(app.remote_ui.drafts[&appr_key].msg_id, "fixed-id");
         assert!(app.remote_ui.drafts[&appr_key].last_steer);
         assert_eq!(app.remote_ui.in_flight.len(), 1);
-        app.submit_remote_message(&appr_id, "t1", Provider::Claude, true, false, true);
+        app.submit_remote_message(&appr_id, "t1", false, true);
         assert_eq!(app.remote_ui.in_flight.len(), 1);
 
         // Already-decided approval blocks a second click.

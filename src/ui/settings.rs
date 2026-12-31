@@ -1185,6 +1185,23 @@ impl App {
                                 provider_default(ui, (provider.name(), "model"), &mut prefs.model, selected, models.clone());
                             },
                         );
+                        let listed = self.core.lock().efforts(provider, &prefs.model);
+                        if !listed.is_empty() {
+                            setting(
+                                ui,
+                                false,
+                                |ui| label_with_note(ui, "Default effort", ""),
+                                |ui| {
+                                    let selected = match prefs.effort.as_str() {
+                                        "" => "CLI default".into(),
+                                        effort if listed.iter().any(|e| e == effort) => effort_label(effort),
+                                        effort => effort.to_string(),
+                                    };
+                                    let efforts = listed.iter().map(|effort| (effort.clone(), effort_label(effort)));
+                                    provider_default(ui, (provider.name(), "effort"), &mut prefs.effort, selected, efforts);
+                                },
+                            );
+                        }
                         if provider == Provider::Copilot {
                             ui.label(RichText::new("Chat import is unavailable for Copilot.").color(p().muted));
                             let (account, error) = {
@@ -1200,22 +1217,7 @@ impl App {
                                     next.copilot_overage = paid.then_some(login);
                                 }
                             }
-                            return;
                         }
-                        setting(
-                            ui,
-                            false,
-                            |ui| label_with_note(ui, "Default effort", ""),
-                            |ui| {
-                                let selected = match prefs.effort.as_str() {
-                                    "" => "CLI default".into(),
-                                    effort if provider.efforts().contains(&effort) => effort_label(effort),
-                                    effort => effort.to_string(),
-                                };
-                                let efforts = provider.efforts().iter().map(|&effort| (effort.to_string(), effort_label(effort)));
-                                provider_default(ui, (provider.name(), "effort"), &mut prefs.effort, selected, efforts);
-                            },
-                        );
                     });
                 });
                 ui.add_space(6.0);
@@ -1577,11 +1579,15 @@ impl App {
         let (settings, global, over_model, models) = {
             let st = self.core.lock();
             let mut global = (st.settings.provider(), st.settings.model.clone(), st.settings.effort.clone());
-            if !global.0.efforts().contains(&global.2.as_str()) {
-                global.2 = "high".into();
-            }
+            global.2 = st.fit_effort(global.0, &global.1, &global.2);
             let describe = |choice: &(Provider, String, String)| {
-                if choice.1 == AUTO { "Auto".to_string() } else { format!("{} · {}", model_label(&st, &choice.1), effort_label(&choice.2)) }
+                if choice.1 == AUTO {
+                    "Auto".to_string()
+                } else if choice.2.is_empty() {
+                    model_label(&st, &choice.1)
+                } else {
+                    format!("{} · {}", model_label(&st, &choice.1), effort_label(&choice.2))
+                }
             };
             let over = st.model_override(&project.id).cloned();
             let models = (describe(&global), project.overrides.model.as_ref().filter(|_| over.is_none()).map(|m| m.0));
@@ -1637,9 +1643,7 @@ impl App {
                 },
                 |ui| {
                     let mut shown = over_model.clone().unwrap_or_else(|| global.clone());
-                    if !shown.0.efforts().contains(&shown.2.as_str()) {
-                        shown.2 = "high".into();
-                    }
+                    shown.2 = self.core.lock().fit_effort(shown.0, &shown.1, &shown.2);
                     let mut choice = shown.clone();
                     self.pick_for(ui, &mut choice, false);
                     if let Some(&chip) = self.hot.get("model-chip") {
@@ -2756,7 +2760,7 @@ impl App {
                             let r = ui.cursor();
                             ui.painter().hline(r.x_range(), r.min.y, Stroke::new(1.0, p().line));
                         }
-                        let efforts = prof.provider.unwrap_or(default_provider).efforts();
+                        let efforts = self.core.lock().efforts(prof.provider.unwrap_or(default_provider), prof.model.as_deref().unwrap_or_default());
                         let (name, provider, model, effort, scout) = (&mut prof.name, &mut prof.provider, &mut prof.model, &mut prof.effort, &mut prof.scout);
                         let taken = name.trim().is_empty() || names.iter().enumerate().any(|(other, used)| other != i && used == name);
                         let why = if name.trim().is_empty() { "Needs a name" } else { "Name already used" };
@@ -2834,7 +2838,7 @@ impl App {
                                     });
                                     *model = Some(text.trim().to_string()).filter(|m| !m.is_empty());
                                     let mut options: Vec<(Option<String>, &str)> = vec![(None, "Auto")];
-                                    options.extend(efforts.iter().map(|e| (Some(e.to_string()), *e)));
+                                    options.extend(efforts.iter().map(|e| (Some(e.clone()), e.as_str())));
                                     setting_choice(ui, false, |ui| label_with_note(ui, "Effort", ""), |ui| {
                                         choice(ui, effort, &options);
                                     });

@@ -451,6 +451,7 @@ fn slash_source(provider: Provider, source: &str) -> &'static str {
     match (provider, source) {
         (_, "built-in" | "leo") => "",
         (Provider::Claude, "user") => "Claude",
+        (Provider::Copilot, "user") => "Copilot",
         (Provider::Codex, "codex") => "Codex",
         (Provider::Agy, "agy") => "Agy",
         (_, "project") => "Project",
@@ -772,9 +773,10 @@ pub(super) fn file_reference(path: &str) -> String {
 
 pub(super) type Choice = (Provider, String, String);
 
-pub(super) fn shown_choice(t: &Thread) -> Choice {
-    let effort = t.effort.clone().filter(|e| t.provider.efforts().contains(&e.as_str())).unwrap_or_else(|| "high".into());
-    (t.provider, if t.auto { AUTO.into() } else { t.model.clone() }, effort)
+pub(super) fn shown_choice(st: &State, t: &Thread) -> Choice {
+    let model = if t.auto { AUTO.into() } else { t.model.clone() };
+    let effort = st.fit_effort(t.provider, &model, t.effort.as_deref().unwrap_or_default());
+    (t.provider, model, effort)
 }
 
 
@@ -1446,7 +1448,7 @@ impl App {
                     ui.memory_mut(|m| m.set_focus_lock_filter(edit_id, keep_tab));
                 }
                 if plain_enter_sends {
-                    if busy && enter_sends && steer_mid_turn && !self.draft.trim_start().starts_with('/') && t.is_some_and(|t| t.provider.supports_steer()) {
+                    if busy && enter_sends && steer_mid_turn && !self.draft.trim_start().starts_with('/') && t.is_some() {
                         self.steer();
                     } else {
                         self.send();
@@ -1668,7 +1670,7 @@ impl App {
             let stop = icon_button(ui, icon::STOP, label, false, !stopping).on_hover_text("Stop").on_disabled_hover_text(label);
             self.stop_prompt(t, &stop, !stopping && stop_shortcut);
             let command = is_leo_command(&self.draft);
-            let can_steer = !has_images && !command && t.provider.supports_steer();
+            let can_steer = !has_images && !command;
             let steer_first = steer_mid_turn && can_steer;
             if steer_first {
                 let now = icon_button(ui, icon::LIGHTNING, "Send now", true, has_draft)
@@ -1745,7 +1747,7 @@ impl App {
 
     fn footer_controls(&mut self, ui: &mut Ui, t: Option<&Thread>) {
         if let Some(t) = t {
-            let mut choice = shown_choice(t);
+            let mut choice = shown_choice(&self.core.lock(), t);
             ui.add_enabled_ui(!t.busy(), |ui| self.pick_for(ui, &mut choice, true)).response.on_disabled_hover_text("Change the model after this turn");
             self.apply_choice(t, &choice);
             self.checks_chip(ui, t);
@@ -1852,7 +1854,7 @@ impl App {
     }
 
     pub(super) fn apply_choice(&self, t: &Thread, choice: &Choice) -> bool {
-        let shown = shown_choice(t);
+        let shown = shown_choice(&self.core.lock(), t);
         if *choice == shown || (choice.1 == AUTO && shown.1 == AUTO) {
             return true;
         }

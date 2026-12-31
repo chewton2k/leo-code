@@ -39,6 +39,8 @@ pub struct Found {
 pub struct Homes {
     pub claude: PathBuf,
     pub codex: PathBuf,
+    agy: PathBuf,
+    copilot: PathBuf,
 }
 
 impl Homes {
@@ -53,14 +55,20 @@ impl Homes {
 
     pub(crate) fn resolve(home: &Path, get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Self {
         let at = |name, folder| get(name).filter(|value| !value.is_empty()).map_or_else(|| home.join(folder), PathBuf::from);
-        Self { claude: at("CLAUDE_CONFIG_DIR", ".claude"), codex: at("CODEX_HOME", ".codex") }
+        Self {
+            claude: at("CLAUDE_CONFIG_DIR", ".claude"),
+            codex: at("CODEX_HOME", ".codex"),
+            agy: home.join(".gemini/antigravity-cli"),
+            copilot: home.join(".copilot/session-state"),
+        }
     }
 }
 
 #[derive(Default)]
 struct Log {
-    said: VecDeque<(Kind, String)>,
+    said: VecDeque<(Kind, String, String)>,
     count: usize,
+    messages: usize,
     first: String,
 }
 
@@ -73,8 +81,20 @@ impl Log {
         if self.first.is_empty() && kind == Kind::User {
             self.first = one_line(text);
         }
+        self.messages += 1;
+        self.push(kind, text, "");
+    }
+
+    fn tool(&mut self, name: &Value, args: &Value) {
+        let Some(name) = name.as_str().filter(|name| !name.is_empty()) else { return };
+        let subject = ["command", "path", "CommandLine", "Path"].iter().find_map(|key| args[*key].as_str()).and_then(|text| text.lines().next());
+        let detail = if args.is_null() { String::new() } else { args.to_string() };
+        self.push(Kind::Tool, &one_line(&format!("{name} {}", subject.unwrap_or_default())), &detail);
+    }
+
+    fn push(&mut self, kind: Kind, text: &str, detail: &str) {
         self.count += 1;
-        self.said.push_back((kind, text.chars().take(TEXT).collect()));
+        self.said.push_back((kind, text.chars().take(TEXT).collect(), detail.chars().take(TEXT).collect()));
         if self.said.len() > KEPT {
             self.said.pop_front();
         }
@@ -149,6 +169,60 @@ impl Transcript {
             (Some("event_msg"), Some("user_message")) => self.older.say(Kind::User, payload["message"].as_str().unwrap_or_default()),
             (Some("event_msg"), Some("agent_message")) => self.older.say(Kind::Assistant, payload["message"].as_str().unwrap_or_default()),
             _ => {}
+        }
+    }
+
+    fn agy(&mut self, line: &Value) {
+        let content = line["content"].as_str().unwrap_or_default();
+        match (line["source"].as_str(), line["type"].as_str(), line["status"].as_str()) {
+            (Some("USER_EXPLICIT"), Some("USER_INPUT"), Some("DONE")) => {
+                if let Some((request, _)) = content.strip_prefix("<USER_REQUEST>\n").and_then(|text| text.rsplit_once("\n</USER_REQUEST>")) {
+                    self.log.say(Kind::User, request);
+                }
+            }
+            (Some("MODEL"), Some("PLANNER_RESPONSE"), Some("DONE")) => {
+                self.log.say(Kind::Assistant, content);
+                for tool in line["tool_calls"].as_array().into_iter().flatten() {
+                    self.log.tool(&tool["name"], &tool["args"]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn copilot(&mut self, line: &Value) {
+        if !line["agentId"].is_null() {
+            return;
+        }
+        let data = &line["data"];
+        let content = data["content"].as_str().unwrap_or_default();
+        let model = match line["type"].as_str() {
+            Some("session.start") => data["selectedModel"].as_str(),
+            Some("session.model_change") => data["newModel"].as_str(),
+            Some("session.title_changed") => {
+                self.custom = one_line(data["title"].as_str().unwrap_or_default());
+                None
+            }
+            Some("user.message")
+                if data["agentAuthored"] != true
+                    && data["isAutopilotContinuation"] != true
+                    && !data["source"].as_str().is_some_and(|from| from == "system" || from.starts_with("skill-") || from.starts_with("agent-")) =>
+            {
+                self.log.say(Kind::User, content);
+                None
+            }
+            Some("assistant.message") => {
+                self.log.say(Kind::Assistant, content);
+                None
+            }
+            Some("tool.execution_start") => {
+                self.log.tool(&data["toolName"], &data["arguments"]);
+                None
+            }
+            _ => None,
+        };
+        if let Some(model) = model {
+            self.model = model.into();
         }
     }
 
@@ -227,7 +301,9 @@ fn read(path: &Path, provider: Provider) -> Option<Transcript> {
             found.parsed = true;
             match provider {
                 Provider::Claude => found.claude(&value, &folder),
-                _ => found.codex(&value),
+                Provider::Codex => found.codex(&value),
+                Provider::Agy => found.agy(&value),
+                Provider::Copilot => found.copilot(&value),
             }
         }
         true
@@ -298,6 +374,7 @@ struct Candidate {
     session: String,
     path: PathBuf,
     cwd: String,
+    title: String,
     at: i64,
 }
 
@@ -322,7 +399,7 @@ fn claude_candidates(home: &Path, unreadable: &mut usize) -> Vec<Candidate> {
                 None => false,
             });
             if terminal {
-                found.push(Candidate { provider: Provider::Claude, session, at: modified(&path), path, cwd: String::new() });
+                found.push(Candidate { provider: Provider::Claude, session, at: modified(&path), path, cwd: String::new(), title: String::new() });
             } else if parsed != Some(true) && path.metadata().is_ok_and(|meta| meta.len() > 0) {
                 *unreadable += 1;
             }
@@ -365,7 +442,7 @@ fn codex_candidates(home: &Path, unreadable: &mut usize) -> Vec<Candidate> {
             && meta["parent_thread_id"].is_null();
         let plain = path.extension().is_some_and(|ext| ext == "jsonl");
         if terminal && (plain || !found.contains_key(session)) {
-            found.insert(session.to_owned(), Candidate { provider: Provider::Codex, session: session.to_owned(), at: modified(&path), cwd: cwd.to_owned(), path });
+            found.insert(session.to_owned(), Candidate { provider: Provider::Codex, session: session.to_owned(), at: modified(&path), cwd: cwd.to_owned(), title: String::new(), path });
         }
     }
     found.into_values().collect()
@@ -386,10 +463,109 @@ fn codex_titles(home: &Path) -> HashMap<String, String> {
     titles
 }
 
+fn copilot_candidates(home: &Path, unreadable: &mut usize) -> Vec<Candidate> {
+    let mut found = vec![];
+    for (dir, kind) in entries(home) {
+        let Some(session) = dir.file_name().and_then(|name| name.to_str()).filter(|id| kind.is_dir() && canonical_id(id)) else { continue };
+        let path = dir.join("events.jsonl");
+        let mut cwd = None;
+        let mut detached = false;
+        head(&path, |line| {
+            if line["type"] != "session.start" {
+                return false;
+            }
+            let data = &line["data"];
+            detached = !data["detachedFromSpawningParentSessionId"].is_null();
+            if data["sessionId"] == session {
+                cwd = data["context"]["cwd"].as_str().map(str::to_owned);
+            }
+            true
+        });
+        if detached {
+            continue;
+        }
+        if let Some(cwd) = cwd {
+            found.push(Candidate { provider: Provider::Copilot, session: session.into(), at: modified(&path), path, cwd, title: String::new() });
+        } else if path.symlink_metadata().is_ok() {
+            *unreadable += 1;
+        }
+    }
+    found
+}
+
+fn workspace_path(uri: &str) -> Option<String> {
+    let path = uri.strip_prefix("file://")?.strip_prefix('/')?;
+    let mut bytes = path.as_bytes().iter().copied();
+    let mut decoded = vec![b'/'];
+    while let Some(byte) = bytes.next() {
+        let byte = if byte == b'%' {
+            let hex = [bytes.next()?, bytes.next()?];
+            u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?
+        } else {
+            byte
+        };
+        if byte == 0 {
+            return None;
+        }
+        decoded.push(byte);
+    }
+    String::from_utf8(decoded).ok()
+}
+
+const AGY_SUMMARIES: &str = "conversation_summaries.db";
+
+fn agy_summaries(home: &Path) -> Option<Vec<Value>> {
+    plain_file(&home.join(AGY_SUMMARIES))?;
+    let mut cmd = Command::new("/usr/bin/sqlite3");
+    cmd.current_dir(home).args(["-safe", "-init", "/dev/null", "-nofollow", "-readonly", "-json"]);
+    let wal = home.join("conversation_summaries.db-wal");
+    let shm = home.join("conversation_summaries.db-shm");
+    if wal.symlink_metadata().is_ok() {
+        plain_file(&wal)?;
+        plain_file(&shm)?;
+        cmd.arg(AGY_SUMMARIES);
+    } else {
+        cmd.arg("file:conversation_summaries.db?mode=ro&immutable=1");
+    }
+    cmd.arg("SELECT conversation_id, substr(title, 1, 80) AS title, workspace_uris FROM conversation_summaries \
+             WHERE non_top_level = 0 AND parent_conversation_id = '' AND spawner_conversation_id = '' AND length(workspace_uris) <= 16384");
+    let (status, out, _) = crate::env::run_capped(&mut cmd, std::time::Duration::from_secs(5), BYTES as usize).ok()?;
+    if !status.success() {
+        return None;
+    }
+    if out.is_empty() { Some(vec![]) } else { serde_json::from_slice(&out).ok() }
+}
+
+fn agy_candidates(home: &Path, unreadable: &mut usize) -> Vec<Candidate> {
+    let Some(rows) = agy_summaries(home) else {
+        *unreadable += usize::from(home.join(AGY_SUMMARIES).symlink_metadata().is_ok());
+        return vec![];
+    };
+    rows.iter().filter_map(|row| {
+        let session = row["conversation_id"].as_str().filter(|id| canonical_id(id))?;
+        let uris: Vec<String> = serde_json::from_str(row["workspace_uris"].as_str()?).ok()?;
+        let cwd = workspace_path(uris.first()?)?;
+        let mut logs = home.to_path_buf();
+        for part in ["brain", session, ".system_generated", "logs"] {
+            logs.push(part);
+            if !logs.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+                return None;
+            }
+        }
+        let path = ["transcript_full.jsonl", "transcript.jsonl"].into_iter().map(|name| logs.join(name)).find(|path| {
+            path.symlink_metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        })?;
+        let title = one_line(row["title"].as_str().unwrap_or_default());
+        Some(Candidate { provider: Provider::Agy, session: session.into(), at: modified(&path), path, cwd, title })
+    }).collect()
+}
+
 pub fn find(homes: &Homes, skip: &[PathBuf]) -> Found {
     let mut unreadable = 0;
     let mut candidates = claude_candidates(&homes.claude, &mut unreadable);
     candidates.extend(codex_candidates(&homes.codex, &mut unreadable));
+    candidates.extend(agy_candidates(&homes.agy, &mut unreadable));
+    candidates.extend(copilot_candidates(&homes.copilot, &mut unreadable));
     candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.at));
     let titles = codex_titles(&homes.codex);
     let mut chats = vec![];
@@ -402,25 +578,32 @@ pub fn find(homes: &Homes, skip: &[PathBuf]) -> Found {
             continue;
         };
         let cwd = if candidate.cwd.is_empty() { std::mem::take(&mut transcript.cwd) } else { candidate.cwd };
-        let messages = transcript.said().count;
+        let messages = transcript.said().messages;
         let folder = Path::new(&cwd);
         if messages == 0 || !folder.is_absolute() || within(folder, skip) {
             continue;
         }
         let first = std::mem::take(&mut transcript.said().first);
-        let title = [transcript.custom, transcript.generated, titles.get(&candidate.session).cloned().unwrap_or_default(), first]
+        let indexed = if candidate.provider == Provider::Codex { titles.get(&candidate.session).cloned().unwrap_or_default() } else { candidate.title };
+        let title = [transcript.custom, transcript.generated, indexed, first]
             .into_iter()
             .find(|title| !title.is_empty())
             .unwrap_or_else(|| "Terminal chat".into());
-        let model = &transcript.model;
+        let model = transcript.model;
         let named = model.len() <= 80 && model.starts_with(|c: char| c.is_ascii_alphanumeric()) && model.chars().all(|c| c.is_ascii_alphanumeric() || "-._[]".contains(c));
+        let model = match candidate.provider {
+            Provider::Copilot if named => format!("copilot:{model}"),
+            Provider::Copilot => "copilot:auto".into(),
+            _ if named => model,
+            _ => "default".into(),
+        };
         chats.push(Chat {
             provider: candidate.provider,
             session: candidate.session,
             path: candidate.path,
             cwd,
             title,
-            model: if named { transcript.model } else { "default".into() },
+            model,
             messages,
             partial: transcript.partial,
             at: candidate.at,
@@ -437,7 +620,7 @@ pub fn history(chat: &Chat) -> Option<Vec<Item>> {
     if partial || log.count > log.said.len() {
         items.push(Item::new(Kind::Notice, "Earlier messages of this terminal chat are not shown here. The agent still has them."));
     }
-    items.extend(std::mem::take(&mut log.said).into_iter().map(|(kind, text)| Item::new(kind, text)));
+    items.extend(std::mem::take(&mut log.said).into_iter().map(|(kind, text, detail)| Item { detail, ..Item::new(kind, text) }));
     Some(items)
 }
 
@@ -461,7 +644,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn homes(dir: &TestDir) -> Homes {
-        Homes { claude: dir.0.join("claude"), codex: dir.0.join("codex") }
+        Homes { claude: dir.0.join("claude"), codex: dir.0.join("codex"), ..Homes::resolve(&dir.0, |_| None) }
     }
 
     pub(crate) fn claude_chat(dir: &TestDir, id: &str, cwd: &str, entrypoint: &str) -> PathBuf {
@@ -519,6 +702,87 @@ pub(crate) mod tests {
         let said: Vec<_> = items.iter().map(|item| (item.kind.clone(), item.text.as_str())).collect();
         assert_eq!(said, [(Kind::User, "Please move billing"), (Kind::Assistant, "Moved.")]);
         assert!(find(&homes(&dir), &[PathBuf::from("/work")]).chats.is_empty());
+    }
+
+    fn said_and_done(chat: &Chat) -> Vec<(Kind, String)> {
+        history(chat).unwrap().into_iter().map(|item| (item.kind, item.text)).collect()
+    }
+
+    fn agy_chat(dir: &TestDir, id: &str, uri: &str, extra: (u8, &str, &str)) {
+        let home = dir.0.join(".gemini/antigravity-cli");
+        let logs = home.join("brain").join(id).join(".system_generated/logs");
+        let asked = |text: &str| json!({"source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>")});
+        let answered = |content: &str, args: Value| json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "model": "made-up-internal-name", "content": content, "tool_calls": [{"name": "run_command", "args": args}]});
+        write(&logs.join("transcript.jsonl"), &[asked("Count the <truncated 9 bytes>")]);
+        write(&logs.join("transcript_full.jsonl"), &[
+            asked("Count the made-up files"),
+            json!({"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "content": "hidden"}),
+            answered("Counting.", json!({"CommandLine": "ls | wc -l"})),
+            json!({"source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "tool output"}),
+        ]);
+        let (nested, parent, spawner) = extra;
+        let sql = format!(
+            "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id text, title text, workspace_uris text, non_top_level numeric, parent_conversation_id text, spawner_conversation_id text); \
+             INSERT INTO conversation_summaries VALUES ('{id}', 'Count files', '[\"{uri}\"]', {nested}, '{parent}', '{spawner}')"
+        );
+        assert!(Command::new("/usr/bin/sqlite3").arg(home.join(AGY_SUMMARIES)).arg(sql).status().unwrap().success());
+    }
+
+    #[test]
+    fn antigravity_terminal_chats_are_read_from_the_full_transcript() {
+        let dir = TestDir::new();
+        agy_chat(&dir, CLAUDE, "file:///work/made%20up", (0, "", ""));
+        agy_chat(&dir, CODEX, "file:///work/orbit", (1, "", ""));
+        agy_chat(&dir, "33333333-3333-4333-8333-333333333333", "file:///work/orbit", (0, CLAUDE, ""));
+        agy_chat(&dir, "44444444-4444-4444-8444-444444444444", "file:///work/orbit", (0, "", CLAUDE));
+        agy_chat(&dir, "55555555-5555-4555-8555-555555555555", "vscode-remote://made-up/work", (0, "", ""));
+
+        let found = find(&homes(&dir), &[]);
+        assert_eq!(found.unreadable, 0);
+        let seen: Vec<_> = found.chats.iter().map(|c| (c.provider, c.session.as_str(), c.cwd.as_str(), c.title.as_str(), c.model.as_str(), c.messages)).collect();
+        assert_eq!(seen, [(Provider::Agy, CLAUDE, "/work/made up", "Count files", "default", 2)]);
+        assert_eq!(said_and_done(&found.chats[0]), [
+            (Kind::User, "Count the made-up files".into()),
+            (Kind::Assistant, "Counting.".into()),
+            (Kind::Tool, "run_command ls | wc -l".into()),
+        ]);
+
+        std::fs::write(dir.0.join(".gemini/antigravity-cli").join(AGY_SUMMARIES), b"not a database").unwrap();
+        let found = find(&homes(&dir), &[]);
+        assert_eq!((found.chats.len(), found.unreadable), (0, 1));
+    }
+
+    #[test]
+    fn copilot_terminal_chats_leave_out_what_the_person_did_not_see() {
+        let dir = TestDir::new();
+        let chat = |id: &str, start: Value| {
+            let event = |kind: &str, data: Value| json!({"type": kind, "data": data});
+            let mut data = json!({"sessionId": id, "context": {"cwd": "/work/orbit"}, "selectedModel": "made-up-model"});
+            data.as_object_mut().unwrap().extend(start.as_object().unwrap().clone());
+            write(&dir.0.join(".copilot/session-state").join(id).join("events.jsonl"), &[
+                event("session.start", data),
+                event("user.message", json!({"content": "List the made-up files"})),
+                event("user.message", json!({"content": "skill text", "source": "skill-pdf"})),
+                event("user.message", json!({"content": "kickoff", "agentAuthored": true})),
+                json!({"type": "assistant.message", "agentId": "made-up-helper", "data": {"content": "helper"}}),
+                event("tool.execution_start", json!({"toolName": "bash", "arguments": {"command": "ls\n-a"}})),
+                event("assistant.message", json!({"content": "Two."})),
+            ]);
+        };
+        chat(CLAUDE, json!({}));
+        chat(CODEX, json!({"detachedFromSpawningParentSessionId": CLAUDE}));
+        chat("33333333-3333-4333-8333-333333333333", json!({"sessionId": CLAUDE}));
+
+        let found = find(&homes(&dir), &[]);
+        assert_eq!(found.unreadable, 1);
+        let seen: Vec<_> = found.chats.iter().map(|c| (c.provider, c.session.as_str(), c.cwd.as_str(), c.title.as_str(), c.model.as_str(), c.messages)).collect();
+        assert_eq!(seen, [(Provider::Copilot, CLAUDE, "/work/orbit", "List the made-up files", "copilot:made-up-model", 2)]);
+        assert_eq!(said_and_done(&found.chats[0]), [
+            (Kind::User, "List the made-up files".into()),
+            (Kind::Tool, "bash ls".into()),
+            (Kind::Assistant, "Two.".into()),
+        ]);
+        assert!(history(&found.chats[0]).unwrap()[1].detail.contains(r"ls\n-a"));
     }
 
     #[test]

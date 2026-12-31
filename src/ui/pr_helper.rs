@@ -1408,7 +1408,7 @@ impl Detail {
                             let prefs = st.settings.prefs(by);
                             let (model, effort) = t.filter(|t| t.provider == by)
                                 .map_or((&prefs.model, Some(&prefs.effort)), |t| (&t.model, t.run_effort()));
-                            let effort = effort.filter(|e| by.efforts().contains(&e.as_str())).cloned().unwrap_or_else(|| "high".into());
+                            let effort = st.fit_effort(by, model, effort.map_or("", String::as_str));
                             (by, if model.is_empty() { "default".into() } else { model.clone() }, effort)
                         } else {
                             (allowed.first().copied().unwrap_or(Provider::Claude), AUTO.into(), "high".into())

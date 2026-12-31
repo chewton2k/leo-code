@@ -340,7 +340,7 @@ impl App {
             let st = self.core.lock();
             (st.settings.send_on_enter, st.settings.steer_mid_turn)
         };
-        let mut choice = t.map(composer::shown_choice).unwrap_or_else(|| {
+        let mut choice = t.map(|t| composer::shown_choice(&self.core.lock(), t)).unwrap_or_else(|| {
             self.side_choice.clone().unwrap_or_else(|| side_default_choice(&self.core))
         });
 

@@ -38,7 +38,7 @@ impl Core {
             Provider::Claude => claude::send(self, thread, turn, text, images),
             Provider::Codex if compact => codex::compact(self, thread, turn),
             Provider::Codex => codex::send(self, thread, turn, text, images),
-            Provider::Copilot => crate::copilot::send(self, thread, turn, text, images),
+            Provider::Copilot => crate::copilot::send(self, thread, turn, text, images, compact),
             Provider::Agy => crate::agy::send(self, thread, turn, text, images),
         }
     }
@@ -47,13 +47,13 @@ impl Core {
         match provider {
             Provider::Claude => claude::steer(self, thread, turn, text),
             Provider::Codex => codex::steer(self, thread, turn, text),
-            Provider::Copilot => Err(provider.no_steer_reason().into()),
+            Provider::Copilot => crate::copilot::steer(self, thread, turn, text),
             Provider::Agy => crate::agy::steer(self, thread, turn, text),
         }
     }
 
     pub(super) fn send_answer(
-        &self,
+        self: &Arc<Self>,
         thread: &str,
         (provider, turn, request): (Provider, u64, String),
         asked: Option<(Vec<Question>, Vec<Vec<String>>)>,
@@ -100,7 +100,10 @@ impl Core {
 
     pub(crate) fn kill_agent(&self, thread: &str) {
         let claude = self.claude.lock().unwrap().remove(thread).map(|p| p.pid);
-        let agy = self.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(thread).map(|p| p.pid);
+        let agy = self.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(thread).map(|p| {
+            crate::agy::end_commands(self.store.dir(), thread, &p);
+            p.pid
+        });
         let copilot = self.take_process(Provider::Copilot, thread);
         claude.into_iter().chain(agy).chain(copilot).for_each(kill_group);
     }
@@ -190,7 +193,8 @@ pub(super) fn fallback_model(next: Provider, by_tier: bool, tier: &str, settings
             Provider::Agy => listed.agy.first().map(|(id, _)| id.clone()).unwrap_or_else(|| "gemini-helium".into()),
         }
     };
-    let effort = if !prefs.effort.is_empty() { prefs.effort.clone() } else { "high".into() };
+    let unset = if next == Provider::Copilot { "" } else { "high" };
+    let effort = if !prefs.effort.is_empty() { prefs.effort.clone() } else { unset.into() };
     (model, effort)
 }
 
