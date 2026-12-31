@@ -4,7 +4,9 @@ use crate::machine::{EVERY, Sample};
 const SMALL: f32 = 12.0;
 const TEXT: f32 = 13.0;
 const MAX_COLUMNS: i64 = 48;
-const RANGES: [(u32, &str); 4] = [(1, "1 min"), (5, "5 min"), (10, "10 min"), (30, "30 min")];
+const SPAN_SECONDS: i64 = 15 * 60;
+const STAT_PAD: f32 = 4.0;
+const STAT_GAP: f32 = 5.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Metric {
@@ -31,16 +33,9 @@ impl Metric {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Chart {
     pub open: Option<Metric>,
-    minutes: u32,
-}
-
-impl Default for Chart {
-    fn default() -> Self {
-        Self { open: None, minutes: 5 }
-    }
 }
 
 impl Chart {
@@ -49,32 +44,41 @@ impl Chart {
     }
 }
 
-pub(super) fn stat(ui: &mut Ui, metric: Metric, percent: f64, value: &str, hint: &str, open: bool) -> egui::Response {
-    let title = metric.title();
-    let color = usage_color(percent, p().muted);
-    let glyph = match metric {
+fn glyph(metric: Metric) -> &'static str {
+    match metric {
         Metric::Cpu => icon::CPU,
         Metric::Memory => icon::MEMORY,
         Metric::Disk => icon::HARD_DRIVE,
-    };
-    let mark = ui.painter().layout_no_wrap(glyph.to_owned(), icon_font(14.0), color);
+    }
+}
+
+pub(super) fn stat_width(ui: &Ui, metric: Metric, value: &str) -> f32 {
+    let mark = ui.painter().layout_no_wrap(glyph(metric).to_owned(), icon_font(14.0), p().muted);
+    let text = ui.painter().layout_no_wrap(value.to_owned(), egui::FontId::proportional(SMALL), p().muted);
+    mark.size().x + text.size().x + 2.0 * STAT_PAD + STAT_GAP
+}
+
+pub(super) fn stat(ui: &mut Ui, metric: Metric, percent: f64, value: &str, hint: &str, open: bool) -> egui::Response {
+    let title = metric.title();
+    let color = usage_color(percent, p().muted);
+    let mark = ui.painter().layout_no_wrap(glyph(metric).to_owned(), icon_font(14.0), color);
     let text = ui.painter().layout_no_wrap(value.to_owned(), egui::FontId::proportional(SMALL), color);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(mark.size().x + text.size().x + 17.0, 26.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(stat_width(ui, metric, value), 26.0), Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, format!("{title} {percent:.0}%. {hint}")));
     if open || response.hovered() || response.has_focus() {
         ui.painter().rect_filled(rect, 8, if open { p().tint } else { p().wash });
     }
     let centred = |x: f32, galley: &egui::Galley| egui::pos2(x, rect.center().y - galley.mesh_bounds.center().y);
-    let after = rect.left() + 11.0 + mark.size().x;
-    ui.painter().galley(centred(rect.left() + 6.0, &mark), mark, color);
+    let after = rect.left() + STAT_PAD + STAT_GAP + mark.size().x;
+    ui.painter().galley(centred(rect.left() + STAT_PAD, &mark), mark, color);
     ui.painter().galley(centred(after, &text), text, color);
     response.on_hover_text(format!("{hint}\nClick for a graph over time"))
 }
 
-fn span(samples: &[Sample], now: i64, minutes: u32) -> i64 {
+fn span(samples: &[Sample], now: i64) -> i64 {
     let every = EVERY.as_secs() as i64;
     let recorded = samples.first().map_or(0, |first| now - first.at + every);
-    recorded.clamp(every, i64::from(minutes) * 60)
+    recorded.clamp(every, SPAN_SECONDS)
 }
 
 fn buckets(samples: &[Sample], metric: Metric, now: i64, span: i64) -> Vec<Option<f32>> {
@@ -106,12 +110,12 @@ fn ago(seconds: i64) -> String {
     }
 }
 
-pub(super) fn graph(ui: &mut Ui, chart: &mut Chart, samples: &[Sample], now: i64) {
+pub(super) fn graph(ui: &mut Ui, chart: Chart, samples: &[Sample], now: i64) {
     let Some(metric) = chart.open else { return };
     ui.add_space(4.0);
     Frame::new().fill(p().page).corner_radius(12).inner_margin(Margin::same(10)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        let span = span(samples, now, chart.minutes);
+        let span = span(samples, now);
         let columns = buckets(samples, metric, now, span);
         let latest = columns.iter().rev().find_map(|value| *value);
         let peak = columns.iter().flatten().copied().reduce(f32::max);
@@ -129,7 +133,6 @@ pub(super) fn graph(ui: &mut Ui, chart: &mut Chart, samples: &[Sample], now: i64
             ui.label(RichText::new(ago(span)).size(SMALL).color(p().faint));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new("now").size(SMALL).color(p().faint)));
         });
-        ranges(ui, chart);
     });
 }
 
@@ -182,28 +185,16 @@ fn plot(ui: &mut Ui, metric: Metric, columns: &[Option<f32>], span: i64) {
         ui.painter().vline(at.x, rect.y_range(), Stroke::new(1.0, p().muted));
         marker(at);
         let seconds = span * (count - column - 1) as i64 / count as i64;
-        response.on_hover_text_at_pointer(format!("{percent:.0}%, {}", ago(seconds)));
+        let text = ui.painter().layout_no_wrap(format!("{percent:.0}% · {}", ago(seconds)), medium(SMALL), p().text);
+        let size = text.size() + egui::vec2(12.0, 6.0);
+        let left = (at.x - size.x / 2.0).clamp(rect.left(), rect.right() - size.x);
+        let top = if at.y - size.y - 8.0 >= rect.top() { at.y - size.y - 8.0 } else { at.y + 8.0 };
+        let label = egui::Rect::from_min_size(egui::pos2(left, top), size);
+        ui.painter().rect(label, 6, p().raised, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
+        ui.painter().galley(label.min + egui::vec2(6.0, 3.0), text, p().text);
     } else if let Some(column) = columns.iter().rposition(Option::is_some) {
         marker(place(column, latest));
     }
-}
-
-fn ranges(ui: &mut Ui, chart: &mut Chart) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.spacing_mut().button_padding.x = 0.0;
-        let width = (ui.available_width() - 6.0 * (RANGES.len() - 1) as f32) / RANGES.len() as f32;
-        for (minutes, label) in RANGES {
-            let selected = chart.minutes == minutes;
-            let text = RichText::new(label).font(medium(SMALL)).color(if selected { p().page } else { p().text });
-            let button = egui::Button::new(text).fill(if selected { p().link } else { p().tint }).corner_radius(8);
-            let response = ui.add_sized([width, 24.0], button);
-            response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label));
-            if response.clicked() {
-                chart.minutes = minutes;
-            }
-        }
-    });
 }
 
 #[cfg(test)]
@@ -215,21 +206,21 @@ mod tests {
     }
 
     #[test]
-    fn samples_are_averaged_into_the_chosen_range() {
-        let samples = [at(100, 99.0), at(942, 10.0), at(943, 30.0), at(1000, 80.0)];
-        let one = buckets(&samples, Metric::Cpu, 1000, span(&samples, 1000, 1));
-        assert_eq!((one.len(), one[0], one[19]), (20, Some(20.0), Some(80.0)));
-        assert_eq!(buckets(&samples, Metric::Memory, 1000, 1800).len(), 48);
+    fn samples_older_than_fifteen_minutes_are_left_out() {
+        let samples = [at(40, 99.0), at(101, 10.0), at(102, 30.0), at(1000, 80.0)];
+        assert_eq!(span(&samples, 1000), 900);
+        let columns = buckets(&samples, Metric::Cpu, 1000, 900);
+        assert_eq!((columns.len(), columns[0], columns[47]), (48, Some(20.0), Some(80.0)));
     }
 
     #[test]
     fn a_short_recording_fills_the_whole_width() {
         let samples = [at(970, 1.0), at(973, 2.0), at(976, 3.0), at(980, 4.0), at(982, 5.0)];
-        assert_eq!(span(&samples, 982, 5), 15);
+        assert_eq!(span(&samples, 982), 15);
         let columns = buckets(&samples, Metric::Cpu, 982, 15);
         assert_eq!(columns.len(), 5);
         assert!(columns[0].is_some() && columns[4].is_some());
-        assert_eq!(span(&[], 982, 5), 3);
+        assert_eq!(span(&[], 982), 3);
     }
 
     #[test]

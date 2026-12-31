@@ -296,8 +296,49 @@ pub(super) fn approval_frame(waiting: bool) -> Frame {
     if waiting { card(p().raised).stroke(Stroke::new(1.0, p().warn.gamma_multiply(0.45))) } else { card(p().tint) }
 }
 
-fn loading_line(ui: &mut Ui) {
-    skeleton_lines(ui, ui.id().with("transcript-loading"), &[0.80, 0.55, 0.68]);
+const TRANSCRIPT_SPACING: f32 = 16.0;
+const PROMPT_MARGIN: Margin = Margin::symmetric(12, 8);
+const PROMPT_RADIUS: u8 = 14;
+const USER_ACTION_HEIGHT: f32 = 18.0;
+
+pub(super) fn prompt_width(ui: &Ui) -> f32 {
+    (ui.available_width() * 0.86 - f32::from(PROMPT_MARGIN.left + PROMPT_MARGIN.right)).max(0.0)
+}
+
+pub(super) fn prompt_bubble() -> Frame {
+    Frame::new().fill(p().prompt).corner_radius(PROMPT_RADIUS).inner_margin(PROMPT_MARGIN)
+}
+
+pub(super) fn transcript_loading(ui: &mut Ui, id: egui::Id, actions: bool) {
+    let skeleton = Skeleton::new(ui, id);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = TRANSCRIPT_SPACING;
+        let width = ui.available_width();
+        let prompt = prompt_width(ui) * 0.7;
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                let height = ui.fonts_mut(|f| f.row_height(&writing(14.0))) + f32::from(PROMPT_MARGIN.top + PROMPT_MARGIN.bottom);
+                skeleton.block(ui, prompt + f32::from(PROMPT_MARGIN.left + PROMPT_MARGIN.right), height, f32::from(PROMPT_RADIUS));
+            });
+            if actions {
+                ui.allocate_space(egui::vec2(0.0, USER_ACTION_HEIGHT));
+            }
+        });
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for fraction in [0.86, 0.69, 0.48] {
+                skeleton.label(ui, width * fraction, voice(15.5));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(ui.spacing().button_padding.x);
+            skeleton.block(ui, 9.0, 9.0, 2.0);
+            skeleton.block(ui, 14.0, 14.0, 3.0);
+            skeleton.label(ui, 32.0, medium(14.0));
+            skeleton.label(ui, width * 0.36, mono(13.5));
+        });
+    });
 }
 
 fn toggles_id() -> egui::Id {
@@ -409,8 +450,6 @@ impl App {
         if self.shown != self.thread {
             // A different transcript: drop caches that belonged to the old one.
             self.md = Default::default();
-            self.expanded.clear();
-            self.tool_toggles.clear();
             self.child_lines.clear();
             self.find = None;
             self.shown = self.thread.clone();
@@ -510,7 +549,7 @@ impl App {
                 ui.add_space(24.0);
                 let cmd_start = ui.ctx().output(|o| o.commands.len());
                 match thread {
-                    Some(t) if !t.loaded => loading_line(ui),
+                    Some(t) if !t.loaded => transcript_loading(ui, ui.id().with(("transcript-loading", &t.id)), !t.is_worker() && !t.is_side_chat()),
                     Some(t) if !t.items.is_empty() || t.busy() => self.transcript(ui, t),
                     _ => start_action = self.empty_state(ui),
                 }
@@ -1556,7 +1595,7 @@ impl App {
         // Messages stay selectable for copying; everywhere else a label must not take a row's click.
         ui.style_mut().interaction.selectable_labels = true;
         read_regular(ui);
-        ui.spacing_mut().item_spacing.y = 16.0;
+        ui.spacing_mut().item_spacing.y = TRANSCRIPT_SPACING;
         let cache_id = ui.make_persistent_id(("row-heights", &t.id, self.details, self.tools_open, code_size(13.0).to_bits()));
         let mut rows: RowHeights = ui.data_mut(|d| d.remove_temp(cache_id)).unwrap_or_default();
         let width = ui.available_width().round() as u32;
@@ -1642,7 +1681,7 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(format!("leo: {line}")).color(ink)).truncate());
                 }
                 Kind::User => {
-                    let width = (ui.available_width() * 0.86 - 24.0).max(0.0);
+                    let width = prompt_width(ui);
                     let ink = arrive(ui, item, p().text, old);
                     let galley = ui.painter().layout_job(composer::skill_layout(&item.text, &names, true, ink, width));
                     // The person's own messages on a lead keep a line below for fork and undo, drawn while hovered on an
@@ -1654,7 +1693,7 @@ impl App {
                     let row = ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                            Frame::new().fill(p().prompt).corner_radius(14).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                            prompt_bubble().show(ui, |ui| {
                                 let steered = item.detail == crate::core::STEER_DETAIL;
                                 let label = RichText::new("sent mid-turn").font(mono(11.0)).color(p().faint);
                                 let label_width = if steered { ui.painter().layout_no_wrap("sent mid-turn".into(), mono(11.0), p().faint).size().x } else { 0.0 };
@@ -1686,13 +1725,13 @@ impl App {
                         let waiting = t.busy() && t.items.last().is_some_and(|last| last.id == item.id);
                         if own {
                             ui.horizontal(|ui| {
-                                ui.set_min_height(18.0);
+                                ui.set_min_height(USER_ACTION_HEIGHT);
                                 if let Some(sent) = &item.dispatch {
                                     self.dispatch_line(ui, sent.provider, &sent.model, &sent.why, waiting);
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                                     // The buttons must fit that line, or the row grows under the pointer.
-                                    ui.spacing_mut().interact_size.y = 18.0;
+                                    ui.spacing_mut().interact_size.y = USER_ACTION_HEIGHT;
                                     ui.spacing_mut().button_padding.y = 0.0;
                                     if !t.busy() {
                                         self.user_actions(ui, t, item, hovered);
@@ -2794,8 +2833,10 @@ impl App {
             let (reason, command) = split_reason(&item.detail);
             ui.horizontal_wrapped(|ui| {
                 ui.label(ico(if waiting { icon::WARNING } else { icon::SHIELD_CHECK }).color(if waiting { p().warn } else { p().muted }));
+                let who = if t.is_worker() { format!("{} ({})", face(t).1, t.provider.short_label()) } else { t.provider.short_label().to_string() };
                 let title = match (waiting, item.text.as_str()) {
-                    (true, "Run a command") => format!("{} wants to run a command", t.provider.short_label()),
+                    (true, "Run a command") => format!("{who} wants to run a command"),
+                    (true, text) if t.is_worker() => format!("{who}: {text}"),
                     (true, text) if !text.ends_with('?') => format!("{text}?"),
                     _ => item.text.clone(),
                 };
@@ -2886,9 +2927,6 @@ impl App {
             (format!("overlaps {name}: {}", paths[0]), hover.join("\n"))
         });
         let edited = c.as_ref().map_or(0, |c| c.3);
-        // A worker asking for approval is answered right here, without leaving the lead.
-        let pending = c.as_ref().is_some_and(|c| c.1 == Status::WaitingApproval).then(|| self.pending_approval(ui.ctx(), child)).flatten();
-        let mut buttons = None;
         let mut hover = vec![latest];
         if let Some(c) = &c {
             hover.extend(c.4.clone());
@@ -2942,48 +2980,10 @@ impl App {
                 });
                 ui.add_space(8.0);
             }
-            if let Some((_, text, detail)) = &pending {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                ui.horizontal(|ui| {
-                    ui.add_space(38.0);
-                    ui.vertical(|ui| {
-                        ui.add(egui::Label::new(RichText::new(text).color(p().text)).truncate());
-                        let (reason, detail) = split_reason(detail);
-                        if let Some(reason) = reason {
-                            ui.add(egui::Label::new(RichText::new(reason).size(12.5).color(p().muted)).wrap());
-                        }
-                        // The person approves what will run, so the full command or paths show here too.
-                        if !detail.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(detail).font(code_mono(13.0)).color(p().text)).wrap());
-                        }
-                        ui.horizontal(|ui| {
-                            let allow = ui.add(primary_button("Allow"));
-                            let deny = ui.button("Deny");
-                            buttons = Some((allow, deny));
-                        });
-                    });
-                });
-                ui.add_space(10.0);
-            }
         });
-        if let Some((allow, _)) = &buttons {
-            self.hot.entry("allow").or_insert(allow.rect);
-        }
-        // The row is the top click target, so route clicks on its buttons by position.
         let mut card = resp.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         if !hover.is_empty() {
             card = card.on_hover_text(hover.join("\n"));
-        }
-        if let (Some((allow, deny)), Some((id, ..))) = (buttons, &pending) {
-            let at = card.clicked().then(|| card.interact_pointer_pos()).flatten();
-            if allow.clicked() || at.is_some_and(|at| allow.rect.contains(at)) {
-                self.core.answer(child, id, true);
-                return;
-            }
-            if deny.clicked() || at.is_some_and(|at| deny.rect.contains(at)) {
-                self.core.answer(child, id, false);
-                return;
-            }
         }
         if card.clicked() {
             self.thread = Some(child.to_string());
@@ -4573,6 +4573,25 @@ mod tests {
     }
 
     #[test]
+    fn closed_tool_groups_stay_closed_after_visiting_another_thread() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let ids = [(); 2].map(|_| app.core.new_thread(&project, Provider::Claude, "default", None));
+        let threads = ids.map(|id| app.core.lock().thread(&id).unwrap().clone());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        app.toggle_tool("failed-group", true);
+        assert!(!app.toggle_tool("failed-group", true));
+        for thread in [&threads[0], &threads[1], &threads[0]] {
+            let _ = ctx.run_ui(Default::default(), |ui| app.transcript(ui, thread));
+        }
+        assert_eq!(app.tool_toggles.get("failed-group"), Some(&false));
+    }
+
+    #[test]
     fn expanded_diff_reveals_lines_after_the_preview() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
@@ -5373,19 +5392,26 @@ mod tests {
     }
 
     #[test]
-    fn the_loading_line_is_whole_at_once_with_reduced_motion() {
+    fn transcript_skeleton_has_a_right_aligned_prompt_reply_and_tool_row() {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         ctx.all_styles_mut(|style| style.animation_time = 0.0);
-        for (now, since) in [(1.0, 1.0), (1.5, 1.0)] {
-            let input = egui::RawInput { time: Some(now), ..Default::default() };
-            let mut out = ctx.run_ui(input, |ui| {
-                ui.data_mut(|d| d.insert_temp(egui::Id::new("arrive-open"), since));
-                loading_line(ui);
+        for width in [300.0, 720.0] {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 400.0))), ..Default::default() };
+            let mut right = 0.0;
+            let out = ctx.run_ui(input, |ui| {
+                right = ui.max_rect().right();
+                transcript_loading(ui, ui.id().with("transcript-loading"), true);
             });
-            out.textures_delta.clear();
-            let bars = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == p().tint)).count();
-            assert_eq!(bars, 3, "{now} {since}");
+            let bars: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == p().tint => Some(r.rect),
+                _ => None,
+            }).collect();
+            assert_eq!(bars.len(), 8);
+            assert!((bars[0].right() - right).abs() < 0.5);
+            assert!(bars[0].left() > bars[1].left() && bars[0].bottom() < bars[1].top());
+            assert!(bars[1].width() > bars[2].width() && bars[2].width() > bars[3].width());
+            assert!(bars[3].bottom() < bars[4].top() && bars[5].left() > bars[4].right());
         }
     }
 
@@ -5457,6 +5483,33 @@ mod tests {
         });
         let out = run(&mut app);
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Allowed")));
+    }
+
+    #[test]
+    fn a_workers_request_is_asked_in_the_leads_composer() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let [lead, worker] = [(); 2].map(|_| app.core.new_thread(&project, Provider::Claude, "default", None));
+        let mut req = Item::new(Kind::Approval { request: "r1".into(), answer: None }, "Run a command");
+        req.detail = "git status".into();
+        app.core.edit(&worker, |t| {
+            t.parent = Some(lead.clone());
+            t.status = Status::WaitingApproval;
+            t.items.push(req);
+        });
+        app.open_thread(project, lead.clone());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0));
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.main(ui, false));
+        });
+        let drawn = |needle: &str| out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(needle)));
+        assert!(drawn("(Claude) wants to run a command") && drawn("git status"));
+        assert!(app.hot.contains_key("allow"));
     }
 
     #[test]

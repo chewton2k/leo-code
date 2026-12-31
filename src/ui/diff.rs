@@ -608,6 +608,32 @@ pub(super) fn file_confirmation(ui: &mut Ui, file: &FileChange, hunks: &mut Hunk
     }
 }
 
+fn diff_frame() -> Frame {
+    Frame::new().fill(p().page).stroke(Stroke::new(1.0, p().line)).corner_radius(10).inner_margin(Margin::symmetric(1, 6))
+}
+
+const HUNK_MARGIN: Margin = Margin::symmetric(10, 4);
+
+pub(super) fn diff_loading(ui: &mut Ui, skeleton: Skeleton) {
+    diff_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        Frame::new().inner_margin(HUNK_MARGIN).show(ui, |ui| skeleton.label(ui, 104.0, code_mono(11.5)));
+        let gutter = gutter_width(&[(10, 10)]);
+        let left = gutter * 2.0 + 12.0;
+        let height = ui.fonts_mut(|f| f.row_height(&code_mono(12.0))) + 4.0;
+        for fraction in [0.62, 0.44, 0.78, 0.36, 0.53] {
+            let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+            let y = line.center().y;
+            for n in [1.0, 2.0] {
+                skeleton.paint(ui, Rect::from_center_size(pos2(line.left() + n * gutter, y), vec2(8.0, 6.0)), 3.0);
+            }
+            let content = line.with_min_x(line.left() + left).with_max_x(line.right() - 16.0);
+            skeleton.paint(ui, Rect::from_min_size(pos2(content.left(), y - 4.0), vec2(content.width() * fraction, 8.0)), 4.0);
+        }
+    });
+}
+
 pub(super) fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id, commentable: bool) {
     diff_body(ui, file, store, commentable, None);
 }
@@ -619,7 +645,7 @@ pub(super) fn diff_body(ui: &mut Ui, file: &FileChange, store: egui::Id, comment
     let limit = if ui.data(|d| d.get_temp::<bool>(all)).unwrap_or(false) { usize::MAX } else { LINE_LIMIT };
     let shown = file.lines.len().min(limit);
     let gutter = gutter(file);
-    Frame::new().fill(p().page).stroke(Stroke::new(1.0, p().line)).corner_radius(10).inner_margin(Margin::symmetric(1, 6)).show(ui, |ui| {
+    diff_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
         let width = ui.available_width();
@@ -677,7 +703,7 @@ pub(super) fn diff_body(ui: &mut Ui, file: &FileChange, store: egui::Id, comment
                 if header {
                     let text = &file.lines[range.start];
                     let color = if count > 1 && hunk_index == selected { p().text } else { p().faint };
-                    let label = Frame::new().inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
+                    let label = Frame::new().inner_margin(HUNK_MARGIN).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(text).font(code_mono(11.5)).color(color))
                             .truncate().sense(Sense::click())).on_hover_text(text)
                     }).inner;

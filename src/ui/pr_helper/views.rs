@@ -41,8 +41,25 @@ impl IssueView {
         }
         let issue = match &self.issue {
             None => {
-                ui.add_space(6.0);
-                skeleton_rows(ui, ui.id().with("issue-loading"), 3);
+                let skeleton = Skeleton::new(ui, ui.id().with("issue-loading"));
+                body(ui, ("issue", &self.url), footer_height(ui), |ui| {
+                    skeleton.label(ui, ui.available_width() * 0.8, medium(17.0));
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        skeleton.block(ui, 42.0, 17.0, 6.0);
+                        skeleton.block(ui, 58.0, 17.0, 6.0);
+                    });
+                    ui.add_space(4.0);
+                    skeleton.label(ui, ui.available_width() * 0.62, egui::FontId::proportional(12.0));
+                    ui.add_space(10.0);
+                    for fraction in [0.91, 0.72, 0.57] {
+                        skeleton.label(ui, ui.available_width() * fraction, egui::TextStyle::Body.resolve(ui.style()));
+                    }
+                });
+                footer(ui, |_| {}, |ui| {
+                    ui.add_enabled(false, accent_button(icon::PLAY, "Start a thread"));
+                });
                 return false;
             }
             Some(Err(error)) => {
@@ -142,7 +159,7 @@ impl Detail {
             match log {
                 _ if check.state == CheckState::Pending => guide(ui, true, "Running…"),
                 _ if !failed => guide(ui, false, "This check passed."),
-                None => skeleton_lines(ui, ui.id().with(("check-log-loading", name)), &[0.75, 0.52, 0.66]),
+                None => code_box_loading(ui, Skeleton::new(ui, ui.id().with(("check-log-loading", name)))),
                 Some(Err(error)) => retry = error_state(ui, "Could not read check log", error, Some("Try again")),
                 Some(Ok(log)) => {
                     if log.cut {

@@ -587,8 +587,34 @@ pub(super) fn failure(by: Provider, why: &str, codex_reset: Option<i64>, now: i6
 
 #[cfg(test)]
 mod tests {
+    use super::super::pr_helper::{Action, Choice, review_tries};
     use super::super::tests::{TestDir, thread};
     use super::*;
+
+    #[test]
+    fn a_picked_model_and_effort_reach_every_pull_request_run() {
+        let dir = TestDir::new();
+        let mut st = State::default();
+        st.settings.claude.model = "kept".into();
+        for (by, model, effort, wanted) in [
+            (Provider::Claude, "claude-picked", "max", vec!["--model claude-picked", "--effort max"]),
+            (Provider::Codex, "gpt-picked", "ultra", vec!["--model gpt-picked", "model_reasoning_effort=\"ultra\""]),
+            (Provider::Agy, "gemini-picked", "low", vec!["--model gemini-picked", "--effort low"]),
+        ] {
+            let choice = Some(Choice::Model(by, model.into(), effort.into()));
+            let tries = review_tries(&st, None, Action::Review, choice, &Provider::ALL).unwrap();
+            assert_eq!(tries.len(), 1);
+            let (_, args) = command(by, &tries[0].1, &dir.0, &[], &[], "p".into()).unwrap();
+            let args = args.join(" ");
+            assert!(wanted.iter().all(|word| args.contains(word)), "{args}");
+        }
+        let unpicked = review_tries(&st, None, Action::Review, Some(Choice::Provider(Some(Provider::Claude))), &Provider::ALL).unwrap();
+        assert_eq!(unpicked[0].1.claude.model, "kept");
+        let too_high = Some(Choice::Model(Provider::Agy, "gemini-picked".into(), "ultra".into()));
+        assert!(review_tries(&st, None, Action::Review, too_high, &Provider::ALL).is_err());
+        let signed_out = Some(Choice::Model(Provider::Codex, "gpt-picked".into(), "high".into()));
+        assert!(review_tries(&st, None, Action::Review, signed_out, &[Provider::Claude]).is_err());
+    }
 
     fn change() -> FileChange {
         FileChange {

@@ -670,6 +670,7 @@ pub(crate) fn judge_command_in(cmd: &str, project: &str, mut cwd: Option<&Path>)
     if let Some(inner) = crate::compact::unwrap(cmd) {
         return judge_command_in(&inner, project, cwd);
     }
+    let start = cwd;
     let readers = read_only(cmd);
     let own = if names_saved_state(cmd, cwd, readers) { Verdict::Block("touches Leo's saved state") } else { Verdict::Allow };
     // Keep backticks on their operands so a deletion using substitution stays unresolved.
@@ -685,7 +686,55 @@ pub(crate) fn judge_command_in(cmd: &str, project: &str, mut cwd: Option<&Path>)
     if cmd.replace(char::is_whitespace, "").contains(":(){") {
         verdict = verdict.max(Verdict::Block("is a fork bomb"));
     }
+    if let Some(bare) = unhidden(cmd) {
+        verdict = verdict.max(judge_command_in(&bare, project, start));
+    }
     verdict
+}
+
+/// The command as the shell reads it past what `shell_split` cannot: comments, `$'…'` and joined lines.
+/// None when there is nothing of the kind.
+fn unhidden(cmd: &str) -> Option<String> {
+    let mut out = String::with_capacity(cmd.len());
+    let mut chars = cmd.chars().peekable();
+    let mut quote = None;
+    let mut word_start = true;
+    while let Some(c) = chars.next() {
+        let starts = std::mem::replace(&mut word_start, false);
+        match (quote, c) {
+            (open, '\\') if open != Some('\'') => match chars.next() {
+                Some('\n') => word_start = starts,
+                Some(next) => out.extend(['\\', next]),
+                None => out.push('\\'),
+            },
+            (Some(open), close) if open == close => {
+                quote = None;
+                out.push(c);
+            }
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                out.push(c);
+            }
+            (None, '#') if starts => while chars.next_if(|c| *c != '\n').is_some() {},
+            (None, '$') if chars.next_if_eq(&'$').is_some() => out.push_str("$$"),
+            (None, '$') if chars.next_if_eq(&'\'').is_some() => {
+                out.push('\'');
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\'' => break,
+                        '\\' => out.extend(chars.next().filter(|c| !matches!(c, '\'' | '\\'))),
+                        c => out.push(c),
+                    }
+                }
+                out.push('\'');
+            }
+            _ => {
+                word_start = quote.is_none() && (c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>'));
+                out.push(c);
+            }
+        }
+    }
+    (out != cmd).then_some(out)
 }
 
 fn operand_parts(word: &str, dir: Option<&[String]>, data: &str) -> Option<Vec<String>> {
@@ -976,20 +1025,56 @@ fn reader(segment: &str) -> bool {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let Some((name, args)) = words.split_first() else { return true };
     match *name {
-        "ls" | "cat" | "head" | "tail" | "wc" | "grep" => true,
+        "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "pwd" => true,
+        "sed" => matches!(args, ["-n", script, files @ ..] if print_only(script) && !files.iter().any(|a| a.starts_with('-'))),
         // `--hostname-bin` runs a program when hyperlinks are on.
         "rg" => !args.iter().any(|a| a.starts_with("--pre") || a.starts_with("--hostname-bin")),
         "find" => !args.iter().any(|a| matches!(*a, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fprint" | "-fprint0" | "-fprintf" | "-fls")),
-        "git" => {
-            matches!(args.first(), Some(&("status" | "log" | "diff" | "show"))) && !args.iter().any(|a| a.starts_with("--ou") || a.starts_with("--ext"))
-        }
+        "git" => git_reads(if args.first() == Some(&"--no-pager") { &args[1..] } else { args }),
+        _ => false,
+    }
+}
+
+fn print_only(script: &str) -> bool {
+    script.contains('p') && script.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '$' | ';' | 'p' | ' '))
+}
+
+fn git_reads(args: &[&str]) -> bool {
+    let Some((sub, rest)) = args.split_first() else { return false };
+    let writes = |a: &&str| a.starts_with("--ou") || a.starts_with("--ext");
+    let runs_a_program = |a: &&str| a.starts_with("--op") || a.starts_with("--te") || a.starts_with('-') && !a.starts_with("--") && a.contains('O');
+    match *sub {
+        "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "merge-base" | "blame" => !rest.iter().any(writes),
+        "grep" => !rest.iter().any(|a| writes(a) || runs_a_program(a)),
         _ => false,
     }
 }
 
 /// An allowlist that fails closed: every segment is a reader and nothing redirects or substitutes.
 fn read_only(cmd: &str) -> bool {
-    !cmd.contains(['>', '<', '`']) && !cmd.contains("$(") && !cmd.contains("${") && shell_split(cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n')).all(reader)
+    let cmd = without_discards(cmd);
+    // ANSI-C quoting and a quote inside a comment both hide later commands from the lexer.
+    !cmd.contains('`') && !cmd.contains("$(") && !cmd.contains("${") && !cmd.contains("$'") && !cmd.contains("\\\n")
+        && !(cmd.contains('#') && cmd.contains('\n'))
+        && shell_split(&cmd, |ch| matches!(ch, '<' | '>' | '(' | '{')).count() == 1
+        && shell_split(&cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n')).all(reader)
+}
+
+fn without_discards(cmd: &str) -> String {
+    let mut out = cmd.to_string();
+    for discard in [" 2>/dev/null", " 1>/dev/null", " >/dev/null", " 2>&1"] {
+        let mut from = 0;
+        while let Some(at) = out[from..].find(discard).map(|n| n + from) {
+            let end = at + discard.len();
+            if !out[..at].ends_with('\\') && out[end..].chars().next().is_none_or(|c| c.is_whitespace() || matches!(c, ';' | '|' | '&')) {
+                out.replace_range(at..end, "");
+                from = at;
+            } else {
+                from = end;
+            }
+        }
+    }
+    out
 }
 
 /// `judge` plus the rules of the thread's role: leads delegate only through leo, scouts only read.
@@ -1295,7 +1380,10 @@ mod tests {
     fn scouts_only_read() {
         let scout = thread(Some("x"), true);
         let bash = |c: &str| kind(judge_for(&scout, "Bash", &json!({"command": c}), "/tmp"));
-        for ok in ["ls -la", "cat a.rs | head -5", "rg -n foo src && git status", "git log --oneline -5", "git diff HEAD~1", "find . -name '*.rs'", "grep -rn x ."] {
+        for ok in ["ls -la", "cat a.rs | head -5", "rg -n foo src && git status", "git log --oneline -5", "git diff HEAD~1", "find . -name '*.rs'", "grep -rn x .",
+            "git grep -nE 'a|b' -- src", "git --no-pager show HEAD~1", "git rev-parse --short HEAD", "sed -n '1,80p' a.rs", "sed -n '5p;9,$p' a.rs",
+            "ls 2>/dev/null | head", "cat a 2>&1", "grep -n 'a->b' src", "cat a.rs # note",
+        ] {
             assert_eq!(bash(ok), "allow", "{ok}");
         }
         for bad in [
@@ -1303,6 +1391,9 @@ mod tests {
             "ls $(touch x)", "ls `touch x`", "find . -exec rm {} +", "find . -delete", "git commit -m x", "git -C . status", "git diff --output=f", "git show --ext-diff",
             "rg --pre sh x", "/tmp/ls", "FOO=1 ls", "bash -c ls", "rg --hostname-bin=make --hyperlink-format=default x",
             "find . -\"exec\" touch x {} +", "find . -\\exec touch x {} +", "rg --p\"re\"=sh x", "git diff --o\"utput=f\"", "find . -'delete'",
+            "sed -n 'w x' a", "sed -n '1p' -i a", "sed '1p' a", "git grep -Ovim x", "git grep -nO x", "git grep --open-files-in-pager=sh x", "git grep --textconv x",
+            "ls 2>/dev/nullx", "echo x >/dev/null", "cat a >f", "cat a 2>err", "cat $'a\\'' ; rm x ; echo '", "ls # '\nrm x # '", "git blame --output=f a",
+            "ls \\ 2>&1;touch x", "cat \"$\\\n(touch x)\"", "cat =(touch x)", "ls *(e:'touch x':)", "find . -{delete,print}", "git grep --{open-files-in-pager=sh,} x",
         ] {
             assert_eq!(bash(bad), "block", "{bad}");
         }
@@ -1311,6 +1402,20 @@ mod tests {
         }
         let plain = thread(Some("x"), false);
         assert_eq!(judge_for(&plain, "Bash", &json!({"command": "sed -i s/a/b/ f"}), "/tmp"), Verdict::Allow);
+    }
+
+    #[test]
+    fn comments_ansi_quotes_and_joined_lines_hide_no_command() {
+        let p = Project::new();
+        let judged = |cmd: &str| kind(judge_command(cmd, &p.0.to_string_lossy()));
+        assert_eq!(judged("echo $'a\\'' ; git reset --hard ; echo \"'\""), "ask");
+        assert_eq!(judged("ls # '\nrm -rf ~"), "block");
+        assert_eq!(judged("git reset --ha\\\nrd"), "ask");
+        assert_eq!(judged("echo ${x:- #}; rm -rf ~"), "block");
+        assert_eq!(judged("$'rm' -rf ~"), "block");
+        for fine in ["git commit -m \"fix #12, don't retry\"", "echo $# ${#x} a#b # done", "printf $'a\\nb'"] {
+            assert_eq!(judged(fine), "allow", "{fine}");
+        }
     }
 
     struct Project(PathBuf);

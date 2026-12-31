@@ -1,5 +1,5 @@
 use super::*;
-use crate::usage_log::{Cost, Row, Tokens, cache_savings, cost};
+use crate::usage_log::{Cost, Row, Tokens};
 use egui::{Align2, FontId, Pos2, Rect, Shape, pos2, vec2};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -217,14 +217,14 @@ fn summarize(rows: &[Row], only: Option<Provider>, period: Period, now: i64) -> 
         }
         let provider = index(row.provider);
         let tokens = row.tokens.total();
-        let price = cost(&row.model, &row.tokens);
+        let price = row.cost();
         let part = Part { cost: price.map(|cost| cost.total()), tokens, unpriced: price.is_none() };
         match price {
             Some(c) => sum.cost += c,
             None => sum.unpriced = sum.unpriced.saturating_add(tokens),
         }
         if row.tokens.cache_read > 0 {
-            sum.savings.add(Part { cost: cache_savings(&row.model, &row.tokens), ..part });
+            sum.savings.add(Part { cost: row.cache_savings(), ..part });
         }
         sum.tokens += row.tokens;
         sum.totals.add(part);
@@ -367,6 +367,39 @@ fn section(ui: &mut Ui, title: &str) {
     ui.add_space(10.0);
 }
 
+fn headline_loading(ui: &mut Ui, skeleton: Skeleton, money_view: bool, providers: [bool; Provider::ALL.len()]) {
+    skeleton.label(ui, if money_view { 132.0 } else { 106.0 }, medium(34.0));
+    ui.horizontal(|ui| skeleton.label(ui, if money_view { 142.0 } else { 62.0 }, FontId::proportional(12.5)));
+    ui.add_space(18.0);
+    for (n, provider) in Provider::ALL.into_iter().enumerate().filter(|(n, _)| providers[*n]) {
+        provider_row(ui, |ui| {
+            skeleton.block(ui, 8.0, 8.0, 4.0);
+            skeleton.block(ui, 15.0, 15.0, 4.0);
+            let name = super::limits::plan_name(provider);
+            let width = ui.fonts_mut(|f| f.layout_no_wrap(name.into(), medium(13.5), p().text).size().x);
+            skeleton.label(ui, width, medium(13.5));
+            skeleton.label(ui, 48.0, FontId::proportional(11.5));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| skeleton.label(ui, 52.0, medium(13.5)));
+        }, |ui| skeleton.label(ui, [132.0, 105.0, 118.0, 112.0][n], FontId::proportional(11.5)));
+    }
+}
+
+fn provider_row(ui: &mut Ui, top: impl FnOnce(&mut Ui), bottom: impl FnOnce(&mut Ui)) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.set_min_height(16.0);
+            top(ui);
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
+            bottom(ui);
+        });
+    });
+    ui.add_space(14.0);
+}
+
 fn headline(ui: &mut Ui, sum: &Summary, money_view: bool, signed: [bool; Provider::ALL.len()]) {
     let total = sum.totals.figure(money_view);
     ui.label(RichText::new(total).font(medium(34.0)).color(p().text));
@@ -398,20 +431,17 @@ fn headline(ui: &mut Ui, sum: &Summary, money_view: bool, signed: [bool; Provide
         }
         let spent = part.figure(true);
         let priced = !part.unpriced || part.cost.is_some();
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let (dot, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 4.0, series(provider));
-                ui.add(provider_logo(provider, 15.0));
-                ui.label(RichText::new(super::limits::plan_name(provider)).font(medium(13.5)).color(p().text));
-                ui.label(RichText::new(format!("{} {}", grouped(count as u64), if count == 1 { "session" } else { "sessions" })).size(11.5).color(p().faint));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let value = if money_view { spent.clone() } else { compact(part.tokens) };
-                    ui.label(RichText::new(value).font(medium(13.5)).color(p().text));
-                });
+        provider_row(ui, |ui| {
+            let (dot, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 4.0, series(provider));
+            ui.add(provider_logo(provider, 15.0));
+            ui.label(RichText::new(super::limits::plan_name(provider)).font(medium(13.5)).color(p().text));
+            ui.label(RichText::new(format!("{} {}", grouped(count as u64), if count == 1 { "session" } else { "sessions" })).size(11.5).color(p().faint));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let value = if money_view { spent.clone() } else { compact(part.tokens) };
+                ui.label(RichText::new(value).font(medium(13.5)).color(p().text));
             });
+        }, |ui| {
             let share = if whole > 0.0 { 100.0 * part.value(money_view) / whole } else { 0.0 };
             let about = match (money_view, priced) {
                 _ if count == 0 => "No use in this range".to_string(),
@@ -420,19 +450,34 @@ fn headline(ui: &mut Ui, sum: &Summary, money_view: bool, signed: [bool; Provide
                 (false, true) => format!("{share:.1}% of tokens · {spent}"),
                 (false, false) => format!("{share:.1}% of tokens · no public price"),
             };
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                words(ui, about, FontId::proportional(11.5), p().faint);
-            });
+            words(ui, about, FontId::proportional(11.5), p().faint);
         });
-        ui.add_space(14.0);
     }
 }
 
-fn chart(ui: &mut Ui, sum: &Summary, money_view: bool, label: &dyn Fn(usize) -> String) {
+fn chart(ui: &mut Ui, sum: Option<&Summary>, money_view: bool, label: &dyn Fn(usize) -> String) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 220.0), Sense::hover());
     let plot = Rect::from_min_max(pos2(rect.left() + 46.0, rect.top() + 8.0), pos2(rect.right() - 6.0, rect.bottom() - 22.0));
     let painter = ui.painter();
+    let Some(sum) = sum else {
+        let skeleton = Skeleton::new(ui, ui.id().with("usage-chart"));
+        for step in 0..=4 {
+            let y = plot.bottom() - plot.height() * step as f32 / 4.0;
+            skeleton.paint(ui, Rect::from_center_size(pos2(plot.left() - 20.0, y), vec2(24.0, 6.0)), 3.0);
+            skeleton.paint(ui, Rect::from_min_size(pos2(plot.left(), y), vec2(plot.width(), 1.0)), 0.0);
+        }
+        for x in [plot.left() + 12.0, plot.center().x, plot.right() - 12.0] {
+            skeleton.paint(ui, Rect::from_center_size(pos2(x, rect.bottom() - 5.0), vec2(24.0, 6.0)), 3.0);
+        }
+        if skeleton.visible() && plot.is_positive() {
+            let samples = [0.16, 0.38, 0.32, 0.57, 0.45, 0.72, 0.64];
+            let points: Vec<_> = samples.into_iter().enumerate().map(|(n, sample)| {
+                pos2(plot.left() + plot.width() * n as f32 / (samples.len() - 1) as f32, plot.bottom() - plot.height() * sample)
+            }).collect();
+            painter.add(Shape::line(smooth(&points), Stroke::new(2.0, p().shimmer())));
+        }
+        return;
+    };
     let count = sum.buckets.len();
     let top = nice(sum.buckets.iter().flatten().map(|part| part.value(money_view)).fold(0.0, f64::max));
     for step in 0..=4 {
@@ -516,7 +561,10 @@ fn chart(ui: &mut Ui, sum: &Summary, money_view: bool, label: &dyn Fn(usize) -> 
     });
 }
 
-fn totals(ui: &mut Ui, sum: &Summary) {
+fn totals(ui: &mut Ui, sum: Option<&Summary>) {
+    let skeleton = sum.is_none().then(|| Skeleton::new(ui, ui.id().with("usage-totals")));
+    let empty = Summary::default();
+    let sum = sum.unwrap_or(&empty);
     let t = &sum.tokens;
     let stats = [
         ("Processed tokens", compact(t.total())),
@@ -533,6 +581,10 @@ fn totals(ui: &mut Ui, sum: &Summary) {
                 ui.allocate_ui_with_layout(vec2(width, 44.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(width);
                     words(ui, *name, FontId::proportional(11.5), p().faint);
+                    if let Some(skeleton) = skeleton {
+                        skeleton.label(ui, 54.0, medium(19.0));
+                        return;
+                    }
                     let response = words(ui, value.clone(), medium(19.0), p().text);
                     if *name == "Cache read discount" {
                         let detail = if sum.savings.unpriced { "Partial API estimate for cache reads with a public price." } else { "API price difference between cached and uncached input." };
@@ -545,7 +597,10 @@ fn totals(ui: &mut Ui, sum: &Summary) {
     }
 }
 
-fn by_type(ui: &mut Ui, sum: &Summary, money_view: bool) {
+fn by_type(ui: &mut Ui, sum: Option<&Summary>, money_view: bool) {
+    let skeleton = sum.is_none().then(|| Skeleton::new(ui, ui.id().with("usage-types")));
+    let empty = Summary::default();
+    let sum = sum.unwrap_or(&empty);
     let t = &sum.tokens;
     let parts: Vec<(&str, f64)> = if money_view {
         vec![("Input", sum.cost.input), ("Cache read", sum.cost.cache_read), ("Cache write", sum.cost.cache_write), ("Output", sum.cost.output)]
@@ -554,15 +609,25 @@ fn by_type(ui: &mut Ui, sum: &Summary, money_view: bool) {
         vec![("Input", t.input as f64), ("Cache read", t.cache_read as f64), ("Cache write", t.cache_write as f64), ("Thinking", thinking as f64), ("Other output", (t.output - thinking) as f64)]
     };
     let whole: f64 = parts.iter().map(|(_, v)| v).sum();
+    let fractions = [0.23, 0.36, 0.15, 0.26, 0.18];
+    let sample_total = fractions[..parts.len()].iter().sum::<f32>();
     let shade = |n: usize| p().text.gamma_multiply([0.9, 0.62, 0.42, 0.27, 0.15][n.min(4)]);
     let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width().min(640.0), 8.0), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(bar, 5, p().line);
+    if skeleton.is_none() {
+        painter.rect_filled(bar, 5, p().line);
+    }
     let mut left = bar.left();
     for (n, (_, value)) in parts.iter().enumerate() {
-        let width = if whole > 0.0 { bar.width() * (*value / whole) as f32 } else { 0.0 };
+        let fraction = if skeleton.is_some() { fractions[n] / sample_total } else if whole > 0.0 { (*value / whole) as f32 } else { 0.0 };
+        let width = bar.width() * fraction;
         if width > 2.0 {
-            painter.rect_filled(Rect::from_min_size(pos2(left, bar.top()), vec2(width - 2.0, bar.height())), 3, shade(n));
+            let segment = Rect::from_min_size(pos2(left, bar.top()), vec2(width - 2.0, bar.height()));
+            if let Some(skeleton) = skeleton {
+                skeleton.paint(ui, segment, 3.0);
+            } else {
+                painter.rect_filled(segment, 3, shade(n));
+            }
         }
         left += width;
     }
@@ -571,10 +636,19 @@ fn by_type(ui: &mut Ui, sum: &Summary, money_view: bool) {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for (n, (name, value)) in parts.iter().enumerate() {
             let (dot, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
-            ui.painter().rect_filled(Rect::from_center_size(dot.center(), vec2(8.0, 8.0)), 2, shade(n));
+            let mark = Rect::from_center_size(dot.center(), vec2(8.0, 8.0));
+            if let Some(skeleton) = skeleton {
+                skeleton.paint(ui, mark, 2.0);
+            } else {
+                ui.painter().rect_filled(mark, 2, shade(n));
+            }
             ui.label(RichText::new(*name).size(12.0).color(p().muted));
-            let figure = if money_view { estimate(sum.totals.cost.map(|_| *value), sum.totals.unpriced) } else { compact(value.round() as u64) };
-            ui.label(RichText::new(figure).size(12.0).color(p().text));
+            if let Some(skeleton) = skeleton {
+                skeleton.label(ui, 34.0, FontId::proportional(12.0));
+            } else {
+                let figure = if money_view { estimate(sum.totals.cost.map(|_| *value), sum.totals.unpriced) } else { compact(value.round() as u64) };
+                ui.label(RichText::new(figure).size(12.0).color(p().text));
+            }
             ui.add_space(14.0);
         }
     });
@@ -586,8 +660,7 @@ struct Line {
     part: Part,
 }
 
-fn table(ui: &mut Ui, first: &str, lines: &[Line], money_view: bool) {
-    let whole: f64 = lines.iter().map(|l| l.part.value(money_view)).sum();
+fn table(ui: &mut Ui, first: &str, lines: Option<&[Line]>, money_view: bool) {
     let width = ui.available_width();
     let wide = width >= 460.0;
     let right = |rect: Rect, n: usize| rect.right() - n as f32 * if wide { 96.0 } else { 80.0 };
@@ -601,6 +674,29 @@ fn table(ui: &mut Ui, first: &str, lines: &[Line], money_view: bool) {
     for (n, name) in heads.iter().enumerate() {
         painter.text(pos2(right(head, n), head.center().y), Align2::RIGHT_CENTER, name, small.clone(), p().faint);
     }
+    let Some(lines) = lines else {
+        let skeleton = Skeleton::new(ui, ui.id().with("usage-breakdown"));
+        for fraction in [0.7, 0.52, 0.63] {
+            let (rect, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
+            let y = rect.center().y;
+            ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p().line));
+            let mark = |x, y, w, h| skeleton.paint(ui, Rect::from_min_size(pos2(x, y), vec2(w, h)), 3.0);
+            mark(rect.left(), y - 3.0, 8.0, 6.0);
+            let mut left = rect.left() + 28.0;
+            if first == "Model" {
+                mark(left, y - 10.0, 14.0, 14.0);
+                left += 22.0;
+            }
+            let room = (right(rect, heads.len()) - 8.0 - left).max(1.0);
+            mark(left, y - 7.0, room.min(220.0) * fraction, 8.0);
+            mark(left, rect.bottom() - 9.0, room.min(220.0) * fraction, 3.0);
+            for n in 0..heads.len() {
+                mark(right(rect, n) - 35.0, y - 4.0, 35.0, 8.0);
+            }
+        }
+        return;
+    };
+    let whole: f64 = lines.iter().map(|l| l.part.value(money_view)).sum();
     for (at, line) in lines.iter().enumerate() {
         let (rect, response) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
         let value = line.part.value(money_view);
@@ -669,28 +765,31 @@ impl App {
             self.spend.stale = true;
             ui.ctx().request_repaint();
         }
-        let Some(rows) = rows else {
-            if self.spend.loading() {
-                ui.label(RichText::new("Reading this Mac's agent logs. The first time can take a minute.").size(12.5).color(p().muted));
-                ui.add_space(10.0);
-                skeleton_rows(ui, ui.id().with("spend-loading"), 4);
-            }
+        let loading = rows.is_none() && self.spend.loading();
+        if rows.is_none() && !loading {
             return;
-        };
+        }
         let now = crate::core::unix_now();
-        let range = self.spend.range;
-        let period = Period::new(range, now);
+        let period = Period::new(self.spend.range, now);
         let hourly = period.hourly();
         let first = period.first;
         let only = self.spend.only;
         let signed = self.signed_in();
         let signed: [bool; Provider::ALL.len()] = std::array::from_fn(|n| signed[n] && only.is_none_or(|p| p == Provider::ALL[n]));
         let mut by = self.spend.by;
-        let sum = self.spend.summary(rows, period, now);
-        if sum.sessions == 0 {
+        let sum = rows.map(|rows| self.spend.summary(rows, period, now));
+        if sum.is_some_and(|sum| sum.sessions == 0) {
             empty_state(ui, icon::CHART_BAR, "Nothing in this range", "No Claude, Codex or Antigravity use was found on this Mac.", None);
             return;
         }
+        let headline = |ui: &mut Ui| {
+            if let Some(sum) = sum {
+                headline(ui, sum, money_view, signed);
+            } else {
+                let providers = if signed.contains(&true) { signed } else { std::array::from_fn(|n| n == only.map_or(0, index)) };
+                headline_loading(ui, Skeleton::new(ui, ui.id().with("usage-headline")), money_view, providers);
+            }
+        };
         let name = move |n: usize| if hourly { hour_name(first + n as i64) } else { day_name(first + n as i64) };
         let title = match (hourly, money_view) {
             (true, true) => "Hourly cost",
@@ -708,13 +807,13 @@ impl App {
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(vec2(280.0, 0.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(280.0);
-                    headline(ui, sum, money_view, signed);
+                    headline(ui);
                 });
                 ui.add_space(32.0);
                 ui.allocate_ui_with_layout(vec2(width - 312.0 - ui.spacing().item_spacing.x * 2.0, 0.0), Layout::top_down(Align::Min), graph);
             });
         } else {
-            headline(ui, sum, money_view, signed);
+            headline(ui);
             ui.add_space(8.0);
             graph(ui);
         }
@@ -732,8 +831,13 @@ impl App {
             });
         });
         ui.add_space(8.0);
+        let first_column = match by {
+            By::Model => "Model",
+            By::Time if hourly => "Hour",
+            By::Time => "Day",
+        };
         let value = |l: &Line| l.part.value(money_view);
-        let lines: Vec<Line> = match by {
+        let lines: Option<Vec<Line>> = sum.map(|sum| match by {
             By::Model => {
                 let mut lines: Vec<Line> = sum.models.iter().map(|m| Line { provider: Some(Provider::ALL[m.provider]), name: m.name.clone(), part: m.part }).collect();
                 lines.sort_by(|a, b| value(b).total_cmp(&value(a)).then_with(|| b.part.tokens.cmp(&a.part.tokens)).then_with(|| a.name.cmp(&b.name)));
@@ -747,13 +851,8 @@ impl App {
                 .filter(|(_, parts)| parts.iter().any(|part| part.tokens > 0))
                 .map(|(n, parts)| Line { provider: None, name: name(n), part: Part::combine(parts) })
                 .collect(),
-        };
-        let first_column = match by {
-            By::Model => "Model",
-            By::Time if hourly => "Hour",
-            By::Time => "Day",
-        };
-        table(ui, first_column, &lines, money_view);
+        });
+        table(ui, first_column, lines.as_deref(), money_view);
         self.spend.by = by;
     }
 }
@@ -763,7 +862,7 @@ mod tests {
     use super::*;
 
     fn row(provider: Provider, session: &str, at: i64, model: &str, output: u64) -> Row {
-        Row { provider, session: session.into(), at, model: model.into(), tokens: Tokens { output, ..Default::default() } }
+        Row { provider, session: session.into(), at, model: model.into(), tokens: Tokens { output, ..Default::default() }, pricing: Default::default() }
     }
 
     #[test]
@@ -805,6 +904,48 @@ mod tests {
                 let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1400.0))), ..Default::default() };
                 let out = ctx.run_ui(input, |ui| app.spend_page(ui, money_view));
                 assert!(out.shapes.iter().all(|shape| shape.clip_rect.is_finite()));
+            }
+        }
+    }
+
+    #[test]
+    fn spend_skeleton_keeps_the_chart_and_section_positions() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let store = core.store.lock().unwrap();
+        let mut app = App::new(core, store, Default::default());
+        let now = crate::core::unix_now();
+        app.spend.only = Some(Provider::Claude);
+        for width in [340.0, 1100.0] {
+            for money in [false, true] {
+                let ctx = egui::Context::default();
+                crate::theme::install(&ctx);
+                ctx.all_styles_mut(|style| style.animation_time = 0.0);
+                let draw = |app: &mut App| {
+                    let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1400.0))), ..Default::default() };
+                    let out = ctx.run_ui(input, |ui| app.spend_page(ui, money));
+                    let positions: HashMap<_, _> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                        Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+                        _ => None,
+                    }).collect();
+                    let placeholders = out.shapes.iter().filter(|shape| matches!(&shape.shape, Shape::Rect(rect) if rect.fill == p().tint)).count();
+                    (positions, placeholders)
+                };
+                {
+                    let mut loading = app.spend.shared.lock().unwrap();
+                    (loading.rows, loading.loading) = (None, true);
+                }
+                let (skeleton, placeholders) = draw(&mut app);
+                assert!(placeholders > 20);
+                {
+                    let mut loading = app.spend.shared.lock().unwrap();
+                    loading.finish(Ok(vec![row(Provider::Claude, "a", now, "claude-opus-5-6", 5_000)]));
+                }
+                let (ready, _) = draw(&mut app);
+                let below_legend = (width > 340.0).then_some("Breakdown");
+                for label in [if money { "Daily cost" } else { "Daily processed tokens" }, "Totals"].into_iter().chain(below_legend) {
+                    assert!((skeleton[label] - ready[label]).length() <= 2.0, "{width} {money} {label}: {:?} → {:?}", skeleton[label], ready[label]);
+                }
             }
         }
     }

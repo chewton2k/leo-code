@@ -31,7 +31,15 @@ pub(crate) struct Session {
     pub unsent: Option<String>,
     pub draft: Option<(String, HashMap<u64, String>)>,
     pub edited: bool,
-    pub edit_error: Option<(String, String, String)>,
+    pub edit_error: Option<Edit>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Edit {
+    pub original: Arc<PullInfo>,
+    pub title: String,
+    pub body: String,
+    pub error: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -610,6 +618,37 @@ pub(crate) fn providers(st: &State, action: Action, own: Provider, selected: Opt
     Ok(order)
 }
 
+pub(crate) enum Choice {
+    Provider(Option<Provider>),
+    Model(Provider, String, String),
+}
+
+pub(super) fn review_tries(st: &State, t: Option<&Thread>, action: Action, chosen: Option<Choice>, allowed: &[Provider]) -> Result<Vec<(Provider, Settings)>, String> {
+    let own = t.map_or_else(|| st.settings.provider(), |t| t.provider);
+    let selected = match &chosen {
+        None => st.settings.pr_provider,
+        Some(Choice::Provider(by)) => *by,
+        Some(Choice::Model(by, _, effort)) => {
+            if !allowed.contains(by) || !by.efforts().contains(&effort.as_str()) {
+                return Err("That model or reasoning level is unavailable here. Choose another.".into());
+            }
+            Some(*by)
+        }
+    };
+    Ok(providers(st, action, own, selected, allowed)?.into_iter().map(|by| {
+        let mut settings = st.settings.clone();
+        let prefs = settings.prefs_mut(by);
+        if let Some(Choice::Model(_, model, effort)) = &chosen {
+            prefs.model.clone_from(model);
+            prefs.effort.clone_from(effort);
+        } else if let Some(t) = t.filter(|t| t.provider == by) {
+            prefs.model.clone_from(&t.model);
+            prefs.effort = t.run_effort().cloned().unwrap_or_default();
+        }
+        (by, settings)
+    }).collect())
+}
+
 fn past_limits(tries: Vec<(Provider, Settings)>, mut run: impl FnMut(Provider, &Settings) -> Result<String, String>) -> Result<(Provider, Result<String, String>), String> {
     let mut tries = tries.into_iter();
     loop {
@@ -769,11 +808,7 @@ impl Core {
         }
     }
 
-    pub(crate) fn answer_pull(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, action: Action, question: String, signed: [bool; Provider::ALL.len()]) {
-        self.answer_pull_with(target, pull, action, question, signed, None);
-    }
-
-    pub(crate) fn answer_pull_with(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, action: Action, question: String, signed: [bool; Provider::ALL.len()], chosen: Option<Option<Provider>>) {
+    pub(crate) fn answer_pull_with(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, action: Action, question: String, signed: [bool; Provider::ALL.len()], chosen: Option<Choice>) {
         let session = self.pull_session(&target.project, &pull.pr.url);
         let history = {
             let mut s = session.lock().unwrap();
@@ -801,32 +836,23 @@ impl Core {
                         None if st.project(&target.project).is_some_and(|p| p.path == target.cwd) => None,
                         None => return Err("This project’s folder changed.".into()),
                     };
-                    let settings = st.settings.clone();
                     let walls = t.map(|t| st.walls(t, core.store.dir())).unwrap_or_default();
-                    let own = t.map_or_else(|| settings.provider(), |t| t.provider);
-                    let selected = chosen.unwrap_or(settings.pr_provider);
-                    let mut allowed = available(&settings, signed, !walls.is_empty());
+                    let mut allowed = available(&st.settings, signed, t.is_some_and(|t| t.walled || t.fixing()));
                     if let Some(author) = t.filter(|_| action == Action::Review) {
+                        let selected = match &chosen {
+                            None => st.settings.pr_provider,
+                            Some(Choice::Provider(by)) => *by,
+                            Some(Choice::Model(by, ..)) => Some(*by),
+                        };
                         allowed.retain(|&p| author.independent(p));
                         if allowed.is_empty() || selected.is_some_and(|p| !author.independent(p)) {
                             return Err("Review needs a verified different model family. Choose another provider.".to_string());
                         }
                     }
-                    let tries: Vec<(Provider, Settings)> = providers(&st, action, own, selected, &allowed)?
-                        .into_iter()
-                        .map(|by| {
-                            let mut settings = settings.clone();
-                            if let Some(t) = t.filter(|t| t.provider == by) {
-                                let prefs = settings.prefs_mut(by);
-                                prefs.model.clone_from(&t.model);
-                                prefs.effort = t.run_effort().cloned().unwrap_or_default();
-                            }
-                            (by, settings)
-                        })
-                        .collect();
+                    let tries = review_tries(&st, t, action, chosen, &allowed)?;
                     (tries, walls)
                 };
-                let (diff, cut) = github::pull_diff(&target.cwd, &pull.pr, None)?;
+                let (diff, cut) = github::model_diff(github::pull_diff(&target.cwd, &pull.pr, None)?);
                 let prompt = prompt(action, &pull, &diff, cut, &history, &question);
                 let (by, result) = past_limits(tries, |by, settings| {
                     let result = core.read_only_reply(by, settings, &walls, &target.cwd, prompt.clone(), &|| true);
@@ -1045,7 +1071,8 @@ fn edit_request(shown: &PullInfo, current: &PullInfo, title: &str, body: &str) -
 }
 
 impl Core {
-    pub(crate) fn post_pull_edit(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, title: String, body: String) -> bool {
+    pub(crate) fn post_pull_edit(self: &Arc<Self>, target: Target, mut edit: Edit) -> bool {
+        let pull = edit.original.clone();
         let session = self.pull_session(&target.project, &pull.pr.url);
         {
             let mut s = session.lock().unwrap();
@@ -1058,7 +1085,7 @@ impl Core {
         let core = self.clone();
         std::thread::spawn(move || {
             let result = github::pull_view(&target.cwd, Some(pull.pr.number)).and_then(|current| {
-                let (path, data) = edit_request(&pull, &current, &title, &body)?;
+                let (path, data) = edit_request(&pull, &current, &edit.title, &edit.body)?;
                 let host = github::repo_of(&pull.pr.url).ok_or("Invalid pull request link.")?.0;
                 github::submit(&target.cwd, host, "PATCH", &path, &data)
             });
@@ -1066,7 +1093,10 @@ impl Core {
             s.posting = false;
             match result {
                 Ok(_) => s.edited = true,
-                Err(error) => s.edit_error = Some((title, body, error)),
+                Err(error) => {
+                    edit.error = error;
+                    s.edit_error = Some(edit);
+                }
             }
             drop(s);
             (core.repaint)();

@@ -1613,6 +1613,8 @@ impl App {
             }
         });
 
+        self.setup_rows(ui, &project.id);
+
         section(ui, "Defaults for new threads", |ui| {
             let overridden = next.model.is_some();
             let (mut reset, mut picked) = (false, None);
@@ -1754,9 +1756,12 @@ impl App {
                     info(ui, "Leo runs this when a turn changed files. It runs with your shell, without asking.");
                 });
                 ui.add_space(5.0);
-                let edit = egui::TextEdit::singleline(&mut checks.command).id_salt(("project-check", &project.id)).font(mono(12.5)).hint_text("npm test");
+                let edit = egui::TextEdit::singleline(&mut checks.command).id(egui::Id::new(("project-check", &project.id))).font(mono(12.5)).hint_text("npm test");
                 let response = ui.add(text_field(edit).desired_width(f32::INFINITY));
                 self.hot.insert("project-check", response.rect);
+                if response.gained_focus() {
+                    response.scroll_to_me(None);
+                }
                 if response.changed() {
                     ui.data_mut(|d| d.insert_temp(pending, (project.id.clone(), checks.command.clone())));
                 }

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 const SQLITE_BIN: &str = "/usr/bin/sqlite3";
 const SQLITE_TIMEOUT: Duration = Duration::from_secs(10);
 const SQLITE_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -34,10 +34,20 @@ pub struct Tokens {
 
 impl Tokens {
     pub fn total(&self) -> u64 {
-        self.input
-            .saturating_add(self.cache_read)
-            .saturating_add(self.cache_write)
-            .saturating_add(self.output)
+        self.prompt().saturating_add(self.output)
+    }
+
+    fn prompt(&self) -> u64 {
+        self.input.saturating_add(self.cache_read).saturating_add(self.cache_write)
+    }
+
+    fn merge_snapshot(&mut self, other: Self) {
+        self.input = self.input.max(other.input);
+        self.cache_read = self.cache_read.max(other.cache_read);
+        self.cache_write = self.cache_write.max(other.cache_write);
+        self.cache_write_1h = self.cache_write_1h.max(other.cache_write_1h);
+        self.output = self.output.max(other.output);
+        self.thinking = self.thinking.max(other.thinking);
     }
 
     fn is_empty(&self) -> bool {
@@ -68,6 +78,33 @@ pub struct Row {
     pub at: i64,
     pub model: String,
     pub tokens: Tokens,
+    pub pricing: Pricing,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Pricing {
+    tier: Tier,
+    us: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+enum Tier {
+    #[default]
+    Standard,
+    Fast,
+    Ultrafast,
+    Unpriced,
+}
+
+impl Tier {
+    fn codex(value: &Value) -> Self {
+        match value.as_str() {
+            None | Some("auto" | "default" | "standard") => Self::Standard,
+            Some("fast" | "priority") => Self::Fast,
+            Some("ultrafast") => Self::Ultrafast,
+            Some(_) => Self::Unpriced,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -102,23 +139,40 @@ struct Price {
     output: f64,
 }
 
+const OPUS_4: Price = Price { input: 15.0, cache_read: 1.5, cache_write_5m: 18.75, cache_write_1h: 30.0, output: 75.0 };
+const OPUS_4_LATER: Price = Price { input: 5.0, cache_read: 0.5, cache_write_5m: 6.25, cache_write_1h: 10.0, output: 25.0 };
+const SONNET_4: Price = Price { input: 3.0, cache_read: 0.3, cache_write_5m: 3.75, cache_write_1h: 6.0, output: 15.0 };
+const FABLE_51: Price = Price { input: 10.0, cache_read: 0.25, cache_write_5m: 12.5, cache_write_1h: 20.0, output: 50.0 };
+const GEMINI_38_FLASH_2027: i64 = 1_798_761_600;
+const CODEX_ULTRAFAST_PROMO_END: i64 = 1_803_888_000;
+
 const PRICES: &[(&str, Price)] = &[
+    ("gemini-3.5-flash", Price { input: 1.5, cache_read: 0.15, cache_write_5m: 1.5, cache_write_1h: 1.5, output: 9.0 }),
+    ("gemini-3.8-flash", Price { input: 1.5, cache_read: 0.15, cache_write_5m: 1.5, cache_write_1h: 1.5, output: 7.5 }),
+    ("claude-fable-5-1", FABLE_51),
+    ("claude-mythos-5-1", FABLE_51),
+    ("claude-opus-4-1", OPUS_4),
+    ("claude-opus-4-5", OPUS_4_LATER),
+    ("claude-opus-4-6", OPUS_4_LATER),
+    ("claude-opus-4-7", OPUS_4_LATER),
+    ("claude-opus-4-8", OPUS_4_LATER),
+    ("claude-sonnet-4-5", SONNET_4),
+    ("claude-sonnet-4-6", SONNET_4),
     ("gemini-3.5-flash-lite", Price { input: 0.3, cache_read: 0.03, cache_write_5m: 0.3, cache_write_1h: 0.3, output: 2.5 }),
     ("claude-sonnet-5-6", Price { input: 2.0, cache_read: 0.1, cache_write_5m: 2.5, cache_write_1h: 4.0, output: 10.0 }),
     ("claude-sonnet-5-5", Price { input: 2.0, cache_read: 0.1, cache_write_5m: 2.5, cache_write_1h: 4.0, output: 10.0 }),
     ("claude-mythos-5-2", Price { input: 8.0, cache_read: 0.2, cache_write_5m: 10.0, cache_write_1h: 16.0, output: 40.0 }),
     ("claude-fable-5-2", Price { input: 8.0, cache_read: 0.2, cache_write_5m: 10.0, cache_write_1h: 16.0, output: 40.0 }),
     ("claude-haiku-5-5", Price { input: 0.1, cache_read: 0.01, cache_write_5m: 0.125, cache_write_1h: 0.2, output: 0.5 }),
-    ("gemini-3.5-flash", Price { input: 1.5, cache_read: 0.15, cache_write_5m: 1.5, cache_write_1h: 1.5, output: 9.0 }),
     ("claude-mythos-5", Price { input: 10.0, cache_read: 1.0, cache_write_5m: 12.5, cache_write_1h: 20.0, output: 50.0 }),
     ("claude-opus-5-6", Price { input: 4.0, cache_read: 0.2, cache_write_5m: 5.0, cache_write_1h: 8.0, output: 20.0 }),
     ("claude-opus-5-5", Price { input: 4.0, cache_read: 0.2, cache_write_5m: 5.0, cache_write_1h: 8.0, output: 20.0 }),
     ("claude-sonnet-5", Price { input: 2.0, cache_read: 0.2, cache_write_5m: 2.5, cache_write_1h: 4.0, output: 10.0 }),
-    ("claude-sonnet-4", Price { input: 3.0, cache_read: 0.3, cache_write_5m: 3.75, cache_write_1h: 6.0, output: 15.0 }),
+    ("claude-sonnet-4", SONNET_4),
     ("claude-fable-5", Price { input: 10.0, cache_read: 1.0, cache_write_5m: 12.5, cache_write_1h: 20.0, output: 50.0 }),
     ("claude-opus-5", Price { input: 5.0, cache_read: 0.5, cache_write_5m: 6.25, cache_write_1h: 10.0, output: 25.0 }),
-    ("claude-opus-4", Price { input: 5.0, cache_read: 0.5, cache_write_5m: 6.25, cache_write_1h: 10.0, output: 25.0 }),
-    ("claude-haiku-4", Price { input: 1.0, cache_read: 0.1, cache_write_5m: 1.25, cache_write_1h: 2.0, output: 5.0 }),
+    ("claude-opus-4", OPUS_4),
+    ("claude-haiku-4-5", Price { input: 1.0, cache_read: 0.1, cache_write_5m: 1.25, cache_write_1h: 2.0, output: 5.0 }),
     ("gpt-6.3-astra", Price { input: 8.0, cache_read: 0.4, cache_write_5m: 10.0, cache_write_1h: 10.0, output: 40.0 }),
     ("gpt-6.2-astra", Price { input: 8.0, cache_read: 0.4, cache_write_5m: 10.0, cache_write_1h: 10.0, output: 40.0 }),
     ("gpt-6.1-terra", Price { input: 1.0, cache_read: 0.05, cache_write_5m: 1.25, cache_write_1h: 1.25, output: 5.0 }),
@@ -129,33 +183,96 @@ const PRICES: &[(&str, Price)] = &[
     ("gpt-6-sol", Price { input: 2.0, cache_read: 0.2, cache_write_5m: 2.5, cache_write_1h: 2.5, output: 10.0 }),
 ];
 
-fn lookup_price(model: &str) -> Option<Price> {
-    PRICES
-        .iter()
-        .filter(|(prefix, _)| {
-            model
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.is_empty() || !rest.as_bytes()[0].is_ascii_digit())
+fn price_model(model: &str) -> &str {
+    let date_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    for (base, suffix) in model.char_indices().filter(|&(_, ch)| ch == '-').map(|(i, _)| (&model[..i], &model[i + 1..])) {
+        let date = (suffix.len() == 8 && date_digits(suffix)) ||
+            matches!(suffix.as_bytes(), [a, b, c, d, b'-', e, f, b'-', g, h]
+                if [a, b, c, d, e, f, g, h].into_iter().all(u8::is_ascii_digit));
+        if date {
+            return base;
+        }
+    }
+    match model {
+        "gemini-3.5-flash-lite-preview" => "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-001" => "gemini-3.5-flash",
+        _ => model,
+    }
+}
+
+impl Row {
+    fn price(&self) -> Option<Price> {
+        let model = price_model(&self.model);
+        let (_, base) = PRICES.iter().find(|(name, _)| *name == model)?;
+        let mut prompt = 1.0;
+        let mut output = 1.0;
+        let multiplier = match self.provider {
+            Provider::Claude => {
+                if model == "claude-haiku-5-5" && self.tokens.prompt() > 100_000 {
+                    prompt = 5.0;
+                    output = 5.0;
+                }
+                if self.pricing.us && matches!(model,
+                    "claude-opus-4-6" | "claude-opus-4-7" | "claude-opus-4-8" | "claude-sonnet-4-6"
+                    | "claude-opus-5" | "claude-opus-5-5" | "claude-opus-5-6"
+                    | "claude-sonnet-5" | "claude-sonnet-5-5" | "claude-sonnet-5-6" | "claude-haiku-5-5"
+                    | "claude-fable-5" | "claude-fable-5-1" | "claude-fable-5-2"
+                    | "claude-mythos-5" | "claude-mythos-5-1" | "claude-mythos-5-2")
+                {
+                    prompt *= 1.1;
+                    output *= 1.1;
+                }
+                match self.pricing.tier {
+                    Tier::Standard => 1.0,
+                    Tier::Fast if matches!(model, "claude-fable-5-2" | "claude-mythos-5-2" | "claude-opus-5" | "claude-opus-5-5" | "claude-opus-5-6") => 2.0,
+                    _ => return None,
+                }
+            }
+            Provider::Codex => {
+                if self.tokens.prompt() > 272_000 {
+                    prompt = 2.0;
+                    output = 1.5;
+                }
+                match self.pricing.tier {
+                    Tier::Standard => 1.0,
+                    Tier::Fast => 2.0,
+                    Tier::Ultrafast if matches!(model, "gpt-6.2-astra" | "gpt-6.2-sol") => {
+                        if self.at < CODEX_ULTRAFAST_PROMO_END { 3.0 } else { 6.0 }
+                    }
+                    Tier::Ultrafast if matches!(model, "gpt-6-astra" | "gpt-6.1-sol") => 6.0,
+                    _ => return None,
+                }
+            }
+            Provider::Agy if model == "gemini-3.8-flash" && self.at < GEMINI_38_FLASH_2027 => 0.5,
+            Provider::Agy => 1.0,
+            Provider::Copilot => return None,
+        };
+        Some(Price {
+            input: base.input * prompt * multiplier,
+            cache_read: base.cache_read * prompt * multiplier,
+            cache_write_5m: base.cache_write_5m * prompt * multiplier,
+            cache_write_1h: base.cache_write_1h * prompt * multiplier,
+            output: base.output * output * multiplier,
         })
-        .max_by_key(|(prefix, _)| prefix.len())
-        .map(|(_, price)| *price)
-}
+    }
 
-pub fn cost(model: &str, tokens: &Tokens) -> Option<Cost> {
-    let p = lookup_price(model)?;
-    let w1h = tokens.cache_write_1h.min(tokens.cache_write);
-    let w5m = tokens.cache_write.saturating_sub(w1h);
-    Some(Cost {
-        input: tokens.input as f64 * p.input / 1_000_000.0,
-        cache_read: tokens.cache_read as f64 * p.cache_read / 1_000_000.0,
-        cache_write: (w5m as f64 * p.cache_write_5m + w1h as f64 * p.cache_write_1h) / 1_000_000.0,
-        output: tokens.output as f64 * p.output / 1_000_000.0,
-    })
-}
+    pub fn cost(&self) -> Option<Cost> {
+        let p = self.price()?;
+        let tokens = &self.tokens;
+        let w1h = tokens.cache_write_1h.min(tokens.cache_write);
+        let w5m = tokens.cache_write.saturating_sub(w1h);
+        Some(Cost {
+            input: tokens.input as f64 * p.input / 1_000_000.0,
+            cache_read: tokens.cache_read as f64 * p.cache_read / 1_000_000.0,
+            cache_write: (w5m as f64 * p.cache_write_5m + w1h as f64 * p.cache_write_1h) / 1_000_000.0,
+            output: tokens.output as f64 * p.output / 1_000_000.0,
+        })
+    }
 
-pub fn cache_savings(model: &str, tokens: &Tokens) -> Option<f64> {
-    let p = lookup_price(model)?;
-    Some(tokens.cache_read as f64 * (p.input - p.cache_read) / 1_000_000.0)
+    pub fn cache_savings(&self) -> Option<f64> {
+        let p = self.price()?;
+        Some(self.tokens.cache_read as f64 * (p.input - p.cache_read) / 1_000_000.0)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -178,6 +295,7 @@ enum CachedData {
         models: Vec<String>,
         entries: Vec<ClaudeEntry>,
     },
+    Codex(CodexRollout),
     Rows(Vec<Row>),
 }
 
@@ -188,6 +306,7 @@ struct ClaudeEntry {
     m: u16,
     at: i64,
     t: Tokens,
+    pricing: Pricing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,7 +362,7 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
     collect_files(&home.join(".gemini/antigravity-cli/conversations"), "db", false, &mut agy_files)?;
     let seen: HashSet<_> = claude_files.iter().chain(&codex_files).chain(&agy_files).map(|path| path.to_string_lossy()).collect();
 
-    let mut dedup: HashMap<u64, (String, i64, String, Tokens)> = HashMap::new();
+    let mut claude: HashMap<u64, Row> = HashMap::new();
     for path in &claude_files {
         let Ok(meta) = fs::metadata(path) else { continue };
         let stamp = FileStamp::from_meta(&meta);
@@ -256,47 +375,83 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
         });
         let Some(CachedData::Claude { sessions, models, entries }) = data else { continue };
         for entry in entries {
-            if dedup.get(&entry.k).is_none_or(|(_, _, _, existing)| entry.t.output > existing.output) {
-                let session = sessions.get(entry.s as usize).cloned().unwrap_or_default();
-                let model = models.get(entry.m as usize).cloned().unwrap_or_default();
-                dedup.insert(entry.k, (session, entry.at, model, entry.t));
+            let row = claude.entry(entry.k).or_insert_with(|| Row {
+                provider: Provider::Claude,
+                session: sessions.get(entry.s as usize).cloned().unwrap_or_default(),
+                model: models.get(entry.m as usize).cloned().unwrap_or_default(),
+                at: entry.at,
+                tokens: entry.t,
+                pricing: entry.pricing,
+            });
+            if entry.t.output > row.tokens.output {
+                row.session = sessions.get(entry.s as usize).cloned().unwrap_or_default();
+                row.model = models.get(entry.m as usize).cloned().unwrap_or_default();
+                row.at = entry.at;
             }
+            row.tokens.merge_snapshot(entry.t);
+            row.pricing.merge_claude(entry.pricing);
         }
     }
-
-    let mut agg: HashMap<(u8, String, i64, String), Tokens> = HashMap::new();
-    let mut add = |provider, session: String, at, model: String, tokens: Tokens| {
-        if at >= since_unix && !tokens.is_empty() {
-            *agg.entry((provider_order(provider), session, at, model)).or_default() += tokens;
-        }
-    };
-    for (session, at, model, tokens) in dedup.into_values() {
-        add(Provider::Claude, session, at, model, tokens);
-    }
+    let mut rows: Vec<Row> = claude.into_values().collect();
 
     let mut codex = HashMap::new();
+    let mut read_paths = Vec::new();
     for path in &codex_files {
         let Ok(meta) = fs::metadata(path) else { continue };
         let stamp = FileStamp::from_meta(&meta);
         if stamp.mtime_secs < since_unix {
             continue;
         }
-        let data = cache.read(path, stamp, None, &mut dirty, || parse_codex_file(path, stamp.mtime_secs).map(CachedData::Rows));
-        let Some(CachedData::Rows(rows)) = data else { continue };
-        if let Some(first) = rows.first() {
+        let data = cache.read(path, stamp, None, &mut dirty, || parse_codex_file(path, stamp.mtime_secs).map(CachedData::Codex));
+        if let Some(CachedData::Codex(rollout)) = data {
             let rank = (stamp.size, stamp.mtime_secs, stamp.mtime_nanos);
-            let chosen = codex.entry(first.session.clone()).or_insert((rank, path));
+            let chosen = codex.entry(rollout.session.clone()).or_insert((rank, path));
             if rank > chosen.0 {
                 *chosen = (rank, path);
             }
+            read_paths.push(path);
         }
     }
-    for (_, path) in codex.into_values() {
-        if let CachedData::Rows(rows) = &cache.files[&*path.to_string_lossy()].data {
-            for row in rows {
-                add(row.provider, row.session.clone(), row.at, row.model.clone(), row.tokens);
+    let older_parents: Vec<&PathBuf> = read_paths.iter().filter_map(|path| match &cache.files[&*path.to_string_lossy()].data {
+        CachedData::Codex(fork) if fork.inherited_counts.is_none() => fork.parent.as_deref().filter(|id| !codex.contains_key(*id)),
+        _ => None,
+    }).filter_map(|id| codex_files.iter().find(|p| p.file_name().is_some_and(|name| name.to_string_lossy().contains(id)))).collect();
+    let mut older = HashMap::new();
+    for path in older_parents {
+        let Ok(meta) = fs::metadata(path) else { continue };
+        let stamp = FileStamp::from_meta(&meta);
+        if let Some(CachedData::Codex(rollout)) = cache.read(path, stamp, None, &mut dirty, || parse_codex_file(path, stamp.mtime_secs).map(CachedData::Codex)) {
+            older.insert(rollout.session.clone(), path);
+        }
+    }
+    let rollout_at = |path: &Path| match &cache.files[&*path.to_string_lossy()].data {
+        CachedData::Codex(rollout) => rollout,
+        _ => unreachable!(),
+    };
+    let mut responses: HashMap<&str, (&Row, bool)> = HashMap::new();
+    for path in read_paths {
+        let rollout = rollout_at(path);
+        for record in &rollout.records {
+            let original = record.row.session == rollout.session;
+            if !original && rollout.parent.is_some() {
+                continue;
+            }
+            let chosen = responses.entry(&record.id).or_insert((&record.row, original));
+            if original && !chosen.1 {
+                *chosen = (&record.row, true);
             }
         }
+    }
+    rows.extend(responses.into_values().map(|(row, _)| row.clone()));
+    for (_, path) in codex.values() {
+        let rollout = rollout_at(path);
+        let parent = rollout.parent.as_ref().and_then(|id| codex.get(id).map(|(_, path)| *path).or_else(|| older.get(id).copied())).map(|path| rollout_at(path));
+        let inherited = rollout.inherited_counts.unwrap_or_else(|| parent.map_or(0, |parent| {
+            rollout.counts.iter().zip(&parent.counts)
+                .take_while(|(a, b)| a.total == b.total && a.last == b.last)
+                .count()
+        }));
+        rows.extend(rollout.counts[inherited..].iter().map(|count| count.row.clone()));
     }
 
     for path in &agy_files {
@@ -313,10 +468,8 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
             }
             Ok(CachedData::Rows(rows))
         });
-        if let Some(CachedData::Rows(rows)) = data {
-            for row in rows {
-                add(row.provider, row.session.clone(), row.at, row.model.clone(), row.tokens);
-            }
+        if let Some(CachedData::Rows(parsed)) = data {
+            rows.extend(parsed.iter().cloned());
         }
     }
 
@@ -326,9 +479,7 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
         save_cache(store, &cache);
     }
 
-    let mut rows: Vec<Row> = agg.into_iter().filter_map(|((p, session, at, model), tokens)| Some(Row {
-        provider: provider_from_order(p)?, session, at, model, tokens,
-    })).collect();
+    rows.retain(|row| row.at >= since_unix && !row.tokens.is_empty());
     rows.sort_by(|a, b| a.at.cmp(&b.at)
         .then_with(|| provider_order(a.provider).cmp(&provider_order(b.provider)))
         .then_with(|| a.session.cmp(&b.session))
@@ -343,10 +494,6 @@ fn provider_order(p: Provider) -> u8 {
         Provider::Agy => 2,
         Provider::Copilot => 3,
     }
-}
-
-fn provider_from_order(v: u8) -> Option<Provider> {
-    Provider::ALL.get(usize::from(v)).copied()
 }
 
 fn load_cache(store: &Store) -> Cache {
@@ -534,30 +681,33 @@ fn parse_claude_file(path: &Path, parent_session: Option<&str>) -> std::io::Resu
             .unwrap_or(&stem);
         let msg_id = msg.get("id").and_then(Value::as_str).unwrap_or("");
         let req_id = v.get("requestId").and_then(Value::as_str).unwrap_or("");
-        let key = if msg_id.is_empty() && req_id.is_empty() {
-            fnv1a_pair(&format!("{stem}:{line_no}"), model)
+        let key = if !msg_id.is_empty() {
+            fnv1a_pair("message", msg_id)
+        } else if !req_id.is_empty() {
+            fnv1a_pair("request", req_id)
         } else {
-            fnv1a_pair(msg_id, req_id)
+            fnv1a_pair(&format!("{}:{line_no}", path.display()), model)
+        };
+        let pricing = Pricing {
+            tier: if usage.get("speed").and_then(Value::as_str) == Some("fast") { Tier::Fast } else { Tier::Standard },
+            us: usage.get("inference_geo").and_then(Value::as_str) == Some("us"),
         };
 
-        let replace = match by_key.get(&key) {
-            None => true,
-            Some(existing) => tokens.output > existing.t.output,
-        };
-        if replace {
-            let s = intern_u32(&mut sessions, &mut session_map, session);
-            let m = intern_u16(&mut models, &mut model_map, model);
-            by_key.insert(
-                key,
-                ClaudeEntry {
-                    k: key,
-                    s,
-                    m,
-                    at: ts,
-                    t: tokens,
-                },
-            );
+        let entry = by_key.entry(key).or_insert_with(|| ClaudeEntry {
+            k: key,
+            s: intern_u32(&mut sessions, &mut session_map, session),
+            m: intern_u16(&mut models, &mut model_map, model),
+            at: ts,
+            t: tokens,
+            pricing,
+        });
+        if tokens.output > entry.t.output {
+            entry.s = intern_u32(&mut sessions, &mut session_map, session);
+            entry.m = intern_u16(&mut models, &mut model_map, model);
+            entry.at = ts;
         }
+        entry.t.merge_snapshot(tokens);
+        entry.pricing.merge_claude(pricing);
     })?;
 
     let mut entries: Vec<ClaudeEntry> = by_key.into_values().collect();
@@ -565,7 +715,16 @@ fn parse_claude_file(path: &Path, parent_session: Option<&str>) -> std::io::Resu
     Ok(CachedData::Claude { sessions, models, entries })
 }
 
-#[derive(Clone, Copy, Default)]
+impl Pricing {
+    fn merge_claude(&mut self, other: Self) {
+        if other.tier == Tier::Fast {
+            self.tier = Tier::Fast;
+        }
+        self.us |= other.us;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct CodexUsage {
     input: u64,
     cached: u64,
@@ -626,85 +785,133 @@ impl CodexUsage {
     }
 }
 
-fn parse_codex_file(path: &Path, fallback_ts: i64) -> std::io::Result<Vec<Row>> {
-    let mut session = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CodexRollout {
+    session: String,
+    parent: Option<String>,
+    inherited_counts: Option<usize>,
+    counts: Vec<CodexCount>,
+    records: Vec<CodexRecord>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CodexCount {
+    total: Option<CodexUsage>,
+    last: Option<CodexUsage>,
+    row: Row,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CodexRecord {
+    id: String,
+    row: Row,
+}
+
+fn parse_codex_file(path: &Path, fallback_ts: i64) -> io::Result<CodexRollout> {
+    let mut rollout = CodexRollout {
+        session: path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string(),
+        parent: None,
+        inherited_counts: None,
+        counts: Vec::new(),
+        records: Vec::new(),
+    };
+    let mut session_meta = false;
     let mut model = String::new();
+    let mut tier = Tier::Standard;
     let mut prev_total: Option<CodexUsage> = None;
-    let mut agg: HashMap<(String, i64, String), Tokens> = HashMap::new();
+    let mut pending_records = CodexUsage::default();
+    let mut response_ids = HashSet::new();
 
     for_each_line(path, |line| {
-        if !contains_bytes(line, b"\"session_meta\"")
-            && !contains_bytes(line, b"\"turn_context\"")
-            && !contains_bytes(line, b"\"token_count\"")
+        if ![b"\"session_meta\"".as_slice(), b"\"turn_context\"", b"\"token_count\"", b"\"token_usage_record\"", b"\"thread_settings_applied\"", b"\"session_configured\""]
+            .iter().any(|needle| contains_bytes(line, needle))
         {
             return;
         }
         let Some(v) = parse_json_line(line) else { return };
-        let Some(kind) = v.get("type").and_then(Value::as_str) else { return };
-        let Some(payload) = v.get("payload") else { return };
+        let payload = &v["payload"];
+        let at = v["timestamp"].as_str().and_then(parse_iso_utc).unwrap_or(fallback_ts);
+        let kind = v["type"].as_str();
         match kind {
-            "session_meta" => {
-                if let Some(id) = payload.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    session = id.to_string();
+            Some("session_meta") if !session_meta => {
+                if let Some(id) = payload["id"].as_str().filter(|s| !s.is_empty()) {
+                    rollout.session = id.into();
+                    session_meta = true;
+                }
+                rollout.parent = payload["forked_from_id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
+            }
+            Some("turn_context") => {
+                if let Some(m) = payload["model"].as_str().filter(|s| !s.is_empty()) {
+                    model = m.into();
+                }
+                if let Some(service_tier) = payload.get("service_tier") {
+                    tier = Tier::codex(service_tier);
                 }
             }
-            "turn_context" => {
-                if let Some(m) = payload.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    model = m.to_string();
-                }
-            }
-            "event_msg" => {
-                if payload.get("type").and_then(Value::as_str) != Some("token_count") {
+            Some("token_usage_record") => {
+                let Some(id) = payload["response_id"].as_str().filter(|id| !id.is_empty()) else { return };
+                let Some(usage) = CodexUsage::from_value(&payload["usage"]) else { return };
+                if !response_ids.insert(id.to_string()) {
                     return;
                 }
-                let Some(info) = payload.get("info").and_then(Value::as_object) else { return };
-                let total = info.get("total_token_usage").and_then(CodexUsage::from_value);
-                let last = info.get("last_token_usage").and_then(CodexUsage::from_value);
-                let delta = match total {
-                    Some(t) => {
-                        let d = match prev_total {
-                            None => last.unwrap_or(t),
-                            Some(prev) if t.went_down_from(&prev) => last.unwrap_or(t),
-                            Some(prev) => t.delta_from(&prev),
-                        };
-                        prev_total = Some(t);
-                        d
-                    }
-                    None => match last {
-                        Some(l) => {
-                            prev_total = prev_total.map(|prev| prev.plus(&l));
-                            l
-                        }
-                        None => return,
+                let session = payload["thread_id"].as_str().filter(|id| !id.is_empty()).unwrap_or(&rollout.session);
+                let model = payload["model"].as_str().filter(|m| !m.is_empty()).unwrap_or(&model);
+                pending_records = pending_records.plus(&usage);
+                rollout.records.push(CodexRecord {
+                    id: id.into(),
+                    row: Row {
+                        provider: Provider::Codex, session: session.into(), at, model: model.into(),
+                        tokens: usage.into_tokens(), pricing: Pricing { tier, us: false },
                     },
-                };
-                let tokens = delta.into_tokens();
-                if tokens.is_empty() {
-                    return;
-                }
-                let ts = v
-                    .get("timestamp")
-                    .and_then(Value::as_str)
-                    .and_then(parse_iso_utc)
-                    .unwrap_or(fallback_ts);
-                *agg.entry((session.clone(), ts, model.clone())).or_default() += tokens;
+                });
             }
+            Some("event_msg") => match payload["type"].as_str() {
+                Some("thread_settings_applied") => {
+                    if rollout.parent.is_some() && payload["thread_id"].as_str() == Some(rollout.session.as_str()) {
+                        rollout.inherited_counts.get_or_insert(rollout.counts.len());
+                    }
+                    let settings = &payload["thread_settings"];
+                    if let Some(m) = settings["model"].as_str().filter(|s| !s.is_empty()) {
+                        model = m.into();
+                    }
+                    tier = Tier::codex(&settings["service_tier"]);
+                }
+                Some("session_configured") => tier = Tier::codex(&payload["service_tier"]),
+                Some("token_count") => {
+                    let info = &payload["info"];
+                    let total = CodexUsage::from_value(&info["total_token_usage"]);
+                    let last = CodexUsage::from_value(&info["last_token_usage"]);
+                    let delta = match (total, last) {
+                        (Some(t), _) => {
+                            let delta = match prev_total {
+                                Some(prev) if !t.went_down_from(&prev) => t.delta_from(&prev),
+                                _ => last.unwrap_or(t),
+                            };
+                            prev_total = Some(t);
+                            delta
+                        }
+                        (None, Some(last)) => {
+                            prev_total = Some(prev_total.unwrap_or_default().plus(&last));
+                            last
+                        }
+                        (None, None) => return,
+                    };
+                    let tokens = delta.delta_from(&pending_records).into_tokens();
+                    pending_records = pending_records.delta_from(&delta);
+                    rollout.counts.push(CodexCount {
+                        total, last,
+                        row: Row {
+                            provider: Provider::Codex, session: rollout.session.clone(), at, model: model.clone(),
+                            tokens, pricing: Pricing { tier, us: false },
+                        },
+                    });
+                }
+                _ => {}
+            },
             _ => {}
         }
     })?;
-
-    let mut rows: Vec<Row> = agg
-        .into_iter()
-        .map(|((session, at, model), tokens)| Row {
-            provider: Provider::Codex,
-            session,
-            at,
-            model,
-            tokens,
-        })
-        .collect();
-    rows.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.session.cmp(&b.session)).then_with(|| a.model.cmp(&b.model)));
-    Ok(rows)
+    Ok(rollout)
 }
 
 fn sqlite_stamp(path: &Path) -> io::Result<(FileStamp, Option<FileStamp>)> {
@@ -985,6 +1192,7 @@ fn parse_agy_file(path: &Path, fallback_ts: i64, immutable: bool) -> Option<Vec<
             at,
             model,
             tokens,
+            pricing: Pricing::default(),
         })
         .collect();
     rows.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.model.cmp(&b.model)));
@@ -1066,6 +1274,19 @@ mod tests {
         assert!(status.success());
     }
 
+    fn price_fixture(model: &str, tokens: &Tokens) -> Row {
+        let provider = if model.starts_with("gpt-") { Provider::Codex } else if model.starts_with("gemini-") { Provider::Agy } else { Provider::Claude };
+        Row { provider, session: String::new(), at: GEMINI_38_FLASH_2027, model: model.into(), tokens: *tokens, pricing: Pricing::default() }
+    }
+
+    fn cost(model: &str, tokens: &Tokens) -> Option<Cost> {
+        price_fixture(model, tokens).cost()
+    }
+
+    fn cache_savings(model: &str, tokens: &Tokens) -> Option<f64> {
+        price_fixture(model, tokens).cache_savings()
+    }
+
     #[test]
     fn tokens_and_cost_math() {
         let mut t = Tokens {
@@ -1112,6 +1333,172 @@ mod tests {
         assert!(cost("gpt-6.3-astra", &sample).is_some());
         assert!(cost("unknown-model", &sample).is_none());
         assert!(cache_savings("unknown-model", &sample).is_none());
+    }
+
+    #[test]
+    fn claude_price_ids_do_not_fall_through_to_other_models() {
+        let tokens = Tokens { input: 1_000_000, cache_read: 1_000_000, output: 1_000_000, ..Default::default() };
+        for model in ["claude-opus-4", "claude-opus-4-1-20250805"] {
+            let price = cost(model, &tokens).unwrap();
+            assert_eq!((price.input, price.cache_read, price.output), (15.0, 1.5, 75.0));
+        }
+        for model in ["claude-fable-5-1", "claude-mythos-5-1"] {
+            assert_eq!(cost(model, &tokens).unwrap().cache_read, 0.25);
+        }
+        assert!(cost("claude-opus-4-99", &tokens).is_none());
+        assert!(cost("gemini-3.5-flash-tts", &tokens).is_none());
+    }
+
+    #[test]
+    fn claude_prices_haiku_requests_individually_at_the_prompt_boundary() {
+        let tmp = TempDir::new();
+        let mut lines = Vec::new();
+        for (id, input) in [("short", 50_000), ("long", 50_001)] {
+            lines.push(serde_json::json!({
+                "type": "assistant", "timestamp": "2026-12-23T00:00:00Z",
+                "message": {"id": id, "model": "claude-haiku-5-5", "usage": {
+                    "input_tokens": input, "cache_read_input_tokens": 30_000,
+                    "cache_creation_input_tokens": 20_000, "output_tokens": 1000,
+                    "cache_creation": {"ephemeral_1h_input_tokens": 10_000}
+                }}
+            }).to_string());
+        }
+        tmp.write(".claude/projects/p/haiku.jsonl", lines.join("\n").as_bytes());
+        let rows = scan_fixture(&tmp.0, &tmp.store(), 0);
+        let total: f64 = rows.iter().map(|row| row.cost().unwrap().total()).sum();
+        assert!((total - 0.0543005).abs() < 1e-9, "{total}");
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn claude_fast_us_requests_apply_both_modifiers_to_all_categories() {
+        let tmp = TempDir::new();
+        tmp.write(".claude/projects/p/opus.jsonl", br#"{"type":"assistant","timestamp":"2026-12-23T00:00:00Z","message":{"id":"m","model":"claude-opus-5-5","usage":{"input_tokens":1000000,"cache_read_input_tokens":1000000,"cache_creation_input_tokens":1000000,"output_tokens":1000000,"speed":"fast","inference_geo":"us"}}}"#);
+        let rows = scan_fixture(&tmp.0, &tmp.store(), 0);
+        let row = &rows[0];
+        let price = row.cost().unwrap();
+        for (actual, expected) in [(price.input, 8.8), (price.cache_read, 0.44), (price.cache_write, 11.0), (price.output, 44.0)] {
+            assert!((actual - expected).abs() < 1e-9, "{actual} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn codex_prices_long_priority_requests_as_a_whole() {
+        let tmp = TempDir::new();
+        tmp.write(".codex/sessions/rollout.jsonl", br#"{"type":"event_msg","timestamp":"2026-12-21T08:00:00Z","payload":{"type":"thread_settings_applied","thread_id":"s","thread_settings":{"model":"gpt-6.2-sol","service_tier":"priority"}}}
+{"type":"turn_context","timestamp":"2026-12-21T08:00:01Z","payload":{"model":"gpt-6.2-sol"}}
+{"type":"event_msg","timestamp":"2026-12-21T08:00:02Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":272000,"cached_input_tokens":270000,"output_tokens":10000}}}}
+{"type":"event_msg","timestamp":"2026-12-21T08:00:03Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":544001,"cached_input_tokens":540000,"output_tokens":20000}}}}"#);
+        let rows = scan_fixture(&tmp.0, &tmp.store(), 0);
+        let prices: Vec<_> = rows.iter().map(|row| row.cost().unwrap().total()).collect();
+        assert!((prices[0] - 0.262).abs() < 1e-9, "{prices:?}");
+        assert!((prices[1] - 0.424008).abs() < 1e-9, "{prices:?}");
+    }
+
+    #[test]
+    fn gemini_38_flash_has_published_token_rates() {
+        let tokens = Tokens { input: 1_000_000, cache_read: 1_000_000, output: 1_000_000, ..Default::default() };
+        let price = cost("gemini-3.8-flash", &tokens).unwrap();
+        assert_eq!((price.input, price.cache_read, price.output), (1.5, 0.15, 7.5));
+        let mut row = price_fixture("gemini-3.8-flash", &tokens);
+        row.at -= 1;
+        let price = row.cost().unwrap();
+        assert_eq!((price.input, price.cache_read, price.output), (0.75, 0.075, 3.75));
+    }
+
+    #[test]
+    fn codex_ultrafast_promotion_ends_at_the_published_time() {
+        let tokens = Tokens { input: 100_000, ..Default::default() };
+        let mut row = price_fixture("gpt-6.2-sol", &tokens);
+        row.pricing.tier = Tier::Ultrafast;
+        row.at = CODEX_ULTRAFAST_PROMO_END - 1;
+        assert!((row.cost().unwrap().input - 0.6).abs() < 1e-9);
+        row.at = CODEX_ULTRAFAST_PROMO_END;
+        assert!((row.cost().unwrap().input - 1.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn claude_copies_combine_each_usage_field_even_without_a_request_id() {
+        let tmp = TempDir::new();
+        tmp.write(".claude/projects/p/a.jsonl", br#"{"type":"assistant","timestamp":"2026-12-23T00:00:00Z","message":{"id":"m","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":30}}}
+{"type":"assistant","timestamp":"2026-12-23T00:00:01Z","message":{"id":"m","model":"claude-opus-5-5","usage":{"output_tokens_details":{"thinking_tokens":9}}}}"#);
+        tmp.write(".claude/projects/p/b.jsonl", br#"{"type":"assistant","timestamp":"2026-12-23T00:00:02Z","requestId":"req","message":{"id":"m","model":"claude-opus-5-5","usage":{"cache_read_input_tokens":20,"output_tokens":5}}}"#);
+        let rows = scan_fixture(&tmp.0, &tmp.store(), 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tokens, Tokens { input: 10, cache_read: 20, output: 30, thinking: 9, ..Default::default() });
+    }
+
+    fn codex_record(owner: &str, response: &str, input: u64, total: u64, model: &str) -> String {
+        serde_json::json!({
+            "type": "token_usage_record", "timestamp": "2026-12-21T08:00:05Z", "payload": {
+                "thread_id": owner, "turn_id": "turn", "session_id": owner, "root_turn_id": "turn",
+                "response_id": response, "model": model,
+                "usage": {"input_tokens": input}, "turn_token_usage": {"input_tokens": input},
+                "thread_token_usage": {"input_tokens": total}
+            }
+        }).to_string()
+    }
+
+    fn codex_count(total: u64, last: u64) -> String {
+        serde_json::json!({
+            "type": "event_msg", "timestamp": "2026-12-21T08:00:05Z", "payload": {
+                "type": "token_count", "info": {
+                    "total_token_usage": {"input_tokens": total}, "last_token_usage": {"input_tokens": last}
+                }
+            }
+        }).to_string()
+    }
+
+    #[test]
+    fn codex_prefers_response_records_and_keeps_uncovered_usage() {
+        let tmp = TempDir::new();
+        let record = codex_record("original", "response", 20, 20, "gpt-6.1-terra");
+        let original = [
+            r#"{"type":"session_meta","payload":{"id":"original"}}"#.into(),
+            r#"{"type":"turn_context","payload":{"model":"gpt-6.2-sol"}}"#.into(),
+            codex_count(100, 100),
+            record.clone(),
+            codex_count(120, 20),
+            codex_count(140, 20),
+        ];
+        tmp.write(".codex/sessions/rollout.jsonl", original.join("\n").as_bytes());
+        tmp.write(".codex/archived_sessions/copy.jsonl", [
+            r#"{"type":"session_meta","payload":{"id":"copy"}}"#, &record,
+        ].join("\n").as_bytes());
+        let store = tmp.store();
+        let rows = scan_fixture(&tmp.0, &store, 0);
+        assert_eq!(rows.iter().map(|row| row.tokens.input).sum::<u64>(), 140);
+        assert_eq!(rows.iter().filter(|row| row.model == "gpt-6.1-terra").map(|row| (row.session.as_str(), row.tokens.input)).collect::<Vec<_>>(), [("original", 20)]);
+        assert_eq!(scan_fixture(&tmp.0, &store, 0), rows);
+    }
+
+    #[test]
+    fn codex_forks_only_add_their_own_usage_and_sessions() {
+        let tmp = TempDir::new();
+        let count = codex_count(100, 100);
+        tmp.write(".codex/sessions/rollout-parent.jsonl", [
+            r#"{"type":"session_meta","payload":{"id":"parent"}}"#, &count,
+        ].join("\n").as_bytes());
+        tmp.write(".codex/sessions/b.jsonl", [
+            r#"{"type":"session_meta","payload":{"id":"empty-fork","forked_from_id":"parent"}}"#, &count,
+        ].join("\n").as_bytes());
+        tmp.write(".codex/sessions/c.jsonl", [
+            r#"{"type":"session_meta","payload":{"id":"active-fork","forked_from_id":"parent"}}"#, &count, &codex_count(110, 10),
+        ].join("\n").as_bytes());
+        let rows = scan_fixture(&tmp.0, &tmp.store(), 0);
+        assert_eq!(rows.iter().map(|row| (row.session.as_str(), row.tokens.input)).collect::<Vec<_>>(), [("active-fork", 10), ("parent", 100)]);
+        fs::File::options().write(true).open(tmp.0.join(".codex/sessions/rollout-parent.jsonl")).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        let recent = scan_fixture(&tmp.0, &tmp.store(), 1);
+        assert_eq!(recent.iter().map(|row| (row.session.as_str(), row.tokens.input)).collect::<Vec<_>>(), [("active-fork", 10)]);
+    }
+
+    #[test]
+    fn codex_initial_last_only_increment_is_included_in_the_total() {
+        let tmp = TempDir::new();
+        tmp.write(".codex/sessions/rollout.jsonl", br#"{"type":"event_msg","timestamp":"2026-12-21T08:00:02Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":20}}}}
+{"type":"event_msg","timestamp":"2026-12-21T08:00:03Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":130}}}}"#);
+        let rows = scan_fixture(&tmp.0, &tmp.store(), 0);
+        assert_eq!(rows.iter().map(|row| row.tokens.input).sum::<u64>(), 130);
     }
 
     #[test]

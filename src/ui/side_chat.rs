@@ -251,7 +251,7 @@ impl App {
                 ui.set_width(ui.available_width());
                 match side_thread {
                     Some(t) if !t.loaded => {
-                        skeleton_lines(ui, ui.id().with("side-transcript-loading"), &[0.80, 0.55, 0.68]);
+                        thread::transcript_loading(ui, ui.id().with(("side-transcript-loading", &t.id)), false);
                     }
                     Some(t) if !t.items.is_empty() || t.busy() => {
                         std::mem::swap(&mut self.md, &mut self.side_md);
@@ -315,7 +315,7 @@ impl App {
         if let Some(t) = t.filter(|t| t.status == Status::WaitingApproval)
             && let Some((item, asked)) = composer::pending_question(t)
         {
-            self.question_composer(ui, t, item, &asked, false);
+            self.question_composer(ui, t, t, item, &asked, false);
             return;
         }
         let busy = t.is_some_and(|t| t.busy());

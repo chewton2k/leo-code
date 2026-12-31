@@ -42,6 +42,7 @@ pub struct Server {
     closed: AtomicBool,
     /// codex threads loaded in this server process (resumed or started), with the walls and fix each was opened for
     loaded: Mutex<HashMap<String, (Vec<std::path::PathBuf>, bool)>>,
+    restored_usage: Mutex<HashMap<String, [u64; 3]>>,
     shell_hook: OnceLock<Value>,
     models: OnceLock<HashMap<&'static str, String>>,
     pub(crate) pid: u32,
@@ -167,6 +168,7 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         turns: Mutex::new(HashMap::new()),
         closed: AtomicBool::new(false),
         loaded: Mutex::new(HashMap::new()),
+        restored_usage: Default::default(),
         shell_hook: OnceLock::new(),
         models: OnceLock::new(),
         pid,
@@ -460,7 +462,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<(Arc<Server>, 
     srv.loaded.lock().unwrap().insert(codex_id.clone(), opened);
     if !core.edit_turn(id, number, |t| {
         if t.session.as_deref() != Some(codex_id.as_str()) {
-            t.usage.seen = [0; 3];
+            t.usage.seen = srv.restored_usage.lock().unwrap().remove(&codex_id).unwrap_or_default();
         }
         t.session = Some(codex_id.clone());
     }) {
@@ -885,6 +887,9 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
         return;
     }
     let Some((id, number, bound)) = route else {
+        if v["method"] == "thread/tokenUsage/updated" {
+            restore_usage(core, srv, &v["params"]);
+        }
         if v["method"] == "turn/started" {
             follow_up(core, srv, v);
         }
@@ -903,6 +908,22 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
     } else if v["method"] == "turn/started" {
         interrupt_if_stopping(core, srv, &id, number);
     }
+}
+
+fn usage_totals(total: &Value) -> Option<[u64; 3]> {
+    let cached = total["cachedInputTokens"].as_u64()?;
+    Some([total["inputTokens"].as_u64()?.saturating_sub(cached), cached, total["outputTokens"].as_u64()?])
+}
+
+fn restore_usage(core: &Core, srv: &Server, params: &Value) {
+    let (Some(session), Some(total)) = (params["threadId"].as_str(), usage_totals(&params["tokenUsage"]["total"])) else { return };
+    core.update(|st| match st.threads.iter_mut().find(|t| t.provider == Provider::Codex && t.session.as_deref() == Some(session)) {
+        Some(t) if t.usage.seen == [0; 3] => t.usage.seen = total,
+        Some(_) => {}
+        None => {
+            srv.restored_usage.lock().unwrap().insert(session.into(), total);
+        }
+    });
 }
 
 /// Codex starting a turn leo never asked for, as when a sub-agent reports back after the last one ended.
@@ -1292,14 +1313,9 @@ pub fn events(v: &Value) -> Vec<Ev> {
             _ => vec![],
         },
         "thread/tokenUsage/updated" => {
-            let total = &p["tokenUsage"]["total"];
-            let (Some(input), Some(cached), Some(output)) =
-                (total["inputTokens"].as_u64(), total["cachedInputTokens"].as_u64(), total["outputTokens"].as_u64())
-            else {
-                return vec![];
-            };
+            let Some([input, cached, output]) = usage_totals(&p["tokenUsage"]["total"]) else { return vec![] };
             vec![Ev::Usage {
-                input: input.saturating_sub(cached),
+                input,
                 cached,
                 output,
                 context: p["tokenUsage"]["last"]["totalTokens"].as_u64(),
@@ -1787,6 +1803,7 @@ mod tests {
             turns: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             loaded: Mutex::new(HashMap::new()),
+            restored_usage: Default::default(),
             shell_hook: OnceLock::new(),
             models: OnceLock::new(),
             pid: 0,
@@ -2810,7 +2827,13 @@ mod tests {
         server.join().unwrap();
     }
 
-    fn open_borrowed(loaded: bool, answer: &'static str) -> (Result<String, String>, Vec<String>) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Replay {
+        BeforeOpenReturns,
+        AfterOpenReturns,
+    }
+
+    fn open_borrowed(loaded: bool, answer: &'static str, replay: Option<Replay>) -> (Result<String, String>, Vec<String>, u64) {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         let (srv, reader) = fake_server();
@@ -2824,29 +2847,70 @@ mod tests {
             (t.turn, t.status) = (1, Status::Running);
         });
         let (weak, replies) = (Arc::downgrade(&srv), core.clone());
+        let (open_done, after_open) = mpsc::channel();
+        let (replay_done, after_replay) = mpsc::channel();
         let server = std::thread::spawn(move || {
             let mut asked = vec![];
             for line in BufReader::new(reader).lines() {
                 let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
                 asked.push(request["method"].as_str().unwrap().to_owned());
-                dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": {"thread": {"id": answer}}}));
+                let srv = weak.upgrade().unwrap();
+                let replay_usage = || dispatch(&replies, &srv, &usage_notification(answer, "old", 100, 100));
+                if replay == Some(Replay::BeforeOpenReturns) {
+                    replay_usage();
+                }
+                dispatch(&replies, &srv, &json!({"id": request["id"], "result": {"thread": {"id": answer}}}));
+                if replay == Some(Replay::AfterOpenReturns) {
+                    after_open.recv().unwrap();
+                    replay_usage();
+                    replay_done.send(()).unwrap();
+                }
             }
             asked
         });
         let opened = open(&core, &id, 1).map(|opened| opened.unwrap().2);
+        if replay == Some(Replay::AfterOpenReturns) {
+            open_done.send(()).unwrap();
+            after_replay.recv().unwrap();
+        }
+        if replay.is_some() {
+            srv.turns.lock().unwrap().insert(answer.into(), ActiveTurn {
+                leo_id: id.clone(), number: 1, remote_id: Some("new".into()), ..Default::default()
+            });
+            dispatch(&core, &srv, &usage_notification(answer, "new", 120, 20));
+        }
         core.codex.lock().unwrap().take();
         drop(srv);
-        (opened, server.join().unwrap())
+        (opened, server.join().unwrap(), core.lock().thread(&id).unwrap().usage.input)
+    }
+
+    fn usage_notification(thread: &str, turn: &str, total: u64, last: u64) -> Value {
+        json!({
+            "method": "thread/tokenUsage/updated",
+            "params": {"threadId": thread, "turnId": turn, "tokenUsage": {
+                "total": {"inputTokens": total, "cachedInputTokens": 0, "outputTokens": 0},
+                "last": {"inputTokens": last, "cachedInputTokens": 0, "outputTokens": 0}
+            }}
+        })
+    }
+
+    #[test]
+    fn a_codex_fork_baselines_restored_usage_before_counting_live_usage() {
+        for replay in [Replay::BeforeOpenReturns, Replay::AfterOpenReturns] {
+            let (opened, _, input) = open_borrowed(true, "copy", Some(replay));
+            assert_eq!(opened, Ok("copy".into()));
+            assert_eq!(input, 20);
+        }
     }
 
     #[test]
     fn a_terminal_chat_is_forked_even_when_codex_already_holds_it() {
-        assert_eq!(open_borrowed(true, "copy"), (Ok("copy".into()), vec!["thread/fork".to_string()]));
+        assert_eq!(open_borrowed(true, "copy", None), (Ok("copy".into()), vec!["thread/fork".to_string()], 0));
     }
 
     #[test]
     fn a_fork_that_names_the_terminal_chat_itself_is_refused() {
-        let (opened, _) = open_borrowed(false, "original");
+        let (opened, _, _) = open_borrowed(false, "original", None);
         assert!(opened.is_err(), "{opened:?}");
     }
 }

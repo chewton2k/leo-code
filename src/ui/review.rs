@@ -47,7 +47,8 @@ pub(super) struct CommentItem<'a> {
     pub(super) sent: bool,
 }
 
-pub(super) struct FileCardState {
+pub(super) struct FileCardState<'a> {
+    pub(super) full: Option<&'a crate::git::FileChange>,
     pub(super) open: bool,
     pub(super) notes_open: bool,
 }
@@ -86,7 +87,7 @@ fn finding_key(f: &Finding) -> FindingKey {
 }
 
 fn fix_message(f: &Finding) -> String {
-    let mut msg = format!("Fix this review finding in `{}:{}`", f.path, f.line);
+    let mut msg = format!("{} in `{}:{}`", super::task::REVIEW_FIX, f.path, f.line);
     if !f.title.is_empty() {
         msg.push_str(&format!(" — {}", f.title));
     }
@@ -601,13 +602,82 @@ fn finding_card(
     ui.painter().rect_filled(bar, 0.0, stripe_color);
 }
 
+pub(super) fn diff_rows(
+    ui: &mut Ui,
+    id: egui::Id,
+    lines: &[String],
+    nums: &[(usize, usize)],
+    comments: &[&CommentItem<'_>],
+    mut finding: impl FnMut(&mut Ui, usize),
+) {
+    let count = lines.len().min(nums.len());
+    let (height, advance) = ui.fonts_mut(|f| ((f.row_height(&code_mono(12.0)) + 5.0).ceil(), f.glyph_width(&code_mono(12.0), 'm')));
+    let key = id.with((nums.as_ptr() as usize, count, code_size(11.0).to_bits()));
+    let (gutter, longest) = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(key, || {
+        let columns = |line: &String| line.chars().map(|c| if c == '\t' { 4 } else if c.is_ascii() { 1 } else { 2 }).sum::<usize>();
+        (diff::gutter_width(nums), lines.iter().map(columns).max().unwrap_or(0))
+    }));
+    let mut hits: Vec<_> = comments.iter().enumerate().map(|(i, c)| {
+        let at = key.with((c.finding.line, c.finding.new_side));
+        let row = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(at, || {
+            nums[..count].iter().position(|&pair| matches_line(c.finding, pair)).unwrap_or(count)
+        }));
+        (row, i)
+    }).collect();
+    hits.sort_unstable();
+    let changed = |i: usize| lines[i].starts_with(['-', '+']);
+    let mut start = 0;
+    for (row, hit) in hits.into_iter().chain([(count, comments.len())]) {
+        let end = (row + 1).min(count);
+        if end > start {
+            let view = ui.available_width();
+            let width = view.max(gutter * 2.0 + 26.0 + longest as f32 * advance);
+            egui::ScrollArea::horizontal().id_salt(id.with(("rows", start))).auto_shrink([false, true]).show(ui, |ui| {
+                let top = ui.cursor().top();
+                let offset = |y: f32| start + (((y - top) / height).max(0.0) as usize).min(end - start);
+                let first = offset(ui.clip_rect().top()).saturating_sub(1).max(start);
+                let last = (offset(ui.clip_rect().bottom()) + 2).min(end);
+                let (area, _) = ui.allocate_exact_size(vec2(width, (end - start) as f32 * height), Sense::hover());
+                if !ui.is_rect_visible(area) {
+                    return;
+                }
+                let from = first - (0..first).rev().take(diff::LINE_LIMIT).take_while(|&i| changed(i)).count();
+                let to = last + (last..count).take(diff::LINE_LIMIT).take_while(|&i| changed(i)).count();
+                let split_run = from > 0 && changed(from - 1) && changed(from) || to < count && changed(to - 1) && changed(to);
+                let marks = if split_run { HashMap::new() } else { diff::highlights(lines, &diff::pairs(lines, from..to)) };
+                for idx in first..last {
+                    let line = &lines[idx];
+                    let header = line.starts_with("@@");
+                    let (fg, bg) = if header { (p().faint, p().code_bg) } else { changes::diff_colors(line) };
+                    let rect = egui::Rect::from_min_size(pos2(area.left(), area.top() + (idx - start) as f32 * height), vec2(area.width(), height));
+                    ui.painter().rect_filled(rect, 0, bg);
+                    if idx == row && hit < comments.len() && !comments[hit].sent {
+                        ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, vec2(3.0, height)), 0, severity_style(comments[hit].finding.severity).2);
+                    }
+                    diff::number(ui, rect.left() + 6.0 + gutter, rect.center().y, nums[idx].0);
+                    diff::number(ui, rect.left() + 6.0 + gutter * 2.0, rect.center().y, nums[idx].1);
+                    let mut inner = rect;
+                    inner.min.x += if header { 8.0 } else { gutter * 2.0 + 18.0 };
+                    inner.min.y += 2.0;
+                    let mark = marks.get(&idx).map(|m| m.start + 1..m.end + 1);
+                    ui.new_child(egui::UiBuilder::new().id_salt(id.with(idx)).max_rect(inner)).add(egui::Label::new(diff::code(line, fg, mark)).extend());
+                }
+            });
+            start = end;
+        }
+        if hit < comments.len() {
+            finding(ui, hit);
+        }
+    }
+}
+
 pub(super) fn file_diff_card(
     ui: &mut Ui,
     id: egui::Id,
     by: Provider,
     file: &ReviewFile,
     comments: &[CommentItem<'_>],
-    state: &mut FileCardState,
+    state: &mut FileCardState<'_>,
     actions: &mut Vec<CardAction>,
 ) {
     let open = state.open;
@@ -651,98 +721,10 @@ pub(super) fn file_diff_card(
         disclosure_body(ui, id, open, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(6.0);
-            let mut matched = vec![false; primary.len()];
-
-            if !file.lines.is_empty() {
-                let all_id = id.with("all-lines");
-                let limit = if ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false) {
-                    usize::MAX
-                } else {
-                    diff::LINE_LIMIT
-                };
-                let line_count = file.lines.len().min(file.nums.len());
-                let shown = line_count.min(limit);
-                let gutter = diff::gutter_width(&file.nums[..shown]);
-                let chunks = diff::chunks(&file.lines[..shown]);
-                for (chunk_idx, range) in chunks.into_iter().enumerate() {
-                    let header = file.lines[range.start].starts_with("@@");
-                    if header {
-                        Frame::new().fill(p().code_bg).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.add(egui::Label::new(RichText::new(&file.lines[range.start]).font(code_mono(11.0)).color(p().faint)).truncate());
-                        });
-                    }
-                    let body = range.start + usize::from(header)..range.end;
-                    let pairs = diff::pairs(&file.lines[..shown], body.clone());
-                    let marks = diff::highlights(&file.lines[..shown], &pairs);
-                    for idx in body {
-                        let line = &file.lines[idx];
-                        let nums = file.nums[idx];
-                        let (fg, bg) = changes::diff_colors(line);
-                        let mark = marks.get(&idx).map(|m| m.start + 1..m.end + 1);
-                        let line_hits: Vec<usize> = primary
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, c)| matches_line(c.finding, nums))
-                            .map(|(i, _)| i)
-                            .collect();
-                        let stripe = line_hits
-                            .iter()
-                            .filter(|&&i| !primary[i].sent)
-                            .map(|&i| severity_style(primary[i].finding.severity).2)
-                            .next();
-                        let row_rect = Frame::new()
-                            .fill(bg)
-                            .inner_margin(Margin { left: (gutter * 2.0 + 18.0).clamp(0.0, 127.0) as i8, right: 8, top: 2, bottom: 2 })
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                egui::ScrollArea::horizontal().id_salt(id.with(("line", chunk_idx, idx))).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-                                    ui.add(egui::Label::new(diff::code(line, fg, mark)).extend());
-                                });
-                            })
-                            .response
-                            .rect;
-                        if let Some(color) = stripe {
-                            let mark_rect = egui::Rect::from_min_max(row_rect.left_top(), pos2(row_rect.left() + 3.0, row_rect.bottom()));
-                            ui.painter().rect_filled(mark_rect, 0, color);
-                        }
-                        diff::number(ui, row_rect.left() + 6.0 + gutter, row_rect.center().y, nums.0);
-                        diff::number(ui, row_rect.left() + 6.0 + gutter * 2.0, row_rect.center().y, nums.1);
-
-                        for hit in line_hits {
-                            matched[hit] = true;
-                            let c = primary[hit];
-                            finding_card(ui, id.with(("f", idx, hit)), by, c, actions);
-                        }
-                    }
-                }
-                if line_count > shown {
-                    let more = line_count - shown;
-                    let label = format!("Show {more} more line{}", plural(more));
-                    Frame::new().inner_margin(Margin::symmetric(0, 8)).show(ui, |ui| {
-                        let btn = egui::Button::new(RichText::new(label).size(12.0).color(p().text))
-                            .fill(p().tint)
-                            .corner_radius(8)
-                            .min_size(vec2(0.0, 24.0));
-                        if ui.add(btn).clicked() {
-                            ui.data_mut(|d| d.insert_temp(all_id, true));
-                        }
-                    });
-                }
-            }
-
-            let unmatched: Vec<(usize, &CommentItem<'_>)> = primary
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !matched[*i])
-                .map(|(i, &c)| (i, c))
-                .collect();
-            if !unmatched.is_empty() {
-                ui.add_space(4.0);
-                for (i, c) in unmatched {
-                    finding_card(ui, id.with(("u", i)), by, c, actions);
-                }
-            }
+            let (lines, nums) = state.full.map_or((&file.lines, &file.nums), |full| (&full.lines, &full.nums));
+            diff_rows(ui, id, lines, nums, &primary, |ui, hit| {
+                finding_card(ui, id.with(("f", hit)), by, primary[hit], actions);
+            });
 
             if !notes.is_empty() {
                 let note_id = id.with("notes");
@@ -913,7 +895,7 @@ impl App {
                                 if scroll_to.as_deref() == Some(file.path.as_str()) {
                                     ui.scroll_to_rect(egui::Rect::from_min_size(ui.cursor().min, vec2(0.0, 0.0)), Some(Align::TOP));
                                 }
-                                let mut card_state = FileCardState { open, notes_open };
+                                let mut card_state = FileCardState { open, notes_open, full: None };
                                 file_diff_card(ui, card_id, by, file, &items, &mut card_state, &mut actions);
                                 if let Some(page) = self.review_page.as_mut() {
                                     if card_state.open != open {
@@ -979,7 +961,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn large_review_diff_caps_at_line_limit_and_keeps_late_findings_visible() {
+    fn large_review_diff_shows_late_lines_and_findings_without_expanding() {
         let mut lines = vec!["@@ -1,700 +1,700 @@".to_string()];
         let mut nums = vec![(0, 0)];
         for n in 1..=700 {
@@ -1021,7 +1003,7 @@ mod tests {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 20000.0))),
                 ..Default::default()
             };
-            let mut state = FileCardState { open: true, notes_open: false };
+            let mut state = FileCardState { open: true, notes_open: false, full: None };
             let mut actions = Vec::new();
             let out = ctx.run_ui(input, |ui| {
                 file_diff_card(ui, id, Provider::Codex, &file, &items, &mut state, &mut actions);
@@ -1036,12 +1018,6 @@ mod tests {
                 .join("\n")
         };
 
-        let capped = draw(&ctx);
-        assert!(capped.contains("Show 101 more lines"), "missing expand button in capped diff");
-        assert!(capped.contains("Late finding on line 650"), "late finding should stay visible");
-        assert!(!capped.contains("+line-650"), "lines past limit should stay hidden until expanded");
-
-        ctx.data_mut(|d| d.insert_temp(id.with("all-lines"), true));
         let expanded = draw(&ctx);
         assert!(!expanded.contains("Show 101 more lines"));
         assert!(expanded.contains("+line-650"));

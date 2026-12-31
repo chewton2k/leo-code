@@ -1225,11 +1225,11 @@ impl App {
         {
             return false;
         }
-        let Some((frame, id, whole)) = ui.data(|d| d.get_temp::<(u64, String, bool)>(edit.with("approval"))) else { return false };
+        let Some((frame, asker, id, whole)) = ui.data(|d| d.get_temp::<(u64, String, String, bool)>(edit.with("approval"))) else { return false };
         if frame + 1 != ctx.cumulative_frame_nr() || key == Key::Enter && !whole || !ui.input_mut(|i| i.consume_key(modifiers, key)) {
             return false;
         }
-        self.core.answer(thread, &id, key == Key::Enter);
+        self.core.answer(&asker, &id, key == Key::Enter);
         true
     }
 
@@ -1256,18 +1256,24 @@ impl App {
                 self.queued_messages(ui, t, queue_height);
             }
         }
-        if let Some(t) = t.filter(|t| t.status == Status::WaitingApproval)
-            && let Some((item, asked)) = pending_question(t)
+        let worker = t
+            .filter(|t| pending_approval(t).is_none() && pending_question(t).is_none())
+            .and_then(|t| self.core.lock().asking_worker(&t.id).cloned());
+        let asker = worker.as_ref().or(t);
+        if let Some(a) = asker.filter(|a| a.status == Status::WaitingApproval)
+            && let Some((item, asked)) = pending_question(a)
         {
-            return self.question_composer(ui, t, item, &asked, stop_shortcut);
+            return self.question_composer(ui, a, t.unwrap_or(a), item, &asked, stop_shortcut);
         }
         if let Some(t) = t {
             self.continue_chip(ui, t);
             self.plan_row(ui, t);
-            if let Some(item) = pending_approval(t) {
-                let whole = self.approval(ui, t, item, None);
+            if let Some(a) = asker
+                && let Some(item) = pending_approval(a)
+            {
+                let whole = self.approval(ui, a, item, None);
                 let frame = ui.ctx().cumulative_frame_nr();
-                ui.data_mut(|d| d.insert_temp(draft_id().with(&t.id).with("approval"), (frame, item.id.clone(), whole)));
+                ui.data_mut(|d| d.insert_temp(draft_id().with(&t.id).with("approval"), (frame, a.id.clone(), item.id.clone(), whole)));
                 ui.add_space(4.0);
             }
         }
@@ -1469,7 +1475,7 @@ impl App {
     }
 
     /// Takes the composer's place while the agent waits for an answer; the draft is left as it was.
-    pub(super) fn question_composer(&mut self, ui: &mut Ui, t: &Thread, item: &Item, asked: &[Question], stop_shortcut: bool) {
+    pub(super) fn question_composer(&mut self, ui: &mut Ui, t: &Thread, lead: &Thread, item: &Item, asked: &[Question], stop_shortcut: bool) {
         let key = egui::Id::new(("answers", &item.id));
         let (mut step, mut chosen): (usize, Vec<Answer>) = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| (0, vec![Default::default(); asked.len()]));
         step = step.min(asked.len() - 1);
@@ -1575,15 +1581,15 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
-                let stopping = t.status == Status::Stopping;
-                let stop = if t.is_side_chat() {
+                let stopping = lead.status == Status::Stopping;
+                let stop = if lead.is_side_chat() {
                     let stop = icon_button(ui, icon::STOP, "Stop", false, !stopping).on_hover_text("Stop");
                     self.hot.insert("question-stop", stop.rect);
                     stop
                 } else {
                     ui.allocate_response(egui::Vec2::ZERO, Sense::hover())
                 };
-                self.stop_prompt(t, &stop, !stopping && stop_shortcut);
+                self.stop_prompt(lead, &stop, !stopping && stop_shortcut);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let send = ui.add_enabled(ready, primary_button(if last { "Send answer" } else { "Next" }));
                     self.hot.insert("question-send", send.rect);
@@ -1798,13 +1804,17 @@ impl App {
 
     /// The picker edits the draft's choice, so it borrows those fields and gives them back.
     pub(super) fn pick_for(&mut self, ui: &mut Ui, choice: &mut Choice, approvals: bool) {
+        self.pick_from(ui, choice, approvals, &Provider::ALL);
+    }
+
+    pub(super) fn pick_from(&mut self, ui: &mut Ui, choice: &mut Choice, approvals: bool, allowed: &[Provider]) {
         let swap = |app: &mut Self, choice: &mut Choice| {
             std::mem::swap(&mut app.provider, &mut choice.0);
             std::mem::swap(&mut app.model, &mut choice.1);
             std::mem::swap(&mut app.effort, &mut choice.2);
         };
         swap(self, choice);
-        self.model_menu(ui, approvals);
+        self.model_menu(ui, approvals, allowed);
         swap(self, choice);
     }
 
@@ -2198,7 +2208,9 @@ fn image_preview(ui: &mut Ui, id: egui::Id, name: &str, path: &Path, texture: Op
                 let max = ui.ctx().content_rect().size() * 0.8;
                 ui.add(egui::Image::from_texture(source).max_size(max));
             } else if loading {
-                blot(ui, 18.0, p().agent);
+                let max = ui.ctx().content_rect().size() * 0.8;
+                let width = max.x.min(max.y * 1.6).min(640.0);
+                Skeleton::new(ui, id.with("image-loading")).block(ui, width, width / 1.6, 8.0);
             } else {
                 ui.label("Preview unavailable");
             }

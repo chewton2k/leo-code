@@ -403,6 +403,10 @@ pub(super) fn sub_header(ui: &mut Ui, kind: &str, url: Option<&str>) -> egui::Re
     .inner
 }
 
+fn code_box_frame() -> Frame {
+    Frame::new().fill(p().code_bg).stroke(Stroke::new(1.0, p().line)).corner_radius(10).inner_margin(Margin::symmetric(0, 10))
+}
+
 /// Monospace lines, each with its own ink and an optional full-width wash. Returns the first washed line.
 pub(super) fn code_box(ui: &mut Ui, id: egui::Id, lines: &[(&str, Color32, Option<Color32>)]) -> Option<egui::Rect> {
     let mut job = egui::text::LayoutJob::default();
@@ -412,7 +416,7 @@ pub(super) fn code_box(ui: &mut Ui, id: egui::Id, lines: &[(&str, Color32, Optio
         job.append(&format!("{text}{end}"), 0.0, egui::TextFormat::simple(code_mono(11.5), *ink));
     }
     let mut first = None;
-    Frame::new().fill(p().code_bg).stroke(Stroke::new(1.0, p().line)).corner_radius(10).inner_margin(Margin::symmetric(0, 10)).show(ui, |ui| {
+    code_box_frame().show(ui, |ui| {
         let width = ui.available_width();
         ui.set_min_width(width);
         egui::ScrollArea::horizontal().id_salt(id).auto_shrink([false, true]).show(ui, |ui| {
@@ -433,6 +437,19 @@ pub(super) fn code_box(ui: &mut Ui, id: egui::Id, lines: &[(&str, Color32, Optio
         });
     });
     first
+}
+
+pub(super) fn code_box_loading(ui: &mut Ui, skeleton: Skeleton) {
+    code_box_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        Frame::new().inner_margin(Margin::symmetric(12, 0)).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let width = ui.available_width();
+            for fraction in [0.88, 0.54, 0.69, 0.77, 0.48, 0.62] {
+                skeleton.label(ui, width * fraction, code_mono(11.5));
+            }
+        });
+    });
 }
 
 /// A person's initial on their own color.
@@ -654,7 +671,7 @@ fn draw_leaving_matching<T: Clone + Send + Sync + 'static>(
 
 /// A full-width 32px row; returns the click response.
 pub(super) fn row(ui: &mut Ui, label: &str, selected: bool, indent: f32, content: impl FnOnce(&mut Ui)) -> egui::Response {
-    row_of(ui, 32.0, label, selected, indent, content)
+    row_of(ui, ROW_HEIGHT, label, selected, indent, content)
 }
 
 pub(super) fn row_of(ui: &mut Ui, height: f32, label: &str, selected: bool, indent: f32, content: impl FnOnce(&mut Ui)) -> egui::Response {
@@ -666,11 +683,15 @@ pub(super) fn row_of(ui: &mut Ui, height: f32, label: &str, selected: bool, inde
     if resp.has_focus() {
         ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
     }
+    row_content(ui, rect, indent, content);
+    resp
+}
+
+fn row_content(ui: &mut Ui, rect: egui::Rect, indent: f32, content: impl FnOnce(&mut Ui)) {
     let inner = rect.shrink2(egui::vec2(8.0, 0.0)).with_min_x(rect.min.x + 8.0 + indent);
     let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
     row_ui.spacing_mut().item_spacing.x = 8.0;
     content(&mut row_ui);
-    resp
 }
 
 /// An on/off switch: green when on, so it reads as state at a glance.
@@ -991,54 +1012,48 @@ fn paint_skeleton_rect(painter: &egui::Painter, rect: egui::Rect, radius: f32, p
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Skeleton(Option<Option<f32>>);
+
+impl Skeleton {
+    pub(super) fn new(ui: &Ui, id: egui::Id) -> Self {
+        Self(skeleton_phase(ui.ctx(), id))
+    }
+
+    pub(super) fn visible(self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(super) fn paint(self, ui: &Ui, rect: egui::Rect, radius: f32) {
+        if let Some(phase) = self.0
+            && rect.is_positive()
+            && ui.is_rect_visible(rect)
+        {
+            paint_skeleton_rect(ui.painter(), rect, radius, phase);
+        }
+    }
+
+    pub(super) fn block(self, ui: &mut Ui, width: f32, height: f32, radius: f32) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width.min(ui.available_width()).max(0.0), height), Sense::hover());
+        self.paint(ui, rect, radius);
+    }
+
+    pub(super) fn label(self, ui: &mut Ui, width: f32, font: egui::FontId) {
+        let height = ui.fonts_mut(|f| f.row_height(&font));
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width.min(ui.available_width()).max(0.0), height), Sense::hover());
+        self.paint(ui, rect.shrink2(egui::vec2(0.0, height * 0.22)), 4.0);
+    }
+
+    pub(super) fn row(self, ui: &mut Ui, height: f32, indent: f32, content: impl FnOnce(&mut Ui)) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
+        row_content(ui, rect, indent, content);
+    }
+}
+
+pub(super) const ROW_HEIGHT: f32 = 32.0;
+
 pub(super) fn skeleton_bar(ui: &mut Ui, id: egui::Id, width: f32, height: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width.max(4.0), height.max(4.0)), Sense::hover());
-    let Some(phase) = skeleton_phase(ui.ctx(), id) else { return };
-    paint_skeleton_rect(ui.painter(), rect, (height * 0.5).min(6.0), phase);
-}
-
-pub(super) fn skeleton_lines(ui: &mut Ui, id: egui::Id, widths: &[f32]) {
-    let avail = ui.available_width().max(40.0);
-    let phase = skeleton_phase(ui.ctx(), id);
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 8.0;
-        for &frac in widths {
-            let w = (avail * frac.clamp(0.1, 1.0)).max(24.0);
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 9.0), Sense::hover());
-            if let Some(phase) = phase {
-                paint_skeleton_rect(ui.painter(), rect, 5.0, phase);
-            }
-        }
-    });
-}
-
-pub(super) fn skeleton_rows(ui: &mut Ui, id: egui::Id, count: usize) {
-    const TOP: [f32; 3] = [0.80, 0.60, 0.72];
-    const SUB: [f32; 3] = [0.40, 0.30, 0.36];
-    let phase = skeleton_phase(ui.ctx(), id);
-    let avail = ui.available_width().max(80.0);
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 8.0;
-        for i in 0..count {
-            let (row_rect, _) = ui.allocate_exact_size(egui::vec2(avail, 24.0), Sense::hover());
-            if let Some(phase) = phase {
-                let icon_rect = egui::Rect::from_min_size(row_rect.min, egui::Vec2::splat(24.0));
-                paint_skeleton_rect(ui.painter(), icon_rect, 6.0, phase);
-                let text_left = icon_rect.right() + 8.0;
-                let text_w = (row_rect.right() - text_left).max(20.0);
-                let top_rect = egui::Rect::from_min_size(
-                    egui::pos2(text_left, row_rect.top() + 3.0),
-                    egui::vec2(text_w * TOP[i % TOP.len()], 8.0),
-                );
-                let sub_rect = egui::Rect::from_min_size(
-                    egui::pos2(text_left, top_rect.bottom() + 4.0),
-                    egui::vec2(text_w * SUB[i % SUB.len()], 6.0),
-                );
-                paint_skeleton_rect(ui.painter(), top_rect, 4.0, phase);
-                paint_skeleton_rect(ui.painter(), sub_rect, 3.0, phase);
-            }
-        }
-    });
+    Skeleton::new(ui, id).block(ui, width, height, (height * 0.5).min(6.0));
 }
 
 pub(super) fn empty_state(

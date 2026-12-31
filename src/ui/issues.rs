@@ -1,6 +1,17 @@
 use super::*;
 use crate::github::{self, Entry, Glance, Listing, Picked};
 
+const ISSUE_ROW_HEIGHT: f32 = 34.0;
+
+fn glance_loading(ui: &mut Ui, skeleton: Skeleton) {
+    skeleton.label(ui, ui.available_width() * 0.64, egui::FontId::proportional(12.0));
+    ui.add_space(12.0);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    for fraction in [0.94, 0.78, 0.55] {
+        skeleton.label(ui, ui.available_width() * fraction, font.clone());
+    }
+}
+
 const FIELD: &str = "issues-query";
 const BODY: f32 = 236.0;
 const WIDE: f32 = 700.0;
@@ -207,7 +218,8 @@ impl App {
             });
             let line = ui.cursor();
             ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
-            let split = wide && !rows.is_empty() && issues.picking.is_none() && issues.failed.is_none() && issues.list.as_ref().is_some_and(Result::is_ok);
+            let loading = issues.list.is_none() && issues.picking.is_none() && issues.failed.is_none();
+            let split = wide && (loading || !rows.is_empty() && issues.picking.is_none() && issues.failed.is_none() && issues.list.as_ref().is_some_and(Result::is_ok));
             let list_width = if split { width * LIST / FULL } else { width };
             let top = ui.cursor().min;
             let listed = ui.allocate_ui_with_layout(egui::vec2(list_width, BODY), Layout::top_down(Align::Min), |ui| {
@@ -231,8 +243,30 @@ impl App {
                 } else if let Some((entry, _)) = &issues.picking {
                     quiet(ui, &format!("Reading #{}…", entry.number));
                 } else if issues.list.is_none() {
-                    Frame::new().inner_margin(Margin::symmetric(8, 12)).show(ui, |ui| {
-                        skeleton_rows(ui, ui.id().with("issues-loading"), 3);
+                    let skeleton = Skeleton::new(ui, ui.id().with("issues-loading"));
+                    egui::ScrollArea::vertical().id_salt("issue-rows").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for pull in [false, true].into_iter().filter(|pull| issues.only.is_none_or(|only| only == *pull)) {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(if pull { "Pull requests" } else { "Issues" }).size(12.0).color(p().muted));
+                            });
+                            ui.add_space(4.0);
+                            for fraction in [0.76, 0.57, 0.68] {
+                                skeleton.row(ui, ISSUE_ROW_HEIGHT, 0.0, |ui| {
+                                    skeleton.label(ui, 36.0, mono(12.0));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.available_width() > 200.0 {
+                                            skeleton.label(ui, 40.0, egui::FontId::proportional(12.0));
+                                        }
+                                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                            skeleton.label(ui, ui.available_width() * fraction, egui::TextStyle::Body.resolve(ui.style()));
+                                        });
+                                    });
+                                });
+                            }
+                        }
                     });
                 } else if let Some(why) = &refused {
                     quiet(ui, why);
@@ -264,7 +298,7 @@ impl App {
                                 });
                                 ui.add_space(4.0);
                             }
-                            let row = row_of(ui, 34.0, &entry.title, i == issues.sel, 0.0, |ui| {
+                            let row = row_of(ui, ISSUE_ROW_HEIGHT, &entry.title, i == issues.sel, 0.0, |ui| {
                                 ui.label(RichText::new(format!("#{}", entry.number)).font(mono(12.0)).color(p().muted));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if !entry.tag.is_empty() && ui.available_width() > 200.0 {
@@ -292,12 +326,35 @@ impl App {
                 }
                 });
             });
-            let Some(entry) = rows.get(issues.sel).filter(|_| split) else { return };
+            if !split {
+                return;
+            }
+            let entry = rows.get(issues.sel);
+            if !loading && entry.is_none() {
+                return;
+            }
             let height = listed.response.rect.height();
             let left = top.x + list_width;
             ui.painter().vline(left, top.y..=top.y + height, Stroke::new(1.0, p().line));
             let pane = egui::Rect::from_min_size(egui::pos2(left, top.y), egui::vec2(width - list_width, height)).shrink(16.0);
             ui.scope_builder(egui::UiBuilder::new().max_rect(pane).layout(Layout::bottom_up(Align::Min)), |ui| {
+                let Some(entry) = entry else {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_enabled(false, primary_button("Start on this"));
+                        if issues.only != Some(true) {
+                            ui.add_enabled(false, secondary_button("Try two"));
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        let skeleton = Skeleton::new(ui, ui.id().with("issue-preview-loading"));
+                        skeleton.label(ui, ui.available_width() * 0.78, medium(15.0));
+                        ui.add_space(4.0);
+                        glance_loading(ui, skeleton);
+                    });
+                    return;
+                };
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if ui.add(primary_button("Start on this")).clicked() {
@@ -323,7 +380,7 @@ impl App {
                                 ui.add_space(8.0);
                                 ui.add(egui::Label::new(RichText::new(why).color(p().muted)).wrap());
                             }
-                            None => skeleton_rows(ui, ui.id().with("glance-loading"), 2),
+                            None => glance_loading(ui, Skeleton::new(ui, ui.id().with(("glance-loading", &entry.url)))),
                         }
                     });
                 });

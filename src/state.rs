@@ -1278,6 +1278,7 @@ pub struct Settings {
     pub clock_24h: bool,
     pub details_card: bool,
     pub panel_order: Vec<String>,
+    pub task_collapsed: bool,
     pub pr_provider: Option<Provider>,
     pub reduce_motion: bool,
     pub remote: bool,
@@ -1402,6 +1403,7 @@ impl Default for Settings {
             clock_24h: false,
             details_card: true,
             panel_order: vec![],
+            task_collapsed: false,
             pr_provider: None,
             reduce_motion: false,
             remote: false,
@@ -1744,6 +1746,22 @@ impl State {
     }
     pub fn crew<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Thread> {
         self.threads.iter().filter(move |t| t.parent.as_deref() == Some(id) || t.captain.as_ref().is_some_and(|c| c.home.as_deref() == Some(id)))
+    }
+    pub fn workers_by_lead(&self) -> std::collections::HashMap<&str, Vec<&Thread>> {
+        let by_id: std::collections::HashMap<&str, &Thread> = self.threads.iter().map(|t| (t.id.as_str(), t)).collect();
+        let mut workers: std::collections::HashMap<&str, Vec<&Thread>> = Default::default();
+        for worker in self.threads.iter().filter(|w| w.is_worker() && !w.archived) {
+            let mut lead = worker;
+            for _ in 0..self.threads.len() {
+                let Some(parent) = lead.parent.as_deref().and_then(|id| by_id.get(id)) else { break };
+                lead = parent;
+            }
+            workers.entry(lead.id.as_str()).or_default().push(worker);
+        }
+        workers
+    }
+    pub fn asking_worker(&self, id: &str) -> Option<&Thread> {
+        self.workers_by_lead().remove(id)?.into_iter().find(|w| w.status == Status::WaitingApproval)
     }
     pub fn working(&self, id: &str) -> bool {
         let mut all = std::iter::once(id.to_string()).chain(self.descendants(id));

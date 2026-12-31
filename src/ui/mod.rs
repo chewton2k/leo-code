@@ -33,7 +33,9 @@ mod import;
 mod issues;
 mod limits;
 mod spend;
+mod task;
 mod media;
+mod nav;
 pub(crate) use media::{PAGE_CAP as MEDIA_PAGE_CAP, file_refs as media_file_refs, resolve as media_resolve};
 mod palette;
 mod picker;
@@ -47,6 +49,7 @@ mod animals;
 mod sections;
 mod selection;
 mod settings;
+mod setup;
 #[cfg(not(test))]
 pub(crate) use settings::check_signed_in;
 mod side_chat;
@@ -231,6 +234,7 @@ pub struct App {
     editor: changes::CodeEditor,
     preview: preview::Preview,
     side: details::Side,
+    setup: setup::Setup,
     show_changes: bool,
     show_terminal: bool,
     expanded: HashSet<String>,
@@ -287,6 +291,7 @@ pub struct App {
     remote_ui: remote_view::RemoteUi,
     rebind_refused: Option<String>,
     rule_offers: HashMap<String, thread::RuleOffer>,
+    nav: nav::Nav,
 }
 
 #[derive(Clone, PartialEq)]
@@ -392,6 +397,7 @@ impl App {
             remote_ui: Default::default(),
             rebind_refused: None,
             rule_offers: HashMap::new(),
+            nav: Default::default(),
             core,
             _lock: lock,
             draft_owner: thread.clone().or_else(|| project.clone()),
@@ -493,6 +499,7 @@ impl App {
             editor: Default::default(),
             preview: Default::default(),
             side: Default::default(),
+            setup: Default::default(),
             show_changes: false,
             show_terminal: false,
             expanded: HashSet::new(),
@@ -1719,6 +1726,7 @@ impl eframe::App for App {
         self.draw_toasts(&ctx);
         self.media_viewer_ui(&ctx);
         self.preview.settle(&ctx);
+        self.navigate(&ctx);
         if self.draft_key() != self.draft_owner.as_deref() {
             ctx.request_repaint();
         }
