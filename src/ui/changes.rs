@@ -181,7 +181,7 @@ pub(super) struct CodeEditor {
     root: Option<String>,
     branch: Option<String>,
     branch_root: Option<String>,
-    branch_at: Option<Instant>,
+    pub(super) branch_at: Option<Instant>,
     branch_job: Option<(String, Job<Option<String>>)>,
     files: Vec<String>,
     files_loaded: bool,

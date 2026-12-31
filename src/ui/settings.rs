@@ -2412,7 +2412,7 @@ impl App {
                         return;
                     }
                     let checked = matches!(&watch.state, UpdateState::Checked(_));
-                    if ui.add_enabled(checked, egui::Button::new("Check now")).clicked() && watch.check.try_send(()).is_ok() {
+                    if ui.add_enabled(checked, egui::Button::new("Check now")).clicked() && watch.check.try_send(false).is_ok() {
                         watch.state = UpdateState::Checking;
                     }
                     if matches!(&watch.state, UpdateState::Checked(Ok(Outcome::Available(_)))) {

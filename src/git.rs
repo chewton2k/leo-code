@@ -931,6 +931,60 @@ pub fn branches(cwd: &str) -> Option<Vec<String>> {
     Some(local.chain(remote).map(str::to_string).collect())
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BranchRow {
+    pub name: String,
+    pub current: bool,
+    pub default: bool,
+    pub elsewhere: bool,
+    pub remote: bool,
+}
+
+pub fn branch_rows(cwd: &str) -> Vec<BranchRow> {
+    let format = "--format=%(refname)%09%(HEAD)%09%(worktreepath)";
+    let listing = git_timed(cwd, &["for-each-ref", "--sort=-committerdate", format, "refs/heads", "refs/remotes"], READ_TIMEOUT).unwrap_or_default();
+    let default = default_branch(cwd);
+    let mut rows: Vec<BranchRow> = vec![];
+    let mut remote = vec![];
+    for line in listing.lines() {
+        let mut fields = line.split('\t');
+        let (name, head, worktree) = (fields.next().unwrap_or_default(), fields.next(), fields.next().unwrap_or_default());
+        if let Some(name) = name.strip_prefix("refs/heads/") {
+            let current = head == Some("*");
+            if !name.starts_with(FORK_BRANCH) {
+                rows.push(BranchRow { name: name.into(), current, default: false, elsewhere: !current && !worktree.is_empty(), remote: false });
+            }
+        } else if let Some((_, name)) = name.strip_prefix("refs/remotes/").and_then(|n| n.split_once('/'))
+            && name != "HEAD"
+            && !name.starts_with(FORK_BRANCH)
+        {
+            remote.push(name.to_string());
+        }
+    }
+    for name in remote {
+        if !rows.iter().any(|r| r.name == name) {
+            rows.push(BranchRow { name, remote: true, ..Default::default() });
+        }
+    }
+    for row in &mut rows {
+        row.default = default.as_deref() == Some(row.name.as_str());
+    }
+    rows.sort_by_key(|r| (!r.current, !r.default));
+    rows
+}
+
+pub fn switch_branch(cwd: &str, name: &str, create: bool) -> Result<(), String> {
+    if name.starts_with('-') {
+        return Err("A branch name cannot start with -".into());
+    }
+    let args: &[&str] = if create { &["switch", "-c", name] } else { &["switch", name] };
+    git(cwd, args).map(drop)
+}
+
+pub fn pr_brief(cwd: &str, url: &str) -> Result<Pr, String> {
+    parse_pr(&crate::github::read(cwd, &["pr", "view", url, "--json", "number,title,url,state,isDraft,statusCheckRollup"])?)
+}
+
 /// A new worktree on branch `<prefix><name>` under `<repo>/.leo/worktrees/`; returns (path, branch).
 #[cfg(test)]
 pub fn add_worktree(repo: &str, name: &str, prefix: &str) -> Result<(String, String), String> {
@@ -3616,6 +3670,31 @@ mod tests {
         git(d, &["config", "core.hooksPath", hooks.to_str().unwrap()]).unwrap();
         assert!(commit(d, "will fail", &["a.txt".into(), "b.txt".into()]).is_err());
         assert_eq!(git(d, &["diff", "--cached", "--name-only"]).unwrap(), "b.txt\n");
+    }
+
+    #[test]
+    fn the_branch_list_marks_where_each_branch_is_and_switching_follows_it() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let d = dir.to_str().unwrap();
+        std::fs::write(dir.join("a.txt"), "hi\n").unwrap();
+        git(d, &["add", "-A"]).unwrap();
+        git(d, &["commit", "-qm", "init"]).unwrap();
+        git(d, &["branch", "-M", "main"]).unwrap();
+        git(d, &["branch", "free"]).unwrap();
+        git(d, &["branch", "leo/pr-7"]).unwrap();
+        let other = temp.0.join("other");
+        git(d, &["worktree", "add", "-qb", "taken", other.to_str().unwrap()]).unwrap();
+        switch_branch(d, "new", true).unwrap();
+        let rows = branch_rows(d);
+        let named = |name: &str| rows.iter().find(|r| r.name == name).unwrap();
+        assert_eq!((rows[0].name.as_str(), rows[1].name.as_str(), rows.len()), ("new", "main", 4));
+        assert!(named("new").current && named("main").default);
+        assert!(named("taken").elsewhere && !named("free").elsewhere);
+        assert!(switch_branch(d, "taken", false).is_err());
+        assert!(switch_branch(d, "--orphan", false).is_err());
+        switch_branch(d, "free", false).unwrap();
+        assert_eq!(current_branch(d).as_deref(), Some("free"));
     }
 
     #[test]

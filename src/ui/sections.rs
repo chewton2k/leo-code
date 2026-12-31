@@ -1,4 +1,5 @@
 use super::*;
+use super::overview::Part;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Section {
@@ -76,6 +77,17 @@ impl App {
         Some((thread.provider, model_label(&self.core.lock(), &thread.model)))
     }
 
+    fn section_shown(&self, section: Section) -> bool {
+        let parts: &[Part] = match section {
+            Section::Workspace => &[Part::Folder, Part::Terminal, Part::Servers, Part::Schedules],
+            Section::Git => &[Part::Branch, Part::Changes],
+            Section::Agent => &[Part::Agent, Part::Limits, Part::SideChats],
+            Section::Resources => &[Part::Machine],
+            Section::Task => &[Part::Task],
+        };
+        parts.iter().any(|part| self.shows(*part))
+    }
+
     pub(super) fn panel_sections(&mut self, ui: &mut Ui) {
         let mut order = self.side.order.clone().unwrap_or_else(|| ordered(&self.core.lock().settings.panel_order));
         let mut centres = Vec::new();
@@ -85,7 +97,9 @@ impl App {
         let pointer = ui.input(|i| i.pointer.interact_pos());
         let mut floating = None;
         let sheet = ui.painter().add(egui::Shape::Noop);
-        let mut covered = egui::Rect::NOTHING;
+        let top = ui.cursor().min;
+        self.overview_heading(ui);
+        let mut covered = egui::Rect::from_min_max(top, egui::pos2(ui.max_rect().right(), ui.cursor().top()));
         // Sections glide within one thread; opening another puts them straight in their places.
         let thread = self.focused.as_ref().map(|(_, t)| t.id.clone());
         let task = self.task_steps();
@@ -94,6 +108,7 @@ impl App {
             if section == Section::Agent && self.focused.is_none()
                 || section == Section::Git && (no_project || self.side.dir.is_none())
                 || section == Section::Task && task.is_empty()
+                || !self.section_shown(section)
             {
                 continue;
             }
@@ -106,7 +121,6 @@ impl App {
             let shown = ui.ctx().animate_value_with_time(id.with(("top", &thread)), held.unwrap_or(slot), glide);
             let layer = if lifted { egui::LayerId::new(egui::Order::Tooltip, id.with("layer")) } else { ui.layer_id() };
             let offset = egui::emath::TSTransform::from_translation(egui::vec2(0.0, shown - slot));
-            let first = !covered.is_positive();
             let card = Frame::new().stroke(Stroke::new(1.0, Color32::TRANSPARENT)).corner_radius(14).inner_margin(Margin::symmetric(6, 4));
             let card = if lifted { card.fill(p().raised).stroke(Stroke::new(1.0, p().link)).shadow(pop()) } else { card };
             let mut body = |ui: &mut Ui| card.show(ui, |ui| {
@@ -135,7 +149,7 @@ impl App {
                             .into_galley(ui, Some(egui::TextWrapMode::Truncate), room, medium(12.0));
                         ui.painter().galley(start + egui::vec2(21.0, -galley.size().y / 2.0), galley, p().muted);
                     }
-                    if !first && !lifted {
+                    if !lifted {
                         ui.painter().hline(header.x_range().shrink(8.0), header.top() - 8.0, Stroke::new(1.0, p().line));
                     }
                     let at = if titled { header.right_center() - egui::vec2(16.0, 0.0) } else { header.center() };

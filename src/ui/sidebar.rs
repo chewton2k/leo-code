@@ -470,6 +470,7 @@ impl App {
                     if usage {
                         self.usage_button(ui);
                     }
+                    self.update_button(ui);
                     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), Layout::top_down(Align::Min), |ui| {
                         if row(ui, "Settings", self.show_settings, 0.0, |ui| {
                             ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::GEAR_SIX).color(p().faint)));
@@ -483,6 +484,35 @@ impl App {
                     });
                 });
             });
+    }
+
+    fn update_button(&mut self, ui: &mut Ui) {
+        let Some(watch) = &self.updates else { return };
+        let (version, bundle) = match &watch.state {
+            UpdateState::Checked(Ok(Outcome::Ready(version, bundle))) => (version.clone(), Some(bundle.clone())),
+            UpdateState::Checked(Ok(Outcome::Available(version))) => (version.clone(), None),
+            UpdateState::Checking if self.update_wanted => (String::new(), None),
+            _ => return,
+        };
+        let waiting = self.update_wanted;
+        let text = format!("{} {}", icon::DOWNLOAD_SIMPLE, if waiting { "Updating…" } else { "Update" });
+        let hint = if waiting { "Downloading the update".to_string() } else { format!("Install Leo Code {version} and restart") };
+        let button = ui.add_enabled(!waiting, egui::Button::new(RichText::new(text).size(12.0).color(p().text)));
+        self.hot.insert("update", button.rect);
+        if !button.on_hover_text(&hint).on_disabled_hover_text(&hint).clicked() {
+            return;
+        }
+        match bundle {
+            Some(bundle) => self.restart_into(ui.ctx(), bundle),
+            None => {
+                if let Some(watch) = &mut self.updates
+                    && watch.check.try_send(true).is_ok()
+                {
+                    self.update_wanted = true;
+                    watch.state = UpdateState::Checking;
+                }
+            }
+        }
     }
 
     fn sidebar_menu(&mut self, ui: &mut Ui) {

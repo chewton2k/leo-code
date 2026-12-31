@@ -30,7 +30,7 @@ qrcode = { version = "0.15", default-features = false, features = ["std"] }
 objc2 = "0.5.2"
 objc2-web-kit = { version = "0.2.2", features = ["WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKNavigation", "WKNavigationAction", "WKContentWorld", "WKFrameInfo", "WKNavigationDelegate", "objc2-app-kit", "block2"] }
 objc2-foundation = { version = "0.2.2", features = ["NSString", "NSArray", "NSGeometry", "NSData", "NSDictionary", "NSURL", "NSURLRequest"] }
-objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSWorkspace", "NSResponder", "NSDockTile", "NSWindow", "NSView", "NSControl", "NSButton", "NSEvent", "NSMenu", "NSMenuItem", "NSPasteboard", "NSBitmapImageRep", "NSImageRep", "block2"] }
+objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSWorkspace", "NSResponder", "NSDockTile", "NSWindow", "NSView", "NSControl", "NSButton", "NSEvent", "NSMenu", "NSMenuItem", "NSPasteboard", "NSBitmapImageRep", "NSImageRep", "NSImage", "block2"] }
 block2 = "0.5.1"
 
 [profile.release]

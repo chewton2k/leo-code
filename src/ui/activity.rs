@@ -283,10 +283,16 @@ impl App {
     pub(super) fn pulls_content(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.poll_side(&ctx);
-        let family = self.family();
+        let (mut links, loading) = self.family_links(&ctx, true);
+        let branch = self.branch_pr();
+        links.retain(|l| branch.as_ref().is_none_or(|pr| pr.url != *l));
+        self.with_pull_browser(|browser, app| browser.show(ui, app, branch.as_ref(), &links, loading));
+    }
+
+    pub(super) fn family_links(&mut self, ctx: &egui::Context, load: bool) -> (Vec<String>, bool) {
         let mut links: Vec<String> = vec![];
         let mut loading = false;
-        for t in &family {
+        for t in &self.family() {
             let scanned = self.pulls.0.get(&t.id).map(|found| found.0);
             if let Some(t) = self.core.lock().thread(&t.id).filter(|t| t.loaded && scanned != Some(t.rev)) {
                 self.pulls.0.insert(t.id.clone(), (t.rev, thread_links(&t.items)));
@@ -296,15 +302,14 @@ impl App {
                     let new: Vec<String> = found.iter().filter(|l| !links.contains(l)).cloned().collect();
                     links.extend(new);
                 }
-                None => {
+                None if load => {
                     loading = true;
-                    self.load_transcript(&ctx, &t.id);
+                    self.load_transcript(ctx, &t.id);
                 }
+                None => {}
             }
         }
-        let branch = self.branch_pr();
-        links.retain(|l| branch.as_ref().is_none_or(|pr| pr.url != *l));
-        self.with_pull_browser(|browser, app| browser.show(ui, app, branch.as_ref(), &links, loading));
+        (links, loading)
     }
 
     pub(super) fn thread_usage(&self, ui: &mut Ui) {

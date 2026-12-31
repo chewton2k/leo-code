@@ -1,5 +1,6 @@
 use super::*;
 use crate::git::{CheckState, Pr};
+use super::overview::Part;
 use super::usage::{Metric, graph, stat, stat_width};
 use crate::machine::{Load, share};
 
@@ -10,10 +11,14 @@ const CHECKS_EVERY: Duration = Duration::from_secs(10);
 const LOAD_EVERY: Duration = crate::machine::EVERY;
 const TEXT: f32 = 13.0;
 const SMALL: f32 = 12.0;
-const ROW: f32 = 28.0;
+pub(super) const ROW: f32 = 28.0;
 // Six and a half rows, so the cut one shows there is more.
 const AGENT_LIST: f32 = 188.0;
-const EDITORS: [&str; 5] = ["Visual Studio Code", "Cursor", "Zed", "Xcode", "Sublime Text"];
+const EDITORS: [&str; 12] = [
+    "Visual Studio Code", "Visual Studio Code - Insiders", "Cursor", "Windsurf", "Zed", "Xcode", "Sublime Text", "Nova", "IntelliJ IDEA", "PyCharm", "WebStorm", "RustRover",
+];
+const FINDER: &str = "Finder";
+const FINDER_APP: &str = "/System/Library/CoreServices/Finder.app";
 
 type GitRead = (Result<Option<Pr>, String>, Option<(usize, usize)>);
 
@@ -40,7 +45,8 @@ pub(super) struct Side {
     busy: bool,
     comments_open: bool,
     new_script: Option<String>,
-    editors: Option<Vec<&'static str>>,
+    editors: Option<Vec<(&'static str, String)>>,
+    pub(super) branches: super::overview::Branches,
     pub(super) fits: bool,
     pub(super) card: bool,
 }
@@ -56,14 +62,32 @@ pub(super) fn take<T>(job: &Job<T>) -> Option<T> {
     job.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-fn installed_editors() -> Vec<&'static str> {
+fn installed_editors() -> Vec<(&'static str, String)> {
     let home = std::env::var("HOME").unwrap_or_default();
-    EDITORS
+    let mut found: Vec<(&'static str, String)> = EDITORS
         .into_iter()
-        .filter(|name| {
-            [format!("/Applications/{name}.app"), format!("{home}/Applications/{name}.app")].iter().any(|path| std::path::Path::new(path).exists())
+        .filter_map(|name| {
+            let paths = [format!("/Applications/{name}.app"), format!("{home}/Applications/{name}.app")];
+            paths.into_iter().find(|path| std::path::Path::new(path).exists()).map(|path| (name, path))
         })
-        .collect()
+        .collect();
+    if let Some(usual) = mac_default_editor()
+        && let Some(at) = found.iter().position(|(name, _)| *name == usual)
+    {
+        found[..=at].rotate_right(1);
+    }
+    found
+}
+
+fn mac_default_editor() -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    let probe = std::env::temp_dir().join("leo-default-editor.py");
+    if !probe.exists() {
+        std::fs::write(&probe, "").ok()?;
+    }
+    Some(crate::mac::default_app(&probe)?.file_stem()?.to_string_lossy().into_owned())
 }
 
 pub(super) fn open_in(app: Option<&'static str>, dir: String) {
@@ -84,7 +108,7 @@ fn gigabytes(bytes: u64) -> f64 {
     bytes as f64 / f64::from(1u32 << 30)
 }
 
-fn line(ui: &mut Ui, label: &str, glyph: &str, color: Color32, content: impl FnOnce(&mut Ui)) -> egui::Response {
+pub(super) fn line(ui: &mut Ui, label: &str, glyph: &str, color: Color32, content: impl FnOnce(&mut Ui)) -> egui::Response {
     row_of(ui, ROW, label, false, 0.0, |ui| {
         ui.label(ico(glyph).color(color));
         content(ui);
@@ -113,15 +137,24 @@ fn meter(ui: &mut Ui, name: &str, value: &str) -> (egui::Rect, egui::Response) {
     (bar, response)
 }
 
-fn small(text: &str) -> RichText {
+pub(super) fn small(text: &str) -> RichText {
     RichText::new(text).size(SMALL).color(p().muted)
+}
+
+fn context_meter(ui: &mut Ui, thread: &Thread) {
+    let window = thread.effective_context_window();
+    if window > 0 {
+        let text = format!("{} of {}", compact(thread.context_tokens), compact(window));
+        let (bar, _) = meter(ui, "Context", &text);
+        usage_bar(ui, bar, 100.0 * thread.context_tokens as f64 / window as f64);
+    }
 }
 
 fn caret(ui: &mut Ui, open: bool) {
     ui.label(ico(if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }).color(p().faint));
 }
 
-fn name(ui: &mut Ui, text: &str) {
+pub(super) fn name(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).color(p().text)).truncate());
 }
 
@@ -232,7 +265,27 @@ impl App {
     }
 
     pub(super) fn editors(&mut self) -> Vec<&'static str> {
-        self.side.editors.get_or_insert_with(installed_editors).clone()
+        self.side.editors.get_or_insert_with(installed_editors).iter().map(|(name, _)| *name).collect()
+    }
+
+    fn app_mark(&self, ui: &mut Ui, app: Option<&str>) {
+        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), Sense::hover());
+        let path = match app {
+            Some(app) => self.side.editors.iter().flatten().find(|(name, _)| *name == app).map(|(_, path)| path.as_str()),
+            None => Some(FINDER_APP),
+        };
+        match path.and_then(|path| super::avatar::app_face(ui.ctx(), path)) {
+            Some(texture) => egui::Image::from_texture(&texture).paint_at(ui, rect),
+            None => {
+                let glyph = if app.is_some() { icon::CODE } else { icon::FOLDER };
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, icon_font(14.0), p().muted);
+            }
+        }
+    }
+
+    pub(super) fn branch_moved(&mut self) {
+        self.editor.branch_at = None;
+        (self.side.git, self.side.git_at) = (GitInfo::default(), None);
     }
 
     pub(super) fn overview_content(&mut self, ui: &mut Ui) {
@@ -250,6 +303,21 @@ impl App {
     }
 
     pub(super) fn folder_rows(&mut self, ui: &mut Ui) {
+        if self.shows(Part::Folder) {
+            self.folder_and_editor_rows(ui);
+        }
+        if self.shows(Part::Terminal) {
+            self.terminal_rows(ui);
+        }
+        if self.shows(Part::Servers) {
+            self.server_rows(ui);
+        }
+        if self.shows(Part::Schedules) {
+            self.schedule_rows(ui);
+        }
+    }
+
+    fn folder_and_editor_rows(&mut self, ui: &mut Ui) {
         let Some(dir) = self.side.dir.clone() else { return };
         let home = std::env::var("HOME").unwrap_or_default();
         let thread = self.focused.as_ref().map(|(_, t)| t);
@@ -274,31 +342,53 @@ impl App {
             ui.ctx().copy_text(dir.clone());
             self.toast_as(Tone::Good, "Copied path");
         }
+        self.open_in_row(ui, dir);
+    }
+
+    fn open_in_row(&mut self, ui: &mut Ui, dir: String) {
         let editors = self.editors();
-        let first = editors.first().copied();
-        let label = format!("Open in {}", first.map_or("Finder", editor_name));
-        with_trailing(
-            ui,
-            |ui| {
-                if first.is_none() {
-                    return;
-                }
-                ui.menu_button(ico(icon::CARET_DOWN).color(p().faint), |ui| {
+        let saved = self.core.lock().settings.editor.clone();
+        let chosen = if saved == FINDER { None } else { editors.iter().copied().find(|e| *e == saved).or_else(|| editors.first().copied()) };
+        let label = format!("Open in {}", chosen.map_or(FINDER, editor_name));
+        let mut picked = None;
+        let row = |ui: &mut Ui, app: &App| {
+            let response = row_of(ui, ROW, &label, false, 0.0, |ui| {
+                app.app_mark(ui, chosen);
+                name(ui, &label);
+            });
+            response.clicked()
+        };
+        let size = egui::vec2(ui.available_width(), ROW);
+        ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+            if !editors.is_empty() {
+                let caret = ui.menu_button(ico(icon::CARET_DOWN).color(p().faint), |ui| {
                     menu_rows(ui);
+                    ui.set_min_width(190.0);
                     for app in editors.iter().copied().map(Some).chain([None]) {
-                        if ui.button(app.unwrap_or("Finder")).clicked() {
-                            open_in(app, dir.clone());
+                        let title = app.map_or(FINDER, editor_name);
+                        let entry = row_of(ui, ROW, title, app == chosen, 0.0, |ui| {
+                            self.app_mark(ui, app);
+                            name(ui, title);
+                        });
+                        if entry.clicked() {
+                            picked = Some(app);
                             ui.close();
                         }
                     }
                 });
-            },
-            |ui| {
-                if line(ui, &label, icon::CODE, p().muted, |ui| name(ui, &label)).clicked() {
-                    open_in(first, dir.clone());
-                }
-            },
-        );
+                self.hot.insert("open-in-pick", caret.response.rect);
+            }
+            if row(ui, self) {
+                open_in(chosen, dir.clone());
+            }
+        });
+        if let Some(app) = picked {
+            self.core.update(|st| st.settings.editor = app.unwrap_or(FINDER).to_string());
+            open_in(app, dir);
+        }
+    }
+
+    fn terminal_rows(&mut self, ui: &mut Ui) {
         if line(ui, "Terminal", icon::TERMINAL_WINDOW, p().muted, |ui| name(ui, "Terminal")).clicked() {
             self.open_terminal_drawer();
         }
@@ -360,22 +450,30 @@ impl App {
     }
 
     pub(super) fn git_rows(&mut self, ui: &mut Ui) {
+        self.poll_switch();
+        if self.shows(Part::Branch) {
+            self.branch_and_pr_rows(ui);
+        }
+        if self.shows(Part::Changes) {
+            self.change_rows(ui);
+        }
+    }
+
+    fn branch_and_pr_rows(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let branch = self.poll_branch(&ctx).map(str::to_string);
         if let Some(branch) = branch {
-            let r = line(ui, &branch, icon::GIT_BRANCH, p().link, |ui| {
-                ui.add(egui::Label::new(RichText::new(&branch).font(mono(TEXT)).color(p().link)).truncate());
-            });
-            if r.on_hover_text("Click to copy branch name").clicked() {
-                ui.ctx().copy_text(branch.clone());
-                self.toast_as(Tone::Good, format!("Copied branch “{branch}”"));
-            }
+            self.branch_row(ui, &branch);
         } else {
             line(ui, "No git branch", icon::GIT_BRANCH, p().faint, |ui| name(ui, "No git branch"));
         }
         if let Some(pr) = self.side.git.pr.clone() {
             self.pr_rows(ui, &pr, false);
         }
+        self.thread_pr_rows(ui);
+    }
+
+    fn change_rows(&mut self, ui: &mut Ui) {
         let mut open_tab = None;
         let totals = self.side.git.totals;
         let changed = line(ui, "Changes", icon::GIT_DIFF, p().muted, |ui| {
@@ -672,6 +770,18 @@ impl App {
     }
 
     pub(super) fn agent_rows(&mut self, ui: &mut Ui) {
+        if self.shows(Part::Agent) {
+            self.agent_and_context_rows(ui);
+        }
+        if self.shows(Part::Limits) {
+            padded(ui, |ui| self.limit_rows(ui));
+        }
+        if self.shows(Part::SideChats) {
+            self.side_chat_rows(ui);
+        }
+    }
+
+    fn agent_and_context_rows(&mut self, ui: &mut Ui) {
         let Some(thread) = self.focused.as_ref().map(|(_, t)| t.clone()) else { return };
         let mut open_agent = None;
         if let Some(agents) = self.lineage_agents(&thread) {
@@ -725,7 +835,12 @@ impl App {
     }
 
     pub(super) fn provider_rows(&self, ui: &mut Ui, thread: &Thread) {
-        let limits = plan_limits(&self.core.lock(), thread.provider);
+        self.plan_meters(ui, thread.provider);
+        context_meter(ui, thread);
+    }
+
+    pub(super) fn plan_meters(&self, ui: &mut Ui, provider: Provider) {
+        let limits = plan_limits(&self.core.lock(), provider);
         let now = crate::core::unix_now();
         for (window, remaining, reset) in limits {
             let Some(remaining) = remaining else { continue };
@@ -738,12 +853,6 @@ impl App {
                 ui.painter().vline(x, bar.center().y - 5.0..=bar.center().y + 5.0, Stroke::new(1.0, p().text));
                 response.on_hover_text("The mark is where an even pace would be.");
             }
-        }
-        let window = thread.effective_context_window();
-        if window > 0 {
-            let text = format!("{} of {}", compact(thread.context_tokens), compact(window));
-            let (bar, _) = meter(ui, "Context", &text);
-            usage_bar(ui, bar, 100.0 * thread.context_tokens as f64 / window as f64);
         }
     }
 
