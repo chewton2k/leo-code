@@ -595,8 +595,8 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
     let foreign = core.runs_foreign_code(id);
     let confined = thread.walled || thread.fixing() || foreign;
     let found = Path::new(&cwd).is_dir();
-    if confined && !found {
-        return Err("This thread's folder is missing, so leo cannot keep Antigravity inside it".into());
+    if !cwd.is_empty() && !found {
+        return Err("This thread's folder is missing, so leo will not run Antigravity somewhere else".into());
     }
     let dir = if found { cwd } else { std::env::var("HOME").unwrap_or_else(|_| "/".into()) };
     if foreign && walls.is_empty() {

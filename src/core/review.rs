@@ -299,7 +299,8 @@ fn command(by: Provider, settings: &Settings, cwd: &Path, walls: &[PathBuf], hid
             }
             add(&["-c", "approval_policy=\"never\"", "-c", "web_search=\"disabled\"", "-c", "agents.enabled=false", "-c", "shell_environment_policy.inherit=\"core\""]);
             // `--sandbox read-only` would replace the profile, and it cannot deny a path.
-            let files: Vec<String> = hidden.iter().chain(walls).map(|path| format!("{}=\"none\"", Value::from(path.to_string_lossy()))).collect();
+            let files: std::collections::BTreeSet<String> = hidden.iter().chain(walls).map(|path| format!("{}=\"none\"", Value::from(path.to_string_lossy()))).collect();
+            let files: Vec<String> = files.into_iter().collect();
             add(&["-c", "default_permissions=\"review\"", "-c", "permissions.review.extends=\":read-only\"", "-c", &format!("permissions.review.filesystem={{{}}}", files.join(","))]);
             if !prefs.model.is_empty() && prefs.model != "default" {
                 add(&["--model", &prefs.model]);
@@ -659,8 +660,11 @@ mod tests {
             assert!(line.contains(&format!("\"{denied}\"=\"none\"")), "{denied}");
         }
         assert!(!line.contains("--sandbox"), "a sandbox mode would replace the profile and read the whole disk");
-        let (_, walled) = command(Provider::Codex, &settings, cwd, &["/walled".into()], &hidden, "p".into()).unwrap();
-        assert!(walled.join(" ").contains("\"/walled\"=\"none\""));
+        let twice = ["/walled".into(), hidden[0].clone()];
+        let (_, walled) = command(Provider::Codex, &settings, cwd, &twice, &hidden, "p".into()).unwrap();
+        let walled = walled.join(" ");
+        assert!(walled.contains("\"/walled\"=\"none\""));
+        assert_eq!(walled.matches(&format!("\"{}\"=", hidden[0].display())).count(), 1);
         let asked = vec!["--sandbox".to_string(), "--print=p".into()];
         let (program, confined) = crate::agy::walled_reader(&["/walled".into()], Path::new("/data/reader"), &settings, asked);
         assert_eq!(program, crate::confine::PROGRAM);
