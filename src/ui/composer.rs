@@ -1225,11 +1225,11 @@ impl App {
         {
             return false;
         }
-        let Some((frame, id, whole)) = ui.data(|d| d.get_temp::<(u64, String, bool)>(edit.with("approval"))) else { return false };
+        let Some((frame, asker, id, whole)) = ui.data(|d| d.get_temp::<(u64, String, String, bool)>(edit.with("approval"))) else { return false };
         if frame + 1 != ctx.cumulative_frame_nr() || key == Key::Enter && !whole || !ui.input_mut(|i| i.consume_key(modifiers, key)) {
             return false;
         }
-        self.core.answer(thread, &id, key == Key::Enter);
+        self.core.answer(&asker, &id, key == Key::Enter);
         true
     }
 
@@ -1256,18 +1256,24 @@ impl App {
                 self.queued_messages(ui, t, queue_height);
             }
         }
-        if let Some(t) = t.filter(|t| t.status == Status::WaitingApproval)
-            && let Some((item, asked)) = pending_question(t)
+        let worker = t
+            .filter(|t| pending_approval(t).is_none() && pending_question(t).is_none())
+            .and_then(|t| self.core.lock().asking_worker(&t.id).cloned());
+        let asker = worker.as_ref().or(t);
+        if let Some(a) = asker.filter(|a| a.status == Status::WaitingApproval)
+            && let Some((item, asked)) = pending_question(a)
         {
-            return self.question_composer(ui, t, item, &asked, stop_shortcut);
+            return self.question_composer(ui, a, item, &asked, stop_shortcut);
         }
         if let Some(t) = t {
             self.continue_chip(ui, t);
             self.plan_row(ui, t);
-            if let Some(item) = pending_approval(t) {
-                let whole = self.approval(ui, t, item, None);
+            if let Some(a) = asker
+                && let Some(item) = pending_approval(a)
+            {
+                let whole = self.approval(ui, a, item, None);
                 let frame = ui.ctx().cumulative_frame_nr();
-                ui.data_mut(|d| d.insert_temp(draft_id().with(&t.id).with("approval"), (frame, item.id.clone(), whole)));
+                ui.data_mut(|d| d.insert_temp(draft_id().with(&t.id).with("approval"), (frame, a.id.clone(), item.id.clone(), whole)));
                 ui.add_space(4.0);
             }
         }

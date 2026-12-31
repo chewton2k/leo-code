@@ -1710,6 +1710,20 @@ impl State {
     pub fn crew<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Thread> {
         self.threads.iter().filter(move |t| t.parent.as_deref() == Some(id) || t.captain.as_ref().is_some_and(|c| c.home.as_deref() == Some(id)))
     }
+    pub fn workers<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Thread> {
+        self.threads.iter().filter(move |w| w.is_worker() && !w.archived && self.lead_of(w) == id)
+    }
+    fn lead_of<'a>(&'a self, t: &'a Thread) -> &'a str {
+        let mut at = t;
+        for _ in 0..self.threads.len() {
+            let Some(parent) = at.parent.as_deref().and_then(|id| self.thread(id)) else { break };
+            at = parent;
+        }
+        &at.id
+    }
+    pub fn asking_worker<'a>(&'a self, id: &'a str) -> Option<&'a Thread> {
+        self.workers(id).find(|w| w.status == Status::WaitingApproval)
+    }
     pub fn working(&self, id: &str) -> bool {
         let mut all = std::iter::once(id.to_string()).chain(self.descendants(id));
         all.any(|t| self.settling.contains(&t) || self.thread(&t).is_some_and(Thread::busy))

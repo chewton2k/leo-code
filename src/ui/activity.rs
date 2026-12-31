@@ -126,7 +126,8 @@ impl App {
                 workers.sort_by_key(|t| match t.status {
                     Status::WaitingApproval => 0,
                     Status::Running | Status::Stopping => 1,
-                    _ => 2,
+                    Status::Failed => 2,
+                    _ => 3,
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -149,11 +150,23 @@ impl App {
                         });
                     });
                 });
+                let done = workers.split_off(workers.partition_point(|t| !matches!(t.status, Status::Idle | Status::Cancelled)));
                 list(egui::Id::new("agent-threads")).show(ui, |ui| {
-                    for t in workers {
-                        if self.worker_row(ui, t) {
+                    let mut row = |app: &mut Self, ui: &mut Ui, t: &Thread| {
+                        if app.worker_row(ui, t) {
                             open = Some((t.project.clone(), t.id.clone()));
                         }
+                    };
+                    for t in workers {
+                        row(self, ui, t);
+                    }
+                    if !done.is_empty() {
+                        let title = RichText::new(format!("Finished · {}", done.len())).size(12.0).color(p().muted);
+                        egui::CollapsingHeader::new(title).id_salt(("finished-workers", &lead.id)).show(ui, |ui| {
+                            for t in done {
+                                row(self, ui, t);
+                            }
+                        });
                     }
                 });
             }

@@ -2791,8 +2791,10 @@ impl App {
             let (reason, command) = split_reason(&item.detail);
             ui.horizontal_wrapped(|ui| {
                 ui.label(ico(if waiting { icon::WARNING } else { icon::SHIELD_CHECK }).color(if waiting { p().warn } else { p().muted }));
+                let who = if t.is_worker() { format!("{} ({})", face(t).1, t.provider.short_label()) } else { t.provider.short_label().to_string() };
                 let title = match (waiting, item.text.as_str()) {
-                    (true, "Run a command") => format!("{} wants to run a command", t.provider.short_label()),
+                    (true, "Run a command") => format!("{who} wants to run a command"),
+                    (true, text) if t.is_worker() => format!("{who}: {text}"),
                     (true, text) if !text.ends_with('?') => format!("{text}?"),
                     _ => item.text.clone(),
                 };
@@ -2883,9 +2885,6 @@ impl App {
             (format!("overlaps {name}: {}", paths[0]), hover.join("\n"))
         });
         let edited = c.as_ref().map_or(0, |c| c.3);
-        // A worker asking for approval is answered right here, without leaving the lead.
-        let pending = c.as_ref().is_some_and(|c| c.1 == Status::WaitingApproval).then(|| self.pending_approval(ui.ctx(), child)).flatten();
-        let mut buttons = None;
         let mut hover = vec![latest];
         if let Some(c) = &c {
             hover.extend(c.4.clone());
@@ -2939,48 +2938,10 @@ impl App {
                 });
                 ui.add_space(8.0);
             }
-            if let Some((_, text, detail)) = &pending {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                ui.horizontal(|ui| {
-                    ui.add_space(38.0);
-                    ui.vertical(|ui| {
-                        ui.add(egui::Label::new(RichText::new(text).color(p().text)).truncate());
-                        let (reason, detail) = split_reason(detail);
-                        if let Some(reason) = reason {
-                            ui.add(egui::Label::new(RichText::new(reason).size(12.5).color(p().muted)).wrap());
-                        }
-                        // The person approves what will run, so the full command or paths show here too.
-                        if !detail.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(detail).font(code_mono(13.0)).color(p().text)).wrap());
-                        }
-                        ui.horizontal(|ui| {
-                            let allow = ui.add(primary_button("Allow"));
-                            let deny = ui.button("Deny");
-                            buttons = Some((allow, deny));
-                        });
-                    });
-                });
-                ui.add_space(10.0);
-            }
         });
-        if let Some((allow, _)) = &buttons {
-            self.hot.entry("allow").or_insert(allow.rect);
-        }
-        // The row is the top click target, so route clicks on its buttons by position.
         let mut card = resp.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         if !hover.is_empty() {
             card = card.on_hover_text(hover.join("\n"));
-        }
-        if let (Some((allow, deny)), Some((id, ..))) = (buttons, &pending) {
-            let at = card.clicked().then(|| card.interact_pointer_pos()).flatten();
-            if allow.clicked() || at.is_some_and(|at| allow.rect.contains(at)) {
-                self.core.answer(child, id, true);
-                return;
-            }
-            if deny.clicked() || at.is_some_and(|at| deny.rect.contains(at)) {
-                self.core.answer(child, id, false);
-                return;
-            }
         }
         if card.clicked() {
             self.thread = Some(child.to_string());
@@ -5465,6 +5426,33 @@ mod tests {
         });
         let out = run(&mut app);
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Allowed")));
+    }
+
+    #[test]
+    fn a_workers_request_is_asked_in_the_leads_composer() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let [lead, worker] = [(); 2].map(|_| app.core.new_thread(&project, Provider::Claude, "default", None));
+        let mut req = Item::new(Kind::Approval { request: "r1".into(), answer: None }, "Run a command");
+        req.detail = "git status".into();
+        app.core.edit(&worker, |t| {
+            t.parent = Some(lead.clone());
+            t.status = Status::WaitingApproval;
+            t.items.push(req);
+        });
+        app.open_thread(project, lead.clone());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0));
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.main(ui, false));
+        });
+        let drawn = |needle: &str| out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(needle)));
+        assert!(drawn("(Claude) wants to run a command") && drawn("git status"));
+        assert!(app.hot.contains_key("allow"));
     }
 
     #[test]

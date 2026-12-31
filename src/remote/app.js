@@ -3367,7 +3367,7 @@ function showHome(data) {
       const ids = new Set(threads.map((t) => t.id));
       const leadOf = (t) => [t.parent, t.home].find((id) => ids.has(id));
       const names = new Map(projects.map((p) => [p.id, p.name]));
-      const under = (id, depth) => threads.filter((t) => leadOf(t) === id).flatMap((t) => [[t, depth], ...under(t.id, depth + 1)]);
+      const under = (id, depth) => threads.filter((t) => leadOf(t) === id && (!t.parent || isBusyStatus(t.status) || t.status === "Failed")).flatMap((t) => [[t, depth], ...under(t.id, depth + 1)]);
       const worker = ([t, depth], where) =>
         homeRow(t, depth, t.title, t.status, where ? names.get(t.project) : "", true, "home", false);
 
@@ -3450,7 +3450,7 @@ function showHome(data) {
         const threads = sortThreadsList(rData.threads);
         const render = (t) => homeRow(t, t.parent ? 1 : 0, t.captain?.name || t.title, t.status, names.get(t.project), false, mac.id, isOff);
         const ids = new Set(threads.map((t) => t.id));
-        const children = (root) => threads.filter((t) => t.parent === root.id).flatMap((t) => [render(t), ...children(t)]);
+        const children = (root) => threads.filter((t) => t.parent === root.id && (isBusyStatus(t.status) || t.status === "Failed")).flatMap((t) => [render(t), ...children(t)]);
         appendThreads(listEl, threads.filter((t) => !ids.has(t.parent)), "mac:" + mac.id, mac.id, isOff, render, children);
       } else if (isOff) {
         listEl.append(el("p", "hint", `${mac.name} did not answer.`));
