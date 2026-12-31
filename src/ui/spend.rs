@@ -1,5 +1,5 @@
 use super::*;
-use crate::usage_log::{Cost, Row, Tokens, cache_savings, cost};
+use crate::usage_log::{Cost, Row, Tokens};
 use egui::{Align2, FontId, Pos2, Rect, Shape, pos2, vec2};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -217,14 +217,14 @@ fn summarize(rows: &[Row], only: Option<Provider>, period: Period, now: i64) -> 
         }
         let provider = index(row.provider);
         let tokens = row.tokens.total();
-        let price = cost(&row.model, &row.tokens);
+        let price = row.cost();
         let part = Part { cost: price.map(|cost| cost.total()), tokens, unpriced: price.is_none() };
         match price {
             Some(c) => sum.cost += c,
             None => sum.unpriced = sum.unpriced.saturating_add(tokens),
         }
         if row.tokens.cache_read > 0 {
-            sum.savings.add(Part { cost: cache_savings(&row.model, &row.tokens), ..part });
+            sum.savings.add(Part { cost: row.cache_savings(), ..part });
         }
         sum.tokens += row.tokens;
         sum.totals.add(part);
@@ -763,7 +763,7 @@ mod tests {
     use super::*;
 
     fn row(provider: Provider, session: &str, at: i64, model: &str, output: u64) -> Row {
-        Row { provider, session: session.into(), at, model: model.into(), tokens: Tokens { output, ..Default::default() } }
+        Row { provider, session: session.into(), at, model: model.into(), tokens: Tokens { output, ..Default::default() }, pricing: Default::default() }
     }
 
     #[test]
