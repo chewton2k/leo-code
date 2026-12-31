@@ -2431,7 +2431,7 @@ mod tests {
         let store = crate::store::Store::open(dir.0.clone());
         let lock = store.lock().unwrap();
         let core = Core::new(store, || {});
-        let (plain, set) = (core.open_project("/tmp/leo-plain"), core.open_project("/tmp/leo-set"));
+        let [plain, set] = ["plain", "set"].map(|name| core.open_project(&dir.0.join(name).to_string_lossy()));
         let choice = (Provider::Codex, "gpt-w".to_string(), "low".to_string());
         core.set_project_overrides(&set, Overrides { model: Some(choice.clone()), worktree: Some(true), ..Default::default() });
         let mut app = App::new(core, lock, Default::default());

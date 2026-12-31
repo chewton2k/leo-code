@@ -1265,14 +1265,16 @@ impl App {
                                 let st = self.core.lock();
                                 (st.copilot.as_ref().map(|q| q.login.clone()), st.copilot_error.clone())
                             };
-                            if !error.is_empty() {
-                                ui.label(RichText::new(error).color(if account.is_some() { p().muted } else { p().bad }));
+                            if account.is_none() && !error.is_empty() {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(&error).color(p().bad));
+                                ui.add_space(8.0);
                             }
                             if let Some(login) = account {
                                 let was = next.copilot_unattended.as_ref() == Some(&login);
                                 let mut on = was;
-                                let note = format!("Agents, reviews and scheduled runs keep using Copilot when the allowance is low, used up or not reported. GitHub may bill {login} for it.");
-                                switch_setting(ui, false, "Unattended use", &note, &mut on, false);
+                                let note = format!("Agents, reviews and scheduled runs keep using Copilot when the allowance is low, used up or not reported. GitHub may bill {login} for it. {error}");
+                                switch_setting(ui, false, "Unattended use", note.trim_end(), &mut on, false);
                                 if on != was {
                                     next.copilot_unattended = on.then_some(login);
                                 }

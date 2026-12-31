@@ -1660,7 +1660,7 @@ impl State {
         match provider {
             Provider::Claude => self.claude_limits.iter().any(|(window, used, at)| matches!(window.as_str(), "five_hour" | "seven_day") && full(*used, *at)),
             Provider::Codex => self.codex_limits.as_ref().is_some_and(|l| full(l.used_percent, l.resets_at)),
-            Provider::Copilot => self.copilot.as_ref().is_some_and(|q| q.fresh(now) && q.left <= 0.0),
+            Provider::Copilot => self.copilot.as_ref().is_some_and(|q| q.at_most(0.0, now)),
             Provider::Agy => self.agy_limits.iter().any(|(_, used, at)| full(*used, *at)),
         }
     }

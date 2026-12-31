@@ -17,6 +17,7 @@ use tokio::{sync::{mpsc, oneshot}, time::timeout};
 use crate::usage_log::{Row, Tokens};
 
 pub const EXHAUSTED: &str = "Monthly Copilot usage limit reached";
+const UNATTENDED_HINT: &str = " To let it go on, turn on Unattended use under GitHub Copilot in Settings.";
 const WAIT: Duration = Duration::from_secs(30);
 const COMPACTED: &str = "Compacted the earlier conversation";
 const COMPACT_LIMIT: Duration = Duration::from_secs(600);
@@ -62,9 +63,16 @@ impl Account {
         (0..300).contains(&(now - self.observed)) && self.reset > now
     }
 
+    pub fn at_most(&self, left: f64, now: i64) -> bool {
+        self.unverified.is_none() && self.left <= left && self.reset > now
+    }
+
+    fn overspends(&self, consent: Option<&str>) -> bool {
+        (self.paid || self.unverified.is_some()) && consent == Some(&self.login)
+    }
+
     fn admit(&self, interactive: bool, consent: Option<&str>, floor: f64) -> Result<(), String> {
-        let unbounded = self.paid || self.unverified.is_some();
-        if unbounded && (interactive || consent == Some(&self.login)) {
+        if self.overspends(consent) || (interactive && (self.paid || self.unverified.is_some())) {
             return Ok(());
         }
         if let Some(why) = &self.unverified {
@@ -80,7 +88,7 @@ impl Account {
             return Err("Copilot's monthly allowance is out of date. Refresh it in Usage.".into());
         }
         if self.left <= floor {
-            let more = if self.paid { " To let it go on, turn on Unattended use under GitHub Copilot in Settings." } else { "" };
+            let more = if self.paid { UNATTENDED_HINT } else { "" };
             return Err(format!("Copilot has {:.0}% of its monthly allowance left, so work that runs on its own waits.{more}", self.left));
         }
         Ok(())
@@ -92,7 +100,10 @@ pub fn refusal(st: &State) -> Option<String> {
         return Some("GitHub Copilot is off in Settings.".into());
     }
     match &st.copilot {
-        Some(q) => q.admit(false, st.settings.copilot_unattended.as_deref(), 5.0).err(),
+        Some(q) => {
+            let why = q.admit(false, st.settings.copilot_unattended.as_deref(), 5.0).err()?;
+            Some(if q.paid && why == EXHAUSTED { format!("{why}.{UNATTENDED_HINT}") } else { why })
+        }
         None if st.copilot_error.is_empty() => Some("Copilot's monthly allowance is not known yet. Refresh it in Usage.".into()),
         None => Some(st.copilot_error.clone()),
     }
@@ -102,22 +113,26 @@ pub fn available(st: &State) -> bool {
     refusal(st).is_none()
 }
 
+pub fn may_overspend(st: &State) -> bool {
+    st.copilot.as_ref().is_some_and(|q| q.overspends(st.settings.copilot_unattended.as_deref()))
+}
+
 fn strongest_first(models: &mut [(String, String)]) {
     models.sort_by_cached_key(|(id, _)| {
         let id = id.strip_prefix("copilot:").unwrap_or(id).to_lowercase();
         let maker = crate::core::model_maker(&id);
-        let strength = Reverse(maker.and_then(|p| crate::mcp::lead_rank(p, &id)));
+        let small = id.split(['-', '.']).any(|part| matches!(part, "mini" | "nano" | "flash" | "lite"));
+        let strength = Reverse(if small { 0 } else { maker.and_then(|p| crate::mcp::lead_rank(p, &id)).unwrap_or(1) });
         let version: Vec<u32> = id
             .split(['-', '.'])
-            .map(|part| part.split(|c: char| !c.is_ascii_digit()).next().unwrap_or_default())
+            .map(|part| part.trim_start_matches(char::is_alphabetic).split(|c: char| !c.is_ascii_digit()).next().unwrap_or_default())
             .skip_while(|digits| digits.is_empty())
             .take_while(|digits| (1..=2).contains(&digits.len()))
             .filter_map(|digits| digits.parse().ok())
             .collect();
-        let version = Reverse(if version.is_empty() { vec![u32::MAX] } else { version });
         let place = maker.and_then(|p| Provider::ALL.iter().position(|q| *q == p)).unwrap_or(usize::MAX);
-        let line = id.split('-').next().unwrap_or_default().to_string();
-        (place, line, (maker == Some(Provider::Claude)).then_some(strength), version, strength)
+        let line = id.split('-').next().unwrap_or_default().trim_end_matches(|c: char| c.is_ascii_digit()).to_string();
+        (place, line, (maker == Some(Provider::Claude)).then_some(strength), Reverse(version), strength)
     });
 }
 
@@ -309,7 +324,7 @@ async fn account(client: &Client, session: &Session, login: String) -> Result<Ac
     let (left, reset, observed, unverified) = match balance {
         Ok((left, reset, observed)) => (left, reset, observed, None),
         Err(why) => {
-            let why = format!("Copilot did not report a usable balance ({why}). Your own messages still go to Copilot. Work that runs on its own waits unless Unattended use is on under GitHub Copilot in Settings.");
+            let why = format!("Copilot did not report a balance for this account, so work that runs on its own waits unless Unattended use is on under GitHub Copilot in Settings. Your own messages still go through. ({why})");
             (0.0, 0, 0, Some(why))
         }
     };
@@ -1560,7 +1575,7 @@ impl Reader {
                 remember(core, Err(e.clone()));
             })?;
             let consent = core.lock().settings.copilot_unattended.clone();
-            let admission = q.admit(once.attended, consent.as_deref(), 10.0);
+            let admission = q.admit(once.attended, consent.as_deref(), 5.0);
             let verified = q.models.iter().any(|(id, _)| id.strip_prefix("copilot:") == Some(model));
             let efficiency = sdk::session_events::AutoTier::Efficiency;
             let cheaper = once.small && model == "auto" && q.tiers.iter().any(|id| id == efficiency.as_str());
@@ -1659,7 +1674,7 @@ pub fn read_only(core: &Core, once: Once, prompt: &str, wanted: &dyn Fn() -> boo
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::tests::TestDir;
 
@@ -1776,6 +1791,10 @@ mod tests {
         let id = core.new_thread(&project, Provider::Copilot, "copilot:auto", None);
         let turn = core.prepare_send(&id, "hello", vec![]).unwrap().1;
         Host { core, id, turn, session: OnceLock::from(SessionId::new("test")), bearer: OnceLock::new(), walls: OnceLock::new(), planning: AtomicBool::new(false), custom: true, servers: OnceLock::new() }
+    }
+
+    pub(crate) fn spent_but_paid() -> Account {
+        Account { left: 0.0, paid: true, ..quota() }
     }
 
     fn quota() -> Account {
@@ -1927,6 +1946,10 @@ mod tests {
         assert_eq!(crate::ui::plan_limits(&st, Provider::Copilot)[0].1, None);
         (st.copilot, st.copilot_error) = (None, "signed out".into());
         assert_eq!(refusal(&st), Some("signed out".into()));
+        st.copilot = Some(Account { left: 0.0, ..quota() });
+        assert_eq!(refusal(&st), Some(EXHAUSTED.into()));
+        st.copilot = Some(spent_but_paid());
+        assert!(refusal(&st).unwrap().contains("Unattended use"));
     }
 
     #[test]
@@ -1940,12 +1963,14 @@ mod tests {
             sorted(&[
                 "claude-sonnet-5.5", "gpt-5-mini", "claude-sonnet-5.6", "gemini-3-pro", "claude-opus-5.5", "grok-4", "claude-opus-5.6",
                 "gpt-6-luna", "claude-opus-4.10", "claude-opus-4.9", "claude-haiku-5.5", "gpt-4.1", "gemini-4-hydrogen", "claude-opus-5",
-                "gpt-6-sol", "gpt-6-astra", "claude-fable-5.2", "gpt-4o", "raptor-mini", "grok-5",
+                "gpt-6-sol", "gpt-6-astra", "claude-fable-5.2", "gpt-4o", "raptor-mini", "grok-5", "gpt-oss-120b", "o3", "o4-mini", "gpt-5",
+                "gemini-3-flash",
             ]),
             [
                 "claude-fable-5.2", "claude-opus-5.6", "claude-opus-5.5", "claude-opus-5", "claude-opus-4.10", "claude-opus-4.9",
-                "claude-sonnet-5.6", "claude-sonnet-5.5", "claude-haiku-5.5", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5-mini",
-                "gpt-4.1", "gpt-4o", "gemini-4-hydrogen", "gemini-3-pro", "grok-5", "grok-4", "raptor-mini",
+                "claude-sonnet-5.6", "claude-sonnet-5.5", "claude-haiku-5.5", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5",
+                "gpt-5-mini", "gpt-4.1", "gpt-4o", "gpt-oss-120b", "o4-mini", "o3", "gemini-4-hydrogen", "gemini-3-pro", "gemini-3-flash",
+                "grok-5", "grok-4", "raptor-mini",
             ]
         );
         assert_eq!(sorted(&["claude-opus-5-5", "claude-opus-5-6", "claude-opus-4-20250514"]), ["claude-opus-5-6", "claude-opus-5-5", "claude-opus-4-20250514"]);
@@ -2089,6 +2114,33 @@ mod tests {
         let st = h.core.lock();
         let t = st.thread(&id).unwrap();
         assert_eq!(t.interactive_turn, Some(t.turn));
+    }
+
+    #[test]
+    fn a_captains_queued_job_does_not_count_as_the_persons_message() {
+        let h = host();
+        h.core.update(|st| st.settings.copilot.path = "/nonexistent/copilot".into());
+        let job = format!("{} Pinch, not from the user.\n\nfix it", crate::core::JOB_PREFIX);
+        assert!(h.core.prepare_send(&h.id, &job, vec![]).is_none());
+        h.core.end_turn(&h.id, h.turn, TurnEnd::Completed(None));
+        let st = h.core.lock();
+        let t = st.thread(&h.id).unwrap();
+        assert_eq!((t.turn, t.interactive_turn), (h.turn + 1, None));
+    }
+
+    #[test]
+    fn a_low_balance_stays_low_until_it_resets_even_when_the_reading_is_old() {
+        let mut st = State { copilot: Some(quota()), ..Default::default() };
+        let now = unix_now();
+        let mut read = |left: f64, reset: i64, unverified: Option<&str>| {
+            let q = st.copilot.as_mut().unwrap();
+            (q.left, q.reset, q.observed, q.unverified) = (left, reset, now - 3600, unverified.map(String::from));
+            st.spent(Provider::Copilot, now)
+        };
+        assert!(read(0.0, now + 60, None));
+        assert!(!read(0.5, now + 60, None));
+        assert!(!read(0.0, now - 60, None));
+        assert!(!read(0.0, now + 60, Some("no balance")));
     }
 
     #[test]

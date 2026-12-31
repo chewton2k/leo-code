@@ -391,7 +391,7 @@ impl Core {
             let busy_workers: Vec<String> = st.children(thread).filter(|c| c.busy()).map(|c| c.id.clone()).collect();
             let (children_busy, auto_continue) = (!busy_workers.is_empty(), settings.auto_continue);
             let low_plan = st.thread(thread).is_some_and(|t| {
-                crate::ui::plan_limits(st, t.provider).iter().any(|(_, remaining, _)| remaining.is_some_and(|n| n <= 10.0))
+                !(t.provider == Provider::Copilot && crate::copilot::may_overspend(st)) && crate::ui::plan_limits(st, t.provider).iter().any(|(_, remaining, _)| remaining.is_some_and(|n| n <= 10.0))
             });
             // Workers a self-started turn's lead was still waiting on that have finished since.
             let waited = st.thread(thread).map(|t| t.harness.awaiting.clone()).unwrap_or_default();
@@ -584,9 +584,10 @@ impl Core {
                     } else {
                         let (text, images) = t.queue_take(0);
                         let scheduled = t.harness.runs.iter().any(|r| r.phase == RunPhase::Waiting && r.prompt == text);
+                        let from_captain = text.starts_with(super::JOB_PREFIX);
                         let why = self.auto_apply(t, auto_next);
                         let start = self.start_request(t, (&main, note), text, images);
-                        t.interactive_turn = (!scheduled).then_some(t.turn);
+                        t.interactive_turn = (!scheduled && !from_captain).then_some(t.turn);
                         super::set_why(t, why);
                         t.items.last_mut().unwrap().promoted_turn = Some(t.turn);
                         Some(start)
