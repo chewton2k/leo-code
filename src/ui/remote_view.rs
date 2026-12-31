@@ -178,7 +178,6 @@ pub(super) struct RemoteUi {
     jump: Option<(String, u8)>,
     md: egui_commonmark::CommonMarkCache,
     expanded: HashSet<String>,
-    pub(super) tool_toggles: HashMap<String, bool>,
     pub(super) find: Option<thread::Find>,
     pub(super) prompt_step: Option<bool>,
     collapsed_macs: HashSet<String>,
@@ -2664,7 +2663,8 @@ impl App {
                     let items_only: Vec<&Item> = run.iter().map(|r| &r.item).collect();
                     let open = run.len() < 3 || {
                         let key = format!("rtools:{}", item.id);
-                        let is_open = self.remote_ui.tool_toggles.get(&key).copied().unwrap_or(self.details || self.tools_open);
+                        let default_open = self.details || self.tools_open;
+                        let is_open = self.tool_open_default(&key, default_open);
                         let caret = if is_open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
                         let button = egui::Button::new((
                             ico(caret).color(p().muted),
@@ -2673,12 +2673,7 @@ impl App {
                         .frame(false)
                         .truncate();
                         let clicked = ui.add(button).clicked();
-                        if clicked {
-                            self.remote_ui.tool_toggles.insert(key, !is_open);
-                            !is_open
-                        } else {
-                            is_open
-                        }
+                        self.toggle_tool_default(&key, default_open, clicked)
                     };
                     if open {
                         for tool in run {
@@ -2869,7 +2864,11 @@ impl App {
                 Kind::Check { state, .. } => {
                     let running = *state == crate::state::Checked::Running;
                     let (line, ..) = super::checks::check_state(item, running);
-                    super::checks::show(ui, ui.make_persistent_id(("remote-check", &item.id)), &[line], None, false, &[]);
+                    let fold = format!("rcheck:{}", item.id);
+                    let open = [self.tool_open_default(&fold, false)];
+                    if super::checks::show(ui, ui.make_persistent_id(("remote-check", &item.id)), &[line], None, false, &[], &open).is_some() {
+                        self.toggle_tool_default(&fold, false, true);
+                    }
                 }
                 Kind::Notice if checks::goal_row(ui, &item.text, goal) => {}
                 Kind::Notice => {
@@ -2901,7 +2900,8 @@ impl App {
     fn remote_tool_row(&mut self, ui: &mut Ui, provider: Provider, tool: &RemoteItem) {
         let item = &tool.item;
         let key = format!("rtool:{}", item.id);
-        let is_open = self.remote_ui.tool_toggles.get(&key).copied().unwrap_or(self.details || self.tools_open);
+        let default_open = self.details || self.tools_open;
+        let is_open = self.tool_open_default(&key, default_open);
         let color = if tool.failed || item.failed(provider) {
             p().bad
         } else if !item.done {
@@ -2922,9 +2922,7 @@ impl App {
         ))
         .frame(false);
         let resp = ui.add(if is_open { button.wrap() } else { button.truncate() });
-        if resp.clicked() {
-            self.remote_ui.tool_toggles.insert(key, !is_open);
-        }
+        self.toggle_tool_default(&key, default_open, resp.clicked());
         resp.context_menu(|ui| {
             menu_rows(ui);
             if ui.button("Copy tool call").clicked() {

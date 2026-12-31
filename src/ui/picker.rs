@@ -106,13 +106,13 @@ impl App {
     }
 
     fn picker_panel(&mut self, ui: &mut Ui, id: egui::Id, approvals: bool, allowed: &[Provider]) {
-        let (mut models, mut settings, walled, blocked) = {
+        let (mut models, mut settings, walled) = {
             let st = self.core.lock();
             let thread = self.thread.as_ref().filter(|_| !self.show_settings).and_then(|id| st.thread(id));
-            (catalog(&st), st.settings.clone(), thread.is_some_and(|t| t.walled), thread.map_or_else(Vec::new, |t| Provider::ALL.into_iter().filter(|p| !t.allows(*p)).collect::<Vec<_>>()))
+            (catalog(&st), st.settings.clone(), thread.is_some_and(|t| t.walled))
         };
         for by in Provider::ALL {
-            if !allowed.contains(&by) || blocked.contains(&by) {
+            if !allowed.contains(&by) {
                 settings.prefs_mut(by).enabled = false;
             }
         }

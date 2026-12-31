@@ -598,11 +598,11 @@ fn prompt(action: Action, pull: &PullInfo, diff: &str, cut: bool, history: &[Arc
     out
 }
 
-pub(crate) fn available(settings: &Settings, signed: [bool; Provider::ALL.len()], walled: bool) -> Vec<Provider> {
+pub(crate) fn available(settings: &Settings, signed: [bool; Provider::ALL.len()]) -> Vec<Provider> {
     Provider::ALL
         .into_iter()
         .zip(signed)
-        .filter_map(|(p, ok)| (ok && p != Provider::Copilot && !(walled && p != Provider::Claude) && settings.prefs(p).enabled).then_some(p))
+        .filter_map(|(p, ok)| (ok && settings.prefs(p).enabled).then_some(p))
         .collect()
 }
 
@@ -630,7 +630,7 @@ pub(super) fn review_tries(st: &State, t: Option<&Thread>, action: Action, chose
         None => st.settings.pr_provider,
         Some(Choice::Provider(by)) => *by,
         Some(Choice::Model(by, _, effort)) => {
-            if !allowed.contains(by) || !by.efforts().contains(&effort.as_str()) {
+            if !allowed.contains(by) || (!by.efforts().is_empty() && !by.efforts().contains(&effort.as_str())) {
                 return Err("That model or reasoning level is unavailable here. Choose another.".into());
             }
             Some(*by)
@@ -838,7 +838,7 @@ impl Core {
                         None => return Err("This project’s folder changed.".into()),
                     };
                     let walls = t.map(|t| st.walls(t, core.store.dir())).unwrap_or_default();
-                    let mut allowed = available(&st.settings, signed, t.is_some_and(|t| t.walled || t.fixing()));
+                    let mut allowed = available(&st.settings, signed);
                     if let Some(author) = t.filter(|_| action == Action::Review) {
                         let selected = match &chosen {
                             None => st.settings.pr_provider,
@@ -856,7 +856,7 @@ impl Core {
                 let (diff, cut) = github::model_diff(github::pull_diff(&target.cwd, &pull.pr, None)?);
                 let prompt = prompt(action, &pull, &diff, cut, &history, &question);
                 let (by, result) = past_limits(tries, |by, settings| {
-                    let result = core.read_only_reply(by, settings, &walls, &target.cwd, prompt.clone(), &|| true);
+                    let result = core.read_only_reply(by, settings, &walls, &target.cwd, prompt.clone(), &|| true, true);
                     if let Some(id) = &target.thread {
                         core.plan_ran(by, id);
                     }
@@ -1241,7 +1241,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_provider_respects_sign_in_walls_and_limits() {
+    fn auto_provider_respects_sign_in_and_limits() {
         use Provider::*;
         let mut st = State::default();
         st.settings.agy.enabled = true;
@@ -1250,10 +1250,13 @@ mod tests {
         assert_eq!(first(&st, Action::Review, Claude, &[Claude]), Ok(Claude));
         assert_eq!(first(&st, Action::Explain, Codex, &[Claude, Codex]), Ok(Codex));
         assert_eq!(first(&st, Action::Ask(None), Agy, &[Claude, Agy]), Ok(Agy));
-        let walled = available(&st.settings, [true; Provider::ALL.len()], true);
-        assert_eq!(walled, vec![Claude]);
-        assert_eq!(available(&st.settings, [true; Provider::ALL.len()], false), vec![Claude, Codex, Agy]);
+        assert_eq!(available(&st.settings, [true; Provider::ALL.len()]), vec![Claude, Codex, Agy]);
         assert!(providers(&st, Action::Describe, Codex, None, &[]).is_err());
+        let mut with_copilot = st.settings.clone();
+        with_copilot.copilot.enabled = true;
+        assert_eq!(available(&with_copilot, [true; Provider::ALL.len()]), vec![Claude, Codex, Agy, Copilot]);
+        let picked = Some(Choice::Model(Copilot, "copilot:auto".into(), "high".into()));
+        assert_eq!(review_tries(&st, None, Action::Review, picked, &[Copilot]).map(|tries| tries[0].0), Ok(Copilot));
 
         st.codex_limits = Some(Limits { used_percent: 100.0, window_mins: Some(300), resets_at: Some(unix_now() + 3600) });
         assert_eq!(first(&st, Action::Review, Claude, &[Claude, Codex, Agy]), Ok(Claude));

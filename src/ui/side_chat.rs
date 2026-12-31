@@ -8,8 +8,8 @@ fn side_edit_id(source: &str) -> egui::Id {
     composer::draft_id().with(side_draft_key(source))
 }
 
-fn side_default_choice(core: &Core, walled: bool) -> composer::Choice {
-    crate::core::side_chat_defaults(&core.lock().settings, walled)
+fn side_default_choice(core: &Core) -> composer::Choice {
+    crate::core::side_chat_defaults(&core.lock().settings)
 }
 
 impl App {
@@ -155,10 +155,10 @@ impl App {
             let st = self.core.lock();
             st.thread(&source_id).map(|t| {
                 let side_id = st.side_chat(&source_id).map(|s| s.id.clone());
-                (t.title.clone(), t.project.clone(), t.walled, t.worktree_pending, side_id)
+                (t.title.clone(), t.project.clone(), t.worktree_pending, side_id)
             })
         };
-        let Some((source_title, project, walled, worktree_pending, side_id)) = source_info else { return };
+        let Some((source_title, project, worktree_pending, side_id)) = source_info else { return };
 
         if let Some(id) = side_id.as_deref() {
             self.load_transcript(&ctx, id);
@@ -242,7 +242,7 @@ impl App {
             .frame(Frame::new().inner_margin(Margin { left: 14, right: 14, top: 8, bottom: 16 }))
             .show_separator_line(false)
             .show(ui, |ui| {
-                self.side_chat_composer(ui, &source_id, walled, side_thread);
+                self.side_chat_composer(ui, &source_id, side_thread);
             });
 
         let scroll_salt = ("side-transcript", side_id.as_deref().unwrap_or(source_id.as_str()));
@@ -311,7 +311,7 @@ impl App {
         self.side_focused = side_focused;
     }
 
-    fn side_chat_composer(&mut self, ui: &mut Ui, source_id: &str, walled: bool, t: Option<&Thread>) {
+    fn side_chat_composer(&mut self, ui: &mut Ui, source_id: &str, t: Option<&Thread>) {
         if let Some(t) = t.filter(|t| t.status == Status::WaitingApproval)
             && let Some((item, asked)) = composer::pending_question(t)
         {
@@ -341,7 +341,7 @@ impl App {
             (st.settings.send_on_enter, st.settings.steer_mid_turn)
         };
         let mut choice = t.map(composer::shown_choice).unwrap_or_else(|| {
-            self.side_choice.clone().unwrap_or_else(|| side_default_choice(&self.core, walled))
+            self.side_choice.clone().unwrap_or_else(|| side_default_choice(&self.core))
         });
 
         Frame::new()

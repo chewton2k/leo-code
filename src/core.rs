@@ -20,7 +20,7 @@ mod run;
 mod settle;
 pub(crate) mod schedule;
 mod turn;
-pub(crate) use review::{Finding, ReviewData, ReviewFile, Severity, reviewer_for};
+pub(crate) use review::{Finding, ReviewData, ReviewFile, Severity, off_limits, reviewer_for};
 #[cfg(test)]
 use provider::codex_for_tier;
 
@@ -1326,7 +1326,7 @@ impl Core {
     pub fn new_captain(&self, project: &str, provider: Provider, model: &str, effort: Option<String>, captain: Captain) -> String {
         let in_repo = self.lock().project(project).is_some_and(|p| std::path::Path::new(&p.path).ancestors().any(|d| d.join(".git").exists()));
         let walled = project.is_empty() || captain.home.is_some();
-        let (provider, model, auto) = resolve_auto(&self.lock(), provider, model, walled);
+        let (provider, model, auto) = resolve_auto(&self.lock(), provider, model);
         let id = self.new_thread(project, provider, &model, None);
         let home = project.is_empty().then(|| self.store.captain_home(&id).to_string_lossy().into_owned());
         self.update(|st| {
@@ -2081,7 +2081,7 @@ impl Core {
             return switched;
         }
         self.update(|st| {
-            let Some(t) = st.thread_mut_if(thread, |t| !t.busy() && t.allows(provider)) else { return false };
+            let Some(t) = st.thread_mut_if(thread, |t| !t.busy()) else { return false };
             if t.provider != provider {
                 return false;
             }
@@ -2107,8 +2107,8 @@ impl Core {
     fn set_auto(self: &Arc<Self>, thread: &str) -> bool {
         self.ensure_loaded(thread);
         self.update(|st| {
-            let t = st.thread(thread).filter(|t| !t.busy())?;
-            let (provider, model) = auto_start(st, |p| t.allows(p))?;
+            st.thread(thread).filter(|t| !t.busy())?;
+            let (provider, model) = auto_start(st)?;
             let t = st.thread_mut(thread)?;
             if t.provider == provider {
                 (t.model, t.effort, t.context_window) = (model, None, 0);
@@ -2145,7 +2145,7 @@ impl Core {
     fn apply_switch(&self, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> Option<Option<(String, Vec<String>)>> {
         self.update(|st| {
             let enabled = st.settings.prefs(provider).enabled;
-            let t = st.thread_mut_if(thread, |t| !t.busy() && t.allows(provider))?;
+            let t = st.thread_mut_if(thread, |t| !t.busy())?;
             let name = match provider {
                 Provider::Claude => "Claude",
                 Provider::Codex => "Codex",
@@ -2845,9 +2845,8 @@ impl Core {
             if t.fixing() {
                 return None;
             }
-            let project_model = st.model_override(&t.project).filter(|(provider, ..)| !t.walled || provider.can_wall());
-            let (provider, model, effort) = project_model.cloned().unwrap_or_else(|| side_chat_defaults(&st.settings, t.walled));
-            let (provider, model, auto) = resolve_auto(&st, provider, &model, t.walled);
+            let (provider, model, effort) = st.model_override(&t.project).cloned().unwrap_or_else(|| side_chat_defaults(&st.settings));
+            let (provider, model, auto) = resolve_auto(&st, provider, &model);
             (t.title.clone(), (provider, model, effort, auto))
         };
         self.branch(source, None, |st| st.side_chat(source).map(|t| t.id.clone()), |t| {
@@ -3455,6 +3454,13 @@ impl Core {
         });
     }
 
+    pub fn save_folds(&self, folds: &HashMap<String, bool>) {
+        self.update(|st| {
+            st.folds.clone_from(folds);
+            self.store.save_meta(st);
+        });
+    }
+
     pub fn add_pid(&self, pid: u32) {
         let started = start_time(pid);
         self.update(|st| {
@@ -3567,12 +3573,12 @@ fn take_dupe_note(seen: &mut (u64, usize, HashSet<String>), turn: u64, symbol: &
     true
 }
 
-fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provider, model: &str, parent: Option<&str>) -> &'a mut Thread {
+pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provider, model: &str, parent: Option<&str>) -> &'a mut Thread {
     let depth = parent.and_then(|p| st.thread(p)).map(|p| p.depth + 1).unwrap_or(0);
     let id = uuid::Uuid::new_v4().to_string();
     let name = pick_name(st, project);
     let walled = parent.and_then(|p| st.thread(p)).is_some_and(|p| p.walled);
-    let (provider, model, chose_auto) = resolve_auto(st, provider, model, walled);
+    let (provider, model, chose_auto) = resolve_auto(st, provider, model);
     let auto = chose_auto || parent.and_then(|p| st.thread(p)).is_some_and(|p| p.auto);
     st.threads.push(Thread {
         served_models: vec![],
@@ -3672,22 +3678,22 @@ pub(crate) fn auto_order(st: &State, wanted: [Provider; 2], allows: impl Fn(Prov
 }
 
 pub(crate) fn auto_reviewer(st: &State, own: Provider, allows: impl Fn(Provider) -> bool) -> Option<Provider> {
-    auto_order(st, [reviewer_for(own), own], |p| p != Provider::Copilot && st.settings.prefs(p).enabled && allows(p)).first().copied()
+    auto_order(st, [reviewer_for(own), own], |p| (p != Provider::Copilot || crate::copilot::available(st)) && st.settings.prefs(p).enabled && allows(p)).first().copied()
 }
 
 /// The first provider Auto may use that has room, else the first it may use at all.
-fn auto_start(st: &State, allows: impl Fn(Provider) -> bool) -> Option<(Provider, String)> {
-    let may: Vec<Provider> = st.settings.auto_providers().into_iter().filter(|&p| allows(p) && (p != Provider::Copilot || crate::copilot::available(st))).collect();
+fn auto_start(st: &State) -> Option<(Provider, String)> {
+    let may: Vec<Provider> = st.settings.auto_providers().into_iter().filter(|&p| p != Provider::Copilot || crate::copilot::available(st)).collect();
     let provider = may.iter().copied().find(|&p| running_out(st, p).is_none()).or_else(|| may.first().copied())?;
     Some((provider, auto_model(st, provider)))
 }
 
 /// A real provider and model for a new thread, and whether it was asked for as Auto.
-fn resolve_auto(st: &State, provider: Provider, model: &str, walled: bool) -> (Provider, String, bool) {
+fn resolve_auto(st: &State, provider: Provider, model: &str) -> (Provider, String, bool) {
     if model != AUTO {
         return (provider, model.into(), false);
     }
-    let (provider, model) = auto_start(st, |p| !walled || p.can_wall()).unwrap_or_else(|| (provider, auto_model(st, provider)));
+    let (provider, model) = auto_start(st).unwrap_or_else(|| (provider, auto_model(st, provider)));
     (provider, model, true)
 }
 
@@ -3709,7 +3715,7 @@ fn auto_next(st: &State, t: &Thread) -> Option<AutoNext> {
     if !skipped && out.is_none() {
         return None;
     }
-    let provider = st.settings.auto_providers().into_iter().find(|&p| p != t.provider && t.allows(p) && (p != Provider::Copilot || crate::copilot::available(st)) && running_out(st, p).is_none())?;
+    let provider = st.settings.auto_providers().into_iter().find(|&p| p != t.provider && (p != Provider::Copilot || crate::copilot::available(st)) && running_out(st, p).is_none())?;
     let name = t.provider.short_label();
     let why = match out {
         _ if skipped => format!("Auto no longer uses {name}"),
@@ -3739,17 +3745,8 @@ fn move_to(t: &mut Thread, provider: Provider, model: &str, effort: Option<&str>
     (t.provider, t.model, t.effort, t.session) = (provider, model.into(), effort.map(str::to_string), None);
 }
 
-pub(crate) fn side_chat_defaults(settings: &Settings, walled: bool) -> (Provider, String, String) {
-    let preferred = settings.provider();
-    let provider = if walled && !preferred.can_wall() {
-        settings
-            .normalized_order()
-            .into_iter()
-            .find(|&p| p.can_wall() && settings.prefs(p).enabled)
-            .unwrap_or(Provider::Claude)
-    } else {
-        preferred
-    };
+pub(crate) fn side_chat_defaults(settings: &Settings) -> (Provider, String, String) {
+    let provider = settings.provider();
     if provider == settings.model_provider() {
         return (provider, settings.model.clone(), settings.effort.clone());
     }
@@ -5474,7 +5471,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fix_never_moves_to_antigravity() {
+    fn a_fix_can_move_to_antigravity() {
         let dir = TestDir::new();
         let (core, lead) = thread(&dir);
         core.update(|st| {
@@ -5486,9 +5483,7 @@ pub(crate) mod tests {
             t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: None, ..Default::default() });
             begin_turn(t, "fix it".into());
         });
-        assert_eq!(core.finish_turn(&lead, 1, TurnEnd::Failed("Usage limit reached".into())).unwrap().0, Provider::Codex);
-        core.edit(&lead, |t| t.status = Status::Failed);
-        assert!(!core.set_model(&lead, Provider::Agy, "gemini-helium", None));
+        assert_eq!(core.finish_turn(&lead, 1, TurnEnd::Failed("Usage limit reached".into())).unwrap().0, Provider::Agy);
     }
 
     #[test]
@@ -6871,9 +6866,6 @@ pub(crate) mod tests {
         }
         core.update(|st| st.settings.agy.enabled = true);
         core.edit(&id, |t| t.walled = true);
-        assert!(!core.set_model(&id, Provider::Agy, "gemini-helium", None));
-        assert_eq!(core.lock().thread(&id).unwrap().provider, Provider::Claude);
-        core.edit(&id, |t| t.walled = false);
         assert!(core.set_model(&id, Provider::Agy, "gemini-helium", None));
         assert_eq!(core.lock().thread(&id).unwrap().items.last().unwrap().text, "Continuing with Antigravity");
     }
@@ -8034,7 +8026,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn side_chat_keeps_walls_and_avoids_agy_when_walled() {
+    fn side_chat_keeps_walls_and_the_preferred_provider() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         core.update(|st| {
@@ -8051,9 +8043,9 @@ pub(crate) mod tests {
         let st = core.lock();
         let s = st.thread(&side).unwrap();
         assert!(s.walled);
-        assert_eq!(s.provider, Provider::Codex);
-        assert_eq!(s.model, "gpt-test");
-        assert_eq!(s.effort.as_deref(), Some("medium"));
+        assert_eq!(s.provider, Provider::Agy);
+        assert_eq!(s.model, "gemini-helium");
+        assert_eq!(s.effort.as_deref(), Some("high"));
         assert!(!s.scout && s.parent.is_none());
     }
 

@@ -157,7 +157,7 @@ fn marked(ui: &mut Ui, text: &str, mark: impl FnOnce(&Ui, egui::Pos2)) -> egui::
 impl App {
     fn reviewers(&self) -> Vec<Provider> {
         let signed = self.core.signed_in();
-        available(&self.core.lock().settings, signed, false)
+        available(&self.core.lock().settings, signed)
     }
 
     pub(super) fn plan_offer_card(&mut self, ui: &mut Ui, t: &Thread) {

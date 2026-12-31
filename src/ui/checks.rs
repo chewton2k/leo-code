@@ -45,6 +45,7 @@ pub(super) enum Press {
     Send,
     Cancel,
     OpenReview,
+    Fold(usize),
 }
 
 pub(super) fn check_state(item: &Item, running: bool) -> (Line<'_>, Tone, Option<Provider>) {
@@ -243,14 +244,18 @@ pub(super) fn show(
     review: Option<Verdict>,
     rerun: bool,
     buttons: &[(Press, String)],
+    open: &[bool],
 ) -> Option<Press> {
     let mut pressed = None;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.set_width(ui.available_width());
         for (n, line) in lines.iter().enumerate() {
-            if row(ui, id.with(n), line, rerun && n == 0) {
+            let (again, toggled) = row(ui, id.with(n), line, rerun && n == 0, open.get(n) == Some(&true));
+            if again {
                 pressed = Some(Press::Rerun);
+            } else if toggled {
+                pressed = Some(Press::Fold(n));
             }
         }
         if let Some(review) = review {
@@ -305,10 +310,10 @@ pub(super) fn show(
     pressed
 }
 
-fn row(ui: &mut Ui, id: egui::Id, line: &Line, rerun: bool) -> bool {
+fn row(ui: &mut Ui, id: egui::Id, line: &Line, rerun: bool, open: bool) -> (bool, bool) {
     let log = line.log.trim_end();
     let fail = line.tone == Tone::Bad;
-    let open = !log.is_empty() && ui.data_mut(|d| *d.get_temp_mut_or(id, fail));
+    let open = !log.is_empty() && open;
     let openness = disclosure_openness(ui.ctx(), id, open);
     let color = if line.tone == Tone::Running { p().orange } else { line.tone.color() };
     let (title, mark) = match line.tone {
@@ -344,6 +349,7 @@ fn row(ui: &mut Ui, id: egui::Id, line: &Line, rerun: bool) -> bool {
         },
     );
     let mut pressed = again.as_ref().is_some_and(|r| r.clicked());
+    let mut toggled = false;
     if !log.is_empty() {
         let response = ui.interact(rect, id.with("head"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, line.command));
@@ -355,7 +361,7 @@ fn row(ui: &mut Ui, id: egui::Id, line: &Line, rerun: bool) -> bool {
             if over(response.interact_pointer_pos()) {
                 pressed = true;
             } else {
-                ui.data_mut(|d| d.insert_temp(id, !open));
+                toggled = true;
             }
         }
         if !over(response.hover_pos()) {
@@ -367,7 +373,7 @@ fn row(ui: &mut Ui, id: egui::Id, line: &Line, rerun: bool) -> bool {
             ui.add_space(10.0);
         });
     }
-    pressed
+    (pressed, toggled)
 }
 
 impl App {
@@ -391,7 +397,12 @@ impl App {
             buttons.push((Press::Send, format!("Send to {}", t.provider.short_label())));
         }
         let rerun = idle && !running && tone != Tone::Bad;
-        match show(ui, ui.make_persistent_id(("check", &item.id)), &[line], review, rerun, &buttons) {
+        let fold = format!("check:{}", item.id);
+        let open = [self.tool_open_default(&fold, false)];
+        match show(ui, ui.make_persistent_id(("check", &item.id)), &[line], review, rerun, &buttons, &open) {
+            Some(Press::Fold(_)) => {
+                self.toggle_tool_default(&fold, false, true);
+            }
             Some(Press::Rerun) => self.core.rerun_check(&t.id, &item.id),
             Some(Press::Cancel) => self.core.cancel_check(&t.id),
             Some(Press::Send) => {
@@ -456,10 +467,18 @@ impl App {
             vec![]
         };
         hairline(ui);
-        if show(ui, ui.make_persistent_id(("ran", &t.id, t.turn)), &lines, None, false, &buttons).is_some()
-            && let Some(message) = ran_follow_up(&ran)
-        {
-            self.core.send(&t.id, &message);
+        let fold = |n: usize| format!("ran:{}:{}:{}", t.id, t.turn, ran[n].command);
+        let open: Vec<bool> = (0..ran.len()).map(|n| self.tool_open_default(&fold(n), false)).collect();
+        match show(ui, ui.make_persistent_id(("ran", &t.id, t.turn)), &lines, None, false, &buttons, &open) {
+            Some(Press::Fold(n)) => {
+                self.toggle_tool_default(&fold(n), false, true);
+            }
+            Some(_) => {
+                if let Some(message) = ran_follow_up(&ran) {
+                    self.core.send(&t.id, &message);
+                }
+            }
+            None => {}
         }
     }
 

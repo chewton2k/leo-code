@@ -756,6 +756,7 @@ impl App {
         let long = |name: &str, (used, total): (u64, u64)| {
             format!("{name}: {:.1} of {:.0} GB in use, {:.1} GB free", gigabytes(used), gigabytes(total), gigabytes(total.saturating_sub(used)))
         };
+        let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let open = self.side.chart.open;
         let stats = [
@@ -782,11 +783,14 @@ impl App {
         } else {
             ui.vertical(row);
         }
-        if self.side.chart.open.is_some() {
+        let id = ui.make_persistent_id("machine-graph");
+        let open = self.side.chart.open.is_some();
+        disclosure_body(ui, id, open, |ui| {
+            ui.add_space(gap + 4.0);
             graph(ui, self.side.chart, &crate::machine::history(), crate::core::unix_now());
-            if opened {
-                ui.scroll_to_cursor(Some(Align::Max));
-            }
+        });
+        if open && (opened || disclosure_openness(ui.ctx(), id, open) < 1.0) {
+            ui.scroll_to_cursor_animation(None, egui::style::ScrollAnimation::none());
         }
     }
 }

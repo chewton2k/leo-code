@@ -13,14 +13,6 @@ pub enum Provider {
 impl Provider {
     pub const ALL: [Provider; 4] = [Provider::Claude, Provider::Codex, Provider::Agy, Provider::Copilot];
 
-    pub fn can_fix(self) -> bool {
-        matches!(self, Self::Claude | Self::Codex)
-    }
-
-    pub fn can_wall(self) -> bool {
-        matches!(self, Self::Claude | Self::Codex)
-    }
-
     pub fn name(self) -> &'static str {
         match self {
             Provider::Claude => "claude",
@@ -333,10 +325,11 @@ pub enum ReviewBy {
     Claude,
     Codex,
     Agy,
+    Copilot,
 }
 
 impl ReviewBy {
-    pub const ALL: [ReviewBy; 5] = [ReviewBy::Off, ReviewBy::Auto, ReviewBy::Claude, ReviewBy::Codex, ReviewBy::Agy];
+    pub const ALL: [ReviewBy; 6] = [ReviewBy::Off, ReviewBy::Auto, ReviewBy::Claude, ReviewBy::Codex, ReviewBy::Agy, ReviewBy::Copilot];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -345,6 +338,7 @@ impl ReviewBy {
             ReviewBy::Claude => "Claude",
             ReviewBy::Codex => "Codex",
             ReviewBy::Agy => "Antigravity",
+            ReviewBy::Copilot => "Copilot",
         }
     }
 }
@@ -931,11 +925,6 @@ impl Thread {
         self.harness.pull.fixing.is_some()
     }
 
-    /// Whether this thread may run on `provider`: Antigravity shows leo no command before it runs.
-    pub fn allows(&self, provider: Provider) -> bool {
-        (!self.walled || provider.can_wall()) && (!self.fixing() || provider.can_fix())
-    }
-
     /// Whether a finished fix has yet to be committed.
     pub fn uncommitted(&self) -> bool {
         self.harness.pull.fixing.as_ref().is_some_and(|f| f.from.is_some()) && self.status == Status::Idle && !self.last_turn_stopped
@@ -1223,6 +1212,8 @@ pub struct State {
     pub worktree_branches: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub settings: Settings,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub folds: std::collections::HashMap<String, bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schedules: Vec<Schedule>,
     /// Codex models as (id, display name), from the app-server's `model/list`; kept so the
@@ -1686,7 +1677,7 @@ impl State {
         let projects: Vec<_> = self.projects.iter().filter(|p| p.id != t.project).map(|p| real(p.path.clone().into())).collect();
         let homes: Vec<_> = std::fs::read_dir(data.with_extension("captains")).into_iter().flatten().flatten().map(|e| real(e.path())).collect();
         let history = user.iter().flat_map(|home| {
-            [".codex/sessions", ".codex/archived_sessions", ".codex/history.jsonl", ".claude/history.jsonl"].map(|name| home.join(name))
+            [".codex/sessions", ".codex/archived_sessions", ".codex/history.jsonl", ".claude/history.jsonl", ".gemini", ".copilot/session-state"].map(|name| home.join(name))
         });
         let transcripts = user.iter().flat_map(|home| {
             let others: Vec<String> = projects.iter().chain(&homes).filter(|p| !keep.contains(p)).map(|p| transcript_slug(p)).collect();
@@ -1817,9 +1808,9 @@ fn carve(wall: std::path::PathBuf, keep: &[std::path::PathBuf], walls: &mut Vec<
 }
 
 /// Credentials under the home folder. A fix has no network, but what it reads could end up in the commit the person pushes.
-pub(crate) const SECRETS: [&str; 16] = [
+pub(crate) const SECRETS: [&str; 17] = [
     ".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker/config.json", ".config/gcloud", ".config/gh", ".netrc", ".git-credentials",
-    ".npmrc", ".cargo/credentials.toml", ".codex/auth.json", ".copilot", ".claude/.credentials.json", "Library/Keychains",
+    ".npmrc", ".cargo/credentials.toml", ".codex/auth.json", ".copilot", ".claude/.credentials.json", ".gemini", "Library/Keychains",
 ];
 
 pub(crate) fn git_entry(dir: &std::path::Path) -> Option<std::path::PathBuf> {

@@ -383,6 +383,7 @@ impl App {
     pub fn new(core: Arc<Core>, lock: std::fs::File, restart: Arc<Mutex<Option<PathBuf>>>) -> Self {
         let st = core.lock();
         let settings = st.settings.clone();
+        let folds = st.folds.clone();
         let thread = st.threads.iter().rev().find(|t| {
             t.parent.is_none() && !t.is_side_chat() && !t.archived && !t.settled && st.project(&t.project).is_some_and(|p| !p.archived)
         });
@@ -504,7 +505,7 @@ impl App {
             show_terminal: false,
             expanded: HashSet::new(),
             tools_open: settings.tools_open,
-            tool_toggles: HashMap::new(),
+            tool_toggles: folds,
             md: Default::default(),
             project_icons: HashMap::new(),
             focused: None,
@@ -1123,9 +1124,7 @@ impl App {
         }
         // The terminal gets its own ⌃O.
         if !terminal_focused && self.keys.consume(ctx, Action::Details) {
-            self.details = !self.details;
-            self.tool_toggles.clear();
-            self.remote_ui.tool_toggles.clear();
+            self.toggle_details();
         }
         if enter && !self.remote_open() && !self.page_open() && !self.show_settings && !terminal_focused
             && ctx.memory(|m| m.focused()).is_none_or(|id| self.draft_key().is_some_and(|key| id == composer::draft_id().with(key)))

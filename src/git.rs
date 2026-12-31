@@ -1068,7 +1068,7 @@ fn loaded_files<'a>(top: &Path, tracked: impl Iterator<Item = &'a str>) -> Vec<P
             queue.push((real.clone(), hops));
         }
         if path.is_dir() {
-            if !path.ends_with("worktrees") {
+            if !path.ends_with("worktrees") && path.canonicalize().is_ok_and(|real| real.starts_with(&top)) {
                 queue.extend(std::fs::read_dir(&path).into_iter().flatten().flatten().map(|entry| (entry.path(), hops)));
             }
             continue;
@@ -1077,7 +1077,7 @@ fn loaded_files<'a>(top: &Path, tracked: impl Iterator<Item = &'a str>) -> Vec<P
         let reads_imports = hops > 0
             || path.file_name().is_some_and(|name| instructions.iter().any(|i| name.eq_ignore_ascii_case(i)))
             || path.components().any(|part| part.as_os_str() == "rules");
-        if !reads_imports || hops > 4 {
+        if !reads_imports || hops > 4 || !path.metadata().is_ok_and(|m| m.is_file() && m.len() <= 1 << 20) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
@@ -2555,7 +2555,6 @@ pub(crate) mod pull_worktree_tests {
         assert!(!core.runs_foreign_code(&worker));
         core.edit(&id, |t| t.cwd = Some(path.clone()));
         assert!(core.runs_foreign_code(&id) && core.runs_foreign_code(&worker));
-        assert!(crate::agy::send(&core, &id, 0, "go", &[]).unwrap_err().contains("fork's own settings"));
         remove_worktree(&repo, &path).unwrap();
         restore_worktree(&repo, &path, &fix, "leo/pr-42").unwrap();
         assert!(!dir.0.join("hooked").exists(), "a pull request's own hook ran when its worktree came back");
@@ -2818,6 +2817,23 @@ mod tests {
             git(cwd, &["config", "--local", key, value]).unwrap();
         }
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_instruction_folders_and_devices_outside_the_repository_are_not_read() {
+        let dir = crate::core::tests::TestDir::new();
+        let (repo, outside) = (dir.0.join("repo"), dir.0.join("outside"));
+        for folder in [&repo, &outside] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(outside.join("CLAUDE.md"), "@../repo/secret.md").unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join(".claude")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", repo.join("AGENTS.md")).unwrap();
+        let found = loaded_files(&repo, std::iter::empty());
+        let repo = repo.canonicalize().unwrap();
+        assert!(found.contains(&repo.join(".claude")) && found.contains(&repo.join("AGENTS.md")));
+        assert!(!found.contains(&repo.join("secret.md")));
     }
 
     #[test]

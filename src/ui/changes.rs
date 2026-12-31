@@ -33,7 +33,6 @@ const SAVED_BADGE_SECS: u64 = 2;
 
 struct Reviewer {
     own: Provider,
-    walled: bool,
     last: Option<(Item, bool)>,
 }
 
@@ -2826,8 +2825,7 @@ impl App {
         let st = self.core.lock();
         let thread = self.git_thread.as_deref().and_then(|id| st.thread(id));
         let own = thread.map_or_else(|| st.settings.provider(), |t| t.provider);
-        let walled = thread.is_some_and(|t| t.walled);
-        Reviewer { own, walled, last }
+        Reviewer { own, last }
     }
 
     fn cli_found(&mut self, by: Provider, path: &str) -> bool {
@@ -2841,12 +2839,10 @@ impl App {
         }
     }
 
-    fn unready(&mut self, by: Provider, walled: bool) -> Option<String> {
+    fn unready(&mut self, by: Provider) -> Option<String> {
         let name = by.short_label();
         let prefs = self.core.lock().settings.prefs(by).clone();
-        if walled && by != Provider::Claude {
-            Some(format!("{name} cannot be kept out of a captain job's walled folders."))
-        } else if !prefs.enabled {
+        if !prefs.enabled {
             Some(format!("Turn on {name} in Settings › Providers to review with it."))
         } else if !self.cli_found(by, &prefs.path) {
             Some(format!("Install {name} and sign in to review with it."))
@@ -2868,7 +2864,7 @@ impl App {
             Reviewed::Failed => {
                 let instead = if by == reviewer.own { self.picked_reviewer(reviewer) } else { reviewer.own };
                 let independent = self.git_thread.as_deref().is_none_or(|id| self.core.lock().thread(id).is_none_or(|t| t.independent(instead)));
-                let offered = instead != by && independent && self.unready(instead, reviewer.walled).is_none();
+                let offered = instead != by && independent && self.unready(instead).is_none();
                 Frame::new()
                     .fill(p().bad.gamma_multiply(0.12))
                     .stroke(Stroke::new(1.0, p().bad.gamma_multiply(0.45)))
@@ -2894,7 +2890,7 @@ impl App {
     fn picked_reviewer(&self, reviewer: &Reviewer) -> Provider {
         let st = self.core.lock();
         let author = self.git_thread.as_deref().and_then(|id| st.thread(id));
-        auto_reviewer(&st, reviewer.own, |p| (!reviewer.walled || p == Provider::Claude) && author.is_none_or(|t| t.independent(p))).unwrap_or(reviewer.own)
+        auto_reviewer(&st, reviewer.own, |p| author.is_none_or(|t| t.independent(p))).unwrap_or(reviewer.own)
     }
 
     fn review_action(&mut self, ui: &mut Ui, reviewer: &Reviewer, view: &crate::git::ChangeView) -> Option<String> {
@@ -2903,11 +2899,7 @@ impl App {
             _ => None,
         });
         let by = running.unwrap_or_else(|| self.picked_reviewer(reviewer));
-        let unready = if by == Provider::Copilot {
-            Some("No enabled reviewer with a verified different model family.".into())
-        } else {
-            self.unready(by, reviewer.walled)
-        };
+        let unready = self.unready(by);
         let empty = view.files.is_empty() && view.staged.is_empty();
         let label = if running.is_some() { "Reviewing…" } else { "Second opinion" };
         let enabled = running.is_none() && !empty && unready.is_none() && self.git_project.is_some();
@@ -2942,7 +2934,7 @@ impl App {
             (None, None) => return,
         };
         let files = view.staged.iter().chain(&view.files).cloned().collect();
-        self.core.second_review(&thread, by, view.root.clone(), files);
+        self.core.second_review(&thread, by, view.root.clone(), files, true);
     }
 
     fn changes_footer(&mut self, ui: &mut Ui, view: &crate::git::ChangeView) {

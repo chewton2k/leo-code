@@ -158,7 +158,7 @@ impl Core {
             let target = s.target.as_ref().and_then(|t| st.thread(t));
             let provider = target.map_or(s.provider, |t| t.provider);
             let moves = target.map_or(s.model == AUTO, |t| if retargets(t, s) && !t.busy() && t.resume_at.is_none() { s.model == AUTO } else { t.auto });
-            if moves && !st.settings.auto_providers().into_iter().any(|p| target.is_none_or(|t| t.allows(p)) && running_out(&st,p).is_none() && (p != Provider::Copilot || crate::copilot::available(&st))) {
+            if moves && !st.settings.auto_providers().into_iter().any(|p| running_out(&st,p).is_none() && (p != Provider::Copilot || crate::copilot::available(&st))) {
                 Some("Skipped a run: Auto has no eligible provider with more than 5% left.".into())
             } else if !moves && provider == Provider::Copilot && !crate::copilot::available(&st) {
                 Some("Skipped a run: Copilot needs fresh monthly quota above 5% and additional paid usage disabled at GitHub.".into())

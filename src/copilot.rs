@@ -3,8 +3,8 @@ use crate::state::{Item, Kind, Provider, QUESTION, Question, State, Status, Thre
 use copilot_sdk::{self as sdk, Client, ClientMode, CreateSessionOptions, ResumeSessionOptions, SessionId, session::Session};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
-    path::Path,
+    collections::{HashMap, HashSet},
+    path::{Component, Path, PathBuf},
     process::Stdio,
     sync::{
         Arc, OnceLock,
@@ -78,7 +78,7 @@ async fn identity(client: &Client) -> Result<String, String> {
     Ok(format!("{}@{}", login, auth.host.as_deref().unwrap_or("github.com")))
 }
 
-fn run<T>(path: &Path, host: Option<&Host>, work: impl AsyncFnOnce(&Client, String) -> Result<T, String>) -> Result<T, String> {
+fn run<T>(path: &Path, track: Option<&Core>, host: Option<&Host>, work: impl AsyncFnOnce(&Client, String) -> Result<T, String>) -> Result<T, String> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("Copilot runtime: {e}"))?;
     runtime.block_on(async {
         let mut cmd = tokio::process::Command::new(path);
@@ -98,8 +98,10 @@ fn run<T>(path: &Path, host: Option<&Host>, work: impl AsyncFnOnce(&Client, Stri
         }
         let mut child = cmd.spawn().map_err(|e| format!("Could not start copilot --server --stdio: {e}"))?;
         let pid = child.id().ok_or("Copilot exited during startup")?;
+        if let Some(core) = track {
+            core.add_pid(pid);
+        }
         if let Some(h) = host {
-            h.core.add_pid(pid);
             h.core.copilot.lock().unwrap().insert(h.id.clone(), Active { turn: h.turn, pid, pending: HashMap::new() });
         }
         let result = async {
@@ -122,15 +124,15 @@ fn run<T>(path: &Path, host: Option<&Host>, work: impl AsyncFnOnce(&Client, Stri
         }
         crate::core::kill_group(pid);
         let _ = child.wait().await;
-        if let Some(h) = host {
-            h.core.remove_pid(pid);
+        if let Some(core) = track {
+            core.remove_pid(pid);
         }
         result
     })
 }
 
 pub fn check(path: &Path) -> Result<String, String> {
-    run(path, None, async |_, login| Ok(login))
+    run(path, None, None, async |_, login| Ok(login))
 }
 
 fn binary(core: &Core) -> Result<std::path::PathBuf, String> {
@@ -255,9 +257,9 @@ fn remember(core: &Core, result: Result<Account, String>) -> bool {
 
 pub fn read_usage(core: &Arc<Core>) -> bool {
     let result = binary(core).and_then(|path| {
-        run(&path, None, async |client, login| {
+        run(&path, None, None, async |client, login| {
             timeout(WAIT, async {
-                let session = open(client, None, None, "/", "auto").await?;
+                let session = open(client, None, None, None, "/", "auto").await?;
                 let result = account(client, &session, login).await;
                 let _ = session.disconnect().await;
                 client.delete_session(session.id()).await.map_err(rpc("remove quota probe"))?;
@@ -282,6 +284,7 @@ struct Host {
     turn: u64,
     session: OnceLock<SessionId>,
     bearer: OnceLock<String>,
+    walls: OnceLock<Vec<PathBuf>>,
     planning: AtomicBool,
 }
 
@@ -302,11 +305,11 @@ pub fn answer(core: &Core, id: &str, turn: u64, request: &str, allow: bool, answ
     tx.is_some_and(|tx| tx.send(answer).is_ok())
 }
 
-async fn open(client: &Client, host: Option<Arc<Host>>, resume: Option<String>, cwd: &str, model: &str) -> Result<Session, String> {
+async fn open(client: &Client, host: Option<Arc<Host>>, reader: Option<Arc<Reader>>, resume: Option<String>, cwd: &str, model: &str) -> Result<Session, String> {
     let request = sdk::rpc::McpDiscoverRequest { working_directory: Some(cwd.into()), ..Default::default() };
     let found = client.rpc().mcp().discover(request).await.map_err(rpc("mcp.discover"))?;
     let mut theirs: Vec<String> = vec!["github-mcp-server".into(), "github".into()];
-    theirs.extend(found.servers.into_iter().map(|s| s.name).filter(|name| name != "leo"));
+    theirs.extend(found.servers.into_iter().map(|s| s.name).filter(|name| host.is_none() || name != "leo"));
     macro_rules! configure {
         ($o:ident) => {{
             $o.working_directory = Some(cwd.into());
@@ -335,6 +338,9 @@ async fn open(client: &Client, host: Option<Arc<Host>>, resume: Option<String>, 
                 }
                 drop(st);
                 h.configure(cwd, &mut $o.permissions, &mut $o.hooks, &mut $o.interaction, &mut $o.tools, &mut $o.mcp)?;
+            }
+            if let Some(r) = reader {
+                r.configure(&mut $o.permissions, &mut $o.hooks, &mut $o.tools)?;
             }
         }};
     }
@@ -388,20 +394,28 @@ fn action(name: &str, input: &Value) -> Option<(&'static str, Value)> {
     })
 }
 
-fn sandbox(cwd: &str, tokens: &Path) -> Result<sdk::rpc::SandboxConfig, String> {
+fn sandbox(cwd: &str, tokens: &Path, walls: &[PathBuf], fixing: bool) -> Result<sdk::rpc::SandboxConfig, String> {
     let folder = gate::resolve(Path::new(cwd));
     let mut kept: Vec<_> = [".git", ".claude", ".codex", ".agents", ".copilot", ".mcp.json"].map(|name| folder.join(name)).into();
     kept.extend([crate::state::git_entry(&folder), crate::state::git_common_dir(&folder)].into_iter().flatten().map(|p| gate::resolve(&p)));
+    if fixing {
+        kept.extend(crate::git::guarded(cwd));
+    }
     let mut hidden = vec![tokens.to_path_buf(), gate::resolve(tokens)];
-    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+    hidden.extend_from_slice(walls);
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         hidden.extend(crate::state::SECRETS.map(|name| home.join(name)));
         kept.extend([".cargo", ".rustup"].map(|name| home.join(name)));
     }
+    confinement(&hidden, &kept, true)
+}
+
+fn confinement(hidden: &[PathBuf], kept: &[PathBuf], writable: bool) -> Result<sdk::rpc::SandboxConfig, String> {
     serde_json::from_value(json!({
         "enabled": true,
         "allowBypass": false,
         "allowDevToolAccess": false,
-        "addCurrentWorkingDirectory": true,
+        "addCurrentWorkingDirectory": writable,
         "sandboxMcpServers": false,
         "userPolicy": {
             "filesystem": {"deniedPaths": hidden, "readonlyPaths": kept},
@@ -410,6 +424,17 @@ fn sandbox(cwd: &str, tokens: &Path) -> Result<sdk::rpc::SandboxConfig, String> 
         },
     }))
     .map_err(|e| format!("Copilot sandbox settings: {e}"))
+}
+
+async fn billed(client: &Client, session: &Session) -> Result<(), String> {
+    let status = client
+        .call("session.provider.getSelectedModelUsageStatus", Some(json!({"sessionId":session.id()})))
+        .await
+        .map_err(rpc("session.provider.getSelectedModelUsageStatus"))?;
+    if status["hasCustomProvider"] != false {
+        return Err("Copilot could not verify the selected model uses GitHub billing. Disable custom providers.".into());
+    }
+    Ok(())
 }
 
 async fn confined(session: &Session) -> Result<(), String> {
@@ -431,7 +456,7 @@ impl Host {
         let st = self.core.lock();
         st.settings.copilot.enabled
             && st.thread(&self.id).is_some_and(|t| {
-                t.active_turn(self.turn) && t.provider == Provider::Copilot && t.allows(t.provider) && t.status != Status::Stopping
+                t.active_turn(self.turn) && t.provider == Provider::Copilot && t.status != Status::Stopping
             })
     }
 
@@ -461,7 +486,12 @@ impl Host {
             .map(String::from)
             .into(),
         );
-        permissions.sandbox = Some(sandbox(cwd, endpoint.dir())?);
+        let (walls, fixing) = {
+            let st = self.core.lock();
+            st.thread(&self.id).map(|t| (st.walls(t, self.core.store.dir()), t.fixing())).unwrap_or_default()
+        };
+        permissions.sandbox = Some(sandbox(cwd, endpoint.dir(), &walls, fixing)?);
+        let _ = self.walls.set(walls);
         hooks.handlers = Some(self.clone());
         permissions.on_request = Some(self.clone());
         interaction.on_user_input_request = Some(self.clone());
@@ -512,6 +542,10 @@ impl Host {
         {
             return true;
         }
+        let walls = self.walls.get_or_init(|| {
+            let st = self.core.lock();
+            st.thread(&self.id).map(|t| st.walls(t, self.core.store.dir())).unwrap_or_default()
+        });
         let (mut t, cwd) = {
             let st = self.core.lock();
             let Some(t) = st.thread(&self.id) else { return false };
@@ -529,7 +563,8 @@ impl Host {
                 return false;
             }
             let file = Path::new(&cwd).join(file);
-            if self.core.mcp.get().is_some_and(|m| gate::resolve(&file).starts_with(gate::resolve(m.dir()))) {
+            let real = gate::resolve(&file);
+            if walls.iter().any(|wall| real.starts_with(wall)) || self.core.mcp.get().is_some_and(|m| real.starts_with(gate::resolve(m.dir()))) {
                 return false;
             }
             if (!raw["resolvedPath"].is_null()
@@ -755,19 +790,13 @@ impl Host {
             return Err("Copilot account changed. Start a new thread or sign back in to the original account.".into());
         }
         let setup = async {
-            let session = open(client, Some(self.clone()), t.session.clone(), cwd, model).await?;
+            let session = open(client, Some(self.clone()), None, t.session.clone(), cwd, model).await?;
             confined(&session).await?;
             let current = session.rpc().model().get_current().await.map_err(rpc("session.model.getCurrent"))?;
             if current.model_id.as_deref() != Some(model) {
                 return Err(format!("Copilot requested {model}, session.model.getCurrent returned {:?}", current.model_id));
             }
-            let status = client
-                .call("session.provider.getSelectedModelUsageStatus", Some(json!({"sessionId":session.id()})))
-                .await
-                .map_err(rpc("session.provider.getSelectedModelUsageStatus"))?;
-            if status["hasCustomProvider"] != false {
-                return Err("Copilot could not verify the selected model uses GitHub billing. Disable custom providers.".into());
-            }
+            billed(client, &session).await?;
             let q = account(client, &session, login.clone()).await.inspect_err(|e| {
                 remember(&self.core, Err(e.clone()));
             })?;
@@ -897,9 +926,6 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
     let (t, cwd, plan) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(()) };
-        if !t.allows(Provider::Copilot) {
-            return Err("Copilot cannot run global captains, walled jobs or PR fixes. Switch to Claude or Codex.".into());
-        }
         (t.summary(), thread_dir(&st, t), planning(t, t.handoff.as_deref(), text))
     };
     if cwd.is_empty() {
@@ -911,11 +937,12 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
         turn,
         session: OnceLock::new(),
         bearer: OnceLock::new(),
+        walls: OnceLock::new(),
         planning: AtomicBool::new(plan),
     });
     let mut connected = false;
     let result = binary(core).and_then(|path| {
-        run(&path, Some(&host), async |client, login| {
+        run(&path, Some(core), Some(&host), async |client, login| {
             connected = true;
             host.turn(client, login, &t, &cwd, text, images).await
         })
@@ -936,15 +963,285 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
     Ok(())
 }
 
+pub struct Once<'a> {
+    pub folder: Option<&'a str>,
+    pub walls: &'a [PathBuf],
+    pub model: &'a str,
+    pub small: bool,
+    pub attended: bool,
+    pub limit: Duration,
+}
+
+struct Reader {
+    folder: Option<PathBuf>,
+    hidden: Vec<PathBuf>,
+    session: OnceLock<SessionId>,
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |path: &Path| std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    id(a).is_some_and(|a| id(b) == Some(a))
+}
+
+impl Reader {
+    fn new(folder: Option<&Path>, home: Option<&Path>, tokens: &Path) -> Result<Self, String> {
+        let folder =
+            folder.map(|f| f.canonicalize().map_err(|e| format!("Copilot could not open the project folder: {e}"))).transpose()?;
+        let hidden = crate::core::off_limits(home, folder.as_deref().unwrap_or(Path::new("/")), Some(tokens));
+        Ok(Self { folder, hidden, session: OnceLock::new() })
+    }
+
+    fn allows(&self, name: &str, args: &Value) -> bool {
+        let Some(folder) = &self.folder else { return false };
+        let Some(("Read", input)) = (name == "view").then(|| action(name, args)).flatten() else { return false };
+        let Some(path) = input["file_path"].as_str() else { return false };
+        if path.starts_with('~') || Path::new(path).components().any(|c| c == Component::ParentDir) {
+            return false;
+        }
+        folder.join(path).canonicalize().is_ok_and(|real| {
+            real.starts_with(folder) && !real.ancestors().any(|a| self.hidden.iter().any(|h| same_file(a, h)))
+        })
+    }
+
+    fn configure(
+        self: Arc<Self>,
+        permissions: &mut sdk::SessionPermissionOptions,
+        hooks: &mut sdk::SessionHookOptions,
+        tools: &mut sdk::SessionToolOptions,
+    ) -> Result<(), String> {
+        tools.available_tools = Some(self.folder.iter().map(|_| "builtin:view".into()).collect());
+        permissions.sandbox = Some(confinement(&self.hidden, self.folder.as_slice(), false)?);
+        hooks.handlers = Some(self.clone());
+        permissions.on_request = Some(self);
+        Ok(())
+    }
+
+    async fn answer(
+        &self,
+        core: &Core,
+        client: &Client,
+        session: &Session,
+        login: String,
+        once: &Once<'_>,
+        prompt: &str,
+    ) -> Result<String, String> {
+        let model = model_id(once.model);
+        let setup = async {
+            confined(session).await?;
+            billed(client, session).await?;
+            let current = session.rpc().model().get_current().await.map_err(rpc("session.model.getCurrent"))?;
+            if current.model_id.as_deref() != Some(model) {
+                return Err(format!("Copilot requested {model}, session.model.getCurrent returned {:?}", current.model_id));
+            }
+            let q = account(client, session, login).await.inspect_err(|e| {
+                remember(core, Err(e.clone()));
+            })?;
+            let consent = core.lock().settings.copilot_overage.clone();
+            let admission = q.admit(once.attended, consent.as_deref());
+            let low = !once.attended && q.left <= 10.0;
+            let verified = q.models.iter().any(|(id, _)| id.strip_prefix("copilot:") == Some(model));
+            let efficiency = sdk::session_events::AutoTier::Efficiency;
+            let cheaper = once.small && model == "auto" && q.tiers.iter().any(|id| id == efficiency.as_str());
+            remember(core, Ok(q));
+            admission?;
+            if low {
+                return Err("Copilot monthly allowance is below the unattended threshold.".into());
+            }
+            if !verified {
+                return Err(format!("Copilot model {model} is unavailable. Free and Student plans require Copilot Auto."));
+            }
+            if cheaper {
+                session.set_auto_tier(Some(efficiency)).await.map_err(rpc("session.model.switchAutoTier"))?;
+            }
+            Ok(())
+        };
+        timeout(WAIT, setup).await.map_err(|_| "Copilot session setup or quota timed out after 30s")??;
+        let mut events = session.subscribe();
+        self.session.set(session.id().clone()).map_err(|_| "Duplicate Copilot dispatch")?;
+        let mut message = sdk::MessageOptions::new(prompt);
+        message.agent_mode = Some(sdk::AgentMode::Interactive);
+        timeout(WAIT, session.send(message)).await.map_err(|_| "Copilot session.send timed out")?.map_err(rpc("session.send"))?;
+        let mut scratch = State::default();
+        let heard = crate::core::blank_thread(&mut scratch, "", Provider::Copilot, &format!("copilot:{model}"), None);
+        let mut seen = HashSet::new();
+        loop {
+            let e = events.recv().await.map_err(|e| format!("Copilot event stream stopped: {e:?}"))?;
+            if !seen.insert(e.id) {
+                continue;
+            }
+            match e.event_type.as_str() {
+                "session.idle" if e.data["aborted"] == true => return Err("Copilot stopped before answering".into()),
+                "session.idle" => {
+                    let reply = heard.items.iter().rev().find(|i| i.kind == Kind::Assistant);
+                    return reply.map(|i| i.text.clone()).ok_or_else(|| "Copilot answered with no text".into());
+                }
+                "tool.execution_start" if !self.allows(field(&e.data, "toolName").unwrap_or_default(), &e.data["arguments"]) => {}
+                kind => event(heard, kind, &e.data)?,
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PermissionHandler for Reader {
+    async fn handle(&self, _: SessionId, _: sdk::RequestId, _: sdk::PermissionRequestData) -> PermissionResult {
+        PermissionResult::reject(Some("This Copilot run is read-only".into()))
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionHooks for Reader {
+    async fn on_pre_tool_use(&self, input: PreToolUseInput, ctx: HookContext) -> Option<PreToolUseOutput> {
+        let allow = self.session.get() == Some(&ctx.session_id)
+            && ctx.session_id == input.session_id.as_str()
+            && input.working_directory.canonicalize().ok() == self.folder
+            && self.allows(&input.tool_name, &input.tool_args);
+        Some(PreToolUseOutput {
+            permission_decision: Some(if allow { "allow" } else { "deny" }.into()),
+            permission_decision_reason: (!allow).then(|| "This run can only read files in the project folder".into()),
+            ..Default::default()
+        })
+    }
+}
+
+fn model_id(chosen: &str) -> &str {
+    chosen.strip_prefix("copilot:").filter(|s| !s.is_empty() && !s.contains(['/', ':'])).unwrap_or("auto")
+}
+
+pub fn read_only(core: &Core, once: Once, prompt: &str, wanted: &dyn Fn() -> bool) -> Result<String, String> {
+    let path = binary(core)?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut reader = Reader::new(once.folder.map(Path::new), home.as_deref(), &core.store.dir().join("mcp"))?;
+    reader.hidden.extend_from_slice(once.walls);
+    let reader = Arc::new(reader);
+    let cwd = reader.folder.clone().unwrap_or_else(std::env::temp_dir);
+    let cwd = cwd.to_str().ok_or("Copilot needs a UTF-8 folder path")?;
+    let model = model_id(once.model);
+    run(&path, Some(core), None, async |client, login| {
+        let session = timeout(WAIT, open(client, None, Some(reader.clone()), None, cwd, model))
+            .await
+            .map_err(|_| "Copilot session setup timed out after 30s")??;
+        let closed = client.connection_closed();
+        let answer = tokio::select! {
+            answer = reader.answer(core, client, &session, login, &once, prompt) => answer,
+            _ = closed.cancelled() => Err("Copilot stdio closed before session.idle".into()),
+            _ = tokio::time::sleep(once.limit) => Err(format!("Copilot timed out after {} s", once.limit.as_secs())),
+            _ = async { while wanted() { tokio::time::sleep(Duration::from_millis(100)).await } } => Err("Copilot was cancelled".into()),
+        };
+        if answer.is_err() {
+            let _ = timeout(Duration::from_secs(2), session.abort()).await;
+        }
+        let _ = timeout(Duration::from_secs(3), session.disconnect()).await;
+        let _ = timeout(Duration::from_secs(3), client.delete_session(session.id())).await;
+        answer
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::tests::TestDir;
 
     #[test]
+    fn a_read_only_run_reads_the_project_and_nothing_else() {
+        use std::os::unix::fs::symlink;
+        let dir = TestDir::new();
+        let (home, project) = (dir.0.join("home"), dir.0.join("project"));
+        for folder in [home.join(".ssh"), project.join("src")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        for file in [home.join(".ssh/id"), home.join("notes"), project.join(".env"), project.join("src/a.rs")] {
+            std::fs::write(file, "x").unwrap();
+        }
+        symlink(home.join("notes"), project.join("escape")).unwrap();
+        symlink(&home, project.join("outside")).unwrap();
+        let reader = |folder: &Path| {
+            let mut r = Reader::new(Some(folder), Some(&home), &dir.0.join("mcp")).unwrap();
+            r.session = OnceLock::from(SessionId::new("test"));
+            r
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let hook = |r: &Reader, session: &str, cwd: &Path, name: &str, args: Value| {
+            let input: PreToolUseInput =
+                serde_json::from_value(json!({"sessionId":session,"timestamp":0.0,"cwd":cwd,"toolName":name,"toolArgs":args})).unwrap();
+            rt.block_on(r.on_pre_tool_use(input, HookContext { session_id: SessionId::new("test") })).unwrap().permission_decision.unwrap()
+        };
+        let r = reader(&project);
+        let real = project.canonicalize().unwrap();
+        let view = |path: &str| hook(&r, "test", &real, "view", json!({ "path": path }));
+        assert_eq!(view("src/a.rs"), "allow");
+        assert_eq!(view(real.join("src/a.rs").to_str().unwrap()), "allow");
+        assert_eq!(view("src"), "allow");
+        for path in [".env", ".ENV", "escape", "outside/.ssh/id", "outside/notes", "src/../../home/notes", "~/notes", "/etc/hosts", "missing", " "] {
+            assert_eq!(view(path), "deny", "{path}");
+        }
+        assert_eq!(view(home.join("notes").to_str().unwrap()), "deny");
+        for name in ["bash", "shell", "edit", "create", "write", "grep", "task", "web_fetch", "leo-leo_run", "ask_user", "exit_plan_mode", "mystery"] {
+            let args = json!({"path":"src/a.rs","command":"cat src/a.rs","fullCommandText":"cat src/a.rs","old_str":"x","new_str":"y","file_text":"y","fileName":"src/a.rs","diff":"y","code":"return 1","question":"?"});
+            assert_eq!(hook(&r, "test", &real, name, args), "deny", "{name}");
+        }
+        assert_eq!(hook(&r, "test", &real, "view", json!({"path":"src/a.rs","requestSandboxBypass":true})), "deny");
+        assert_eq!(hook(&r, "other", &real, "view", json!({"path":"src/a.rs"})), "deny");
+        assert_eq!(hook(&r, "test", &home, "view", json!({"path":"notes"})), "deny");
+        let at_home = reader(&home);
+        let real_home = home.canonicalize().unwrap();
+        assert_eq!(hook(&at_home, "test", &real_home, "view", json!({"path":"notes"})), "allow");
+        assert_eq!(hook(&at_home, "test", &real_home, "view", json!({"path":".ssh/id"})), "deny");
+        assert_eq!(hook(&at_home, "test", &real_home, "view", json!({"path":".SSH/id"})), "deny");
+        let mut bare = Reader::new(None, Some(&home), &dir.0.join("mcp")).unwrap();
+        bare.session = OnceLock::from(SessionId::new("test"));
+        assert_eq!(hook(&bare, "test", &real, "view", json!({"path":"src/a.rs"})), "deny");
+        let sandboxed = serde_json::to_value(confinement(&r.hidden, r.folder.as_slice(), false).unwrap()).unwrap();
+        assert_eq!(sandboxed["addCurrentWorkingDirectory"], json!(false));
+        assert!(sandboxed["userPolicy"]["filesystem"]["deniedPaths"].as_array().unwrap().contains(&json!(home.join(".ssh"))));
+    }
+
+    #[test]
+    fn a_copilot_turn_retries_and_a_spent_worker_can_move_to_copilot() {
+        let h = host();
+        h.core.end_turn(&h.id, h.turn, TurnEnd::Failed("Copilot session.error: query (HTTP 503)".into()));
+        {
+            let st = h.core.lock();
+            let t = st.thread(&h.id).unwrap();
+            assert_eq!(t.status, Status::Running);
+            assert!(t.items.iter().any(|i| i.kind == Kind::Notice && i.text.contains("Retrying")));
+        }
+        h.core.stop(&h.id);
+        h.core.update(|st| {
+            st.settings.copilot.path = "/nonexistent/copilot".into();
+            st.settings.codex.enabled = false;
+            st.settings.agy.enabled = false;
+            st.settings.auto_switch = true;
+            st.settings.provider_order = vec![Provider::Claude, Provider::Copilot];
+            st.copilot = Some(quota());
+        });
+        let project = h.core.lock().thread(&h.id).unwrap().project.clone();
+        let worker = h.core.new_thread(&project, Provider::Claude, "claude-haiku-5-5", Some(&h.id));
+        let turn = h.core.prepare_send(&worker, "go", vec![]).unwrap().1;
+        h.core.end_turn(&worker, turn, TurnEnd::Failed("Usage limit reached".into()));
+        assert_eq!(h.core.lock().thread(&worker).unwrap().provider, Provider::Copilot);
+    }
+
+    #[tokio::test]
+    async fn a_walled_thread_cannot_view_or_edit_another_project() {
+        let h = host();
+        let other = TestDir::new();
+        std::fs::create_dir_all(&other.0).unwrap();
+        std::fs::write(other.0.join("notes"), "n").unwrap();
+        h.core.open_project(other.0.to_str().unwrap());
+        let theirs = json!({"path": other.0.join("notes")});
+        h.core.edit(&h.id, |t| t.walled = true);
+        assert!(h.permit("view", &json!({"path": "notes"}), false).await);
+        assert!(!h.permit("view", &theirs, false).await);
+        let config = serde_json::to_value(sandbox("/tmp", &other.0, &[other.0.join("wall")], true).unwrap()).unwrap();
+        assert!(config["userPolicy"]["filesystem"]["deniedPaths"].as_array().unwrap().contains(&json!(other.0.join("wall"))));
+    }
+
+    #[test]
     fn the_sandbox_closes_developer_folders_and_secrets() {
         let dir = TestDir::new();
-        let config = serde_json::to_value(sandbox(dir.0.to_str().unwrap(), &dir.0).unwrap()).unwrap();
+        let config = serde_json::to_value(sandbox(dir.0.to_str().unwrap(), &dir.0, &[], false).unwrap()).unwrap();
         assert_eq!((&config["allowDevToolAccess"], &config["allowBypass"]), (&json!(false), &json!(false)));
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
         let listed = |key: &str, path: &str| config["userPolicy"]["filesystem"][key].as_array().unwrap().contains(&json!(home.join(path)));
@@ -958,7 +1255,7 @@ mod tests {
         core.update(|st| st.settings.copilot.enabled = true);
         let id = core.new_thread(&project, Provider::Copilot, "copilot:auto", None);
         let turn = core.prepare_send(&id, "hello", vec![]).unwrap().1;
-        Host { core, id, turn, session: OnceLock::from(SessionId::new("test")), bearer: OnceLock::new(), planning: AtomicBool::new(false) }
+        Host { core, id, turn, session: OnceLock::from(SessionId::new("test")), bearer: OnceLock::new(), walls: OnceLock::new(), planning: AtomicBool::new(false) }
     }
 
     fn quota() -> Account {
@@ -1078,7 +1375,7 @@ mod tests {
             t.served_models.push("gpt-5".into());
             assert!(!t.independent(Provider::Codex));
             t.served_models = vec!["unknown".into()];
-            assert!(!Provider::ALL.into_iter().any(|p| t.independent(p)));
+            assert_eq!(Provider::ALL.into_iter().filter(|&p| t.independent(p)).collect::<Vec<_>>(), [Provider::Copilot]);
         });
     }
 
@@ -1197,16 +1494,8 @@ mod tests {
     }
 
     #[test]
-    fn forbidden_threads_and_missing_cli_fail_before_spawn() {
+    fn a_missing_cli_fails_the_turn() {
         let h = host();
-        h.core.edit(&h.id, |t| t.walled = true);
-        assert!(send(&h.core, &h.id, h.turn, "test", &[]).unwrap_err().contains("walled"));
-        h.core.edit(&h.id, |t| {
-            t.walled = false;
-            t.harness.pull.fixing = Some(Default::default());
-        });
-        assert!(send(&h.core, &h.id, h.turn, "test", &[]).unwrap_err().contains("PR fixes"));
-        h.core.edit(&h.id, |t| t.harness.pull.fixing = None);
         h.core.update(|st| st.settings.copilot.path = "/nonexistent/leo-copilot-test".into());
         let why = send(&h.core, &h.id, h.turn, "test", &[]).unwrap_err();
         h.core.end_turn(&h.id, h.turn, TurnEnd::SendFailed(why));
