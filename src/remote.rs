@@ -2074,7 +2074,7 @@ fn listing(state: &State, level: Level) -> Value {
         row
     };
     let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(row).collect();
-    let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": p.name, "worktree": p.overrides.worktree.unwrap_or(false)})).collect();
+    let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": state.full_name(p), "worktree": p.overrides.worktree.unwrap_or(false)})).collect();
     json!({
         "api": 1,
         "threads": threads,
@@ -6473,6 +6473,7 @@ mod tests {
                 muted: false,
                 overrides: Overrides::default(),
                 parent: None,
+                holds_repos: false,
             });
             let t = st.thread_mut(&r.id).unwrap();
             t.walled = true;

@@ -394,7 +394,7 @@ fn covered(ctx: &egui::Context, spot: egui::Rect) -> bool {
 
 impl App {
     pub(super) fn preview_content(&mut self, ui: &mut Ui) {
-        let folder = self.git_dir().map(PathBuf::from);
+        let folder = self.work_dir().map(PathBuf::from);
         self.preview.content(ui, folder.as_deref());
         if let Some(rect) = self.preview.pick_button {
             self.hot.insert("preview-point", rect);

@@ -46,7 +46,19 @@ impl Core {
         }
     }
 
+    fn find_new_repos(self: &Arc<Self>, thread: &str) {
+        let main = {
+            let st = self.lock();
+            st.thread(thread).map(|t| st.main_project(&t.project).to_string()).filter(|main| st.holds_repos(main))
+        };
+        if let Some(main) = main {
+            let core = self.clone();
+            std::thread::spawn(move || core.find_repos(&main, false));
+        }
+    }
+
     fn settle_turn(self: &Arc<Self>, thread: &str, turn: u64, end: TurnEnd) {
+        self.find_new_repos(thread);
         // The turn's retries are over: its one notice says how they ended instead of a countdown.
         let retried = {
             let mut retries = self.retried.lock().unwrap();

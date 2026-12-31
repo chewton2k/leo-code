@@ -1791,6 +1791,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_sibling_repo_opens_for_writing_but_not_its_hooks() {
+        let dir = crate::core::tests::TestDir::new();
+        let (core, _, [api, _]) = crate::core::tests::shop(&dir);
+        let id = core.new_thread(&api, Provider::Claude, "default", None);
+        let web = dir.0.join("shop/web").canonicalize().unwrap();
+        let settings = || -> Value {
+            let fence = Fence { reach: core.reach(&id), ..Default::default() };
+            serde_json::from_str(args(&worker(), &Settings::default(), None, None, &fence, false).last().unwrap()).unwrap()
+        };
+        let open = settings();
+        assert_eq!(open["permissions"]["additionalDirectories"], json!([web]));
+        let kept = open["sandbox"]["filesystem"]["denyWrite"].as_array().unwrap().clone();
+        assert!(kept.contains(&json!(web.join(".git/hooks"))) && kept.contains(&json!(web.join(".claude"))));
+        core.edit(&id, |t| t.walled = true);
+        assert!(settings()["permissions"].get("additionalDirectories").is_none());
+    }
+
+    #[test]
     fn lead_cleans_output_even_when_rtk_is_installed_without_a_user_hook() {
         let mut lead = worker();
         lead.parent = None;

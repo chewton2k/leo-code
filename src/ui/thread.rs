@@ -1229,17 +1229,18 @@ impl App {
                         if t.is_none() {
                             self.overview_button(ui);
                         }
-                        let counts = match &self.changes {
-                            Some(Ok(c)) if c.totals().0 > 0 && ui.available_width() > 400.0 => {
-                                let (_, added, removed) = c.totals();
-                                line_counts(added, removed).into()
-                            }
+                        let changed = self.repos_changed().filter(|_| self.picks_repo()).filter(|(added, removed)| added + removed > 0).or_else(|| match &self.changes {
+                            Some(Ok(c)) if c.totals().0 > 0 => Some((c.totals().1, c.totals().2)),
+                            _ => None,
+                        });
+                        let counts = match changed {
+                            Some((added, removed)) if ui.available_width() > 400.0 => line_counts(added, removed).into(),
                             _ => egui::WidgetText::default(),
                         };
                         if toggle_button(ui, icon::GIT_DIFF, "Changes", counts, self.show_changes && self.editor.tab == super::changes::RightTab::Changes).clicked() {
                             self.toggle_changes();
                         }
-                        if let Some(pr) = self.branch_pr().filter(|_| ui.available_width() > 300.0) {
+                        if let Some(pr) = self.branch_pr().filter(|_| ui.available_width() > 300.0 && !self.picks_repo()) {
                             let label = format!("#{}", pr.number);
                             let (glyph, color) = match pr.state.as_str() {
                                 "MERGED" => (icon::GIT_MERGE, p().merged),
@@ -1557,7 +1558,7 @@ impl App {
                     self.editor.tab = super::changes::RightTab::Overview;
                     ui.close();
                 }
-                if let Some(pr) = self.branch_pr() {
+                if let Some(pr) = self.branch_pr().filter(|_| !self.picks_repo()) {
                     let label = format!("#{} {}", pr.number, crate::github::one_line(&pr.title, 80));
                     if ui.add(egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(p().link), tag(&label))).truncate().frame(false)).on_hover_text("Open pull request").clicked() {
                         self.open_pull(pr.url);
@@ -2421,7 +2422,7 @@ impl App {
         } else {
             p().muted
         };
-        let root = item.text.split_once(' ').is_some_and(|(_, argument)| argument.starts_with('/')).then(|| self.git_dir()).flatten();
+        let root = item.text.split_once(' ').is_some_and(|(_, argument)| argument.starts_with('/')).then(|| self.work_dir()).flatten();
         let (verb, argument) = tool_label(&item.text, root.as_deref());
         let is_edit = matches!(item.text.split(' ').next().unwrap_or(""), "Write" | "Edit" | "MultiEdit" | "NotebookEdit");
         let verb_text = RichText::new(&verb).font(medium(if table_verb.is_some() { 13.0 } else { 14.0 })).color(ink);
@@ -2475,7 +2476,7 @@ impl App {
                 menu_rows(ui);
                 let abs = if path.starts_with('/') {
                     path
-                } else if let Some(root) = self.git_dir() {
+                } else if let Some(root) = self.work_dir() {
                     format!("{root}/{path}")
                 } else {
                     ui.label("Worktree unavailable");

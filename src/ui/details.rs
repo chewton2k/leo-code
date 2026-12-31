@@ -158,7 +158,7 @@ pub(super) fn name(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).color(p().text)).truncate());
 }
 
-fn counts(ui: &mut Ui, added: usize, removed: usize) {
+pub(super) fn counts(ui: &mut Ui, added: usize, removed: usize) {
     ui.label(RichText::new(format!("−{removed}")).font(mono(SMALL)).color(p().bad));
     ui.label(RichText::new(format!("+{added}")).font(mono(SMALL)).color(p().good));
 }
@@ -186,6 +186,7 @@ impl App {
 
     pub(super) fn refresh_side(&mut self) {
         self.side.git_at = None;
+        self.refresh_repos();
     }
 
     pub(super) fn pull_thread(&self) -> Option<Thread> {
@@ -318,7 +319,7 @@ impl App {
     }
 
     fn folder_and_editor_rows(&mut self, ui: &mut Ui) {
-        let Some(dir) = self.side.dir.clone() else { return };
+        let Some(dir) = self.work_dir() else { return };
         let home = std::env::var("HOME").unwrap_or_default();
         let thread = self.focused.as_ref().map(|(_, t)| t);
         let own_folder = thread.is_some_and(|t| t.project.is_empty());
@@ -453,6 +454,15 @@ impl App {
 
     pub(super) fn git_rows(&mut self, ui: &mut Ui) {
         self.poll_switch();
+        if self.picks_repo() {
+            if self.shows(Part::Changes) || self.shows(Part::Branch) {
+                self.repo_rows(ui);
+            }
+            if self.shows(Part::Branch) {
+                self.thread_pr_rows(ui);
+            }
+            return;
+        }
         if self.shows(Part::Branch) {
             self.branch_and_pr_rows(ui);
         }

@@ -327,6 +327,8 @@ pub struct Project {
     pub overrides: Overrides,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub holds_repos: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1701,7 +1703,7 @@ impl State {
         self.projects.iter().filter(move |p| p.parent.as_deref() == Some(main))
     }
     pub fn holds_repos(&self, id: &str) -> bool {
-        self.repos(id).next().is_some()
+        self.project(id).is_some_and(|p| p.holds_repos)
     }
     pub fn full_name(&self, p: &Project) -> String {
         match p.parent.as_deref().and_then(|main| self.project(main)) {
@@ -2333,6 +2335,7 @@ mod tests {
             muted: false,
             overrides: Default::default(),
             parent: None,
+            holds_repos: false,
         };
         let mut st = State { projects: vec![project("a", false), project("b", false), project("closed", true)], ..Default::default() };
         st.threads.push(stub_thread("1", "a", NAMES[0].into(), Status::Idle, true));

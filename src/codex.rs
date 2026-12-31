@@ -2686,6 +2686,24 @@ mod tests {
     }
 
     #[test]
+    fn a_sibling_repo_opens_for_writing_but_not_its_git_or_agent_settings() {
+        let dir = crate::core::tests::TestDir::new();
+        let (core, _, [api, _]) = crate::core::tests::shop(&dir);
+        let id = core.new_thread(&api, Provider::Codex, "default", None);
+        let web = dir.0.join("shop/web").canonicalize().unwrap();
+        let files = |core: &Core| {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            thread_params(t, &thread_dir(&st, t), None, &[], &[], &st.reach(t))["config"]["permissions"]["leo"]["filesystem"].clone()
+        };
+        let access = |files: &Value, path: &str| files[web.join(path).to_string_lossy().trim_end_matches('/')].clone();
+        let open = files(&core);
+        assert_eq!((access(&open, ""), access(&open, ".git"), access(&open, ".claude")), (json!("write"), json!("read"), json!("read")));
+        core.edit(&id, |t| t.walled = true);
+        assert_eq!(access(&files(&core), ""), Value::Null);
+    }
+
+    #[test]
     fn short_replies_reach_developer_instructions_only_when_on() {
         let mut p = json!({});
         set_reply_style(&mut p, false, true);

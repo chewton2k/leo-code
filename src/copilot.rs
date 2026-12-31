@@ -2103,6 +2103,24 @@ mod tests {
     }
 
     #[test]
+    fn a_sibling_repo_opens_for_writing_but_not_its_hooks() {
+        let dir = crate::core::tests::TestDir::new();
+        let (core, _, [api, _]) = crate::core::tests::shop(&dir);
+        let id = core.new_thread(&api, Provider::Copilot, "default", None);
+        let web = dir.0.join("shop/web").canonicalize().unwrap();
+        let own = dir.0.join("shop/api");
+        let files = |open| serde_json::to_value(sandbox(&own.to_string_lossy(), &dir.0.join("tokens"), &[], &core.reach(&id), false, open).unwrap()).unwrap()["userPolicy"]["filesystem"].clone();
+        let has = |files: &Value, list: &str, path: &Path| files[list].as_array().unwrap().contains(&json!(path));
+        let open = files(true);
+        assert!(has(&open, "readwritePaths", &web) && has(&open, "readonlyPaths", &web.join(".git/hooks")));
+        core.edit(&id, |t| t.walled = true);
+        let walled = files(false);
+        assert!(!has(&walled, "readwritePaths", &web));
+        let st = core.lock();
+        assert!(st.walls(st.thread(&id).unwrap(), &dir.0).iter().any(|wall| web.starts_with(wall)));
+    }
+
+    #[test]
     fn calls_to_kept_servers_reach_the_gate_and_unknown_ones_are_refused() {
         let named = |name: &str, known: &[&str]| user_tool(name, &servers(known));
         assert_eq!(named("my-docs-find_page", &["my docs", "my"]).as_deref(), Some("mcp__my docs__find_page"));

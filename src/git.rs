@@ -1921,20 +1921,48 @@ pub fn merge_pr(cwd: &str, url: &str, head: &str) -> Result<(), String> {
 }
 
 pub fn branch_totals(cwd: &str) -> Result<(usize, usize), String> {
-    let base = merge_base(cwd)?;
-    let numstat = git_timed(cwd, &["diff", "--numstat", &base], READ_TIMEOUT)?;
-    let (mut added, mut removed) = (0, 0);
-    for line in numstat.lines() {
-        let mut fields = line.split('\t').map(|n| n.parse::<usize>().unwrap_or(0));
-        added += fields.next().unwrap_or(0);
-        removed += fields.next().unwrap_or(0);
+    let state = lines_since(cwd, &merge_base(cwd)?)?;
+    Ok((state.added, state.removed))
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RepoState {
+    pub branch: Option<String>,
+    pub url: Option<String>,
+    pub files: Vec<(String, char)>,
+    pub added: usize,
+    pub removed: usize,
+    pub changed_at: Option<std::time::SystemTime>,
+}
+
+pub fn repo_state(cwd: &str) -> RepoState {
+    RepoState { branch: current_branch(cwd), url: repo_url(cwd), ..lines_since(cwd, "HEAD").unwrap_or_default() }
+}
+
+fn lines_since(cwd: &str, base: &str) -> Result<RepoState, String> {
+    let mut state = RepoState::default();
+    let tracked = git_timed(cwd, &["diff", "--raw", "--numstat", "--no-renames", "-z", base], READ_TIMEOUT)?;
+    let changed_at = |path: &str| std::fs::metadata(Path::new(cwd).join(path)).and_then(|m| m.modified()).ok();
+    let mut entries = tracked.split_terminator('\0');
+    while let Some(entry) = entries.next() {
+        if entry.starts_with(':') {
+            let Some(path) = entries.next() else { break };
+            state.changed_at = state.changed_at.max(changed_at(path));
+            state.files.push((path.into(), entry.chars().last().unwrap_or('M')));
+            continue;
+        }
+        let mut counts = entry.split('\t').map(|n| n.parse::<usize>().unwrap_or(0));
+        state.added += counts.next().unwrap_or(0);
+        state.removed += counts.next().unwrap_or(0);
     }
     let new = git_timed(cwd, &["ls-files", "--others", "--exclude-standard", "-z"], READ_TIMEOUT)?;
     for path in new.split('\0').filter(|p| !p.is_empty()) {
         let bytes = preview_prefix(&Path::new(cwd).join(path)).unwrap_or_default();
-        added += String::from_utf8_lossy(&bytes).lines().count();
+        state.added += String::from_utf8_lossy(&bytes).lines().count();
+        state.changed_at = state.changed_at.max(changed_at(path));
+        state.files.push((path.into(), 'A'));
     }
-    Ok((added, removed))
+    Ok(state)
 }
 
 /// The merge base of HEAD with the default branch: origin/HEAD, else main, else master.
@@ -2968,6 +2996,24 @@ mod tests {
         assert_eq!(crate::git_log::uncommitted(cwd), Some(2));
         diff_bytes(cwd, &["HEAD"], &[], READ_TIMEOUT).unwrap();
         assert!(!ran("theirs") && !ran("swapped"), "the repository's filter ran");
+    }
+
+    #[test]
+    fn a_repos_state_lists_what_changed_since_its_last_commit() {
+        let dir = TestDir::new();
+        let path = repo(&dir);
+        let cwd = committed(&path, &[("a.txt", b"one\ntwo\n"), ("gone.txt", b"x\n")]);
+        assert!(repo_state(&cwd).files.is_empty());
+        std::fs::write(path.join("a.txt"), "one\n2\n3\n").unwrap();
+        std::fs::remove_file(path.join("gone.txt")).unwrap();
+        std::fs::write(path.join("b c.txt"), "new\n").unwrap();
+        git(&cwd, &["add", "b c.txt"]).unwrap();
+        std::fs::write(path.join("d.txt"), "new\nnew\n").unwrap();
+        let state = repo_state(&cwd);
+        let files: Vec<_> = state.files.iter().map(|(path, status)| (path.as_str(), *status)).collect();
+        assert_eq!(files, [("a.txt", 'M'), ("b c.txt", 'A'), ("gone.txt", 'D'), ("d.txt", 'A')]);
+        assert_eq!((state.added, state.removed), (5, 2));
+        assert!(state.changed_at.is_some());
     }
 
     fn initial_commit(cwd: &str) {

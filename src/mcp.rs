@@ -2402,6 +2402,40 @@ mod tests {
     }
 
     #[test]
+    fn threads_in_one_project_see_each_other_and_hand_work_to_any_repo() {
+        let dir = TestDir::new();
+        let (core, main, [api, web]) = crate::core::tests::shop(&dir);
+        let new = |project: &str| core.new_thread(project, Provider::Claude, "default", None);
+        let (whole, own, other, outside) = (new(&main), new(&api), new(&web), new(&core.open_project("/tmp")));
+        core.edit(&other, |t| {
+            (t.title, t.final_text) = ("Cart".into(), Some("Totals fixed".into()));
+            t.items.push(Item::new(Kind::User, "Fix the cart"));
+        });
+        let call = |id: &str, v: Value| project_call(&core, id, &v);
+        let ids = |id: &str| call(id, json!({"op": "threads"})).unwrap().as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids(&own), [whole.clone(), other.clone()].into());
+        assert_eq!(ids(&whole), [own.clone(), other.clone()].into());
+        let read = call(&own, json!({"op": "read", "id": other})).unwrap();
+        assert_eq!((&read["asked"], &read["answer"], &read["repo"]), (&json!("Fix the cart"), &json!("Totals fixed"), &json!("web")));
+        assert!(call(&own, json!({"op": "read", "id": outside})).is_err());
+        assert!(call(&outside, json!({"op": "threads"})).is_err());
+
+        let repo = |id: &str, name: &str| {
+            let st = core.lock();
+            repo_named(&st, st.thread(id).unwrap(), name).map(|p| p.id.clone())
+        };
+        assert_eq!((repo(&own, "web"), repo(&whole, "shop/API"), repo(&own, "tmp")), (Some(web.clone()), Some(api.clone()), None));
+        core.edit(&other, |t| t.harness.pull.fixing = Some(Default::default()));
+        assert_eq!(ids(&own), [whole.clone()].into());
+        assert!(call(&other, json!({"op": "threads"})).is_err() && repo(&other, "api").is_none());
+        core.edit(&own, |t| t.walled = true);
+        assert!(call(&own, json!({"op": "threads"})).is_err() && repo(&own, "web").is_none());
+        core.edit(&whole, |t| t.walled = true);
+        assert!(call(&whole, json!({"op": "threads"})).is_err());
+        assert_eq!(repo(&whole, "web"), Some(web));
+    }
+
+    #[test]
     fn a_fix_cannot_write_memory_or_see_this_mac() {
         let dir = TestDir::new();
         let (core, id) = crate::core::tests::thread(&dir);

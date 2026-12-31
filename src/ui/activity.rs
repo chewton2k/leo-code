@@ -220,7 +220,18 @@ impl App {
         let font = egui::FontId::proportional(12.0);
         meta.append(word, 0.0, egui::TextFormat::simple(font.clone(), color));
         meta.append(&format!(" · {model} · {} tokens", compact(total(&t.usage))), 0.0, egui::TextFormat::simple(font, p().muted));
-        let clicked = entry(ui, (&face(t), t.provider, color), &t.title, meta, self.thread.as_ref() == Some(&t.id), 0.0).clicked();
+        let selected = self.thread.as_ref() == Some(&t.id);
+        let repo = {
+            let st = self.core.lock();
+            st.project(&t.project).filter(|p| p.parent.is_some()).cloned()
+        };
+        let size = egui::vec2(ui.available_width(), ENTRY);
+        let clicked = ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+            if let Some(repo) = &repo {
+                self.repo_tag(ui, repo);
+            }
+            entry(ui, (&face(t), t.provider, color), &t.title, meta, selected, 0.0).clicked()
+        }).inner;
         let indented = |ui: &mut Ui, content: &mut dyn FnMut(&mut Ui)| {
             ui.horizontal(|ui| {
                 ui.add_space(36.0);

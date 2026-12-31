@@ -1300,7 +1300,7 @@ impl Core {
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
-            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None });
+            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false });
             self.store.save_meta(st);
             id
         })
@@ -1308,12 +1308,17 @@ impl Core {
 
     pub fn open_main_project(&self, path: &str) -> String {
         let main = self.open_project(path);
-        self.find_repos(&main, true);
+        self.update(|st| {
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == main) {
+                (p.holds_repos, p.parent) = (true, None);
+            }
+            self.store.save_meta(st);
+        });
         main
     }
 
     pub fn find_repos(&self, main: &str, reopen: bool) {
-        let Some(folder) = self.lock().project(main).filter(|p| p.parent.is_none()).map(|p| p.path.clone()) else { return };
+        let Some(folder) = self.lock().project(main).filter(|p| p.holds_repos).map(|p| p.path.clone()) else { return };
         let known: Vec<(String, Option<String>, String)> = self.lock().projects.iter().map(|p| (p.path.clone(), p.parent.clone(), p.id.clone())).collect();
         for repo in crate::git::repos_in(&folder) {
             let same = |path: &str| path == repo || std::fs::canonicalize(path).is_ok_and(|a| std::fs::canonicalize(&repo).is_ok_and(|b| a == b));
@@ -1324,7 +1329,7 @@ impl Core {
             };
             let joined = self.update(|st| {
                 let p = st.projects.iter_mut().find(|p| p.id == id)?;
-                p.archived = false;
+                p.archived &= !reopen;
                 let new = p.parent.replace(main.to_string()).is_none();
                 self.store.save_meta(st);
                 Some(new)
@@ -1338,7 +1343,7 @@ impl Core {
     pub fn refresh_repos(&self) {
         let mains: Vec<String> = {
             let st = self.lock();
-            st.projects.iter().filter(|p| !p.archived && st.holds_repos(&p.id)).map(|p| p.id.clone()).collect()
+            st.projects.iter().filter(|p| !p.archived && p.holds_repos).map(|p| p.id.clone()).collect()
         };
         for main in mains {
             self.find_repos(&main, false);
@@ -4669,6 +4674,116 @@ pub(crate) mod tests {
         let project = core.open_project("/tmp");
         let id = core.new_thread(&project, Provider::Codex, "default", None);
         (core, id)
+    }
+
+    pub(crate) fn shop(dir: &Arc<TestDir>) -> (Arc<Core>, String, [String; 2]) {
+        let folder = dir.0.join("shop");
+        for repo in ["api", "web"] {
+            std::fs::create_dir_all(folder.join(repo).join(".git")).unwrap();
+        }
+        let core = dir.core();
+        let main = core.open_main_project(&folder.to_string_lossy());
+        core.find_repos(&main, true);
+        let repos = core.lock().repos(&main).map(|p| p.id.clone()).collect::<Vec<_>>();
+        (core, main, repos.try_into().unwrap())
+    }
+
+    #[test]
+    fn a_project_finds_new_repos_and_a_removed_one_stays_gone() {
+        let dir = TestDir::new();
+        let (core, main, [api, web]) = shop(&dir);
+        let open = || core.lock().repos(&main).filter(|p| !p.archived).map(|p| p.name.clone()).collect::<Vec<_>>();
+        assert_eq!(open(), ["api", "web"]);
+        for made in ["tools/lint/.git", "node_modules/dep/.git", ".cache/.git", "notes"] {
+            std::fs::create_dir_all(dir.0.join("shop").join(made)).unwrap();
+        }
+        core.refresh_repos();
+        assert_eq!(open(), ["api", "web", "lint"]);
+
+        core.remove_project(&api).unwrap();
+        core.refresh_repos();
+        assert_eq!(open(), ["web", "lint"]);
+        core.find_repos(&main, true);
+        assert_eq!(open(), ["api", "web", "lint"]);
+
+        let own = core.new_thread(&web, Provider::Claude, "default", None);
+        core.set_project_archived(&main, true);
+        assert!(open().is_empty());
+        core.set_project_archived(&main, false);
+        assert_eq!(open().len(), 3);
+        core.remove_project(&main).unwrap();
+        let st = core.lock();
+        assert!(st.projects.is_empty() && st.thread(&own).is_none());
+        assert!(dir.0.join("shop/api/.git").is_dir());
+    }
+
+    #[test]
+    fn a_repo_already_open_brings_its_threads_and_memory_into_the_project() {
+        let dir = TestDir::new();
+        let folder = dir.0.join("shop");
+        std::fs::create_dir_all(folder.join("api/.git")).unwrap();
+        let core = dir.core();
+        let api = core.open_project(&folder.join("api").to_string_lossy());
+        let own = core.new_thread(&api, Provider::Claude, "default", None);
+        core.memory.put(&core.store, &api, Some("decisions"), "db", "postgres", vec![], "", false).unwrap();
+        let main = core.open_main_project(&folder.to_string_lossy());
+        core.find_repos(&main, true);
+        let st = core.lock();
+        assert_eq!((st.project(&api).unwrap().parent.as_ref(), st.thread(&own).map(|t| t.project.as_str())), (Some(&main), Some(api.as_str())));
+        drop(st);
+        let kept = |project: &str| core.memory.list(&core.store, project, Some("decisions"), "", 10).unwrap().len();
+        assert_eq!((kept(&main), kept(&api)), (1, 0));
+    }
+
+    #[test]
+    fn a_folder_that_is_one_repo_never_gains_repos() {
+        let dir = TestDir::new();
+        let folder = dir.0.join("app");
+        std::fs::create_dir_all(folder.join(".git")).unwrap();
+        std::fs::create_dir_all(folder.join("vendor/lib/.git")).unwrap();
+        let core = dir.core();
+        let id = core.open_project(&folder.to_string_lossy());
+        core.refresh_repos();
+        core.find_repos(&id, true);
+        assert_eq!(core.lock().projects.len(), 1);
+        assert!(!core.lock().holds_repos(&id));
+    }
+
+    #[test]
+    fn a_thread_reaches_its_sibling_repos_unless_it_is_confined() {
+        let dir = TestDir::new();
+        let (core, main, [api, web]) = shop(&dir);
+        let folder = |repo: &str| dir.0.join("shop").join(repo).canonicalize().unwrap();
+        let new = |project: &str, parent: Option<&str>| core.new_thread(project, Provider::Claude, "default", parent);
+        let whole = new(&main, None);
+        let own = new(&api, None);
+        let worker = new(&api, Some(&own));
+        assert_eq!(core.reach(&whole).open, [folder("api"), folder("web")]);
+        assert_eq!(core.reach(&own).open, [folder("web")]);
+        assert_eq!(core.reach(&worker).open, [folder("web")]);
+        assert!(core.reach(&own).read_only(&[".git/config"]).any(|p| p == folder("web").join(".git/config")));
+        let note = |id: &str| {
+            let st = core.lock();
+            st.project_note(st.thread(id).unwrap())
+        };
+        assert!(note(&own).is_some_and(|n| n.contains("web") && n.contains("leo.project")));
+
+        let confined: [fn(&mut Thread); 3] = [|t| t.walled = true, |t| t.scout = true, |t| t.harness.pull.fixing = Some(Default::default())];
+        for confine in confined {
+            for project in [&main, &api] {
+                let id = new(project, None);
+                core.edit(&id, confine);
+                assert!(core.reach(&id).open.is_empty());
+            }
+        }
+        let fixing = new(&api, None);
+        core.edit(&fixing, |t| t.harness.pull.fixing = Some(Default::default()));
+        assert_eq!(note(&fixing), None);
+
+        core.set_project_archived(&web, true);
+        assert!(core.reach(&own).open.is_empty());
+        let alone = new(&core.open_project("/tmp"), None);
+        assert_eq!(core.reach(&alone), Default::default());
     }
 
     fn peer(id: &str, parent: Option<&str>, status: Status, paths: &[&str]) -> Thread {

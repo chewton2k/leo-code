@@ -781,7 +781,7 @@ impl App {
     pub(super) fn open_in_editor(&mut self, ctx: &egui::Context, rel: String) {
         self.show_changes = true;
         self.editor.tab = RightTab::Code;
-        let root = self.git_dir();
+        let root = self.code_dir();
         self.editor.reset_root(ctx, root.clone());
         let Some(root) = root else { return };
         if self.editor.root.as_deref() == Some(root.as_str()) && self.editor.open_path.as_deref() == Some(rel.as_str()) {
@@ -1077,12 +1077,10 @@ impl App {
 
     fn editor_tree(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let mut pick = None;
-        let git_status: HashMap<String, char> = self
-            .changes
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
-            .map(|v| v.staged.iter().chain(&v.files).map(|f| (f.path.clone(), f.status)).collect())
-            .unwrap_or_default();
+        let mut git_status = self.code_dir().map(|root| self.repo_marks(&root)).unwrap_or_default();
+        if let Some(Ok(v)) = &self.changes {
+            git_status.extend(v.staged.iter().chain(&v.files).map(|f| (self.in_code_dir(&f.path), f.status)));
+        }
         Frame::new().inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let pad = ((28.0 - ui.text_style_height(&egui::TextStyle::Body)) / 2.0).round() as i8;
@@ -1551,7 +1549,7 @@ impl App {
 
     fn code_content(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        let root = self.git_dir();
+        let root = self.code_dir();
         self.editor.reset_root(&ctx, root);
         self.tick_editor(&ctx);
         if self.editor.root.is_some() && !self.editor.files_loaded && self.editor.files_job.is_none() {
@@ -1581,13 +1579,33 @@ impl App {
         self.editor_surface(ui, &ctx, false);
     }
     /// The focused thread's own directory (an isolated worker's worktree), else the project path.
-    pub(super) fn git_dir(&self) -> Option<String> {
+    pub(super) fn work_dir(&self) -> Option<String> {
         let st = self.core.lock();
         if let Some(id) = &self.thread {
             let t = st.thread(id)?;
             return (!t.worktree_pending).then(|| thread_dir(&st, t)).filter(|dir| !dir.is_empty());
         }
         self.project.as_ref().and_then(|id| st.project(id)).map(|p| p.path.clone())
+    }
+
+    /// The repository the Git views show: the picked one in a project that holds several, else the working folder.
+    pub(super) fn git_dir(&self) -> Option<String> {
+        let own = self.work_dir()?;
+        Some(self.picked_repo(&self.core.lock()).map_or(own, |repo| repo.path.clone()))
+    }
+
+    fn code_dir(&self) -> Option<String> {
+        let (own, shown) = (self.work_dir()?, self.git_dir()?);
+        Some(if std::path::Path::new(&shown).starts_with(&own) { own } else { shown })
+    }
+
+    fn in_code_dir(&self, path: &str) -> String {
+        let inner = self.code_dir().zip(self.git_dir()).and_then(|(root, shown)| Some(std::path::Path::new(&shown).strip_prefix(root).ok()?.join(path)));
+        inner.map_or_else(|| path.to_owned(), |path| path.to_string_lossy().into_owned())
+    }
+
+    fn git_owner(&self) -> Option<String> {
+        self.thread.clone().filter(|_| self.picked_repo(&self.core.lock()).is_none())
     }
 
     pub(super) fn git_every(&self, fast: Duration) -> Duration {
@@ -1613,10 +1631,14 @@ impl App {
             return;
         }
         self.note_activity(ctx);
+        if self.side.card || self.show_changes {
+            self.poll_repos(ctx);
+        }
         let path = self.git_dir();
-        if path != self.git_project || self.thread != self.git_thread {
+        let owner = self.git_owner();
+        if path != self.git_project || owner != self.git_thread {
             let previous = notes_id(&self.git_project, &self.git_thread).with("commit");
-            let next = notes_id(&path, &self.thread).with("commit");
+            let next = notes_id(&path, &owner).with("commit");
             ctx.data_mut(|data| {
                 if !self.commit_msg.is_empty() {
                     data.insert_temp(previous, std::mem::take(&mut self.commit_msg));
@@ -1624,7 +1646,7 @@ impl App {
                 self.commit_msg = data.remove_temp::<String>(next).unwrap_or_default();
             });
             self.git_project = path;
-            self.git_thread = self.thread.clone();
+            self.git_thread = owner;
             self.changes = None;
             self.changes_at = None;
             self.changes_job = None;
@@ -2132,6 +2154,28 @@ impl App {
             }
             RightTab::Changes => {}
         }
+        let (before, after) = self.repo_heads();
+        if !after.is_empty() {
+            egui::Panel::bottom("repos-after").frame(Frame::new().inner_margin(Margin::symmetric(8, 4))).show_separator_line(true).resizable(false).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(176.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    for repo in &after {
+                        self.repo_head(ui, repo, false);
+                    }
+                });
+            });
+        }
+        if let Some((open, closed)) = before.split_last() {
+            Frame::new().inner_margin(Margin { left: 8, right: 8, bottom: 6, ..Default::default() }).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                egui::ScrollArea::vertical().id_salt("repos-before").max_height(176.0).show(ui, |ui| {
+                    for repo in closed {
+                        self.repo_head(ui, repo, false);
+                    }
+                });
+                self.repo_head(ui, open, true);
+            });
+        }
         let wide = self.editor.expanded && ui.available_width() >= MASTER_DETAIL && !(files.is_empty() && staged.is_empty());
         let scope = store.with("all-changes");
         let all = ui.data(|d| d.get_temp::<bool>(scope)).unwrap_or(false);
@@ -2248,6 +2292,7 @@ impl App {
         }
         self.changes = changes;
         if let Some(path) = open_editor_path {
+            let path = self.in_code_dir(&path);
             self.open_in_editor(ui.ctx(), path);
         }
     }
@@ -2805,7 +2850,7 @@ impl App {
             return self.git_thread.clone();
         }
         let (project, holder) = self.project_review.as_ref()?;
-        if self.project.as_ref() != Some(project) {
+        if self.git_project_id().as_ref() != Some(project) {
             return None;
         }
         self.core.ensure_loaded(holder);
@@ -2926,12 +2971,12 @@ impl App {
     }
 
     fn ask_reviewer(&mut self, by: Provider, own: Provider, view: &crate::git::ChangeView) {
-        let thread = match (self.review_thread(), &self.project) {
+        let thread = match (self.review_thread(), self.git_project_id()) {
             (Some(thread), _) => thread,
             (None, Some(project)) => {
-                let id = self.core.new_thread(project, own, "default", None);
+                let id = self.core.new_thread(&project, own, "default", None);
                 self.core.edit(&id, |t| t.title = "Review the changes".into());
-                self.project_review = Some((project.clone(), id.clone()));
+                self.project_review = Some((project, id.clone()));
                 id
             }
             (None, None) => return,

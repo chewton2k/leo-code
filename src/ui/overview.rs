@@ -156,13 +156,21 @@ impl App {
             });
         });
         self.hot.insert("branch", row.rect);
+        let width = (row.rect.width() - 12.0).max(200.0);
+        self.branch_popup(ui, &row, width);
+    }
+
+    pub(super) fn picks_repo(&self) -> bool {
+        self.picked_repo(&self.core.lock()).is_some()
+    }
+
+    pub(super) fn branch_popup(&mut self, ui: &Ui, row: &egui::Response, width: f32) {
         if row.clicked() {
-            let found = self.side.dir.clone().map(|dir| spawn_job(ui.ctx(), move || crate::git::branch_rows(&dir)));
+            let found = self.git_dir().map(|dir| spawn_job(ui.ctx(), move || crate::git::branch_rows(&dir)));
             self.side.branches.query.clear();
             (self.side.branches.rows, self.side.branches.job, self.side.branches.focus) = (None, found, true);
         }
-        let width = (row.rect.width() - 12.0).max(200.0);
-        egui::Popup::menu(&row).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(width).show(|ui| self.branch_menu(ui));
+        egui::Popup::menu(row).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(width).show(|ui| self.branch_menu(ui));
     }
 
     fn folder_busy(&self, dir: &str) -> bool {
@@ -263,16 +271,22 @@ impl App {
     }
 
     pub(super) fn thread_pr_rows(&mut self, ui: &mut Ui) {
-        let Some(repo) = self.home_repo() else { return };
+        let several = self.picks_repo();
         let Some(dir) = self.side.dir.clone() else { return };
-        let prefix = format!("{}/pull/", repo.trim_end_matches('/')).to_lowercase();
-        let on_branch = self.branch_pr().map(|pr| pr.url);
         let (mut links, _) = self.family_links(ui.ctx(), false);
-        links.retain(|l| l.to_lowercase().starts_with(&prefix) && on_branch.as_ref() != Some(l));
+        if several {
+            links.retain(|l| self.repo_of(l).is_some());
+        } else {
+            let Some(repo) = self.home_repo() else { return };
+            let prefix = format!("{}/pull/", repo.trim_end_matches('/')).to_lowercase();
+            let on_branch = self.branch_pr().map(|pr| pr.url);
+            links.retain(|l| l.to_lowercase().starts_with(&prefix) && on_branch.as_ref() != Some(l));
+        }
         links.sort_by_key(|l| std::cmp::Reverse(l.rsplit('/').next().and_then(|n| n.parse::<u64>().ok())));
         let shown = links.len().min(if self.extras.all_prs { PRS_OPEN } else { PRS_FOLDED });
         for url in &links[..shown] {
-            self.thread_pr_row(ui, &dir, url);
+            let repo = self.repo_of(url).filter(|_| several);
+            self.thread_pr_row(ui, repo.as_ref().map_or(&dir, |repo| &repo.path), url, repo.as_ref());
         }
         if links.len() > PRS_FOLDED {
             let open = self.extras.all_prs;
@@ -284,7 +298,7 @@ impl App {
         }
     }
 
-    fn thread_pr_row(&mut self, ui: &mut Ui, dir: &str, url: &str) {
+    fn thread_pr_row(&mut self, ui: &mut Ui, dir: &str, url: &str, repo: Option<&Project>) {
         let brief = self.extras.briefs.entry(url.to_string()).or_default();
         if let Some(result) = brief.job.as_ref().and_then(details::take) {
             brief.job = None;
@@ -312,7 +326,13 @@ impl App {
                 (format!("#{number} {state}"), icon::GIT_PULL_REQUEST, p().faint, None)
             }
         };
-        let row = line(ui, &title, glyph, color, |ui| name(ui, &title));
+        let row = line(ui, &title, glyph, color, |ui| match repo {
+            Some(repo) => right(ui, |ui| {
+                self.repo_tag(ui, repo);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| name(ui, &title));
+            }),
+            None => name(ui, &title),
+        });
         let mut clicked = row.on_hover_text(format!("{title} (open in Leo)")).clicked();
         if let Some((glyph, color, text)) = checks {
             let under = ui.horizontal(|ui| {

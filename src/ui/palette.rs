@@ -431,7 +431,7 @@ impl App {
                             _ => "No matching commands or threads.",
                         }
                     } else {
-                        palette.search(ctx, self.git_dir(), edit.changed())
+                        palette.search(ctx, self.work_dir(), edit.changed())
                     };
                     let items = palette.results.as_deref().unwrap_or_default();
                     let mut sel = palette.sel;

@@ -1244,7 +1244,7 @@ impl App {
     fn thread_of(&self, branches: &[String]) -> Option<Made> {
         let [branch] = branches else { return None };
         let st = self.core.lock();
-        let project = self.project.as_deref()?;
+        let project = self.picked_repo(&st).map(|p| p.id.as_str()).or(self.project.as_deref())?;
         let found = st.threads.iter().filter(|t| t.project == project && !t.worktree_pending && !t.is_side_chat()).find(|t| {
             t.cwd.as_deref().is_some_and(|cwd| (cwd.contains("/.leo/worktrees/") || st.worktree_branches.contains_key(cwd)) && st.branch_of(cwd) == *branch)
         })?;
@@ -1252,9 +1252,12 @@ impl App {
     }
 
     pub(super) fn git_history_content(&mut self, ui: &mut Ui) {
+        if !self.project_repos().is_empty() {
+            Frame::new().inner_margin(Margin { left: 16, right: 16, bottom: 6, ..Default::default() }).show(ui, |ui| self.repo_picker(ui, false));
+        }
         let mut state = std::mem::take(&mut self.git_history);
         let mut hot = std::mem::take(&mut self.hot);
-        state.poll(ui.ctx(), self.git_dir(), self.project.clone().unwrap_or_default(), self.git_every(READ_EVERY));
+        state.poll(ui.ctx(), self.git_dir(), self.git_project_id().unwrap_or_default(), self.git_every(READ_EVERY));
         let act = self.git_history_ui(ui, &mut state, &mut hot);
         (self.git_history, self.hot) = (state, hot);
         match act {

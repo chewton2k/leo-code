@@ -43,6 +43,7 @@ mod picker;
 mod preview;
 mod pr_helper;
 mod remote_view;
+mod repos;
 mod review;
 mod shells;
 mod activity;
@@ -275,6 +276,7 @@ pub struct App {
     pulls: activity::Pulls,
     pull_browser: pr_helper::Browser,
     git_history: git_history::GitHistory,
+    repos: repos::Repos,
     quitting: bool,
     quit_shortcut: QuitShortcut,
     first_frame: bool,
@@ -540,6 +542,7 @@ impl App {
             pulls: Default::default(),
             pull_browser: Default::default(),
             git_history: Default::default(),
+            repos: Default::default(),
             quitting: false,
             quit_shortcut: QuitShortcut::default(),
             first_frame: true,

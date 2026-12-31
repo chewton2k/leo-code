@@ -2099,6 +2099,20 @@ read -r line; ok '{"stopReason":"end_turn","usage":{}}'; next
     }
 
     #[test]
+    fn a_delete_in_a_sibling_repo_is_judged_like_one_in_its_own() {
+        let dir = TestDir::new();
+        let core = dir.core();
+        let id = core.new_thread(&core.open_project("/opt/shop/api"), Provider::Agy, "default", None);
+        let thread = core.lock().thread(&id).unwrap().summary();
+        let judge = |repos: &[PathBuf]| {
+            let (shared, fields) = shared_tool("run_command", &json!({"CommandLine": "rm -rf /opt/shop/web/dist"}), false);
+            judged(&thread, "run_command", &shared, &fields, "/opt/shop/api", repos, None)
+        };
+        assert!(!matches!(judge(&["/opt/shop/web".into()]), Verdict::Block(_)));
+        assert!(matches!(judge(&[]), Verdict::Block(_)));
+    }
+
+    #[test]
     fn tools_are_judged_by_what_they_do() {
         let dir = TestDir::new();
         let core = dir.core();
