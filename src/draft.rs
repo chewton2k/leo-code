@@ -55,6 +55,9 @@ pub(crate) fn title(reply: &str) -> Option<String> {
 
 /// One question to the provider's small model, without tools, project files or a saved session.
 fn small_model(core: &Core, provider: Provider, prompt: &str) -> Result<String, String> {
+    if provider == Provider::Copilot {
+        return Err("Copilot cannot draft commits or pull requests. Choose Claude or Codex.".into());
+    }
     let codex = crate::mcp::codex_tier_model(core, "small");
     let (_, model, effort) = crate::mcp::route("small", Some(provider), &codex)?;
     let path = core.lock().settings.prefs(provider).path.clone();
@@ -71,6 +74,7 @@ fn small_model(core: &Core, provider: Provider, prompt: &str) -> Result<String, 
             }
             command.arg("-");
         }
+        Provider::Copilot => unreachable!(),
         Provider::Agy => {
             command.args(crate::agy::reader_args(&[], &[]));
             command.args(["--model", crate::agy::family(model), "--effort", effort]);
@@ -127,7 +131,8 @@ mod tests {
         let codex = fake("codex", "case \"$*\" in *read-only*'--disable shell_tool'*) ;; *) exit 1;; esac\ngrep -q 'evil; rm' || exit 1\necho 'Retry uploads.'");
         let agy = fake("agy", "case \"$*\" in *--sandbox*'command(*)'*'read_file(*)'*'--print='*'evil; rm'*) ;; *) exit 1;; esac\ngrep -qF '\"matcher\":\".*\"' .agents/hooks.json || exit 1\necho '{\"status\":\"SUCCESS\",\"response\":\"Retry uploads\"}'");
         core.update(|st| (st.settings.claude.path, st.settings.codex.path, st.settings.agy.path) = (claude, codex, agy));
-        for provider in Provider::ALL {
+        assert!(commit(&core, Provider::Copilot, "x").unwrap_err().contains("cannot draft"));
+        for provider in Provider::ALL.into_iter().filter(|p| *p != Provider::Copilot) {
             assert_eq!(commit(&core, provider, "evil; rm").as_deref(), Ok("Retry uploads"), "{provider:?}");
         }
         let broken = fake("claude", "echo no >&2; exit 1");

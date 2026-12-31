@@ -31,6 +31,7 @@ fn catalog(st: &State) -> Vec<Model> {
             Provider::Claude => owned(provider, CLAUDE_MODELS),
             Provider::Codex => listed(provider, &st.codex_models),
             Provider::Agy if st.agy_models.is_empty() => owned(provider, AGY_MODELS),
+            Provider::Copilot => listed(provider, &crate::copilot::models(st)),
             Provider::Agy => listed(provider, &st.agy_models),
         })
         .collect()
@@ -62,7 +63,9 @@ impl App {
     }
 
     pub(super) fn model_menu(&mut self, ui: &mut Ui, approvals: bool, allowed: &[Provider]) {
-        if !self.provider.efforts().contains(&self.effort.as_str()) {
+        if self.provider.efforts().is_empty() {
+            self.effort.clear();
+        } else if !self.provider.efforts().contains(&self.effort.as_str()) {
             self.effort = "high".into();
         }
         let (label, codex_enabled, agy_enabled) = {
@@ -85,6 +88,9 @@ impl App {
             if codex_enabled && allowed.contains(&Provider::Codex) {
                 crate::codex::load_models(&self.core);
             }
+            if allowed.contains(&Provider::Copilot) && self.core.lock().settings.copilot.enabled {
+                self.core.load_usage(Provider::ALL.map(|p| p == Provider::Copilot));
+            }
             if agy_enabled && allowed.contains(&Provider::Agy) {
                 crate::agy::load_models(&self.core);
             }
@@ -100,13 +106,13 @@ impl App {
     }
 
     fn picker_panel(&mut self, ui: &mut Ui, id: egui::Id, approvals: bool, allowed: &[Provider]) {
-        let (mut models, mut settings, walled, agy) = {
+        let (mut models, mut settings, walled, blocked) = {
             let st = self.core.lock();
             let thread = self.thread.as_ref().filter(|_| !self.show_settings).and_then(|id| st.thread(id));
-            (catalog(&st), st.settings.clone(), thread.is_some_and(|t| t.walled), thread.is_none_or(|t| t.allows(Provider::Agy)))
+            (catalog(&st), st.settings.clone(), thread.is_some_and(|t| t.walled), thread.map_or_else(Vec::new, |t| Provider::ALL.into_iter().filter(|p| !t.allows(*p)).collect::<Vec<_>>()))
         };
         for by in Provider::ALL {
-            if !allowed.contains(&by) || (by == Provider::Agy && !agy) {
+            if !allowed.contains(&by) || blocked.contains(&by) {
                 settings.prefs_mut(by).enabled = false;
             }
         }
@@ -214,6 +220,7 @@ impl App {
                 Provider::Claude => "picker-claude",
                 Provider::Codex => "picker-codex",
                 Provider::Agy => "picker-agy",
+                Provider::Copilot => "picker-copilot",
             };
             self.hot.insert(hot, tab.rect);
             if tab.on_hover_text(provider.short_label()).clicked() {
@@ -342,6 +349,7 @@ impl App {
     }
 
     fn picker_efforts(&mut self, ui: &mut Ui, models: &[Model], settings: &crate::state::Settings, provider: Provider) {
+        if provider.efforts().is_empty() { return; }
         let own = &settings.prefs(provider).effort;
         let default = if own.is_empty() && provider == settings.provider() { &settings.effort } else { own };
         let labels: Vec<String> = provider.efforts().iter().map(|effort| effort_label(effort)).collect();
@@ -416,7 +424,7 @@ mod tests {
             let lock = store.lock().unwrap();
             let core = Core::new(store, || {});
             core.update(|st| {
-                for prefs in [&mut st.settings.claude, &mut st.settings.codex, &mut st.settings.agy] {
+                for prefs in [&mut st.settings.claude, &mut st.settings.codex, &mut st.settings.agy, &mut st.settings.copilot] {
                     prefs.path = "/bin/echo".into();
                 }
             });
@@ -424,7 +432,7 @@ mod tests {
             std::fs::create_dir_all(&folder).unwrap();
             let project = core.open_project(&folder.to_string_lossy());
             let mut app = App::new(core, lock, Default::default());
-            app.signed_in = [true; 3];
+            app.signed_in = [true; Provider::ALL.len()];
             (app.project, app.composing) = (Some(project), true);
             let ctx = egui::Context::default();
             crate::theme::install(&ctx);

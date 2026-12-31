@@ -12,14 +12,15 @@ pub(super) fn plan(st: &State, t: &Thread) -> Option<Checks> {
     t.harness.once.clone().or_else(|| Some(project.checks.clone())).filter(|c| !c.is_off())
 }
 
-fn reviewer(st: &State, by: ReviewBy, author: Provider) -> Option<Provider> {
+fn reviewer(st: &State, by: ReviewBy, author: &Thread) -> Option<Provider> {
     match by {
         ReviewBy::Off => None,
-        ReviewBy::Auto => super::auto_reviewer(st, author, |_| true).or(Some(super::review::reviewer_for(author))),
+        ReviewBy::Auto => super::auto_reviewer(st, author.provider, |p| author.independent(p))
+            .or_else(|| (author.provider != Provider::Copilot).then(|| super::review::reviewer_for(author.provider))),
         ReviewBy::Claude => Some(Provider::Claude),
         ReviewBy::Codex => Some(Provider::Codex),
         ReviewBy::Agy => Some(Provider::Agy),
-    }
+    }.filter(|&p| author.independent(p))
 }
 
 pub(crate) fn fix_request(cmd: &str, output: &str) -> String {
@@ -123,7 +124,7 @@ impl Core {
                 return;
             }
             let base = last_request(&t.items).and_then(|i| i.snapshot.as_deref()).and_then(|s| s.split('@').next()).map(str::to_owned);
-            let then = reviewer(&st, plan.review, t.provider);
+            let then = reviewer(&st, plan.review, t);
             (plan, dir, base, t.harness.edited, then)
         };
         let (core, thread) = (self.clone(), thread.to_string());
@@ -134,6 +135,9 @@ impl Core {
             }
             if !plan.command.is_empty() && !core.run_check(&thread, turn, &dir, None, &plan.command, then) {
                 return;
+            }
+            if then.is_none() && plan.review != ReviewBy::Off && core.still(&thread, turn) {
+                core.notice(&thread, "Review skipped. No enabled reviewer with a verified different model family.");
             }
             if let (Some(by), Some(files)) = (then, files)
                 && core.still(&thread, turn)
@@ -227,6 +231,29 @@ mod tests {
         let mut i = Item::new(Kind::Tool, text);
         (i.done, i.detail) = (true, detail.into());
         i
+    }
+
+    #[test]
+    fn auto_review_runs_with_one_provider_and_stays_independent_for_copilot() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let project = core.open_project(dir.0.to_str().unwrap());
+        core.update(|st| {
+            st.settings.codex.enabled = false;
+            st.settings.agy.enabled = false;
+        });
+        let claude = core.new_thread(&project, Provider::Claude, "claude-sonnet-5-6", None);
+        let copilot = core.new_thread(&project, Provider::Copilot, "copilot:auto", None);
+        let ask = |id: &str| {
+            let st = core.lock();
+            reviewer(&st, ReviewBy::Auto, st.thread(id).unwrap())
+        };
+        assert_eq!(ask(&claude), Some(Provider::Claude));
+        assert_eq!(ask(&copilot), None);
+        core.edit(&copilot, |t| t.served_models = vec!["gpt-5".into()]);
+        assert_eq!(ask(&copilot), Some(Provider::Claude));
+        core.edit(&copilot, |t| t.served_models.push("claude-sonnet".into()));
+        assert_eq!(ask(&copilot), None);
     }
 
     #[test]

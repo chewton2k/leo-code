@@ -189,7 +189,7 @@ pub struct Remote {
     #[cfg(test)]
     pr_post_mock: Mutex<Option<PrPostMock>>,
     #[cfg(test)]
-    usage_hook: Mutex<Option<std::sync::mpsc::Sender<[bool; 3]>>>,
+    usage_hook: Mutex<Option<std::sync::mpsc::Sender<[bool; Provider::ALL.len()]>>>,
 }
 
 impl Remote {
@@ -1372,6 +1372,7 @@ fn valid_models(state: &State, provider: Provider) -> Vec<(String, String)> {
         Provider::Codex => state.codex_models.clone(),
         Provider::Agy if state.agy_models.is_empty() => AGY_MODELS.iter().map(|(id, name)| ((*id).into(), (*name).into())).collect(),
         Provider::Agy => state.agy_models.clone(),
+        Provider::Copilot => crate::copilot::models(state),
     }
 }
 
@@ -1409,6 +1410,7 @@ fn providers_json(state: &State) -> Vec<Value> {
                 "id": p.name(),
                 "label": p.label(),
                 "short": p.short_label(),
+                "canWall": p.can_wall(), "canFix": p.can_fix(), "canSteer": p.supports_steer(),
                 "models": model_rows,
                 "efforts": effort_rows,
                 "defaultModel": default_model,
@@ -1779,9 +1781,10 @@ fn set_cached_totals(remote: &Remote, cwd: &str, found: Option<(usize, usize)>) 
     map.insert(cwd.to_string(), (Instant::now(), false, found));
 }
 
-fn plan_offer_json(state: &State, signed: [bool; 3], t: &Thread) -> Value {
+fn plan_offer_json(state: &State, signed: [bool; Provider::ALL.len()], t: &Thread) -> Value {
     let Some(steps) = crate::core::opinion::plan_offer(t) else { return Value::Null };
-    let reviewers = crate::core::pr_helper::available(&state.settings, signed, false);
+    let mut reviewers = crate::core::pr_helper::available(&state.settings, signed, false);
+    reviewers.retain(|&p| t.independent(p));
     let Some(by) = crate::core::auto_reviewer(state, t.provider, |p| reviewers.contains(&p)) else {
         return Value::Null;
     };
@@ -1792,7 +1795,7 @@ fn plan_offer_json(state: &State, signed: [bool; 3], t: &Thread) -> Value {
     })
 }
 
-fn opened(core: &Arc<Core>, remote: &Remote, state: &State, signed: [bool; 3], t: &Thread) -> Value {
+fn opened(core: &Arc<Core>, remote: &Remote, state: &State, signed: [bool; Provider::ALL.len()], t: &Thread) -> Value {
     let workers = state.descendants(&t.id).iter().filter(|w| state.thread(w).is_some_and(Thread::busy)).count();
     let cwd = crate::state::thread_dir(state, t);
     let home = std::env::var("HOME").unwrap_or_default();
@@ -3834,7 +3837,7 @@ fn cached_pull_view(remote: &Remote, project: &str, cwd: &str, number: Option<u6
     Ok(info)
 }
 
-fn pr_signed_in(core: &Arc<Core>, remote: &Remote) -> [bool; 3] {
+fn pr_signed_in(core: &Arc<Core>, remote: &Remote) -> [bool; Provider::ALL.len()] {
     #[cfg(not(test))]
     {
         let should_check = {
@@ -3846,13 +3849,13 @@ fn pr_signed_in(core: &Arc<Core>, remote: &Remote) -> [bool; 3] {
             due
         };
         if should_check {
-            let paths = {
+            let (paths, copilot) = {
                 let st = core.lock();
-                [st.settings.claude.path.clone(), st.settings.codex.path.clone(), st.settings.agy.path.clone()]
+                (Provider::ALL.map(|p| st.settings.prefs(p).path.clone()), st.settings.copilot.enabled)
             };
             let core_bg = core.clone();
             std::thread::spawn(move || {
-                core_bg.set_signed_in(crate::ui::check_signed_in(paths));
+                core_bg.set_signed_in(crate::ui::check_signed_in(paths, copilot));
             });
         }
     }
@@ -3938,7 +3941,7 @@ fn pr_fix_eligibility(core: &Core, id: &str, cwd: &str, pull: &crate::github::Pu
         } else if !crate::core::pulls::may_watch(t) {
             Err((403, "leo does not run fixes in this kind of thread."))
         } else if !t.provider.can_fix() {
-            Err((409, "Antigravity cannot run a fix. Switch this thread to Claude or Codex."))
+            Err((409, "This provider cannot run an isolated fix. Switch this thread to Claude or Codex."))
         } else if !st.settings.prefs(t.provider).enabled {
             Err((409, "This provider is turned off in Settings."))
         } else if st.working(&t.id) || !t.queue.is_empty() || t.resume_at.is_some() {
@@ -4757,7 +4760,7 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                         let state = core.lock();
                         let t = visible(&state, id).ok_or(404u16)?;
                         let allowed = crate::core::pr_helper::available(&state.settings, signed, false);
-                        if !allowed.contains(&by) {
+                        if !allowed.contains(&by) || !t.independent(by) {
                             return Err(409);
                         }
                         let offer = crate::core::opinion::plan_offer(t).is_some();
@@ -6138,6 +6141,13 @@ mod tests {
         assert_eq!(code, 200);
         let providers = listed["providers"].as_array().unwrap();
         assert_eq!(providers.len(), 3);
+        r.core.update(|st| st.settings.copilot.enabled = true);
+        let rows = r.get("/api/threads").1;
+        let copilot = rows["providers"].as_array().unwrap().iter().find(|p|p["id"]=="copilot").unwrap();
+        assert_eq!(copilot["models"][0]["id"], "copilot:auto");
+        assert_eq!(copilot["canWall"], false);
+        assert_eq!(r.post("model", json!({"provider":"copilot","model":"copilot:auto"})), 202);
+        assert_eq!(r.post("model", json!({"provider":"copilot","model":"gpt-test"})), 400);
         assert!(providers.iter().any(|p| p["id"] == "claude" && p["models"].as_array().unwrap().iter().any(|m| m["id"] == "claude-sonnet-5-6")));
         assert!(providers.iter().any(|p| p["id"] == "codex" && p["models"][0]["id"] == "gpt-test"));
         assert!(providers.iter().any(|p| p["id"] == "agy" && p["efforts"].as_array().unwrap().iter().any(|e| e["id"] == "medium")));
@@ -6167,6 +6177,7 @@ mod tests {
         r.core.cancel(&created);
 
         r.core.edit(&r.id, |t| t.walled = true);
+        assert_eq!(r.post("model", json!({"provider":"copilot","model":"copilot:auto"})), 403);
         assert_eq!(r.post("model", json!({"provider": "agy", "model": "gemini-helium", "effort": "medium"})), 403);
         assert_eq!(r.core.lock().thread(&r.id).unwrap().provider, Provider::Claude);
         r.core.edit(&r.id, |t| t.status = Status::Running);
@@ -6347,7 +6358,7 @@ mod tests {
 
         let (code, first) = r.get("/api/usage?refresh=1");
         assert_eq!(code, 200);
-        assert_eq!(requests.try_recv().unwrap(), [true, true, false]);
+        assert_eq!(requests.try_recv().unwrap(), [true, true, false, false]);
         assert_eq!(first["refreshing"], false);
         assert_eq!(first["failed"], json!([]));
         assert!(first["updatedAt"].is_null());
@@ -6367,11 +6378,11 @@ mod tests {
         assert!(done["updatedAt"].as_i64().is_some());
 
         r.core.update(|st| st.settings.codex.enabled = false);
-        r.core.set_signed_in([true, true, false]);
+        r.core.set_signed_in([true, true, false, false]);
         *r.core.remote.get().unwrap().usage_refresh.lock().unwrap() = Instant::now().checked_sub(USAGE_REFRESH_COOLDOWN);
         let (code, data) = r.get("/api/usage?refresh=1");
         assert_eq!(code, 200);
-        assert_eq!(requests.try_recv().unwrap(), [true, false, false]);
+        assert_eq!(requests.try_recv().unwrap(), [true, false, false, false]);
         assert!(data["providers"].as_array().unwrap().iter().all(|p| p["id"] != "codex"));
     }
 
@@ -7933,7 +7944,7 @@ mod tests {
         std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
         r.core.update(|st| st.settings.codex.path = fake.to_string_lossy().into_owned());
-        r.core.set_signed_in([true, true, false]);
+        r.core.set_signed_in([true, true, false, false]);
         let remote = r.core.remote.get().unwrap();
         let look = remote.add_device(&r.core, Level::Look).0;
 
@@ -8824,7 +8835,7 @@ mod tests {
         let repo = r._dir.0.join("repo-pr-levels");
         init_git_repo(&repo);
         r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().to_string()));
-        r.core.set_signed_in([true, true, false]);
+        r.core.set_signed_in([true, true, false, false]);
         let project = r.core.lock().thread(&r.id).unwrap().project.clone();
         let info = crate::github::PullInfo {
             pr: sample_pr("aaaa1111bbbb", "OPEN", vec![]),
@@ -9030,7 +9041,7 @@ mod tests {
         init_git_repo(&repo);
         git_in(&repo, &["checkout", "-b", "fix"]);
         r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().to_string()));
-        r.core.set_signed_in([true, true, false]);
+        r.core.set_signed_in([true, true, false, false]);
         let project = r.core.lock().thread(&r.id).unwrap().project.clone();
         let info = crate::github::PullInfo {
             pr: sample_pr("aaaa1111bbbb", "OPEN", vec![]),

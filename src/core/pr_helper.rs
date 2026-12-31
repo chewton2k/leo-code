@@ -597,11 +597,11 @@ fn prompt(action: Action, pull: &PullInfo, diff: &str, cut: bool, history: &[Arc
     out
 }
 
-pub(crate) fn available(settings: &Settings, signed: [bool; 3], walled: bool) -> Vec<Provider> {
+pub(crate) fn available(settings: &Settings, signed: [bool; Provider::ALL.len()], walled: bool) -> Vec<Provider> {
     Provider::ALL
         .into_iter()
         .zip(signed)
-        .filter_map(|(p, ok)| (ok && !(walled && p != Provider::Claude) && settings.prefs(p).enabled).then_some(p))
+        .filter_map(|(p, ok)| (ok && p != Provider::Copilot && !(walled && p != Provider::Claude) && settings.prefs(p).enabled).then_some(p))
         .collect()
 }
 
@@ -808,7 +808,7 @@ impl Core {
         }
     }
 
-    pub(crate) fn answer_pull_with(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, action: Action, question: String, signed: [bool; 3], chosen: Option<Choice>) {
+    pub(crate) fn answer_pull_with(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, action: Action, question: String, signed: [bool; Provider::ALL.len()], chosen: Option<Choice>) {
         let session = self.pull_session(&target.project, &pull.pr.url);
         let history = {
             let mut s = session.lock().unwrap();
@@ -837,7 +837,18 @@ impl Core {
                         None => return Err("This project’s folder changed.".into()),
                     };
                     let walls = t.map(|t| st.walls(t, core.store.dir())).unwrap_or_default();
-                    let allowed = available(&st.settings, signed, t.is_some_and(|t| t.walled || t.fixing()));
+                    let mut allowed = available(&st.settings, signed, t.is_some_and(|t| t.walled || t.fixing()));
+                    if let Some(author) = t.filter(|_| action == Action::Review) {
+                        let selected = match &chosen {
+                            None => st.settings.pr_provider,
+                            Some(Choice::Provider(by)) => *by,
+                            Some(Choice::Model(by, ..)) => Some(*by),
+                        };
+                        allowed.retain(|&p| author.independent(p));
+                        if allowed.is_empty() || selected.is_some_and(|p| !author.independent(p)) {
+                            return Err("Review needs a verified different model family. Choose another provider.".to_string());
+                        }
+                    }
                     let tries = review_tries(&st, t, action, chosen, &allowed)?;
                     (tries, walls)
                 };
@@ -1238,9 +1249,9 @@ mod tests {
         assert_eq!(first(&st, Action::Review, Claude, &[Claude]), Ok(Claude));
         assert_eq!(first(&st, Action::Explain, Codex, &[Claude, Codex]), Ok(Codex));
         assert_eq!(first(&st, Action::Ask(None), Agy, &[Claude, Agy]), Ok(Agy));
-        let walled = available(&st.settings, [true; 3], true);
+        let walled = available(&st.settings, [true; Provider::ALL.len()], true);
         assert_eq!(walled, vec![Claude]);
-        assert_eq!(available(&st.settings, [true; 3], false), vec![Claude, Codex, Agy]);
+        assert_eq!(available(&st.settings, [true; Provider::ALL.len()], false), vec![Claude, Codex, Agy]);
         assert!(providers(&st, Action::Describe, Codex, None, &[]).is_err());
 
         st.codex_limits = Some(Limits { used_percent: 100.0, window_mins: Some(300), resets_at: Some(unix_now() + 3600) });

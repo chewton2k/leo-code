@@ -102,13 +102,42 @@ impl Item {
 pub(crate) fn reviewer_for(provider: Provider) -> Provider {
     match provider {
         Provider::Claude => Provider::Codex,
-        Provider::Codex | Provider::Agy => Provider::Claude,
+        Provider::Codex | Provider::Agy | Provider::Copilot => Provider::Claude,
+    }
+}
+
+impl Thread {
+    pub(crate) fn independent(&self, reviewer: Provider) -> bool {
+        if reviewer == Provider::Copilot {
+            return false;
+        }
+        if self.provider != Provider::Copilot {
+            return true;
+        }
+        !self.served_models.is_empty() && self.served_models.iter().all(|id| {
+            let name = id.to_ascii_lowercase();
+            let model = name.rsplit('/').next().unwrap_or_default();
+            let family = if model.starts_with("claude-") {
+                Provider::Claude
+            } else if model.starts_with("gpt-") || model.starts_with("codex-") || model.starts_with("o3") || model.starts_with("o4-") {
+                Provider::Codex
+            } else if model.starts_with("gemini-") {
+                Provider::Agy
+            } else {
+                return false;
+            };
+            family != reviewer && matches!(reviewer, Provider::Claude | Provider::Codex)
+        })
     }
 }
 
 impl Core {
     pub fn second_review(self: &Arc<Self>, thread: &str, by: Provider, root: String, files: Vec<FileChange>) {
         self.ensure_loaded(thread);
+        if !self.lock().thread(thread).is_some_and(|t| t.independent(by)) {
+            self.notice(thread, "Review skipped. Choose a reviewer from a verified different model family.");
+            return;
+        }
         let mut item = Item::new(Kind::Review { by, state: Reviewed::Running }, REVIEW_TITLE);
         let pending = ReviewData {
             files: files.iter().map(|f| ReviewFile { path: f.path.clone(), added: f.added, removed: f.removed, ..Default::default() }).collect(),
@@ -275,6 +304,7 @@ fn command(by: Provider, settings: &Settings, cwd: &Path, walls: &[PathBuf], hid
             }
             "codex"
         }
+        Provider::Copilot => return Err("Copilot cannot run an isolated reviewer".into()),
         Provider::Agy => {
             if !walls.is_empty() {
                 return Err("it cannot be kept out of a captain job's walled folders".into());
@@ -333,6 +363,7 @@ fn reply(by: Provider, stdout: &str, stderr: &str) -> Result<String, String> {
             let text = v["result"].as_str().unwrap_or_default().to_string();
             if v["is_error"] == true { Err(text) } else { Ok(text) }
         }),
+        Provider::Copilot => return Err("Copilot cannot run an isolated reviewer".into()),
         Provider::Agy => parse(stdout.trim()).map(|v| {
             let text = v["response"].as_str().unwrap_or_default().to_string();
             if v["status"] == "SUCCESS" { Ok(text) } else { Err(v["error"].as_str().map_or(text, str::to_string)) }

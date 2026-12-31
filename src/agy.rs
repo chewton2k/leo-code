@@ -518,7 +518,7 @@ pub fn load_models(core: &Arc<Core>) {
                 core.update(|st| st.agy_models = parsed);
             }
         }
-        core.load_usage([false, false, true]);
+        core.load_usage([false, false, true, false]);
     });
 }
 
@@ -970,6 +970,9 @@ read line
     #[test]
     fn args_include_model_effort_mode_and_resume() {
         let mut t = Thread {
+            served_models: vec![],
+            copilot_account: None,
+            interactive_turn: None,
             id: "t".into(),
             name: String::new(),
             project: "p".into(),

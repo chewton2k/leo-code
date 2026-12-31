@@ -65,7 +65,7 @@ fn drop_place(order: &[Section], centres: &[(Section, f32)], dragged: Section, c
 
 fn provider_name(provider: crate::state::Provider) -> &'static str {
     match provider {
-        crate::state::Provider::Agy => provider.label(),
+        crate::state::Provider::Agy | crate::state::Provider::Copilot => provider.label(),
         _ => provider.short_label(),
     }
 }

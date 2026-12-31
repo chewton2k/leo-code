@@ -184,8 +184,8 @@ struct Summary {
     savings: Part,
     unpriced: u64,
     sessions: usize,
-    providers: [(Part, usize); 3],
-    buckets: Vec<[Part; 3]>,
+    providers: [(Part, usize); Provider::ALL.len()],
+    buckets: Vec<[Part; Provider::ALL.len()]>,
     models: Vec<Model>,
     expires: i64,
 }
@@ -196,7 +196,7 @@ fn index(provider: Provider) -> usize {
 
 fn summarize(rows: &[Row], only: Option<Provider>, period: Period, now: i64) -> Summary {
     let mut sum = Summary { buckets: vec![Default::default(); period.count], expires: i64::MAX, ..Default::default() };
-    let mut sessions: [HashSet<&str>; 3] = Default::default();
+    let mut sessions: [HashSet<&str>; Provider::ALL.len()] = Default::default();
     let mut models: HashMap<(usize, &str), Part> = HashMap::new();
     let oldest = if period.hourly() { now - DAY } else { i64::MIN };
     for row in rows.iter().filter(|row| only.is_none_or(|p| p == row.provider)) {
@@ -367,7 +367,7 @@ fn section(ui: &mut Ui, title: &str) {
     ui.add_space(10.0);
 }
 
-fn headline_loading(ui: &mut Ui, skeleton: Skeleton, money_view: bool, providers: [bool; 3]) {
+fn headline_loading(ui: &mut Ui, skeleton: Skeleton, money_view: bool, providers: [bool; Provider::ALL.len()]) {
     skeleton.label(ui, if money_view { 132.0 } else { 106.0 }, medium(34.0));
     ui.horizontal(|ui| skeleton.label(ui, if money_view { 142.0 } else { 62.0 }, FontId::proportional(12.5)));
     ui.add_space(18.0);
@@ -380,7 +380,7 @@ fn headline_loading(ui: &mut Ui, skeleton: Skeleton, money_view: bool, providers
             skeleton.label(ui, width, medium(13.5));
             skeleton.label(ui, 48.0, FontId::proportional(11.5));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| skeleton.label(ui, 52.0, medium(13.5)));
-        }, |ui| skeleton.label(ui, [132.0, 105.0, 118.0][n], FontId::proportional(11.5)));
+        }, |ui| skeleton.label(ui, [132.0, 105.0, 118.0, 112.0][n], FontId::proportional(11.5)));
     }
 }
 
@@ -400,7 +400,7 @@ fn provider_row(ui: &mut Ui, top: impl FnOnce(&mut Ui), bottom: impl FnOnce(&mut
     ui.add_space(14.0);
 }
 
-fn headline(ui: &mut Ui, sum: &Summary, money_view: bool, signed: [bool; 3]) {
+fn headline(ui: &mut Ui, sum: &Summary, money_view: bool, signed: [bool; Provider::ALL.len()]) {
     let total = sum.totals.figure(money_view);
     ui.label(RichText::new(total).font(medium(34.0)).color(p().text));
     let sessions = format!("{} {}", grouped(sum.sessions as u64), if sum.sessions == 1 { "session" } else { "sessions" });
@@ -487,7 +487,7 @@ fn chart(ui: &mut Ui, sum: Option<&Summary>, money_view: bool, label: &dyn Fn(us
     }
     let x = |n: usize| plot.left() + plot.width() * n as f32 / (count.max(2) - 1) as f32;
     let y = |value: f64| plot.bottom() - plot.height() * (value / top) as f32;
-    let used: Vec<usize> = (0..3).filter(|n| sum.providers[*n].1 > 0).collect();
+    let used: Vec<usize> = (0..Provider::ALL.len()).filter(|n| sum.providers[*n].1 > 0).collect();
     let plotted = |part: Part| !money_view || !part.unpriced || part.cost.is_some();
     for &n in &used {
         if money_view && sum.providers[n].0.cost.is_none() {
@@ -775,7 +775,7 @@ impl App {
         let first = period.first;
         let only = self.spend.only;
         let signed = self.signed_in();
-        let signed: [bool; 3] = std::array::from_fn(|n| signed[n] && only.is_none_or(|p| p == Provider::ALL[n]));
+        let signed: [bool; Provider::ALL.len()] = std::array::from_fn(|n| signed[n] && only.is_none_or(|p| p == Provider::ALL[n]));
         let mut by = self.spend.by;
         let sum = rows.map(|rows| self.spend.summary(rows, period, now));
         if sum.is_some_and(|sum| sum.sessions == 0) {

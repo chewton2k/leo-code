@@ -238,6 +238,7 @@ fn validate_remote_text(raw: &str, mac_name: &str) -> Result<String, String> {
 fn parse_provider_id(raw: &str) -> Provider {
     match raw.to_ascii_lowercase().as_str() {
         "codex" => Provider::Codex,
+        "copilot" => Provider::Copilot,
         "agy" | "antigravity" => Provider::Agy,
         _ => Provider::Claude,
     }
@@ -263,6 +264,7 @@ fn parse_provider(v: &Value) -> Provider {
     let raw = v["providerId"].as_str().or_else(|| v["engine"].as_str()).or_else(|| v["provider"].as_str()).unwrap_or("");
     match raw.to_ascii_lowercase().as_str() {
         "codex" => Provider::Codex,
+        "copilot" => Provider::Copilot,
         "agy" | "antigravity" => Provider::Agy,
         _ => Provider::Claude,
     }
@@ -420,6 +422,7 @@ fn parse_review(v: &Value) -> Option<(Provider, Reviewed)> {
     let by_raw = v["reviewBy"].as_str()?;
     let by = match by_raw.to_ascii_lowercase().as_str() {
         "codex" => Provider::Codex,
+        "copilot" => Provider::Copilot,
         "agy" | "antigravity" => Provider::Agy,
         _ => Provider::Claude,
     };

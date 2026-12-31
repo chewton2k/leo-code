@@ -699,7 +699,7 @@ impl App {
                     ui.set_width(width);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     checks::hairline(ui);
-                    for step in &steps[..3] {
+                    for step in &steps[..Provider::ALL.len()] {
                         if let Some(effect) = self.first_run_row(ui, step) {
                             clicked = Some(effect);
                         }
@@ -707,7 +707,7 @@ impl App {
                     }
                 });
                 ui.add_space(26.0);
-                let open = &steps[3];
+                let open = &steps[Provider::ALL.len()];
                 if let StepAction::Button { primary, accessible, effect, .. } = &open.action {
                     let (fill, ink) = if *primary { (p().accent, p().on_accent) } else { (p().tint, p().text) };
                     let content = (ico(icon::FOLDER).color(ink), RichText::new(*accessible).font(medium(13.0)).color(ink));
@@ -736,6 +736,7 @@ impl App {
                             Provider::Claude => 0,
                             Provider::Codex => 1,
                             Provider::Agy => 2,
+                            Provider::Copilot => 3,
                         };
                         (all[idx].binary.as_deref(), all[idx].path.as_str())
                     })
@@ -3781,7 +3782,7 @@ fn tool_path(text: &str) -> Option<String> {
 }
 
 pub(super) fn model_switch_notice(text: &str) -> bool {
-    matches!(text.strip_prefix("Continuing with "), Some("Claude" | "Codex" | "Antigravity"))
+    matches!(text.strip_prefix("Continuing with "), Some("Claude" | "Codex" | "Antigravity" | "GitHub Copilot"))
         || text.strip_prefix("Next turn uses ").is_some_and(|settings| settings.contains(" · "))
         || text.split_once(" hit its usage limit, so this task moved to ").is_some_and(|(from, to)| {
             Provider::ALL.iter().any(|p| p.short_label() == from)
@@ -3861,7 +3862,7 @@ struct FirstRunStep {
     action: StepAction,
 }
 
-fn first_run_steps(info: Option<&[ProviderInfo; 3]>) -> [FirstRunStep; 4] {
+fn first_run_steps(info: Option<&[ProviderInfo; Provider::ALL.len()]>) -> [FirstRunStep; Provider::ALL.len() + 1] {
     let agent = |at: usize, provider: Provider, title, hot_key, sign_in, settings| {
         let (detail, ready, action) = match info.map(|all| &all[at]) {
             None => ("Checking CLI…", false, StepAction::Checking),
@@ -3882,6 +3883,7 @@ fn first_run_steps(info: Option<&[ProviderInfo; 3]>) -> [FirstRunStep; 4] {
     let claude = agent(0, Provider::Claude, "Claude Code", "first-run-claude", "Sign in to Claude Code", "Set up Claude Code in Settings");
     let codex = agent(1, Provider::Codex, "Codex", "first-run-codex", "Sign in to Codex", "Set up Codex in Settings");
     let agy = agent(2, Provider::Agy, "Antigravity", "first-run-antigravity", "Sign in to Antigravity", "Set up Antigravity in Settings");
+    let copilot = agent(3, Provider::Copilot, "GitHub Copilot", "first-run-copilot", "Sign in to Copilot", "Set up Copilot in Settings");
     let open = FirstRunStep {
         provider: None,
         title: "Open a project",
@@ -3891,11 +3893,11 @@ fn first_run_steps(info: Option<&[ProviderInfo; 3]>) -> [FirstRunStep; 4] {
         action: StepAction::Button {
             label: "Open",
             accessible: "Open a project",
-            primary: info.is_none() || [&claude, &codex, &agy].iter().any(|step| step.ready),
+            primary: info.is_none() || [&claude, &codex, &agy, &copilot].iter().any(|step| step.ready),
             effect: FirstRunEffect::OpenProject,
         },
     };
-    [claude, codex, agy, open]
+    [claude, codex, agy, copilot, open]
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -4087,6 +4089,13 @@ pub(super) fn plan_rows(ui: &mut Ui, limits: Vec<(String, Option<f64>, Option<i6
 pub(crate) fn even_pace_left(window: &str, reset: Option<i64>, now: i64) -> Option<f64> {
     let length = match window {
         "5h" => 5 * 3600,
+        "Monthly credits" | "Monthly premium requests" => {
+            let end = reset?;
+            let previous = end.checked_sub(1)?;
+            let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+            if unsafe { libc::gmtime_r(&previous, &mut tm) }.is_null() { return None; }
+            i64::from(tm.tm_mday) * 86_400
+        }
         w if w.starts_with("7d") || w.starts_with("seven day") => 7 * 86_400,
         _ => return None,
     };
@@ -5552,22 +5561,22 @@ mod tests {
     #[test]
     fn first_run_steps_reflect_real_provider_states() {
         let checking = first_run_steps(None);
-        assert!(checking[..3].iter().all(|step| matches!(step.action, StepAction::Checking)));
-        assert!(matches!(checking[3].action, StepAction::Button { primary: true, effect: FirstRunEffect::OpenProject, .. }));
+        assert!(checking[..Provider::ALL.len()].iter().all(|step| matches!(step.action, StepAction::Checking)));
+        assert!(matches!(checking[4].action, StepAction::Button { primary: true, effect: FirstRunEffect::OpenProject, .. }));
 
         let ready = provider_info(true, true, None, "");
         let signed_out = provider_info(true, false, None, "");
         let missing = provider_info(false, false, None, "");
 
-        let only_agy = first_run_steps(Some(&[signed_out.clone(), missing.clone(), ready]));
+        let only_agy = first_run_steps(Some(&[signed_out.clone(), missing.clone(), ready, missing.clone()]));
         assert!(matches!(only_agy[0].action, StepAction::Button { label: "Sign in", primary: false, effect: FirstRunEffect::SignIn(Provider::Claude), .. }));
         assert!(matches!(only_agy[1].action, StepAction::Button { label: "Settings", effect: FirstRunEffect::Settings, .. }));
         assert!(only_agy[2].ready && only_agy[2].provider == Some(Provider::Agy));
-        assert!(matches!(only_agy[3].action, StepAction::Button { label: "Open", primary: true, .. }));
+        assert!(matches!(only_agy[4].action, StepAction::Button { label: "Open", primary: true, .. }));
 
-        let none = first_run_steps(Some(&[signed_out.clone(), missing, signed_out]));
+        let none = first_run_steps(Some(&[signed_out.clone(), missing.clone(), signed_out, missing]));
         assert!(matches!(none[2].action, StepAction::Button { effect: FirstRunEffect::SignIn(Provider::Agy), .. }));
-        assert!(matches!(none[3].action, StepAction::Button { primary: false, .. }));
+        assert!(matches!(none[4].action, StepAction::Button { primary: false, .. }));
     }
 
     #[test]
@@ -5614,6 +5623,7 @@ mod tests {
         app.providers = Some(Arc::new(Mutex::new(Some([
             provider_info(true, true, Some("/bin/claude"), ""),
             provider_info(true, false, Some("/bin/codex"), "/bin/codex"),
+            provider_info(false, false, None, ""),
             provider_info(false, false, None, ""),
         ]))));
         let ctx = egui::Context::default();

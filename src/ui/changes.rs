@@ -2864,7 +2864,8 @@ impl App {
             }
             Reviewed::Failed => {
                 let instead = if by == reviewer.own { self.picked_reviewer(reviewer) } else { reviewer.own };
-                let offered = instead != by && self.unready(instead, reviewer.walled).is_none();
+                let independent = self.git_thread.as_deref().is_none_or(|id| self.core.lock().thread(id).is_none_or(|t| t.independent(instead)));
+                let offered = instead != by && independent && self.unready(instead, reviewer.walled).is_none();
                 Frame::new()
                     .fill(p().bad.gamma_multiply(0.12))
                     .stroke(Stroke::new(1.0, p().bad.gamma_multiply(0.45)))
@@ -2888,7 +2889,9 @@ impl App {
     }
 
     fn picked_reviewer(&self, reviewer: &Reviewer) -> Provider {
-        auto_reviewer(&self.core.lock(), reviewer.own, |p| !reviewer.walled || p == Provider::Claude).unwrap_or(reviewer.own)
+        let st = self.core.lock();
+        let author = self.git_thread.as_deref().and_then(|id| st.thread(id));
+        auto_reviewer(&st, reviewer.own, |p| (!reviewer.walled || p == Provider::Claude) && author.is_none_or(|t| t.independent(p))).unwrap_or(reviewer.own)
     }
 
     fn review_action(&mut self, ui: &mut Ui, reviewer: &Reviewer, view: &crate::git::ChangeView) -> Option<String> {
@@ -2897,7 +2900,11 @@ impl App {
             _ => None,
         });
         let by = running.unwrap_or_else(|| self.picked_reviewer(reviewer));
-        let unready = self.unready(by, reviewer.walled);
+        let unready = if by == Provider::Copilot {
+            Some("No enabled reviewer with a verified different model family.".into())
+        } else {
+            self.unready(by, reviewer.walled)
+        };
         let empty = view.files.is_empty() && view.staged.is_empty();
         let label = if running.is_some() { "Reviewing…" } else { "Second opinion" };
         let enabled = running.is_none() && !empty && unready.is_none() && self.git_project.is_some();

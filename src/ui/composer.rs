@@ -1836,7 +1836,8 @@ impl App {
             Provider::Claude => CLAUDE_MODELS.iter().map(|m| m.0.into()).collect(),
             Provider::Codex => st.codex_models.iter().map(|m| m.0.clone()).collect(),
             Provider::Agy if st.agy_models.is_empty() => AGY_MODELS.iter().map(|m| m.0.into()).collect(),
-            Provider::Agy => st.agy_models.iter().map(|m| m.0.clone()).collect(),
+            Provider::Copilot => crate::copilot::models(&st).into_iter().map(|m| m.0).collect(),
+        Provider::Agy => st.agy_models.iter().map(|m| m.0.clone()).collect(),
         };
         let model = std::iter::once(prefs.model.clone())
             .chain(listed)
@@ -2145,12 +2146,13 @@ impl App {
                 let st = self.core.lock();
                 (st.settings.clone(), st.codex_models.clone(), st.agy_models.clone())
             };
-            let next_provider = settings.fallback_providers(t.provider, &t.tried_providers).into_iter().next();
+            let next_provider = settings.fallback_providers(t.provider, &t.tried_providers).into_iter().find(|&p| t.allows(p));
             let other = next_provider.map(|p| {
                 let prefs = settings.prefs(p);
                 let (fallback_model, fallback_effort) = match p {
                     Provider::Claude => ("claude-sonnet-5-6", Some("medium")),
                     Provider::Codex => (codex_models.first().map(|(id, _)| id.as_str()).unwrap_or("default"), None),
+                    Provider::Copilot => ("copilot:auto", None),
                     Provider::Agy => (agy_models.first().map(|(id, _)| id.as_str()).unwrap_or("gemini-helium"), Some("medium")),
                 };
                 (p, super::limits::plan_name(p), prefs.model.clone(), prefs.effort.clone(), fallback_model, fallback_effort)

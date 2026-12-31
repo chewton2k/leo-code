@@ -1218,6 +1218,11 @@ pub(super) fn reported_plan_limits(st: &State, provider: Provider) -> Vec<(Strin
     let reported: Vec<(String, f64, Option<i64>)> = match provider {
         Provider::Claude => st.claude_limits.clone(),
         Provider::Agy => st.agy_limits.clone(),
+        Provider::Copilot => {
+            let Some(q) = &st.copilot else { return vec![("Monthly allowance".into(), None, None)] };
+            let name = if q.credits { "Monthly credits" } else { "Monthly premium requests" };
+            return vec![(name.into(), q.fresh(crate::core::unix_now()).then_some(q.left), Some(q.reset))];
+        }
         Provider::Codex => {
             let windows = if st.codex_windows.is_empty() { st.codex_limits.iter().collect::<Vec<_>>() } else { st.codex_windows.iter().collect() };
             windows.into_iter().map(|l| (match l.window_mins { Some(300) => "5h".into(), Some(10080) => "7d".into(), Some(1440) => "24h".into(), Some(n) => format!("{n}m"), None => "plan".into() }, l.used_percent, l.resets_at)).collect()

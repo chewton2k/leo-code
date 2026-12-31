@@ -1255,7 +1255,7 @@ impl Detail {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn compose_box(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, state: &Session, signed: [bool; 3], busy: bool, focus: bool, start: &mut Option<(Action, String)>) {
+    fn compose_box(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, state: &Session, signed: [bool; Provider::ALL.len()], busy: bool, focus: bool, start: &mut Option<(Action, String)>) {
         if focus {
             self.asking = true;
         }
@@ -1986,7 +1986,7 @@ impl Detail {
             None => (false, "Open this pull request's branch thread to fix it."),
             _ if call.pull.pr.state != "OPEN" => (false, "This pull request is no longer open."),
             Some(t) if !crate::core::pulls::may_watch(t) => (false, "leo does not run fixes in this kind of thread."),
-            Some(t) if !t.provider.can_fix() => (false, "Antigravity cannot run a fix. Switch this thread to Claude or Codex."),
+            Some(t) if !t.provider.can_fix() => (false, "This provider cannot run an isolated fix. Switch this thread to Claude or Codex."),
             Some(t) if !call.app.core.lock().settings.prefs(t.provider).enabled => (false, "This provider is turned off in Settings."),
             Some(t) if !t.queue.is_empty() || t.resume_at.is_some() || call.app.core.lock().working(&t.id) => (false, "Waiting for the agent to finish"),
             Some(t) if t.uncommitted() => (false, "Commit or discard changes before fixing."),
@@ -2436,7 +2436,7 @@ mod tests {
         let project = core.open_project(dir.0.to_str().unwrap());
         let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
         app.project = Some(project.clone());
-        app.signed_in = [true; 3];
+        app.signed_in = [true; Provider::ALL.len()];
         let info = Arc::new(pull());
         let session = core.pull_session(&project, &info.pr.url);
         let mut closed = pull();
@@ -2592,7 +2592,7 @@ mod tests {
         let project = core.open_project(dir.0.to_str().unwrap());
         let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
         app.project = Some(project.clone());
-        app.signed_in = [true; 3];
+        app.signed_in = [true; Provider::ALL.len()];
         let mut info = pull();
         info.pr.branch = "feature/retry".into();
         info.pr.base = "main".into();
@@ -2857,7 +2857,7 @@ mod tests {
         let project = core.open_project(dir.0.to_str().unwrap());
         let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
         app.project = Some(project.clone());
-        app.signed_in = [true; 3];
+        app.signed_in = [true; Provider::ALL.len()];
         let info = Arc::new(pull());
         let session = core.pull_session(&project, &info.pr.url);
         let mut browser = Browser::default();

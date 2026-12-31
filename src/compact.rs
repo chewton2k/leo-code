@@ -104,6 +104,12 @@ fn rewrite(input: &Value, codex: bool, rtk: impl FnOnce(&str) -> Option<String>)
     Some(json!({ "hookSpecificOutput": output }))
 }
 
+pub(crate) fn worker_input(cwd: &str, input: &Value) -> Option<Value> {
+    let call = json!({"tool_name":"Bash", "tool_input":input, "cwd":cwd});
+    let mut result = rewrite(&call, true, |cmd| rtk_rewrite("rtk", cmd))?;
+    Some(result["hookSpecificOutput"]["updatedInput"].take())
+}
+
 fn rtk_rewrite(program: &str, original: &str) -> Option<String> {
     let (status, stdout, _) = crate::env::run_capped(Command::new(program).args(["rewrite", "--", original]), RTK_TIMEOUT, RTK_MAX).ok()?;
     if !matches!(status.code(), Some(0 | 3)) || stdout.len() == RTK_MAX {

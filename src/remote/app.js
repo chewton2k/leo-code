@@ -1695,7 +1695,7 @@ function providerInfo(id) {
 
 function allowedProviders() {
   const list = currentCatalog().providers;
-  if (activeThread?.walled) return list.filter((p) => p.id !== "agy");
+  if (activeThread?.walled) return list.filter((p) => p.canWall === true);
   return list;
 }
 
@@ -2417,7 +2417,7 @@ async function flushModelQueue(threadId) {
   if (next.effort) body.effort = next.effort;
   const done = await act(threadId, "model", body, key, {
     400: "That model or effort is not available.",
-    403: "Global captains and their jobs cannot use Antigravity.",
+    403: "Global captains and their jobs require Claude or Codex.",
     409: "Change the model after this turn finishes.",
   });
   if (pendingModelQueue.has(threadId)) {
@@ -6071,6 +6071,7 @@ function threadProviderTitle(thread) {
   if (!thread) return "Agent";
   if (thread.engine === "claude") return "Claude";
   if (thread.engine === "codex") return "Codex";
+  if (thread.engine === "copilot") return "Copilot";
   if (thread.engine === "agy") return "Antigravity";
   return thread.provider || "Agent";
 }
@@ -12207,7 +12208,7 @@ composer.addEventListener("submit", async (event) => {
   const reqId = draftId(draftKey(), text, isRemoteMac(targetMac) ? [] : attachments);
   const sendMode = altMode || chatPrefs().run;
   const hasImages = !isRemoteMac(targetMac) && files.some((f) => f.image);
-  const noSteer = sendMode === "steer" && activeThread?.busy && activeThread?.engine === "agy";
+  const noSteer = sendMode === "steer" && activeThread?.busy && ["agy", "copilot"].includes(activeThread?.engine);
   const effectiveMode = sendMode === "steer" && (hasImages || noSteer) ? "queue" : sendMode;
   const body = { text, id: reqId, mode: effectiveMode };
   if (!isRemoteMac(targetMac) && attachments.length) body.attachments = attachments;
@@ -12217,7 +12218,7 @@ composer.addEventListener("submit", async (event) => {
       : sendMode === "steer" && hasImages
         ? "Queued (messages with images cannot steer)"
         : noSteer
-          ? "Queued (Antigravity reads new messages when the turn ends)"
+          ? "Queued until the turn ends"
           : "Sent as Queue";
     note(msg, noSteer ? undefined : "good");
     noteClearTimer = setTimeout(() => note(""), 2200);

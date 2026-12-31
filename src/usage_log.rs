@@ -245,6 +245,7 @@ impl Row {
             }
             Provider::Agy if model == "gemini-3.8-flash" && self.at < GEMINI_38_FLASH_2027 => 0.5,
             Provider::Agy => 1.0,
+            Provider::Copilot => return None,
         };
         Some(Price {
             input: base.input * prompt * multiplier,
@@ -491,6 +492,7 @@ fn provider_order(p: Provider) -> u8 {
         Provider::Claude => 0,
         Provider::Codex => 1,
         Provider::Agy => 2,
+        Provider::Copilot => 3,
     }
 }
 

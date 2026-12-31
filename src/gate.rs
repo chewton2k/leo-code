@@ -861,7 +861,7 @@ fn substitutions(cmd: &str) -> Vec<&str> {
 }
 
 /// Resolve symlinks and `..` for an existing path, or for the nearest existing ancestor of a new one.
-fn resolve(path: &Path) -> PathBuf {
+pub(crate) fn resolve(path: &Path) -> PathBuf {
     // Fold `..` first, resolving what exists before it, so `new/../../x` cannot hide where it lands.
     let mut folded = PathBuf::new();
     for c in path.components() {
@@ -894,7 +894,7 @@ fn resolve(path: &Path) -> PathBuf {
 }
 
 const PROTECTED: &[&str] = &[
-    ".git", ".claude", ".codex", ".agents", ".mcp.json", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc", ".npmrc", ".zshrc", ".bashrc",
+    ".git", ".claude", ".codex", ".copilot", ".agents", ".mcp.json", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc", ".npmrc", ".zshrc", ".bashrc",
     ".bash_profile", ".profile", ".zprofile", ".env", ".zshenv", ".zlogin", ".gitconfig",
 ];
 
@@ -1683,6 +1683,7 @@ mod tests {
             ("cat .git/hooks/pre-commit", "ask"),
             ("cat .envrc", "ask"),
             ("ls .codex/", "ask"),
+            ("ls .copilot/", "ask"),
             ("npm publish", "ask"),
             ("\\rm -rf src", "allow"),
             ("r\"m\" -rf src", "allow"),
@@ -1771,7 +1772,7 @@ mod tests {
         }
         for cmd in [
             "cat ~/.claude/skills/x ~/.ssh/id_rsa", "bash ~/.claude/skills/x/y.sh ~/.aws/credentials",
-            "cat ~/.codex/auth.json", "cat ~/.bashrc", "python3 ~/.claude/x.py",
+            "cat ~/.copilot/config.json", "cat ~/.codex/auth.json", "cat ~/.bashrc", "python3 ~/.claude/x.py",
             "cat ~/.claude/skills/../settings.json", "cat ~/.ssh/.claude/skills/x", "cat ~/.claude/skills/x && touch y",
             "cat ~/.claude/skills/x > out", "bash ~/.claude/skills/x/y.sh > ~/.claude/skills/x/y.sh",
             "python3 -c pass ~/.claude/skills/x/y.py", "node outside.js ~/.claude/skills/x/y.js",

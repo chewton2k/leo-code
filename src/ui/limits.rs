@@ -16,17 +16,17 @@ const TOP_THREADS: usize = 10;
 type Window = (String, Option<f64>, Option<i64>);
 
 #[derive(Default)]
-pub(super) struct LimitRequests([bool; 3]);
+pub(super) struct LimitRequests([bool; Provider::ALL.len()]);
 
 impl LimitRequests {
-    fn update(&mut self, signed: [bool; 3], only: Option<Provider>, refresh: bool) -> [bool; 3] {
+    fn update(&mut self, signed: [bool; Provider::ALL.len()], only: Option<Provider>, refresh: bool) -> [bool; Provider::ALL.len()] {
         let eligible = std::array::from_fn(|n| signed[n] && only.is_none_or(|provider| provider == Provider::ALL[n]));
         let previous = std::mem::replace(&mut self.0, eligible);
         std::array::from_fn(|n| eligible[n] && (refresh || !previous[n]))
     }
 }
 
-fn shown_limits(st: &State, signed_in: [bool; 3]) -> Vec<(Provider, Vec<Window>)> {
+fn shown_limits(st: &State, signed_in: [bool; Provider::ALL.len()]) -> Vec<(Provider, Vec<Window>)> {
     Provider::ALL
         .into_iter()
         .zip(signed_in)
@@ -359,7 +359,7 @@ impl App {
             provider_limits(ui, provider, &rows, now);
             ui.add_space(22.0);
         }
-        let available: Vec<_> = Provider::ALL.into_iter().zip(signed_in).filter_map(|(provider, signed)| signed.then_some(provider)).collect();
+        let available: Vec<_> = Provider::ALL.into_iter().zip(signed_in).filter_map(|(provider, signed)| (signed && provider != Provider::Copilot).then_some(provider)).collect();
         let (tracked, current) = {
             let st = self.core.lock();
             let tracked = available.iter().any(|&provider| st.plan_use.week(provider).is_some_and(|week| week.reading.is_some()));
@@ -414,11 +414,11 @@ mod tests {
     #[test]
     fn an_open_window_fetches_limits_when_sign_in_arrives() {
         let mut requests = LimitRequests::default();
-        assert_eq!(requests.update([false; 3], None, false), [false; 3]);
-        assert_eq!(requests.update([true, false, false], None, false), [true, false, false]);
-        assert_eq!(requests.update([true, true, false], None, false), [false, true, false]);
-        assert_eq!(requests.update([true, true, false], None, false), [false; 3]);
-        assert_eq!(requests.update([true, true, false], Some(Provider::Codex), true), [false, true, false]);
+        assert_eq!(requests.update([false; Provider::ALL.len()], None, false), [false; Provider::ALL.len()]);
+        assert_eq!(requests.update([true, false, false, false], None, false), [true, false, false, false]);
+        assert_eq!(requests.update([true, true, false, false], None, false), [false, true, false, false]);
+        assert_eq!(requests.update([true, true, false, false], None, false), [false; Provider::ALL.len()]);
+        assert_eq!(requests.update([true, true, false, false], Some(Provider::Codex), true), [false, true, false, false]);
     }
 
     #[test]
@@ -428,11 +428,11 @@ mod tests {
             agy_limits: vec![("5h".into(), 1.0, Some(21_000))],
             ..Default::default()
         };
-        let mut limits = shown_limits(&st, [false, false, true]);
+        let mut limits = shown_limits(&st, [false, false, true, false]);
         assert_eq!(limits.len(), 1);
         assert_eq!(standing(&limits, 20_000).2, "Some limits are unavailable or stale");
         st.agy_limits.push(("7d".into(), 1.0, Some(620_000)));
-        limits = shown_limits(&st, [false, false, true]);
+        limits = shown_limits(&st, [false, false, true, false]);
         assert_eq!(standing(&limits, 20_000).2, "Every limit is on track");
         assert_eq!(standing(&limits, 21_000).2, "Some limits are unavailable or stale");
         assert_eq!(limits[0].1[0].1, Some(99.0));
@@ -488,7 +488,7 @@ mod tests {
         assert_eq!(countdown(6 * 86_400 + 17 * 3600), "6d 17h");
         assert_eq!(countdown(4 * 3600 + 57 * 60), "4h 57m");
         assert_eq!(countdown(20), "1m");
-        let shown = shown_limits(&State::default(), [false, false, true]);
+        let shown = shown_limits(&State::default(), [false, false, true, false]);
         assert_eq!(shown.iter().map(|(provider, _)| *provider).collect::<Vec<_>>(), [Provider::Agy]);
         let limits = vec![(Provider::Codex, vec![("5h".to_string(), Some(6.0), Some(3600)), ("7d".to_string(), Some(90.0), None)])];
         assert_eq!(standing(&limits, 0).2, "Codex session has 6% left, resets in 1h 0m");

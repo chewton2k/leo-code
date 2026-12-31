@@ -443,6 +443,7 @@ pub fn provider_color(provider: crate::state::Provider) -> Color32 {
     let (dark, light) = match provider {
         crate::state::Provider::Claude => (0xc97355, 0xc96442),
         crate::state::Provider::Codex => (0xa6a6a6, 0x575757),
+        crate::state::Provider::Copilot => (0xe6edf3, 0x24292f),
         crate::state::Provider::Agy => (0x8476d8, 0x5b63d3),
     };
     let [_, r, g, b] = u32::to_be_bytes(if p().dark { dark } else { light });
@@ -454,6 +455,7 @@ pub fn provider_logo(provider: crate::state::Provider, size: f32) -> egui::Image
     let img = match provider {
         crate::state::Provider::Claude => egui::Image::new(egui::include_image!("../assets/claude.svg")),
         crate::state::Provider::Codex => egui::Image::new(egui::include_image!("../assets/openai.svg")).tint(p().text),
+        crate::state::Provider::Copilot => egui::Image::new(egui::include_image!("../assets/copilot.svg")).tint(p().text),
         crate::state::Provider::Agy => egui::Image::new(egui::include_image!("../assets/agy.svg")).tint(p().text),
     };
     img.fit_to_exact_size(egui::vec2(size, size))

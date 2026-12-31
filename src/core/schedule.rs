@@ -133,6 +133,14 @@ impl Core {
 
     fn fire(self: &Arc<Self>, id: &str, slot: Option<i64>, now: i64) -> Option<(String, TurnStart)> {
         let (s, folder, _) = self.ready(id).filter(|(s, ..)| s.checking == slot)?;
+        let refresh = {
+            let st = self.lock();
+            st.settings.copilot.enabled && (s.provider == Provider::Copilot || s.model == AUTO || s.target.as_deref().and_then(|id|st.thread(id)).is_some_and(|t|t.auto || t.provider == Provider::Copilot))
+                && !st.copilot.as_ref().is_some_and(|q| q.fresh(now))
+        };
+        if refresh && !cfg!(test) {
+            crate::copilot::read_usage(self);
+        }
         if !self.plan_left(&s) {
             return None;
         }
@@ -150,9 +158,15 @@ impl Core {
             let target = s.target.as_ref().and_then(|t| st.thread(t));
             let provider = target.map_or(s.provider, |t| t.provider);
             let moves = target.map_or(s.model == AUTO, |t| if retargets(t, s) && !t.busy() && t.resume_at.is_none() { s.model == AUTO } else { t.auto });
-            running_out(&st, provider)
-                .filter(|_| !moves && !matches!(s.cadence, Cadence::Once { .. }))
-                .map(|(left, _)| format!("Skipped a run: {} has {left:.0}% of its plan left.", provider.short_label()))
+            if moves && !st.settings.auto_providers().into_iter().any(|p| target.is_none_or(|t| t.allows(p)) && running_out(&st,p).is_none() && (p != Provider::Copilot || crate::copilot::available(&st))) {
+                Some("Skipped a run: Auto has no eligible provider with more than 5% left.".into())
+            } else if !moves && provider == Provider::Copilot && !crate::copilot::available(&st) {
+                Some("Skipped a run: Copilot needs fresh monthly quota above 5% and additional paid usage disabled at GitHub.".into())
+            } else {
+                running_out(&st, provider)
+                    .filter(|_| !moves && !matches!(s.cadence, Cadence::Once { .. }))
+                    .map(|(left, _)| format!("Skipped a run: {} has {left:.0}% of its plan left.", provider.short_label()))
+            }
         };
         let Some(why) = held else { return true };
         self.update(|st| {
@@ -801,6 +815,19 @@ mod tests {
         core.tend_runs(60);
         assert_ne!(core.lock().thread(&id).unwrap().status, Status::Running, "the limit outlives a new turn of the same run");
         assert_eq!(get(&core).failures, 1);
+    }
+
+    #[test]
+    fn copilot_schedule_skips_unknown_allowance() {
+        let dir = TestDir::new();
+        let (core, project) = setup(&dir);
+        core.update(|st| st.settings.copilot.enabled = true);
+        let mut run = schedule(&project, Cadence::Hours(1), None);
+        run.provider = Provider::Copilot;
+        run.model = "copilot:auto".into();
+        let slot = create(&core, run, 1_800_000_000);
+        assert!(core.fire_due(slot).is_empty());
+        assert!(get(&core).note.contains("fresh monthly quota"));
     }
 
     #[test]

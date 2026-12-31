@@ -2255,6 +2255,9 @@ mod tests {
     #[test]
     fn worker_config_disables_user_servers() {
         let t = Thread {
+            served_models: vec![],
+            copilot_account: None,
+            interactive_turn: None,
             id: "t".into(),
             name: String::new(),
             project: "p".into(),

@@ -114,7 +114,7 @@ pub(super) fn show(ui: &mut Ui, id: egui::Id, check: PlanCheck) -> Option<Choice
                         ui.set_min_width(180.0);
                         for provider in Provider::ALL {
                             let usable = reviewers.contains(&provider);
-                            let why = "not set up";
+                            let why = "unavailable";
                             let name = RichText::new(provider.short_label());
                             let button = egui::Button::new((provider_logo(provider, 14.0), name))
                                 .right_text(RichText::new(if usable { "" } else { why }).size(11.5).color(p().faint))
@@ -165,7 +165,7 @@ impl App {
             return;
         }
         let Some(steps) = plan_offer(t) else { return };
-        let reviewers = self.reviewers();
+        let reviewers: Vec<_> = self.reviewers().into_iter().filter(|&p| t.independent(p)).collect();
         let Some(by) = crate::core::auto_reviewer(&self.core.lock(), t.provider, |p| reviewers.contains(&p)) else { return };
         let opinion = Opinion { steps, ..Default::default() };
         let check = PlanCheck { by, state: None, running: false, opinion: &opinion, reviewers: &reviewers, act: true };

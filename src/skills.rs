@@ -275,6 +275,7 @@ fn load(project: &Path, home: Option<&Path>, provider: Provider, codex: Option<V
                 }
             }
         }
+        Provider::Copilot => {}
         Provider::Agy => {
             if let Some(h) = home {
                 for d in [h.join(".gemini/config/skills"), h.join(".agents/skills")] {

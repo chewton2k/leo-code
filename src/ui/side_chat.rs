@@ -9,42 +9,14 @@ fn side_edit_id(source: &str) -> egui::Id {
 }
 
 fn side_default_choice(core: &Core, walled: bool) -> composer::Choice {
-    let st = core.lock();
-    let settings = &st.settings;
-    let preferred = settings.provider();
-    let provider = if walled && preferred == Provider::Agy {
-        settings
-            .normalized_order()
-            .into_iter()
-            .find(|&pr| pr != Provider::Agy && settings.prefs(pr).enabled)
-            .unwrap_or(Provider::Claude)
-    } else {
-        preferred
-    };
-    let (model, effort) = if provider == settings.model_provider() {
-        (settings.model.clone(), settings.effort.clone())
-    } else {
-        let prefs = settings.prefs(provider);
-        let model = if !prefs.model.is_empty() {
-            prefs.model.clone()
-        } else {
-            match provider {
-                Provider::Claude => "claude-opus-5-6".into(),
-                Provider::Codex => "default".into(),
-                Provider::Agy => "gemini-helium".into(),
-            }
-        };
-        let effort = if !prefs.effort.is_empty() { prefs.effort.clone() } else { settings.effort.clone() };
-        (model, effort)
-    };
-    (provider, model, effort)
+    crate::core::side_chat_defaults(&core.lock().settings, walled)
 }
 
 impl App {
     pub(super) fn ask_in_side_chat(&mut self, ctx: &egui::Context, text: &str) {
         let Some(source) = self.thread.clone() else { return };
         if self.core.open_side_chat(&source).is_none() {
-            self.toast_as(Tone::Warn, "Side chat needs a project thread with a ready folder.");
+            self.toast_as(Tone::Warn, "Side chat needs a ready project folder and is unavailable during a PR fix.");
             return;
         }
         self.sync_side_draft();
@@ -94,7 +66,7 @@ impl App {
             return;
         }
         let Some(side_id) = self.core.open_side_chat(&source) else {
-            self.toast_as(Tone::Warn, "Side chat needs a project thread with a ready folder.");
+            self.toast_as(Tone::Warn, "Side chat needs a ready project folder and is unavailable during a PR fix.");
             return;
         };
         if let Some(choice) = self.side_choice.take() {

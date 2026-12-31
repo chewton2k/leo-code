@@ -364,7 +364,7 @@ pub(super) fn fix_button(ui: &mut Ui, app: &mut App, pull: &PullInfo, only: &Pr,
         return;
     }
     let tip = if !t.provider.can_fix() {
-        "Antigravity cannot run a fix. Switch this thread to Claude or Codex."
+        "This provider cannot run an isolated fix. Switch this thread to Claude or Codex."
     } else if busy {
         "Waiting for the agent to finish"
     } else if pull.pr.fork {

@@ -223,7 +223,7 @@ pub struct App {
     keeping: Option<compare::Keeping>,
     uncommitted: compare::Uncommitted,
     providers: Option<ProviderChecks>,
-    signed_in: [bool; 3],
+    signed_in: [bool; Provider::ALL.len()],
     terminal_cmd: Option<String>,
     recheck_on_terminal_exit: bool,
     auth_shells: HashSet<u64>,
@@ -488,7 +488,7 @@ impl App {
             keeping: None,
             uncommitted: Default::default(),
             providers: Default::default(),
-            signed_in: [false; 3],
+            signed_in: [false; Provider::ALL.len()],
             terminal_cmd: None,
             recheck_on_terminal_exit: false,
             auth_shells: Default::default(),
@@ -1429,6 +1429,7 @@ impl crate::driver::Host for App {
             "claude" => Provider::Claude,
             "codex" => Provider::Codex,
             "agy" => Provider::Agy,
+                "copilot" => Provider::Copilot,
             _ => return false,
         };
         self.model = model.to_string();
