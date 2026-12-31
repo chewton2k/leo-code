@@ -3454,6 +3454,13 @@ impl Core {
         });
     }
 
+    pub fn save_folds(&self, folds: &HashMap<String, bool>) {
+        self.update(|st| {
+            st.folds.clone_from(folds);
+            self.store.save_meta(st);
+        });
+    }
+
     pub fn add_pid(&self, pid: u32) {
         let started = start_time(pid);
         self.update(|st| {

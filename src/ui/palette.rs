@@ -340,9 +340,7 @@ impl App {
                 self.editor.expanded = true;
             }
             Cmd::Details => {
-                self.details = !self.details;
-                self.tool_toggles.clear();
-                self.remote_ui.tool_toggles.clear();
+                self.toggle_details();
             }
             Cmd::Terminal => self.toggle_terminal(),
             Cmd::Waiting => self.jump_waiting(),

@@ -2323,9 +2323,11 @@ impl App {
             Some("copilot") => Provider::Copilot,
                             _ => Provider::Claude,
                         };
-                        ui.add(provider_logo(prov, 14.0));
                         if wide {
                             ui.set_max_width(120.0);
+                        }
+                        ui.add(provider_logo(prov, 14.0));
+                        if wide {
                             ui.add(egui::Label::new(RichText::new(model).color(p().muted)).truncate());
                         }
                     });

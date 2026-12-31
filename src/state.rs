@@ -1212,6 +1212,8 @@ pub struct State {
     pub worktree_branches: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub settings: Settings,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub folds: std::collections::HashMap<String, bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schedules: Vec<Schedule>,
     /// Codex models as (id, display name), from the app-server's `model/list`; kept so the

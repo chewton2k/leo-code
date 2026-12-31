@@ -1862,7 +1862,7 @@ impl App {
                         let disc_id = ui.id().with(&key);
                         let any_failed = run.iter().any(|i| i.failed(t.provider));
                         let all_done = run.iter().all(|i| i.done);
-                        let default_open = self.details || self.tools_open || any_failed;
+                        let default_open = self.details || self.tools_open;
                         let is_open = self.tool_open_default(&key, default_open);
                         let openness = disclosure_openness(ui.ctx(), disc_id, is_open);
                         let (mark, mark_color) = if any_failed {
@@ -2261,7 +2261,7 @@ impl App {
         self.tool_open_default(key, self.details || self.tools_open)
     }
 
-    fn tool_open_default(&self, key: &str, default: bool) -> bool {
+    pub(super) fn tool_open_default(&self, key: &str, default: bool) -> bool {
         self.tool_toggles.get(key).copied().unwrap_or(default)
     }
 
@@ -2270,13 +2270,22 @@ impl App {
         self.toggle_tool_default(key, self.details || self.tools_open, clicked)
     }
 
-    fn toggle_tool_default(&mut self, key: &str, default: bool, clicked: bool) -> bool {
+    pub(super) fn toggle_tool_default(&mut self, key: &str, default: bool, clicked: bool) -> bool {
         let open = self.tool_open_default(key, default);
         if clicked {
             self.tool_toggles.insert(key.to_string(), !open);
+            self.core.save_folds(&self.tool_toggles);
             !open
         } else {
             open
+        }
+    }
+
+    pub(super) fn toggle_details(&mut self) {
+        self.details = !self.details;
+        if self.details {
+            self.tool_toggles.retain(|_, open| *open);
+            self.core.save_folds(&self.tool_toggles);
         }
     }
 
@@ -2316,7 +2325,7 @@ impl App {
         if map.entries.len() < 2 {
             return;
         }
-        let rail_x = (viewport.right() - 10.0).max(viewport.left() + 8.0);
+        let rail_x = viewport.left() + 11.0;
         let top = viewport.top() + 12.0;
         let bottom = viewport.bottom() - 12.0;
         let height = (bottom - top).max(0.0);
@@ -2324,7 +2333,7 @@ impl App {
             return;
         }
         let rail = egui::Rect::from_min_max(egui::pos2(rail_x - 2.0, top), egui::pos2(rail_x + 2.0, bottom));
-        let hit = egui::Rect::from_min_max(egui::pos2(rail_x - 8.0, top), egui::pos2(rail_x + 8.0, bottom));
+        let hit = egui::Rect::from_min_max(egui::pos2(rail_x - 6.0, top), egui::pos2(rail_x + 6.0, bottom));
         let resp = ui.interact(hit, cache_id.with("rail"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Jump to turn"));
         ui.painter().rect_filled(rail, 2, p().line);
@@ -2341,6 +2350,7 @@ impl App {
             }
         });
         let mut last_y = f32::NEG_INFINITY;
+        let mut hovered_tick = None;
         for (idx, (_, _, frac)) in map.entries.iter().enumerate() {
             let y = top + height * frac;
             let important = idx == active || hovered_idx == Some(idx);
@@ -2357,6 +2367,9 @@ impl App {
             };
             let tick = egui::Rect::from_center_size(egui::pos2(rail_x, y), egui::vec2(w, 3.0));
             ui.painter().rect_filled(tick, 2, color);
+            if hovered_idx == Some(idx) {
+                hovered_tick = Some(tick);
+            }
         }
         if let Some(idx) = hovered_idx {
             let (ref id, item_idx, _) = map.entries[idx];
@@ -2364,7 +2377,11 @@ impl App {
                 let first_line = item.text.lines().next().unwrap_or("").trim();
                 let preview: String = first_line.chars().take(48).collect();
                 let label = format!("Turn {} of {} · {}", idx + 1, map.entries.len(), preview);
-                resp.clone().on_hover_text(label);
+                if let Some(tick) = hovered_tick {
+                    let mut tip = egui::Tooltip::for_enabled(&resp).gap(8.0);
+                    tip.popup = tip.popup.anchor(tick).align(egui::RectAlign::RIGHT);
+                    tip.show(|ui| ui.label(label));
+                }
             }
             if resp.clicked() {
                 let now = ui.input(|i| i.time);
@@ -2387,7 +2404,7 @@ impl App {
     fn tool_row(&mut self, ui: &mut Ui, provider: Provider, item: &Item, old: bool, table_verb: Option<f32>) {
         let key = format!("tool:{}", item.id);
         let failed = item.failed(provider);
-        let default_open = self.details || self.tools_open || failed;
+        let default_open = self.details || self.tools_open;
         let open = self.tool_open_default(&key, default_open);
         let ink = arrive(ui, item, p().muted, old);
         let color = if failed {
@@ -3059,7 +3076,7 @@ impl App {
         }
         let verdict = (!busy && !report.trim().is_empty()).then(|| job_verdict(&report));
         let report_key = format!("job-report:{}", item.id);
-        let report_open = self.expanded.contains(&report_key);
+        let report_open = self.tool_open_default(&report_key, false);
         let border = if waiting { p().warn } else { p().line };
         card(p().raised).stroke(Stroke::new(if waiting { 1.5 } else { 1.0 }, border)).corner_radius(12).inner_margin(Margin::same(14)).shadow(lift()).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -3172,7 +3189,7 @@ impl App {
                 } else if let Some(v) = &verdict {
                     let toggle_label = if report_open { "Hide report" } else { "Read report" };
                     if ui.button(toggle_label).clicked() {
-                        self.toggle_expanded(&report_key, true);
+                        self.toggle_tool_default(&report_key, false, true);
                     }
                     if v.has_problems && ui.button("Fix these").clicked() {
                         self.prefill_job_fix(project, &item.text, &v.verdict);
@@ -4617,6 +4634,51 @@ mod tests {
     }
 
     #[test]
+    fn failed_tool_folds_start_closed_and_opened_ones_survive_a_restart() {
+        let dir = crate::core::tests::TestDir::new();
+        let launch = || {
+            let store = crate::store::Store::open(dir.0.clone());
+            let lock = store.lock().unwrap();
+            App::new(Core::new(store, || {}), lock, Default::default())
+        };
+        let run: Vec<Item> = ["one", "two", "three"]
+            .iter()
+            .map(|name| {
+                let mut item = Item::new(Kind::Tool, format!("$ {name}"));
+                item.detail = "[tool failed]\nExit code 1".into();
+                item.done = true;
+                item
+            })
+            .collect();
+        assert!(run[0].failed(Provider::Claude));
+        let group = format!("tools:{}", run[0].id);
+        let row = format!("tool:{}", run[0].id);
+        let drawn = |app: &mut App| {
+            let project = app.core.open_project(&dir.0.to_string_lossy());
+            let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+            app.core.edit(&id, |t| t.items = run.clone());
+            let thread = app.core.lock().thread(&id).unwrap().clone();
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let output = ctx.run_ui(Default::default(), |ui| app.transcript(ui, &thread));
+            output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "two"))
+        };
+        let mut app = launch();
+        assert!(!drawn(&mut app));
+        assert!(app.toggle_tool(&group, true));
+        drop(app);
+        let mut app = launch();
+        assert!(app.tool_open(&group) && !app.tool_open(&row));
+        assert!(drawn(&mut app));
+        app.toggle_details();
+        app.toggle_details();
+        assert!(app.tool_open(&group));
+        assert!(!app.toggle_tool(&group, true));
+        drop(app);
+        assert!(!launch().tool_open(&group));
+    }
+
+    #[test]
     fn expanded_diff_reveals_lines_after_the_preview() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
@@ -5544,7 +5606,7 @@ mod tests {
         for _ in 0..3 {
             run(vec![]);
         }
-        let pos = egui::pos2(screen.right() - 10.0, 90.0);
+        let pos = egui::pos2(screen.left() + 11.0, 90.0);
         let click = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         run(vec![egui::Event::PointerMoved(pos)]);
         run(vec![click(true)]);

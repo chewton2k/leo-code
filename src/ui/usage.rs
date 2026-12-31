@@ -36,10 +36,12 @@ impl Metric {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Chart {
     pub open: Option<Metric>,
+    shown: Option<Metric>,
 }
 
 impl Chart {
     pub(super) fn toggle(&mut self, metric: Metric) {
+        self.shown = Some(metric);
         self.open = (self.open != Some(metric)).then_some(metric);
     }
 }
@@ -111,8 +113,7 @@ fn ago(seconds: i64) -> String {
 }
 
 pub(super) fn graph(ui: &mut Ui, chart: Chart, samples: &[Sample], now: i64) {
-    let Some(metric) = chart.open else { return };
-    ui.add_space(4.0);
+    let Some(metric) = chart.shown else { return };
     Frame::new().fill(p().page).corner_radius(12).inner_margin(Margin::same(10)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         let span = span(samples, now);
