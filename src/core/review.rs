@@ -102,7 +102,7 @@ impl Item {
 pub(crate) fn reviewer_for(provider: Provider) -> Provider {
     match provider {
         Provider::Claude => Provider::Codex,
-        Provider::Codex | Provider::Agy => Provider::Claude,
+        Provider::Codex | Provider::Agy | Provider::Copilot => Provider::Claude,
     }
 }
 
@@ -275,6 +275,7 @@ fn command(by: Provider, settings: &Settings, cwd: &Path, walls: &[PathBuf], hid
             }
             "codex"
         }
+        Provider::Copilot => return Err("Copilot cannot run an isolated reviewer".into()),
         Provider::Agy => {
             if !walls.is_empty() {
                 return Err("it cannot be kept out of a captain job's walled folders".into());
@@ -333,6 +334,7 @@ fn reply(by: Provider, stdout: &str, stderr: &str) -> Result<String, String> {
             let text = v["result"].as_str().unwrap_or_default().to_string();
             if v["is_error"] == true { Err(text) } else { Ok(text) }
         }),
+        Provider::Copilot => return Err("Copilot cannot run an isolated reviewer".into()),
         Provider::Agy => parse(stdout.trim()).map(|v| {
             let text = v["response"].as_str().unwrap_or_default().to_string();
             if v["status"] == "SUCCESS" { Ok(text) } else { Err(v["error"].as_str().map_or(text, str::to_string)) }

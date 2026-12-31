@@ -120,6 +120,17 @@ impl Endpoint {
         json!({"Authorization": format!("Bearer {}", self.token_for(thread))})
     }
 
+    pub fn copilot_config(&self, thread: &str) -> copilot_sdk::McpServerConfig {
+        let headers = self.fresh_headers(thread);
+        copilot_sdk::McpServerConfig::Http(copilot_sdk::McpHttpServerConfig {
+            tools: Some(vec!["leo_run".into()]),
+            url: self.url(),
+            headers: [("Authorization".into(), headers["Authorization"].as_str().unwrap().into())].into(),
+            timeout: Some(1_800_000),
+            ..Default::default()
+        })
+    }
+
     pub fn codex_config(&self, thread: &str) -> Value {
         json!({"url": self.url(), "http_headers": {"Authorization": format!("Bearer {}", self.token_for(thread))}, "default_tools_approval_mode": "approve", "tool_timeout_sec": 1800})
     }
@@ -723,6 +734,7 @@ pub(crate) fn route<'a>(tier: &str, provider: Option<Provider>, codex_model: &'a
         ("large", None | Some(Provider::Claude)) => (Provider::Claude, "claude-opus-5-6", "high"),
         ("small", Some(Provider::Claude)) => (Provider::Claude, "claude-haiku-5-5", "medium"),
         ("medium", None | Some(Provider::Claude)) => (Provider::Claude, "claude-sonnet-5-6", "medium"),
+        ("small" | "medium" | "large", Some(Provider::Copilot)) => (Provider::Copilot, "copilot:auto", ""),
         ("small", Some(Provider::Agy)) => (Provider::Agy, "gemini-4-hydrogen", "low"),
         ("medium", Some(Provider::Agy)) => (Provider::Agy, "gemini-helium", "medium"),
         ("large", Some(Provider::Agy)) => (Provider::Agy, "gemini-helium", "high"),
@@ -747,7 +759,7 @@ pub(crate) fn codex_tier_model(core: &Core, tier: &str) -> String {
 
 fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, gated: bool, auto: bool) -> Result<(Provider, String, &'static str, Option<String>), String> {
     let st = core.lock();
-    let mut enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled && !(gated && p == Provider::Agy) && !(auto && st.settings.auto_skip.contains(&p))).collect();
+    let mut enabled: Vec<Provider> = st.settings.normalized_order().into_iter().filter(|&p| st.settings.prefs(p).enabled && (p != Provider::Copilot || crate::copilot::available(&st)) && !(gated && (!p.can_wall() || !p.can_fix())) && !(auto && st.settings.auto_skip.contains(&p))).collect();
     if enabled.is_empty() {
         return Err("delegation is disabled in settings".into());
     }
@@ -767,7 +779,7 @@ fn worker_route(core: &Core, tier: &str, provider: Option<Provider>, gated: bool
     let redirect = provider.and_then(|p| {
         let why = if !st.settings.prefs(p).enabled {
             "is disabled"
-        } else if gated && p == Provider::Agy {
+        } else if gated && (!p.can_wall() || !p.can_fix()) {
             "cannot show leo its commands before they run"
         } else if !enabled.contains(&p) {
             "is at its usage limit"
@@ -997,6 +1009,7 @@ pub(crate) fn lead_rank(provider: Provider, model: &str) -> Option<usize> {
     match provider {
         Provider::Claude => ["haiku", "sonnet", "opus", "fable"].iter().position(|n| m.contains(n)),
         Provider::Codex => CODEX_TIERS.iter().position(|(_, _, names)| names.iter().any(|n| m.contains(n))),
+        Provider::Copilot => None,
         Provider::Agy => ["hydrogen", "carbon", "helium"].iter().position(|n| m.contains(n)),
     }
 }
@@ -1052,7 +1065,8 @@ fn profile_provider(p: &Profile) -> Option<Provider> {
     p.provider.or_else(|| {
         p.model.as_deref().map(|m| match m {
             m if m.starts_with("claude") => Provider::Claude,
-            m if m.starts_with("gemini") || m.starts_with("agy") => Provider::Agy,
+            m if m.starts_with("copilot:") => Provider::Copilot,
+        m if m.starts_with("gemini") || m.starts_with("agy") => Provider::Agy,
             _ => Provider::Codex,
         })
     })
@@ -1282,7 +1296,7 @@ fn delegate(
         let advisor = scout && !advising;
         let capped = cap_tier(&asked, lead, advisor);
         let tier = capped.unwrap_or(&asked);
-        let gated = core.lock().thread(parent).is_some_and(|t| !t.allows(Provider::Agy));
+        let gated = core.lock().thread(parent).is_some_and(|t| t.walled || t.fixing());
         let (prov, model, effort, redirect) = if fixed {
             (lead_provider, lead_model.clone(), "", None)
         } else {
@@ -1315,6 +1329,12 @@ fn delegate(
                 (lead_provider, model, effort)
             }
         };
+        if prov == Provider::Copilot {
+            let st = core.lock();
+            if gated || !crate::copilot::available(&st) {
+                return Err("Copilot workers require an unrestricted thread, fresh monthly quota above 5% and paid overage disabled at GitHub".to_string().into());
+            }
+        }
         if isolate && worktree.is_none() {
             // A checkout can run hooks. Check the key and limits again when it returns.
             drop(keys);
@@ -1983,6 +2003,7 @@ fn run_with(
                     Some("claude") => Some(Provider::Claude),
                     Some("codex") => Some(Provider::Codex),
                     Some("agy") => Some(Provider::Agy),
+                    Some("copilot") => Some(Provider::Copilot),
                     None => None,
                     Some(p) => return Err(format!("unknown provider {p:?}").into()),
                 };

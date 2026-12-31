@@ -71,6 +71,7 @@ fn small_model(core: &Core, provider: Provider, prompt: &str) -> Result<String, 
             }
             command.arg("-");
         }
+        Provider::Copilot => return Err("Copilot cannot draft commits or pull requests. Choose Claude or Codex.".into()),
         Provider::Agy => {
             command.args(crate::agy::reader_args(&[], &[]));
             command.args(["--model", crate::agy::family(model), "--effort", effort]);

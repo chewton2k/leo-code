@@ -168,7 +168,7 @@ impl Core {
         self.update(|st| {
             let codex_reset = st.codex_limits.as_ref().filter(|l| l.used_percent >= 100.0).and_then(|l| l.resets_at);
             let t = st.thread(thread).filter(|t| t.active_turn(turn) && t.status != Status::Stopping && t.context.rebuilding == 0)?;
-            if self.compacting.lock().unwrap().get(thread) == Some(&turn) {
+            if t.provider == Provider::Copilot || self.compacting.lock().unwrap().get(thread) == Some(&turn) {
                 return None;
             }
             let mut retried = self.retried.lock().unwrap();
@@ -302,6 +302,7 @@ impl Core {
                 t.stop_helpers();
             }
             let settings = st.settings.clone();
+            let copilot_ready = crate::copilot::available(st);
             let codex_on = settings.codex.enabled;
             let codex_reset = st.codex_limits.as_ref().and_then(|l| l.resets_at);
             let listed = if codex_on { st.codex_models.clone() } else { vec![] };
@@ -504,7 +505,7 @@ impl Core {
                 TurnEnd::Failed(why) | TurnEnd::SendFailed(why)
                     if t.captain.as_ref().map_or(settings.auto_switch || (t.auto && settings.auto_move != AutoMove::Ask) || (t.is_worker() && task_routing && t.routed_note.is_none()), |c| c.switch)
                         && usage_spent(&why)
-                        && settings.fallback_providers(t.provider, &t.tried_providers).iter().any(|p| t.allows(*p) && !(t.auto && settings.auto_skip.contains(p))) =>
+                        && settings.fallback_providers(t.provider, &t.tried_providers).iter().any(|p| t.allows(*p) && (*p != Provider::Copilot || (copilot_ready && !t.is_worker())) && !(t.auto && settings.auto_skip.contains(p))) =>
                 {
                     let from = t.provider;
                     if from == Provider::Codex {
@@ -513,7 +514,7 @@ impl Core {
                     if !t.tried_providers.contains(&from) {
                         t.tried_providers.push(from);
                     }
-                    let next = settings.fallback_providers(from, &t.tried_providers).into_iter().find(|p| t.allows(*p) && !(t.auto && settings.auto_skip.contains(p))).expect("checked above");
+                    let next = settings.fallback_providers(from, &t.tried_providers).into_iter().find(|p| t.allows(*p) && (*p != Provider::Copilot || (copilot_ready && !t.is_worker())) && !(t.auto && settings.auto_skip.contains(p))).expect("checked above");
                     let tier = t.tier.as_deref().unwrap_or(crate::mcp::DEFAULT_TIER);
                     let listed = provider::Listed { codex_live: &live, codex: &listed, agy: &agy_listed };
                     let (model, effort) = provider::fallback_model(next, task_routing || t.is_worker(), tier, &settings, listed);

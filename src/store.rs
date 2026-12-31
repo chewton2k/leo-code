@@ -1283,6 +1283,9 @@ mod tests {
         let mut st = State::default();
         st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default() });
         st.threads.push(Thread {
+            served_models: vec![],
+            copilot_account: None,
+            interactive_turn: None,
             id: "t".into(),
             name: String::new(),
             project: "p".into(),

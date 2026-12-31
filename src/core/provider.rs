@@ -12,11 +12,11 @@ impl Core {
         self.load_usage(enabled);
     }
 
-    pub(crate) fn enabled_usage(st: &State) -> [bool; 3] {
+    pub(crate) fn enabled_usage(st: &State) -> [bool; Provider::ALL.len()] {
         Provider::ALL.map(|provider| st.settings.prefs(provider).enabled)
     }
 
-    pub fn load_usage(self: &Arc<Self>, requested: [bool; 3]) {
+    pub fn load_usage(self: &Arc<Self>, requested: [bool; Provider::ALL.len()]) {
         if cfg!(test) {
             return;
         }
@@ -26,6 +26,7 @@ impl Core {
                     Provider::Claude => claude::read_usage,
                     Provider::Codex => codex::read_usage,
                     Provider::Agy => crate::agy::read_usage,
+                    Provider::Copilot => crate::copilot::read_usage,
                 };
                 drop(self.fetch_plan(provider, read));
             }
@@ -37,6 +38,7 @@ impl Core {
             Provider::Claude => claude::send(self, thread, turn, text, images),
             Provider::Codex if compact => codex::compact(self, thread, turn),
             Provider::Codex => codex::send(self, thread, turn, text, images),
+            Provider::Copilot => crate::copilot::send(self, thread, turn, text, images),
             Provider::Agy => crate::agy::send(self, thread, turn, text, images),
         }
     }
@@ -45,6 +47,7 @@ impl Core {
         match provider {
             Provider::Claude => claude::steer(self, thread, turn, text),
             Provider::Codex => codex::steer(self, thread, turn, text),
+            Provider::Copilot => Err(provider.no_steer_reason().into()),
             Provider::Agy => crate::agy::steer(self, thread, turn, text),
         }
     }
@@ -58,6 +61,7 @@ impl Core {
         server: Option<Arc<codex::Server>>,
     ) -> bool {
         match (provider, asked) {
+            (Provider::Copilot, answers) => crate::copilot::answer(self, thread, turn, &request, allow, answers.map(|(_, a)| a)),
             (Provider::Claude, Some((qs, answers))) => claude::answer_question(self, thread, turn, &request, &qs, &answers),
             (Provider::Codex, Some((qs, answers))) => codex::answer_question(&server.unwrap(), &request, &qs, &answers),
             (Provider::Agy, Some((qs, answers))) => crate::agy::answer_question(self, thread, turn, &request, &qs, &answers),
@@ -80,6 +84,7 @@ impl Core {
                 std::thread::spawn(move || claude::interrupt(&core, &id, turn));
             }
             Provider::Codex => codex::interrupt(self, thread, turn),
+            Provider::Copilot => crate::copilot::interrupt(self, thread, turn),
             Provider::Agy => crate::agy::interrupt(self, thread, turn),
         }
     }
@@ -88,6 +93,7 @@ impl Core {
         match provider {
             Provider::Claude => self.claude.lock().unwrap().remove(thread).map(|p| p.pid),
             Provider::Agy => self.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(thread).map(|p| p.pid),
+            Provider::Copilot => self.copilot.lock().unwrap().remove(thread).map(|p| p.pid),
             Provider::Codex => None,
         }
     }
@@ -95,20 +101,22 @@ impl Core {
     pub(crate) fn kill_agent(&self, thread: &str) {
         let claude = self.claude.lock().unwrap().remove(thread).map(|p| p.pid);
         let agy = self.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(thread).map(|p| p.pid);
-        claude.into_iter().chain(agy).for_each(kill_group);
+        let copilot = self.take_process(Provider::Copilot, thread);
+        claude.into_iter().chain(agy).chain(copilot).for_each(kill_group);
     }
 
     pub(super) fn agent_pids(&self, threads: &[String]) -> Vec<u32> {
         let claude = self.claude.lock().unwrap();
         let agy = self.agy.lock().unwrap_or_else(|e| e.into_inner());
-        threads.iter().flat_map(|id| claude.get(id).map(|p| p.pid).into_iter().chain(agy.get(id).map(|p| p.pid))).collect()
+        let copilot = self.copilot.lock().unwrap();
+        threads.iter().flat_map(|id| claude.get(id).map(|p| p.pid).into_iter().chain(agy.get(id).map(|p| p.pid)).chain(copilot.get(id).map(|p| p.pid))).collect()
     }
 
     pub(super) fn end_processes(&self, threads: &[String], mut pids: Vec<u32>) -> Result<(), String> {
         pids.extend(threads.iter().flat_map(|id| {
             let claude = self.claude.lock().unwrap().remove(id).map(|p| p.pid);
             let agy = self.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(id).map(|p| p.pid);
-            claude.into_iter().chain(agy)
+            claude.into_iter().chain(agy).chain(self.take_process(Provider::Copilot, id))
         }));
         pids.iter().for_each(|&pid| kill_group(pid));
         let deadline = Instant::now() + STOP_LIMIT;
@@ -143,6 +151,7 @@ pub(super) fn reset_at(provider: Provider, why: &str, now: i64, codex_reset: Opt
         Provider::Claude => claude::reset_at(why, now),
         Provider::Agy => crate::agy::reset_at(why, now),
         Provider::Codex => codex_reset,
+        Provider::Copilot => None,
     }
 }
 
@@ -151,7 +160,7 @@ pub(super) fn resume_at(provider: Provider, why: &str, now: i64, codex_reset: Op
     match provider {
         // Claude's error only gives the reset to the minute.
         Provider::Claude => at.map(|at| at + 60),
-        Provider::Codex | Provider::Agy => at.filter(|at| *at > now),
+        Provider::Codex | Provider::Agy | Provider::Copilot => at.filter(|at| *at > now),
     }
 }
 
@@ -166,6 +175,7 @@ pub(super) fn fallback_model(next: Provider, by_tier: bool, tier: &str, settings
                 let (model, effort) = codex_for_tier(tier, listed.codex_live, listed.codex);
                 (model, effort.to_string())
             }
+            Provider::Copilot => ("copilot:auto".into(), String::new()),
             Provider::Agy => agy_for_tier(tier, &settings.agy, listed.agy),
         };
     }
@@ -176,6 +186,7 @@ pub(super) fn fallback_model(next: Provider, by_tier: bool, tier: &str, settings
         match next {
             Provider::Claude => "claude-opus-5-6".into(),
             Provider::Codex => listed.codex.first().map(|(id, _)| id.clone()).unwrap_or_else(|| "default".into()),
+            Provider::Copilot => "copilot:auto".into(),
             Provider::Agy => listed.agy.first().map(|(id, _)| id.clone()).unwrap_or_else(|| "gemini-helium".into()),
         }
     };

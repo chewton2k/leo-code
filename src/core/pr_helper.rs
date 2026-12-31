@@ -589,11 +589,11 @@ fn prompt(action: Action, pull: &PullInfo, diff: &str, cut: bool, history: &[Arc
     out
 }
 
-pub(crate) fn available(settings: &Settings, signed: [bool; 3], walled: bool) -> Vec<Provider> {
+pub(crate) fn available(settings: &Settings, signed: [bool; Provider::ALL.len()], walled: bool) -> Vec<Provider> {
     Provider::ALL
         .into_iter()
         .zip(signed)
-        .filter_map(|(p, ok)| (ok && !(walled && p != Provider::Claude) && settings.prefs(p).enabled).then_some(p))
+        .filter_map(|(p, ok)| (ok && p != Provider::Copilot && !(walled && p != Provider::Claude) && settings.prefs(p).enabled).then_some(p))
         .collect()
 }
 
@@ -769,11 +769,11 @@ impl Core {
         }
     }
 
-    pub(crate) fn answer_pull(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, action: Action, question: String, signed: [bool; 3]) {
+    pub(crate) fn answer_pull(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, action: Action, question: String, signed: [bool; Provider::ALL.len()]) {
         self.answer_pull_with(target, pull, action, question, signed, None);
     }
 
-    pub(crate) fn answer_pull_with(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, action: Action, question: String, signed: [bool; 3], chosen: Option<Option<Provider>>) {
+    pub(crate) fn answer_pull_with(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, action: Action, question: String, signed: [bool; Provider::ALL.len()], chosen: Option<Option<Provider>>) {
         let session = self.pull_session(&target.project, &pull.pr.url);
         let history = {
             let mut s = session.lock().unwrap();
@@ -1212,9 +1212,9 @@ mod tests {
         assert_eq!(first(&st, Action::Review, Claude, &[Claude]), Ok(Claude));
         assert_eq!(first(&st, Action::Explain, Codex, &[Claude, Codex]), Ok(Codex));
         assert_eq!(first(&st, Action::Ask(None), Agy, &[Claude, Agy]), Ok(Agy));
-        let walled = available(&st.settings, [true; 3], true);
+        let walled = available(&st.settings, [true; Provider::ALL.len()], true);
         assert_eq!(walled, vec![Claude]);
-        assert_eq!(available(&st.settings, [true; 3], false), vec![Claude, Codex, Agy]);
+        assert_eq!(available(&st.settings, [true; Provider::ALL.len()], false), vec![Claude, Codex, Agy]);
         assert!(providers(&st, Action::Describe, Codex, None, &[]).is_err());
 
         st.codex_limits = Some(Limits { used_percent: 100.0, window_mins: Some(300), resets_at: Some(unix_now() + 3600) });

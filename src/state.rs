@@ -7,13 +7,18 @@ pub enum Provider {
     Claude,
     Codex,
     Agy,
+    Copilot,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Agy];
+    pub const ALL: [Provider; 4] = [Provider::Claude, Provider::Codex, Provider::Agy, Provider::Copilot];
 
     pub fn can_fix(self) -> bool {
-        self != Provider::Agy
+        matches!(self, Self::Claude | Self::Codex)
+    }
+
+    pub fn can_wall(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex)
     }
 
     pub fn name(self) -> &'static str {
@@ -21,6 +26,7 @@ impl Provider {
             Provider::Claude => "claude",
             Provider::Codex => "codex",
             Provider::Agy => "agy",
+            Provider::Copilot => "copilot",
         }
     }
     pub fn label(self) -> &'static str {
@@ -28,6 +34,7 @@ impl Provider {
             Provider::Claude => "Claude Code",
             Provider::Codex => "Codex",
             Provider::Agy => "Antigravity",
+            Provider::Copilot => "GitHub Copilot",
         }
     }
     pub fn short_label(self) -> &'static str {
@@ -35,6 +42,7 @@ impl Provider {
             Provider::Claude => "Claude",
             Provider::Codex => "Codex",
             Provider::Agy => "AGY",
+            Provider::Copilot => "Copilot",
         }
     }
     /// Effort levels each CLI accepts (`claude --effort`, Codex `reasoningEffort`, `agy --effort`).
@@ -42,11 +50,12 @@ impl Provider {
         match self {
             Provider::Claude => &["low", "medium", "high", "xhigh", "max"],
             Provider::Codex => &["low", "medium", "high", "xhigh", "max", "ultra"],
+            Provider::Copilot => &[],
             Provider::Agy => &["low", "medium", "high", "xhigh"],
         }
     }
     pub fn supports_steer(self) -> bool {
-        !matches!(self, Provider::Agy)
+        matches!(self, Self::Claude | Self::Codex)
     }
     pub fn no_steer_reason(self) -> &'static str {
         match self {
@@ -89,6 +98,7 @@ pub fn model_label(st: &State, id: &str) -> String {
         .find(|(m, _)| *m == alias)
         .map(|(_, label)| label.to_string())
         .or_else(|| st.codex_models.iter().find(|(m, _)| m == id).map(|(_, label)| label.clone()))
+        .or_else(|| st.copilot.as_ref()?.models.iter().find(|(m, _)| m == id).map(|(_, label)| label.clone()))
         .or_else(|| st.agy_models.iter().find(|(m, _)| m == id).map(|(_, label)| label.clone()))
         .or_else(|| AGY_MODELS.iter().find(|(m, _)| *m == id).map(|(_, label)| label.to_string()))
         .unwrap_or_else(|| if id == "default" { "Default".into() } else { id.to_string() })
@@ -260,7 +270,7 @@ impl Item {
     pub(crate) fn failed(&self, provider: Provider) -> bool {
         self.done
             && match provider {
-                Provider::Claude | Provider::Agy => self.detail.starts_with("[tool failed]\n"),
+                Provider::Claude | Provider::Agy | Provider::Copilot => self.detail.starts_with("[tool failed]\n"),
                 Provider::Codex => self.text.starts_with("$ ") && self
                     .detail
                     .lines()
@@ -631,6 +641,12 @@ pub struct Captain {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Thread {
+    #[serde(default)]
+    pub served_models: Vec<String>,
+    #[serde(default)]
+    pub copilot_account: Option<String>,
+    #[serde(skip)]
+    pub interactive_turn: Option<u64>,
     pub id: String,
     /// Short animal name, e.g. "octopus", unique among the project's threads.
     #[serde(default)]
@@ -917,7 +933,7 @@ impl Thread {
 
     /// Whether this thread may run on `provider`: Antigravity shows leo no command before it runs.
     pub fn allows(&self, provider: Provider) -> bool {
-        provider != Provider::Agy || !self.walled && !self.fixing()
+        (!self.walled || provider.can_wall()) && (!self.fixing() || provider.can_fix())
     }
 
     /// Whether a finished fix has yet to be committed.
@@ -999,6 +1015,9 @@ impl Thread {
     /// The summary without touched paths, for lists drawn every frame.
     pub fn list_entry(&self) -> Thread {
         Thread {
+            served_models: self.served_models.clone(),
+            copilot_account: self.copilot_account.clone(),
+            interactive_turn: self.interactive_turn,
             id: self.id.clone(),
             name: self.name.clone(),
             project: self.project.clone(),
@@ -1148,6 +1167,7 @@ impl PlanUse {
         match provider {
             Provider::Claude => Some(&self.claude),
             Provider::Codex => Some(&self.codex),
+            Provider::Copilot => None,
             Provider::Agy => Some(&self.agy),
         }
     }
@@ -1155,6 +1175,7 @@ impl PlanUse {
         match provider {
             Provider::Claude => Some(&mut self.claude),
             Provider::Codex => Some(&mut self.codex),
+            Provider::Copilot => None,
             Provider::Agy => Some(&mut self.agy),
         }
     }
@@ -1210,6 +1231,10 @@ pub struct State {
     pub codex_models: Vec<(String, String)>,
     #[serde(default)]
     pub agy_models: Vec<(String, String)>,
+    #[serde(skip)]
+    pub copilot: Option<crate::copilot::Account>,
+    #[serde(skip)]
+    pub copilot_error: String,
     /// Latest Codex plan window, from `account/rateLimits/updated`.
     #[serde(default)]
     pub codex_limits: Option<Limits>,
@@ -1294,6 +1319,8 @@ pub struct Settings {
     pub claude: ProviderPrefs,
     pub codex: ProviderPrefs,
     pub agy: ProviderPrefs,
+    pub copilot: ProviderPrefs,
+    pub copilot_overage: Option<String>,
     /// Ordered priority chain for default provider choice and automatic fallback on limits/errors.
     pub provider_order: Vec<Provider>,
     /// Automatically move to the next enabled provider in `provider_order` when a limit or send error hits.
@@ -1409,6 +1436,8 @@ impl Default for Settings {
             usage_warn: 90,
             claude: ProviderPrefs::default(),
             codex: ProviderPrefs::default(),
+            copilot_overage: None,
+            copilot: ProviderPrefs { enabled: false, ..ProviderPrefs::default() },
             agy: ProviderPrefs { enabled: false, ..ProviderPrefs::default() },
             provider_order: Provider::ALL.to_vec(),
             auto_switch: false,
@@ -1437,6 +1466,7 @@ pub fn context_window(provider: Provider, model: &str) -> u64 {
         Provider::Claude => 200_000,
         Provider::Codex => 272_000,
         Provider::Agy => 1_000_000,
+        Provider::Copilot => 0,
     }
 }
 
@@ -1470,7 +1500,9 @@ impl Settings {
         if self.model == AUTO {
             return self.auto_providers().first().copied().unwrap_or(Provider::Claude);
         }
-        if self.model.starts_with("claude") {
+        if self.model.starts_with("copilot:") {
+            Provider::Copilot
+        } else if self.model.starts_with("claude") {
             Provider::Claude
         } else if self.model.starts_with("gemini") || self.model.starts_with("agy") {
             Provider::Agy
@@ -1490,6 +1522,7 @@ impl Settings {
             Provider::Claude => &self.claude,
             Provider::Codex => &self.codex,
             Provider::Agy => &self.agy,
+            Provider::Copilot => &self.copilot,
         }
     }
     pub fn prefs_mut(&mut self, provider: Provider) -> &mut ProviderPrefs {
@@ -1497,6 +1530,7 @@ impl Settings {
             Provider::Claude => &mut self.claude,
             Provider::Codex => &mut self.codex,
             Provider::Agy => &mut self.agy,
+            Provider::Copilot => &mut self.copilot,
         }
     }
 }
@@ -1548,6 +1582,7 @@ impl State {
         match provider {
             Provider::Claude => self.claude_limits.iter().any(|(window, used, at)| matches!(window.as_str(), "five_hour" | "seven_day") && full(*used, *at)),
             Provider::Codex => self.codex_limits.as_ref().is_some_and(|l| full(l.used_percent, l.resets_at)),
+            Provider::Copilot => self.copilot.as_ref().is_some_and(|q| q.fresh(now) && q.left <= 0.0),
             Provider::Agy => self.agy_limits.iter().any(|(_, used, at)| full(*used, *at)),
         }
     }
@@ -2053,6 +2088,9 @@ mod tests {
 
     fn stub_thread(id: &str, project: &str, name: String, status: Status, archived: bool) -> Thread {
         Thread {
+            served_models: vec![],
+            copilot_account: None,
+            interactive_turn: None,
             id: id.into(),
             name,
             project: project.into(),
@@ -2179,6 +2217,9 @@ mod tests {
         let mut st = State::default();
         for (id, parent, n) in [("lead", None, 1), ("w1", Some("lead"), 10), ("w2", Some("w1"), 100), ("other", None, 1000)] {
             st.threads.push(Thread {
+                served_models: vec![],
+                copilot_account: None,
+                interactive_turn: None,
                 id: id.into(),
                 name: String::new(),
                 project: "p".into(),
@@ -2259,7 +2300,7 @@ mod tests {
     fn provider_order_normalizes_and_computes_fallbacks() {
         let mut s = Settings { provider_order: vec![Provider::Agy, Provider::Agy, Provider::Codex], ..Settings::default() };
         s.agy.enabled = true;
-        assert_eq!(s.normalized_order(), vec![Provider::Agy, Provider::Codex, Provider::Claude]);
+        assert_eq!(s.normalized_order(), vec![Provider::Agy, Provider::Codex, Provider::Claude, Provider::Copilot]);
         assert_eq!(s.fallback_providers(Provider::Agy, &[]), vec![Provider::Codex, Provider::Claude]);
         s.codex.enabled = false;
         assert_eq!(s.fallback_providers(Provider::Agy, &[]), vec![Provider::Claude]);

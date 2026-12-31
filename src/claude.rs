@@ -1676,6 +1676,9 @@ pub(crate) mod tests {
 
     fn worker() -> Thread {
         Thread {
+            served_models: vec![],
+            copilot_account: None,
+            interactive_turn: None,
             id: "t".into(),
             name: String::new(),
             project: "p".into(),

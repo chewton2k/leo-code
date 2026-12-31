@@ -596,6 +596,7 @@ pub struct Core {
     closing: AtomicBool,
     process_start: Mutex<()>,
     pub(crate) claude: Mutex<HashMap<String, Arc<claude::Proc>>>,
+    pub(crate) copilot: Mutex<HashMap<String, crate::copilot::Active>>,
     pub(crate) agy: Mutex<HashMap<String, Arc<crate::agy::AgyProc>>>,
     pub(crate) codex: Mutex<Option<Arc<codex::Server>>>,
     pub(crate) codex_starting: Mutex<()>,
@@ -644,7 +645,7 @@ pub struct Core {
     reviews: Mutex<HashSet<String>>,
     checking: Mutex<HashMap<String, String>>,
     pr_helpers: Mutex<pr_helper::Sessions>,
-    signed_in: Mutex<[bool; 3]>,
+    signed_in: Mutex<[bool; Provider::ALL.len()]>,
     plan_ran: Mutex<HashSet<(Provider, String)>>,
     plan_fetching: Mutex<HashMap<Provider, bool>>,
     plan_updated: Mutex<Option<i64>>,
@@ -748,6 +749,7 @@ impl Core {
             closing: AtomicBool::new(false),
             process_start: Mutex::new(()),
             claude: Mutex::new(HashMap::new()),
+            copilot: Mutex::new(HashMap::new()),
             agy: Mutex::new(HashMap::new()),
             codex: Mutex::new(None),
             codex_starting: Mutex::new(()),
@@ -778,7 +780,7 @@ impl Core {
             reviews: Mutex::default(),
             checking: Mutex::default(),
             pr_helpers: Mutex::default(),
-            signed_in: Mutex::new([false; 3]),
+            signed_in: Mutex::new([false; Provider::ALL.len()]),
             plan_ran: Mutex::default(),
             plan_fetching: Mutex::default(),
             plan_updated: Mutex::default(),
@@ -789,11 +791,11 @@ impl Core {
         core
     }
 
-    pub(crate) fn signed_in(&self) -> [bool; 3] {
+    pub(crate) fn signed_in(&self) -> [bool; Provider::ALL.len()] {
         *self.signed_in.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn set_signed_in(&self, signed: [bool; 3]) {
+    pub(crate) fn set_signed_in(&self, signed: [bool; Provider::ALL.len()]) {
         *self.signed_in.lock().unwrap_or_else(|e| e.into_inner()) = signed;
     }
 
@@ -1398,6 +1400,16 @@ impl Core {
     pub fn send_with(self: &Arc<Self>, thread: &str, text: &str, images: Vec<std::path::PathBuf>) {
         let images = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         if let Some(start) = self.prepare_send(thread, text, images) {
+            self.launch_turn(thread, start);
+        }
+    }
+
+    pub(crate) fn send_from_composer(self: &Arc<Self>, thread: &str, text: &str, images: Vec<std::path::PathBuf>) {
+        let images = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        if let Some(start) = self.prepare_send(thread, text, images) {
+            if start.0 == Provider::Copilot {
+                self.edit_turn(thread, start.1, |t| t.interactive_turn = Some(start.1));
+            }
             self.launch_turn(thread, start);
         }
     }
@@ -2139,7 +2151,8 @@ impl Core {
             let name = match provider {
                 Provider::Claude => "Claude",
                 Provider::Codex => "Codex",
-                Provider::Agy => "Antigravity",
+                Provider::Copilot => "GitHub Copilot",
+        Provider::Agy => "Antigravity",
             };
             if !enabled {
                 t.items.push(Item::new(Kind::Notice, format!("{name} is turned off in Settings")));
@@ -2831,7 +2844,7 @@ impl Core {
             if let Some(side) = st.side_chat(source) {
                 return Some(side.id.clone());
             }
-            let project_model = st.model_override(&t.project).filter(|(provider, ..)| !(t.walled && *provider == Provider::Agy));
+            let project_model = st.model_override(&t.project).filter(|(provider, ..)| !t.walled || provider.can_wall());
             let (provider, model, effort) = project_model.cloned().unwrap_or_else(|| side_chat_defaults(&st.settings, t.walled));
             let (provider, model, auto) = resolve_auto(&st, provider, &model, t.walled);
             (t.title.clone(), (provider, model, effort, auto))
@@ -3318,7 +3331,7 @@ impl Core {
                 if let Kind::Approval { request, answer } = &mut i.kind
                     && answer.is_none()
                 {
-                    let valid = provider == Provider::Claude || server.as_ref().is_some_and(|s| i.approval_generation == Some(s.generation));
+                    let valid = matches!(provider, Provider::Claude | Provider::Copilot) || server.as_ref().is_some_and(|s| i.approval_generation == Some(s.generation));
                     *answer = Some(valid && allow);
                     logged = Some((if !valid { "expired" } else if allow { "user" } else { "deny" }, i.text.clone()));
                     if valid {
@@ -3558,6 +3571,9 @@ fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provider, model:
     let (provider, model, chose_auto) = resolve_auto(st, provider, model, walled);
     let auto = chose_auto || parent.and_then(|p| st.thread(p)).is_some_and(|p| p.auto);
     st.threads.push(Thread {
+        served_models: vec![],
+        copilot_account: None,
+        interactive_turn: None,
         id,
         name,
         project: project.to_string(),
@@ -3632,7 +3648,7 @@ fn auto_model(st: &State, provider: Provider) -> String {
 
 /// The window that leaves the provider nearly or fully used: what is left and when it resets.
 fn running_out(st: &State, provider: Provider) -> Option<(f64, Option<i64>)> {
-    let low = crate::ui::plan_limits(st, provider).into_iter().filter(|(window, ..)| ["5h", "7d", "24h"].contains(&window.as_str())).filter_map(|(_, left, reset)| left.map(|n| (n, reset))).filter(|(n, _)| *n <= AUTO_LOW);
+    let low = crate::ui::plan_limits(st, provider).into_iter().filter(|(window, ..)| provider == Provider::Copilot || ["5h", "7d", "24h"].contains(&window.as_str())).filter_map(|(_, left, reset)| left.map(|n| (n, reset))).filter(|(n, _)| *n <= AUTO_LOW);
     low.min_by(|a, b| a.0.total_cmp(&b.0)).or_else(|| st.spent(provider, unix_now()).then_some((0.0, None)))
 }
 
@@ -3657,7 +3673,7 @@ pub(crate) fn auto_reviewer(st: &State, own: Provider, allows: impl Fn(Provider)
 
 /// The first provider Auto may use that has room, else the first it may use at all.
 fn auto_start(st: &State, allows: impl Fn(Provider) -> bool) -> Option<(Provider, String)> {
-    let may: Vec<Provider> = st.settings.auto_providers().into_iter().filter(|&p| allows(p)).collect();
+    let may: Vec<Provider> = st.settings.auto_providers().into_iter().filter(|&p| allows(p) && (p != Provider::Copilot || crate::copilot::available(st))).collect();
     let provider = may.iter().copied().find(|&p| running_out(st, p).is_none()).or_else(|| may.first().copied())?;
     Some((provider, auto_model(st, provider)))
 }
@@ -3667,7 +3683,7 @@ fn resolve_auto(st: &State, provider: Provider, model: &str, walled: bool) -> (P
     if model != AUTO {
         return (provider, model.into(), false);
     }
-    let (provider, model) = auto_start(st, |p| !walled || p != Provider::Agy).unwrap_or_else(|| (provider, auto_model(st, provider)));
+    let (provider, model) = auto_start(st, |p| !walled || p.can_wall()).unwrap_or_else(|| (provider, auto_model(st, provider)));
     (provider, model, true)
 }
 
@@ -3684,12 +3700,12 @@ fn auto_next(st: &State, t: &Thread) -> Option<AutoNext> {
     if !t.auto || t.is_worker() {
         return None;
     }
-    let skipped = !st.settings.auto_providers().contains(&t.provider);
+    let skipped = !st.settings.auto_providers().contains(&t.provider) || (t.provider == Provider::Copilot && !st.copilot.as_ref().is_some_and(|q| q.fresh(unix_now())));
     let out = running_out(st, t.provider);
     if !skipped && out.is_none() {
         return None;
     }
-    let provider = st.settings.auto_providers().into_iter().find(|&p| p != t.provider && t.allows(p) && running_out(st, p).is_none())?;
+    let provider = st.settings.auto_providers().into_iter().find(|&p| p != t.provider && t.allows(p) && (p != Provider::Copilot || crate::copilot::available(st)) && running_out(st, p).is_none())?;
     let name = t.provider.short_label();
     let why = match out {
         _ if skipped => format!("Auto no longer uses {name}"),
@@ -3719,13 +3735,13 @@ fn move_to(t: &mut Thread, provider: Provider, model: &str, effort: Option<&str>
     (t.provider, t.model, t.effort, t.session) = (provider, model.into(), effort.map(str::to_string), None);
 }
 
-fn side_chat_defaults(settings: &Settings, walled: bool) -> (Provider, String, String) {
+pub(crate) fn side_chat_defaults(settings: &Settings, walled: bool) -> (Provider, String, String) {
     let preferred = settings.provider();
-    let provider = if walled && preferred == Provider::Agy {
+    let provider = if walled && !preferred.can_wall() {
         settings
             .normalized_order()
             .into_iter()
-            .find(|&p| p != Provider::Agy && settings.prefs(p).enabled)
+            .find(|&p| p.can_wall() && settings.prefs(p).enabled)
             .unwrap_or(Provider::Claude)
     } else {
         preferred
@@ -3741,6 +3757,7 @@ fn side_chat_defaults(settings: &Settings, walled: bool) -> (Provider, String, S
             Provider::Claude => "claude-opus-5-6".into(),
             Provider::Codex => "default".into(),
             Provider::Agy => "gemini-helium".into(),
+            Provider::Copilot => "copilot:auto".into(),
         }
     };
     let effort = if !prefs.effort.is_empty() { prefs.effort.clone() } else { settings.effort.clone() };
@@ -4048,6 +4065,7 @@ fn wrap_handoff(provider: Provider, body: &str) -> String {
     let name = match provider {
         Provider::Claude => "Claude",
         Provider::Codex => "Codex",
+        Provider::Copilot => "GitHub Copilot",
         Provider::Agy => "Antigravity",
     };
     let header = format!("[Earlier in this thread, with {name}. Carried over by leo; the new request follows after the line.]\n");
@@ -4199,6 +4217,7 @@ fn start_turn(t: &mut Thread, text: String) -> TurnStart {
     t.final_text = None;
     (t.resume_at, t.resume_text) = (None, None);
     t.turn += 1;
+    t.interactive_turn = None;
     t.overload = Default::default();
     t.context.warned = false;
     t.context.rebuilding = 0;

@@ -31,6 +31,7 @@ fn catalog(st: &State) -> Vec<Model> {
             Provider::Claude => owned(provider, CLAUDE_MODELS),
             Provider::Codex => listed(provider, &st.codex_models),
             Provider::Agy if st.agy_models.is_empty() => owned(provider, AGY_MODELS),
+            Provider::Copilot => listed(provider, &crate::copilot::models(st)),
             Provider::Agy => listed(provider, &st.agy_models),
         })
         .collect()
@@ -62,7 +63,9 @@ impl App {
     }
 
     pub(super) fn model_menu(&mut self, ui: &mut Ui, approvals: bool) {
-        if !self.provider.efforts().contains(&self.effort.as_str()) {
+        if self.provider.efforts().is_empty() {
+            self.effort.clear();
+        } else if !self.provider.efforts().contains(&self.effort.as_str()) {
             self.effort = "high".into();
         }
         let (label, codex_enabled, agy_enabled) = {
@@ -85,6 +88,7 @@ impl App {
             if codex_enabled {
                 crate::codex::load_models(&self.core);
             }
+            if self.core.lock().settings.copilot.enabled { self.core.load_usage(Provider::ALL.map(|p| p == Provider::Copilot)); }
             if agy_enabled {
                 crate::agy::load_models(&self.core);
             }
@@ -100,14 +104,15 @@ impl App {
     }
 
     fn picker_panel(&mut self, ui: &mut Ui, id: egui::Id, approvals: bool) {
-        let (mut models, mut settings, walled, agy) = {
+        let (mut models, mut settings, walled, unrestricted) = {
             let st = self.core.lock();
             let thread = self.thread.as_ref().filter(|_| !self.show_settings).and_then(|id| st.thread(id));
-            (catalog(&st), st.settings.clone(), thread.is_some_and(|t| t.walled), thread.is_none_or(|t| t.allows(Provider::Agy)))
+            (catalog(&st), st.settings.clone(), thread.is_some_and(|t| t.walled), thread.is_none_or(|t| !t.walled && !t.fixing()))
         };
-        if !agy {
-            models.retain(|(provider, ..)| *provider != Provider::Agy);
+        if !unrestricted {
+            models.retain(|(provider, ..)| provider.can_wall() && provider.can_fix());
             settings.agy.enabled = false;
+            settings.copilot.enabled = false;
         }
         let mut view: View = ui.data(|d| d.get_temp(id)).unwrap_or_default();
         menu_rows(ui);
@@ -212,6 +217,7 @@ impl App {
                 Provider::Claude => "picker-claude",
                 Provider::Codex => "picker-codex",
                 Provider::Agy => "picker-agy",
+                            Provider::Copilot => "picker-copilot",
             };
             self.hot.insert(hot, tab.rect);
             if tab.on_hover_text(provider.short_label()).clicked() {
@@ -340,6 +346,7 @@ impl App {
     }
 
     fn picker_efforts(&mut self, ui: &mut Ui, models: &[Model], settings: &crate::state::Settings, provider: Provider) {
+        if provider.efforts().is_empty() { return; }
         let own = &settings.prefs(provider).effort;
         let default = if own.is_empty() && provider == settings.provider() { &settings.effort } else { own };
         let labels: Vec<String> = provider.efforts().iter().map(|effort| effort_label(effort)).collect();
@@ -422,7 +429,7 @@ mod tests {
             std::fs::create_dir_all(&folder).unwrap();
             let project = core.open_project(&folder.to_string_lossy());
             let mut app = App::new(core, lock, Default::default());
-            app.signed_in = [true; 3];
+            app.signed_in = [true; Provider::ALL.len()];
             (app.project, app.composing) = (Some(project), true);
             let ctx = egui::Context::default();
             crate::theme::install(&ctx);

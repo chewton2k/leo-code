@@ -3,6 +3,7 @@ mod agy;
 mod chats;
 mod claude;
 mod codex;
+mod copilot;
 mod compact;
 mod computer;
 mod core;

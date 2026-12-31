@@ -443,7 +443,7 @@ impl App {
         let Some(mut form) = self.captain_form.take() else { return };
         let (mut save, mut cancel) = (false, false);
         let has_chief = self.has_chief();
-        let cannot_lead = form.choice.0 == Provider::Agy;
+        let cannot_lead = !form.choice.0.can_wall();
         let editing = form.editing.is_some();
         let busy = form.editing.as_ref().is_some_and(|id| self.core.lock().thread(id).is_some_and(Thread::busy));
         if editing {

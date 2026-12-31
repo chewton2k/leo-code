@@ -184,8 +184,8 @@ struct Summary {
     savings: Part,
     unpriced: u64,
     sessions: usize,
-    providers: [(Part, usize); 3],
-    buckets: Vec<[Part; 3]>,
+    providers: [(Part, usize); Provider::ALL.len()],
+    buckets: Vec<[Part; Provider::ALL.len()]>,
     models: Vec<Model>,
     expires: i64,
 }
@@ -196,7 +196,7 @@ fn index(provider: Provider) -> usize {
 
 fn summarize(rows: &[Row], only: Option<Provider>, period: Period, now: i64) -> Summary {
     let mut sum = Summary { buckets: vec![Default::default(); period.count], expires: i64::MAX, ..Default::default() };
-    let mut sessions: [HashSet<&str>; 3] = Default::default();
+    let mut sessions: [HashSet<&str>; Provider::ALL.len()] = Default::default();
     let mut models: HashMap<(usize, &str), Part> = HashMap::new();
     let oldest = if period.hourly() { now - DAY } else { i64::MIN };
     for row in rows.iter().filter(|row| only.is_none_or(|p| p == row.provider)) {
@@ -367,7 +367,7 @@ fn section(ui: &mut Ui, title: &str) {
     ui.add_space(10.0);
 }
 
-fn headline(ui: &mut Ui, sum: &Summary, money_view: bool, signed: [bool; 3]) {
+fn headline(ui: &mut Ui, sum: &Summary, money_view: bool, signed: [bool; Provider::ALL.len()]) {
     let total = sum.totals.figure(money_view);
     ui.label(RichText::new(total).font(medium(34.0)).color(p().text));
     let sessions = format!("{} {}", grouped(sum.sessions as u64), if sum.sessions == 1 { "session" } else { "sessions" });
@@ -442,7 +442,7 @@ fn chart(ui: &mut Ui, sum: &Summary, money_view: bool, label: &dyn Fn(usize) -> 
     }
     let x = |n: usize| plot.left() + plot.width() * n as f32 / (count.max(2) - 1) as f32;
     let y = |value: f64| plot.bottom() - plot.height() * (value / top) as f32;
-    let used: Vec<usize> = (0..3).filter(|n| sum.providers[*n].1 > 0).collect();
+    let used: Vec<usize> = (0..Provider::ALL.len()).filter(|n| sum.providers[*n].1 > 0).collect();
     let plotted = |part: Part| !money_view || !part.unpriced || part.cost.is_some();
     for &n in &used {
         if money_view && sum.providers[n].0.cost.is_none() {
@@ -684,7 +684,7 @@ impl App {
         let first = period.first;
         let only = self.spend.only;
         let signed = self.signed_in();
-        let signed: [bool; 3] = std::array::from_fn(|n| signed[n] && only.is_none_or(|p| p == Provider::ALL[n]));
+        let signed: [bool; Provider::ALL.len()] = std::array::from_fn(|n| signed[n] && only.is_none_or(|p| p == Provider::ALL[n]));
         let mut by = self.spend.by;
         let sum = self.spend.summary(rows, period, now);
         if sum.sessions == 0 {

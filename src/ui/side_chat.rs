@@ -9,35 +9,7 @@ fn side_edit_id(source: &str) -> egui::Id {
 }
 
 fn side_default_choice(core: &Core, walled: bool) -> composer::Choice {
-    let st = core.lock();
-    let settings = &st.settings;
-    let preferred = settings.provider();
-    let provider = if walled && preferred == Provider::Agy {
-        settings
-            .normalized_order()
-            .into_iter()
-            .find(|&pr| pr != Provider::Agy && settings.prefs(pr).enabled)
-            .unwrap_or(Provider::Claude)
-    } else {
-        preferred
-    };
-    let (model, effort) = if provider == settings.model_provider() {
-        (settings.model.clone(), settings.effort.clone())
-    } else {
-        let prefs = settings.prefs(provider);
-        let model = if !prefs.model.is_empty() {
-            prefs.model.clone()
-        } else {
-            match provider {
-                Provider::Claude => "claude-opus-5-6".into(),
-                Provider::Codex => "default".into(),
-                Provider::Agy => "gemini-helium".into(),
-            }
-        };
-        let effort = if !prefs.effort.is_empty() { prefs.effort.clone() } else { settings.effort.clone() };
-        (model, effort)
-    };
-    (provider, model, effort)
+    crate::core::side_chat_defaults(&core.lock().settings, walled)
 }
 
 impl App {

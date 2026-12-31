@@ -395,7 +395,7 @@ impl Core {
     fn begin_fix(&self, thread: &str, pr: &Pr, request: String, auto: bool, mark_tried: bool) -> Option<TurnStart> {
         self.ensure_loaded(thread);
         if self.lock().thread(thread).is_some_and(|t| !t.provider.can_fix()) {
-            self.notice(thread, "Antigravity cannot run a fix, because leo cannot check its commands first. Switch this thread to Claude or Codex.");
+            self.notice(thread, "This provider cannot run an isolated fix. Switch this thread to Claude or Codex.");
             return None;
         }
         let claimed = self.update(|st| {

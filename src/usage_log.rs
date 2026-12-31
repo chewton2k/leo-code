@@ -326,9 +326,9 @@ pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::R
         save_cache(store, &cache);
     }
 
-    let mut rows: Vec<Row> = agg.into_iter().map(|((p, session, at, model), tokens)| Row {
-        provider: provider_from_order(p), session, at, model, tokens,
-    }).collect();
+    let mut rows: Vec<Row> = agg.into_iter().filter_map(|((p, session, at, model), tokens)| Some(Row {
+        provider: provider_from_order(p)?, session, at, model, tokens,
+    })).collect();
     rows.sort_by(|a, b| a.at.cmp(&b.at)
         .then_with(|| provider_order(a.provider).cmp(&provider_order(b.provider)))
         .then_with(|| a.session.cmp(&b.session))
@@ -341,15 +341,12 @@ fn provider_order(p: Provider) -> u8 {
         Provider::Claude => 0,
         Provider::Codex => 1,
         Provider::Agy => 2,
+        Provider::Copilot => 3,
     }
 }
 
-fn provider_from_order(v: u8) -> Provider {
-    match v {
-        0 => Provider::Claude,
-        1 => Provider::Codex,
-        _ => Provider::Agy,
-    }
+fn provider_from_order(v: u8) -> Option<Provider> {
+    Provider::ALL.get(usize::from(v)).copied()
 }
 
 fn load_cache(store: &Store) -> Cache {
