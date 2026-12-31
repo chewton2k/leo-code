@@ -75,6 +75,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/usage.rs` | CPU, memory and disk gauges and their graph over time |
 | `src/ui/sections.rs` | the Overview card's sections and dragging them into a new order |
 | `src/ui/task.rs` | the Overview card's steps for the task in hand: build, check, review, fix, merge |
+| `src/ui/setup.rs` | a project's setup check: agent instructions, check command, review, Git remote |
 | `src/ui/diff.rs` | diffs in the side panel: unified and split rows, line comments, hunk stage/unstage/discard and undo |
 | `src/ui/review.rs` | a thread's review page: verdict, diffs with comments, fix, ask and dismiss |
 | `src/ui/details.rs` | the Overview card: folder, editor, scripts, branch, PR checks and merge, agents, context, machine load |

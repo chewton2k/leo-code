@@ -49,6 +49,7 @@ mod animals;
 mod sections;
 mod selection;
 mod settings;
+mod setup;
 #[cfg(not(test))]
 pub(crate) use settings::check_signed_in;
 mod side_chat;
@@ -233,6 +234,7 @@ pub struct App {
     editor: changes::CodeEditor,
     preview: preview::Preview,
     side: details::Side,
+    setup: setup::Setup,
     show_changes: bool,
     show_terminal: bool,
     expanded: HashSet<String>,
@@ -497,6 +499,7 @@ impl App {
             editor: Default::default(),
             preview: Default::default(),
             side: Default::default(),
+            setup: Default::default(),
             show_changes: false,
             show_terminal: false,
             expanded: HashSet::new(),

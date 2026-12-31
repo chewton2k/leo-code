@@ -214,6 +214,7 @@ impl App {
             let keys: Vec<String> = order.iter().map(|section| section.key().to_string()).collect();
             self.core.update(|st| st.settings.panel_order = keys);
         }
+        self.setup_line(ui);
     }
 }
 
