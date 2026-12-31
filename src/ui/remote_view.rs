@@ -711,8 +711,6 @@ impl App {
         self.composing = false;
         self.core.set_focus(None);
         self.remote_ui.md = Default::default();
-        self.remote_ui.expanded.clear();
-        self.remote_ui.tool_toggles.clear();
         self.remote_ui.find = None;
         self.remote_ui.prompt_step = None;
         self.remote_ui.parsed_transcript = None;
@@ -745,8 +743,6 @@ impl App {
         self.composing = false;
         self.core.set_focus(None);
         self.remote_ui.md = Default::default();
-        self.remote_ui.expanded.clear();
-        self.remote_ui.tool_toggles.clear();
         self.remote_ui.find = None;
         self.remote_ui.prompt_step = None;
         self.remote_ui.parsed_transcript = None;

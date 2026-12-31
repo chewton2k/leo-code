@@ -54,6 +54,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/mod.rs` | `App` state, shortcuts, frame loop, driver host, notifications |
 | `src/ui/keys.rs` | every keyboard shortcut, its default and the person's changes |
 | `src/ui/sidebar.rs` | project and thread list |
+| `src/ui/nav.rs` | back and forward between pages: mouse side buttons and two-finger swipes |
 | `src/ui/limits.rs` | the sidebar's usage button and the Usage window: plan limits, weekly use, tokens |
 | `src/ui/spend.rs` | the Usage window's Cost and Tokens pages |
 | `src/usage_log.rs` | token counts and API-price estimates read from Claude, Codex and Antigravity logs on this Mac |

@@ -409,8 +409,6 @@ impl App {
         if self.shown != self.thread {
             // A different transcript: drop caches that belonged to the old one.
             self.md = Default::default();
-            self.expanded.clear();
-            self.tool_toggles.clear();
             self.child_lines.clear();
             self.find = None;
             self.shown = self.thread.clone();
@@ -4561,6 +4559,25 @@ mod tests {
         assert!(!app.toggle_tool("tool:b", true));
         app.tools_open = false;
         assert!(app.tool_open("tool:a") && !app.tool_open("tool:b"));
+    }
+
+    #[test]
+    fn closed_tool_groups_stay_closed_after_visiting_another_thread() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let ids = [(); 2].map(|_| app.core.new_thread(&project, Provider::Claude, "default", None));
+        let threads = ids.map(|id| app.core.lock().thread(&id).unwrap().clone());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        app.toggle_tool("failed-group", true);
+        assert!(!app.toggle_tool("failed-group", true));
+        for thread in [&threads[0], &threads[1], &threads[0]] {
+            let _ = ctx.run_ui(Default::default(), |ui| app.transcript(ui, thread));
+        }
+        assert_eq!(app.tool_toggles.get("failed-group"), Some(&false));
     }
 
     #[test]

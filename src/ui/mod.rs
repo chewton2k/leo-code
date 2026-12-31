@@ -34,6 +34,7 @@ mod issues;
 mod limits;
 mod spend;
 mod media;
+mod nav;
 pub(crate) use media::{PAGE_CAP as MEDIA_PAGE_CAP, file_refs as media_file_refs, resolve as media_resolve};
 mod palette;
 mod picker;
@@ -287,6 +288,7 @@ pub struct App {
     remote_ui: remote_view::RemoteUi,
     rebind_refused: Option<String>,
     rule_offers: HashMap<String, thread::RuleOffer>,
+    nav: nav::Nav,
 }
 
 #[derive(Clone, PartialEq)]
@@ -392,6 +394,7 @@ impl App {
             remote_ui: Default::default(),
             rebind_refused: None,
             rule_offers: HashMap::new(),
+            nav: Default::default(),
             core,
             _lock: lock,
             draft_owner: thread.clone().or_else(|| project.clone()),
@@ -1718,6 +1721,7 @@ impl eframe::App for App {
         self.draw_toasts(&ctx);
         self.media_viewer_ui(&ctx);
         self.preview.settle(&ctx);
+        self.navigate(&ctx);
         if self.draft_key() != self.draft_owner.as_deref() {
             ctx.request_repaint();
         }
