@@ -778,7 +778,7 @@ impl App {
         let project = self.project.clone().unwrap_or_default();
         let (choice, worktree) = {
             let st = self.core.lock();
-            let worktree = self.copy_picks.get(&project).copied().unwrap_or_else(|| self.picked().is_some() || st.starts_in_copy(&project));
+            let worktree = self.copy_picks.get(&project).copied().unwrap_or_else(|| self.picked().map_or_else(|| st.starts_in_copy(&project), |p| !p.here));
             ((project.clone(), st.model_override(&project).cloned()), (project.clone(), worktree))
         };
         if self.seeded_choice.as_ref() != Some(&choice) {
@@ -912,7 +912,7 @@ impl App {
                     x.worktree_pending = self.worktree && copies;
                     if let Some(picked) = picked {
                         x.title = picked.title;
-                        x.harness.from = x.worktree_pending.then_some(picked.from);
+                        x.harness.from = (x.worktree_pending || picked.here).then_some(picked.from);
                     }
                 });
                 self.thread = Some(t.clone());

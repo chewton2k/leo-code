@@ -7,7 +7,7 @@ use activity::heading;
 use details::take;
 use egui::AtomExt as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use views::{FixLook, IssueView, Sub, check_mark, fix_button, fix_retry, matching, merge_fix_warning};
+use views::{FixLook, IssueView, Sub, branch_thread, check_mark, fix_button, fix_retry, matching, merge_fix_warning};
 
 mod views;
 
@@ -361,31 +361,9 @@ fn resolve_request(base: &str) -> String {
     format!("This branch conflicts with `{base}`. Fetch `origin/{base}`, merge it into this branch and resolve the conflicts, keeping what both sides meant to do. Run the checks that cover the files you touched, then commit the merge. Do not push: I will review it first.")
 }
 
-impl App {
-    fn write_in_branch_thread(&mut self, ctx: &egui::Context, pull: &PullInfo, request: &str, quote: Option<(&str, String)>) {
-        let pr = &pull.pr;
-        let there = {
-            let st = self.core.lock();
-            let on_branch = |t: &&Thread| {
-                Some(&t.project) == self.project.as_ref() && !t.archived && t.parent.is_none() && !t.is_side_chat()
-                    && t.cwd.as_ref().is_some_and(|cwd| st.branch_of(cwd) == pr.branch)
-            };
-            st.threads.iter().rfind(on_branch).map(|t| (t.project.clone(), t.id.clone()))
-        };
-        match there {
-            Some((project, thread)) => self.open_thread(project, thread),
-            None => self.start_from(ctx, github::Entry { pull: true, number: pr.number, title: pr.title.clone(), tag: String::new(), url: pr.url.clone() }),
-        }
-        self.sync_draft();
-        if !self.draft.contains(request) {
-            let kept = self.draft.trim_end();
-            self.draft = if kept.is_empty() { request.to_owned() } else { format!("{kept}\n\n{request}") };
-        }
-        if let Some((named, full)) = quote {
-            composer::insert_chip(&mut self.draft, &mut self.pastes, named, full);
-        }
-        self.focus_composer = true;
-    }
+fn entry(pull: &PullInfo) -> github::Entry {
+    let pr = &pull.pr;
+    github::Entry { pull: true, number: pr.number, title: pr.title.clone(), tag: String::new(), url: pr.url.clone() }
 }
 
 fn review_word(state: &str) -> (&'static str, Color32, &'static str) {
@@ -784,6 +762,10 @@ impl Browser {
         owned && self.open_url().is_some_and(|open| open.eq_ignore_ascii_case(url))
     }
 
+    pub(super) fn belongs(&self, project: Option<String>, thread: &Option<String>) -> bool {
+        self.owner.as_ref().is_some_and(|(id, of)| Some(id) == project.as_ref() && of == thread)
+    }
+
     pub(super) fn open_url(&self) -> Option<String> {
         self.issue.as_ref().map(IssueView::url).or(self.detail.as_ref().and_then(|d| d.url.as_deref())).map(str::to_owned)
     }
@@ -792,7 +774,7 @@ impl Browser {
         (self.detail, self.issue) = (None, None);
     }
 
-    fn sync(&mut self, project: String, thread: Option<String>) {
+    pub(super) fn sync(&mut self, project: String, thread: Option<String>) {
         let owner = Some((project, thread));
         if owner != self.owner {
             let mut kept = std::mem::take(&mut self.kept);
@@ -960,6 +942,7 @@ impl Browser {
 
 impl Detail {
     fn show(&mut self, ui: &mut Ui, app: &mut App, target: Target) -> bool {
+        app.poll_branch(ui.ctx());
         if let Some(sub) = self.sub.clone() {
             if self.sub_header(ui, &sub) {
                 self.sub = None;
@@ -1207,7 +1190,7 @@ impl Detail {
                     self.primary_action(ui, app, pull);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let label = egui::Button::new((ico(icon::CARET_LEFT).size(14.0).color(p().muted), RichText::new(format!("{place} {number}")).size(12.5).color(p().muted)))
+                    let label = egui::Button::new((ico(icon::CARET_LEFT).size(14.0).color(p().muted), RichText::new(format!("{place} {number}")).size(12.5).color(p().muted).atom_shrink(true)))
                         .frame(false)
                         .truncate()
                         .min_size(egui::vec2(0.0, 28.0));
@@ -1252,7 +1235,7 @@ impl Detail {
                 self.confirm_merge = Some((pull.pr.number, pull.pr.head.clone()));
             }
         } else if pull.pr.conflicting && pull.pr.state == "OPEN" {
-            let thread = matching(app, pull);
+            let thread = branch_thread(app, pull);
             let busy = thread.as_ref().is_some_and(|t| app.core.lock().working(&t.id));
             let base = &pull.pr.base;
             let plain = !base.is_empty() && !base.starts_with('-') && base.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c));
@@ -1279,8 +1262,11 @@ impl Detail {
                     Some(t) => {
                         app.core.send(&t.id, &resolve_request(base));
                         app.toast_as(Tone::Good, "Sent to this branch's thread");
+                        if app.thread.as_ref() != Some(&t.id) {
+                            app.open_thread(t.project, t.id);
+                        }
                     }
-                    None => app.write_in_branch_thread(ui.ctx(), pull, &resolve_request(base), None),
+                    None => app.start_asking(ui.ctx(), entry(pull), issues::Ask { url: pull.pr.url.clone(), request: resolve_request(base), quote: None }),
                 }
             }
         }
@@ -2191,7 +2177,7 @@ impl Detail {
             None
         };
         let summary_text = extra.map(|e| e.summary.as_str()).unwrap_or_default();
-        let fix_target = matching(call.app, call.pull);
+        let fix_target = branch_thread(call.app, call.pull);
         let active_fix = fix_target
             .as_ref()
             .and_then(|t| helper::active_fix_turn(&call.app.core.lock(), t, call.pull.pr.number));
@@ -2300,7 +2286,8 @@ impl Detail {
                     let extra_issue = extra.and_then(|e| e.issues.get(idx));
                     if let Some(t) = &fix_target {
                         let (session, core, thread_id, ctx) = (call.session.clone(), call.app.core.clone(), t.id.clone(), ui.ctx().clone());
-                        call.app.core.fix_pull_finding(&t.id, &call.target.cwd, &call.pull.pr, &helper::pr_fix_text(issue, extra_issue), move || {
+                        let folder = thread_dir(&core.lock(), t);
+                        call.app.core.fix_pull_finding(&t.id, &folder, &call.pull.pr, &helper::pr_fix_text(issue, extra_issue), move || {
                             let turn = core.lock().thread(&thread_id).and_then(|t| t.harness.pull.fixing.as_ref().map(|f| f.turn));
                             if let Some(turn) = turn {
                                 session.lock().unwrap().record_sent_fix(index, idx, thread_id, turn);
@@ -2309,8 +2296,9 @@ impl Detail {
                         });
                     } else {
                         let block = github::block("finding", &format!("Review finding on #{}", call.pull.pr.number), &helper::pr_fix_text(issue, extra_issue), 4000);
-                        let named = extra_issue.map(|e| e.title.as_str()).filter(|t| !t.is_empty()).unwrap_or(&issue.comment);
-                        call.app.write_in_branch_thread(ui.ctx(), call.pull, FIX_REQUEST, Some((named, block)));
+                        let named = extra_issue.map(|e| e.title.as_str()).filter(|t| !t.is_empty()).unwrap_or(&issue.comment).to_owned();
+                        let ask = issues::Ask { url: call.pull.pr.url.clone(), request: FIX_REQUEST.into(), quote: Some((named, block)) };
+                        call.app.start_asking(ui.ctx(), entry(call.pull), ask);
                     }
                 }
                 review::CardAction::Ask(idx) => {
@@ -3071,32 +3059,29 @@ mod tests {
     }
 
     #[test]
-    fn a_request_waits_in_the_branchs_thread_for_the_person_to_send() {
+    fn a_pull_request_finds_the_thread_that_works_on_its_branch() {
         let dir = crate::core::tests::TestDir::new();
         let mut info = pull();
-        (info.pr.branch, info.pr.base) = ("topic".into(), "main".into());
-        let (mut app, _, ctx) = opened(&dir, info.clone(), DetailTab::Summary, Default::default());
+        info.pr.branch = "topic".into();
+        let (mut app, ..) = opened(&dir, info.clone(), DetailTab::Summary, Default::default());
         let project = app.project.clone().unwrap();
+        let found = |app: &App| branch_thread(app, &info).map(|t| t.id);
         let there = app.core.new_thread(&project, Provider::Codex, "default", None);
         app.core.edit(&there, |t| t.cwd = Some("/r/.leo/worktrees/fox".into()));
+        assert_eq!(found(&app), None);
         app.core.update(|st| { st.worktree_branches.insert("/r/.leo/worktrees/fox".into(), "topic".into()); });
-        app.sync_draft();
-        app.draft = "for the project page".into();
+        assert_eq!(found(&app), Some(there.clone()));
+        app.core.edit(&there, |t| t.walled = true);
+        assert_eq!(found(&app), None);
 
-        let request = resolve_request("main");
-        app.write_in_branch_thread(&ctx, &info, &request, None);
-        app.write_in_branch_thread(&ctx, &info, &request, None);
-        assert_eq!((app.thread.as_ref(), app.draft.as_str()), (Some(&there), request.as_str()));
-        assert!(app.issues.is_none() && app.core.lock().thread(&there).unwrap().items.is_empty());
-
-        app.draft = "my note".into();
-        let block = github::block("finding", "Review finding on #42", "upload.rs:3\nCheck the size", 4000);
-        app.write_in_branch_thread(&ctx, &info, FIX_REQUEST, Some(("Check the size", block.clone())));
-        assert!(app.draft.starts_with(&format!("my note\n\n{FIX_REQUEST}\n\n")) && !app.draft.contains(&block));
-        assert!(composer::expand_pastes(&app.draft, &app.pastes).contains(&block));
-        app.thread = None;
-        app.sync_draft();
-        assert_eq!(app.draft, "for the project page");
+        let folder = app.core.new_thread(&project, Provider::Codex, "default", None);
+        app.core.edit(&folder, |t| t.harness.from = Some(crate::state::BranchFrom { name: "topic".into(), pull: Some(42), fork: false, url: info.pr.url.clone() }));
+        assert_eq!(found(&app), None);
+        app.editor.branch_root = app.git_dir();
+        app.editor.branch = Some("topic".into());
+        assert_eq!(found(&app), Some(folder));
+        app.editor.branch = Some("main".into());
+        assert_eq!(found(&app), None);
     }
 
     #[test]

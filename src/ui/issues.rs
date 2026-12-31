@@ -33,6 +33,13 @@ pub(super) struct Issues {
     glances: std::collections::HashMap<String, Result<Glance, String>>,
     glancing: Option<(String, Job<Result<Glance, String>>)>,
     both: bool,
+    ask: Option<Ask>,
+}
+
+pub(super) struct Ask {
+    pub(super) url: String,
+    pub(super) request: String,
+    pub(super) quote: Option<(String, String)>,
 }
 
 fn take<T>(job: &Job<T>) -> Option<T> {
@@ -41,6 +48,10 @@ fn take<T>(job: &Job<T>) -> Option<T> {
 
 fn matches(entry: &Entry, needle: &str) -> bool {
     needle.is_empty() || entry.title.to_lowercase().contains(needle) || format!("#{}", entry.number).contains(needle) || entry.tag.to_lowercase().contains(needle)
+}
+
+fn body(block: &str) -> Option<&str> {
+    Some(block.split_once('\n')?.1.rsplit_once('\n')?.0)
 }
 
 fn starter(pull: bool) -> &'static str {
@@ -109,6 +120,7 @@ impl App {
             glances: Default::default(),
             glancing: None,
             both: false,
+            ask: None,
         });
     }
 
@@ -116,10 +128,55 @@ impl App {
     pub(super) fn start_from(&mut self, ctx: &egui::Context, entry: Entry) {
         let (Some(project), Some(dir)) = (self.project.clone(), self.project_path()) else { return };
         self.new_thread();
+        self.sync_draft();
         self.open_issues(ctx, project, dir.clone());
         if let Some(issues) = &mut self.issues {
             let picked = entry.clone();
             issues.picking = Some((entry, spawn_job(ctx, move || github::pick(&dir, &picked))));
+        }
+    }
+
+    pub(super) fn start_asking(&mut self, ctx: &egui::Context, entry: Entry, ask: Ask) {
+        let Some(project) = self.git_project_id() else { return };
+        if self.project.as_ref() != Some(&project) {
+            self.select_project(project);
+        }
+        self.start_from(ctx, entry);
+        if let Some(issues) = &mut self.issues {
+            issues.ask = Some(ask);
+        }
+    }
+
+    fn write_ask(&mut self, project: &str, ask: Ask) {
+        if self.draft == starter(true) || self.draft == starter(false) {
+            self.draft.clear();
+        }
+        let mut asked = vec![];
+        if !self.draft.contains(&ask.request) {
+            let kept = self.draft.trim_end();
+            self.draft = if kept.is_empty() { ask.request.clone() } else { format!("{kept}\n\n{}", ask.request) };
+            asked.push(ask.request);
+        }
+        if let Some((name, block)) = ask.quote
+            && !self.pastes.values().any(|kept| body(kept) == body(&block))
+        {
+            asked.push(super::composer::insert_chip(&mut self.draft, &mut self.pastes, &name, block));
+        }
+        if let Some(picked) = self.picked.get_mut(project) {
+            picked.asked.extend(asked);
+        }
+    }
+
+    fn unask(&mut self, asked: &[String]) {
+        for text in asked {
+            if self.pastes.contains_key(text) {
+                super::composer::remove_cite(&mut self.draft, &mut self.pastes, text);
+            } else if let Some(at) = self.draft.find(text.as_str()) {
+                self.draft.replace_range(at..at + text.len(), "");
+            }
+        }
+        if !asked.is_empty() {
+            self.draft = self.draft.trim().to_owned();
         }
     }
 
@@ -130,7 +187,8 @@ impl App {
         let glyph = if pull { icon::GIT_PULL_REQUEST } else { icon::GITHUB_LOGO };
         let (_, drop) = super::composer::attachment_chip(ui, glyph, &title, p().link, &format!("Remove {title}"));
         if drop && let Some(project) = &self.project {
-            self.picked.remove(project);
+            let dropped = self.picked.remove(project);
+            self.unask(&dropped.map(|p| p.asked).unwrap_or_default());
             if self.draft == starter(pull) {
                 self.draft.clear();
             }
@@ -143,7 +201,14 @@ impl App {
         Some(if from.pull.is_some() { from.name.clone() } else { format!("{}{}", self.core.lock().branch_prefix(project), from.name) })
     }
 
-    fn take_pick(&mut self, project: String, picked: Picked) {
+    fn take_pick(&mut self, project: String, mut picked: Picked) {
+        if let Some(old) = self.picked.remove(&project) {
+            if old.from.url == picked.from.url {
+                picked.asked = old.asked;
+            } else {
+                self.unask(&old.asked);
+            }
+        }
         if self.draft.trim().is_empty() || self.draft == starter(true) || self.draft == starter(false) {
             self.draft = starter(picked.from.pull.is_some()).into();
         }
@@ -161,7 +226,10 @@ impl App {
             issues.picking = None;
             match result {
                 Ok(picked) => {
-                    self.take_pick(issues.project, picked);
+                    self.take_pick(issues.project.clone(), picked);
+                    if let Some(ask) = issues.ask.filter(|ask| ask.url == entry.url) {
+                        self.write_ask(&issues.project, ask);
+                    }
                     if issues.both {
                         self.second = Some(self.default_second());
                     }
@@ -440,10 +508,40 @@ mod tests {
         let project = core.open_project(dir.0.to_str().unwrap());
         let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
         let from = crate::state::BranchFrom { name: "topic".into(), pull: Some(42), fork: false, url: "https://github.com/team/repo/pull/42".into() };
+        app.project = Some(project.clone());
+        app.sync_draft();
         for here in [true, false] {
             app.draft = "Resolve the conflicts".into();
-            app.take_pick(project.clone(), Picked { title: "Retry".into(), block: String::new(), from: from.clone(), here });
+            app.take_pick(project.clone(), Picked { title: "Retry".into(), block: String::new(), from: from.clone(), here, asked: vec![] });
+            app.sync_draft();
             assert_eq!((app.worktree, app.draft.as_str()), (!here, "Resolve the conflicts"));
         }
+    }
+
+    #[test]
+    fn a_request_follows_its_own_pull_request_and_leaves_your_words() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let project = core.open_project(dir.0.to_str().unwrap());
+        let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
+        app.project = Some(project.clone());
+        app.sync_draft();
+        let quote = |text: &str| Some((text.to_owned(), github::block("finding", "Review finding", text, 4000)));
+        let ask = |app: &mut App, number: u64, request: &str, quote| {
+            let url = format!("https://github.com/team/repo/pull/{number}");
+            let from = crate::state::BranchFrom { name: "topic".into(), pull: Some(number), fork: false, url: url.clone() };
+            app.take_pick(project.clone(), Picked { title: "Retry".into(), block: String::new(), from, here: true, asked: vec![] });
+            app.write_ask(&project, Ask { url, request: request.into(), quote });
+        };
+        ask(&mut app, 1, "Fix it.", quote("Check the size"));
+        assert!(app.draft.starts_with("Fix it.\n\n"), "{}", app.draft);
+        let once = app.draft.clone();
+        ask(&mut app, 1, "Fix it.", quote("Check the size"));
+        assert_eq!(app.draft, once);
+        ask(&mut app, 1, "Fix it.", quote("Close the file"));
+        assert_eq!((app.pastes.len(), app.draft.matches("Fix it.").count()), (2, 1));
+        app.draft = format!("Mine.\n\n{}", app.draft);
+        ask(&mut app, 2, "Resolve it.", None);
+        assert_eq!(app.draft, "Mine.\n\nResolve it.");
     }
 }

@@ -86,7 +86,7 @@ impl Nav {
 
 impl App {
     fn place(&self) -> Place {
-        let panel = Some(self.editor.tab).filter(|_| self.show_changes && self.editor.expanded);
+        let panel = (self.show_changes && self.editor.expanded).then_some(self.editor.tab);
         let review = self.review_page.as_ref().map(|r| (r.thread.clone(), r.item.clone()));
         Place {
             project: self.project.clone(),
@@ -108,7 +108,18 @@ impl App {
         place.project.as_deref().is_none_or(|id| id.is_empty() || st.project(id).is_some()) && place.thread.as_deref().is_none_or(|id| st.thread(id).is_some())
     }
 
+    fn choosing_panel(&self) -> bool {
+        self.show_changes && self.editor.expanded && self.editor.tab == changes::RightTab::Launcher
+            && !self.show_settings && !self.page_open() && self.remote_ui.selected_thread().is_none()
+    }
+
     pub(super) fn go_back(&mut self, back: bool) {
+        if back && self.choosing_panel()
+            && let Some(here) = self.nav.here.clone().filter(|here| self.still_there(here))
+        {
+            self.nav.landing = true;
+            return self.show_place(here);
+        }
         loop {
             let from = if back { &mut self.nav.past } else { &mut self.nav.ahead };
             let Some(place) = from.pop() else { return };
@@ -134,7 +145,7 @@ impl App {
         }
         self.editor.expanded = place.panel.is_some();
         if let Some(tab) = place.panel {
-            if tab == changes::RightTab::Pulls && place.reading != self.pull_browser.open_url() {
+            if tab == changes::RightTab::Pulls && (place.reading != self.pull_browser.open_url() || !self.pull_browser.belongs(self.git_project_id(), &self.thread)) {
                 match place.reading {
                     Some(url) => self.open_issue(url),
                     None => self.pull_browser.close_open(),
@@ -157,11 +168,9 @@ impl App {
     }
 
     pub(super) fn navigate(&mut self, ctx: &egui::Context, stage: egui::Rect) {
-        if self.opening.is_none() {
+        if self.opening.is_none() && !self.choosing_panel() {
             let place = self.place();
-            if place.panel != Some(changes::RightTab::Launcher) {
-                self.nav.record(place);
-            }
+            self.nav.record(place);
         }
         let covered = self.palette.is_some() || self.usage_window.is_some() || self.import.is_some() || self.issues.is_some() || self.media_viewer.is_some() || self.show_shortcuts;
         if covered {
@@ -275,8 +284,17 @@ mod tests {
         see(&mut app);
         app.editor.tab = Launcher;
         see(&mut app);
+        app.go_back(true);
+        see(&mut app);
+        assert_eq!((app.editor.tab, app.pull_browser.open_url()), (Pulls, Some(url.clone())));
+        app.editor.tab = Launcher;
+        see(&mut app);
         app.editor.tab = GitHistory;
         see(&mut app);
+        app.thread = Some(old.clone());
+        app.open_pull(url.clone());
+        (app.thread, app.editor.tab) = (None, GitHistory);
+        assert!(!app.pull_browser.belongs(Some(project.clone()), &None));
         let mut step = |back: bool| {
             app.go_back(back);
             see(&mut app);

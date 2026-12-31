@@ -325,6 +325,24 @@ pub(super) fn matching(app: &App, pull: &PullInfo) -> Option<Thread> {
     app.pull_thread().filter(|_| branch_matches)
 }
 
+pub(super) fn branch_thread(app: &App, pull: &PullInfo) -> Option<Thread> {
+    let pr = &pull.pr;
+    matching(app, pull).or_else(|| {
+        if pr.fork || pr.branch.is_empty() {
+            return None;
+        }
+        let (project, folder) = (app.git_project_id()?, app.folder_on(&pr.branch));
+        let st = app.core.lock();
+        let ours = |t: &&Thread| {
+            t.project == project && !t.archived && crate::core::pulls::may_watch(t)
+                && (st.works_on(t, &pr.branch)
+                    || folder.is_some() && !t.worktree_pending && thread_dir(&st, t) == *folder.as_deref().unwrap_or_default()
+                        && t.harness.from.as_ref().is_some_and(|from| from.url == pr.url))
+        };
+        st.threads.iter().rfind(ours).map(Thread::list_entry)
+    })
+}
+
 pub(super) fn merge_fix_warning(app: &App, t: &Thread, number: u64) -> Option<&'static str> {
     if t.uncommitted() {
         Some("A fix is not committed yet, so merging now leaves it out.")

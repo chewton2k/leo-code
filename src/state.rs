@@ -1708,6 +1708,11 @@ impl State {
         self.worktree_branches.get(&path).cloned().unwrap_or_else(|| format!("{BRANCH_PREFIX}{name}"))
     }
 
+    pub fn works_on(&self, t: &Thread, branch: &str) -> bool {
+        !t.worktree_pending && !t.is_side_chat()
+            && t.cwd.as_deref().is_some_and(|cwd| (cwd.contains("/.leo/worktrees/") || self.worktree_branches.contains_key(cwd)) && self.branch_of(cwd) == branch)
+    }
+
     /// A thread's usage plus every worker below it.
     pub fn usage_with_workers(&self, thread: &str) -> Usage {
         let mut sum = Usage::default();

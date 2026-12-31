@@ -1071,6 +1071,7 @@ pub struct Picked {
     pub block: String,
     pub from: crate::state::BranchFrom,
     pub here: bool,
+    pub asked: Vec<String>,
 }
 
 pub fn pick(cwd: &str, entry: &Entry) -> Result<Picked, String> {
@@ -1098,7 +1099,7 @@ fn picked(json: &str, entry: &Entry) -> Result<Picked, String> {
     } else {
         crate::state::BranchFrom { name: slug(entry.number, &title), pull: None, fork: false, url: entry.url.clone() }
     };
-    Ok(Picked { title, block: block(if entry.pull { "pull" } else { "issue" }, &label, &body, BODY_CAP), from, here: false })
+    Ok(Picked { title, block: block(if entry.pull { "pull" } else { "issue" }, &label, &body, BODY_CAP), from, here: false, asked: vec![] })
 }
 
 /// `57-login-loops`: the number and the title's first two words.

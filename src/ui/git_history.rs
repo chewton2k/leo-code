@@ -1241,9 +1241,7 @@ impl App {
         let [branch] = branches else { return None };
         let st = self.core.lock();
         let project = self.picked_repo(&st).map(|p| p.id.as_str()).or(self.project.as_deref())?;
-        let found = st.threads.iter().filter(|t| t.project == project && !t.worktree_pending && !t.is_side_chat()).find(|t| {
-            t.cwd.as_deref().is_some_and(|cwd| (cwd.contains("/.leo/worktrees/") || st.worktree_branches.contains_key(cwd)) && st.branch_of(cwd) == *branch)
-        })?;
+        let found = st.threads.iter().find(|t| t.project == project && st.works_on(t, branch))?;
         Some(Made { project: found.project.clone(), id: found.id.clone(), title: found.title.clone() })
     }
 
