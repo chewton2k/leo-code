@@ -33,6 +33,7 @@ mod import;
 mod issues;
 mod limits;
 mod spend;
+mod task;
 mod media;
 mod nav;
 pub(crate) use media::{PAGE_CAP as MEDIA_PAGE_CAP, file_refs as media_file_refs, resolve as media_resolve};

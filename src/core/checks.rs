@@ -1,4 +1,5 @@
 use super::*;
+use super::CHECK_FIX;
 use crate::state::{Checked, Checks, ReviewBy};
 
 const CHECK_LIMIT: Duration = Duration::from_secs(600);
@@ -22,7 +23,7 @@ fn reviewer(st: &State, by: ReviewBy, author: Provider) -> Option<Provider> {
 }
 
 pub(crate) fn fix_request(cmd: &str, output: &str) -> String {
-    format!("The check failed: `{cmd}`\n```\n{}\n```\nFix it.", output.trim())
+    format!("{CHECK_FIX} `{cmd}`\n```\n{}\n```\nFix it.", output.trim())
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -131,6 +131,10 @@ fn counts(ui: &mut Ui, added: usize, removed: usize) {
 }
 
 impl App {
+    pub(super) fn pr_state(&self) -> Option<&str> {
+        self.side.git.pr.as_ref().map(|pr| pr.state.as_str())
+    }
+
     pub(super) fn branch_pr(&self) -> Option<Pr> {
         self.side.git.pr.clone()
     }

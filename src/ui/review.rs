@@ -86,7 +86,7 @@ fn finding_key(f: &Finding) -> FindingKey {
 }
 
 fn fix_message(f: &Finding) -> String {
-    let mut msg = format!("Fix this review finding in `{}:{}`", f.path, f.line);
+    let mut msg = format!("{} in `{}:{}`", super::task::REVIEW_FIX, f.path, f.line);
     if !f.title.is_empty() {
         msg.push_str(&format!(" — {}", f.title));
     }

@@ -6,9 +6,10 @@ pub(super) enum Section {
     Git,
     Agent,
     Resources,
+    Task,
 }
 
-const ALL: [Section; 4] = [Section::Workspace, Section::Git, Section::Agent, Section::Resources];
+const ALL: [Section; 5] = [Section::Workspace, Section::Git, Section::Agent, Section::Resources, Section::Task];
 
 impl Section {
     fn key(self) -> &'static str {
@@ -17,6 +18,7 @@ impl Section {
             Self::Git => "git",
             Self::Agent => "agent",
             Self::Resources => "resources",
+            Self::Task => "task",
         }
     }
 
@@ -26,6 +28,7 @@ impl Section {
             Self::Git => "Git",
             Self::Agent => "Agent",
             Self::Resources => "Resources",
+            Self::Task => "This task",
         }
     }
 }
@@ -85,9 +88,13 @@ impl App {
         let mut covered = egui::Rect::NOTHING;
         // Sections glide within one thread; opening another puts them straight in their places.
         let thread = self.focused.as_ref().map(|(_, t)| t.id.clone());
+        let task = self.task_steps();
         for section in order.clone() {
             let no_project = self.focused.as_ref().is_some_and(|(_, t)| t.project.is_empty());
-            if section == Section::Agent && self.focused.is_none() || section == Section::Git && (no_project || self.side.dir.is_none()) {
+            if section == Section::Agent && self.focused.is_none()
+                || section == Section::Git && (no_project || self.side.dir.is_none())
+                || section == Section::Task && task.is_empty()
+            {
                 continue;
             }
             let id = egui::Id::new(("panel-section", section.key()));
@@ -105,10 +112,21 @@ impl App {
             let mut body = |ui: &mut Ui| card.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    let titled = matches!(section, Section::Git | Section::Agent);
+                    let titled = matches!(section, Section::Git | Section::Agent | Section::Task);
                     let (header, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), if titled { 18.0 } else { 10.0 }), Sense::hover());
                     let start = header.left_center() + egui::vec2(8.0, 0.0);
-                    if section == Section::Git {
+                    let open = section != Section::Task || !self.core.lock().settings.task_collapsed;
+                    if section == Section::Task {
+                        let title = ui.painter().text(start, egui::Align2::LEFT_CENTER, section.title(), medium(12.0), p().faint);
+                        let turn = disclosure_openness(ui.ctx(), id, open);
+                        let caret = egui::Rect::from_center_size(egui::pos2(title.right() + 12.0, header.center().y), egui::Vec2::splat(14.0));
+                        disclosure_caret(ui, caret, turn, p().faint, 11.0);
+                        let toggle = ui.interact(title.union(caret), id.with("collapse"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        toggle.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::CollapsingHeader, true, section.title()));
+                        if toggle.clicked() {
+                            self.core.update(|st| st.settings.task_collapsed = open);
+                        }
+                    } else if section == Section::Git {
                         ui.painter().text(start, egui::Align2::LEFT_CENTER, section.title(), medium(12.0), p().faint);
                     } else if section == Section::Agent && let Some((provider, label)) = self.agent_heading() {
                         ui.put(egui::Rect::from_center_size(start + egui::vec2(7.0, 0.0), egui::Vec2::splat(14.0)), provider_logo(provider, 14.0));
@@ -128,6 +146,7 @@ impl App {
                         Section::Git => self.git_rows(ui),
                         Section::Agent => self.agent_rows(ui),
                         Section::Resources => self.resource_rows(ui),
+                        Section::Task => self.task_rows(ui, &task, open),
                     }
                 })
                 .response
@@ -206,7 +225,7 @@ mod tests {
     #[test]
     fn a_saved_order_survives_unknown_and_missing_names() {
         let saved = ["git", "gone", "git", "resources"].map(String::from);
-        assert_eq!(ordered(&saved), [Git, Resources, Workspace, Agent]);
+        assert_eq!(ordered(&saved), [Git, Resources, Workspace, Agent, Task]);
         assert_eq!(ordered(&[]), ALL);
     }
 
@@ -234,12 +253,12 @@ mod tests {
         for step in 1..=10 {
             frame(&mut app, vec![egui::Event::PointerMoved(grip.lerp(far, step as f32 / 10.0))]);
         }
-        assert_eq!(app.side.order.as_ref().and_then(|order| order.last()), Some(&Workspace));
+        assert_eq!(app.side.order.as_ref().map(|order| &order[3..]), Some(&[Workspace, Task][..]));
         assert!(app.core.lock().settings.panel_order.is_empty());
         frame(&mut app, vec![button(far, false)]);
         frame(&mut app, vec![]);
         assert!(app.side.order.is_none());
-        assert_eq!(app.core.lock().settings.panel_order.last().map(String::as_str), Some("workspace"));
+        assert_eq!(app.core.lock().settings.panel_order[3..], ["workspace", "task"]);
     }
 
     #[test]
@@ -251,7 +270,7 @@ mod tests {
         assert_eq!(drop_place(&order, &centres, Workspace, card(360.0)), Some(3));
         assert_eq!(drop_place(&order, &centres, Resources, card(90.0)), Some(0));
         assert!(moved(&mut order, Workspace, 1));
-        assert_eq!(order, [Git, Workspace, Agent, Resources]);
-        assert!(!moved(&mut order, Resources, 9));
+        assert_eq!(order, [Git, Workspace, Agent, Resources, Task]);
+        assert!(!moved(&mut order, Task, 9));
     }
 }
