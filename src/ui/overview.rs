@@ -101,6 +101,7 @@ impl App {
     }
 
     pub(super) fn overview_heading(&mut self, ui: &mut Ui) {
+        ui.add_space(6.0);
         let size = egui::vec2(ui.available_width(), 24.0);
         ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(8.0);
@@ -116,9 +117,9 @@ impl App {
 
     fn parts_menu(&mut self, ui: &mut Ui) {
         menu_rows(ui);
-        ui.set_min_width(220.0);
+        ui.set_width(220.0);
         ui.spacing_mut().item_spacing.y = 1.0;
-        ui.label(small("Show in overview"));
+        menu_heading(ui, "Show in overview");
         let toggled = self.core.lock().settings.overview_toggled.clone();
         let mut next = None;
         for (part, key, label, _) in PARTS {
@@ -180,13 +181,14 @@ impl App {
         if std::mem::take(&mut self.side.branches.focus) {
             field.request_focus();
         }
+        ui.add_space(4.0);
         let busy = self.folder_busy(&dir) || self.side.branches.switching.is_some();
         if busy {
-            ui.add(egui::Label::new(small("An agent is working here. Switch when it is done.")).wrap());
+            menu_heading(ui, "An agent is working here. Switch when it is done.");
         }
         let query = self.side.branches.query.trim().to_string();
         let Some(rows) = &self.side.branches.rows else {
-            ui.label(small("Reading branches…"));
+            menu_heading(ui, "Reading branches…");
             return;
         };
         let wanted = query.to_lowercase();
@@ -221,11 +223,11 @@ impl App {
         });
         let total = rows.len();
         if found.len() < total || found.len() > BRANCHES_SHOWN {
-            ui.label(small(&format!("Showing {} of {total}", found.len().min(BRANCHES_SHOWN))));
+            menu_heading(ui, &format!("Showing {} of {total}", found.len().min(BRANCHES_SHOWN)));
         }
         ui.separator();
         if query.is_empty() || rows.iter().any(|r| r.name == query) {
-            ui.label(small("Type a new name to create a branch"));
+            menu_heading(ui, "Type a new name to create a branch");
         } else {
             let label = format!("Create “{query}”");
             ui.add_enabled_ui(!busy, |ui| {
@@ -392,7 +394,7 @@ impl App {
     pub(super) fn limit_rows(&mut self, ui: &mut Ui) {
         let providers: Vec<Provider> = {
             let st = self.core.lock();
-            Provider::ALL.into_iter().filter(|p| !plan_limits(&st, *p).is_empty()).collect()
+            Provider::ALL.into_iter().filter(|p| plan_limits(&st, *p).iter().any(|limit| limit.1.is_some())).collect()
         };
         if providers.is_empty() {
             ui.label(small("No usage limits reported yet"));

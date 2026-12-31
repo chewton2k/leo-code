@@ -308,6 +308,16 @@ pub(super) fn menu_item(ui: &mut Ui, glyph: &str, label: &str, shortcut: &str, c
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+pub(super) fn menu_heading(ui: &mut Ui, text: &str) {
+    Frame::new().inner_margin(Margin { left: 10, right: 10, top: 4, bottom: 0 }).show(ui, |ui| ui.label(tag(text)));
+}
+
+pub(super) fn menu_check(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
+    let response = ui.add(egui::Button::new(label).right_text(ico(if on { icon::CHECK } else { "" }).color(p().text)));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, label));
+    response
+}
+
 pub(super) fn dialog_button(ui: &mut Ui, label: &str, key: &str, danger: bool) -> egui::Response {
     let (fill, ink, k_fill, k_stroke, k_ink) = if danger {
         (p().bad, p().page, p().page.gamma_multiply(0.16), p().page.gamma_multiply(0.28), p().page)

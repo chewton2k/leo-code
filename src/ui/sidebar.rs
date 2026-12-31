@@ -279,19 +279,9 @@ fn row_pull(t: &Thread, seen: Option<(u64, Option<bool>)>) -> Option<(u64, bool)
     Some((number, false))
 }
 
-fn menu_heading(ui: &mut Ui, text: &str) {
-    Frame::new().inner_margin(Margin { left: 10, right: 10, top: 4, bottom: 0 }).show(ui, |ui| ui.label(tag(text)));
-}
-
 fn sidebar_divider(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), Sense::hover());
     ui.painter().hline(rect.shrink2(egui::vec2(8.0, 0.0)).x_range(), rect.center().y, Stroke::new(1.0, p().line));
-}
-
-fn menu_check(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
-    let response = ui.add(egui::Button::new(label).right_text(ico(if on { icon::CHECK } else { "" }).color(p().text)));
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, label));
-    response
 }
 
 impl App {
@@ -495,9 +485,9 @@ impl App {
             _ => return,
         };
         let waiting = self.update_wanted;
-        let text = format!("{} {}", icon::DOWNLOAD_SIMPLE, if waiting { "Updating…" } else { "Update" });
+        let text = RichText::new(if waiting { "Updating…" } else { "Update" }).size(12.0).color(p().text);
         let hint = if waiting { "Downloading the update".to_string() } else { format!("Install Leo Code {version} and restart") };
-        let button = ui.add_enabled(!waiting, egui::Button::new(RichText::new(text).size(12.0).color(p().text)));
+        let button = ui.add_enabled(!waiting, egui::Button::new((ico(icon::DOWNLOAD_SIMPLE).size(13.0).color(p().text), text)));
         self.hot.insert("update", button.rect);
         if !button.on_hover_text(&hint).on_disabled_hover_text(&hint).clicked() {
             return;

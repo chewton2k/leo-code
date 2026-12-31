@@ -361,9 +361,11 @@ impl App {
         let size = egui::vec2(ui.available_width(), ROW);
         ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
             if !editors.is_empty() {
-                let caret = ui.menu_button(ico(icon::CARET_DOWN).color(p().faint), |ui| {
+                let caret = toggle_button(ui, icon::CARET_DOWN, "Choose an app", "", false);
+                egui::Popup::menu(&caret).show(|ui| {
                     menu_rows(ui);
-                    ui.set_min_width(190.0);
+                    ui.set_width(200.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
                     for app in editors.iter().copied().map(Some).chain([None]) {
                         let title = app.map_or(FINDER, editor_name);
                         let entry = row_of(ui, ROW, title, app == chosen, 0.0, |ui| {
@@ -376,7 +378,7 @@ impl App {
                         }
                     }
                 });
-                self.hot.insert("open-in-pick", caret.response.rect);
+                self.hot.insert("open-in-pick", caret.rect);
             }
             if row(ui, self) {
                 open_in(chosen, dir.clone());
@@ -862,7 +864,10 @@ impl App {
 
     fn machine_rows(&mut self, ui: &mut Ui) {
         let Some(load) = self.side.load else {
-            ui.label(small("Reading machine load…"));
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.label(small("Reading machine load…"));
+            });
             return;
         };
         let long = |name: &str, (used, total): (u64, u64)| {

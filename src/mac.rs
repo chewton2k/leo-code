@@ -23,9 +23,12 @@ mod imp {
     }
 
     pub fn app_icon(path: &str) -> Option<Vec<u8>> {
-        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSWorkspace};
+        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSWorkspace};
         objc2::rc::autoreleasepool(|_| unsafe {
-            let image = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(path));
+            let light_finder = path.ends_with("/Finder.app").then(|| NSString::from_str(&format!("{path}/Contents/Resources/Finder.icns")));
+            let image = light_finder
+                .and_then(|file| NSImage::initWithContentsOfFile(NSImage::alloc(), &file))
+                .unwrap_or_else(|| NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(path)));
             let bitmap = NSBitmapImageRep::imageRepWithData(&*image.TIFFRepresentation()?)?;
             let png = bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &objc2_foundation::NSDictionary::new())?;
             Some(png.bytes().to_vec())

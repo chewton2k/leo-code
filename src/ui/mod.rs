@@ -82,6 +82,8 @@ enum UpdateState {
     Checked(std::io::Result<Outcome>),
 }
 
+const SCROLL_KEEPS_DRAWING: f32 = 0.04;
+
 struct UpdateWatch {
     check: mpsc::SyncSender<bool>,
     results: mpsc::Receiver<UpdateState>,
@@ -1520,6 +1522,9 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.time_since_last_scroll()) < SCROLL_KEEPS_DRAWING {
+            ctx.request_repaint();
+        }
         if !self.first_frame && ctx.cumulative_frame_nr() > 0 && self.updates.is_none() && update::enabled() {
             self.start_updates(ctx);
         }
@@ -1824,27 +1829,27 @@ impl App {
         std::thread::spawn(move || {
             let mut wanted = false;
             loop {
-            if report.send(UpdateState::Checking).is_err() {
-                break;
-            }
-            ctx.request_repaint();
-            let result = update::check(|| wanted || core.lock().settings.auto_update);
-            if let Err(error) = &result {
-                core.log_event("update_failed", "", serde_json::json!({ "error": error.to_string() }));
-            }
-            let ready = matches!(&result, Ok(Outcome::Ready(..)));
-            if report.send(UpdateState::Checked(result)).is_err() {
-                break;
-            }
-            ctx.request_repaint();
-            if ready {
-                break;
-            }
-            match requests.recv_timeout(Duration::from_secs(6 * 3600)) {
-                Ok(install) => wanted = install,
-                Err(mpsc::RecvTimeoutError::Timeout) => wanted = false,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
+                if report.send(UpdateState::Checking).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+                let result = update::check(|| wanted || core.lock().settings.auto_update);
+                if let Err(error) = &result {
+                    core.log_event("update_failed", "", serde_json::json!({ "error": error.to_string() }));
+                }
+                let ready = matches!(&result, Ok(Outcome::Ready(..)));
+                if report.send(UpdateState::Checked(result)).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+                if ready {
+                    break;
+                }
+                match requests.recv_timeout(Duration::from_secs(6 * 3600)) {
+                    Ok(install) => wanted = install,
+                    Err(mpsc::RecvTimeoutError::Timeout) => wanted = false,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         });
     }
