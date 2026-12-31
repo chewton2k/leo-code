@@ -22,6 +22,25 @@ mod imp {
         unsafe { app.path() }.map(|path| path.to_string().into())
     }
 
+    pub fn app_icon(path: &str) -> Option<Vec<u8>> {
+        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSWorkspace};
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let light_finder = path.ends_with("/Finder.app").then(|| NSString::from_str(&format!("{path}/Contents/Resources/Finder.icns")));
+            let image = light_finder
+                .and_then(|file| NSImage::initWithContentsOfFile(NSImage::alloc(), &file))
+                .unwrap_or_else(|| NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(path)));
+            let bitmap = NSBitmapImageRep::imageRepWithData(&*image.TIFFRepresentation()?)?;
+            let png = bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &objc2_foundation::NSDictionary::new())?;
+            Some(png.bytes().to_vec())
+        })
+    }
+
+    pub fn default_app(file: &std::path::Path) -> Option<std::path::PathBuf> {
+        let url = unsafe { objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(file.to_str()?)) };
+        let app = unsafe { objc2_app_kit::NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&url) }?;
+        unsafe { app.path() }.map(|path| path.to_string().into())
+    }
+
     pub fn hide_app() {
         if let Some(mtm) = MainThreadMarker::new() {
             NSApplication::sharedApplication(mtm).hide(None);
@@ -491,6 +510,12 @@ mod imp {
     }
 
     pub fn hide_app() {}
+    pub fn app_icon(_path: &str) -> Option<Vec<u8>> {
+        None
+    }
+    pub fn default_app(_file: &std::path::Path) -> Option<std::path::PathBuf> {
+        None
+    }
     pub fn default_browser() -> Option<std::path::PathBuf> {
         None
     }

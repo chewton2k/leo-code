@@ -84,6 +84,14 @@ fn fetch(url: &str) -> Option<egui::ColorImage> {
 }
 
 pub(super) fn face(ctx: &egui::Context, url: &str) -> Option<egui::TextureHandle> {
+    cached(ctx, url, fetch)
+}
+
+pub(super) fn app_face(ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
+    cached(ctx, path, |path| crate::mac::app_icon(path).and_then(raster))
+}
+
+fn cached(ctx: &egui::Context, url: &str, load: fn(&str) -> Option<egui::ColorImage>) -> Option<egui::TextureHandle> {
     let faces: Faces = ctx.data_mut(|d| d.get_temp_mut_or_default::<Faces>(egui::Id::NULL).clone());
     let mut known = faces.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(texture) = known.get(url) {
@@ -93,7 +101,7 @@ pub(super) fn face(ctx: &egui::Context, url: &str) -> Option<egui::TextureHandle
     drop(known);
     let (url, ctx) = (url.to_owned(), ctx.clone());
     std::thread::spawn(move || {
-        if let Some(pixels) = fetch(&url) {
+        if let Some(pixels) = load(&url) {
             let texture = ctx.load_texture(&url, pixels, egui::TextureOptions::LINEAR);
             faces.lock().unwrap_or_else(|e| e.into_inner()).insert(url, Some(texture));
             ctx.request_repaint();

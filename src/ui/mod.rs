@@ -54,6 +54,7 @@ mod setup;
 pub(crate) use settings::check_signed_in;
 mod side_chat;
 mod sidebar;
+mod overview;
 mod sky;
 pub(crate) use sky::{render as sky_render, scene as sky_scene};
 mod sprites;
@@ -81,8 +82,10 @@ enum UpdateState {
     Checked(std::io::Result<Outcome>),
 }
 
+const SCROLL_KEEPS_DRAWING: f32 = 0.04;
+
 struct UpdateWatch {
-    check: mpsc::SyncSender<()>,
+    check: mpsc::SyncSender<bool>,
     results: mpsc::Receiver<UpdateState>,
     state: UpdateState,
 }
@@ -227,6 +230,8 @@ pub struct App {
     terminal_cmd: Option<String>,
     recheck_on_terminal_exit: bool,
     turned_on: [bool; Provider::ALL.len()],
+    extras: overview::Extras,
+    update_wanted: bool,
     auth_shells: HashSet<u64>,
     recheck_providers_due: bool,
     focus_composer: bool,
@@ -494,6 +499,8 @@ impl App {
             terminal_cmd: None,
             recheck_on_terminal_exit: false,
             turned_on: [false; Provider::ALL.len()],
+            extras: Default::default(),
+            update_wanted: false,
             auth_shells: Default::default(),
             recheck_providers_due: false,
             focus_composer: true,
@@ -600,7 +607,7 @@ impl App {
         }
     }
 
-    fn show_side_chat(&mut self) {
+    pub(super) fn show_side_chat(&mut self) {
         self.editor.tab = changes::RightTab::SideChat;
         self.set_panel(true);
         self.side_focus_composer = true;
@@ -1515,6 +1522,9 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.time_since_last_scroll()) < SCROLL_KEEPS_DRAWING {
+            ctx.request_repaint();
+        }
         if !self.first_frame && ctx.cumulative_frame_nr() > 0 && self.updates.is_none() && update::enabled() {
             self.start_updates(ctx);
         }
@@ -1534,8 +1544,18 @@ impl eframe::App for App {
             };
             self.core.update(|st| st.update_status = status);
             watch.state = state;
+            let asked = self.update_wanted && !matches!(watch.state, UpdateState::Checking);
+            if asked {
+                self.update_wanted = false;
+            }
             if let Some((version, bundle)) = ready {
-                self.toast_with_action(format!("Leo Code {version} is ready"), "Restart to update", ToastAction::Restart(bundle));
+                if asked {
+                    self.restart_into(ctx, bundle);
+                } else {
+                    self.toast_with_action(format!("Leo Code {version} is ready"), "Restart to update", ToastAction::Restart(bundle));
+                }
+            } else if asked {
+                self.toast_as(Tone::Bad, "Could not install the update");
             }
         }
         // AppKit resets the buttons on resize and full screen; re-place them every frame (cheap).
@@ -1806,22 +1826,30 @@ impl App {
         let core = self.core.clone();
         let ctx = ctx.clone();
         self.updates = Some(UpdateWatch { check, results, state: UpdateState::Checking });
-        std::thread::spawn(move || loop {
-            if report.send(UpdateState::Checking).is_err() {
-                break;
-            }
-            ctx.request_repaint();
-            let result = update::check(|| core.lock().settings.auto_update);
-            if let Err(error) = &result {
-                core.log_event("update_failed", "", serde_json::json!({ "error": error.to_string() }));
-            }
-            let ready = matches!(&result, Ok(Outcome::Ready(..)));
-            if report.send(UpdateState::Checked(result)).is_err() {
-                break;
-            }
-            ctx.request_repaint();
-            if ready || requests.recv_timeout(Duration::from_secs(6 * 3600)) == Err(mpsc::RecvTimeoutError::Disconnected) {
-                break;
+        std::thread::spawn(move || {
+            let mut wanted = false;
+            loop {
+                if report.send(UpdateState::Checking).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+                let result = update::check(|| wanted || core.lock().settings.auto_update);
+                if let Err(error) = &result {
+                    core.log_event("update_failed", "", serde_json::json!({ "error": error.to_string() }));
+                }
+                let ready = matches!(&result, Ok(Outcome::Ready(..)));
+                if report.send(UpdateState::Checked(result)).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+                if ready {
+                    break;
+                }
+                match requests.recv_timeout(Duration::from_secs(6 * 3600)) {
+                    Ok(install) => wanted = install,
+                    Err(mpsc::RecvTimeoutError::Timeout) => wanted = false,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         });
     }

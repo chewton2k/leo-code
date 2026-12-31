@@ -134,8 +134,54 @@ fn memory() -> (u64, u64) {
     (0, 0)
 }
 
+pub fn local_servers(dir: &str) -> Vec<u16> {
+    let lsof = |args: &[&str]| {
+        let mut command = std::process::Command::new("/usr/sbin/lsof");
+        command.args(args);
+        crate::env::run_capped(&mut command, Duration::from_secs(8), 1 << 20).map(|(_, out, _)| String::from_utf8_lossy(&out).into_owned()).unwrap_or_default()
+    };
+    let listening = lsof(&["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"]);
+    let ids: Vec<&str> = listening.lines().filter_map(|l| l.strip_prefix('p')).collect();
+    if ids.is_empty() {
+        return vec![];
+    }
+    let folders = lsof(&["-a", "-d", "cwd", "-Fpn", "-p", &ids.join(",")]);
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.into());
+    served(&listening, &folders, &dir)
+}
+
+fn served(listening: &str, folders: &str, dir: &std::path::Path) -> Vec<u16> {
+    let fields = |out: &str| {
+        let mut id = "";
+        out.lines()
+            .filter_map(|line| {
+                if let Some(next) = line.strip_prefix('p') {
+                    id = next;
+                }
+                Some((id.to_string(), line.strip_prefix('n')?.to_string()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let inside: std::collections::HashSet<String> = fields(folders).into_iter().filter(|(_, path)| std::path::Path::new(path).starts_with(dir)).map(|(id, _)| id).collect();
+    let mut ports: Vec<u16> = fields(listening)
+        .into_iter()
+        .filter(|(id, _)| inside.contains(id))
+        .filter_map(|(_, address)| address.rsplit(':').next()?.parse().ok())
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_servers_started_inside_the_folder_are_listed() {
+        let listening = "p10\nn*:5173\nn[::1]:5173\np20\nn127.0.0.1:8000\np30\nn*:7000\n";
+        let folders = "p10\nfcwd\nn/work/app\np20\nfcwd\nn/work/app/api\np30\nfcwd\nn/work/application\n";
+        assert_eq!(super::served(listening, folders, std::path::Path::new("/work/app")), [5173, 8000]);
+    }
+
     use super::*;
 
     #[test]

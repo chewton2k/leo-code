@@ -441,6 +441,13 @@ impl App {
         }
     }
 
+    pub(super) fn preview_port(&mut self, port: u16) {
+        self.preview.open(Target::Url(format!("http://localhost:{port}")));
+        self.show_changes = true;
+        self.editor.expanded = false;
+        self.editor.tab = changes::RightTab::Preview;
+    }
+
     pub(super) fn preview_file(&mut self, path: PathBuf) {
         self.preview.open(Target::File(path));
         self.show_changes = true;
