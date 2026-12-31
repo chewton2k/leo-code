@@ -1,3 +1,4 @@
+use crate::state::MergeMethod;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -1915,11 +1916,36 @@ pub fn pr_status(cwd: &str, number: Option<u64>) -> Result<Option<Pr>, String> {
     Ok(Some(pr))
 }
 
-pub fn merge_pr(cwd: &str, url: &str, head: &str) -> Result<(), String> {
+pub fn merge_pr(cwd: &str, url: &str, head: &str, method: MergeMethod) -> Result<(), String> {
     if url.is_empty() || head.is_empty() {
         return Err("GitHub did not say which commit passed".into());
     }
-    gh(cwd, &["pr", "merge", url, "--merge", "--match-head-commit", head], ACTION_TIMEOUT).map(drop)
+    let flag = match method {
+        MergeMethod::Merge => "--merge",
+        MergeMethod::Squash => "--squash",
+        MergeMethod::Rebase => "--rebase",
+    };
+    gh(cwd, &["pr", "merge", url, flag, "--match-head-commit", head], ACTION_TIMEOUT).map(drop).map_err(|why| merge_refused(why, method))
+}
+
+fn merge_refused(why: String, method: MergeMethod) -> String {
+    if why.contains("not allowed on this repository") || why.contains("not allowed to be merged with") {
+        return format!("This repository does not allow \u{201c}{}\u{201d}. Choose another way in Settings, under Merge with.", method.action());
+    }
+    why
+}
+
+pub(crate) fn pr_template(cwd: &str) -> Option<String> {
+    const CAP: usize = 8 << 10;
+    let list = |folder: &[&str]| git_timed(cwd, &[&["ls-tree", "--full-tree", "--name-only", "HEAD"], folder].concat(), READ_TIMEOUT).unwrap_or_default();
+    let named = |files: String| files.lines().find(|path| {
+        let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+        name == "pull_request_template.md" || name == "pull_request_template.txt"
+    }).map(str::to_string);
+    let path = [&[".github/"][..], &[], &["docs/"]].into_iter().find_map(|folder| named(list(folder)))?;
+    let text = git_timed(cwd, &["cat-file", "blob", &format!("HEAD:{path}")], READ_TIMEOUT).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text[..text.floor_char_boundary(CAP)].to_string())
 }
 
 pub fn branch_totals(cwd: &str) -> Result<(usize, usize), String> {
@@ -2541,6 +2567,41 @@ mod pr_tests {
         run(&["commit", "-qm", "second"]);
         let (_, diff) = branch_work(cwd).unwrap();
         assert!(diff.contains("fn a()") && !diff.contains("secret"), "{diff}");
+    }
+
+    #[test]
+    fn the_pull_request_template_comes_from_the_commit_and_github_folder_first() {
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(dir.0.join("docs")).unwrap();
+        std::fs::create_dir_all(dir.0.join("app")).unwrap();
+        let cwd = dir.0.to_str().unwrap();
+        let run = |args: &[&str]| assert!(Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).current_dir(cwd).status().unwrap().success());
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.0.join("docs/pull_request_template.md"), "## From docs\n").unwrap();
+        assert_eq!(pr_template(cwd), None);
+        std::fs::write(dir.0.join("app/a"), "a").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "docs"]);
+        assert_eq!(pr_template(dir.0.join("app").to_str().unwrap()).as_deref(), Some("## From docs"));
+        std::fs::create_dir_all(dir.0.join(".github")).unwrap();
+        std::fs::write(dir.0.join("secret"), "KEY=1").unwrap();
+        std::os::unix::fs::symlink(dir.0.join("secret"), dir.0.join(".github/PULL_REQUEST_TEMPLATE.md")).unwrap();
+        run(&["add", ".github"]);
+        run(&["commit", "-qm", "link"]);
+        assert!(!pr_template(cwd).unwrap().contains("KEY"), "a link is never followed");
+        std::fs::remove_file(dir.0.join(".github/PULL_REQUEST_TEMPLATE.md")).unwrap();
+        std::fs::write(dir.0.join(".github/PULL_REQUEST_TEMPLATE.md"), format!("## Why\n{}", "é".repeat(9000))).unwrap();
+        run(&["add", ".github"]);
+        run(&["commit", "-qm", "own"]);
+        let own = pr_template(cwd).unwrap();
+        assert!(own.starts_with("## Why") && own.len() <= 8 << 10);
+    }
+
+    #[test]
+    fn a_merge_method_the_repository_forbids_is_explained() {
+        let said = merge_refused("GraphQL: Squash merges are not allowed on this repository. (mergePullRequest)".into(), MergeMethod::Squash);
+        assert!(said.contains("Squash and merge") && said.contains("Settings"), "{said}");
+        assert_eq!(merge_refused("Head sha moved".into(), MergeMethod::Merge), "Head sha moved");
     }
 
     #[test]

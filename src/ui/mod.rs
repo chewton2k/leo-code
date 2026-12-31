@@ -140,9 +140,8 @@ pub struct App {
     /// The next new thread gets its own git worktree and branch.
     worktree: bool,
     seeded_choice: Option<(String, Option<composer::Choice>)>,
-    seeded_worktree: Option<(String, Option<bool>)>,
+    seeded_worktree: Option<(String, bool)>,
     own_choice: Option<composer::Choice>,
-    own_worktree: Option<bool>,
     /// ⌃O: thinking rows and expanded tool output. Per session, not a setting.
     details: bool,
     draft: String,
@@ -249,6 +248,7 @@ pub struct App {
     show_terminal: bool,
     expanded: HashSet<String>,
     tools_open: bool,
+    tools_hidden: bool,
     tool_toggles: HashMap<String, bool>,
     compact_sidebar: bool,
     md: egui_commonmark::CommonMarkCache,
@@ -420,7 +420,6 @@ impl App {
             seeded_choice: None,
             seeded_worktree: None,
             own_choice: None,
-            own_worktree: None,
             details: false,
             draft: String::new(),
             drafts: Default::default(),
@@ -520,6 +519,7 @@ impl App {
             show_terminal: false,
             expanded: HashSet::new(),
             tools_open: settings.tools_open,
+            tools_hidden: settings.tools_hidden,
             tool_toggles: folds,
             md: Default::default(),
             project_icons: HashMap::new(),
@@ -775,7 +775,7 @@ impl App {
         let project = self.project.clone().unwrap_or_default();
         let (choice, worktree) = {
             let st = self.core.lock();
-            let worktree = st.over(&project, |o| o.worktree);
+            let worktree = self.picked().is_some() || st.starts_in_copy(&project);
             ((project.clone(), st.model_override(&project).cloned()), (project.clone(), worktree))
         };
         if self.seeded_choice.as_ref() != Some(&choice) {
@@ -787,17 +787,14 @@ impl App {
             self.seeded_choice = Some(choice);
         }
         if self.seeded_worktree.as_ref() != Some(&worktree) {
-            self.unseed_worktree();
-            if let Some(over) = worktree.1 {
-                self.own_worktree = Some(std::mem::replace(&mut self.worktree, over));
-            }
+            self.worktree = worktree.1;
             self.seeded_worktree = Some(worktree);
         }
     }
 
     fn unseed(&mut self) {
         self.unseed_choice();
-        self.unseed_worktree();
+        self.seeded_worktree = None;
     }
 
     fn unseed_choice(&mut self) {
@@ -805,13 +802,6 @@ impl App {
             (self.provider, self.model, self.effort) = choice;
         }
         self.seeded_choice = None;
-    }
-
-    fn unseed_worktree(&mut self) {
-        if let Some(worktree) = self.own_worktree.take() {
-            self.worktree = worktree;
-        }
-        self.seeded_worktree = None;
     }
 
     fn clear_draft(&mut self) {
@@ -1637,6 +1627,7 @@ impl eframe::App for App {
             crate::theme::set_code_size(&st.settings.code_size);
             crate::theme::set_clock_24h(st.settings.clock_24h);
             self.tools_open = st.settings.tools_open;
+            self.tools_hidden = st.settings.tools_hidden;
             self.compact_sidebar = st.settings.compact_sidebar;
             (
                 st.settings.theme.clone(),
@@ -2460,9 +2451,22 @@ mod tests {
         app.sync_draft();
         assert_eq!(app.model, "picked", "a new worktree default leaves your model alone");
 
-        app.select_project(plain);
+        app.select_project(plain.clone());
         app.sync_draft();
         assert_eq!((app.provider, app.model.clone(), app.effort.clone(), app.worktree), own);
+
+        app.core.update(|st| st.settings.separate_copy = true);
+        app.sync_draft();
+        assert!(app.worktree, "the global default reaches a project with no choice of its own");
+        app.worktree = false;
+        app.sync_draft();
+        assert!(!app.worktree, "your pick for this thread stays");
+        app.new_thread();
+        app.sync_draft();
+        assert!(app.worktree, "the next thread starts from the default again");
+        app.core.set_project_overrides(&plain, Overrides { worktree: Some(false), ..Default::default() });
+        app.sync_draft();
+        assert!(!app.worktree, "a project's own choice wins");
     }
 
     #[test]

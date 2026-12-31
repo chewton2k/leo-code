@@ -293,7 +293,8 @@ impl Core {
             self.run_pull(thread, |run| run.merging = false);
             return;
         }
-        let merged = crate::git::merge_pr(dir, &pr.url, &pr.head);
+        let method = self.lock().settings.merge_method;
+        let merged = crate::git::merge_pr(dir, &pr.url, &pr.head, method);
         let now = if merged.is_err() { crate::git::pr_status(dir, Some(pr.number)) } else { Ok(None) };
         self.run_pull(thread, |run| run.merging = false);
         match (merged, now) {

@@ -589,15 +589,16 @@ impl App {
             self.open_pull(pr.url.clone());
         }
         if self.side.confirm_merge.as_ref().is_some_and(|(n, head)| *n == pr.number && *head == pr.head) {
+            let method = self.core.lock().settings.merge_method;
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("Merge #{} into {}?", pr.number, pr.base)).size(SMALL).color(p().warn));
+                ui.label(RichText::new(format!("{} #{} into {}?", method.action(), pr.number, pr.base)).size(SMALL).color(p().warn));
                 if ui.button("Confirm merge").clicked() {
                     self.side.confirm_merge = None;
                     if let Some(dir) = self.side.dir.clone() {
                         let (number, url, head) = (pr.number, pr.url.clone(), pr.head.clone());
                         let (core, target) = (self.core.clone(), thread.as_ref().map(|t| t.id.clone()));
                         self.side.merge_job = Some((number, spawn_job(ui.ctx(), move || {
-                            crate::git::merge_pr(&dir, &url, &head)?;
+                            crate::git::merge_pr(&dir, &url, &head, method)?;
                             Ok(target.is_some_and(|id| core.settle_pull(&id, number)))
                         })));
                     }

@@ -2309,7 +2309,10 @@ impl App {
 
     fn changes_summary(&mut self, ui: &mut Ui, view: &crate::git::ChangeView, folders: &BTreeSet<&str>, store: egui::Id, all: bool) -> bool {
         let mut scope = all;
-        let split = self.core.lock().settings.diff_split;
+        let (split, wrap) = {
+            let st = self.core.lock();
+            (st.settings.diff_split, st.settings.diff_wrap)
+        };
         let whole = ui.available_width();
         let idle = self.changes_job.is_none() && self.git_job.is_none() && !self.review.busy();
         Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
@@ -2337,6 +2340,12 @@ impl App {
                         if !split && whole < diff::SPLIT_EXPANDS_BELOW {
                             self.editor.expanded = true;
                         }
+                    }
+                    let tip = if wrap { "Keep lines on one row" } else { "Wrap long lines" };
+                    let lines = toggle_button(ui, icon::ARROW_U_DOWN_LEFT, tip, "", wrap);
+                    self.hot.insert("diff-wrap", lines.rect);
+                    if lines.clicked() {
+                        self.core.update(|st| st.settings.diff_wrap = !wrap);
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         if self.git_thread.is_some() {
@@ -2489,7 +2498,7 @@ impl App {
                 }
                 for f in group {
                     let current = selected.as_ref().is_some_and(|(side, path)| *side == staged && *path == f.path);
-                    let mut hunks = self.hunk_controls(staged, false, false);
+                    let mut hunks = self.hunk_controls(staged, (false, false), false);
                     let resp = row(ui, &f.path, current, if dir.is_empty() { 0.0 } else { 16.0 }, |ui| {
                         ui.style_mut().interaction.selectable_labels = false;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2544,10 +2553,11 @@ impl App {
         });
     }
 
-    fn hunk_controls(&mut self, staged: bool, split: bool, navigate: bool) -> diff::Hunks<'_> {
+    fn hunk_controls(&mut self, staged: bool, (split, wrap): (bool, bool), navigate: bool) -> diff::Hunks<'_> {
         diff::Hunks {
             staged,
             split,
+            wrap,
             navigate,
             ready: !self.review.busy() && !self.review.outdated && self.git_job.is_none(),
             review: &self.review,
@@ -2557,10 +2567,13 @@ impl App {
     }
 
     fn file_review(&mut self, ui: &mut Ui, file: &FileChange, staged: bool, store: egui::Id, asked: &mut Option<(bool, String, diff::Ask)>) {
-        let split = self.core.lock().settings.diff_split;
+        let layout = {
+            let st = self.core.lock();
+            (st.settings.diff_split, st.settings.diff_wrap)
+        };
         let navigate = !self.terminal_focused() && self.palette.is_none() && !self.show_shortcuts
             && !self.show_settings && self.usage_window.is_none() && ui.memory(|m| m.top_modal_layer().is_none());
-        let mut hunks = self.hunk_controls(staged, split, navigate);
+        let mut hunks = self.hunk_controls(staged, layout, navigate);
         diff::diff_body(ui, file, store, true, Some(&mut hunks));
         if let Some(ask) = hunks.asked {
             *asked = Some((staged, file.path.clone(), ask));

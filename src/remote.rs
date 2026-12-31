@@ -2074,7 +2074,7 @@ fn listing(state: &State, level: Level) -> Value {
         row
     };
     let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(row).collect();
-    let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": state.full_name(p), "worktree": !p.holds_repos && state.over(&p.id, |o| o.worktree).unwrap_or(false)})).collect();
+    let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": state.full_name(p), "worktree": !p.holds_repos && state.starts_in_copy(&p.id)})).collect();
     json!({
         "api": 1,
         "threads": threads,
@@ -2445,7 +2445,7 @@ fn gh_create_pr(remote: &Remote, cwd: &str, title: &str, body: &str) -> Result<S
     crate::git::create_pr_with(cwd, title, body)
 }
 
-fn gh_merge_pr(remote: &Remote, cwd: &str, pr: &crate::git::Pr) -> Result<(), String> {
+fn gh_merge_pr(remote: &Remote, cwd: &str, pr: &crate::git::Pr, method: MergeMethod) -> Result<(), String> {
     #[cfg(test)]
     if let Some(mock) = remote.gh_mock.lock().unwrap().clone() {
         return match mock(cwd, &GhCall::Merge { number: pr.number, head: &pr.head })? {
@@ -2454,7 +2454,7 @@ fn gh_merge_pr(remote: &Remote, cwd: &str, pr: &crate::git::Pr) -> Result<(), St
         };
     }
     let _ = remote;
-    crate::git::merge_pr(cwd, &pr.url, &pr.head)
+    crate::git::merge_pr(cwd, &pr.url, &pr.head, method)
 }
 
 fn gh_check_log(remote: &Remote, cwd: &str, pr: &crate::git::Pr, name: &str) -> Result<crate::github::CheckLog, String> {
@@ -3782,7 +3782,8 @@ fn pr_merge(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &s
         return Err(err(409, "Cannot merge while checks are still running."));
     }
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
-    gh_merge_pr(remote, &cwd, &pr).map_err(|e| {
+    let method = core.lock().settings.merge_method;
+    gh_merge_pr(remote, &cwd, &pr, method).map_err(|e| {
         let code = if e.to_lowercase().contains("head") || e.to_lowercase().contains("conflict") { 409 } else { 502 };
         err(code, &e)
     })?;
@@ -4940,7 +4941,7 @@ fn begin(core: &Arc<Core>, remote: &Remote, project: &str, body: &Value, peer: I
         let state = core.lock();
         let project = state.project(project).filter(|p| !p.archived).ok_or(404u16)?;
         let worktree = match body.get("worktree") {
-            None => state.over(&project.id, |o| o.worktree).unwrap_or(false),
+            None => state.starts_in_copy(&project.id),
             Some(Value::Bool(worktree)) => *worktree,
             Some(_) => return Err(400),
         } && !project.holds_repos;

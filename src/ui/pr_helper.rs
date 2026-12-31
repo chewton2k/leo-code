@@ -1269,6 +1269,7 @@ impl Detail {
         let Some((number, head)) = self.confirm_merge.clone() else { return };
         let moved = head != pull.pr.head;
         let warning = matching(app, pull).and_then(|t| merge_fix_warning(app, &t, pull.pr.number));
+        let method = app.core.lock().settings.merge_method;
         let (mut go, mut cancel) = (false, false);
         let modal = dialog(ctx, egui::Id::new("merge-pull")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 80.0).clamp(160.0, 420.0));
@@ -1276,7 +1277,7 @@ impl Detail {
                 ui.colored_label(p().warn, "This pull request moved to a new commit. Confirm again for the latest commit.");
             } else {
                 let short = &head[..head.len().min(7)];
-                ui.add(egui::Label::new(RichText::new(format!("Merge #{number} into {} at {short}?", github::one_line(&pull.pr.base, 40))).font(medium(15.0)).color(p().text)).wrap());
+                ui.add(egui::Label::new(RichText::new(format!("{} #{number} into {} at {short}?", method.action(), github::one_line(&pull.pr.base, 40))).font(medium(15.0)).color(p().text)).wrap());
                 if let Some(warning) = warning {
                     ui.add(egui::Label::new(RichText::new(warning).color(p().warn)).wrap());
                 }
@@ -1292,7 +1293,7 @@ impl Detail {
         if go {
             self.confirm_merge = None;
             let (cwd, url, job_head) = (target.cwd.clone(), pull.pr.url.clone(), head.clone());
-            self.merge_job = Some((number, head, spawn_job(ctx, move || crate::git::merge_pr(&cwd, &url, &job_head))));
+            self.merge_job = Some((number, head, spawn_job(ctx, move || crate::git::merge_pr(&cwd, &url, &job_head, method))));
         } else if cancel || modal.should_close() {
             self.confirm_merge = None;
         }

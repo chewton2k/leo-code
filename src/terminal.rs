@@ -262,6 +262,15 @@ impl Terminal {
         }
     }
 
+    pub fn busy_with(&self) -> Option<String> {
+        let shell = lock(self.backend.as_ref()?).backend.pty_id() as i32;
+        let group = foreground(shell)?;
+        let args = crate::env::run_capped(std::process::Command::new("/bin/ps").args(["-o", "args=", "-p", &group.to_string()]), Duration::from_millis(500), 4 << 10)
+            .map(|(_, out, _)| String::from_utf8_lossy(&out).trim().to_string())
+            .unwrap_or_default();
+        Some(command_label(&args))
+    }
+
     pub fn failed_to_start(&self) -> bool {
         self.backend.is_none()
     }
@@ -356,6 +365,32 @@ impl Terminal {
     }
 }
 
+fn foreground(shell: i32) -> Option<u32> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let read = unsafe { libc::proc_pidinfo(shell, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size) };
+    if read != size {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    (info.e_tpgid != 0 && info.e_tpgid != info.pbi_pgid).then_some(info.e_tpgid)
+}
+
+fn command_label(args: &str) -> String {
+    let mut words: Vec<&str> = args.split_whitespace().collect();
+    let base = |word: &str| word.rsplit('/').next().unwrap_or_default().to_string();
+    let runner = words.first().is_some_and(|w| {
+        let name = base(w).to_lowercase();
+        ["node", "python", "ruby", "perl", "bash", "zsh", "sh"].iter().any(|r| name.starts_with(r))
+    });
+    if runner && words.get(1).is_some_and(|w| w.starts_with('/')) {
+        words.remove(0);
+    }
+    let Some((first, rest)) = words.split_first() else { return "A program".into() };
+    let label = std::iter::once(base(first)).chain(rest.iter().map(|w| w.to_string())).collect::<Vec<_>>().join(" ");
+    if label.chars().count() > 40 { label.chars().take(39).chain(['\u{2026}']).collect() } else { label }
+}
+
 fn key_bytes(key: Key, modifiers: Modifiers, app_cursor: bool) -> Vec<u8> {
     if modifiers.mac_cmd {
         return vec![];
@@ -401,6 +436,15 @@ pub(crate) fn scripted(ctx: &egui::Context, script: &str) -> Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_running_command_is_named_the_way_it_was_typed() {
+        assert_eq!(command_label("npm run dev"), "npm run dev");
+        assert_eq!(command_label("node /opt/homebrew/bin/vite --port 5173"), "vite --port 5173");
+        assert_eq!(command_label("/usr/bin/python3 -m http.server"), "python3 -m http.server");
+        assert_eq!(command_label(""), "A program");
+        assert_eq!(command_label(&"x".repeat(90)).chars().count(), 40);
+    }
 
     #[test]
     fn a_phone_reads_color_and_scrollback_at_its_own_width() {

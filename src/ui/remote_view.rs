@@ -184,7 +184,7 @@ pub(super) struct RemoteUi {
     parsed_listings: HashMap<String, (u64, Arc<ParsedListing>)>,
     parsed_transcript: Option<(String, String, u64, Arc<RemoteTranscript>)>,
     heights: HashMap<String, f32>,
-    heights_for: (u32, bool, bool, u32),
+    heights_for: (u32, bool, bool, bool, u32),
     jump: Option<(String, u8)>,
     md: egui_commonmark::CommonMarkCache,
     expanded: HashSet<String>,
@@ -2464,7 +2464,8 @@ impl App {
 
     fn remote_find_bar(&mut self, ui: &mut Ui, tr: &RemoteTranscript) {
         let Some(find) = self.remote_ui.find.as_mut() else { return };
-        let shown: Vec<&Item> = tr.items.iter().map(|i| &i.item)
+        let hide = self.tools_hidden && !self.details;
+        let shown: Vec<&Item> = tr.items.iter().filter(|i| !(hide && i.item.kind == Kind::Tool && !i.failed)).map(|i| &i.item)
             .filter(|i| (self.details || i.kind != Kind::Thinking) && !thread::resume_notice(i)).collect();
         let (close, jump) = find.bar(ui, &shown, FIND_EDIT);
         if let Some(id) = jump {
@@ -2551,11 +2552,12 @@ impl App {
         read_regular(ui);
         ui.spacing_mut().item_spacing.y = 16.0;
         let mac_name = snap.mac.name.clone();
-        let shown: Vec<&RemoteItem> = tr.items.iter()
+        let hide = self.tools_hidden && !self.details;
+        let shown: Vec<&RemoteItem> = tr.items.iter().filter(|i| !(hide && i.item.kind == Kind::Tool && !i.failed))
             .filter(|i| (self.details || i.item.kind != Kind::Thinking) && !thread::resume_notice(&i.item)).collect();
         let view = ui.clip_rect();
         let margin = view.height() * 0.5;
-        let heights_for = (ui.available_width().round() as u32, self.details, self.tools_open, crate::theme::code_size(13.0).to_bits());
+        let heights_for = (ui.available_width().round() as u32, self.details, self.tools_open, self.tools_hidden, crate::theme::code_size(13.0).to_bits());
         if self.remote_ui.heights_for != heights_for {
             self.remote_ui.heights.clear();
             self.remote_ui.heights_for = heights_for;

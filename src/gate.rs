@@ -78,13 +78,37 @@ impl Verdict {
     }
 }
 
-fn shell_pipe(cmd: &str) -> bool {
+fn shell_pipe(cmd: &str) -> Verdict {
     let lower = cmd.to_lowercase();
     let fed = |part: &str| shell_split(part, |ch| matches!(ch, ';' | '&' | '|' | '\n' | '(')).any(|s| {
         let words: Vec<&str> = s.split_whitespace().collect();
-        matches!(words[..], [.., "<"] | [.., "<<<"]) && matches!(command_name(s).as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "source" | ".")
+        (words.last() == Some(&"<") || words.iter().any(|w| w.starts_with("<<<"))) && matches!(command_name(s).as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "source" | ".")
     });
-    (lower.contains("curl") || lower.contains("wget")) && (fed(cmd) || piped_to_program(cmd))
+    let runs = || fed(cmd) || piped_to_program(cmd);
+    if (lower.contains("curl") || lower.contains("wget")) && runs() {
+        Verdict::Block("runs a script downloaded from the internet")
+    } else if decodes(cmd) && runs() {
+        Verdict::Ask("runs a command leo cannot read")
+    } else {
+        Verdict::Allow
+    }
+}
+
+fn decodes(cmd: &str) -> bool {
+    shell_split(cmd, |ch| matches!(ch, ';' | '&' | '|' | '\n' | '(' | ')')).any(|part| {
+        let words: Vec<String> = shell_split(part, char::is_whitespace).filter(|w| !w.is_empty()).map(clean).collect();
+        let mut words = words.iter().map(String::as_str).peekable();
+        let name = executable(&mut words).to_lowercase();
+        let args: Vec<&str> = words.collect();
+        let short = |flags: &[char]| args.iter().any(|a| a.strip_prefix('-').is_some_and(|f| !f.starts_with('-') && f.contains(flags)));
+        match name.as_str() {
+            "base64" | "gbase64" | "base32" => short(&['d', 'D']) || args.contains(&"--decode"),
+            "xxd" => short(&['r']),
+            "openssl" => args.contains(&"-d"),
+            "uudecode" => true,
+            _ => false,
+        }
+    }) || substitutions(cmd).into_iter().any(decodes)
 }
 
 fn piped_to_program(cmd: &str) -> bool {
@@ -477,6 +501,11 @@ fn starts_programs(code: &str, python: bool) -> bool {
         || !python && ["%x", "qx", "`", "$("].iter().any(|start| code.contains(start))
 }
 
+fn applescript_deletes(code: &str) -> bool {
+    let code = code.to_lowercase();
+    code.contains("delete") || code.contains("empty trash") || code.contains("empty the trash")
+}
+
 /// Inline interpreter code: shell commands it runs are judged as typed, and a delete or move aimed
 /// at the project, its history, the home folder or a path outside the project is refused.
 fn judge_inline(code: &str, python: bool, project: Bounds, cwd: Option<&Path>) -> Verdict {
@@ -487,6 +516,9 @@ fn judge_inline(code: &str, python: bool, project: Bounds, cwd: Option<&Path>) -
         verdict => verdict,
     });
     let mut verdict = commands.chain(named).fold(protected(code, project), Verdict::max);
+    if code.contains("tell app") && applescript_deletes(code) {
+        verdict = verdict.max(Verdict::Ask("deletes files"));
+    }
     if !deletes_or_moves(code) {
         return verdict;
     }
@@ -720,6 +752,26 @@ fn segment(segment: &str, project: Bounds, cwd: &mut Option<PathBuf>, read_only:
             i += if matches!(args[i], "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env") { 2 } else { 1 };
         }
         elsewhere = args.drain(..i.min(args.len())).any(|w| w.starts_with("-C") || w.starts_with("--git-dir") || w.starts_with("--work-tree"));
+    }
+    if name == "osascript" && applescript_deletes(segment) {
+        verdict = verdict.max(Verdict::Ask("deletes files"));
+    }
+    if name == "kill" && args.iter().skip(1).any(|a| *a == "-1") {
+        verdict = verdict.max(Verdict::Block("stops every program you have open"));
+    }
+    if name == "git" && saves_git_program(&args) {
+        verdict = verdict.max(Verdict::Ask("edits repo metadata, agent config or secrets"));
+    }
+    if name == "git" {
+        let raw = shell_split(segment, char::is_whitespace).filter(|w| !w.is_empty()).collect::<Vec<_>>();
+        for set in raw.windows(2).filter(|w| w[0] == "-c").map(|w| w[1]) {
+            verdict = verdict.max(match dequote(set) {
+                Some(set) if harmless_setting(&set) => Verdict::Allow,
+                Some(set) => set.split_once('=').map_or(Verdict::Allow, |(_, value)| judge_command_in(value.trim_start_matches('!'), project, cwd)),
+                None if set.split_once('=').is_some_and(|(key, _)| git_program_key(&clean(key))) => Verdict::Ask("runs git configuration leo cannot check"),
+                None => Verdict::Allow,
+            });
+        }
     }
     let own = match name.as_str() {
         _ if shell => shell_script.map_or(Verdict::Allow, |script| {
@@ -1201,9 +1253,7 @@ fn judge_line(cmd: &str, project: Bounds, cwd: Option<&Path>) -> Verdict {
     for inner in substitutions(cmd) {
         verdict = verdict.max(judge_command_in(inner, project, inner_cwd));
     }
-    if shell_pipe(cmd) {
-        verdict = verdict.max(Verdict::Block("runs a script downloaded from the internet"));
-    }
+    verdict = verdict.max(shell_pipe(cmd));
     if cmd.replace(char::is_whitespace, "").contains(":(){") {
         verdict = verdict.max(Verdict::Block("is a fork bomb"));
     }
@@ -1493,6 +1543,24 @@ fn harmless_setting(set: &str) -> bool {
     matches!(key.as_str(), "user.name" | "user.email" | "core.quotepath" | "init.defaultbranch" | "commit.gpgsign" | "tag.gpgsign" | "log.showsignature" | "pull.rebase")
         || key.starts_with("color.") || key.starts_with("advice.")
         || key == "core.pager" && matches!(value, "" | "cat")
+}
+
+fn git_program_key(key: &str) -> bool {
+    let key = key.to_lowercase();
+    matches!(key.as_str(), "core.hookspath" | "core.sshcommand" | "core.fsmonitor" | "core.editor" | "core.pager" | "core.askpass" | "sequence.editor" | "diff.external" | "gpg.program" | "include.path")
+        || ["alias.", "includeif.", "pager."].iter().any(|start| key.starts_with(start))
+        || key.starts_with("credential") && key.ends_with("helper")
+        || [".command", ".textconv", ".clean", ".smudge", ".process", ".driver", ".cmd", ".program", ".packobjectshook"].iter().any(|end| key.ends_with(end))
+}
+
+fn saves_git_program(args: &[&str]) -> bool {
+    if args.first() != Some(&"config") || args.iter().any(|a| a.starts_with("--get") || a.starts_with("--unset") || matches!(*a, "get" | "unset" | "list" | "--list" | "-l")) {
+        return false;
+    }
+    let Some(at) = args.iter().position(|a| git_program_key(a)) else { return false };
+    let value = args[at + 1..].join(" ");
+    let runs = !args[at].to_lowercase().starts_with("alias.") || value.contains('!');
+    runs && !matches!(value.as_str(), "" | "/dev/null" | "true" | "false" | "cat" | ":")
 }
 
 /// Git global options, aliases and some subcommands run programs that the command line does not show.
@@ -2050,7 +2118,20 @@ mod tests {
         for hard in ["rm -rf .", "rm -rf $X", "rm -rf .git", "git reset --hard", "git push --force", "npm publish", "cat .envrc"] {
             assert_eq!(auto(hard), "block", "{hard}");
         }
-        for soft in ["pkill node", "git rebase main", "chmod -R u+w build", "docker rm x", "rm -rf build"] {
+        for hidden in [
+            "kill -9 -1", "kill -- -1", "kill -s KILL -1", "echo cm0gLXJmIH4= | base64 -d | sh", "base64 --decode x | sudo -n bash", "xxd -r -p x | zsh", "bash <<< $(base64 -D x)", "bash <<<\"$(base64 -d x)\"", "sh -c \"$(echo eA== | base64 -d)\"", "eval \"$(base64 -d x)\"",
+            "osascript -e 'tell application \"Finder\" to delete file \"a\"'", "osascript -e 'tell application \"Finder\"' -e 'empty trash' -e 'end tell'",
+            "osascript <<'EOF'\ntell application \"Finder\"\ndelete every item of folder \"a\"\nend tell\nEOF",
+            "git config core.hooksPath /tmp/hooks", "git config --global credential.helper '!sh /tmp/x'", "git config alias.st '!sh x'", "git -C sub config core.sshCommand 'sh x'",
+            "git -c core.sshCommand='rm -rf ~' fetch", "git -c alias.x='!rm -rf ~' x", "git -c core.sshCommand='sh -c \"rm -rf ~\"' fetch", "git -c core.sshCommand=\"$X\" fetch",
+        ] {
+            assert_eq!(auto(hidden), "block", "{hidden}");
+        }
+        for soft in [
+            "pkill node", "git rebase main", "chmod -R u+w build", "docker rm x", "rm -rf build", "kill -1 4312", "kill -9 4312", "kill %1", "base64 -d x > a.png", "base64 -d x | jq .a", "sh a.sh | base64",
+            "osascript -e 'tell application \"System Events\" to get name of every process'", "git config user.name t", "git config --get core.hooksPath", "git config --unset core.hooksPath", "git config alias.st status",
+            "git -c core.hooksPath=/dev/null clone a b", "git -c user.name=demo -c user.email=demo@example.com commit -m x", "git -c user.name=\"$N\" commit -m x", "git -c core.sshCommand='ssh -i key' fetch", "git -c core.editor=true rebase main",
+        ] {
             assert_eq!(auto(soft), "allow", "{soft}");
         }
         assert_eq!(kind(autonomous(Verdict::Block("needs root"), false)), "block");
