@@ -683,6 +683,10 @@ impl Core {
         crate::agy::fold_saved_models(&mut st);
         st.procs.retain(|(pid, started)| group_alive(*pid) && !started.is_empty() && start_time(*pid) == *started);
         sweep(&st.procs);
+        if store.dir().join("agy").exists() {
+            let mark = crate::confine::install_mark(store.dir());
+            std::thread::spawn(move || crate::confine::reap(&mark));
+        }
         store.sweep_attachments(&st);
         // Names saved by earlier versions began with an emoji.
         for t in &mut st.threads {
@@ -3187,6 +3191,7 @@ impl Core {
         self.cancel(thread);
         let family = self.lock().family_ids(thread);
         family.iter().for_each(|id| self.stop_script(id));
+        family.iter().for_each(|id| self.kill_agent(id));
         let (worktrees, undo_refs) = self.update(|st| {
             let ids = st.family_ids(thread);
             if let Some(endpoint) = self.mcp.get() {
@@ -3522,6 +3527,9 @@ impl Core {
         let deadline = Instant::now() + Duration::from_millis(200);
         while Instant::now() < deadline && pids.iter().copied().any(group_alive) {
             std::thread::sleep(Duration::from_millis(20));
+        }
+        if self.store.dir().join("agy").exists() {
+            crate::confine::reap(&crate::confine::install_mark(self.store.dir()));
         }
         {
             let mut st = self.lock();

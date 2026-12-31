@@ -1,6 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub(crate) const PROGRAM: &str = "/usr/bin/sandbox-exec";
 
@@ -15,7 +17,7 @@ pub(crate) struct Confine {
     pub runs: Vec<PathBuf>,
     pub unloadable: Vec<PathBuf>,
     pub commands: bool,
-    pub mark: Option<String>,
+    pub marks: Vec<String>,
 }
 
 unsafe extern "C" {
@@ -23,6 +25,14 @@ unsafe extern "C" {
 }
 
 const BY_NAME_QUIETLY: c_int = 2 | 0x4000_0000;
+const REAP_QUIET: Duration = Duration::from_millis(100);
+const REAP_LIMIT: Duration = Duration::from_secs(3);
+
+pub(crate) fn install_mark(data: &Path) -> String {
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut hash);
+    format!("{:016x}", hash.finish())
+}
 
 fn marker(side: &str, mark: &str) -> String {
     format!("leo.{side}.{mark}")
@@ -42,18 +52,32 @@ fn pids() -> Vec<libc::pid_t> {
     found
 }
 
-pub(crate) fn reap(mark: &str) {
-    let (Ok(inside), Ok(outside)) = (CString::new(marker("in", mark)), CString::new(marker("out", mark))) else { return };
-    for _ in 0..50 {
-        let left: Vec<_> = pids().into_iter().filter(|pid| *pid > 1 && allowed(*pid, &inside) == Some(true) && allowed(*pid, &outside) == Some(false)).collect();
-        if left.is_empty() {
-            return;
+pub(crate) fn reap(mark: &str) -> bool {
+    let (Ok(inside), Ok(outside)) = (CString::new(marker("in", mark)), CString::new(marker("out", mark))) else { return false };
+    let started = Instant::now();
+    let (mut found_at, mut cleared_at) = (started, started);
+    let mut others = HashSet::new();
+    while found_at.elapsed() < REAP_QUIET {
+        if started.elapsed() > REAP_LIMIT {
+            return false;
         }
-        for pid in left {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+        if cleared_at.elapsed() > REAP_QUIET {
+            others.clear();
+            cleared_at = Instant::now();
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        for pid in pids() {
+            if pid <= 1 || others.contains(&pid) {
+                continue;
+            }
+            if allowed(pid, &inside) == Some(true) && allowed(pid, &outside) == Some(false) {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                found_at = Instant::now();
+            } else {
+                others.insert(pid);
+            }
+        }
     }
+    true
 }
 
 const COMMAND_RULES: [&str; 11] = [
@@ -141,9 +165,10 @@ impl Confine {
         rule("deny file-write*", params(guarded.clone(), "subpath"));
         let names = any_case_names(crate::git::LOADED.into_iter());
         let parents = any_case_names(crate::git::LOADED.iter().filter_map(|name| Some(name.split_once('/')?.0)));
-        let within = |ending: String| self.unloadable.iter().map(|folder| format!(" (regex #\"^{}(/.*)?/{ending}\")", pattern(&real(folder)))).collect::<String>();
-        rule("deny file-write*", within(format!("({names})($|/)")));
-        rule("deny file-write-create", within(format!("({parents})$")));
+        let within = |folders: &[PathBuf], ending: String| folders.iter().map(|folder| format!(" (regex #\"^{}(/.*)?/{ending}\")", pattern(folder))).collect::<String>();
+        let loading = resolved(&self.unloadable);
+        rule("deny file-write*", within(&loading, format!("({names})($|/)")));
+        rule("deny file-write-create", within(&loading, format!("({parents})$")));
         rule("deny file-read* file-write*", params(resolved(&self.hidden), "subpath"));
         rule("allow file-read*", params(resolved(&self.readable), "subpath"));
         let kept = |paths: &[PathBuf]| paths.iter().map(|path| unfollowed(path)).collect::<Vec<_>>();
@@ -152,7 +177,11 @@ impl Confine {
         rule("allow file-read-metadata", params(reached.into_iter().collect(), "literal"));
         rule("allow file-read* file-write*", state.iter().map(|path| format!(" (regex #\"^{}($|[-./])\")", pattern(path))).collect());
         rule("allow file-read* file-write*", params(scratch.clone(), "subpath"));
-        rule("deny file-write-unlink", params(scratch, "literal"));
+        rule("deny file-write-unlink", params(scratch.clone(), "literal"));
+        if self.commands && !self.unloadable.is_empty() {
+            rule("deny file-write*", within(&scratch, format!("({names})($|/)")));
+            rule("deny file-write-create", within(&scratch, format!("({parents})$")));
+        }
         let above: Vec<PathBuf> = resolved(&self.hidden)
             .iter()
             .chain(&guarded)
@@ -164,7 +193,7 @@ impl Confine {
         if self.commands {
             rules.extend(COMMAND_RULES.map(String::from));
         }
-        if let Some(mark) = &self.mark {
+        for mark in &self.marks {
             rules.push(format!("(deny mach-lookup (global-name \"{}\"))", marker("out", mark)));
             rules.push(format!("(allow mach-lookup (global-name \"{}\"))", marker("in", mark)));
         }
@@ -321,6 +350,13 @@ mod tests {
         let confine = Confine { hidden: vec![hidden.clone()], scratch: vec![scratch.clone()], writable: vec![own.clone()], unloadable: vec![own.clone()], commands: true, ..Default::default() };
         let (scratch_at, hidden_at, own_at, key) = (scratch.display(), hidden.display(), own.display(), hidden.join("key").display().to_string());
         assert!(run(&confine, &format!("echo x > '{scratch_at}/made' && /bin/cat '{scratch_at}/made'")));
+        for built in [
+            format!("/bin/mkdir -p '{scratch_at}/d' && echo x > '{scratch_at}/d/CLAUDE.md'"),
+            format!("/bin/mkdir -p '{scratch_at}/d/.claude'"),
+            format!("/bin/mkdir -p '{scratch_at}/d/.github/skills'"),
+        ] {
+            assert!(!run(&confine, &built), "{built}");
+        }
         for escape in [
             format!("/bin/rm -rf '{scratch_at}' && /bin/ln -s '{hidden_at}' '{scratch_at}'"),
             format!("/bin/mv '{scratch_at}' '{own_at}/moved'"),
@@ -347,8 +383,9 @@ mod tests {
         let dir = crate::core::tests::TestDir::new();
         std::fs::create_dir_all(&dir.0).unwrap();
         let root = dir.0.canonicalize().unwrap();
-        let confine = Confine { writable: vec![root.clone()], commands: true, mark: Some(uuid::Uuid::new_v4().simple().to_string()), ..Default::default() };
-        let other = Confine { mark: Some(uuid::Uuid::new_v4().simple().to_string()), ..confine.clone() };
+        let fresh = || vec![uuid::Uuid::new_v4().simple().to_string()];
+        let confine = Confine { writable: vec![root.clone()], commands: true, marks: fresh(), ..Default::default() };
+        let other = Confine { marks: fresh(), ..confine.clone() };
         let pid_file = |name: &str| root.join(name);
         let detach = |file: PathBuf| format!("/usr/bin/perl -MPOSIX -e 'if (!fork) {{ POSIX::setsid(); if (!fork) {{ open F, \">\", $ARGV[0]; print F $$; close F; close STDOUT; close STDERR; sleep 60 }} }}' '{}'", file.display());
         assert!(run(&confine, &detach(pid_file("mine"))) && run(&other, &detach(pid_file("theirs"))));
@@ -364,9 +401,24 @@ mod tests {
         let (mine, theirs) = (pid("mine"), pid("theirs"));
         let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
         assert!(alive(mine) && alive(theirs));
-        reap(confine.mark.as_deref().unwrap());
+        assert!(reap(&confine.marks[0]));
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!alive(mine) && alive(theirs), "{mine} {theirs}");
-        reap(other.mark.as_deref().unwrap());
+        assert!(reap(&other.marks[0]));
+        let grown = pid_file("grown");
+        let chain = format!("/usr/bin/perl -MPOSIX -e 'if (!fork) {{ POSIX::setsid(); close STDOUT; close STDERR; my $from = time; while (time - $from < 20) {{ exit if fork; open F, \">>\", $ARGV[0]; print F \"x\"; close F }} }}' '{}'", grown.display());
+        assert!(run(&confine, &chain));
+        let size = || std::fs::metadata(&grown).map_or(0, |found| found.len());
+        for _ in 0..200 {
+            if size() > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(size() > 0);
+        assert!(reap(&confine.marks[0]));
+        let after = size();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(size(), after);
     }
 }

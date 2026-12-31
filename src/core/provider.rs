@@ -100,7 +100,10 @@ impl Core {
 
     pub(crate) fn kill_agent(&self, thread: &str) {
         let claude = self.claude.lock().unwrap().remove(thread).map(|p| p.pid);
-        let agy = self.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(thread).map(|p| p.pid);
+        let agy = self.agy.lock().unwrap_or_else(|e| e.into_inner()).remove(thread).map(|p| {
+            crate::agy::end_commands(self.store.dir(), thread, &p);
+            p.pid
+        });
         let copilot = self.take_process(Provider::Copilot, thread);
         claude.into_iter().chain(agy).chain(copilot).for_each(kill_group);
     }
