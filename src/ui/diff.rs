@@ -439,9 +439,36 @@ pub(super) fn as_context(line: &str) -> String {
     format!(" {}", line.get(1..).unwrap_or(""))
 }
 
+fn longest(file: &FileChange, pairs: &[(Option<usize>, Option<usize>)]) -> usize {
+    pairs
+        .iter()
+        .flat_map(|&(old, new)| old.into_iter().chain(new))
+        .map(|idx| &file.lines[idx])
+        .map(|l| l.chars().skip(1).map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>())
+        .max()
+        .unwrap_or(0)
+}
+
 fn unified(ui: &mut Ui, file: &FileChange, (pairs, joined, marks): Pairs<'_>, gutter: f32, wrap: bool, notes: &mut Notes) {
-    let first_line = ui.fonts_mut(|f| f.row_height(&code_mono(12.0))) / 2.0 + 2.0;
+    let (row_height, advance) = ui.fonts_mut(|f| (f.row_height(&code_mono(12.0)), f.glyph_width(&code_mono(12.0), 'm')));
+    let first_line = row_height / 2.0 + 2.0;
+    let long = !wrap && pairs.len() > LINE_LIMIT;
+    let mut height = None;
+    if long {
+        ui.allocate_space(vec2((longest(file, pairs) + 1) as f32 * advance + gutter * 2.0 + 28.0, 0.0));
+    }
     for (idx, hidden) in lines::in_order(pairs, joined) {
+        if let Some(height) = height.filter(|_| long)
+            && !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), height)))
+        {
+            ui.allocate_space(vec2(0.0, height));
+            ui.skip_ahead_auto_ids(1);
+            if let Some(idx) = hidden {
+                notes.show(ui, file, idx);
+            }
+            notes.show(ui, file, idx);
+            continue;
+        }
         let plain = hidden.map(|_| as_context(&file.lines[idx]));
         let line = plain.as_ref().unwrap_or(&file.lines[idx]);
         let (fg, bg) = changes::diff_colors(line);
@@ -456,6 +483,7 @@ fn unified(ui: &mut Ui, file: &FileChange, (pairs, joined, marks): Pairs<'_>, gu
             })
             .response
             .rect;
+        height = Some(rect.height());
         let (old, new) = file.nums.get(idx).copied().unwrap_or((0, 0));
         let old = hidden.and_then(|idx| file.nums.get(idx)).map_or(old, |nums| nums.0);
         let y = rect.top() + first_line;
@@ -481,16 +509,9 @@ fn hatch(ui: &Ui, rect: Rect) {
 
 fn split(ui: &mut Ui, file: &FileChange, (pairs, joined, marks): Pairs<'_>, gutter: f32, wrap: bool, notes: &mut Notes, view: Rect) {
     let advance = ui.fonts_mut(|f| f.glyph_width(&code_mono(12.0), 'm'));
-    let longest = pairs
-        .iter()
-        .flat_map(|&(old, new)| old.into_iter().chain(new))
-        .map(|idx| &file.lines[idx])
-        .map(|l| l.chars().skip(1).map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>())
-        .max()
-        .unwrap_or(0);
     let half = (view.width() / 2.0).floor();
     let text_width = half - gutter - 14.0;
-    let overflow = if wrap { 0.0 } else { (longest as f32 * advance + 8.0 - text_width).max(0.0) };
+    let overflow = if wrap { 0.0 } else { (longest(file, pairs) as f32 * advance + 8.0 - text_width).max(0.0) };
     let offset = (view.left() - ui.cursor().left()).max(0.0);
     let single = ui.fonts_mut(|f| f.row_height(&code_mono(12.0))) + 4.0;
     for &(old, new) in pairs {
@@ -508,7 +529,8 @@ fn split(ui: &mut Ui, file: &FileChange, (pairs, joined, marks): Pairs<'_>, gutt
         let height = wrapped.iter().flatten().map(|g| g.size().y + 4.0).fold(single, f32::max);
         let (slot, _) = ui.allocate_exact_size(vec2(view.width() + overflow, height), Sense::hover());
         let row = Rect::from_min_size(pos2(view.left(), slot.top()), vec2(view.width(), height));
-        for (side, idx) in [old, new].into_iter().enumerate() {
+        let near = ui.is_rect_visible(row);
+        for (side, idx) in [old, new].into_iter().enumerate().filter(|_| near) {
             let column = Rect::from_min_size(row.left_top() + vec2(half * side as f32, 0.0), vec2(half, height));
             let Some(idx) = idx else {
                 hatch(ui, column);
@@ -530,7 +552,9 @@ fn split(ui: &mut Ui, file: &FileChange, (pairs, joined, marks): Pairs<'_>, gutt
                 notes.add(ui, file, idx, column, plus, p().tint);
             }
         }
-        ui.painter().vline(row.left() + half, row.y_range(), Stroke::new(1.0, p().line));
+        if near {
+            ui.painter().vline(row.left() + half, row.y_range(), Stroke::new(1.0, p().line));
+        }
         if let Some(idx) = old.filter(|&i| Some(i) != new) {
             notes.show(ui, file, idx);
         }
@@ -923,6 +947,41 @@ mod tests {
                 let rect = shape.galley.rect.translate(shape.pos.to_vec2());
                 assert_eq!((shape.galley.rows.len() > 1, rect.right() <= width), (wrap, wrap), "split {split}, {rect:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_long_diff_shown_whole_draws_only_what_is_near_and_reaches_its_end() {
+        let count = 3000;
+        let lines = std::iter::once(format!("@@ -0,0 +1,{count} @@")).chain((1..=count).map(|n| format!("+line number {n}"))).collect();
+        let nums = (0..=count).map(|n| (0, n)).collect();
+        let file = FileChange { path: "a.rs".into(), status: 'M', lines, nums, ..Default::default() };
+        let store = egui::Id::new("long-test");
+        for split in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(("diff-all", store, &file.path, false)), true));
+            let frame = |events| {
+                let mut hot = HashMap::new();
+                let review = Review::default();
+                let mut hunks = Hunks { staged: false, split, wrap: false, navigate: false, ready: true, review: &review, reader: None, asked: None, hot: &mut hot };
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(760.0, 600.0));
+                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| diff_body(ui, &file, store, true, Some(&mut hunks)));
+                });
+                let says = |word: &str| out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().trim_start_matches('+') == word));
+                (out.shapes.len(), says("line number 1"), says("line number 3000"))
+            };
+            frame(vec![]);
+            let (shapes, first, last) = frame(vec![]);
+            assert!(shapes < 1000 && first && !last, "split {split}: {shapes} {first} {last}");
+            let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -1.0e7), phase: egui::TouchPhase::Move, modifiers: Default::default() };
+            frame(vec![egui::Event::PointerMoved(pos2(200.0, 300.0)), wheel]);
+            for _ in 0..60 {
+                frame(vec![]);
+            }
+            let (shapes, _, last) = frame(vec![]);
+            assert!(shapes < 1000 && last, "split {split}: {shapes} {last}");
         }
     }
 
