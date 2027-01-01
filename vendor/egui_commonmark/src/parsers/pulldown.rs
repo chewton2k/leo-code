@@ -81,6 +81,7 @@ pub struct CommonMarkViewerInternal {
     /// Only populated if the html_fn option has been set
     html_block: String,
     is_list_item: bool,
+    is_task: bool,
     def_list: DefinitionList,
     after_heading: bool,
     is_table: bool,
@@ -104,6 +105,7 @@ impl CommonMarkViewerInternal {
             image: None,
             line: Newline::default(),
             is_list_item: false,
+            is_task: false,
             def_list: Default::default(),
             after_heading: false,
             code_block: None,
@@ -312,6 +314,10 @@ impl CommonMarkViewerInternal {
         options: &CommonMarkOptions,
         max_width: f32,
     ) {
+        self.is_task = matches!(
+            events.peek(),
+            Some((_, (pulldown_cmark::Event::TaskListMarker(_), _)))
+        );
         self.event(ui, event, src_span, cache, options, max_width);
 
         self.def_list_def_wrapping(events, max_width, cache, options, ui);
@@ -746,7 +752,7 @@ impl CommonMarkViewerInternal {
 
             pulldown_cmark::Tag::Item => {
                 self.is_list_item = true;
-                self.list.start_item(ui, options);
+                self.list.start_item(ui, options, self.is_task);
             }
 
             pulldown_cmark::Tag::FootnoteDefinition(note) => {
