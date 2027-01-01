@@ -343,7 +343,7 @@ const REPORT_API: &str = r#"  /** Tell your lead something to act on before you 
   report(text: string): void;
 "#;
 
-const COMPUTER_API: &str = r#"  /** Use this Mac (Settings > Agents > Let agents use this Mac). screenshot() saves a PNG of the main display; look at it with your image tool (Read or view_image).
+const COMPUTER_API: &str = r#"  /** Use this Mac (Settings > Agents > Let agents use this Mac). screenshot() saves a PNG of the main display; look at it with Read, view_image, read_file or view.
    *  x, y are screen points from the top-left: screenshot pixels / scale. scroll is in lines, positive dy scrolls down. key takes "cmd+shift+t", "return", "escape", "tab", "up", "a". */
   computer: { screenshot(): { path: string; width: number; height: number; scale: number }; click(x: number, y: number, o?: { button?: "left" | "right"; double?: boolean }): void; move(x: number, y: number): void; scroll(dx: number, dy: number): void; type(text: string): void; key(combo: string): void };"#;
 
