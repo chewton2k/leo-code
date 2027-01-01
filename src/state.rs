@@ -838,6 +838,8 @@ pub struct Harness {
     pub changed: Option<TurnChanged>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hinted: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]

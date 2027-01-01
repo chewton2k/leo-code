@@ -1554,19 +1554,21 @@ fn question(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, param
 }
 
 fn blocks(core: &Core, id: &str, turn: u64, text: &str, images: &[String]) -> Vec<Value> {
-    let hints = {
-        let st = core.lock();
-        let first = st.thread(id).filter(|t| t.session.as_deref().is_none_or(str::is_empty) && !text.starts_with('/'));
-        first.and_then(|t| crate::state::system_hints(st.settings.terse_replies, t.is_worker()))
-    };
     let (pictures, notices) = crate::claude::image_blocks(images, crate::claude::IMAGE_CAP);
     if !notices.is_empty() {
         core.edit_turn(id, turn, |t| t.items.extend(notices.into_iter().map(|n| Item::new(Kind::Notice, n))));
     }
     let pictures = pictures.iter().map(|b| json!({"type": "image", "mimeType": b["source"]["media_type"], "data": b["source"]["data"]}));
-    let blocks: Vec<Value> = (!text.is_empty()).then(|| text_block(text)).into_iter().chain(pictures).collect();
-    let hints = hints.filter(|_| !blocks.is_empty()).map(|hints| text_block(&hints));
-    blocks.into_iter().chain(hints).collect()
+    (!text.is_empty()).then(|| text_block(text)).into_iter().chain(pictures).collect()
+}
+
+fn hints(core: &Core, id: &str) -> Option<Value> {
+    core.update(|st| {
+        let terse = st.settings.terse_replies;
+        let t = st.thread_mut(id).filter(|t| t.harness.hinted != t.session)?;
+        t.harness.hinted.clone_from(&t.session);
+        crate::state::system_hints(terse, t.is_worker()).map(|hints| text_block(&hints))
+    })
 }
 
 pub(crate) fn background(core: &Core, id: &str) -> Vec<crate::claude::BgTask> {
@@ -1594,7 +1596,7 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
     if text.is_empty() && images.is_empty() {
         return Err("empty message".into());
     }
-    let blocks = blocks(core, id, turn, text, images);
+    let mut blocks = blocks(core, id, turn, text, images);
     if blocks.is_empty() {
         return Err("no picture in this message could be sent".into());
     }
@@ -1616,6 +1618,9 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
         live.compacting = compact;
     }
     if !stopped() {
+        if !text.starts_with('/') {
+            blocks.extend(hints(core, id));
+        }
         p.prompt(blocks, None).inspect_err(|_| p.live().busy = false)?;
     }
     if stopped() {
@@ -1894,10 +1899,23 @@ next
     }
 
     #[test]
+    fn a_chat_that_opens_with_a_command_says_what_the_app_can_show_in_its_next_message() {
+        let rig = Rig::new("next; text step-1 one; end; next; text step-2 two; end; next; text step-3 three; end; next");
+        let heard = || rig.log().matches("draws pictures and HTML mockups").count();
+        rig.done("/tidy the parser");
+        assert_eq!(heard(), 0, "{}", rig.log());
+        rig.done("go on");
+        assert_eq!(heard(), 1, "{}", rig.log());
+        rig.done("and again");
+        assert_eq!((heard(), rig.thread().final_text.as_deref()), (1, Some("three")));
+    }
+
+    #[test]
     fn the_session_model_effort_mode_and_pictures_are_sent() {
         let rig = Rig::new("next; end; next");
         rig.core.edit(&rig.id, |t| {
             (t.model, t.effort, t.session) = ("gemini-carbon-low".into(), Some("high".into()), Some("saved-1".into()));
+            t.harness.hinted = Some("s".into());
         });
         let shot = rig._dirs[1].0.join("shot.png");
         std::fs::write(&shot, b"png").unwrap();
@@ -2175,22 +2193,6 @@ next"#);
     }
 
     #[test]
-    fn usage_is_read_often_only_while_antigravity_is_used() {
-        let dir = TestDir::new();
-        let core = dir.core();
-        let project = core.open_project("/tmp");
-        let id = core.new_thread(&project, Provider::Agy, "default", None);
-        let used = |status, last| {
-            core.edit(&id, |t| (t.status, t.last_active) = (status, last));
-            used_lately(&core.lock(), 10_000)
-        };
-        assert!(used(Status::Running, 0) && used(Status::Idle, 7_000));
-        assert!(!used(Status::Idle, 6_000));
-        core.edit(&id, |t| t.provider = Provider::Claude);
-        assert!(!used(Status::Running, 9_999));
-    }
-
-    #[test]
     fn a_nearly_used_plan_warns_once_per_window() {
         use std::os::unix::fs::PermissionsExt;
         let dir = TestDir::new();
@@ -2204,6 +2206,22 @@ next"#);
         let warnings = core.take_usage_warnings();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].0.starts_with("AGY plan has 4% left"), "{warnings:?}");
+    }
+
+    #[test]
+    fn usage_is_read_often_only_while_antigravity_is_used() {
+        let dir = TestDir::new();
+        let core = dir.core();
+        let project = core.open_project("/tmp");
+        let id = core.new_thread(&project, Provider::Agy, "default", None);
+        let used = |status, last| {
+            core.edit(&id, |t| (t.status, t.last_active) = (status, last));
+            used_lately(&core.lock(), 10_000)
+        };
+        assert!(used(Status::Running, 0) && used(Status::Idle, 7_000));
+        assert!(!used(Status::Idle, 6_000));
+        core.edit(&id, |t| t.provider = Provider::Claude);
+        assert!(!used(Status::Running, 9_999));
     }
 
     #[test]
