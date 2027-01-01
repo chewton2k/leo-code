@@ -494,6 +494,10 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
         params["config"]["features"]["multi_agent_v2"] = json!(false);
         params["config"]["permissions"]["leo"]["filesystem"][SANDBOX_ANCHOR] = json!("none");
         distrust(&mut params, &cwd);
+    } else if !t.walled && !t.fixing() && !t.scout {
+        for cache in crate::claude::PACKAGE_CACHES {
+            params["config"]["permissions"]["leo"]["filesystem"][cache] = json!("write");
+        }
     }
     set_reply_style(&mut params, core.lock().settings.terse_replies, t.is_worker());
     if !t.scout
@@ -2058,6 +2062,32 @@ mod tests {
         let sent = server.join().unwrap();
         assert!(sent["linear"].is_null() && sent["notes"]["url"] == "https://example.com/mcp", "{sent}");
         core.codex.lock().unwrap().take();
+    }
+
+    #[test]
+    fn only_an_ordinary_thread_may_fill_the_package_caches() {
+        for (walled, scout) in [(false, false), (true, false), (false, true)] {
+            let dir = TestDir::new();
+            let (core, id) = thread(&dir);
+            let (srv, reader) = fake_server();
+            srv.models.get_or_init(HashMap::new);
+            *core.codex.lock().unwrap() = Some(srv.clone());
+            core.edit(&id, |t| (t.turn, t.status, t.walled, t.scout) = (1, Status::Running, walled, scout));
+            let (weak, replies) = (Arc::downgrade(&srv), core.clone());
+            let server = std::thread::spawn(move || {
+                for line in BufReader::new(reader).lines() {
+                    let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                    dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": {"thread": {"id": "new"}, "config": {}}}));
+                    if request["method"] == "thread/start" {
+                        return request["params"]["config"]["permissions"]["leo"]["filesystem"]["~/.cache/uv"] == "write";
+                    }
+                }
+                false
+            });
+            open(&core, &id, 1).unwrap().unwrap();
+            assert_eq!(server.join().unwrap(), !walled && !scout);
+            core.codex.lock().unwrap().take();
+        }
     }
 
     #[test]
