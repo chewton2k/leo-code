@@ -610,17 +610,26 @@ fn menu_pick(ui: &mut Ui, glyph: &str, words: &str, why_not: Option<&str>) -> bo
     }
 }
 
-struct Event {
+struct Moment {
     at: Option<i64>,
     who: String,
     what: String,
     detail: String,
 }
 
-fn timeline(pull: &PullInfo) -> Vec<Event> {
-    let first = |text: &str| github::one_line(github::readable(text, 400).lines().find(|l| !l.trim().is_empty()).unwrap_or_default(), 120);
-    let event = |at, who: &str, what: String, detail: String| Event { at, who: who.into(), what, detail };
-    let mut events: Vec<Event> = pull
+fn timeline(pull: &PullInfo) -> Vec<Moment> {
+    use egui_commonmark::pulldown_cmark::{Event, Parser};
+    let first = |text: &str| {
+        let text = github::readable(text, 400);
+        let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
+        let plain: String = Parser::new(line).filter_map(|e| match e {
+            Event::Text(words) | Event::Code(words) => Some(words.into_string()),
+            _ => None,
+        }).collect();
+        github::one_line(if plain.is_empty() { line } else { &plain }, 120)
+    };
+    let event = |at, who: &str, what: String, detail: String| Moment { at, who: who.into(), what, detail };
+    let mut events: Vec<Moment> = pull
         .commits
         .iter()
         .map(|c| event(c.at, &c.author, format!("pushed {}", &c.oid[..c.oid.len().min(7)]), c.subject.clone()))
@@ -997,6 +1006,7 @@ impl Detail {
             self.merge_job = None;
             self.checked = None;
             app.refresh_side();
+            app.relist_pulls();
             match result {
                 Ok(()) => {
                     self.merge_error = None;
@@ -1386,7 +1396,7 @@ impl Detail {
                 add_to_draft(&mut self.comment, body);
             }
         }
-        compose_frame().show(ui, |ui| {
+        let frame = compose_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             choice(ui, &mut self.asking, &[(false, "Comment"), (true, "Ask agent")]);
             ui.add_space(6.0);
@@ -1470,6 +1480,7 @@ impl Detail {
                 self.comment_field(ui, app, target, pull, state);
             }
         });
+        app.hot.insert("pr-composer", frame.response.rect);
         ui.add_space(8.0);
     }
 

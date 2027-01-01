@@ -348,6 +348,10 @@ impl App {
         self.refresh_shelf(ctx, pull, shelf, forced);
     }
 
+    pub(super) fn relist_pulls(&mut self) {
+        self.lists.pages[1].shelves.iter_mut().for_each(|shelf| shelf.at = None);
+    }
+
     pub(super) fn refresh_open(&mut self, ctx: &egui::Context) -> u64 {
         for pull in [true, false] {
             self.refresh_shelf(ctx, pull, Shelf::Open, false);

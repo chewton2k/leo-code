@@ -490,6 +490,7 @@ impl Detail {
             app.toast_as(Tone::Good, said);
         }
         app.refresh_side();
+        app.relist_pulls();
         self.look_again();
     }
 
@@ -566,7 +567,7 @@ impl Detail {
             let step = Step::say(Lead::Icon(icon::CHECK_CIRCLE, p().good), "Ready to merge");
             return if may_merge { step.with(merge()) } else { step };
         }
-        if pr.count(CheckState::Failed) > 0 || !comments.is_empty() {
+        if pr.count(CheckState::Failed) > 0 || !pr.draft && !comments.is_empty() {
             return Step::press(Press::new("Fix all", Do::Fix(pr.checks.clone(), comments)).held(fixes.held()).tip("An agent fixes the tests and answers the comments. You push the result."));
         }
         if pr.conflicting {

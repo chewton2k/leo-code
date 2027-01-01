@@ -212,7 +212,7 @@ impl App {
             let terminal = if local && self.show_terminal { st.settings.terminal_height.unwrap_or(300.0) } else { 0.0 };
             (panel, overview, terminal)
         };
-        let commit_box = self.hot.get("commit-box").filter(|_| panel == 0.0);
+        let commit_box = self.hot.get("commit-box").or(self.hot.get("pr-composer")).filter(|_| panel == 0.0);
         let composer = commit_box.or(self.hot.get("composer")).copied();
         let (max_width, right_offset, bottom_offset) = place(content, composer, panel, overview, terminal);
         let mut clicked = None;
