@@ -39,6 +39,7 @@ if [[ -f target/leo-tailnet ]]; then
     install -m 755 target/leo-tailnet "$contents/MacOS/leo-tailnet"
     install -m 644 target/leo-tailnet.LICENSES "$contents/Resources/leo-tailnet-LICENSES"
 fi
+install -m 644 vendor/pele/LICENSE "$contents/Resources/pele-LICENSE"
 install -m 644 "$tmp/leo.icns" "$contents/Resources/leo.icns"
 cat > "$contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

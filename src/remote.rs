@@ -7596,6 +7596,15 @@ mod tests {
     }
 
     #[test]
+    fn the_phones_licenses_name_every_bundled_library() {
+        let screen = page_part("function renderLicensesScreen(");
+        for (name, license) in [("pele", "MIT"), ("egui_commonmark", "MIT"), ("tailscale.com (tsnet)", "BSD-3-Clause")] {
+            let listed = format!("const el = () => ({{ rows: [], append(row) {{ this.rows.push(row); }} }}); const sFact = (...row) => row.join(); {screen} renderLicensesScreen()[0].rows.includes('{name},{license},false')");
+            assert!(page_says(listed), "{name}");
+        }
+    }
+
+    #[test]
     fn a_drawn_diagram_takes_the_place_of_its_code() {
         let page = r#"
             class Node {

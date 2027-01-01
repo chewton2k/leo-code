@@ -6016,6 +6016,7 @@ function renderLicensesScreen() {
     ["resvg", "MPL-2.0"],
     ["image", "MIT OR Apache-2.0"],
     ["egui_term", "MIT"],
+    ["pele", "MIT"],
     ["ed25519-compact", "ISC"],
     ["qrcode", "MIT OR Apache-2.0"],
     ["tailscale.com (tsnet)", "BSD-3-Clause"],
