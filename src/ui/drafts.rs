@@ -265,7 +265,7 @@ impl App {
             let st = self.core.lock();
             texts.retain(|owner, _| {
                 let id = owner.strip_prefix(SIDE).unwrap_or(owner);
-                st.thread(id).is_some() || st.project(id).is_some()
+                owner.is_empty() || st.thread(id).is_some() || st.project(id).is_some()
             });
         }
         let now = crate::core::unix_now();

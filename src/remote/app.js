@@ -319,6 +319,8 @@ let held = false;
 let reveal = "";
 let catalog = { providers: [], favorites: [], defaultProvider: "", defaultModel: "", defaultEffort: "" };
 let projectsCache = [];
+const NO_PROJECT = { id: "-", name: "No project", worktree: false };
+const placeName = (names, thread) => names.get(thread.project) || (!thread.project && !thread.walled ? NO_PROJECT.name : undefined);
 let activeThread = null;
 let currentSky = "";
 let skyScene = "";
@@ -1487,10 +1489,11 @@ function stateCard(title, body, iconNode, extra) {
 const BLOT = "M50 17.4C55.4 17.3 61.1 21.3 66.6 24.2C72.1 27.1 80.7 30 82.9 35C85 40 80.6 47.9 79.5 54.2C78.4 60.6 79.7 68.3 76.4 72.9C73 77.4 65.1 80.8 59.3 81.7C53.5 82.6 47.6 79.9 41.7 78.4C35.7 76.9 27.3 76.7 23.9 72.6C20.4 68.6 21.7 60.3 20.9 54.2C20.1 48.1 17.1 40.8 19.3 36C21.5 31.1 28.8 28 33.9 25C39 21.9 44.6 17.6 50 17.4Z";
 
 function landing(project, captain) {
+  const loose = project === NO_PROJECT.name && !captain;
   const box = el("div", "landing");
   const blot = shape("svg", { class: "blot", viewBox: "0 0 100 100", "aria-hidden": "true" });
   blot.append(shape("path", { d: BLOT }), shape("circle", { cx: 80, cy: 84, r: 4 }), shape("circle", { cx: 88, cy: 74, r: 2.4 }));
-  box.append(blot, el("h3", "", captain ? `What should ${captain.name} do?` : "What should we build?"));
+  box.append(blot, el("h3", "", captain ? `What should ${captain.name} do?` : loose ? "What do you want to know?" : "What should we build?"));
   if (project) box.append(el("p", "", project));
   return box;
 }
@@ -1646,6 +1649,7 @@ function tile({ name, letters, tint }) {
 }
 
 function projectMark(project) {
+  if (project === NO_PROJECT) return icon("chat", "glyph");
   const version = project.icon || "";
   let cached = projectIcons.get(project.id);
   if (cached && cached.version !== version) {
@@ -1879,6 +1883,7 @@ function updateComposerControls(animateLayout) {
     const separate = folderChoice();
     const label = remote && typeof project?.worktree !== "boolean" ? "Mac default" : separate ? "Separate copy" : "This folder";
     newProject.replaceChildren(!project ? icon("folder") : remote ? tile(project) : projectMark(project), el("span", "", project?.name || "Project"), icon("chevronDown"));
+    newFolder.hidden = project === NO_PROJECT;
     newFolder.replaceChildren(icon(separate ? "branch" : "folder"), el("span", "", label), icon("chevronDown"));
     newProject.disabled = sending.has("send" + key);
     newFolder.disabled = newProject.disabled || (remote && typeof project?.worktree !== "boolean");
@@ -2395,6 +2400,7 @@ function projectGroups() {
 
 function selectedProject() {
   const macId = activeMac();
+  if (!isRemoteMac(macId) && view.arg === NO_PROJECT.id) return NO_PROJECT;
   const projects = isRemoteMac(macId) ? remoteCatalog(macId)?.projects || [] : projectsCache;
   return projects.find((p) => p.id === view.arg);
 }
@@ -2408,6 +2414,7 @@ function startNewThread() {
   if (!group) {
     if (!catalogLoaded) return note("Loading projects…");
     if (may("approve")) go("add", 1);
+    else if (may("send")) go(newHash(NO_PROJECT.id, "home"));
     return;
   }
   setEnvPrefs({ lastMac: group.mac.id });
@@ -2419,8 +2426,10 @@ function openProjectSheet() {
   lastFocusedBeforeSheet = document.activeElement;
   const groups = projectGroups();
   const nodes = [];
-  for (const { mac, projects } of groups) {
-    nodes.push(sHeading(groups.length > 1 ? mac.name : "Project"));
+  const places = groups.map(({ mac, projects }) => [groups.length > 1 ? mac.name : "Project", mac, projects]);
+  if (may("send")) places.push(["", macInfo("home"), [NO_PROJECT]]);
+  for (const [heading, mac, projects] of places) {
+    if (heading) nodes.push(sHeading(heading));
     const card = el("div", "group flat");
     for (const project of projects) {
       const selected = mac.id === activeMac() && project.id === view.arg;
@@ -2458,7 +2467,7 @@ function openProjectSheet() {
     if (selected) row.append(icon("check", "glyph"));
     folders.append(row);
   }
-  nodes.push(sHeading("Folder"), folders);
+  if (selectedProject() !== NO_PROJECT) nodes.push(sHeading("Folder"), folders);
   if (may("approve")) {
     nodes.push(sNavRow("folderPlus", "Add project on this Mac", "", () => {
       closeProjectSheet(false);
@@ -3804,7 +3813,7 @@ function priorityThreads(list, group, projectNames, macId) {
   for (const thread of rows) {
     const row = el("div", "priority-row");
     const asks = Boolean(thread.approval) && mayOn("approve", macId);
-    row.append(homeRow(thread, 0, thread.captain?.name || thread.title, thread.status, projectNames.get(thread.project), false, macId, false, asks ? "Wants to run a command" : ""));
+    row.append(homeRow(thread, 0, thread.captain?.name || thread.title, thread.status, placeName(projectNames, thread), false, macId, false, asks ? "Wants to run a command" : ""));
     if (asks) {
       row.append(approval({ ...thread.approval, who: threadProviderTitle(thread) }, encodeURIComponent(thread.id), macId, true));
     }
@@ -3934,18 +3943,26 @@ function showHome(data) {
       if (projects.length) section.append(sectionLabel(hasMany ? "Projects · " + (envsData?.home?.name || "This Mac") : "Projects"));
       if (!projects.length) {
         section.append(el("p", "hint", may("approve") ? "No projects yet. Tap Add project to start an agent." : "No projects yet. Add one on your Mac."));
+        if (may("send")) {
+          const ask = button("", "row", () => go(newHash(NO_PROJECT.id, "home")));
+          ask.append(icon("chat", "glyph"), el("span", "name", "Ask without a project"), icon("chevron", "row-chevron"));
+          const card = el("div", "flat-list");
+          card.append(ask);
+          section.append(card);
+        }
       }
-      for (const [index, project] of projects.entries()) {
+      const loose = threads.some((t) => !t.project && !t.walled && !leadOf(t));
+      for (const [index, project] of [...projects, ...(loose ? [NO_PROJECT] : [])].entries()) {
         const listEl = el("div", "flat-list");
         listEl.dataset.project = project.id;
         const folders = (data.folders || []).filter((f) => f.project === project.id);
         const head = el("div", "project");
-        const roots = sortThreadsList(threads.filter((t) => !t.captain && t.project === project.id && !leadOf(t)));
+        const roots = sortThreadsList(threads.filter((t) => !t.captain && !leadOf(t) && (project === NO_PROJECT ? !t.project && !t.walled : t.project === project.id)));
         const start = button("", "project-add", () => {
           setEnvPrefs({ lastMac: "home" });
           go("new=" + project.id);
         });
-        start.setAttribute("aria-label", "New thread in " + project.name);
+        start.setAttribute("aria-label", project === NO_PROJECT ? "Ask without a project" : "New thread in " + project.name);
         start.append(shape("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }));
         start.lastChild.append(shape("path", { d: "M12 5v14M5 12h14" }));
         const open = reveal === project.id || (projectFolds.get(project.id) ?? index === 0);
@@ -3987,7 +4004,7 @@ function showHome(data) {
           }
         }
         const threads = sortThreadsList(rData.threads);
-        const render = (t) => homeRow(t, t.parent ? 1 : 0, t.captain?.name || t.title, t.status, names.get(t.project), false, mac.id, isOff);
+        const render = (t) => homeRow(t, t.parent ? 1 : 0, t.captain?.name || t.title, t.status, placeName(names, t), false, mac.id, isOff);
         const ids = new Set(threads.map((t) => t.id));
         const children = (root) => threads.filter((t) => t.parent === root.id && (isBusyStatus(t.status) || t.status === "Failed")).flatMap((t) => [render(t), ...children(t)]);
         appendThreads(listEl, threads.filter((t) => !ids.has(t.parent)), "mac:" + mac.id, mac.id, isOff, render, children);
@@ -4178,7 +4195,7 @@ function showAgents(data) {
   subtitle(itemsList.length ? (active ? `${active} active · ${itemsList.length} total` : `${itemsList.length} total · all quiet`) : "All quiet");
   const needle = searchingAgents ? agentsSearch.value.trim().toLowerCase() : "";
   const results = needle ? itemsList.filter(({ t, projNames }) =>
-    [t.title, t.captain?.name, t.activity, projNames.get(t.project)].some((value) => value?.toLowerCase().includes(needle))
+    [t.title, t.captain?.name, t.activity, placeName(projNames, t)].some((value) => value?.toLowerCase().includes(needle))
   ) : itemsList;
   const key = JSON.stringify([itemsList.map(({ t, macId }) => [macId, effectiveLevelForMac(macId), t]), data.keepWorking, rowPrefs(), agentFilter, searchingAgents, needle]);
   const focused = document.activeElement === agentsSearch;
@@ -4210,7 +4227,7 @@ function showAgents(data) {
       const card = el("div", "group");
       for (const { t, macId, projNames } of rows) {
         const prefs = rowPrefs();
-        const meta = [projNames.get(t.project), prefs.model && (t.modelLabel || t.provider)];
+        const meta = [placeName(projNames, t), prefs.model && (t.modelLabel || t.provider)];
         if (t.stepsTotal && !prefs.plan) meta.push(`${t.stepsDone || 0}/${t.stepsTotal} steps`);
         if (t.queueCount) meta.push(`${t.queueCount} queued`);
         if (t.contextPercent) meta.push(`${t.contextPercent}% context`);
@@ -6205,7 +6222,7 @@ function showNew(data) {
   else if (Array.isArray(data?.projects)) envListings.set(macId, { ...envListings.get(macId), data, offline: false });
   if (data.background && !remote) syncSky(data.background);
   const cat = remote ? { projects: data.projects || [], providers: data.providers || [] } : data;
-  const project = cat.projects.find((p) => p.id === view.arg);
+  const project = selectedProject() === NO_PROJECT ? NO_PROJECT : cat.projects.find((p) => p.id === view.arg);
   if (!project) return replace("");
   activeThread = null;
   byId("title").textContent = "New thread";
@@ -7409,6 +7426,7 @@ function openThreadActionsSheet() {
     const row = button("", "row", () => {
       closeActionSheet(false);
       if (thread.project) go(newHash(thread.project, caps.macId));
+      else if (!thread.captain && !thread.walled && !caps.remote) go(newHash(NO_PROJECT.id, "home"));
       else openProjectSheet();
     });
     row.append(icon("compose", "glyph"), el("span", "name", "New thread"), icon("chevron", "row-chevron"));
@@ -7417,7 +7435,7 @@ function openThreadActionsSheet() {
 
   const projects = caps.remote ? (envListings.get(caps.macId)?.data?.projects || []) : projectsCache;
   const about = [
-    projects.find((p) => p.id === thread.project)?.name,
+    placeName(new Map(projects.map((p) => [p.id, p.name])), thread),
     caps.remote ? macInfo(caps.macId)?.name : "",
     caps.showModel ? "" : [threadProviderTitle(thread), thread.modelLabel].filter(Boolean).join(" · "),
   ].filter(Boolean).join(" · ");
@@ -10164,7 +10182,7 @@ function showThread(data) {
   }
   if (!nodes.length) {
     const pList = remote ? (envListings.get(macId)?.data?.projects || []) : projectsCache;
-    nodes.push(landing(pList.find((p) => p.id === thread.project)?.name, thread.captain));
+    nodes.push(landing(placeName(new Map(pList.map((p) => [p.id, p.name])), thread), thread.captain));
   }
   place(nodes);
   if (atEnd) {
@@ -12299,7 +12317,7 @@ function route() {
     const macId = activeMac();
     const remote = isRemoteMac(macId);
     const pList = remote ? (envListings.get(macId)?.data?.projects || []) : projectsCache;
-    const project = pList.find((p) => p.id === view.arg);
+    const project = selectedProject() || pList.find((p) => p.id === view.arg);
     const mac = remote ? macInfo(macId) : null;
     if (project) {
       subtitle([project.name, mac?.name].filter(Boolean).join(" · "));

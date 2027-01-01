@@ -394,7 +394,7 @@ impl App {
     }
 
     pub(super) fn schedule_rows(&mut self, ui: &mut Ui) {
-        let Some(project) = self.project.clone() else { return };
+        let Some(project) = self.project.clone().filter(|_| !self.no_project()) else { return };
         let found: Vec<(String, Option<i64>)> = {
             let st = self.core.lock();
             st.schedules.iter().filter(|s| s.project == project && s.enabled).map(|s| (s.name.clone(), s.next_at)).collect()

@@ -21,7 +21,7 @@ const EDITORS: [&str; 12] = [
 const FINDER: &str = "Finder";
 const FINDER_APP: &str = "/System/Library/CoreServices/Finder.app";
 
-type GitRead = (Result<Option<Pr>, String>, Option<(usize, usize)>, crate::git::Place);
+type GitRead = (Result<Option<Pr>, String>, Option<(usize, usize)>, crate::git::Place, usize);
 
 #[derive(Default)]
 pub(super) struct Side {
@@ -58,6 +58,7 @@ struct GitInfo {
     pr: Option<Pr>,
     totals: Option<(usize, usize)>,
     place: crate::git::Place,
+    files: usize,
     loaded: bool,
 }
 
@@ -243,11 +244,11 @@ impl App {
 
     pub(super) fn poll_side(&mut self, ctx: &egui::Context) {
         self.poll_repo_url(ctx);
-        if let Some((pr, totals, place)) = self.side.git_job.as_ref().and_then(take) {
+        if let Some((pr, totals, place, files)) = self.side.git_job.as_ref().and_then(take) {
             let place = crate::git::Place { github: pr.is_ok() || self.side.git.place.github, ..place };
             // A read that failed keeps what was last known.
             let pr = pr.unwrap_or_else(|_| self.side.git.pr.take());
-            self.side.git = GitInfo { pr, totals, place, loaded: true };
+            self.side.git = GitInfo { pr, totals, place, files, loaded: true };
             self.side.git_job = None;
         }
         self.side.load = crate::machine::latest().or(self.side.load);
@@ -278,10 +279,14 @@ impl App {
         if self.side.git_job.is_none() && self.side.git_at.is_none_or(|at| at.elapsed() >= every) {
             self.side.git_at = Some(Instant::now());
             let (core, cwd) = (self.core.clone(), dir.clone());
+            let outside = self.no_project();
             self.side.git_job = Some(spawn_job(ctx, move || {
+                if outside {
+                    return (Ok(None), None, Default::default(), crate::core::moves::count_files(Path::new(&cwd)));
+                }
                 let pr = crate::git::pr_status(&cwd, None);
                 core.settle_fixes(&cwd, pr.as_ref().ok().and_then(Option::as_ref));
-                (pr, crate::git::branch_totals(&cwd).ok(), crate::git::place(&cwd))
+                (pr, crate::git::branch_totals(&cwd).ok(), crate::git::place(&cwd), 0)
             }));
         }
     }
@@ -338,11 +343,30 @@ impl App {
         if self.shows(Part::Terminal) {
             self.terminal_rows(ui);
         }
+        if self.shows(Part::Folder) && self.no_project() {
+            self.files_row(ui);
+        }
         if self.shows(Part::Servers) {
             self.server_rows(ui);
         }
         if self.shows(Part::Schedules) {
             self.schedule_rows(ui);
+        }
+    }
+
+    fn files_row(&mut self, ui: &mut Ui) {
+        let count = self.side.git.files;
+        let row = line(ui, "Files", icon::FILE_CODE, p().muted, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if count > 0 {
+                    ui.label(RichText::new(count.to_string()).color(p().faint));
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| name(ui, "Files"));
+            });
+        });
+        if row.clicked() {
+            self.editor.tab = changes::RightTab::Code;
+            self.set_panel(true);
         }
     }
 
@@ -352,7 +376,10 @@ impl App {
         let thread = self.focused.as_ref().map(|(_, t)| t);
         let own_folder = thread.is_some_and(|t| t.project.is_empty());
         let worktree = thread.is_some_and(|t| t.cwd.is_some()) && !own_folder;
-        let shown = if own_folder {
+        let outside = self.no_project();
+        let shown = if outside {
+            NO_PROJECT.into()
+        } else if own_folder {
             "Captain's folder".into()
         } else if worktree {
             std::path::Path::new(&dir).file_name().map_or(dir.clone(), |n| n.to_string_lossy().into_owned())
@@ -360,7 +387,7 @@ impl App {
             let st = self.core.lock();
             self.project.as_deref().and_then(|id| st.project(id)).map_or_else(|| tilde(&dir, &home), |project| project.name.clone())
         };
-        let glyph = if worktree { icon::GIT_FORK } else { icon::FOLDER };
+        let glyph = if outside { icon::CHAT_CIRCLE } else if worktree { icon::GIT_FORK } else { icon::FOLDER };
         let copy = line(ui, "Copy folder path", glyph, p().muted, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(ico(icon::COPY).color(p().faint));
@@ -371,7 +398,9 @@ impl App {
             ui.ctx().copy_text(dir.clone());
             self.toast_as(Tone::Good, "Copied path");
         }
-        self.open_in_row(ui, dir);
+        if !outside {
+            self.open_in_row(ui, dir);
+        }
     }
 
     fn open_in_row(&mut self, ui: &mut Ui, dir: String) {

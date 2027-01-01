@@ -34,7 +34,7 @@ fn env() -> Env {
     core.update(|st| st.settings.task_routing = true);
     crate::mcp::start(&core, data.join("mcp")).unwrap();
     let project = core.open_project(repo.to_str().unwrap());
-    Env { core, project, dirs: vec![data.clone(), repo, data.with_extension("captains"), data.with_extension(crate::state::COMBINED)] }
+    Env { core, project, dirs: vec![data.clone(), repo, data.with_extension("captains"), data.with_extension(crate::state::COMBINED), data.with_extension(crate::state::CHATS)] }
 }
 
 fn run(e: &Env, provider: Provider, model: &str, prompt: &str) -> (String, Thread) {

@@ -457,8 +457,14 @@ pub fn project_tint(id: &str) -> u8 {
 }
 
 pub const COMBINED: &str = "project-groups";
+pub const CHATS: &str = "chats";
+pub const NO_PROJECT: &str = "No project";
 
 impl Project {
+    pub fn none() -> Self {
+        Self { name: NO_PROJECT.into(), ..Self::default() }
+    }
+
     pub fn combined(&self) -> bool {
         self.holds_repos && std::path::Path::new(&self.path).parent().and_then(|dir| dir.extension()).is_some_and(|kind| kind == COMBINED)
     }
@@ -1991,8 +1997,9 @@ impl State {
     pub fn own_rules(&self, t: &Thread) -> Option<&'static str> {
         let above = |t: &&Thread| self.thread(t.parent.as_deref().or(t.side_of.as_deref())?);
         let any = |is: fn(&Thread) -> bool| std::iter::successors(Some(t), above).take(self.threads.len() + 1).any(is);
-        let rules: [(fn(&Thread) -> bool, &str); 6] = [
+        let rules: [(fn(&Thread) -> bool, &str); 7] = [
             (|t| t.walled, "This thread always asks"),
+            (|t| t.project.is_empty(), "A thread without a project always asks"),
             (|t| t.captain.is_some(), "Not for a captain"),
             (Thread::fixing, "Not while it fixes a pull request"),
             (Thread::on_fork, "Not for code from a fork"),
@@ -2162,7 +2169,7 @@ impl State {
     pub fn place(&self, t: &Thread) -> Option<(&str, bool)> {
         match self.project(&t.project) {
             Some(p) => Some((p.name.as_str(), p.archived)),
-            None => (t.project.is_empty() && t.captain.is_some()).then_some(("Captain", false)),
+            None => t.project.is_empty().then_some((if t.captain.is_some() { "Captain" } else { NO_PROJECT }, false)),
         }
     }
 
@@ -2183,7 +2190,7 @@ impl State {
             keep.extend(git_common_dir(&own).map(real));
         }
         let projects: Vec<_> = self.projects.iter().filter(|p| p.id != t.project && p.parent.as_deref() != Some(t.project.as_str())).map(|p| real(p.path.clone().into())).collect();
-        let homes: Vec<_> = std::fs::read_dir(data.with_extension("captains")).into_iter().flatten().flatten().map(|e| real(e.path())).collect();
+        let homes: Vec<_> = ["captains", CHATS].iter().filter_map(|kind| std::fs::read_dir(data.with_extension(kind)).ok()).flatten().flatten().map(|e| real(e.path())).collect();
         let history = user.iter().flat_map(|home| {
             [".codex/sessions", ".codex/archived_sessions", ".codex/history.jsonl", ".claude/history.jsonl", ".gemini", ".copilot/session-state"].map(|name| home.join(name))
         });
@@ -2197,7 +2204,7 @@ impl State {
             }).map(|entry| entry.path())
         });
         let mut walls = vec![];
-        for wall in projects.iter().chain(&homes).cloned().chain([data.to_path_buf()]).chain(history).chain(transcripts).map(real) {
+        for wall in projects.iter().chain(&homes).cloned().chain([data.to_path_buf(), data.with_extension(CHATS)]).chain(history).chain(transcripts).map(real) {
             carve(wall, &keep, &mut walls);
         }
         walls.sort();
@@ -2298,7 +2305,7 @@ pub(crate) fn private_paths(data: &std::path::Path, own: &std::path::Path, more:
     let secrets = user.iter().flat_map(|home| SECRETS.map(|name| home.join(name)));
     let keep = [own.to_path_buf()];
     let mut walls = vec![];
-    for wall in secrets.chain([data.to_path_buf()]).chain(more).filter(|p| p.exists()) {
+    for wall in secrets.chain([data.to_path_buf(), data.with_extension(CHATS)]).chain(more).filter(|p| p.exists()) {
         carve(wall.canonicalize().unwrap_or(wall), &keep, &mut walls);
     }
     walls

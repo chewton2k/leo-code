@@ -87,8 +87,8 @@ struct Listing {
 }
 
 /// Leo's own data and the walled captain homes, which no imported thread may work in.
-fn private(data: &Path) -> [PathBuf; 3] {
-    [data.with_extension("captains"), data.with_extension(crate::state::COMBINED), data.to_path_buf()]
+fn private(data: &Path) -> [PathBuf; 4] {
+    [data.with_extension("captains"), data.with_extension(crate::state::CHATS), data.with_extension(crate::state::COMBINED), data.to_path_buf()]
 }
 
 fn foot(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {

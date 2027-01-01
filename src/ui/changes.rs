@@ -150,6 +150,10 @@ impl RightTab {
     const SURFACES: [Self; 9] =
         [Self::SideChat, Self::Agents, Self::Overview, Self::Code, Self::Changes, Self::GitHistory, Self::Pulls, Self::Terminal, Self::Preview];
 
+    fn of_project(self) -> bool {
+        matches!(self, Self::Changes | Self::GitHistory | Self::Pulls | Self::SideChat)
+    }
+
     fn describe(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Launcher => ("New", icon::PLUS, "tab-new"),
@@ -1907,7 +1911,7 @@ impl App {
         if self.side.card || self.show_changes {
             self.poll_repos(ctx);
         }
-        let path = self.git_dir();
+        let path = self.git_dir().filter(|_| !self.no_project());
         let owner = self.git_owner();
         if path != self.git_project || owner != self.git_thread {
             let previous = notes_id(&self.git_project, &self.git_thread).with("commit");
@@ -2194,7 +2198,8 @@ impl App {
                 let others = self.editor.opened.iter().filter(|&&open| open != self.editor.tab).count().max(1) as f32;
                 let spare = strip - (self.tabs_width(ui, 0.0));
                 let narrow = (spare / others).floor().clamp(TAB_MIN, TAB_WIDTH);
-                for &surface in &self.editor.opened {
+                let outside = self.no_project();
+                for &surface in self.editor.opened.iter().filter(|surface| !outside || !surface.of_project()) {
                     let (name, glyph, hot) = surface.describe();
                     let selected = self.editor.tab == surface;
                     let attention = surface == RightTab::Code && self.editor.has_attention();
@@ -2283,6 +2288,7 @@ impl App {
             ("Code", &[RightTab::Code, RightTab::Changes, RightTab::GitHistory, RightTab::Pulls]),
             ("Tools", &[RightTab::Terminal, RightTab::Preview]),
         ];
+        let outside = self.no_project();
         let height: f32 = GROUPS.iter().map(|(_, surfaces)| HEADING + ROW * surfaces.len() as f32).sum::<f32>() + GAP * (GROUPS.len() - 1) as f32;
         let font = egui::TextStyle::Body.resolve(ui.style());
         let widest = GROUPS
@@ -2305,7 +2311,7 @@ impl App {
                     ui.label(RichText::new(*group).font(medium(11.5)).color(p().faint));
                 });
                 ui.add_space(2.0);
-                for &surface in *surfaces {
+                for &surface in surfaces.iter().filter(|surface| !outside || !surface.of_project()) {
                     let (name, glyph, hot) = surface.describe();
                     let response = row_of(ui, ROW, name, false, indent, |ui| {
                         ui.label(ico(glyph).size(17.0).color(p().muted));
@@ -2328,7 +2334,7 @@ impl App {
     }
 
     pub(super) fn changes_content(&mut self, ui: &mut Ui) {
-        let tab = self.editor.tab;
+        let tab = if self.editor.tab.of_project() && self.no_project() { RightTab::Launcher } else { self.editor.tab };
         if tab != RightTab::Launcher && !self.editor.opened.contains(&tab) {
             self.editor.opened.push(tab);
         }
@@ -2370,7 +2376,7 @@ impl App {
                 self.surface_bar(ui);
             }
         });
-        match self.editor.tab {
+        match tab {
             RightTab::Overview => {
                 self.overview_content(ui, true);
                 self.changes = changes;

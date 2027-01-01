@@ -292,6 +292,7 @@ enum Cmd {
     Thread(String, String),
     RemoteThread(String, String),
     NewThread,
+    AskWithout,
     SendLater,
     OpenProject,
     Settings,
@@ -383,6 +384,7 @@ impl App {
         let actions = [
             (Cmd::Search(Mode::Threads), icon::SWAP, "Switch thread", Some(Action::Threads)),
             (Cmd::NewThread, icon::PLUS, "New thread", Some(Action::NewThread)),
+            (Cmd::AskWithout, icon::CHAT_CIRCLE, "Ask without a project", None),
             (Cmd::Search(Mode::Files), icon::FILE, "Add file to draft", Some(Action::Files)),
             (Cmd::Search(Mode::Symbols), icon::BRACKETS_CURLY, "Add symbol to draft", Some(Action::Symbols)),
             (Cmd::FindInFiles, icon::FILE_MAGNIFYING_GLASS, "Find in files…", None),
@@ -673,6 +675,7 @@ impl App {
                 self.open_remote_thread(mac_id, id);
             }
             Cmd::NewThread => self.new_thread_on_show(),
+            Cmd::AskWithout => self.ask_without_project(),
             Cmd::SendLater => self.snoozing.open_send = true,
             Cmd::Prompt(back) => {
                 if self.remote_open() {

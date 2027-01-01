@@ -1472,9 +1472,10 @@ impl App {
                     job.keep_trailing_whitespace = true;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
+                let outside = self.no_project();
                 let edit = egui::TextEdit::multiline(&mut self.draft)
                     .id(edit_id)
-                    .hint_text(RichText::new(if suggestion.is_some() { "" } else if linked { "Or say what you want done" } else { "Describe the task, / for skills, @ for files" }).font(writing(14.0)).color(p().faint))
+                    .hint_text(RichText::new(if suggestion.is_some() { "" } else if linked { "Or say what you want done" } else if outside { "Ask anything" } else { "Describe the task, / for skills, @ for files" }).font(writing(14.0)).color(p().faint))
                     .font(writing(14.0))
                     .layouter(&mut layouter)
                     .desired_rows(2)
@@ -1808,7 +1809,7 @@ impl App {
             self.focus_composer = true;
             ui.ctx().request_repaint();
         }
-        if t.is_none() {
+        if t.is_none() && !self.no_project() {
             self.issues_button(ui);
         }
         let (tip, glyph) = if *preview { ("Back to editing", icon::PENCIL_SIMPLE) } else { ("Preview Markdown", icon::EYE) };
@@ -1836,6 +1837,7 @@ impl App {
                 ui.add(egui::Label::new(tag(&branch)).truncate());
             }
         } else {
+            self.project_picker(ui);
             self.model_menu(ui, Approve::Draft, &Provider::ALL);
             self.effort_note_ui(ui, draft_id().with(self.draft_key().unwrap_or_default()));
             if !self.can_copy() {
@@ -1885,6 +1887,46 @@ impl App {
                 self.second = (!both).then(|| self.default_second());
             }
             self.project_pills(ui, worktree);
+        }
+    }
+
+    fn project_picker(&mut self, ui: &mut Ui) {
+        let own = self.project.clone().unwrap_or_default();
+        let (name, projects) = {
+            let st = self.core.lock();
+            let projects: Vec<(String, String)> = st.projects.iter().filter(|p| !p.archived).map(|p| (p.id.clone(), st.full_name(p))).collect();
+            (st.project(&own).map_or_else(|| NO_PROJECT.to_string(), |p| st.full_name(p)), projects)
+        };
+        let short = if name.chars().count() > 22 { name.chars().take(21).chain(['…']).collect() } else { name.clone() };
+        let glyph = if own.is_empty() { icon::CHAT_CIRCLE } else { icon::FOLDER };
+        let content = (ico(glyph).size(14.0).color(p().muted), RichText::new(short).color(p().muted), ico(icon::CARET_DOWN).size(12.0).color(p().muted));
+        let pill = ui.add(egui::Button::new(content).frame_when_inactive(false).corner_radius(8));
+        pill.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Project: {name}")));
+        self.hot.insert("project-picker", pill.rect);
+        let pill = pill.on_hover_text(if own.is_empty() { "Works in its own empty folder and always asks first".into() } else { format!("Starts in {name}") });
+        let mut picked = None;
+        egui::Popup::menu(&pill).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            menu_list(ui);
+            let lead = |glyph| Some(ico(glyph).size(14.0).color(p().muted).into());
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for (id, name) in &projects {
+                    if menu_choice(ui, lead(icon::FOLDER), name, "", *id == own).clicked() {
+                        picked = Some(id.clone());
+                    }
+                }
+            });
+            if !projects.is_empty() {
+                ui.separator();
+            }
+            if menu_choice(ui, lead(icon::CHAT_CIRCLE), NO_PROJECT, "", own.is_empty()).clicked() {
+                picked = Some(String::new());
+            }
+            if picked.is_some() {
+                ui.close();
+            }
+        });
+        if let Some(id) = picked {
+            self.start_in(id);
         }
     }
 

@@ -1487,7 +1487,7 @@ fn summary(state: &State, t: &Thread) -> Value {
         "effortLabel": t.effort.as_deref().map(effort_label),
         "walled": t.walled,
         "approvals": state.approval_word(t),
-        "canAsk": !t.walled && !t.is_worker(),
+        "canAsk": !t.walled && !t.is_worker() && !t.project.is_empty(),
         "auto": t.auto,
         "archived": t.archived,
         "settled": t.settled,
@@ -1842,13 +1842,13 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, signed: [bool; Provi
     let folder = if cwd.is_empty() {
         String::new()
     } else if t.project.is_empty() {
-        "Captain's folder".into()
+        if t.walled { "Captain's folder" } else { crate::state::NO_PROJECT }.into()
     } else if t.cwd.is_some() {
         std::path::Path::new(&cwd).file_name().map_or_else(|| cwd.clone(), |n| n.to_string_lossy().into_owned())
     } else {
         crate::ui::tilde(&cwd, &home)
     };
-    let (has_repo, totals) = cached_totals(core, remote, &cwd);
+    let (has_repo, totals) = if t.project.is_empty() { (false, None) } else { cached_totals(core, remote, &cwd) };
     let mut out = summary(state, t);
     out["busy"] = json!(t.busy() || t.harness.measuring);
     out["workers"] = json!(workers);
@@ -5241,17 +5241,20 @@ fn compose_message(body: &Value, file_refs: &[String], has_images: bool) -> Resu
     }
 }
 
+const NO_PROJECT_ID: &str = "-";
+
 fn begin(core: &Arc<Core>, remote: &Remote, project: &str, body: &Value, peer: IpAddr) -> Result<Value, u16> {
     let (images, refs) = resolve_attachments(core, remote, body)?;
     let text = compose_message(body, &refs, !images.is_empty())?;
+    let loose = project == NO_PROJECT_ID;
     let (provider, model, effort, worktree) = {
         let state = core.lock();
-        let project = state.project(project).filter(|p| !p.archived).ok_or(404u16)?;
+        let project = (!loose).then(|| state.project(project).filter(|p| !p.archived).ok_or(404u16)).transpose()?;
         let worktree = match body.get("worktree") {
-            None => state.starts_in_copy(&project.id),
+            None => project.is_some_and(|p| state.starts_in_copy(&p.id)),
             Some(Value::Bool(worktree)) => *worktree,
             Some(_) => return Err(400),
-        } && !project.holds_repos;
+        } && project.is_some_and(|p| !p.holds_repos);
         let provider: Provider = serde_json::from_value(body["provider"].clone()).map_err(|_| 400u16)?;
         let model_opt = match body.get("model") {
             None | Some(Value::Null) => None,
@@ -5265,7 +5268,7 @@ fn begin(core: &Arc<Core>, remote: &Remote, project: &str, body: &Value, peer: I
         return Ok(json!({}));
     }
     mark_uploads_sent(remote, body);
-    let id = core.new_thread(project, provider, &model, None);
+    let id = if loose { core.new_chat(provider, &model) } else { core.new_thread(project, provider, &model, None) };
     core.edit(&id, |t| (t.effort, t.worktree_pending) = (effort, worktree));
     core.send_with(&id, &text, images);
     core.log_event("remote", &id, json!({"action": "new thread", "peer": peer.to_string()}));
@@ -6345,6 +6348,26 @@ mod tests {
         r.core.cancel(&other);
         r.core.set_project_archived(&project, true);
         assert_eq!(start(&project, json!({"provider": "codex", "text": "hi"})).0, 404);
+    }
+
+    #[test]
+    fn a_phone_asks_without_a_project() {
+        let r = Running::new();
+        r.core.update(|st| st.settings.codex.path = "/usr/bin/false".into());
+        let (code, made) = r.send("/api/projects/-/threads", json!({"provider": "codex", "text": "why is the sky blue", "worktree": true}));
+        assert_eq!(code, 200);
+        let id = made["thread"].as_str().unwrap().to_string();
+        {
+            let state = r.core.lock();
+            let t = state.thread(&id).unwrap();
+            assert!(t.project.is_empty() && !t.worktree_pending && !t.walled);
+            assert_eq!(t.cwd.as_deref(), r.core.store.chat_home(&id).to_str());
+        }
+        let shown = r.get(&format!("/api/threads/{id}")).1;
+        let shown = if shown["thread"].is_object() { &shown["thread"] } else { &shown };
+        assert_eq!((&shown["folder"], &shown["hasRepo"], &shown["canAsk"], &shown["canRun"]), (&json!("No project"), &json!(false), &json!(false), &json!(false)));
+        assert!(r.get("/api/threads").1["threads"].as_array().unwrap().iter().any(|t| t["id"] == id.as_str()));
+        r.core.cancel(&id);
     }
 
     #[test]

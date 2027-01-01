@@ -451,6 +451,10 @@ impl Store {
         let _ = fs::remove_dir_all(self.dir.with_extension("captains").join(thread));
     }
 
+    pub fn chat_home(&self, thread: &str) -> PathBuf {
+        self.dir.with_extension(crate::state::CHATS).join(thread)
+    }
+
     pub fn default_dir() -> PathBuf {
         if let Ok(d) = std::env::var("LEO_DATA_DIR") {
             return PathBuf::from(d);

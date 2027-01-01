@@ -52,7 +52,7 @@ pub(crate) fn long_label(now: i64, at: i64) -> String {
 
 impl State {
     pub(crate) fn snoozable(&self, t: &Thread) -> bool {
-        !t.archived && self.project(&t.project).is_some() && t.parent.is_none() && !t.is_side_chat() && !Self::is_captain_lead(t)
+        !t.archived && self.place(t).is_some() && t.parent.is_none() && !t.is_side_chat() && !Self::is_captain_lead(t)
     }
 
     pub(super) fn attempts(&self, id: &str) -> Vec<String> {
@@ -132,7 +132,7 @@ impl Core {
                         t.unread = true;
                     }
                 }
-                let closed = st.thread(&id).and_then(|t| st.project(&t.project)).is_none_or(|p| p.archived);
+                let closed = st.thread(&id).and_then(|t| st.place(t)).is_none_or(|(_, closed)| closed);
                 if snooze.until <= now && !quiet && !closed {
                     self.woken.lock().unwrap().push(id);
                 }

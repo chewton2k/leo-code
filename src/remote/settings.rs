@@ -223,7 +223,7 @@ fn groups(state: &State, facts: &Facts) -> Value {
         .take(ARCHIVED_CAP)
         .map(|t| {
             let title = if t.title.is_empty() { &t.name } else { &t.title };
-            let place = state.project(&t.project).map_or("", |p| p.name.as_str());
+            let place = state.place(t).map_or("", |(name, _)| name);
             info(title, [place, t.provider.short_label()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "), "")
         })
         .collect();

@@ -61,7 +61,7 @@ impl Core {
     }
 
     pub(super) fn eligible(&self, st: &State, t: &Thread, terminals: &[(u64, String)]) -> bool {
-        t.last_active > 0 && !t.walled && t.snooze.is_none() && t.later.is_empty() && st.project(&t.project).is_some_and(|p| !p.archived) && self.can_settle(st, t, terminals)
+        t.last_active > 0 && !t.walled && t.snooze.is_none() && t.later.is_empty() && st.place(t).is_some_and(|(_, closed)| !closed) && self.can_settle(st, t, terminals)
     }
 
     fn can_settle(&self, st: &State, t: &Thread, terminals: &[(u64, String)]) -> bool {

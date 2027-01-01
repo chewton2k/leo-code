@@ -92,7 +92,7 @@ fn current(steps: &[Step]) -> Option<&Step> {
 
 impl App {
     pub(super) fn task_steps(&self) -> Vec<Step> {
-        let Some((_, t)) = &self.focused else { return vec![] };
+        let Some((_, t)) = self.focused.as_ref().filter(|(_, t)| !t.project.is_empty() || t.captain.is_some()) else { return vec![] };
         let (review, worktree) = {
             let st = self.core.lock();
             let review = st.project(&t.project).is_some_and(|p| p.checks.review != ReviewBy::Off);
