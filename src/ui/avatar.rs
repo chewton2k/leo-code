@@ -191,7 +191,7 @@ impl App {
             return response;
         }
         if project.id.is_empty() {
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon::CHAT_CIRCLE, icon_font(size * 0.9), p().muted);
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon::FOLDER_DASHED, icon_font(size * 0.9), p().muted);
             return response;
         }
         let (letters, tint) = project.tile();

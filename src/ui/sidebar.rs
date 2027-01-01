@@ -798,7 +798,7 @@ impl App {
 
     fn follow_project(&mut self, list: &SidebarList) {
         let saved = self.core.lock().settings.sidebar_project.clone();
-        self.bar = saved.filter(|id| list.main_of(id) == id && list.projects.iter().any(|p| p.id == *id && !p.archived));
+        self.bar = saved.filter(|id| id.is_empty() || list.main_of(id) == id && list.projects.iter().any(|p| p.id == *id && !p.archived));
         let now = (self.project.clone(), self.thread.clone());
         let same = self.bar_follows.0 == now.0 && (now.1.is_none() || self.bar_follows.1 == now.1);
         self.bar_follows = now;
@@ -819,7 +819,8 @@ impl App {
         {
             self.core.close_folder(&folder.id, false);
         }
-        let main = self.project.as_deref().filter(|id| list.projects.iter().any(|p| p.id == *id && !p.archived)).map(|id| list.main_of(id));
+        let none = self.no_project();
+        let main = self.project.as_deref().filter(|id| none || list.projects.iter().any(|p| p.id == *id && !p.archived)).map(|id| list.main_of(id));
         if self.bar.is_some() && main.is_some() && self.bar.as_deref() != main {
             self.show_project(main.map(str::to_owned));
         }
@@ -866,10 +867,10 @@ impl App {
         let all = bar_cell(ui, "All projects", self.bar.is_none());
         let ink = if self.bar.is_none() || all.hovered() { p().text } else { p().muted };
         ui.painter().text(all.rect.center(), egui::Align2::CENTER_CENTER, icon::SQUARES_FOUR, icon_font(19.0), ink);
-        let (crew, loose) = (of(""), of(NO_PROJECT));
-        bar_dot(ui, all.rect, if loose > crew { loose } else { crew });
+        let crew = of("");
+        bar_dot(ui, all.rect, crew);
         self.hot.insert("bar-all", all.rect);
-        if all.on_hover_text(format!("All projects{}{}", crew.words().replace(" · ", " · Captains: "), loose.words().replace(" · ", " · No project: "))).clicked() {
+        if all.on_hover_text(format!("All projects{}", crew.words().replace(" · ", " · Captains: "))).clicked() {
             self.show_project(None);
         }
         let (rule, _) = ui.allocate_exact_size(egui::vec2(BAR_CELL, 5.0), Sense::hover());
@@ -898,6 +899,17 @@ impl App {
                 }
                 if rename {
                     renamed = Some(proj.id.clone());
+                }
+            }
+            let on = self.bar.as_deref() == Some("");
+            if on || list.threads.iter().any(|t| t.project.is_empty() && !t.archived && !t.settled && !t.walled && !t.is_side_chat() && !standing(t)) {
+                let cell = bar_cell(ui, NO_PROJECT, on);
+                let mark = egui::Rect::from_center_size(cell.rect.center(), egui::Vec2::splat(22.0));
+                self.project_badge(&mut ui.new_child(egui::UiBuilder::new().max_rect(mark)), &list.none, 22.0, Sense::hover());
+                bar_dot(ui, cell.rect, of(NO_PROJECT));
+                self.hot.insert("bar-none", cell.rect);
+                if cell.on_hover_text(format!("{NO_PROJECT}{}", of(NO_PROJECT).words())).clicked() {
+                    self.show_project(Some(String::new()));
                 }
             }
             self.drop_held(ui, &slots, list, &mut HashSet::new(), true);
@@ -1196,8 +1208,8 @@ impl App {
                 .map(|repo| section(repo, true, vec![])).collect();
             (hit(main) || !repos.is_empty()).then(|| section(main, false, repos))
         }).collect();
-        if bar.is_none() {
-            sections.extend(Some(section(&list.none, false, vec![])).filter(|none| !none.threads().is_empty()));
+        if bar.is_none_or(str::is_empty) {
+            sections.extend(Some(section(&list.none, false, vec![])).filter(|none| bar.is_some() || !none.threads().is_empty()));
         }
         Sections { list: sections, matches: visible.len() }
     }
@@ -2330,6 +2342,12 @@ mod tests {
         assert!(stage.titles().contains(&"Why is the sky blue".to_string()));
         stage.app.show_project(Some(project));
         assert!(!group(&mut stage), "a single project shows only its own threads");
+        stage.app.show_project(Some(String::new()));
+        assert_eq!(stage.titles(), ["Why is the sky blue"], "the No project folder shows only its own threads");
+        stage.app.new_thread_on_show();
+        assert!(stage.app.no_project(), "a new thread starts where the list is");
+        stage.core.set_settled(&id, true);
+        assert!(group(&mut stage), "the open folder stays when it is empty");
     }
 
     #[test]

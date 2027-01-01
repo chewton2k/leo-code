@@ -1649,7 +1649,7 @@ function tile({ name, letters, tint }) {
 }
 
 function projectMark(project) {
-  if (project === NO_PROJECT) return icon("chat", "glyph");
+  if (project === NO_PROJECT) return icon("folder", "glyph dashed");
   const version = project.icon || "";
   let cached = projectIcons.get(project.id);
   if (cached && cached.version !== version) {

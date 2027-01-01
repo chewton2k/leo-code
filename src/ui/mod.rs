@@ -95,6 +95,7 @@ pub(crate) use widgets::tilde;
 pub use widgets::*;
 
 type Job<T> = Arc<Mutex<Option<T>>>;
+type Trial<T, E> = Option<(Arc<std::sync::atomic::AtomicBool>, Job<Result<T, E>>)>;
 type GitJob = (String, egui::Id, Option<String>, Job<Result<String, String>>);
 type Conflicts = Arc<Mutex<Option<(egui::Id, Vec<String>)>>>;
 
@@ -801,6 +802,9 @@ impl App {
     }
 
     fn new_thread_on_show(&mut self) {
+        if self.bar.as_deref() == Some("") {
+            return self.ask_without_project();
+        }
         {
             let st = self.core.lock();
             let main = self.project.as_deref().map(|id| st.main_project(id));

@@ -6250,7 +6250,7 @@ pub(crate) mod tests {
         assert!(Path::new(&path).exists(), "the automatic cleaner leaves an unsettled thread's copy");
         let found = core.finished_copies(&[]);
         assert_eq!(found.iter().map(|c| (c.path.as_str(), c.thread.as_str(), c.merged_at)).collect::<Vec<_>>(), [(path.as_str(), id.as_str(), Some(100))]);
-        assert_eq!(core.remove_finished(&found, &[]), [path.clone()]);
+        assert_eq!(core.remove_finished(&found, &[]), std::slice::from_ref(&path));
         assert!(!Path::new(&path).exists());
         assert_eq!(core.take_cleanup_notes(), [copies::CleanupNote::Removed { copies: 1, bytes: 0, in_use: 0 }]);
         assert!(core.finished_copies(&[]).is_empty());

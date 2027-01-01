@@ -12,7 +12,7 @@ pub(super) struct Tickets {
     email: String,
     key: String,
     error: String,
-    job: Option<(Arc<AtomicBool>, Job<Result<(), String>>)>,
+    job: super::Trial<(), String>,
     leaving: Option<(Source, Job<Result<(), String>>)>,
     reveal: bool,
 }

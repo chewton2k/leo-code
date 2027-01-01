@@ -451,7 +451,8 @@ mod tests {
         assert_eq!(names(&worker(&lead, true)), ["Linear"]);
         assert!(names("gone").is_empty());
 
-        let closed: [(&str, fn(&mut Thread)); 4] = [
+        type Case = (&'static str, fn(&mut Thread));
+        let closed: [Case; 4] = [
             ("walled", |t| t.walled = true),
             ("fix", |t| t.harness.pull.fixing = Some(Default::default())),
             ("captain", |t| t.captain = Some(Default::default())),

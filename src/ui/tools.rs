@@ -13,7 +13,7 @@ struct Form {
     error: String,
     soft: bool,
     focus: bool,
-    job: Option<(Arc<AtomicBool>, Job<Result<Tool, Fault>>)>,
+    job: super::Trial<Tool, Fault>,
 }
 
 impl Drop for Form {

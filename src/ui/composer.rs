@@ -1945,7 +1945,7 @@ impl App {
             (st.project(&own).map_or_else(|| NO_PROJECT.to_string(), |p| st.full_name(p)), projects)
         };
         let short = if name.chars().count() > 22 { name.chars().take(21).chain(['…']).collect() } else { name.clone() };
-        let glyph = if own.is_empty() { icon::CHAT_CIRCLE } else { icon::FOLDER };
+        let glyph = if own.is_empty() { icon::FOLDER_DASHED } else { icon::FOLDER };
         let content = (ico(glyph).size(14.0).color(p().muted), RichText::new(short).color(p().muted), ico(icon::CARET_DOWN).size(12.0).color(p().muted));
         let pill = ui.add(egui::Button::new(content).frame_when_inactive(false).corner_radius(8));
         pill.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Project: {name}")));
@@ -1965,7 +1965,7 @@ impl App {
             if !projects.is_empty() {
                 ui.separator();
             }
-            if menu_choice(ui, lead(icon::CHAT_CIRCLE), NO_PROJECT, "", own.is_empty()).clicked() {
+            if menu_choice(ui, lead(icon::FOLDER_DASHED), NO_PROJECT, "", own.is_empty()).clicked() {
                 picked = Some(String::new());
             }
             if picked.is_some() {

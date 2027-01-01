@@ -32,12 +32,14 @@ const SETUP_DRAFT: &str = "settings-project-setup";
 const CLEANUP_DRAFT: &str = "settings-project-cleanup";
 const CHECK_DRAFT: &str = "settings-project-check";
 const RULES_DRAFT: &str = "settings-write-rules";
+type FolderSize = (String, Option<u64>);
+
 #[derive(Clone, Default)]
 struct Storage {
     scanned: Option<Instant>,
     pending: bool,
     removing: bool,
-    usage: Option<(Option<u64>, Vec<(String, Option<u64>)>)>,
+    usage: Option<(Option<u64>, Vec<FolderSize>)>,
     finished: Vec<crate::core::copies::FinishedCopy>,
 }
 

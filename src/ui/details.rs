@@ -387,7 +387,7 @@ impl App {
             let st = self.core.lock();
             self.project.as_deref().and_then(|id| st.project(id)).map_or_else(|| tilde(&dir, &home), |project| project.name.clone())
         };
-        let glyph = if outside { icon::CHAT_CIRCLE } else if worktree { icon::GIT_FORK } else { icon::FOLDER };
+        let glyph = if outside { icon::FOLDER_DASHED } else if worktree { icon::GIT_FORK } else { icon::FOLDER };
         let copy = line(ui, "Copy folder path", glyph, p().muted, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(ico(icon::COPY).color(p().faint));
