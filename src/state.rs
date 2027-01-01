@@ -344,6 +344,53 @@ pub struct Project {
     pub holds_repos: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed_with_main: bool,
+    #[serde(default, skip_serializing_if = "Icon::is_automatic")]
+    pub icon: Icon,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Icon {
+    pub letters: String,
+    pub tint: Option<u8>,
+    pub picture: u64,
+}
+
+impl Icon {
+    pub fn is_automatic(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn is_tile(&self) -> bool {
+        self.picture == 0 && !self.is_automatic()
+    }
+}
+
+pub const ICON_TINTS: u8 = 5;
+
+pub fn project_letters(name: &str) -> String {
+    let mut words: Vec<String> = vec![];
+    for part in name.split(|c: char| c.is_whitespace() || "-_.".contains(c)) {
+        let mut word = String::new();
+        for c in part.chars().filter(|c| c.is_alphanumeric()) {
+            if c.is_uppercase() && word.ends_with(char::is_lowercase) {
+                words.push(std::mem::take(&mut word));
+            }
+            word.push(c);
+        }
+        words.push(word);
+    }
+    words.retain(|word| !word.is_empty());
+    let letters: String = match &words[..] {
+        [] => return "?".into(),
+        [word] => word.chars().take(2).collect(),
+        [first, second, ..] => first.chars().take(1).chain(second.chars().take(1)).collect(),
+    };
+    letters.to_uppercase().chars().take(2).collect()
+}
+
+pub fn project_tint(id: &str) -> u8 {
+    (id.bytes().fold(0u32, |hash, byte| hash.wrapping_mul(31).wrapping_add(u32::from(byte))) % u32::from(ICON_TINTS)) as u8
 }
 
 pub const COMBINED: &str = "project-groups";
@@ -351,6 +398,11 @@ pub const COMBINED: &str = "project-groups";
 impl Project {
     pub fn combined(&self) -> bool {
         self.holds_repos && std::path::Path::new(&self.path).parent().and_then(|dir| dir.extension()).is_some_and(|kind| kind == COMBINED)
+    }
+
+    pub fn tile(&self) -> (String, u8) {
+        let letters = if self.icon.letters.is_empty() { project_letters(&self.name) } else { self.icon.letters.clone() };
+        (letters, self.icon.tint.filter(|tint| *tint < ICON_TINTS).unwrap_or_else(|| project_tint(&self.id)))
     }
 
     pub fn leave(&mut self, main: &Project) {
@@ -2232,6 +2284,21 @@ pub fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_project_tile_takes_two_letters_from_its_name() {
+        for (name, letters) in [
+            ("leo-code", "LC"), ("campus", "CA"), ("courseNotes", "CN"), ("my_big.app", "MB"), ("HTTPServer", "HT"), ("x", "X"),
+            ("Charlton's app", "CA"), ("  - ", "?"), ("straße", "ST"), ("2048 game", "2G"),
+        ] {
+            assert_eq!(project_letters(name), letters, "{name}");
+        }
+        let mut project = Project { id: "p1".into(), name: "leo-code".into(), ..Default::default() };
+        assert_eq!(project.tile(), ("LC".into(), project_tint("p1")));
+        assert!(!serde_json::to_string(&project).unwrap().contains("icon"), "an automatic icon leaves the file as it was");
+        project.icon = Icon { letters: "Z".into(), tint: Some(200), picture: 0 };
+        assert_eq!(project.tile(), ("Z".into(), project_tint("p1")), "a color this version does not know falls back");
+    }
+
+    #[test]
     fn effort_labels_accept_any_saved_text() {
         for (effort, label) in [("high", "High"), ("xhigh", "XHigh"), ("", ""), ("élevé", "Élevé")] {
             assert_eq!(super::effort_label(effort), label);
@@ -2487,7 +2554,7 @@ mod tests {
             muted: false,
             overrides: Default::default(),
             parent: None,
-            holds_repos: false, closed_with_main: false,
+            holds_repos: false, closed_with_main: false, icon: Default::default(),
         };
         let mut st = State { projects: vec![project("a", false), project("b", false), project("closed", true)], ..Default::default() };
         st.threads.push(stub_thread("1", "a", NAMES[0].into(), Status::Idle, true));

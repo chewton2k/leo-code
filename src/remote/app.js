@@ -1595,16 +1595,23 @@ if (typeof ResizeObserver === "function") {
   }).observe(changesBar);
 }
 
-function tile(name) {
+function tile({ name, letters, tint }) {
   let hash = 2166136261;
   for (const byte of new TextEncoder().encode(name)) hash = Math.imul(hash ^ byte, 16777619) >>> 0;
-  const mark = el("span", "tile tile" + (hash % 6), (name.match(/[\p{L}\p{N}]/u)?.[0] || "?").toUpperCase());
+  const color = Number.isInteger(tint) && tint >= 0 && tint < 5 ? tint : hash % 5;
+  const mark = el("span", "tile tile" + color, letters || (name.match(/[\p{L}\p{N}]/u)?.[0] || "?").toUpperCase());
   mark.setAttribute("aria-hidden", "true");
   return mark;
 }
 
 function projectMark(project) {
-  const cached = projectIcons.get(project.id);
+  const version = project.icon || "";
+  let cached = projectIcons.get(project.id);
+  if (cached && cached.version !== version) {
+    if (cached.url) URL.revokeObjectURL(cached.url);
+    projectIcons.delete(project.id);
+    cached = undefined;
+  }
   if (cached?.state === "ready" && cached.url) {
     const img = el("img", "project-icon");
     img.src = cached.url;
@@ -1612,27 +1619,29 @@ function projectMark(project) {
     img.dataset.projectIcon = project.id;
     return img;
   }
-  const fallback = tile(project.name);
+  const fallback = tile(project);
+  if (version === "tile") return fallback;
   fallback.dataset.projectIcon = project.id;
-  if (!cached) loadProjectIcon(project.id);
+  if (!cached) loadProjectIcon(project.id, version);
   return fallback;
 }
 
-async function loadProjectIcon(projectId) {
-  projectIcons.set(projectId, { state: "loading", url: "" });
+async function loadProjectIcon(projectId, version) {
+  const slot = { state: "loading", url: "", version };
+  projectIcons.set(projectId, slot);
   try {
     const response = await authed(`/api/projects/${encodeURIComponent(projectId)}/icon`, {
       signal: AbortSignal.timeout(10000),
     });
     if (response.status === 401) return signedOut();
     if (!response.ok) {
-      projectIcons.set(projectId, { state: "missing", url: "" });
+      slot.state = "missing";
       return;
     }
     const blob = await response.blob();
-    if (!token) return;
+    if (!token || projectIcons.get(projectId) !== slot) return;
     const url = URL.createObjectURL(blob);
-    projectIcons.set(projectId, { state: "ready", url });
+    Object.assign(slot, { state: "ready", url });
     for (const node of document.querySelectorAll(`[data-project-icon="${CSS.escape(projectId)}"]`)) {
       if (node.tagName === "IMG") {
         node.src = url;
@@ -1645,7 +1654,7 @@ async function loadProjectIcon(projectId) {
       }
     }
   } catch {
-    projectIcons.delete(projectId);
+    if (projectIcons.get(projectId) === slot) projectIcons.delete(projectId);
   }
 }
 
@@ -1815,7 +1824,7 @@ function updateComposerControls(animateLayout) {
   if (!inThread) {
     const separate = folderChoice();
     const label = remote && typeof project?.worktree !== "boolean" ? "Mac default" : separate ? "Separate copy" : "This folder";
-    newProject.replaceChildren(!project ? icon("folder") : remote ? tile(project.name) : projectMark(project), el("span", "", project?.name || "Project"), icon("chevronDown"));
+    newProject.replaceChildren(!project ? icon("folder") : remote ? tile(project) : projectMark(project), el("span", "", project?.name || "Project"), icon("chevronDown"));
     newFolder.replaceChildren(icon(separate ? "branch" : "folder"), el("span", "", label), icon("chevronDown"));
     newProject.disabled = sending.has("send" + key);
     newFolder.disabled = newProject.disabled || (remote && typeof project?.worktree !== "boolean");
@@ -2292,7 +2301,7 @@ function openProjectSheet() {
         newProject.focus({ preventScroll: true });
       });
       row.setAttribute("aria-pressed", String(selected));
-      row.append(isRemoteMac(mac.id) ? tile(project.name) : projectMark(project), el("span", "name", project.name));
+      row.append(isRemoteMac(mac.id) ? tile(project) : projectMark(project), el("span", "name", project.name));
       if (selected) row.append(icon("check", "glyph"));
       card.append(row);
     }

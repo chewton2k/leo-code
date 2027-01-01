@@ -1793,7 +1793,8 @@ impl App {
         let home = std::env::var("HOME").unwrap_or_default();
 
         ui.horizontal(|ui| {
-            self.project_icon(ui, project, 32.0);
+            let badge = self.project_icon(ui, project, 32.0);
+            self.icon_menu(ui, project, badge);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 ui.add(egui::Label::new(RichText::new(&project.name).font(medium(15.0)).color(p().text)).truncate());

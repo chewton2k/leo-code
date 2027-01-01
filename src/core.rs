@@ -1332,7 +1332,7 @@ impl Core {
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
-            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false });
+            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default() });
             self.store.save_meta(st);
             id
         })
@@ -3248,9 +3248,29 @@ impl Core {
         for other in &others {
             self.memory.copy_into(&self.store, main, other);
         }
+        self.store.remove_icon(main);
         self.memory.forget(&self.store, main);
         self.forget_pr_findings(main);
         let _ = std::fs::remove_dir(&group.path);
+    }
+
+    pub fn set_project_icon(&self, project: &str, icon: Icon) {
+        let own = icon.picture == 0;
+        self.update(|st| {
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
+                p.icon = icon;
+            }
+            self.store.save_meta(st);
+        });
+        if own {
+            self.store.remove_icon(project);
+        }
+    }
+
+    pub fn set_project_picture(&self, project: &str, png: &[u8]) -> Result<(), String> {
+        self.store.save_icon(project, png)?;
+        self.set_project_icon(project, Icon { picture: crate::store::now_ms(), ..Default::default() });
+        Ok(())
     }
 
     pub fn set_project_setup(&self, project: &str, command: &str) {
@@ -3336,6 +3356,7 @@ impl Core {
             self.store.save_meta(st);
         });
         for id in &gone {
+            self.store.remove_icon(id);
             self.memory.forget(&self.store, id);
             self.forget_pr_findings(id);
         }

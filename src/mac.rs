@@ -134,6 +134,26 @@ mod imp {
         });
     }
 
+    pub fn choose_file(kinds: &[&str], on: impl Fn(std::path::PathBuf) + 'static) {
+        use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel};
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let kinds = objc2_foundation::NSArray::from_vec(kinds.iter().map(|kind| NSString::from_str(kind)).collect());
+        unsafe {
+            let panel = NSOpenPanel::openPanel(mtm);
+            #[allow(deprecated)]
+            panel.setAllowedFileTypes(Some(&kinds));
+            let chosen = panel.clone();
+            let handler = block2::RcBlock::new(move |answer: NSModalResponse| {
+                if answer == NSModalResponseOK
+                    && let Some(path) = chosen.URL().and_then(|url| url.path())
+                {
+                    on(path.to_string().into());
+                }
+            });
+            panel.beginWithCompletionHandler(&handler);
+        }
+    }
+
     pub fn watch_clicks(on: impl Fn() + 'static) {
         use objc2_app_kit::{NSEvent, NSEventMask};
         static INSTALL: std::sync::Once = std::sync::Once::new();
@@ -521,6 +541,7 @@ mod imp {
     }
     pub fn clear_native_quit_shortcut() {}
     pub fn watch_paste(_: impl Fn(super::Pasted) -> bool + 'static) {}
+    pub fn choose_file(_: &[&str], _: impl Fn(std::path::PathBuf) + 'static) {}
     pub fn watch_clicks(_: impl Fn() + 'static) {}
     pub fn watch_page_keys() {}
     pub fn place_traffic_lights(_: f64, _: f64) {}

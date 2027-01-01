@@ -1158,7 +1158,7 @@ fn encode_rgba_png(raw: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn png_of(pixels: &eframe::egui::ColorImage) -> Option<Vec<u8>> {
+pub(crate) fn png_of(pixels: &eframe::egui::ColorImage) -> Option<Vec<u8>> {
     let [width, height] = pixels.size;
     let mut raw = Vec::with_capacity(pixels.pixels.len() * 4);
     for color in &pixels.pixels {
@@ -1168,10 +1168,17 @@ fn png_of(pixels: &eframe::egui::ColorImage) -> Option<Vec<u8>> {
 }
 
 fn project_icon_png(core: &Core, remote: &Remote, project_id: &str) -> Result<Vec<u8>, u16> {
-    let path = {
+    let (path, icon) = {
         let state = core.lock();
-        state.project(project_id).filter(|p| !p.archived).ok_or(404u16)?.path.clone()
+        let project = state.project(project_id).filter(|p| !p.archived).ok_or(404u16)?;
+        (project.path.clone(), project.icon.clone())
     };
+    if icon.picture > 0 {
+        return std::fs::read(core.store.icon_path(project_id)).map_err(|_| 404);
+    }
+    if icon.is_tile() {
+        return Err(404);
+    }
     if let Some((at, cached)) = remote.icons.lock().unwrap().get(&path)
         && at.elapsed() < ICON_TTL
     {
@@ -2074,7 +2081,11 @@ fn listing(state: &State, level: Level) -> Value {
         row
     };
     let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(row).collect();
-    let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": state.full_name(p), "worktree": !p.holds_repos && state.starts_in_copy(&p.id)})).collect();
+    let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| {
+        let (letters, tint) = p.tile();
+        let icon = if p.icon.is_tile() { "tile".into() } else if p.icon.picture > 0 { p.icon.picture.to_string() } else { String::new() };
+        json!({"id": p.id, "name": state.full_name(p), "letters": letters, "tint": tint, "icon": icon, "worktree": !p.holds_repos && state.starts_in_copy(&p.id)})
+    }).collect();
     json!({
         "api": 1,
         "threads": threads,
@@ -6254,6 +6265,15 @@ mod tests {
             assert_eq!(r.read()["background"], scene);
         }
 
+        let route = format!("/api/projects/{project}/icon");
+        r.core.set_project_icon(&project, Icon { letters: "Hi".into(), tint: Some(3), picture: 0 });
+        assert_eq!(r.request("GET", &route, &r.token, "").0, 404, "chosen letters win over the folder's picture");
+        let listed = r.get("/api/threads").1["projects"][0].clone();
+        assert_eq!((&listed["letters"], &listed["tint"], &listed["icon"]), (&json!("Hi"), &json!(3), &json!("tile")));
+        r.core.set_project_picture(&project, &encode_rgba_png(&[9, 9, 9, 255], 1, 1).unwrap()).unwrap();
+        assert_eq!(r.request("GET", &route, &r.token, "").0, 200);
+        assert_ne!(r.get("/api/threads").1["projects"][0]["icon"], "tile");
+
         r.core.set_project_archived(&project, true);
         assert_eq!(r.request("GET", &format!("/api/projects/{project}/icon"), &r.token, "").0, 404);
     }
@@ -6480,7 +6500,7 @@ mod tests {
                 muted: false,
                 overrides: Overrides::default(),
                 parent: None,
-                holds_repos: false, closed_with_main: false,
+                holds_repos: false, closed_with_main: false, icon: Default::default(),
             });
             let t = st.thread_mut(&r.id).unwrap();
             t.walled = true;

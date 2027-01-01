@@ -793,7 +793,6 @@ main.nav-tab-prev {
   width: 30px;
   height: 30px;
   border-radius: 9px;
-  color: #fff;
   font-size: 15px;
   font-weight: 600;
 }
@@ -807,12 +806,19 @@ main.nav-tab-prev {
   object-fit: contain;
 }
 
-.tile0 { background: #3b6fd8; }
-.tile1 { background: #2e8b57; }
-.tile2 { background: #8a55c9; }
-.tile3 { background: #c2556b; }
-.tile4 { background: #b8721d; }
-.tile5 { background: #1f868c; }
+.tile0 { background: #f6e5bd; color: #7a5200; }
+.tile1 { background: #fadbe2; color: #97304c; }
+.tile2 { background: #e4dcfb; color: #5a3fb0; }
+.tile3 { background: #cfecf0; color: #135d69; }
+.tile4 { background: #d5eeda; color: #1f6b33; }
+
+@media (prefers-color-scheme: dark) {
+  .tile0 { background: #4a3a1c; color: #f0c56b; }
+  .tile1 { background: #4b2430; color: #f29bb0; }
+  .tile2 { background: #35295a; color: #b9a5f7; }
+  .tile3 { background: #173f46; color: #7fd3df; }
+  .tile4 { background: #1f4128; color: #8fd9a0; }
+}
 
 .row {
   display: flex;
@@ -8382,7 +8388,7 @@ main[data-screen="home"] .row.depth2 { padding-left: 32px; }
   width: 22px;
   height: 22px;
   border-radius: 6px;
-  font-size: 12px;
+  font-size: 11px;
 }
 
 #new-project .tile,
@@ -8390,7 +8396,7 @@ main[data-screen="home"] .row.depth2 { padding-left: 32px; }
   width: 18px;
   height: 18px;
   border-radius: 5px;
-  font-size: 11px;
+  font-size: 9px;
 }
 
 .project-failed,

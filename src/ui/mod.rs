@@ -204,6 +204,7 @@ pub struct App {
     pinned_at: Option<(String, Instant)>,
     jump: sidebar::Jump,
     settle_job: Option<Job<Vec<String>>>,
+    icon_job: Option<Job<Result<(), String>>>,
     move_ask: Option<carry::MoveAsk>,
     move_job: Option<Job<Result<crate::core::moves::Moved, String>>>,
     /// Turn last viewed per thread this session; a finished turn beyond it is unread.
@@ -485,6 +486,7 @@ impl App {
             cloning: None,
             sidebar_hidden: false,
             settle_job: None,
+            icon_job: None,
             move_ask: None,
             move_job: None,
             seen_turn,
