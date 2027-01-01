@@ -657,7 +657,7 @@ fn turn_params(t: &Thread, codex_id: &str, input: Value, foreign: bool, picks: &
     if let Some(tier) = picks.get(options::SPEED) {
         turn["serviceTier"] = json!(tier);
     }
-    if let Some(access) = picks.get(options::CYBER).filter(|_| t.options.contains_key(options::CYBER)) {
+    if let Some(access) = picks.get(options::CYBER).filter(|_| !foreign && t.options.contains_key(options::CYBER)) {
         turn["cyberAccessProgram"] = json!(access);
     }
     // A model picked mid-thread applies from this turn on, in the same session.
@@ -3004,6 +3004,10 @@ mod tests {
         assert_eq!((&turn(&st, &t)["serviceTier"], turn(&st, &t).get("cyberAccessProgram")), (&json!("default"), None));
         t.options = [("speed", "priority"), ("cyber", "daybreak_blue")].map(|(id, value)| (id.to_string(), value.to_string())).into();
         assert_eq!((&turn(&st, &t)["serviceTier"], &turn(&st, &t)["cyberAccessProgram"]), (&json!("priority"), &json!("daybreak_blue")));
+        assert!(turn_params(&t, "s", json!([]), true, &st.picks_for(&t)).get("cyberAccessProgram").is_none(), "strangers' files never get it");
+        let mut fix = t.clone();
+        fix.harness.pull.fixing = Some(Default::default());
+        assert_eq!((&turn(&st, &fix)["serviceTier"], turn(&st, &fix).get("cyberAccessProgram")), (&json!("priority"), None));
         st.offers.clear();
         assert!(turn(&st, &t).get("serviceTier").is_none(), "nothing is asked of a model that does not list it");
     }

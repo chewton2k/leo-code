@@ -81,7 +81,11 @@ pub fn claude(model: &str) -> Vec<Extra> {
 }
 
 fn allowed(t: &Thread, mut extras: Vec<Extra>) -> Vec<Extra> {
-    extras.retain(|extra| extra.id != ULTRACODE || !t.leads_only_through_leo() && !t.walled && !t.fixing());
+    extras.retain(|extra| match extra.id.as_str() {
+        ULTRACODE => !t.leads_only_through_leo() && !t.walled && !t.fixing(),
+        CYBER => !t.fixing(),
+        _ => true,
+    });
     extras
 }
 
