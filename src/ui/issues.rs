@@ -33,6 +33,13 @@ pub(super) struct Issues {
     glances: std::collections::HashMap<String, Result<Glance, String>>,
     glancing: Option<(String, Job<Result<Glance, String>>)>,
     both: bool,
+    ask: Option<Ask>,
+}
+
+pub(super) struct Ask {
+    pub(super) pull: crate::git::Pr,
+    pub(super) request: String,
+    pub(super) fixing: Option<Box<dyn FnOnce(String) + Send>>,
 }
 
 fn take<T>(job: &Job<T>) -> Option<T> {
@@ -109,6 +116,7 @@ impl App {
             glances: Default::default(),
             glancing: None,
             both: false,
+            ask: None,
         });
     }
 
@@ -116,11 +124,56 @@ impl App {
     pub(super) fn start_from(&mut self, ctx: &egui::Context, entry: Entry) {
         let (Some(project), Some(dir)) = (self.project.clone(), self.project_path()) else { return };
         self.new_thread();
+        self.sync_draft();
         self.open_issues(ctx, project, dir.clone());
         if let Some(issues) = &mut self.issues {
             let picked = entry.clone();
             issues.picking = Some((entry, spawn_job(ctx, move || github::pick(&dir, &picked))));
         }
+    }
+
+    pub(super) fn start_asking(&mut self, ctx: &egui::Context, entry: Entry, ask: Ask) {
+        let Some(project) = self.git_project_id() else { return };
+        let Some(dir) = self.core.lock().project(&project).map(|p| p.path.clone()) else { return };
+        if !self.core.lock().settings.prefs(self.choice_for(&project).0).enabled {
+            self.toast_as(Tone::Warn, "Enable the provider in Settings before sending.");
+            return;
+        }
+        self.open_issues(ctx, project, dir.clone());
+        if let Some(issues) = &mut self.issues {
+            let picked = entry.clone();
+            issues.picking = Some((entry, spawn_job(ctx, move || github::pick(&dir, &picked))));
+            issues.ask = Some(ask);
+        }
+    }
+
+    fn choice_for(&self, project: &str) -> (Provider, String, String) {
+        let over = self.core.lock().model_override(project).cloned();
+        over.or_else(|| self.own_choice.clone()).unwrap_or_else(|| (self.provider, self.model.clone(), self.effort.clone()))
+    }
+
+    fn start_asked(&mut self, project: &str, picked: Picked, ask: Ask) {
+        let (provider, model, effort) = self.choice_for(project);
+        let (id, here) = (self.core.new_thread(project, provider, &model, None), picked.here);
+        self.core.edit(&id, |t| {
+            t.effort = Some(effort).filter(|e| !e.is_empty());
+            (t.title, t.worktree_pending, t.harness.from) = (picked.title, !here, Some(picked.from));
+        });
+        let Some(started) = ask.fixing else {
+            self.core.send(&id, &ask.request);
+            self.toast_as(Tone::Good, "Started an agent on this branch");
+            self.open_thread(project.into(), id);
+            return;
+        };
+        if here {
+            let dir = self.core.lock().project(project).map(|p| p.path.clone()).unwrap_or_default();
+            let thread = id.clone();
+            self.core.fix_pull_finding(&id, &dir, &ask.pull, &ask.request, move || started(thread));
+        } else {
+            self.core.fix_in_new_copy(&id, &ask.pull, &ask.request);
+            started(id);
+        }
+        self.toast_as(Tone::Good, "Started an agent on this branch");
     }
 
     /// The pick above the message, with a way to drop it.
@@ -148,8 +201,8 @@ impl App {
             self.draft = starter(picked.from.pull.is_some()).into();
         }
         self.copy_picks.remove(&project);
+        (self.worktree, self.second, self.focus_composer) = (!picked.here, None, true);
         self.picked.insert(project, picked);
-        (self.worktree, self.second, self.focus_composer) = (true, None, true);
     }
 
     pub(super) fn issues_ui(&mut self, ctx: &egui::Context) {
@@ -161,7 +214,15 @@ impl App {
             issues.picking = None;
             match result {
                 Ok(picked) => {
-                    self.take_pick(issues.project, picked);
+                    if let Some(ask) = issues.ask {
+                        if ask.pull.url == entry.url {
+                            return self.start_asked(&issues.project, picked, ask);
+                        }
+                        self.select_project(issues.project.clone());
+                        self.new_thread();
+                        self.sync_draft();
+                    }
+                    self.take_pick(issues.project.clone(), picked);
                     if issues.both {
                         self.second = Some(self.default_second());
                     }
@@ -431,5 +492,57 @@ mod tests {
         let glance = Glance { body: String::new(), created: Some(1_000), comments: 3 };
         assert_eq!(glance_meta(42, &glance, 1_000 + 2 * 86_400), "#42 · opened 2 days ago · 3 comments");
         assert_eq!(glance_meta(7, &Glance::default(), 5_000), "#7");
+    }
+
+    #[test]
+    fn a_branch_already_open_in_the_folder_is_worked_on_there() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let project = core.open_project(dir.0.to_str().unwrap());
+        let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
+        let from = crate::state::BranchFrom { name: "topic".into(), pull: Some(42), fork: false, url: "https://github.com/team/repo/pull/42".into() };
+        app.project = Some(project.clone());
+        app.sync_draft();
+        for here in [true, false] {
+            app.draft = "Resolve the conflicts".into();
+            app.take_pick(project.clone(), Picked { title: "Retry".into(), block: String::new(), from: from.clone(), here });
+            app.sync_draft();
+            assert_eq!((app.worktree, app.draft.as_str()), (!here, "Resolve the conflicts"));
+        }
+    }
+
+    #[test]
+    fn fixing_a_pull_request_with_no_thread_starts_one_in_the_repo_it_belongs_to() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let [own, shown] = ["own", "shown"].map(|name| {
+            let at = dir.0.join(name);
+            std::fs::create_dir_all(&at).unwrap();
+            core.open_project(at.to_str().unwrap())
+        });
+        let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
+        app.project = Some(own.clone());
+        app.show_project(Some(shown));
+        app.draft = "Mine.".into();
+        let url = "https://github.com/team/repo/pull/42".to_string();
+        let pull = crate::git::Pr { number: 42, url: url.clone(), head: "abc".into(), branch: "topic".into(), state: "OPEN".into(), ..Default::default() };
+        let from = crate::state::BranchFrom { name: "topic".into(), pull: Some(42), fork: false, url };
+        let told = Arc::new(Mutex::new(None));
+        for findings in [true, false] {
+            let heard = told.clone();
+            let fixing: Option<Box<dyn FnOnce(String) + Send>> = findings.then(|| Box::new(move |id| *heard.lock().unwrap() = Some(id)) as _);
+            let picked = Picked { title: "Retry".into(), block: "the description".into(), from: from.clone(), here: false };
+            app.start_asked(&own, picked, Ask { pull: pull.clone(), request: "Close the file.".into(), fixing });
+        }
+        let st = core.lock();
+        let [fix, resolve] = &st.threads[..] else { panic!("{} threads", st.threads.len()) };
+        assert_eq!(told.lock().unwrap().as_ref(), Some(&fix.id));
+        let guard = crate::state::Fixing { turn: 1, from: Some("abc".into()), merge: false };
+        assert_eq!((fix.project.as_str(), fix.harness.pull.number, fix.harness.pull.fixing.as_ref()), (own.as_str(), 42, Some(&guard)));
+        assert!(!resolve.fixing() && resolve.project == own && app.thread.as_ref() == Some(&resolve.id));
+        for t in [fix, resolve] {
+            assert!(t.items[0].text.contains("Close the file.") && !t.items[0].text.contains("the description"), "{}", t.items[0].text);
+        }
+        assert_eq!(app.draft, "Mine.");
     }
 }

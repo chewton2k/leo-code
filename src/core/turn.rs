@@ -530,6 +530,9 @@ impl Core {
                     if !compacted {
                         t.handoff = None;
                     }
+                    if t.rebrief.is_some_and(|at| at < turn) && !turn_opening(&t.items).is_some_and(|at| t.items[at].text.starts_with('/')) {
+                        t.rebrief = None;
+                    }
                     t.status = Status::Idle;
                     t.last_turn_stopped = false;
                     // A worker's answer outlives the compaction turn that follows it.

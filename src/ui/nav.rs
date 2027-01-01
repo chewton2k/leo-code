@@ -19,6 +19,8 @@ pub(super) struct Place {
     settings: Option<usize>,
     review: Option<(String, String)>,
     remote: Option<(String, String)>,
+    panel: Option<changes::RightTab>,
+    reading: Option<String>,
 }
 
 #[derive(Default)]
@@ -84,6 +86,7 @@ impl Nav {
 
 impl App {
     fn place(&self) -> Place {
+        let panel = (self.show_changes && self.editor.expanded).then_some(self.editor.tab);
         let review = self.review_page.as_ref().map(|r| (r.thread.clone(), r.item.clone()));
         Place {
             project: self.project.clone(),
@@ -95,6 +98,8 @@ impl App {
             settings: self.show_settings.then_some(self.settings_tab),
             review,
             remote: self.remote_ui.selected_thread().map(|(mac, thread)| (mac.to_string(), thread.to_string())),
+            panel,
+            reading: self.pull_browser.open_url().filter(|_| panel == Some(changes::RightTab::Pulls)),
         }
     }
 
@@ -103,7 +108,18 @@ impl App {
         place.project.as_deref().is_none_or(|id| id.is_empty() || st.project(id).is_some()) && place.thread.as_deref().is_none_or(|id| st.thread(id).is_some())
     }
 
+    fn choosing_panel(&self) -> bool {
+        self.show_changes && self.editor.expanded && self.editor.tab == changes::RightTab::Launcher
+            && !self.show_settings && !self.page_open() && self.remote_ui.selected_thread().is_none()
+    }
+
     pub(super) fn go_back(&mut self, back: bool) {
+        if back && self.choosing_panel()
+            && let Some(here) = self.nav.here.clone().filter(|here| self.still_there(here))
+        {
+            self.nav.landing = true;
+            return self.show_place(here);
+        }
         loop {
             let from = if back { &mut self.nav.past } else { &mut self.nav.ahead };
             let Some(place) = from.pop() else { return };
@@ -127,6 +143,17 @@ impl App {
             (None, Some(project), None) => self.select_project(project),
             (None, None, _) => (self.project, self.thread) = (None, None),
         }
+        self.editor.expanded = place.panel.is_some();
+        if let Some(tab) = place.panel {
+            if tab == changes::RightTab::Pulls && (place.reading != self.pull_browser.open_url() || !self.pull_browser.belongs(self.git_project_id(), &self.thread)) {
+                match place.reading {
+                    Some(url) => self.open_issue(url),
+                    None => self.pull_browser.close_open(),
+                }
+            }
+            self.editor.tab = tab;
+            self.set_panel(true);
+        }
         self.composing = place.composing;
         if let Some((thread, item)) = place.review {
             self.open_review(thread, item);
@@ -141,7 +168,7 @@ impl App {
     }
 
     pub(super) fn navigate(&mut self, ctx: &egui::Context, stage: egui::Rect) {
-        if self.opening.is_none() {
+        if self.opening.is_none() && !self.choosing_panel() {
             let place = self.place();
             self.nav.record(place);
         }
@@ -233,6 +260,60 @@ mod tests {
         app.navigate(&ctx, egui::Rect::ZERO);
         app.go_back(true);
         assert_eq!(app.thread.as_ref(), Some(&global));
+    }
+
+    #[test]
+    fn back_walks_the_full_screen_panel_before_leaving_it() {
+        use changes::RightTab::{GitHistory, Launcher, Pulls};
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let old = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let ctx = egui::Context::default();
+        let see = |app: &mut App| app.navigate(&ctx, egui::Rect::ZERO);
+        let url = "https://github.com/team/repo/pull/42".to_string();
+        app.open_thread(project.clone(), old.clone());
+        see(&mut app);
+        app.select_project(project.clone());
+        see(&mut app);
+        (app.show_changes, app.editor.expanded, app.editor.tab) = (true, true, Pulls);
+        see(&mut app);
+        app.open_pull(url.clone());
+        see(&mut app);
+        app.editor.tab = Launcher;
+        see(&mut app);
+        app.go_back(true);
+        see(&mut app);
+        assert_eq!((app.editor.tab, app.pull_browser.open_url()), (Pulls, Some(url.clone())));
+        app.editor.tab = Launcher;
+        see(&mut app);
+        app.editor.tab = GitHistory;
+        see(&mut app);
+        app.thread = Some(old.clone());
+        app.open_pull(url.clone());
+        (app.thread, app.editor.tab) = (None, GitHistory);
+        assert!(!app.pull_browser.belongs(Some(project.clone()), &None));
+        let mut step = |back: bool| {
+            app.go_back(back);
+            see(&mut app);
+            (app.thread.clone(), app.editor.expanded.then_some(app.editor.tab), app.pull_browser.open_url())
+        };
+        assert_eq!(step(true), (None, Some(Pulls), Some(url.clone())));
+        assert_eq!(step(true), (None, Some(Pulls), None));
+        assert_eq!(step(true), (None, None, None));
+        assert_eq!(step(true), (Some(old), None, None));
+        step(false);
+        step(false);
+        assert_eq!(step(false), (None, Some(Pulls), Some(url)));
+        assert_eq!(step(false).1, Some(GitHistory));
+        app.show_settings = true;
+        see(&mut app);
+        app.show_settings = false;
+        see(&mut app);
+        app.go_back(true);
+        assert!(app.show_settings && app.editor.expanded);
     }
 
     #[test]

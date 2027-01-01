@@ -136,10 +136,100 @@ fn hop(time: f64) -> f32 {
     if beat < 0.6 { (beat / 0.3 * std::f32::consts::PI).sin().abs() * 6.0 } else { 0.0 }
 }
 
-fn field(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
-    ui.add_space(8.0);
-    ui.label(RichText::new(label).font(medium(12.5)).color(p().muted));
-    content(ui);
+fn field_label(ui: &mut Ui, label: &str) {
+    ui.label(RichText::new(label).font(medium(12.0)).color(p().faint));
+    ui.add_space(6.0);
+}
+
+fn characters(ui: &mut Ui, form: &mut Form) {
+    let columns = (((ui.available_width() + 10.0) / 52.0) as usize).clamp(1, 7);
+    let lead = ((ui.available_width() + 10.0 - columns as f32 * 52.0) * 0.5).max(0.0);
+    for line in PICKS.chunks(columns) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(lead);
+            ui.spacing_mut().item_spacing.x = 10.0;
+            for &name in line {
+                let chosen = form.captain.sprite == name;
+                let (rect, cell) = ui.allocate_exact_size(egui::Vec2::splat(42.0), Sense::click());
+                if chosen {
+                    ui.painter().rect_filled(rect, 9, p().tint);
+                    ui.painter().rect_stroke(rect, 9, Stroke::new(1.0, p().muted), egui::StrokeKind::Inside);
+                } else if cell.hovered() {
+                    ui.painter().rect_filled(rect, 9, p().wash);
+                }
+                if cell.has_focus() {
+                    ui.painter().rect_stroke(rect, 9, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                }
+                sprites::paint(ui, rect.shrink(5.0), name, Pose::Still);
+                cell.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, chosen, name));
+                if cell.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    form.captain.sprite = name.into();
+                }
+            }
+        });
+        ui.add_space(8.0);
+    }
+}
+
+fn roles(ui: &mut Ui, form: &mut Form, shown: impl Fn(&Role) -> bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        for role in ROLES.iter().filter(|role| shown(role)) {
+            let selected = form.captain.role == role.name;
+            let (fill, stroke, ink) = if selected {
+                (p().tint, Stroke::NONE, p().text)
+            } else {
+                (Color32::TRANSPARENT, Stroke::new(1.0, p().line), p().muted)
+            };
+            let chip = egui::Button::new(RichText::new(role.name).size(13.0).color(ink))
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(CornerRadius::same(8))
+                .min_size(egui::vec2(0.0, 28.0));
+            if ui.add(chip).clicked() {
+                if form.editing.is_some() {
+                    form.captain.role = role.name.into();
+                } else {
+                    form.apply(role);
+                }
+            }
+        }
+    });
+}
+
+fn notes_and_permissions(ui: &mut Ui, form: &mut Form) {
+    let more_id = ui.id().with("captain-more-options");
+    let more_open = ui.ctx().data(|d| d.get_temp::<bool>(more_id)).unwrap_or(false);
+    let more_t = disclosure_openness(ui.ctx(), more_id, more_open);
+    let more_resp = row_of(ui, 28.0, "Notes and permissions", false, 0.0, |ui| {
+        let (caret_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+        disclosure_caret(ui, caret_rect, more_t, p().faint, 12.0);
+        ui.label(RichText::new("Notes and permissions").size(13.0).color(p().muted));
+    });
+    let next_more = if more_resp.clicked() { !more_open } else { more_open };
+    if next_more != more_open {
+        ui.ctx().data_mut(|d| d.insert_temp(more_id, next_more));
+    }
+    disclosure_body(ui, more_id, next_more, |ui| {
+        ui.add_space(8.0);
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.label(RichText::new("Standing notes, one per line").font(medium(12.5)).color(p().muted));
+        ui.add(
+            text_field(egui::TextEdit::multiline(&mut form.notes))
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .hint_text("Run only the tests for the files you changed."),
+        );
+        ui.label(RichText::new("Without asking you").font(medium(12.5)).color(p().muted));
+        for (label, on) in [
+            ("Push and open or merge pull requests", &mut form.captain.push),
+            ("Switch provider at a usage limit", &mut form.captain.switch),
+            ("Resume by itself when a limit resets", &mut form.captain.resume),
+        ] {
+            switch_row(ui, label, "", on);
+        }
+    });
 }
 
 impl App {
@@ -152,7 +242,7 @@ impl App {
         self.show_captain_form(form);
     }
 
-    fn edit_captain(&mut self, thread: &Thread) {
+    pub(super) fn edit_captain(&mut self, thread: &Thread) {
         let Some(captain) = thread.captain.clone() else { return };
         let (skills, notes) = (captain.skills.clone(), captain.notes.join("\n"));
         let choice = shown_choice(&self.core.lock(), thread);
@@ -440,98 +530,94 @@ impl App {
         jump
     }
 
+    fn model_and_workers(&mut self, ui: &mut Ui, form: &mut Form, busy: bool) {
+        setting(
+            ui,
+            true,
+            |ui| label_with_note(ui, "Model", ""),
+            |ui| {
+                    ui.add_enabled_ui(!busy, |ui| self.pick_for(ui, &mut form.choice, true)).response.on_disabled_hover_text("Change the model after this turn");
+                },
+        );
+        setting(
+            ui,
+            false,
+            |ui| label_with_note(ui, "Workers at once", ""),
+            |ui| {
+                choice(ui, &mut form.captain.crew_limit, &[(0, "None"), (2, "2"), (4, "4"), (6, "6")]);
+            },
+        );
+    }
+
     pub(super) fn captain_page(&mut self, ui: &mut Ui) {
         let Some(mut form) = self.captain_form.take() else { return };
+        if form.editing.as_ref().is_some_and(|id| self.core.lock().thread(id).is_none()) {
+            return;
+        }
         let (mut save, mut cancel) = (false, false);
+        ui.add_space(44.0);
         let has_chief = self.has_chief();
         let editing = form.editing.is_some();
         let busy = form.editing.as_ref().is_some_and(|id| self.core.lock().thread(id).is_some_and(Thread::busy));
         if editing {
             egui::ScrollArea::vertical().id_salt("captain-form").auto_shrink(false).show(ui, |ui| {
                 column(ui, |ui| {
-                    ui.add_space(48.0);
-                    ui.horizontal(|ui| {
-                        sprite(ui, &form.captain.sprite, 48.0, Pose::Still);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("Captain settings").font(medium(18.0)).color(p().text));
-                            let about = if form.captain.chief {
-                                "Your lead agent can delegate to captains or work directly in a project."
-                            } else {
-                                "Each task runs in its own copy of a project."
-                            };
-                            ui.label(RichText::new(about).color(p().muted));
-                        });
-                    });
-                    let width = ui.available_width();
-                    ui.horizontal_wrapped(|ui| {
-                        let name_width = if width >= 480.0 { width * 0.4 } else { width };
-                        ui.vertical(|ui| {
-                            ui.set_width(name_width);
-                            field(ui, "Name", |ui| {
-                                let name = ui.add(text_field(egui::TextEdit::singleline(&mut form.captain.name)).desired_width(f32::INFINITY));
+                    let width = ui.available_width().min(540.0);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(width);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(RichText::new("Edit captain").font(medium(22.0)).color(p().text));
+                        ui.add_space(26.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 20.0;
+                            sprite(ui, &form.captain.sprite, 84.0, Pose::Still);
+                            ui.vertical(|ui| {
+                                ui.add_space(12.0);
+                                field_label(ui, "Name");
+                                let name = ui.add(text_field(egui::TextEdit::singleline(&mut form.captain.name)).hint_text("Captain name").desired_width(f32::INFINITY));
                                 self.hot.insert("captain-name", name.rect);
                             });
                         });
-                        let model_width = if width >= 480.0 { ui.available_width() } else { width };
-                        ui.allocate_ui_with_layout(egui::vec2(model_width, 0.0), Layout::top_down(Align::Min), |ui| {
-                            field(ui, "Model for captain and jobs", |ui| {
-                                ui.add_enabled_ui(!busy, |ui| self.pick_for(ui, &mut form.choice, true)).response.on_disabled_hover_text("Change the model after this turn");
+                        ui.add_space(22.0);
+                        characters(ui, &mut form);
+                        ui.add_space(20.0);
+                        field_label(ui, "Instructions");
+                        let job = ui.add(text_field(egui::TextEdit::multiline(&mut form.captain.job)).desired_rows(5).desired_width(f32::INFINITY).hint_text("What this captain should do"));
+                        self.hot.insert("captain-job", job.rect);
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Used from its next message. What it remembers stays.").size(12.0).color(p().faint));
+                        if !form.captain.chief {
+                            ui.add_space(22.0);
+                            field_label(ui, "Role");
+                            roles(ui, &mut form, |role| role.name != CHIEF);
+                        }
+                        ui.add_space(22.0);
+                        field_label(ui, "Skills");
+                        self.skills_field(ui, &mut form);
+                        ui.add_space(22.0);
+                        self.model_and_workers(ui, &mut form, busy);
+                        ui.add_space(8.0);
+                        notes_and_permissions(ui, &mut form);
+                        ui.add_space(26.0);
+                        let line = ui.cursor();
+                        ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let plain = |text, color| egui::Button::new(RichText::new(text).color(color)).frame_when_inactive(false).min_size(egui::vec2(0.0, 32.0));
+                            if ui.add(plain("Delete captain", p().danger)).clicked() {
+                                self.sidebar_hidden = false;
+                                ui.data_mut(|data| data.insert_temp(egui::Id::new(sidebar::DELETE), form.editing.clone().unwrap_or_default()));
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let named = !form.captain.name.trim().is_empty();
+                                let button = ui.add_enabled(named, primary_button("Save").min_size(egui::vec2(72.0, 32.0)));
+                                let button = button.on_disabled_hover_text("Give the captain a name");
+                                self.hot.insert("create-captain", button.rect);
+                                save = button.clicked();
+                                cancel = ui.add(plain("Cancel", p().muted)).clicked();
                             });
                         });
-                    });
-                    field(ui, "Character", |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for name in PICKS {
-                                let chosen = form.captain.sprite == name;
-                                let (rect, cell) = ui.allocate_exact_size(egui::Vec2::splat(40.0), Sense::click());
-                                ui.painter().rect_filled(rect, 8, row_fill(ui, &cell, chosen));
-                                if cell.has_focus() {
-                                    ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
-                                }
-                                sprites::paint(ui, rect.shrink(4.0), name, Pose::Still);
-                                cell.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, chosen, name));
-                                if cell.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                    form.captain.sprite = name.into();
-                                }
-                            }
-                        });
-                    });
-                    field(ui, "Job", |ui| {
-                        ui.add(text_field(egui::TextEdit::multiline(&mut form.captain.job)).desired_rows(2).desired_width(f32::INFINITY).hint_text("What this captain is for"));
-                    });
-                    field(ui, "Skills", |ui| {
-                        self.skills_field(ui, &mut form);
-                    });
-                    field(ui, "Standing notes, one per line", |ui| {
-                        ui.add(text_field(egui::TextEdit::multiline(&mut form.notes)).desired_rows(3).desired_width(f32::INFINITY).hint_text("Run only the tests for the files you changed."));
-                    });
-                    ui.add_space(12.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Crew limit per task").color(p().text));
-                        choice(ui, &mut form.captain.crew_limit, &[(0, "No crew"), (2, "2"), (4, "4"), (6, "6")]);
-                    });
-                    field(ui, "Without asking you", |ui| {
-                        for (label, on) in [
-                            ("Push and open or merge pull requests", &mut form.captain.push),
-                            ("Switch provider at a usage limit", &mut form.captain.switch),
-                            ("Resume by itself when a limit resets", &mut form.captain.resume),
-                        ] {
-                            switch_row(ui, label, "", on);
-                        }
-                    });
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Changes to the job, skills and notes apply from its next new session.").size(12.0).color(p().faint));
-                    ui.add_space(16.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let missing = form.captain.name.trim().is_empty().then_some("Give the captain a name");
-                        let ready = missing.is_none();
-                        let create = ui.add_enabled(ready, primary_button("Save"));
-                        self.hot.insert("create-captain", create.rect);
-                        save = create.clicked();
-                        cancel = ui.button("Cancel").clicked();
-                        if let Some(missing) = missing {
-                            ui.label(RichText::new(missing).size(12.0).color(p().warn));
-                        }
                     });
                     ui.add_space(24.0);
                 });
@@ -542,7 +628,6 @@ impl App {
             let slide = if ui.style().animation_time == 0.0 { 0.0 } else { (1.0 - anim) * 14.0 * form.step_dir };
             egui::ScrollArea::vertical().id_salt(("captain-wizard", form.step)).auto_shrink(false).show(ui, |ui| {
                 column(ui, |ui| {
-                    ui.add_space(44.0);
                     let col_max = ui.available_width().min(540.0);
                     ui.vertical(|ui| {
                         ui.set_max_width(col_max);
@@ -562,35 +647,9 @@ impl App {
                                     sprite(ui, &form.captain.sprite, 84.0, Pose::Still);
                                 });
                                 ui.add_space(22.0);
-                                let row_w = PICKS.len() as f32 * 42.0 + (PICKS.len() - 1) as f32 * 10.0;
-                                let lead = ((ui.available_width() - row_w) * 0.5).max(0.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
-                                    if lead > 0.0 {
-                                        ui.add_space((lead - 10.0).max(0.0));
-                                    }
-                                    for name in PICKS {
-                                        let chosen = form.captain.sprite == name;
-                                        let (rect, cell) = ui.allocate_exact_size(egui::Vec2::splat(42.0), Sense::click());
-                                        if chosen {
-                                            ui.painter().rect_filled(rect, 9, p().tint);
-                                            ui.painter().rect_stroke(rect, 9, Stroke::new(1.0, p().muted), egui::StrokeKind::Inside);
-                                        } else if cell.hovered() {
-                                            ui.painter().rect_filled(rect, 9, p().wash);
-                                        }
-                                        if cell.has_focus() {
-                                            ui.painter().rect_stroke(rect, 9, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
-                                        }
-                                        sprites::paint(ui, rect.shrink(5.0), name, Pose::Still);
-                                        cell.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, chosen, name));
-                                        if cell.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                            form.captain.sprite = name.into();
-                                        }
-                                    }
-                                });
+                                characters(ui, &mut form);
                                 ui.add_space(28.0);
-                                ui.label(RichText::new("Name").font(medium(12.0)).color(p().faint));
-                                ui.add_space(6.0);
+                                field_label(ui, "Name");
                                 let name = ui.add(
                                     text_field(egui::TextEdit::singleline(&mut form.captain.name))
                                         .hint_text("Captain name")
@@ -598,27 +657,8 @@ impl App {
                                 );
                                 self.hot.insert("captain-name", name.rect);
                                 ui.add_space(22.0);
-                                ui.label(RichText::new("Role").font(medium(12.0)).color(p().faint));
-                                ui.add_space(6.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                                    for role in ROLES.iter().filter(|role| role.name != CHIEF || !has_chief) {
-                                        let selected = form.captain.role == role.name;
-                                        let (fill, stroke, ink) = if selected {
-                                            (p().tint, Stroke::NONE, p().text)
-                                        } else {
-                                            (Color32::TRANSPARENT, Stroke::new(1.0, p().line), p().muted)
-                                        };
-                                        let chip = egui::Button::new(RichText::new(role.name).size(13.0).color(ink))
-                                            .fill(fill)
-                                            .stroke(stroke)
-                                            .corner_radius(CornerRadius::same(8))
-                                            .min_size(egui::vec2(0.0, 28.0));
-                                        if ui.add(chip).clicked() {
-                                            form.apply(role);
-                                        }
-                                    }
-                                });
+                                field_label(ui, "Role");
+                                roles(ui, &mut form, |role| role.name != CHIEF || !has_chief);
                                 ui.add_space(34.0);
                                 let line = ui.cursor();
                                 ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
@@ -643,8 +683,7 @@ impl App {
                                 });
                             } else {
                                 ui.add_space(14.0);
-                                ui.label(RichText::new("Job").font(medium(12.0)).color(p().faint));
-                                ui.add_space(6.0);
+                                field_label(ui, "Instructions");
                                 ui.add(
                                     text_field(egui::TextEdit::multiline(&mut form.captain.job))
                                         .desired_rows(3)
@@ -652,56 +691,12 @@ impl App {
                                         .hint_text("What this captain should do"),
                                 );
                                 ui.add_space(18.0);
-                                setting(
-                                    ui,
-                                    true,
-                                    |ui| label_with_note(ui, "Model", ""),
-                                    |ui| self.pick_for(ui, &mut form.choice, true),
-                                );
-                                setting(
-                                    ui,
-                                    false,
-                                    |ui| label_with_note(ui, "Workers at once", ""),
-                                    |ui| {
-                                        choice(ui, &mut form.captain.crew_limit, &[(0, "None"), (2, "2"), (4, "4"), (6, "6")]);
-                                    },
-                                );
+                                self.model_and_workers(ui, &mut form, false);
                                 ui.add_space(18.0);
-                                ui.label(RichText::new("Skills").font(medium(12.0)).color(p().faint));
-                                ui.add_space(6.0);
+                                field_label(ui, "Skills");
                                 self.skills_field(ui, &mut form);
                                 ui.add_space(20.0);
-                                let more_id = ui.id().with("captain-more-options");
-                                let more_open = ui.ctx().data(|d| d.get_temp::<bool>(more_id)).unwrap_or(false);
-                                let more_t = disclosure_openness(ui.ctx(), more_id, more_open);
-                                let more_resp = row_of(ui, 28.0, "Notes and permissions", false, 0.0, |ui| {
-                                    let (caret_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
-                                    disclosure_caret(ui, caret_rect, more_t, p().faint, 12.0);
-                                    ui.label(RichText::new("Notes and permissions").size(13.0).color(p().muted));
-                                });
-                                let next_more = if more_resp.clicked() { !more_open } else { more_open };
-                                if next_more != more_open {
-                                    ui.ctx().data_mut(|d| d.insert_temp(more_id, next_more));
-                                }
-                                disclosure_body(ui, more_id, next_more, |ui| {
-                                    ui.add_space(8.0);
-                                    ui.spacing_mut().item_spacing.y = 8.0;
-                                    ui.label(RichText::new("Standing notes, one per line").font(medium(12.5)).color(p().muted));
-                                    ui.add(
-                                        text_field(egui::TextEdit::multiline(&mut form.notes))
-                                            .desired_rows(3)
-                                            .desired_width(f32::INFINITY)
-                                            .hint_text("Run only the tests for the files you changed."),
-                                    );
-                                    ui.label(RichText::new("Without asking you").font(medium(12.5)).color(p().muted));
-                                    for (label, on) in [
-                                        ("Push and open or merge pull requests", &mut form.captain.push),
-                                        ("Switch provider at a usage limit", &mut form.captain.switch),
-                                        ("Resume by itself when a limit resets", &mut form.captain.resume),
-                                    ] {
-                                        switch_row(ui, label, "", on);
-                                    }
-                                });
+                                notes_and_permissions(ui, &mut form);
                                 ui.add_space(26.0);
                                 let line = ui.cursor();
                                 ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
@@ -755,6 +750,9 @@ impl App {
             self.open_thread(project, id);
         } else if !cancel {
             self.captain_form = Some(form);
+        } else if let Some(id) = form.editing {
+            let project = self.core.lock().thread(&id).map(|t| t.project.clone()).unwrap_or_default();
+            self.open_thread(project, id);
         }
     }
 
@@ -815,7 +813,7 @@ impl App {
             menu_rows(ui);
             ui.set_width(204.0);
             ui.spacing_mut().item_spacing.y = 1.0;
-            if menu_item(ui, icon::GEAR_SIX, "Captain settings", "", p().text).clicked() {
+            if menu_item(ui, icon::PENCIL_SIMPLE, "Edit captain", "", p().text).clicked() {
                 self.edit_captain(thread);
                 ui.close();
             }
@@ -879,7 +877,7 @@ impl App {
         let mut ordered = captains.to_vec();
         ordered.sort_by_key(|t| !t.captain.as_ref().is_some_and(|c| c.chief));
         let used: Vec<&str> = captains.iter().filter_map(|t| t.captain.as_ref()).map(|c| c.sprite.as_str()).collect();
-        let mut free = PICKS.iter().skip(1).filter(|art| !used.contains(*art)).cycle();
+        let mut free = PICKS.iter().filter(|art| **art != "leo" && !used.contains(*art)).cycle();
         let mut blocks: Vec<Result<&Thread, Box<(String, Captain)>>> = ordered.into_iter().map(Ok).collect();
         blocks.extend(proposals.into_iter().map(|(project, captain)| {
             let sprite = free.next().copied().unwrap_or(PICKS[1]).to_string();
@@ -1024,5 +1022,41 @@ mod tests {
         assert_eq!(form.step_dir, -1.0);
         assert_eq!(form.captain.name, "Nova");
         assert_eq!(form.captain.job, "Keep uploads fast.");
+    }
+
+    #[test]
+    fn saving_an_edited_captain_changes_it_and_returns_to_its_chat() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let old = Captain { name: "Iris".into(), role: "Reviewer".into(), sprite: "iris".into(), job: "Review.".into(), notes: vec!["Be brief.".into()], ..Default::default() };
+        let id = app.core.new_captain("", Provider::Claude, "default", None, old.clone());
+        let thread = app.core.lock().thread(&id).unwrap().clone();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let frame = |app: &mut App, events| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 2000.0));
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| app.captain_page(ui));
+        };
+        let click = |pos| [true, false].map(|pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        let edit = |app: &mut App, name: &str| {
+            app.edit_captain(&thread);
+            app.captain_form.as_mut().unwrap().captain.sprite = "boo".into();
+            app.captain_form.as_mut().unwrap().captain.name = name.into();
+            frame(app, vec![]);
+            let save = app.hot["create-captain"].center();
+            frame(app, vec![egui::Event::PointerMoved(save)]);
+            for event in click(save) {
+                frame(app, vec![event]);
+            }
+        };
+        edit(&mut app, "  ");
+        assert!(app.captain_form.is_some(), "a captain needs a name");
+        assert_eq!(app.core.lock().thread(&id).unwrap().captain.as_ref(), Some(&old));
+        edit(&mut app, "Ivy");
+        assert!(app.captain_form.is_none() && app.thread.as_ref() == Some(&id));
+        let want = Captain { name: "Ivy".into(), sprite: "boo".into(), ..old };
+        assert_eq!(app.core.lock().thread(&id).unwrap().captain.as_ref(), Some(&want));
     }
 }

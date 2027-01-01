@@ -138,12 +138,12 @@ fn vector(bytes: &[u8]) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_premultiplied([pixels.width() as usize, pixels.height() as usize], pixels.data()))
 }
 
-pub(super) fn tile_color(name: &str) -> Color32 {
-    let hash = name.bytes().fold(2_166_136_261_u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(16_777_619));
-    TILES[hash as usize % TILES.len()]
+pub(super) fn tile(painter: &egui::Painter, rect: egui::Rect, name: &str) {
+    painter.rect_filled(rect, 5.0, p().soft());
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, letter(name), medium(rect.height() * 0.62), p().text);
 }
 
-pub(super) fn letter(name: &str) -> String {
+fn letter(name: &str) -> String {
     name.chars().find(|c| c.is_alphanumeric()).map_or_else(|| "?".into(), |c| c.to_uppercase().collect())
 }
 
@@ -194,8 +194,7 @@ impl App {
                 egui::Image::from_texture(&*texture).corner_radius(4).paint_at(ui, egui::Rect::from_center_size(rect.center(), fitted));
             }
             ProjectIcon::Loading(_) | ProjectIcon::Missing => {
-                ui.painter().rect_filled(rect, 5.0, tile_color(&project.name));
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, letter(&project.name), medium(size * 0.62), Color32::WHITE);
+                tile(ui.painter(), rect, &project.name);
             }
         }
         response
@@ -242,7 +241,6 @@ mod tests {
 
     #[test]
     fn a_name_always_gets_the_same_tile() {
-        assert_eq!(tile_color("leo-code"), tile_color("leo-code"));
         assert_eq!(letter("-leo"), "L");
         assert_eq!(letter("--"), "?");
     }

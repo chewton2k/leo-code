@@ -695,7 +695,7 @@ impl App {
             let width = (ui.available_width() - 40.0).clamp(240.0, 430.0);
             ui.add_space((ui.available_height() * 0.14).max(24.0));
             ui.vertical_centered(|ui| {
-                sprites::sprite(ui, "leo", 48.0, sprites::Pose::Still);
+                app_mark(ui, 48.0);
                 ui.add_space(10.0);
                 ui.label(RichText::new("Welcome to Leo").font(medium(18.0)).color(p().text));
                 ui.add_space(8.0);
@@ -845,7 +845,7 @@ impl App {
                     sprites::sprite(ui, &c.sprite, 64.0, sprites::Pose::Still);
                 }
                 None => {
-                    sprites::sprite(ui, "leo", 48.0, sprites::Pose::Still);
+                    app_mark(ui, 48.0);
                 }
             }
             ui.add_space(12.0);
@@ -1214,16 +1214,20 @@ impl App {
         Frame::new().inner_margin(Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.horizontal_centered(|ui| {
-                if self.sidebar_hidden {
-                    ui.add_space((sidebar::toggle_x(ui) - ui.cursor().left()).max(0.0));
-                    self.sidebar_toggle(ui);
-                }
+                ui.add_space(sidebar::under_toggle(ui));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(under_toggles(ui));
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let compact = ui.available_width() < 275.0;
                     if let Some(t) = t {
                         self.thread_menu(ui, t, compact);
+                    }
+                    if let Some(captain) = t.filter(|t| State::is_captain_lead(t)) {
+                        let edit = toggle_button(ui, icon::PENCIL_SIMPLE, "Edit captain", "", false);
+                        self.hot.insert("edit-captain", edit.rect);
+                        if edit.clicked() {
+                            self.edit_captain(captain);
+                        }
                     }
                     if !compact || t.is_none() {
                         if t.is_none() {

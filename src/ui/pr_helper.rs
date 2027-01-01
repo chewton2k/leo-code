@@ -1,15 +1,15 @@
 use super::*;
-use crate::core::pr_helper::{self as helper, Action, Answer, Delta, Preview, Session, Severity, Target};
+use crate::core::pr_helper::{self as helper, Action, Answer, Delta, Preview, Session, Target};
 use crate::core::{Finding, ReviewFile};
 use crate::git::{CheckState, FileChange, Pr};
 use crate::github::{self, CheckLog, PullInfo};
 use activity::heading;
 use details::take;
 use egui::AtomExt as _;
-use sprites::{Pose, sprite};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use views::{FixLook, IssueView, Sub, check_mark, fix_button, fix_retry, matching, merge_fix_warning};
+use views::{FixLook, IssueView, Sub, branch_thread, check_mark, fix_button, fix_retry, matching, merge_fix_warning};
 
+mod answer;
 mod views;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,9 +90,8 @@ struct Detail {
     error: Option<String>,
     tab: DetailTab,
     open_files: HashMap<(usize, String), bool>,
-    open_notes: HashMap<(usize, String), bool>,
     fixed_open: bool,
-    review_scroll_to: Option<(usize, String)>,
+    review_scroll_to: Option<(usize, String, review::LineAt)>,
     question: String,
     choice: Option<composer::Choice>,
     finding: Option<(usize, usize)>,
@@ -356,9 +355,13 @@ fn compose_frame() -> Frame {
     Frame::new().stroke(Stroke::new(1.0, p().line)).fill(p().raised).corner_radius(12).inner_margin(Margin::symmetric(10, 8))
 }
 
-
 fn resolve_request(base: &str) -> String {
     format!("This branch conflicts with `{base}`. Fetch `origin/{base}`, merge it into this branch and resolve the conflicts, keeping what both sides meant to do. Run the checks that cover the files you touched, then commit the merge. Do not push: I will review it first.")
+}
+
+fn entry(pull: &PullInfo) -> github::Entry {
+    let pr = &pull.pr;
+    github::Entry { pull: true, number: pr.number, title: pr.title.clone(), tag: String::new(), url: pr.url.clone() }
 }
 
 fn review_word(state: &str) -> (&'static str, Color32, &'static str) {
@@ -405,8 +408,7 @@ fn detail_meta(ui: &mut Ui, pull: &PullInfo) {
         if pull.files > 0 {
             ui.label(RichText::new(format!("{} file{}", pull.files, if pull.files == 1 { "" } else { "s" })).size(11.5).color(p().faint));
         }
-        ui.label(RichText::new(format!("+{}", pull.added)).font(mono(11.5)).color(p().good));
-        ui.label(RichText::new(format!("−{}", pull.removed)).font(mono(11.5)).color(p().bad));
+        ui.label(ui.painter().layout_job(line_counts(pull.added as usize, pull.removed as usize)));
     });
 }
 
@@ -553,15 +555,22 @@ fn section_end(ui: &mut Ui) {
     ui.add_space(8.0);
 }
 
-fn bubble(ui: &mut Ui, text: &str) {
-    let width = ui.available_width() * 0.85;
-    ui.with_layout(Layout::top_down(Align::Max), |ui| {
-        Frame::new().fill(p().tint).corner_radius(12).inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
-            ui.set_max_width(width);
-            ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p().text)).wrap());
+fn answer_head(ui: &mut Ui, title: &str, by: Provider, made: &str) {
+    let text = ui.painter().layout_no_wrap(made.to_owned(), egui::FontId::proportional(12.0), p().faint);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        blot(ui, 18.0, p().text);
+        let room = ui.available_width() - text.size().x - 13.0 - 6.0 - 8.0;
+        ui.vertical(|ui| {
+            ui.set_width(room.max(60.0));
+            ui.add(egui::Label::new(RichText::new(title).font(strong(13.0)).color(p().text)).selectable(true).wrap());
         });
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add(provider_logo(by, 13.0));
+        ui.label(text);
     });
 }
+
 fn add_to_chat(ui: &mut Ui, app: &mut App, number: u64, who: &str, body: &str) {
     let button = egui::Button::new(RichText::new("Add to chat").size(12.0).color(p().muted)).frame(false);
     if ui.add_enabled(!body.is_empty(), button).on_hover_text("Quote this in the message box").clicked() {
@@ -746,7 +755,7 @@ fn pull_loading(ui: &mut Ui, asking: bool, box_height: f32) {
 fn guide(ui: &mut Ui, working: bool, text: &str) {
     ui.add_space(10.0);
     ui.horizontal(|ui| {
-        sprite(ui, "leo", 36.0, if working { Pose::Working } else { Pose::Still });
+        blot(ui, 24.0, if working { p().agent } else { p().muted });
         ui.add(egui::Label::new(RichText::new(text).color(if working { p().agent } else { p().muted })).wrap());
     });
 }
@@ -754,11 +763,22 @@ fn guide(ui: &mut Ui, working: bool, text: &str) {
 impl Browser {
     pub(super) fn showing(&self, project: &str, url: &str) -> bool {
         let owned = self.owner.as_ref().is_some_and(|(id, thread)| id == project && thread.is_none());
-        let open = self.issue.as_ref().map(IssueView::url).or(self.detail.as_ref().and_then(|d| d.url.as_deref()));
-        owned && open.is_some_and(|open| open.eq_ignore_ascii_case(url))
+        owned && self.open_url().is_some_and(|open| open.eq_ignore_ascii_case(url))
     }
 
-    fn sync(&mut self, project: String, thread: Option<String>) {
+    pub(super) fn belongs(&self, project: Option<String>, thread: &Option<String>) -> bool {
+        self.owner.as_ref().is_some_and(|(id, of)| Some(id) == project.as_ref() && of == thread)
+    }
+
+    pub(super) fn open_url(&self) -> Option<String> {
+        self.issue.as_ref().map(IssueView::url).or(self.detail.as_ref().and_then(|d| d.url.as_deref())).map(str::to_owned)
+    }
+
+    pub(super) fn close_open(&mut self) {
+        (self.detail, self.issue) = (None, None);
+    }
+
+    pub(super) fn sync(&mut self, project: String, thread: Option<String>) {
         let owner = Some((project, thread));
         if owner != self.owner {
             let mut kept = std::mem::take(&mut self.kept);
@@ -926,6 +946,7 @@ impl Browser {
 
 impl Detail {
     fn show(&mut self, ui: &mut Ui, app: &mut App, target: Target) -> bool {
+        app.poll_branch(ui.ctx());
         if let Some(sub) = self.sub.clone() {
             if self.sub_header(ui, &sub) {
                 self.sub = None;
@@ -1173,7 +1194,7 @@ impl Detail {
                     self.primary_action(ui, app, pull);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let label = egui::Button::new((ico(icon::CARET_LEFT).size(14.0).color(p().muted), RichText::new(format!("{place} {number}")).size(12.5).color(p().muted)))
+                    let label = egui::Button::new((ico(icon::CARET_LEFT).size(14.0).color(p().muted), RichText::new(format!("{place} {number}")).size(12.5).color(p().muted).atom_shrink(true)))
                         .frame(false)
                         .truncate()
                         .min_size(egui::vec2(0.0, 28.0));
@@ -1218,14 +1239,12 @@ impl Detail {
                 self.confirm_merge = Some((pull.pr.number, pull.pr.head.clone()));
             }
         } else if pull.pr.conflicting && pull.pr.state == "OPEN" {
-            let thread = matching(app, pull);
+            let thread = branch_thread(app, pull);
             let busy = thread.as_ref().is_some_and(|t| app.core.lock().working(&t.id));
             let base = &pull.pr.base;
             let plain = !base.is_empty() && !base.starts_with('-') && base.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c));
             let why = if pull.pr.fork {
                 Some("This pull request comes from a fork, so resolve the conflicts yourself.")
-            } else if thread.is_none() {
-                Some("Open this pull request's branch thread to resolve the conflicts.")
             } else if busy {
                 Some("Waiting for the agent to finish")
             } else if !plain {
@@ -1234,16 +1253,25 @@ impl Detail {
                 None
             };
             let response = ui.add_enabled(why.is_none(), outline(icon::WARNING, "Resolve conflicts", p().warn));
-            let response = response.on_hover_text("This branch's agent merges the base branch and fixes the conflicts. You review before pushing.");
+            let response = response.on_hover_text(match &thread {
+                Some(_) => "This branch's agent merges the base branch and fixes the conflicts. You review before pushing.",
+                None => "Starts an agent on this branch that merges the base branch and fixes the conflicts. You review before pushing.",
+            });
             let response = match why {
                 Some(why) => response.on_disabled_hover_text(why),
                 None => response,
             };
-            if response.clicked()
-                && let Some(t) = thread
-            {
-                app.core.send(&t.id, &resolve_request(base));
-                app.toast_as(Tone::Good, "Sent to this branch's thread");
+            if response.clicked() {
+                match thread {
+                    Some(t) => {
+                        app.core.send(&t.id, &resolve_request(base));
+                        app.toast_as(Tone::Good, "Sent to this branch's thread");
+                        if app.thread.as_ref() != Some(&t.id) {
+                            app.open_thread(t.project, t.id);
+                        }
+                    }
+                    None => app.start_asking(ui.ctx(), entry(pull), issues::Ask { pull: pull.pr.clone(), request: resolve_request(base), fixing: None }),
+                }
             }
         }
     }
@@ -1654,18 +1682,23 @@ impl Detail {
         section_head(ui, icon::SPARKLE, "Agent answers", 0, |ui| audience(ui, icon::LOCK_SIMPLE, "Only you"));
         for (index, answer) in state.answers.iter().enumerate() {
             ui.push_id(index, |ui| {
-                bubble(ui, if answer.question.is_empty() { answer.action.label() } else { &answer.question });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.add(provider_logo(answer.by, 13.0));
-                    ui.label(RichText::new(answer.by.short_label()).font(medium(12.5)).color(p().text));
-                });
-                ui.add_space(2.0);
+                if index > 0 {
+                    ui.separator();
+                    ui.add_space(14.0);
+                }
+                let made = state.made.get(&index).map_or_else(
+                    || answer.by.short_label().to_string(),
+                    |(model, at)| {
+                        let model = if matches!(model.as_str(), "" | "default") { answer.by.short_label().into() } else { crate::state::model_label(&app.core.lock(), model) };
+                        format!("{} · {}", github::one_line(&model, 28), agents::short_age(crate::core::unix_now(), *at))
+                    },
+                );
+                answer_head(ui, if answer.question.is_empty() { answer.action.label() } else { &answer.question }, answer.by, &made);
+                ui.add_space(8.0);
                 if answer.action == Action::Review {
                     focus |= self.review_answer(ui, ReviewCall { app, target, pull, session, state, index, busy, start });
                 } else {
-                    focus |= self.answer(ui, app, pull, state, index, answer);
+                    focus |= self.answer(ui, app, target, pull, state, index);
                 }
             });
             ui.add_space(14.0);
@@ -2011,7 +2044,7 @@ impl Detail {
                 if let Some(note) = file.note {
                     ui.add(egui::Label::new(tag(note)).wrap());
                 }
-                review::diff_rows(ui, store.with(idx), &file.lines, &file.nums, &[], |_, _| {});
+                review::diff_rows(ui, store.with(idx), &file.lines, &file.nums, &HashMap::new());
             });
             if let Some((answer_idx, answer)) = review {
                 let dismissed = state.dismissed.get(&answer_idx);
@@ -2022,8 +2055,8 @@ impl Detail {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.label(RichText::new(word).font(medium(12.0)).color(color));
                         ui.label(RichText::new(format!("line {} · from review", issue.line)).size(12.0).color(p().muted));
-                        if let Some((delta_word, delta_color)) = delta_style(issue.delta) {
-                            ui.label(RichText::new(delta_word).font(medium(11.5)).color(delta_color));
+                        if let Some(word) = delta_word(issue.delta).filter(|_| answer.repeat) {
+                            ui.label(RichText::new(word).font(medium(12.0)).color(p().faint));
                         }
                     });
                     ui.add(egui::Label::new(RichText::new(github::clean_text(&issue.comment, 2000)).color(p().text)).wrap());
@@ -2118,9 +2151,8 @@ impl Detail {
                 let extra_issue = extra.and_then(|e| e.issues.get(i));
                 let title = extra_issue.map(|e| e.title.clone()).unwrap_or_default();
                 let suggestion = extra_issue.and_then(|e| e.suggestion.clone()).filter(|s| !s.is_empty());
-                let status = delta_style(issue.delta).map(|(label, color)| {
-                    let tip = issue.moved_from.filter(|_| issue.delta == Delta::Moved).map(|from| format!("Moved from line {from}"));
-                    (label, color, tip)
+                let status = delta_word(issue.delta).filter(|_| answer.repeat).map(|word| {
+                    (word, issue.moved_from.filter(|_| issue.delta == Delta::Moved).map(|from| format!("Moved from line {from}")))
                 });
                 let finding = Finding {
                     path: issue.file.clone(),
@@ -2146,84 +2178,73 @@ impl Detail {
         let verdict = if open_count > 0 {
             None
         } else if !answer.issues.is_empty() {
-            Some((p().tint, p().muted, icon::MINUS_CIRCLE, "All findings dismissed"))
+            Some((p().muted, icon::MINUS_CIRCLE, "All findings dismissed"))
         } else if fixed_count > 0 {
-            Some((p().good.gamma_multiply(0.14), p().good, icon::CHECK_CIRCLE, "All findings fixed"))
+            Some((p().good, icon::CHECK_CIRCLE, "All findings fixed"))
         } else {
             None
         };
         let summary_text = extra.map(|e| e.summary.as_str()).unwrap_or_default();
-        let fix_target = matching(call.app, call.pull);
+        let fix_target = branch_thread(call.app, call.pull);
         let active_fix = fix_target
             .as_ref()
             .and_then(|t| helper::active_fix_turn(&call.app.core.lock(), t, call.pull.pr.number));
         let active_ref = active_fix.as_ref().map(|(id, turn)| (id.as_str(), *turn));
         let (fix_enabled, fix_tip) = match &fix_target {
-            None => (false, "Open this pull request's branch thread to fix it."),
             _ if call.pull.pr.state != "OPEN" => (false, "This pull request is no longer open."),
+            None if call.pull.pr.fork => (false, "This pull request comes from a fork. Start a thread from it to fix this."),
+            None => (true, "Starts an agent on this branch. leo commits the fix and you push it"),
             Some(t) if !crate::core::pulls::may_watch(t) => (false, "leo does not run fixes in this kind of thread."),
             Some(t) if !call.app.core.lock().settings.prefs(t.provider).enabled => (false, "This provider is turned off in Settings."),
             Some(t) if !t.queue.is_empty() || t.resume_at.is_some() || call.app.core.lock().working(&t.id) => (false, "Waiting for the agent to finish"),
             Some(t) if t.uncommitted() => (false, "Commit or discard changes before fixing."),
-            Some(_) if call.pull.pr.fork => (true, "Send this finding to the branch's thread. This PR is from a fork, so you review, commit and push the fix"),
-            Some(_) => (true, "Send this finding to the branch's thread. leo commits the fix and you push it"),
+            Some(_) if call.pull.pr.fork => (true, "Sends this to the branch's thread. This PR is from a fork, so you review, commit and push the fix"),
+            Some(_) => (true, "Sends this to the branch's thread. leo commits the fix and you push it"),
         };
 
         let mut focus = false;
-        let mut jump = None;
         let mut actions = Vec::new();
-        let scroll_to = self.review_scroll_to.take_if(|(at, _)| *at == index).map(|(_, path)| path);
-        let has_any_primary = summary_comments.iter().any(|c| c.severity != Severity::Note);
+        let items: Vec<review::CommentItem<'_>> = visible_entries
+            .iter()
+            .map(|(id, finding, status)| review::CommentItem {
+                id: *id,
+                finding,
+                status: status.clone(),
+                fix_enabled,
+                fix_tip,
+                fix: if call.state.sent_fix(index, *id, active_ref) {
+                    review::FixState::Fixing
+                } else if fix_target.as_ref().is_some_and(|t| call.state.fixed(index, *id, t, &call.pull.pr.head)) {
+                    review::FixState::Fixed
+                } else {
+                    review::FixState::Open
+                },
+            })
+            .collect();
 
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 10.0;
-            review::summary_card(
-                ui,
-                &review::SummaryView {
-                    by: answer.by,
-                    state: summary_state,
-                    running: false,
-                    verdict,
-                    detail: "",
-                    summary: summary_text,
-                    files: &files,
-                    comments: &summary_comments,
-                },
-                &mut jump,
-            );
-            for (file_idx, file) in files.iter().enumerate() {
-                let items: Vec<review::CommentItem<'_>> = visible_entries
-                    .iter()
-                    .filter(|(_, f, _)| f.path == file.path)
-                    .map(|(cid, finding, status)| review::CommentItem {
-                        id: *cid,
-                        finding,
-                        status: status.clone(),
-                        fix_enabled,
-                        fix_tip,
-                        sent: call.state.sent_fix(index, *cid, active_ref),
-                    })
-                    .collect();
-                let full = loaded.as_ref().and_then(|d| d.0.get(file_idx)).filter(|f| f.path == file.path && !f.lines.is_empty());
-                if full.is_none() && file.lines.is_empty() && items.is_empty() {
-                    continue;
-                }
-                let file_findings: Vec<&Finding> = items.iter().map(|c| c.finding).collect();
-                let default_open = review::file_open_default(file, &file_findings, file_idx == 0, has_any_primary);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            review::summary_card(ui, &review::SummaryView { state: summary_state, running: false, verdict, detail: "", summary: summary_text, files: &files, comments: &summary_comments });
+            review::findings_list(ui, ui.id().with(("pr-findings", &call.pull.pr.url, index)), &items, &mut actions);
+            if !files.is_empty() {
+                ui.add_space(14.0);
+                review::part_title(ui, "Files");
+                ui.add_space(8.0);
+            }
+            for (at, file) in files.iter().enumerate() {
+                let on_file: Vec<review::CommentItem<'_>> = items.iter().filter(|i| i.finding.path == file.path).cloned().collect();
+                let full = loaded.as_ref().and_then(|d| d.0.get(at)).filter(|f| f.path == file.path && !f.lines.is_empty());
                 let key = (index, file.path.clone());
-                let open = self.open_files.get(&key).copied().unwrap_or(default_open);
-                let notes_open = self.open_notes.get(&key).copied().unwrap_or(false);
+                let open = self.open_files.get(&key).copied().unwrap_or(false);
                 let card_id = ui.make_persistent_id(("pr-review-file", &call.pull.pr.url, index, &file.path));
-                if scroll_to.as_deref() == Some(file.path.as_str()) {
-                    ui.scroll_to_rect(egui::Rect::from_min_size(ui.cursor().min, egui::vec2(0.0, 0.0)), Some(Align::TOP));
+                let here = self.review_scroll_to.take_if(|(at, path, _)| *at == index && *path == file.path).map(|(.., line)| line);
+                let mut card = review::FileCardState { open, scroll_to: here, full };
+                review::file_diff_card(ui, card_id, file, &on_file, &mut card);
+                if let Some(line) = card.scroll_to {
+                    self.review_scroll_to = Some((index, file.path.clone(), line));
                 }
-                let mut card_state = review::FileCardState { open, notes_open, full };
-                review::file_diff_card(ui, card_id, answer.by, file, &items, &mut card_state, &mut actions);
-                if card_state.open != open {
-                    self.open_files.insert(key.clone(), card_state.open);
-                }
-                if card_state.notes_open != notes_open {
-                    self.open_notes.insert(key, card_state.notes_open);
+                if card.open != open {
+                    self.open_files.insert(key, card.open);
                 }
             }
             if !answer.fixed.is_empty() {
@@ -2231,11 +2252,12 @@ impl Detail {
                 fixed_findings_card(ui, fixed_id, &answer.fixed, &mut self.fixed_open);
             }
             if !answer.issues.is_empty() {
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if let Some(url) = call.state.posted.get(&index) {
                             ui.hyperlink_to("Posted on GitHub", url);
-                        } else if !call.state.posting && ui.add(primary_button("Post to GitHub")).clicked() {
+                        } else if !call.state.posting && ui.add(secondary_button("Post to GitHub")).clicked() {
                             let mut preview = Preview::new(call.pull.clone(), index, answer);
                             if let Some(dismissed) = dismissed {
                                 for &d in dismissed {
@@ -2251,25 +2273,55 @@ impl Detail {
             }
         });
 
-        if let Some(path) = jump {
-            actions.push(review::CardAction::JumpFile(path));
-        }
         for action in actions {
             match action {
-                review::CardAction::Fix(idx) => {
-                    if fix_enabled
-                        && let Some(t) = &fix_target
-                        && let Some(issue) = answer.issues.get(idx)
-                    {
-                        let extra_issue = extra.and_then(|e| e.issues.get(idx));
-                        let (session, core, thread_id, ctx) = (call.session.clone(), call.app.core.clone(), t.id.clone(), ui.ctx().clone());
-                        call.app.core.fix_pull_finding(&t.id, &call.target.cwd, &call.pull.pr, &helper::pr_fix_text(issue, extra_issue), move || {
-                            let turn = core.lock().thread(&thread_id).and_then(|t| t.harness.pull.fixing.as_ref().map(|f| f.turn));
-                            if let Some(turn) = turn {
-                                session.lock().unwrap().record_sent_fix(index, idx, thread_id, turn);
+                review::CardAction::Fix(_) | review::CardAction::FixAll => {
+                    let wanted: Vec<usize> = match action {
+                        review::CardAction::Fix(id) => vec![id],
+                        _ => items.iter().filter(|i| i.fix == review::FixState::Open).map(|i| i.id).collect(),
+                    };
+                    let extra_of = |id: usize| extra.and_then(|e| e.issues.get(id));
+                    if !fix_enabled {
+                        continue;
+                    }
+                    let (mut text, mut ids) = (String::new(), vec![]);
+                    for id in wanted {
+                        let Some(issue) = answer.issues.get(id) else { continue };
+                        let one = helper::pr_fix_text(issue, extra_of(id));
+                        if !ids.is_empty() && text.len() + one.len() + 2 > github::FINDINGS_CAP {
+                            break;
+                        }
+                        if !ids.is_empty() {
+                            text.push_str("\n\n");
+                        }
+                        text.push_str(&one);
+                        ids.push(id);
+                    }
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    let (session, core, ctx) = (call.session.clone(), call.app.core.clone(), ui.ctx().clone());
+                    let started = move |thread: String| {
+                        let turn = core.lock().thread(&thread).and_then(|t| t.harness.pull.fixing.as_ref().map(|f| f.turn));
+                        if let Some(turn) = turn {
+                            let mut session = session.lock().unwrap();
+                            for id in ids {
+                                session.record_sent_fix(index, id, thread.clone(), turn);
                             }
-                            ctx.request_repaint();
-                        });
+                        }
+                        ctx.request_repaint();
+                    };
+                    if let Some(t) = &fix_target {
+                        let (folder, thread) = (thread_dir(&call.app.core.lock(), t), t.id.clone());
+                        call.app.core.fix_pull_finding(&t.id, &folder, &call.pull.pr, &text, move || started(thread));
+                    } else {
+                        let ask = issues::Ask { pull: call.pull.pr.clone(), request: text, fixing: Some(Box::new(started)) };
+                        call.app.start_asking(ui.ctx(), entry(call.pull), ask);
+                    }
+                }
+                review::CardAction::OpenThread => {
+                    if let Some(t) = &fix_target {
+                        call.app.open_thread(t.project.clone(), t.id.clone());
                     }
                 }
                 review::CardAction::Ask(idx) => {
@@ -2286,16 +2338,17 @@ impl Detail {
                     ui.ctx().copy_text(text);
                     call.app.toast_as(Tone::Good, "Copied suggestion");
                 }
-                review::CardAction::JumpFile(path) => {
+                review::CardAction::JumpFile(path, line) => {
                     self.open_files.insert((index, path.clone()), true);
-                    self.review_scroll_to = Some((index, path));
+                    self.review_scroll_to = Some((index, path, line));
                 }
             }
         }
         focus
     }
 
-    fn answer(&mut self, ui: &mut Ui, app: &mut App, pull: &Arc<PullInfo>, state: &Session, index: usize, answer: &Answer) -> bool {
+    fn answer(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, state: &Session, index: usize) -> bool {
+        let answer = &state.answers[index];
         let stale = answer.head != pull.pr.head;
         if stale {
             ui.colored_label(p().warn, "This PR has new commits since this answer.");
@@ -2306,8 +2359,18 @@ impl Detail {
         if answer.skipped > 0 {
             ui.label(RichText::new(format!("Findings left out: {}", answer.skipped)).size(12.0).color(p().muted));
         }
-        inert(ui, &mut app.side_md, &format!("pull-answer-{index}"), &github::without_links(&github::clean_text(&answer.text, 32_000)));
-        ui.add_space(4.0);
+        let text = github::clean_text(&answer.text, 32_000);
+        let shaped = matches!(answer.action, Action::Explain | Action::Ask(_)) && {
+            if answer.action == Action::Explain && !stale {
+                self.ensure_diff(ui, target, pull);
+            }
+            let diff = self.diff.as_ref().filter(|_| !stale).and_then(|d| d.as_ref().ok()).cloned();
+            answer::show(ui, ui.id().with(("pull-answer", &pull.pr.url, index)), &text, diff.as_ref().map_or(&[], |d| &d.0))
+        };
+        if !shaped {
+            inert(ui, &mut app.side_md, &format!("pull-answer-{index}"), &github::without_links(&text));
+        }
+        ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             if answer.action == Action::Describe && ui.button("Copy").clicked() {
                 ui.ctx().copy_text(answer.text.clone());
@@ -2394,75 +2457,41 @@ fn merge_review_files(extra: Option<&helper::ReviewExtra>, issues: &[helper::Iss
 
 fn fixed_findings_card(ui: &mut Ui, id: egui::Id, fixed: &[helper::FixedIssue], open: &mut bool) {
     let openness = disclosure_openness(ui.ctx(), id, *open);
-    Frame::new()
-        .fill(p().raised)
-        .stroke(Stroke::new(1.0, p().line.gamma_multiply(0.8)))
-        .corner_radius(14)
-        .show(ui, |ui| {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), Sense::click());
+    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p().line));
+    let label = format!("{} fixed since the last review", fixed.len());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, *open, &label));
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(rect.shrink2(egui::vec2(0.0, 1.0)), 8, p().wash);
+    }
+    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(4.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+    row.spacing_mut().item_spacing.x = 8.0;
+    let (caret, _) = row.allocate_exact_size(egui::vec2(14.0, 18.0), Sense::hover());
+    disclosure_caret(&mut row, caret, openness, p().faint, 12.0);
+    row.label(ico(icon::CHECK_CIRCLE).size(14.0).color(p().good));
+    row.add(egui::Label::new(RichText::new(label).size(13.0).color(p().muted)).truncate().selectable(false));
+    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        *open = !*open;
+    }
+    disclosure_body(ui, id, *open, |ui| {
+        Frame::new().inner_margin(Margin { left: 26, right: 0, top: 4, bottom: 8 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let (row_rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), Sense::click());
-            let label = format!("Fixed finding{}", review::plural(fixed.len()));
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, *open, &label));
-            if resp.hovered() || resp.has_focus() {
-                ui.painter().rect_filled(
-                    row_rect,
-                    CornerRadius { nw: 14, ne: 14, sw: if *open { 0 } else { 14 }, se: if *open { 0 } else { 14 } },
-                    p().wash,
-                );
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for item in fixed {
+                ui.add(egui::Label::new(RichText::new(github::clean_text(&item.comment, 2000)).size(13.0).color(p().muted)).wrap());
+                ui.add(egui::Label::new(RichText::new(format!("{}:{}", item.file, item.line)).font(mono(12.0)).color(p().faint)).wrap());
+                ui.add_space(8.0);
             }
-            let inner = row_rect.shrink2(egui::vec2(14.0, 0.0));
-            let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
-            rui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(if *open { "Hide" } else { "Show" }).size(11.5).color(p().faint));
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 7.0;
-                    let (caret_r, _) = ui.allocate_exact_size(egui::vec2(14.0, 16.0), Sense::hover());
-                    disclosure_caret(ui, caret_r, openness, p().faint, 12.0);
-                    super::chip(ui, &fixed.len().to_string(), p().good, p().good.gamma_multiply(0.12));
-                    ui.add(egui::Label::new(RichText::new(&label).size(12.5).color(p().muted)).truncate().selectable(false));
-                });
-            });
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                *open = !*open;
-            }
-            disclosure_body(ui, id, *open, |ui| {
-                ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().min.y, Stroke::new(1.0, p().line));
-                Frame::new()
-                    .fill(p().page)
-                    .corner_radius(CornerRadius { nw: 0, ne: 0, sw: 13, se: 13 })
-                    .inner_margin(Margin::symmetric(14, 10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 8.0;
-                        for item in fixed {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 18.0), Sense::hover());
-                                ui.painter().circle_filled(egui::pos2(dot_rect.center().x, dot_rect.top() + 8.0), 3.5, p().good);
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.set_max_width(ui.available_width());
-                                    ui.add(egui::Label::new(RichText::new(github::clean_text(&item.comment, 2000)).size(12.5).color(p().muted)).wrap());
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 2.0);
-                                        ui.add(egui::Label::new(RichText::new(format!("{}:{}", item.file, item.line)).font(mono(11.0)).color(p().faint)).wrap());
-                                        ui.label(RichText::new("Fixed").font(medium(11.0)).color(p().good));
-                                    });
-                                });
-                            });
-                        }
-                    });
-            });
         });
+    });
 }
 
-fn delta_style(delta: Delta) -> Option<(&'static str, Color32)> {
+fn delta_word(delta: Delta) -> Option<&'static str> {
     match delta {
         Delta::Plain => None,
-        Delta::New => Some(("New", p().bad)),
-        Delta::Back => Some(("Back", p().orange)),
-        Delta::Moved => Some(("Moved", p().faint)),
+        Delta::New => Some("New"),
+        Delta::Back => Some("Back"),
+        Delta::Moved => Some("Moved"),
     }
 }
 
@@ -2545,6 +2574,7 @@ fn confirm(ctx: &egui::Context, preview: &mut Preview, answer: &Answer, cleaned:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::pr_helper::Severity;
 
     fn pull() -> PullInfo {
         PullInfo {
@@ -2723,8 +2753,8 @@ mod tests {
             );
             let finding = draw(&mut app, &mut browser, width);
             assert!(
-                finding.contains("1 Bug")
-                    && finding.contains("read only")
+                finding.contains("Needs attention, 1 bug")
+                    && !finding.contains("New")
                     && finding.contains("Starts background job")
                     && finding.contains("Empty selection runs")
                     && finding.contains("Suggested change")
@@ -3030,6 +3060,32 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_finds_the_thread_that_works_on_its_branch() {
+        let dir = crate::core::tests::TestDir::new();
+        let mut info = pull();
+        info.pr.branch = "topic".into();
+        let (mut app, ..) = opened(&dir, info.clone(), DetailTab::Summary, Default::default());
+        let project = app.project.clone().unwrap();
+        let found = |app: &App| branch_thread(app, &info).map(|t| t.id);
+        let there = app.core.new_thread(&project, Provider::Codex, "default", None);
+        app.core.edit(&there, |t| t.cwd = Some("/r/.leo/worktrees/fox".into()));
+        assert_eq!(found(&app), None);
+        app.core.update(|st| { st.worktree_branches.insert("/r/.leo/worktrees/fox".into(), "topic".into()); });
+        assert_eq!(found(&app), Some(there.clone()));
+        app.core.edit(&there, |t| t.walled = true);
+        assert_eq!(found(&app), None);
+
+        let folder = app.core.new_thread(&project, Provider::Codex, "default", None);
+        app.core.edit(&folder, |t| t.harness.from = Some(crate::state::BranchFrom { name: "topic".into(), pull: Some(42), fork: false, url: info.pr.url.clone() }));
+        assert_eq!(found(&app), None);
+        app.editor.branch_root = app.git_dir();
+        app.editor.branch = Some("topic".into());
+        assert_eq!(found(&app), Some(folder));
+        app.editor.branch = Some("main".into());
+        assert_eq!(found(&app), None);
+    }
+
+    #[test]
     fn findings_states_render_repeat_first_clean_and_stale() {
         let dir = crate::core::tests::TestDir::new();
         let core = dir.core();
@@ -3111,17 +3167,18 @@ mod tests {
             s.review_extras.clear();
         }
         let repeat = draw(&mut app, &mut browser, 320.0);
-        for expected in ["Needs attention", "2 Bugs", "1 Risk", "1 Note", "New", "Back", "Moved", "Low-priority note", "Fixed finding", "Post to GitHub"] {
+        for expected in ["Needs attention, 2 bugs, 1 risk, 1 note", "New", "Back", "Moved", "Minor note", "Fix all 4", "1 fixed since the last review", "Post to GitHub"] {
             assert!(repeat.contains(expected), "missing {expected} in {repeat}");
         }
         assert!(!repeat.contains("Timing test"), "fixed findings should start collapsed");
-        assert!(!repeat.contains("Minor note"), "low-priority notes should start collapsed");
+        assert!(repeat.find("New problem") < repeat.find("Moved problem") && repeat.find("Moved problem") < repeat.find("Minor note"), "{repeat}");
+        assert!(!repeat.contains("+send();"), "files start closed");
 
         browser.detail.as_mut().unwrap().fixed_open = true;
-        browser.detail.as_mut().unwrap().open_notes.insert((0, "upload.rs".into()), true);
+        browser.detail.as_mut().unwrap().open_files.insert((0, "upload.rs".into()), true);
         let _ = draw(&mut app, &mut browser, 320.0);
         let expanded = draw(&mut app, &mut browser, 320.0);
-        assert!(expanded.contains("Timing test") && expanded.contains("Minor note"), "{expanded}");
+        assert!(expanded.contains("Timing test") && expanded.contains("+send();"), "{expanded}");
 
         {
             let mut s = session.lock().unwrap();
@@ -3141,7 +3198,7 @@ mod tests {
         }
         browser.detail.as_mut().unwrap().fixed_open = false;
         let clean = draw(&mut app, &mut browser, 320.0);
-        assert!(clean.contains("All findings fixed") && clean.contains("Fixed finding"), "{clean}");
+        assert!(clean.contains("All findings fixed") && clean.contains("1 fixed since"), "{clean}");
 
         {
             let mut s = session.lock().unwrap();

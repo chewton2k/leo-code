@@ -221,19 +221,24 @@ pub(super) fn face(t: &Thread) -> (String, String) {
 
 /// A thread's portrait with its provider in a small badge, or the provider's logo when there is none.
 /// The status dot takes the top corner under a badge, else the bottom one.
-pub(super) fn agent_mark(ui: &mut Ui, (art, who): &(String, String), provider: Provider, status: Option<Color32>) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(egui::vec2(28.0, 20.0), Sense::hover());
-    let main = egui::Rect::from_min_size(r.left_top() + egui::vec2(0.0, 1.0), egui::Vec2::splat(18.0));
+pub(super) fn agent_mark(ui: &mut Ui, face: &(String, String), provider: Provider, status: Option<Color32>) -> egui::Response {
+    agent_mark_sized(ui, face, provider, status, 18.0)
+}
+
+pub(super) fn agent_mark_sized(ui: &mut Ui, (art, who): &(String, String), provider: Provider, status: Option<Color32>, size: f32) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(size + 10.0, size + 2.0), Sense::hover());
+    let main = egui::Rect::from_min_size(r.left_top() + egui::vec2(0.0, 1.0), egui::Vec2::splat(size));
     let portrait = sprites::has(art);
     let corner = if portrait {
         sprites::paint(ui, main, art, sprites::Pose::Still);
         let badge = main.right_bottom() + egui::vec2(3.0, -4.0);
-        ui.painter().circle(badge, 5.5, p().raised, Stroke::new(1.0, p().line));
-        provider_logo(provider, 8.0).paint_at(ui, egui::Rect::from_center_size(badge, egui::Vec2::splat(8.0)));
+        let logo = if size > 20.0 { 10.0 } else { 8.0 };
+        ui.painter().circle(badge, logo / 2.0 + 1.5, p().raised, Stroke::new(1.0, p().line));
+        provider_logo(provider, logo).paint_at(ui, egui::Rect::from_center_size(badge, egui::Vec2::splat(logo)));
         main.right_top() + egui::vec2(3.0, 3.0)
     } else {
         let logo = main.shrink(2.0);
-        provider_logo(provider, 14.0).paint_at(ui, logo);
+        provider_logo(provider, size - 4.0).paint_at(ui, logo);
         logo.right_bottom() - egui::vec2(1.0, 2.0)
     };
     if let Some(status) = status {
@@ -1263,6 +1268,10 @@ pub(crate) fn plan_label(window: &str) -> &str {
     match window { "5h" => "Session", "7d" => "Weekly", other => other }
 }
 
+pub(super) fn app_mark(ui: &mut Ui, size: f32) {
+    ui.add(egui::Image::new(egui::include_image!("../../assets/icon-mark.svg")).fit_to_exact_size(egui::Vec2::splat(size)));
+}
+
 pub(crate) fn plan_limits(st: &State, provider: Provider) -> Vec<(String, Option<f64>, Option<i64>)> {
     let now = crate::core::unix_now();
     reported_plan_limits(st, provider).into_iter().map(|(window, left, reset)| {
@@ -1436,7 +1445,7 @@ impl egui::Widget for PressButton {
         if let Some(provider) = self.logo {
             let at = egui::pos2(text_pos.x - 13.0, painted.center().y);
             let logo = crate::theme::provider_logo(provider, 14.0);
-            let logo = if provider == crate::state::Provider::Claude { logo } else { logo.tint(ink) };
+            let logo = if matches!(provider, crate::state::Provider::Claude | crate::state::Provider::Agy) { logo } else { logo.tint(ink) };
             logo.paint_at(ui, egui::Rect::from_center_size(at, egui::Vec2::splat(14.0)));
         }
         ui.painter().galley(text_pos, galley, ink);

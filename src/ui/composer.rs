@@ -1031,6 +1031,7 @@ impl App {
         let active_pastes: Vec<String> = chip_ranges(&self.draft, &self.pastes)
             .into_iter()
             .map(|(_, _, _, _, key)| key)
+            .filter(|key| !key.starts_with(icon::QUOTES))
             .collect();
         let has_picked = self.picked().is_some();
         if paths.is_empty() && active_pastes.is_empty() && !has_picked {
@@ -1050,16 +1051,9 @@ impl App {
                 if !seen.insert(key.as_str()) {
                     continue;
                 }
-                let (glyph, label, tint) = if let Some(rest) = key.strip_prefix(icon::QUOTES) {
-                    let preview = rest.trim();
-                    let label = if preview.is_empty() { "Cited reply".to_string() } else { preview.to_string() };
-                    (icon::CHAT_CIRCLE, label, p().link)
-                } else {
-                    let stripped = key.trim_start_matches('[').trim_end_matches(']');
-                    let label = stripped.strip_prefix("Pasted ").map_or_else(|| stripped.to_string(), |rest| format!("Pasted, {rest}"));
-                    (icon::COPY, label, p().muted)
-                };
-                let (_, removed) = attachment_chip(ui, glyph, &label, tint, &format!("Remove {label}"));
+                let stripped = key.trim_start_matches('[').trim_end_matches(']');
+                let label = stripped.strip_prefix("Pasted ").map_or_else(|| stripped.to_string(), |rest| format!("Pasted, {rest}"));
+                let (_, removed) = attachment_chip(ui, icon::COPY, &label, p().muted, &format!("Remove {label}"));
                 if removed {
                     remove_paste = Some(key.clone());
                 }

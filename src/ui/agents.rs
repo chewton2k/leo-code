@@ -140,7 +140,7 @@ struct AgentRow {
     approval: Option<PendingApproval>,
 }
 
-fn short_age(now: i64, then: i64) -> String {
+pub(super) fn short_age(now: i64, then: i64) -> String {
     if then <= 0 {
         return String::new();
     }
@@ -286,15 +286,12 @@ impl App {
         }
         let sections = agent_sections(&self.core.lock(), &self.seen_turn);
         let board = self.core.lock().settings.agents_board;
-        let toggle = egui::Rect::from_min_size(egui::pos2(sidebar::toggle_x(ui), ui.cursor().top() + 14.0), egui::vec2(24.0, 24.0));
         let mut next_board = board;
         let header_pad = if board { 20.0 } else { 0.0 };
         let draw_header = |ui: &mut Ui, next_board: &mut bool| {
             ui.set_height(52.0);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                if self.sidebar_hidden {
-                    ui.add_space((toggle.right() + 10.0 - ui.cursor().left()).max(0.0));
-                }
+                ui.add_space(sidebar::under_toggle(ui));
                 ui.label(RichText::new("Agents").font(medium(14.0)).color(p().text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     icon_segmented(ui, next_board, &[(false, icon::LIST_BULLETS), (true, icon::KANBAN)], &["List", "Board"]);
@@ -310,9 +307,6 @@ impl App {
             let mut settings = self.core.lock().settings.clone();
             settings.agents_board = next_board;
             self.core.save_settings(settings);
-        }
-        if self.sidebar_hidden {
-            self.sidebar_toggle(&mut ui.new_child(egui::UiBuilder::new().max_rect(toggle)));
         }
         if sections.iter().all(Vec::is_empty) {
             Frame::new().inner_margin(Margin::symmetric(24, 8)).show(ui, |ui| {

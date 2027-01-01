@@ -685,8 +685,7 @@ fn mac_header_row(ui: &mut Ui, id: impl egui::AsIdSalt, label: &str, state: Opti
 
 fn remote_project_tile(ui: &mut Ui, name: &str, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::hover());
-    ui.painter().rect_filled(rect, 5.0, super::avatar::tile_color(name));
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, super::avatar::letter(name), medium(size * 0.62), Color32::WHITE);
+    super::avatar::tile(ui.painter(), rect, name);
 }
 
 fn remote_status_color(t: &RemoteThreadSummary) -> Color32 {
@@ -1376,6 +1375,16 @@ impl App {
         });
         for fraction in [0.70, 0.52] {
             skeleton.row(ui, self.remote_thread_height(false), 0.0, |ui| {
+                if !self.compact_sidebar {
+                    let inner = ui.max_rect();
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let width = inner.width() - 42.0;
+                    let at = |y: f32, w: f32, h: f32| egui::Rect::from_min_size(egui::pos2(inner.left() + 42.0, inner.top() + y), egui::vec2(w, h));
+                    skeleton.paint(ui, egui::Rect::from_min_size(inner.min + egui::vec2(2.0, 9.0), egui::Vec2::splat(24.0)), 6.0);
+                    skeleton.paint(ui, at(12.0, width * fraction, font.size * 0.7), 4.0);
+                    skeleton.paint(ui, at(31.0, width * 0.45, 8.0), 4.0);
+                    return;
+                }
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
                 skeleton.paint(ui, egui::Rect::from_center_size(rect.center(), egui::vec2(8.0, 8.0)), 4.0);
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 20.0), Sense::hover());
@@ -1386,11 +1395,11 @@ impl App {
     }
 
     fn remote_project_height(&self) -> f32 {
-        if self.compact_sidebar { 26.0 } else { 30.0 }
+        if self.compact_sidebar { 26.0 } else { 32.0 }
     }
 
     fn remote_thread_height(&self, asks: bool) -> f32 {
-        if asks { 46.0 } else if self.compact_sidebar { 25.0 } else { ROW_HEIGHT }
+        if !self.compact_sidebar { sidebar::CARD_ROW } else if asks { 46.0 } else { 25.0 }
     }
 
     pub(super) fn remote_mac_sections(&mut self, ui: &mut Ui, filter: &str) -> usize {
@@ -1447,7 +1456,7 @@ impl App {
                                 ui.label(RichText::new("Captains").size(12.5).color(p().faint));
                             });
                             for t in captains {
-                                self.remote_thread_row(ui, &snap.mac.id, t, offline);
+                                self.remote_thread_row(ui, &snap.mac, t, offline);
                             }
                         }
                         for proj in projects {
@@ -1469,32 +1478,31 @@ impl App {
                                 == Some(&RemoteTarget::NewThread { mac_id: snap.mac.id.clone(), project_id: proj.id.clone() });
                             let mut plus_clicked = false;
                             let mut plus_rect = None;
-                            let prow = row_of(ui, self.remote_project_height(), &proj.name, new_selected, 0.0, |ui| {
+                            let prow = sidebar::header_bar(ui, |ui| row_of(ui, self.remote_project_height(), &proj.name, new_selected, 0.0, |ui| {
                                 ui.spacing_mut().interact_size.y = 20.0;
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                let (space, _) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), Sense::hover());
-                                let glyph = ui.painter().layout_no_wrap(icon::CARET_RIGHT.to_string(), icon_font(12.0), p().faint);
-                                let turned = egui::epaint::TextShape::new(space.center() - glyph.size() / 2.0, glyph, p().faint)
-                                    .with_angle_and_anchor(p_openness * std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER);
-                                ui.painter().add(turned);
                                 remote_project_tile(ui, &proj.name, 18.0);
-                                ui.add_space(4.0);
-                                if can_create {
-                                    let size = egui::vec2((ui.available_width() - 27.0).max(0.0), 24.0);
+                                ui.add_space(5.0);
+                                let name = egui::Label::new(RichText::new(&proj.name).font(strong(13.5)).color(p().text)).truncate().selectable(false);
+                                let reserve = if can_create { 51.0 } else { 24.0 };
+                                {
+                                    let size = egui::vec2((ui.available_width() - reserve).max(0.0), 24.0);
                                     ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                                         ui.set_min_size(size);
                                         ui.set_max_width(size.x);
-                                        ui.add(egui::Label::new(RichText::new(&proj.name).size(14.0).color(if new_selected { p().text } else { p().muted })).truncate().selectable(false));
+                                        ui.add(name);
                                     });
+                                }
+                                if can_create {
                                     let add = ui.add_sized([23.0, 20.0], egui::Button::new(ico(icon::PLUS).size(13.0).color(p().muted)).frame(false))
                                         .on_hover_text(format!("New thread on {}", snap.mac.name));
                                     add.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "New thread"));
                                     plus_rect = Some(add.rect);
                                     plus_clicked = add.clicked();
-                                } else {
-                                    ui.add(egui::Label::new(RichText::new(&proj.name).size(14.0).color(p().muted)).truncate().selectable(false));
                                 }
-                            });
+                                let (space, _) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), Sense::hover());
+                                disclosure_caret(ui, space, p_openness, p().faint, 12.0);
+                            }));
                             if let Some(rect) = plus_rect {
                                 self.hot.insert("remote-new", rect);
                             }
@@ -1514,7 +1522,7 @@ impl App {
                             }
                             if !p_collapsed {
                                 for t in proj_threads {
-                                    self.remote_thread_row(ui, &snap.mac.id, t, offline);
+                                    self.remote_thread_row(ui, &snap.mac, t, offline);
                                 }
                             }
                         }
@@ -1526,12 +1534,37 @@ impl App {
         matched_threads
     }
 
-    fn remote_thread_row(&mut self, ui: &mut Ui, mac_id: &str, t: &RemoteThreadSummary, offline: bool) {
-        let selected = self.remote_ui.selected_thread() == Some((mac_id, t.id.as_str()));
+    fn remote_thread_row(&mut self, ui: &mut Ui, mac: &crate::remote::LinkedMac, t: &RemoteThreadSummary, offline: bool) {
+        let selected = self.remote_ui.selected_thread() == Some((mac.id.as_str(), t.id.as_str()));
         let asks = t.status == Status::WaitingApproval && !offline;
         let height = self.remote_thread_height(asks);
         let color = if selected { p().text } else { p().muted };
+        let steps = |ui: &mut Ui| {
+            if let Some((done, total)) = t.steps.filter(|(done, total)| t.busy || done < total) {
+                ui.label(RichText::new(format!("{done}/{total}")).size(12.0).color(p().faint)).on_hover_text("Plan steps done");
+            }
+        };
         let resp = row_of(ui, height, &t.title, selected, 0.0, |ui| {
+            if !self.compact_sidebar {
+                let (word, ink) = match t.status {
+                    _ if offline => ("Offline", p().faint),
+                    Status::WaitingApproval => ("Needs you", p().warn),
+                    Status::Running | Status::Stopping => ("Working", p().running),
+                    Status::Failed => ("Failed", p().bad),
+                    Status::Cancelled => ("Stopped", p().faint),
+                    _ if t.turn == 0 => ("New", p().faint),
+                    _ => ("Done", p().faint),
+                };
+                let text = sidebar::CardText { status: Some((word.into(), ink)), mac: Some(&mac.name), branch: None };
+                return sidebar::thread_card(ui, &remote_face(t), t.provider, text, |ui| {
+                    let age = if t.busy && !offline { "now".into() } else { compact_age(crate::core::unix_now(), t.last_active) };
+                    ui.label(RichText::new(age).size(11.5).color(p().faint));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let title = RichText::new(&t.title).font(reading(13.0)).color(color);
+                        ui.add(egui::Label::new(title).truncate().selectable(false));
+                    });
+                }, steps);
+            }
             if t.busy && !offline {
                 blot(ui, 10.0, p().agent);
             } else {
@@ -1539,9 +1572,7 @@ impl App {
             }
             agent_mark(ui, &remote_face(t), t.provider, None);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some((done, total)) = t.steps.filter(|(done, total)| t.busy || done < total) {
-                    ui.label(RichText::new(format!("{done}/{total}")).size(12.0).color(p().faint)).on_hover_text("Plan steps done");
-                }
+                steps(ui);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let title = egui::Label::new(RichText::new(&t.title).color(color)).truncate().selectable(false);
                     if asks {
@@ -1566,7 +1597,7 @@ impl App {
             }
         });
         if resp.clicked() {
-            self.open_remote_thread(mac_id.to_string(), t.id.clone());
+            self.open_remote_thread(mac.id.clone(), t.id.clone());
         }
     }
 
@@ -2399,10 +2430,7 @@ impl App {
         Frame::new().inner_margin(Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.horizontal_centered(|ui| {
-                if self.sidebar_hidden {
-                    ui.add_space((sidebar::toggle_x(ui) - ui.cursor().left()).max(0.0));
-                    self.sidebar_toggle(ui);
-                }
+                ui.add_space(sidebar::under_toggle(ui));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if toggle_button(ui, icon::INFO, "Overview", "", self.remote_ui.overview_open).clicked() {
                         self.remote_ui.overview_open = !self.remote_ui.overview_open;

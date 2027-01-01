@@ -10,15 +10,6 @@ pub const FAST: f32 = 0.12;
 pub const BASE: f32 = 0.18;
 pub const SLOW: f32 = 0.24;
 
-pub const TILES: [Color32; 6] = [
-    Color32::from_rgb(0x3b, 0x6f, 0xd8),
-    Color32::from_rgb(0x2e, 0x8b, 0x57),
-    Color32::from_rgb(0x8a, 0x55, 0xc9),
-    Color32::from_rgb(0xc2, 0x55, 0x6b),
-    Color32::from_rgb(0xb8, 0x72, 0x1d),
-    Color32::from_rgb(0x1f, 0x86, 0x8c),
-];
-
 pub struct Palette {
     /// Window ground: sidebar, panels, drawers.
     pub ground: Color32,
@@ -219,6 +210,7 @@ static CLOCK_24H: AtomicBool = AtomicBool::new(false);
 pub const TRANSCRIPT_FONTS: [(&str, &str); 3] = [("inter", "SF Pro"), ("instrument", "Instrument"), ("newsreader", "Newsreader")];
 pub const DEFAULT_CHAT_WIDTH: f32 = 760.0;
 pub const DEFAULT_TRANSCRIPT_SIZE: f32 = 14.0;
+pub const TRANSCRIPT_SIZES: std::ops::RangeInclusive<f32> = 11.0..=24.0;
 pub const WIDE_CHAT: f32 = 4000.0;
 
 static FONT: AtomicU8 = AtomicU8::new(0);
@@ -290,7 +282,7 @@ pub fn format_time(hour: i32, min: i32, upper: bool) -> String {
 pub fn set_reading(font: &str, size: f32, chat_width: f32) {
     let font = TRANSCRIPT_FONTS.iter().position(|(key, _)| *key == font).unwrap_or(0);
     FONT.store(font as u8, Ordering::Relaxed);
-    SIZE.store(size.clamp(12.0, 20.0).to_bits(), Ordering::Relaxed);
+    SIZE.store(size.clamp(*TRANSCRIPT_SIZES.start(), *TRANSCRIPT_SIZES.end()).to_bits(), Ordering::Relaxed);
     CHAT_WIDTH.store(chat_width.max(480.0).to_bits(), Ordering::Relaxed);
 }
 
@@ -414,7 +406,7 @@ pub fn prose_in(font: &str, size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(if font == "inter" { "prose".into() } else { font.into() }))
 }
 
-fn reading(size: f32) -> FontId {
+pub fn reading(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("reading".into()))
 }
 
@@ -424,6 +416,10 @@ pub fn read_regular(ui: &mut egui::Ui) {
             font.family = reading(font.size).family;
         }
     }
+}
+
+pub fn strong(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("strong".into()))
 }
 
 pub fn medium(size: f32) -> FontId {
@@ -469,7 +465,7 @@ pub fn provider_logo(provider: crate::state::Provider, size: f32) -> egui::Image
         crate::state::Provider::Claude => egui::Image::new(egui::include_image!("../assets/claude.svg")),
         crate::state::Provider::Codex => egui::Image::new(egui::include_image!("../assets/openai.svg")).tint(p().text),
         crate::state::Provider::Copilot => egui::Image::new(egui::include_image!("../assets/copilot.svg")).tint(p().text),
-        crate::state::Provider::Agy => egui::Image::new(egui::include_image!("../assets/agy.svg")).tint(p().text),
+        crate::state::Provider::Agy => egui::Image::new(egui::include_image!("../assets/agy.svg")),
     };
     img.fit_to_exact_size(egui::vec2(size, size))
 }
@@ -542,7 +538,7 @@ pub fn install(ctx: &egui::Context) {
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("phosphor".into());
     let system = SYSTEM_TEXT.as_ref();
     if let Some([regular, tall]) = system {
-        for (name, bytes, weight) in [("sf", regular, 460.0), ("sf-medium", regular, 520.0), ("sf-prose", tall, 400.0)] {
+        for (name, bytes, weight) in [("sf", regular, 460.0), ("sf-medium", regular, 520.0), ("sf-strong", regular, 640.0), ("sf-prose", tall, 400.0)] {
             let mut face = FontData::from_static(bytes);
             face.tweak.coords = VariationCoords::new([(b"opsz", 17.0), (b"wght", weight)]);
             face.tweak.hinting = Some(false);
@@ -570,6 +566,11 @@ pub fn install(ctx: &egui::Context) {
     if system.is_some() {
         medium.insert(0, "sf-medium".into());
     }
+    let mut strong = medium.clone();
+    if system.is_some() {
+        strong.insert(0, "sf-strong".into());
+    }
+    fonts.families.insert(FontFamily::Name("strong".into()), strong);
     fonts.families.insert(FontFamily::Proportional, medium.clone());
     fonts.families.insert(FontFamily::Name("medium".into()), medium);
     ctx.set_fonts(fonts);

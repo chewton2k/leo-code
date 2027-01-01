@@ -16,6 +16,7 @@ mod avatar;
 pub(crate) use avatar::find as project_icon;
 use avatar::{login_face, person};
 mod captains;
+mod carry;
 mod changes;
 mod checks;
 mod opinion;
@@ -227,6 +228,8 @@ pub struct App {
     compare: Option<compare::Compare>,
     captain_form: Option<captains::Form>,
     review_page: Option<review::ReviewPage>,
+    bar: Option<String>,
+    bar_follows: (Option<String>, Option<String>),
     keeping: Option<compare::Keeping>,
     uncommitted: compare::Uncommitted,
     providers: Option<ProviderChecks>,
@@ -252,6 +255,7 @@ pub struct App {
     tools_hidden: bool,
     tool_toggles: HashMap<String, bool>,
     compact_sidebar: bool,
+    slots: Vec<carry::Slot>,
     md: egui_commonmark::CommonMarkCache,
     project_icons: HashMap<String, avatar::ProjectIcon>,
     /// The focused thread as of `rev`, re-cloned only when it changes.
@@ -358,13 +362,14 @@ impl ResizePanel {
         let reset = handle.as_ref().is_some_and(|r| r.double_clicked());
         let released = handle.as_ref().is_some_and(|r| r.drag_stopped());
         let saved = *setting(&mut core.lock().settings);
+        let bar = if matches!(self, Self::Sidebar) { sidebar::BAR } else { 0.0 };
         let axis = matches!(self, Self::Terminal) as usize;
         ui.data_mut(|d| d.remove::<egui::panel::PanelState>(id));
         let panel = panel
             .resizable(true)
             .show_separator_line(false)
-            .default_size(if reset { default } else { saved.unwrap_or(default) })
-            .size_range(range.clone())
+            .default_size(bar + if reset { default } else { saved.unwrap_or(default) })
+            .size_range(range.start() + bar..=range.end() + bar)
             .frame(frame);
         let filled = |ui: &mut Ui| {
             if axis == 0 {
@@ -380,7 +385,7 @@ impl ResizePanel {
         }
         let response = panel.show(ui, filled);
         if reset || released {
-            let size = response.response.rect.size()[axis].clamp(*range.start(), *range.end());
+            let size = (response.response.rect.size()[axis] - bar).clamp(*range.start(), *range.end());
             let next = (!reset).then_some(size);
             if next != saved {
                 let mut settings = core.lock().settings.clone();
@@ -414,6 +419,7 @@ impl App {
             core,
             _lock: lock,
             draft_owner: thread.clone().or_else(|| project.clone()),
+            bar_follows: (project.clone(), thread.clone()),
             project,
             thread,
             composing: false,
@@ -473,6 +479,7 @@ impl App {
             zoom: 1.0,
             row_fields: (true, true, false),
             compact_sidebar: settings.compact_sidebar,
+            slots: vec![],
             pinned_at: None,
             toasts: Vec::new(),
             seen_busy: Default::default(),
@@ -498,6 +505,7 @@ impl App {
             second: None,
             compare: None,
             captain_form: None,
+            bar: None,
             review_page: None,
             keeping: None,
             uncommitted: Default::default(),
@@ -712,6 +720,18 @@ impl App {
         }
     }
 
+    fn new_thread_on_show(&mut self) {
+        {
+            let st = self.core.lock();
+            let main = self.project.as_deref().map(|id| st.main_project(id));
+            if self.bar.is_some() && self.bar.as_deref() != main && self.bar.as_deref() != self.project.as_deref() {
+                self.project.clone_from(&self.bar);
+                self.drawer_shells.discard_shown();
+            }
+        }
+        self.new_thread();
+    }
+
     fn new_thread(&mut self) {
         self.clear_remote();
         self.editor.expanded = false;
@@ -778,7 +798,7 @@ impl App {
         let project = self.project.clone().unwrap_or_default();
         let (choice, worktree) = {
             let st = self.core.lock();
-            let worktree = self.copy_picks.get(&project).copied().unwrap_or_else(|| self.picked().is_some() || st.starts_in_copy(&project));
+            let worktree = self.copy_picks.get(&project).copied().unwrap_or_else(|| self.picked().map_or_else(|| st.starts_in_copy(&project), |p| !p.here));
             ((project.clone(), st.model_override(&project).cloned()), (project.clone(), worktree))
         };
         if self.seeded_choice.as_ref() != Some(&choice) {
@@ -912,7 +932,7 @@ impl App {
                     x.worktree_pending = self.worktree && copies;
                     if let Some(picked) = picked {
                         x.title = picked.title;
-                        x.harness.from = x.worktree_pending.then_some(picked.from);
+                        x.harness.from = (x.worktree_pending || picked.here).then_some(picked.from);
                     }
                 });
                 self.thread = Some(t.clone());
@@ -1136,7 +1156,7 @@ impl App {
             )
         });
         if n {
-            self.new_thread();
+            self.new_thread_on_show();
         }
         if o {
             self.open_project();
@@ -1769,6 +1789,7 @@ impl eframe::App for App {
         if !remote_on && !self.page_open() && self.project.is_some() {
             self.window_toggles(&ctx);
         }
+        self.sidebar_toggle(ui);
         self.selection_bar_ui(&ctx);
         self.shortcuts_overlay(&ctx);
         self.draw_toasts(&ctx);

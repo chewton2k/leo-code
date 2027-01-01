@@ -1217,9 +1217,20 @@ fn roams_repos(st: &State, t: &Thread) -> bool {
 
 fn repo_named<'a>(st: &'a State, t: &Thread, name: &str) -> Option<&'a Project> {
     let main = st.project(st.main_project(&t.project))?;
-    st.projects.iter()
-        .filter(|p| roams_repos(st, t) && !p.archived && p.parent.as_ref() == Some(&main.id))
-        .find(|p| p.id == name || p.name.eq_ignore_ascii_case(name) || st.full_name(p).eq_ignore_ascii_case(name))
+    let mine: Vec<&Project> = st.repos(&main.id).filter(|p| roams_repos(st, t) && !p.archived).collect();
+    mine.iter().find(|p| p.id == name || p.path == name).copied().or_else(|| {
+        let mut named = mine.iter().filter(|p| p.name.eq_ignore_ascii_case(name) || st.full_name(p).eq_ignore_ascii_case(name));
+        named.next().filter(|_| named.next().is_none()).copied()
+    })
+}
+
+fn repo_choices(st: &State, main: &str) -> String {
+    let open: Vec<&Project> = st.repos(main).filter(|p| !p.archived).collect();
+    let named = |p: &&Project| {
+        let shared = open.iter().filter(|o| o.name.eq_ignore_ascii_case(&p.name)).count() > 1;
+        if shared { p.path.clone() } else { p.name.clone() }
+    };
+    open.iter().map(named).collect::<Vec<_>>().join(", ")
 }
 
 fn wait_to_start(core: &Core, caller: &str, target: &str, deadline: Instant) -> Result<(), String> {
@@ -1298,23 +1309,22 @@ fn delegate(
         let own = lead.and_then(|p| st.project(&p.project));
         let proj = match (lead, within) {
             (Some(lead), Some(name)) => Some(repo_named(&st, lead, name).filter(|_| !foreign).ok_or_else(|| {
-                let known: Vec<&str> = st.repos(st.main_project(&lead.project)).filter(|p| !p.archived).map(|p| p.name.as_str()).collect();
+                let known = repo_choices(&st, st.main_project(&lead.project));
                 if known.is_empty() || foreign || !roams_repos(&st, lead) {
                     "this thread works in one repository: leave out repo".to_string()
                 } else {
-                    format!("no repository named {name:?} in this project; it has {}", known.join(", "))
+                    format!("no one repository is named {name:?} in this project; it has {known}")
                 }
             })?),
             _ => own,
         };
         if let Some(p) = proj.filter(|p| isolate && st.holds_repos(&p.id)) {
-            let known: Vec<&str> = st.repos(&p.id).filter(|p| !p.archived).map(|p| p.name.as_str()).collect();
-            return Err(format!("isolate needs one repository: add repo, one of {}", known.join(", ")).into());
+            return Err(format!("isolate needs one repository: add repo, one of {}", repo_choices(&st, &p.id)).into());
         }
         (
             proj.map(|p| p.id.clone()).unwrap_or_default(),
             proj.map(|p| p.path.clone()).unwrap_or_default(),
-            proj.map(|p| st.main_project(&p.id).to_string()).unwrap_or_default(),
+            lead.map(|lead| st.memory_project(lead).to_string()).unwrap_or_default(),
             proj.map(|p| &p.id) != own.map(|p| &p.id),
         )
     };
@@ -1651,7 +1661,7 @@ fn report(core: &Core, coordination: &Coordination, thread: &str, text: &str) ->
     let (project, lead, name, fixing) = {
         let st = core.lock();
         let t = st.thread(thread).ok_or("thread is gone")?;
-        (st.main_project(&t.project).to_string(), t.parent.clone().ok_or("only a worker has a lead to report to")?, t.name.clone(), t.fixing())
+        (st.memory_project(t).to_string(), t.parent.clone().ok_or("only a worker has a lead to report to")?, t.name.clone(), t.fixing())
     };
     let text = text.trim();
     if text.is_empty() || text.chars().count() > REPORT_CHARS {
@@ -1689,7 +1699,7 @@ fn judge(core: &Core, lead: &str, id: &str, passed: bool) -> Result<(), String> 
         if worker.busy() {
             return Err("wait for the worker to finish before judging its result".into());
         }
-        st.main_project(&worker.project).to_string()
+        st.memory_project(worker).to_string()
     };
     if !core.memory.judge(&core.store, &project, id, passed) {
         return Err("leo recorded no run for this worker, so there is nothing to judge".into());
@@ -1955,7 +1965,7 @@ fn memory_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
         let t = st.thread(thread).ok_or("thread is gone")?;
         // Workers share their lead's `swarm` blackboard scope; leads own their own scope.
         let scope = t.parent.clone().unwrap_or_else(|| t.id.clone());
-        (st.main_project(&t.project).to_string(), scope, t.scout || t.is_worker() || t.fixing(), t.fixing())
+        (st.memory_project(t).to_string(), scope, t.scout || t.is_worker() || t.fixing(), t.fixing())
     };
     if project.is_empty() {
         return Err("this thread has no project".into());
@@ -2450,6 +2460,10 @@ mod tests {
             repo_named(&st, st.thread(id).unwrap(), name).map(|p| p.id.clone())
         };
         assert_eq!((repo(&own, "web"), repo(&whole, "shop/API"), repo(&own, "tmp")), (Some(web.clone()), Some(api.clone()), None));
+        core.rename_project(&api, "web");
+        assert_eq!((repo(&own, "web"), repo(&own, &web)), (None, Some(web.clone())), "two repos share the name");
+        assert!(repo_choices(&core.lock(), &main).contains("/web"), "so they are told apart by folder");
+        core.rename_project(&api, "api");
         core.edit(&other, |t| t.harness.pull.fixing = Some(Default::default()));
         assert_eq!(ids(&own), [whole.clone()].into());
         assert!(call(&other, json!({"op": "threads"})).is_err() && repo(&other, "api").is_none());

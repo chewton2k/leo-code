@@ -192,9 +192,7 @@ impl App {
                 }
                 ui.add_space(12.0);
             }
-            setting(ui, false, |ui| label_with_note(ui, "Let other devices connect", "Over Tailscale only. Turning this off disconnects all of them."), |ui| {
-                switch(ui, "Let other devices connect", &mut next.remote);
-            });
+            super::settings::switch_setting(ui, false, "Let other devices connect", "Over Tailscale only. Turning this off disconnects all of them.", &mut next.remote, super::settings::DEFAULTS.remote);
             ui.add_enabled_ui(next.remote, |ui| {
                 if !next.remote {
                     ui.multiply_opacity(0.45);

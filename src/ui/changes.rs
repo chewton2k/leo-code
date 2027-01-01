@@ -179,8 +179,8 @@ pub(super) struct CodeEditor {
     tree_hidden: bool,
     wrap: bool,
     root: Option<String>,
-    branch: Option<String>,
-    branch_root: Option<String>,
+    pub(super) branch: Option<String>,
+    pub(super) branch_root: Option<String>,
     pub(super) branch_at: Option<Instant>,
     branch_job: Option<(String, Job<Option<String>>)>,
     files: Vec<String>,
@@ -1584,6 +1584,10 @@ impl App {
         self.project.as_ref().and_then(|id| st.project(id)).map(|p| p.path.clone())
     }
 
+    pub(super) fn folder_on(&self, branch: &str) -> Option<String> {
+        self.editor.branch_root.clone().filter(|_| self.editor.branch.as_deref() == Some(branch))
+    }
+
     /// The repository the Git views show: the picked one in a project that holds several, else the working folder.
     pub(super) fn git_dir(&self) -> Option<String> {
         let own = self.work_dir()?;
@@ -2079,10 +2083,7 @@ impl App {
         Frame::new().inner_margin(Margin { left: 16, right: 20, top: 10, bottom: 10 }).show(ui, |ui| {
             let mut inline = false;
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
-                if self.editor.expanded && self.sidebar_hidden {
-                    ui.add_space((sidebar::toggle_x(ui) - ui.cursor().left()).max(0.0));
-                    self.sidebar_toggle(ui);
-                }
+                ui.add_space(sidebar::under_toggle(ui));
                 let covered = super::thread::under_toggles(ui);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if covered > 0.0 {

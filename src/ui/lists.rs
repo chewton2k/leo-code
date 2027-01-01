@@ -365,12 +365,12 @@ impl App {
         }
         (fetch.at, fetch.projects) = (Some(Instant::now()), projects.clone());
         fetch.job = Some(spawn_job(ctx, move || {
-            let homes: Homes = projects.into_iter().filter_map(|(id, path)| Some((id, crate::git::gh_repo_url(&path)?))).collect();
+            let homes: Homes = projects.into_iter().filter_map(|(id, path)| Some((id, github::known(crate::git::gh_repo_url(&path)?)))).collect();
             let mut repos: Vec<String> = homes.iter().map(|(_, url)| url.clone()).collect();
             repos.sort_by_key(|url| url.to_lowercase());
             repos.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
             let found = github::browse(pull, shelf, &repos);
-            (homes, found)
+            (homes.into_iter().map(|(id, url)| (id, github::known(url))).collect(), found)
         }));
     }
 
@@ -492,12 +492,8 @@ impl App {
     pub(super) fn list_page(&mut self, ui: &mut Ui, pull: bool) {
         self.refresh_list(ui.ctx(), pull, false);
         let full = ui.available_rect_before_wrap();
-        let toggle = egui::Rect::from_min_size(egui::pos2(full.left() + sidebar::toggle_x(ui) - 20.0, full.top() + 14.0), egui::vec2(24.0, 24.0));
-        let left = if self.sidebar_hidden { toggle.right() + 10.0 } else { full.left() + 20.0 };
+        let left = (full.left() + 20.0).max(ui.cursor().left() + sidebar::under_toggle(ui));
         put(ui, left, full.top() + 26.0, cut(ui, if pull { "Pull requests" } else { "Issues" }, medium(14.0), p().text, 200.0));
-        if self.sidebar_hidden {
-            self.sidebar_toggle(&mut ui.new_child(egui::UiBuilder::new().max_rect(toggle)));
-        }
         let mut body = full.with_min_y(full.top() + 52.0);
         if self.lists.opened.is_some() {
             let wide = body.width() >= SPLIT;

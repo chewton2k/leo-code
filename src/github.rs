@@ -287,6 +287,30 @@ pub fn same_repo(url: &str, other: &str) -> bool {
     matches!((repo_of(url), repo_of(other)), (Some(a), Some(b)) if a.0.eq_ignore_ascii_case(b.0) && a.1.eq_ignore_ascii_case(b.1) && a.2.eq_ignore_ascii_case(b.2))
 }
 
+static MOVED: std::sync::Mutex<std::collections::BTreeMap<String, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+pub fn known(url: String) -> String {
+    MOVED.lock().unwrap().get(&url.to_lowercase()).cloned().unwrap_or(url)
+}
+
+pub(crate) fn moved(url: &str, to: &str) -> Option<String> {
+    let (host, ..) = repo_of(url)?;
+    let now = format!("https://{host}/{to}");
+    let (_, owner, name) = repo_of(&now)?;
+    if format!("{owner}/{name}") != to || same_repo(url, &now) {
+        return None;
+    }
+    MOVED.lock().unwrap().insert(url.to_lowercase(), now.clone());
+    Some(now)
+}
+
+pub fn renamed(url: &str) -> Option<String> {
+    let (host, owner, name) = repo_of(url)?;
+    let vars = ["query=query($owner:String!,$name:String!){repository(owner:$owner,name:$name){nameWithOwner}}".to_string(), format!("owner={owner}"), format!("name={name}")];
+    let seen = read_json("/", &["api", "graphql", "--hostname", host, "-f", &vars[0], "-f", &vars[1], "-f", &vars[2]]).ok()?;
+    moved(url, seen["data"]["repository"]["nameWithOwner"].as_str()?)
+}
+
 const THREADS: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
 reviewThreads(last:50){nodes{isResolved path line first:comments(first:1){nodes{databaseId diffHunk}} comments(last:10){totalCount nodes{databaseId body createdAt viewerDidAuthor authorAssociation author{login}}}}}
 latestReviews(last:20){nodes{databaseId state body submittedAt authorAssociation author{login} commit{oid}}}}}}";
@@ -480,15 +504,16 @@ fn plural(n: usize, one: &str) -> String {
 }
 
 const FIX: &str = "Fix the ";
+pub const FINDINGS_CAP: usize = 64_000;
 
 /// Whether `text` is a `fix_request` with text strangers wrote in it.
 pub fn is_fix(text: &str) -> bool {
     text.starts_with(FIX) && has_data(text)
 }
 
-/// One review finding to fix. It starts like `fix_request`, so sending it again keeps the guard.
+/// Review findings to fix. It starts like `fix_request`, so sending it again keeps the guard.
 pub fn finding_request(number: u64, finding: &str) -> String {
-    format!("{FIX}review finding below on #{number}.\n{}", block("finding", "Review finding", finding, 4000))
+    format!("{FIX}review findings below on #{number}.\n{}", block("finding", "Review findings", finding, FINDINGS_CAP))
 }
 
 /// What to fix. With `trusted_only`, only what people who can write to the repository said.
@@ -882,6 +907,7 @@ pub struct Found {
     pub rows: Vec<Listed>,
     pub notes: Vec<String>,
     pub unlisted: u64,
+    pub lost: Vec<String>,
 }
 
 const OWN_ROWS: &str = "query($repos:String!,$mine:String!,$asked:String!){viewer{login} repos:search(query:$repos,type:REPOSITORY,first:100){nodes{...on Repository{nameWithOwner}}} mine:search(query:$mine,type:ISSUE,first:30){nodes{...row}} asked:search(query:$asked,type:ISSUE,first:30){nodes{...row}}}";
@@ -891,6 +917,18 @@ const PULL_ROW: &str = "isDraft additions deletions baseRefName headRefOid revie
 const PULL_STANDING: &str = "mergeable mergeStateStatus commits(last:1){nodes{commit{statusCheckRollup{state}}}}";
 const ISSUE_ROW: &str = "comments{totalCount} assignees(first:10){nodes{login}}";
 
+static NOT_MOVED: std::sync::Mutex<std::collections::BTreeMap<String, std::time::Instant>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(600);
+const MOVES_AT_ONCE: usize = 8;
+
+fn now_at(url: &str) -> Option<String> {
+    let found = renamed(url);
+    if found.is_none() {
+        NOT_MOVED.lock().unwrap().insert(url.to_string(), std::time::Instant::now());
+    }
+    found
+}
+
 pub fn browse(pull: bool, shelf: Shelf, repos: &[String]) -> Result<Found, String> {
     let mut hosts = std::collections::BTreeMap::<&str, Vec<String>>::new();
     for (host, owner, name) in repos.iter().filter_map(|url| repo_of(url)) {
@@ -898,7 +936,22 @@ pub fn browse(pull: bool, shelf: Shelf, repos: &[String]) -> Result<Found, Strin
     }
     let (mut found, mut failed) = (Found::default(), None);
     for (host, names) in hosts {
-        match browse_host(host, pull, shelf, &names) {
+        let first = browse_host(host, pull, shelf, &names);
+        let lost = first.as_ref().map_or(&[][..], |found| &found.lost);
+        let wanted: Vec<_> = lost.iter().map(|name| (name, format!("https://{host}/{name}")))
+            .filter(|(_, url)| NOT_MOVED.lock().unwrap().get(url).is_none_or(|at| at.elapsed() >= ASK_AGAIN))
+            .take(MOVES_AT_ONCE).collect();
+        let moved: Vec<_> = std::thread::scope(|s| {
+            let asked: Vec<_> = wanted.into_iter().map(|(name, url)| s.spawn(move || Some((name, now_at(&url)?)))).collect();
+            asked.into_iter().filter_map(|job| job.join().ok().flatten()).collect()
+        });
+        let mut now = names.clone();
+        for (old, url) in &moved {
+            let Some((_, owner, name)) = repo_of(url) else { continue };
+            now.retain(|n| n != *old && !n.eq_ignore_ascii_case(&format!("{owner}/{name}")));
+            now.push(format!("{owner}/{name}"));
+        }
+        match if moved.is_empty() { first } else { browse_host(host, pull, shelf, &now) } {
             Ok(part) => {
                 found.rows.extend(part.rows);
                 found.notes.extend(part.notes);
@@ -966,6 +1019,7 @@ fn found(pull: bool, names: &[String], own: Result<Value, String>, all: Result<V
     if let Some(seen) = own["data"]["repos"]["nodes"].as_array() {
         let missing: Vec<_> = names.iter().filter(|name| !seen.iter().any(|v| v["nameWithOwner"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))).map(String::as_str).collect();
         if !missing.is_empty() {
+            out.lost = missing.iter().map(|name| name.to_string()).collect();
             out.notes.push(format!("Could not read {}. This GitHub account may not have access.", missing.join(", ")));
         }
     }
@@ -1070,12 +1124,15 @@ pub struct Picked {
     pub title: String,
     pub block: String,
     pub from: crate::state::BranchFrom,
+    pub here: bool,
 }
 
 pub fn pick(cwd: &str, entry: &Entry) -> Result<Picked, String> {
     let (kind, fields) = if entry.pull { ("pr", "number,title,body,comments,state,headRefName,isCrossRepository") } else { ("issue", "number,title,body,comments,state") };
     let json = read(cwd, &[kind, "view", &entry.url, "--json", fields]).map_err(plainly)?;
-    picked(&json, entry)
+    let mut found = picked(&json, entry)?;
+    found.here = entry.pull && !found.from.fork && crate::git::current_branch(cwd).as_ref() == Some(&found.from.name);
+    Ok(found)
 }
 
 fn picked(json: &str, entry: &Entry) -> Result<Picked, String> {
@@ -1095,7 +1152,7 @@ fn picked(json: &str, entry: &Entry) -> Result<Picked, String> {
     } else {
         crate::state::BranchFrom { name: slug(entry.number, &title), pull: None, fork: false, url: entry.url.clone() }
     };
-    Ok(Picked { title, block: block(if entry.pull { "pull" } else { "issue" }, &label, &body, BODY_CAP), from })
+    Ok(Picked { title, block: block(if entry.pull { "pull" } else { "issue" }, &label, &body, BODY_CAP), from, here: false })
 }
 
 /// `57-login-loops`: the number and the title's first two words.
@@ -1165,6 +1222,7 @@ mod tests {
         assert_eq!(got.rows.iter().map(|r| (r.pr.number, r.mine, r.asked, r.pr.can_merge())).collect::<Vec<_>>(), [(1, true, false, true), (2, false, true, true), (3, false, false, false)]);
         assert_eq!((got.rows[0].pr.title.as_str(), got.rows[0].labels[0].clone(), got.unlisted), ("Fix it", ("bug".into(), [215, 58, 74]), 4));
         assert!(got.notes.len() == 1 && got.notes[0].contains("acme/old") && !got.notes[0].contains("acme/web"), "{:?}", got.notes);
+        assert_eq!(got.lost, ["acme/old"]);
         let half = found(true, &names[..1], Ok(own), Err("gh took longer than 30 s".into())).unwrap();
         assert_eq!((half.rows.len(), half.notes.len()), (2, 1));
         assert_eq!(found(true, &names, Err(SIGNED_OUT.into()), Err(SIGNED_OUT.into())).unwrap_err(), SIGNED_OUT);
@@ -1172,6 +1230,18 @@ mod tests {
             "comments": {"totalCount": 2}, "assignees": {"nodes": [{"login": "octocat"}]}});
         let row = listed(&issue, false, "octocat").unwrap();
         assert_eq!((row.author.as_str(), row.comments, row.asked, row.mine), ("ghost", 2, true, false));
+    }
+
+    #[test]
+    fn a_renamed_repository_is_followed_by_its_new_name() {
+        let old = "https://github.com/leo-rename-test/Old";
+        assert_eq!(moved(old, "leo-rename-test/old"), None, "only the case differs");
+        assert_eq!(moved(old, "leo-rename-test/new/extra"), None);
+        assert_eq!(known(old.into()), old);
+        let new = "https://github.com/leo-rename-test/new";
+        assert_eq!(moved(old, "leo-rename-test/new").as_deref(), Some(new));
+        assert_eq!(known(old.to_lowercase()), new);
+        assert_eq!(known(new.into()), new);
     }
 
     #[test]

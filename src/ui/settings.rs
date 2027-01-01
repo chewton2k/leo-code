@@ -159,23 +159,16 @@ fn pill_toggle(ui: &mut Ui, label: &str, on: &mut bool, mark: bool, tooltip: &st
     clicked
 }
 
-fn override_lead(ui: &mut Ui, title: &str, id: (&str, &str), on: bool, notes: impl FnOnce(&mut Ui)) -> bool {
-    let shown = ui.ctx().animate_bool_responsive(egui::Id::new(("override", id)), on);
+fn override_lead(ui: &mut Ui, title: &str, on: bool, notes: impl FnOnce(&mut Ui)) -> bool {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        let reset = ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(title).color(p().text));
-            if !on {
-                return false;
-            }
-            ui.multiply_opacity(shown);
-            Frame::new().fill(p().link.gamma_multiply(0.14)).corner_radius(6).inner_margin(Margin::symmetric(6, 1)).show(ui, |ui| {
-                ui.label(RichText::new("Override").size(11.0).color(p().link));
-            });
-            let reset = (ico(icon::ARROW_COUNTER_CLOCKWISE).size(12.0).color(p().muted), RichText::new("Reset").size(12.0).color(p().muted));
-            ui.add(egui::Button::new(reset).frame_when_inactive(false)).on_hover_text("Use the global default").clicked()
-        })
-        .inner;
+        let reset = ui
+            .horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new(title).color(p().text));
+                reset_arrow(ui, title, on)
+            })
+            .inner;
         notes(ui);
         reset
     })
@@ -244,6 +237,72 @@ fn choice_setting<T: PartialEq + Clone>(ui: &mut Ui, first: bool, label: &str, n
     if reset {
         *value = default.clone();
     }
+}
+
+fn zoom_slider(ui: &mut Ui, zoom: &mut f32) {
+    let id = ui.id().with("zoom-slider");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let held = ui.data(|d| d.get_temp::<(f32, u64)>(id)).filter(|(_, at)| at + 1 >= pass).map(|(percent, _)| percent);
+    let mut percent = held.unwrap_or(*zoom * 100.0).round().clamp(80.0, 150.0);
+    ui.spacing_mut().item_spacing.x = 10.0;
+    let resp = ui
+        .scope(|ui| {
+            ui.spacing_mut().slider_width = 180.0;
+            ui.spacing_mut().slider_rail_height = 4.0;
+            let visuals = ui.visuals_mut();
+            visuals.selection.bg_fill = p().muted;
+            visuals.widgets.inactive.bg_fill = p().tint;
+            ui.add(egui::Slider::new(&mut percent, 80.0..=150.0).step_by(5.0).show_value(false).trailing_fill(true))
+        })
+        .inner;
+    let inset = resp.rect.height() / 2.5;
+    let x = egui::lerp(resp.rect.left() + inset..=resp.rect.right() - inset, (percent - 80.0) / 70.0);
+    let knob = egui::pos2(x, resp.rect.center().y);
+    ui.painter().circle_filled(knob, 8.0, p().text);
+    if resp.has_focus() {
+        ui.painter().circle_stroke(knob, 11.0, Stroke::new(2.0, p().text));
+    }
+    let shown = if held.is_some() || resp.changed() { percent } else { *zoom * 100.0 };
+    ui.add_sized([44.0, 20.0], egui::Label::new(RichText::new(format!("{shown:.0}%")).color(p().muted)));
+    if resp.dragged() {
+        ui.data_mut(|d| d.insert_temp(id, (percent, pass)));
+    } else {
+        ui.data_mut(|d| d.remove::<(f32, u64)>(id));
+        if held.is_some() || resp.changed() {
+            *zoom = percent / 100.0;
+        }
+    }
+}
+
+fn text_size_box(ui: &mut Ui, size: &mut f32) {
+    let sizes = crate::theme::TRANSCRIPT_SIZES;
+    Frame::new().stroke(Stroke::new(1.0, p().line)).corner_radius(8).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size = egui::vec2(60.0, 30.0);
+            let widgets = &mut ui.visuals_mut().widgets;
+            for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+                state.weak_bg_fill = Color32::TRANSPARENT;
+                state.bg_stroke = Stroke::NONE;
+            }
+            ui.add(egui::DragValue::new(size).range(sizes.clone()).speed(0.1).max_decimals(0).suffix(" px").update_while_editing(false)).on_hover_text("Click to type a size, or drag");
+        });
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 30.0), Sense::hover());
+        ui.painter().vline(rect.left(), rect.y_range(), Stroke::new(1.0, p().line));
+        ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p().line));
+        let (up, down) = rect.split_top_bottom_at_fraction(0.5);
+        for (rect, glyph, name, step) in [(up, icon::CARET_UP, "Larger chat text", 1.0), (down, icon::CARET_DOWN, "Smaller chat text", -1.0)] {
+            let next = (size.round() + step).clamp(*sizes.start(), *sizes.end());
+            let can = next != *size;
+            let resp = ui.interact(rect, ui.id().with(name), if can { Sense::click() } else { Sense::hover() });
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, can, name));
+            let color = if !can { p().faint.gamma_multiply(0.5) } else if resp.hovered() || resp.has_focus() { p().text } else { p().muted };
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, icon_font(10.0), color);
+            if resp.clicked() {
+                *size = next;
+            }
+        }
+    });
 }
 
 const LEAD_MIN: f32 = 220.0;
@@ -877,6 +936,10 @@ impl App {
         ui.horizontal(|ui| {
             settings_label(ui, "Providers");
             info(ui, "Drag to set priority order. Auto and auto-switch follow this order.");
+            let usual = DEFAULTS.normalized_order();
+            if reset_arrow(ui, "provider order", next.normalized_order() != usual || !next.auto_skip.is_empty()) {
+                (next.provider_order, next.auto_skip) = (usual, vec![]);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if checks.is_some() {
                     check_again = ui
@@ -1223,18 +1286,24 @@ impl App {
                                 }
                             },
                         );
+                        let mut reset = false;
                         setting(
                             ui,
                             false,
-                            |ui| label_with_note(ui, "CLI path", ""),
+                            |ui| reset = reset_label(ui, "CLI path", "", !prefs.path.is_empty()),
                             |ui| {
                                 cli_path_field(ui, provider, &prefs.path, info.map_or("Use PATH", |info| &info[index].path_hint));
                             },
                         );
+                        if reset {
+                            ui.data_mut(|d| d.remove::<PathEdit>(cli_path_id(provider)));
+                            prefs.path.clear();
+                        }
+                        let (changed, mut reset) = (!prefs.model.is_empty(), false);
                         setting(
                             ui,
                             false,
-                            |ui| label_with_note(ui, "Default model", ""),
+                            |ui| reset = reset_label(ui, "Default model", "", changed),
                             |ui| {
                                 let selected = models.iter().find(|(id, _)| id == &prefs.model).map_or_else(
                                     || if prefs.model.is_empty() { "CLI default".into() } else { prefs.model.clone() },
@@ -1243,12 +1312,16 @@ impl App {
                                 provider_default(ui, (provider.name(), "model"), &mut prefs.model, selected, models.clone());
                             },
                         );
+                        if reset {
+                            prefs.model.clear();
+                        }
                         let listed = self.core.lock().efforts(provider, &prefs.model);
                         if !listed.is_empty() {
+                            let (changed, mut reset) = (!prefs.effort.is_empty(), false);
                             setting(
                                 ui,
                                 false,
-                                |ui| label_with_note(ui, "Default effort", ""),
+                                |ui| reset = reset_label(ui, "Default effort", "", changed),
                                 |ui| {
                                     let selected = match prefs.effort.as_str() {
                                         "" => "CLI default".into(),
@@ -1259,6 +1332,9 @@ impl App {
                                     provider_default(ui, (provider.name(), "effort"), &mut prefs.effort, selected, efforts);
                                 },
                             );
+                            if reset {
+                                prefs.effort.clear();
+                            }
                         }
                         if provider == Provider::Copilot {
                             let (account, error) = {
@@ -1360,10 +1436,26 @@ impl App {
     }
 
     fn reading_settings(&mut self, ui: &mut Ui, next: &mut crate::state::Settings) {
-        section(ui, "Reading", |ui| {
-            choice_setting(ui, true, "Interface zoom", "Scales the sidebar, panels, and pages", &mut next.ui_zoom, &DEFAULTS.ui_zoom, &[(0.9, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")]);
-            choice_setting(ui, false, "Transcript font", "Messages, replies, and the composer", &mut next.transcript_font, &DEFAULTS.transcript_font, &TRANSCRIPT_FONTS.map(|(key, label)| (key.to_string(), label)));
-            choice_setting(ui, false, "Font size", "Default is 14 px", &mut next.transcript_size, &DEFAULTS.transcript_size, &[(13.0, "13"), (14.0, "14"), (15.0, "15"), (16.0, "16"), (18.0, "18")]);
+        section(ui, "Size", |ui| {
+            let (changed, mut reset) = (next.ui_zoom != DEFAULTS.ui_zoom, false);
+            setting_choice(ui, true, |ui| reset = reset_label(ui, "Everything", "Sidebar, panels and chat together. ⌘+ and ⌘− do this too.", changed), |ui| zoom_slider(ui, &mut next.ui_zoom));
+            if reset {
+                next.ui_zoom = DEFAULTS.ui_zoom;
+            }
+            let (changed, mut reset) = (next.transcript_size != DEFAULTS.transcript_size, false);
+            setting_choice(ui, false, |ui| reset = reset_label(ui, "Chat text", "Messages, replies and the box you type in", changed), |ui| text_size_box(ui, &mut next.transcript_size));
+            if reset {
+                next.transcript_size = DEFAULTS.transcript_size;
+            }
+            let mut code_size = crate::theme::code_size_id(&next.code_size).to_string();
+            let options = crate::theme::CODE_SIZES.map(|(id, label)| (id.to_string(), label));
+            let before = code_size.clone();
+            choice_setting(ui, false, "Code and terminal", "Code blocks, diffs and the terminal", &mut code_size, &DEFAULTS.code_size, &options);
+            if code_size != before {
+                next.code_size = code_size;
+            }
+            choice_setting(ui, false, "Sidebar rows", "Compact puts each thread on one line", &mut next.compact_sidebar, &DEFAULTS.compact_sidebar, &[(false, "Comfortable"), (true, "Compact")]);
+            choice_setting(ui, false, "Chat font", "", &mut next.transcript_font, &DEFAULTS.transcript_font, &TRANSCRIPT_FONTS.map(|(key, label)| (key.to_string(), label)));
             choice_setting(ui, false, "Chat width", "Widest the transcript column gets", &mut next.chat_width, &DEFAULTS.chat_width, &[(640.0, "640"), (DEFAULT_CHAT_WIDTH, "760"), (WIDE_CHAT, "Wide")]);
         });
         let target = if next.chat_width < DEFAULT_CHAT_WIDTH { 0.72 } else if next.chat_width == DEFAULT_CHAT_WIDTH { 0.86 } else { 1.0 };
@@ -1476,6 +1568,7 @@ impl App {
                 }
             });
         });
+        self.reading_settings(ui, &mut next);
         section(ui, "Settle finished threads", |ui| {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
@@ -1489,22 +1582,13 @@ impl App {
             ui.add_space(10.0);
         });
         section(ui, "Interface", |ui| {
-            choice_setting(ui, true, "Sidebar rows", "", &mut next.compact_sidebar, &DEFAULTS.compact_sidebar, &[(false, "Comfortable"), (true, "Compact")]);
             let mut tools = if next.tools_hidden { 2 } else { u8::from(next.tools_open) };
-            choice_setting(ui, false, "Tool activity", "Commands and edits in a thread. Hidden shows only replies, approvals and problems.", &mut tools, &0, &[(0, "Folded"), (1, "Open"), (2, "Hidden")]);
+            choice_setting(ui, true, "Tool activity", "Commands and edits in a thread. Hidden shows only replies, approvals and problems.", &mut tools, &0, &[(0, "Folded"), (1, "Open"), (2, "Hidden")]);
             (next.tools_open, next.tools_hidden) = (tools == 1, tools == 2);
-            let mut code_size = crate::theme::code_size_id(&next.code_size).to_string();
-            let options = crate::theme::CODE_SIZES.map(|(id, label)| (id.to_string(), label));
-            let before = code_size.clone();
-            choice_setting(ui, false, "Code & terminal size", "Applies to code blocks, diffs, and the terminal", &mut code_size, &DEFAULTS.code_size, &options);
-            if code_size != before {
-                next.code_size = code_size;
-            }
             switch_setting(ui, false, "Sidebar usage button", "", &mut next.sidebar_usage, DEFAULTS.sidebar_usage);
             choice_setting(ui, false, "Times", "Schedules, history, and reset times", &mut next.clock_24h, &DEFAULTS.clock_24h, &[(false, "12-hour"), (true, "24-hour")]);
             switch_setting(ui, false, "Reduce motion", "Skip transitions and pulsing indicators", &mut next.reduce_motion, DEFAULTS.reduce_motion);
         });
-        self.reading_settings(ui, &mut next);
         if next != saved {
             self.core.save_settings(next);
         }
@@ -1675,7 +1759,7 @@ impl App {
                 ui,
                 true,
                 |ui| {
-                    reset = override_lead(ui, "Model and effort", ("model", &project.id), overridden, |ui| {
+                    reset = override_lead(ui, "Model and effort", overridden, |ui| {
                         quiet(ui, &format!("Global default: {global_model}"), p().faint);
                         if let Some(provider) = turned_off {
                             quiet(ui, &format!("{} is turned off, so new threads use the global default", provider.short_label()), p().warn);
@@ -1710,7 +1794,7 @@ impl App {
                 ui,
                 false,
                 |ui| {
-                    reset = override_lead(ui, "Approval mode", ("approval", &project.id), overridden, |ui| {
+                    reset = override_lead(ui, "Approval mode", overridden, |ui| {
                         quiet(ui, &note, p().faint);
                     });
                 },
@@ -1729,7 +1813,7 @@ impl App {
                 ui,
                 true,
                 |ui| {
-                    reset = override_lead(ui, "Where new threads start", ("worktree", &project.id), overridden, |ui| {
+                    reset = override_lead(ui, "Where new threads start", overridden, |ui| {
                         quiet(ui, "Project folder or separate worktree", p().faint);
                     });
                 },
@@ -1745,7 +1829,7 @@ impl App {
                 .data(|d| d.get_temp::<(String, Option<String>)>(field))
                 .unwrap_or_else(|| (stored.clone().unwrap_or_default(), stored.clone()));
             stacked(ui, |ui| {
-                let reset = override_lead(ui, "Branch prefix", ("branch", &project.id), next.branch_prefix.is_some(), |_| {});
+                let reset = override_lead(ui, "Branch prefix", next.branch_prefix.is_some(), |_| {});
                 if reset {
                     next.branch_prefix = None;
                     draft = String::new();
@@ -1785,6 +1869,11 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new("Worktree setup command").color(p().text));
                     info(ui, "Runs once in each new worktree after .env files are copied in.");
+                    if reset_arrow(ui, "Worktree setup command", !command.is_empty()) {
+                        command.clear();
+                        ui.data_mut(|d| d.insert_temp(pending, (project.id.clone(), String::new())));
+                        self.settle_setup(ui.ctx());
+                    }
                 });
                 ui.add_space(5.0);
                 let edit = egui::TextEdit::singleline(&mut command).id_salt(("project-setup", &project.id)).font(mono(12.5)).hint_text("npm ci");
@@ -1805,6 +1894,11 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new("Check after each turn").color(p().text));
                     info(ui, "Leo runs this when a turn changed files. It runs with your shell, without asking.");
+                    if reset_arrow(ui, "Check after each turn", !checks.command.is_empty()) {
+                        checks.command.clear();
+                        ui.data_mut(|d| d.insert_temp(pending, (project.id.clone(), String::new())));
+                        self.settle_setup(ui.ctx());
+                    }
                 });
                 ui.add_space(5.0);
                 let edit = egui::TextEdit::singleline(&mut checks.command).id(egui::Id::new(("project-check", &project.id))).font(mono(12.5)).hint_text("npm test");
@@ -1821,13 +1915,19 @@ impl App {
                 }
             });
             stacked(ui, |ui| {
-                ui.horizontal(|ui| {
+                let usual = crate::state::ReviewBy::default();
+                let reset = ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new("Review after each turn").color(p().text));
                     info(ui, "Another agent reads the changes once the check passes. It can only read.");
-                });
+                    reset_arrow(ui, "Review after each turn", checks.review != usual)
+                }).inner;
                 ui.add_space(5.0);
-                if choice(ui, &mut checks.review, &crate::state::ReviewBy::ALL.map(|by| (by, by.label()))) {
+                let picked = choice(ui, &mut checks.review, &crate::state::ReviewBy::ALL.map(|by| (by, by.label())));
+                if reset {
+                    checks.review = usual;
+                }
+                if picked || reset {
                     ui.data_mut(|d| d.remove::<(String, String)>(pending));
                     checks.command = checks.command.trim().to_string();
                     self.core.set_project_checks(&project.id, checks.clone());
@@ -1976,11 +2076,7 @@ impl App {
                             }
                             if self.keys.changed(action) {
                                 ui.add_space(8.0);
-                                let reset = ui.add(egui::Button::new(tag("Reset"))).on_hover_text("Reset to default");
-                                if action == Action::NewThread {
-                                    self.hot.insert("reset-new-thread", reset.rect);
-                                }
-                                if reset.clicked() {
+                                if reset_arrow(ui, label, true) {
                                     self.rebind(action, Keys::default_chord(action));
                                 }
                             }
@@ -2408,7 +2504,7 @@ impl App {
         let version = format!("Version {} · {result}", env!("CARGO_PKG_VERSION"));
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
-            ui.add(egui::Image::new(egui::include_image!("../../assets/icon-mark.svg")).fit_to_exact_size(egui::Vec2::splat(64.0)));
+            app_mark(ui, 64.0);
             ui.label(RichText::new("Leo Code").font(medium(16.0)).color(p().text));
             ui.label(RichText::new(version).size(12.0).color(p().faint));
             if matches!(self.updates.as_ref().map(|w| &w.state), Some(UpdateState::Checking)) {
@@ -2842,23 +2938,18 @@ impl App {
                                     },
                                 );
                                 if next.task_routing {
-                                    setting_choice(ui, false, |ui| label_with_note(ui, "Provider", ""), |ui| {
-                                        choice(ui, provider, &[(None, "Any"), (Some(Provider::Claude), "Claude"), (Some(Provider::Codex), "Codex"), (Some(Provider::Agy), "AGY"), (Some(Provider::Copilot), "Copilot")]);
-                                    });
+                                    choice_setting(ui, false, "Provider", "", provider, &None, &[(None, "Any"), (Some(Provider::Claude), "Claude"), (Some(Provider::Codex), "Codex"), (Some(Provider::Agy), "AGY"), (Some(Provider::Copilot), "Copilot")]);
                                     let mut text = model.clone().unwrap_or_default();
-                                    setting(ui, false, |ui| label_with_note(ui, "Model", "Blank: leo picks by tier"), |ui| {
+                                    let (changed, mut reset) = (!text.is_empty(), false);
+                                    setting(ui, false, |ui| reset = reset_label(ui, "Model", "Blank: leo picks by tier", changed), |ui| {
                                         ui.add(text_field(egui::TextEdit::singleline(&mut text)).hint_text("Default").desired_width(ui.available_width().clamp(80.0, 180.0)));
                                     });
-                                    *model = Some(text.trim().to_string()).filter(|m| !m.is_empty());
+                                    *model = Some(text.trim().to_string()).filter(|m| !m.is_empty() && !reset);
                                     let mut options: Vec<(Option<String>, &str)> = vec![(None, "Auto")];
                                     options.extend(efforts.iter().map(|e| (Some(e.clone()), e.as_str())));
-                                    setting_choice(ui, false, |ui| label_with_note(ui, "Effort", ""), |ui| {
-                                        choice(ui, effort, &options);
-                                    });
+                                    choice_setting(ui, false, "Effort", "", effort, &None, &options);
                                 }
-                                setting_choice(ui, false, |ui| label_with_note(ui, "Worker access", ""), |ui| {
-                                    choice(ui, scout, &[(true, "Read only"), (false, "Read and edit")]);
-                                });
+                                choice_setting(ui, false, "Worker access", "", scout, &false, &[(true, "Read only"), (false, "Read and edit")]);
                                 ui.add_space(6.0);
                                 ui.add(text_field(egui::TextEdit::multiline(&mut prof.instructions)).hint_text("Instructions for this worker").desired_rows(3).desired_width(f32::INFINITY));
                                 ui.add_space(12.0);
@@ -3233,6 +3324,43 @@ mod tests {
     }
 
     #[test]
+    fn the_zoom_waits_for_release_and_a_typed_chat_size_stays_in_range() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let frame = |zoom: &mut f32, size: &mut f32, events| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                ui.horizontal(|ui| zoom_slider(ui, zoom));
+                ui.horizontal(|ui| text_size_box(ui, size));
+            });
+        };
+        let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let (mut zoom, mut size) = (1.0, 14.0);
+        frame(&mut zoom, &mut size, vec![]);
+        let (from, to) = (egui::pos2(60.0, 10.0), egui::pos2(300.0, 10.0));
+        frame(&mut zoom, &mut size, vec![egui::Event::PointerMoved(from), press(from, true)]);
+        frame(&mut zoom, &mut size, vec![egui::Event::PointerMoved(to)]);
+        assert_eq!(zoom, 1.0);
+        frame(&mut zoom, &mut size, vec![press(to, false)]);
+        frame(&mut zoom, &mut size, vec![]);
+        assert_eq!(zoom, 1.5);
+
+        let number = egui::pos2(25.0, 45.0);
+        for (typed, wanted) in [("19", 19.0), ("400", 24.0), ("2", 11.0), ("abc", 11.0)] {
+            frame(&mut zoom, &mut size, vec![egui::Event::PointerMoved(number), press(number, true)]);
+            frame(&mut zoom, &mut size, vec![press(number, false)]);
+            frame(&mut zoom, &mut size, vec![]);
+            frame(&mut zoom, &mut size, vec![egui::Event::Text(typed.into())]);
+            let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+            frame(&mut zoom, &mut size, vec![enter]);
+            frame(&mut zoom, &mut size, vec![]);
+            assert_eq!(size, wanted, "{typed}");
+        }
+        assert_eq!(zoom, 1.5);
+    }
+
+    #[test]
     fn setting_choice_settles_at_every_width() {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
@@ -3246,7 +3374,7 @@ mod tests {
                             ui,
                             true,
                             |ui| {
-                                override_lead(ui, "Where new threads start", ("test", "test"), false, |ui| quiet(ui, "Project folder or separate worktree", p().faint));
+                                override_lead(ui, "Where new threads start", false, |ui| quiet(ui, "Project folder or separate worktree", p().faint));
                             },
                             |ui| {
                                 choice(ui, &mut picked, &[(0, "Global"), (1, "This folder"), (2, "Separate copy")]);

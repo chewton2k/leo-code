@@ -1,7 +1,11 @@
 use super::animals::ANIMALS;
 use super::*;
 
-pub(super) const PICKS: [&str; 10] = ["leo", "pinch", "iris", "quill", "mochi", "ribbit", "bolt", "inky", "pip", "boo"];
+pub(super) const PICKS: [&str; 21] = [
+    "skipper", "flint", "astrid", "basil", "sloane", "ace",
+    "reine", "kenji", "coral", "dusty", "nile",
+    "leo", "pinch", "iris", "quill", "mochi", "ribbit", "bolt", "inky", "pip", "boo",
+];
 pub(super) const HANDS: [&str; 3] = ["hand1", "hand2", "hand3"];
 
 pub(super) struct Sprite {
@@ -11,7 +15,7 @@ pub(super) struct Sprite {
     pub(super) rows: &'static [&'static str],
 }
 
-const SPRITES: [Sprite; 14] = [
+const SPRITES: [Sprite; 25] = [
     Sprite {
         name: "leo",
         eye_socket: 'Y',
@@ -95,6 +99,72 @@ const SPRITES: [Sprite; 14] = [
         eye_socket: 'Y',
         colors: &[('Y', 0xf5d35e), ('O', 0xe8893a), ('P', 0xf2a6a0), ('E', 0x1c1712)],
         rows: &["............", ".....Y......", "....YYYY....", "...YYYYYY...", "..YYYYYYYY..", "..YEYYYYEY..", "..PYYOOYYP..", ".YYYYYYYYYY.", "..YYYYYYYY..", "...YYYYYY...", "....O..O....", "...OO..OO..."],
+    },
+    Sprite {
+        name: "skipper",
+        eye_socket: 'S',
+        colors: &[('W', 0xf1efe8), ('N', 0x2b3a5c), ('G', 0xe8b04a), ('K', 0x15161a), ('S', 0xe2b08a), ('M', 0x9a5a48), ('E', 0x1c1712)],
+        rows: &["................", "....WWWWWWWW....", "..WWWWWWWWWWWW..", "..WWWWWWWWWWWW..", "...NNNNGGNNNN...", "..KKKKKKKKKKKK..", "...SSSSSSSSSS...", "...SSEESSEESS...", "...SSEESSEESS...", "...WWSSSSSSWW...", "...WWWWMMWWWW...", "...WWWWWWWWWW...", "....WWWWWWWW....", "..NNNWWWWWWNNN..", ".NNNNNWWWWNNNNN.", ".NNGNNNNNNNNGNN."],
+    },
+    Sprite {
+        name: "flint",
+        eye_socket: 'S',
+        colors: &[('R', 0xb63f3a), ('W', 0xefe9dc), ('K', 0x26242a), ('S', 0xc98f68), ('H', 0x4a3328), ('M', 0x7c3b30), ('N', 0x2f4a63), ('E', 0x1c1712)],
+        rows: &["................", ".....RRRRRR.....", "...RRRRRRRRRR...", "..RRWRRRRRWRRR..", "..RRRRRWRRRRRRR.", "..RRRRRRRRRRRRRR", "...KKKKKKKSSS.RR", "...SKKKKSEESS.R.", "...SKKKKSEESS...", "...SSKKSSSSSS...", "...HHSSMMMSHH...", "....HHHHHHHH....", "......HHHH......", "...KKWWWWWWKK...", "..KKKNNNNNNKKK..", "..KKKWWWWWWKKK.."],
+    },
+    Sprite {
+        name: "astrid",
+        eye_socket: 'S',
+        colors: &[('W', 0xefe6d0), ('G', 0x8f979e), ('A', 0x5f676e), ('Y', 0xe3b655), ('S', 0xf0c8a4), ('M', 0xb5655a), ('B', 0x4d6b58), ('R', 0xa8483c), ('E', 0x1c1712)],
+        rows: &[".W............W.", ".WW..GGGGGG..WW.", ".WWGGGGGGGGGGWW.", "..WGGGGAAGGGGW..", "...GGGGAAGGGG...", "...AAAAAAAAAA...", "..YSSSSAASSSSY..", "..YSSEESSEESSY..", "..YSSEESSEESSY..", "..YSSSSSSSSSSY..", "..YYSSSMMSSSYY..", "..Y.SSSSSSSS.Y..", "..Y...SSSS...Y..", "..YBBBBBBBBBBY..", "..RBBBBBBBBBBR..", "..YBBBBBBBBBBY.."],
+    },
+    Sprite {
+        name: "basil",
+        eye_socket: 'S',
+        colors: &[('W', 0xf4f2ec), ('L', 0xcfcbbf), ('S', 0xe6b58e), ('P', 0xd48a6e), ('H', 0x5a3a28), ('M', 0xa34e42), ('R', 0xc0453d), ('K', 0x3a3a40), ('E', 0x1c1712)],
+        rows: &["....WWWWWWWW....", "..WWWWWWWWWWWW..", "..WWWWWWWWWWWW..", "...WWWWWWWWWW...", "...WLWWLWWLWW...", "...LLLLLLLLLL...", "...SSSSSSSSSS...", "...SSEESSEESS...", "...SSEESSEESS...", "...SSSSPPSSSS...", "...SHHHHHHHHS...", "....HHSMMSHH....", "......SSSS......", "...WWRRRRRRWW...", "..WWWWRRRRWWWW..", "..WWWKWWWWKWWW.."],
+    },
+    Sprite {
+        name: "sloane",
+        eye_socket: 'S',
+        colors: &[('T', 0xb08a5b), ('D', 0x8a693f), ('K', 0x2b2623), ('S', 0xd9a47c), ('H', 0x3d2a22), ('M', 0xb14a46), ('W', 0xefe9dc), ('E', 0x1c1712)],
+        rows: &["................", "....TTTTTTTT....", "...TTTTDDTTTT...", "...TTTTTTTTTT...", "...KKKKKKKKKK...", ".TTTTTTTTTTTTTT.", "..HDSSSSSSSSDH..", "..HSSEESSEESSH..", "..HSSEESSEESSH..", "..HSSSSSSSSSSH..", "..HSSSSMMSSSSH..", "..HHSSSSSSSSHH..", "..T...SSSS...T..", "..TTTTWSSWTTTT..", ".TTTTTTKKTTTTTT.", ".TTTTTTKKTTTTTT."],
+    },
+    Sprite {
+        name: "ace",
+        eye_socket: 'S',
+        colors: &[('L', 0x7a4f33), ('K', 0x3a2a20), ('B', 0x8fd0e8), ('S', 0xeec09a), ('M', 0xa55248), ('R', 0xd9534a), ('E', 0x1c1712)],
+        rows: &["................", "....LLLLLLLL....", "...LLLLLLLLLL...", "..LKKKKLLKKKKL..", "..LKBBKKKKBBKL..", "..LKKKKLLKKKKL..", "..LLSSSSSSSSLL..", "..LLSEESSEESLL..", "..LLSEESSEESLL..", "..LLSSSSSSSSLL..", "..LLSSMMMMSSLL..", "...L.SSSSSS.L...", "....RRRRRRRR....", "...LRRRRRRRRL...", "..LLLLLLRRLLLL..", "..LLLLLLRRLLLL.."],
+    },
+    Sprite {
+        name: "reine",
+        eye_socket: 'S',
+        colors: &[('Y', 0xe9bd4c), ('R', 0xc8433f), ('B', 0x5fa8d8), ('H', 0x2a1d1c), ('S', 0x8d5a3c), ('M', 0xc4574f), ('P', 0x6f4aa0), ('W', 0xefe9dc), ('E', 0x1c1712)],
+        rows: &["................", "...Y..Y..Y..Y...", "...YY.YYYY.YY...", "...YYYYYYYYYY...", "...YRYYBBYYRY...", "..HHHHHHHHHHHH..", "..HHSSSSSSSSHH..", "..HSSEESSEESSH..", "..HSSEESSEESSH..", "..HSSSSSSSSSSH..", "..HSSSMMMMSSSH..", "..HHSSSSSSSSHH..", "..HH..SSSS..HH..", "...PPPYYYYPPP...", "..PPPPPRRPPPPP..", "..WWPPPPPPPPWW.."],
+    },
+    Sprite {
+        name: "kenji",
+        eye_socket: 'S',
+        colors: &[('Y', 0xe3b34a), ('R', 0xa8322f), ('K', 0x2f2d33), ('S', 0xeac19b), ('W', 0xefe9dc), ('E', 0x1c1712)],
+        rows: &["..Y..........Y..", "..YY........YY..", "...YYY.YY.YYY...", "....RRYYYYRR....", "...RRRRYYRRRR...", "..RRRRRRRRRRRR..", ".RRKKKKKKKKKKRR.", "RR.SSEESSEESS.RR", "RR.SSEESSEESS.RR", "KK.SSSSSSSSSS.KK", "...KKKKKKKKKK...", "....KKWWWWKK....", "......KKKK......", "..RRRKKKKKKRRR..", ".RRRRKYYYYKRRRR.", ".KKKKKKKKKKKKKK."],
+    },
+    Sprite {
+        name: "coral",
+        eye_socket: 'S',
+        colors: &[('C', 0xc98d46), ('D', 0x8b5b2a), ('G', 0x24485a), ('W', 0xbfe6f2), ('S', 0xe8b896), ('M', 0xa8524a), ('B', 0xc9b48a), ('E', 0x1c1712)],
+        rows: &["......CCCC......", "....CCCCCCCC....", "..CCCCCCCCCCCC..", ".CCCDDDDDDDDCCC.", ".CCDGGGGGGGGDCC.", "CCDGGGGGGGGWGDCC", "CCDGSSSSSSSSGDCC", "DCDGSEESSEESGDCD", "DCDGSEESSEESGDCD", "CCDGSSSSSSSSGDCC", "CCDGSSSMMSSSGDCC", ".CCDGGGGGGGGDCC.", ".CCCDDDDDDDDCCC.", "..DDDDDDDDDDDD..", ".BBBBBBDDBBBBBB.", ".BBBBBBBBBBBBBB."],
+    },
+    Sprite {
+        name: "dusty",
+        eye_socket: 'S',
+        colors: &[('T', 0xa8763f), ('K', 0x4a2f1c), ('S', 0xd79a6f), ('H', 0x8a8178), ('M', 0x8c4a3a), ('R', 0xb8433b), ('B', 0x4a5a70), ('Y', 0xecc255), ('E', 0x1c1712)],
+        rows: &["................", ".....TT..TT.....", "....TTTTTTTT....", "....TTTTTTTT....", "T...KKKKKKKK...T", "TTTTTTTTTTTTTTTT", ".TTTSSSSSSSSTTT.", "...SSEESSEESS...", "...SSEESSEESS...", "...SSSSSSSSSS...", "...SHHHHHHHHS...", "....HSSMMSSH....", "......SSSS......", "...RRRRRRRRRR...", "..BBBRRRRBBYBB..", "..BBBBRRBBYYYB.."],
+    },
+    Sprite {
+        name: "nile",
+        eye_socket: 'S',
+        colors: &[('Y', 0xe6b845), ('B', 0x2f5fa0), ('G', 0x3fa88c), ('S', 0xb87a4e), ('M', 0x7e3f30), ('E', 0x1c1712)],
+        rows: &["................", "....YYYGGYYY....", "...BBBBGGBBBB...", "..YYYYYYYYYYYY..", "..BBBBBBBBBBBB..", ".YYYYYYYYYYYYYY.", ".BBBSSSSSSSSBBB.", ".YYSSEESSEESSYY.", ".BBSSEESSEESSBB.", ".YYSSSSSSSSSSYY.", ".BBBSSSMMSSSBBB.", ".YYY.SSSSSS.YYY.", ".BBB...YY...BBB.", ".YYYSSSYYSSSYYY.", "..BSGBGBGBGBSB..", "..SSSGBGBGBSSS.."],
     },
 ];
 

@@ -550,7 +550,8 @@ pub(super) fn parse_review_reply(reply: &str) -> Option<(String, Vec<RawFile>, V
 
 fn review_data(reply: &str, files: &[FileChange]) -> Option<ReviewData> {
     let (raw_summary, raw_files, raw_comments) = parse_review_reply(reply)?;
-    let summary = truncate(raw_summary.trim(), 400);
+    let said = |text: &str, cap: usize| truncate(&crate::github::clean_text(text, cap * 4), cap);
+    let summary = said(&raw_summary, 400);
 
     let anchor = |file: &FileChange, idx: usize, note: String, severity: Severity, title: String, suggestion: Option<String>| {
         let (old, new) = file.nums[idx];
@@ -563,9 +564,9 @@ fn review_data(reply: &str, files: &[FileChange]) -> Option<ReviewData> {
         .filter_map(|r| {
             let named: String = r.file.trim_start_matches("./").chars().take(200).collect();
             let named = named.as_str();
-            let note = truncate(r.comment.trim(), 600);
+            let note = said(&r.comment, 600);
             let severity = parse_severity(r.severity.as_deref());
-            let title = r.title.map(|s| truncate(s.trim(), 120)).unwrap_or_default();
+            let title = r.title.map(|s| said(&s, 120)).unwrap_or_default();
             let suggestion = r.suggestion.as_deref().and_then(|s| crate::github::code(s, 600));
             let near = files
                 .iter()
@@ -588,7 +589,7 @@ fn review_data(reply: &str, files: &[FileChange]) -> Option<ReviewData> {
             let file_summary = raw_files
                 .iter()
                 .find(|rf| path_matches(&rf.file, &f.path))
-                .map(|rf| truncate(rf.summary.trim(), 160))
+                .map(|rf| said(&rf.summary, 160))
                 .unwrap_or_default();
             let hits: Vec<&Finding> = comments.iter().filter(|c| c.path == f.path).collect();
             let (lines, nums) = keep_hunks(f, &hits, &mut budget);

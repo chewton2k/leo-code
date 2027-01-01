@@ -309,7 +309,7 @@ impl App {
             Cmd::RemoteThread(mac_id, id) => {
                 self.open_remote_thread(mac_id, id);
             }
-            Cmd::NewThread => self.new_thread(),
+            Cmd::NewThread => self.new_thread_on_show(),
             Cmd::Prompt(back) => {
                 if self.remote_open() {
                     self.remote_ui.prompt_step = (!self.show_settings && !self.page_open()).then_some(back);

@@ -1199,6 +1199,18 @@ impl Memory {
         if old.entries.is_empty() && old.trajectories.is_empty() {
             return;
         }
+        self.merge(store, old, name, into);
+        self.clear(store, from);
+    }
+
+    pub fn copy_into(&self, store: &Store, from: &str, into: &str) {
+        let (entries, trajectories) = self.with_project(store, from, |mem| (mem.entries.clone(), mem.trajectories.clone()));
+        if !entries.is_empty() || !trajectories.is_empty() {
+            self.merge(store, ProjectMemory { entries, trajectories, ..Default::default() }, "shared", into);
+        }
+    }
+
+    fn merge(&self, store: &Store, old: ProjectMemory, name: &str, into: &str) {
         self.with_project(store, into, |mem| {
             for mut e in old.entries {
                 let (key, mut tries) = (e.key.clone(), 0);
@@ -1216,14 +1228,17 @@ impl Memory {
                     e.key = key.chars().take(MAX_KEY_LEN - tail.chars().count()).chain(tail.chars()).collect();
                 }
             }
-            mem.trajectories.extend(old.trajectories);
+            for t in old.trajectories {
+                if !mem.trajectories.contains(&t) {
+                    mem.trajectories.push(t);
+                }
+            }
             mem.trajectories.sort_by_key(|t| t.ts);
             let spare = mem.trajectories.len().saturating_sub(MAX_TRAJECTORIES);
             mem.trajectories.drain(..spare);
             prune_entries(mem, now_secs());
             persist(store, into, mem);
         });
-        self.clear(store, from);
     }
 
     /// Remove memory for a deleted project.

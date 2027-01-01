@@ -311,7 +311,7 @@ impl Item {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
     pub name: String,
@@ -336,6 +336,22 @@ pub struct Project {
     pub holds_repos: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed_with_main: bool,
+}
+
+pub const COMBINED: &str = "project-groups";
+
+impl Project {
+    pub fn combined(&self) -> bool {
+        self.holds_repos && std::path::Path::new(&self.path).parent().and_then(|dir| dir.extension()).is_some_and(|kind| kind == COMBINED)
+    }
+
+    pub fn leave(&mut self, main: &Project) {
+        self.parent = None;
+        self.overrides = self.overrides.or(&main.overrides);
+        if std::mem::take(&mut self.closed_with_main) {
+            self.archived = false;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,6 +420,15 @@ impl Overrides {
 
     pub fn is_empty(&self) -> bool {
         self.count() == 0
+    }
+
+    fn or(&self, main: &Overrides) -> Overrides {
+        Overrides {
+            model: self.model.clone().or_else(|| main.model.clone()),
+            autonomous: self.autonomous.or(main.autonomous),
+            worktree: self.worktree.or(main.worktree),
+            branch_prefix: self.branch_prefix.clone().or_else(|| main.branch_prefix.clone()),
+        }
     }
 }
 
@@ -620,6 +645,7 @@ pub struct PullWatch {
     pub fixing: Option<Fixing>,
     /// The pull request's commit leo last committed a fix on; automatic fixing waits there until it is pushed.
     pub committed: String,
+    pub fixed_turns: Vec<u64>,
 }
 
 impl PullWatch {
@@ -723,6 +749,8 @@ pub struct Thread {
     pub merged: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    #[serde(default)]
+    pub place: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -783,6 +811,8 @@ pub struct Thread {
     pub recall: Option<String>,
     #[serde(skip)]
     pub project_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebrief: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1068,6 +1098,7 @@ impl Thread {
             settled_pull: self.settled_pull,
             merged: self.merged,
             pinned: self.pinned,
+            place: self.place,
             muted: self.muted,
             unread: self.unread,
             queue: self.queue.clone(),
@@ -1090,7 +1121,7 @@ impl Thread {
             resume_text: None,
             handoff: None,
             inherited: None,
-            recall: None, project_note: None,
+            recall: None, project_note: None, rebrief: None,
             pair: self.pair.clone(),
             side_of: self.side_of.clone(),
             harness: self.harness.clone(),
@@ -1328,6 +1359,7 @@ pub struct Settings {
     pub transcript_size: f32,
     pub chat_width: f32,
     pub settle_days: u8,
+    pub sidebar_project: Option<String>,
     pub sidebar_sort: SidebarSort,
     pub row_status: bool,
     pub row_plan: bool,
@@ -1409,6 +1441,7 @@ pub enum SidebarSort {
     Created,
     Alphabetical,
     Status,
+    Manual,
 }
 
 /// A reusable worker: unset fields leave the delegation's own choice.
@@ -1479,6 +1512,7 @@ impl Default for Settings {
             transcript_size: 14.0,
             chat_width: 760.0,
             settle_days: 7,
+            sidebar_project: None,
             sidebar_sort: SidebarSort::default(),
             row_status: true,
             row_plan: true,
@@ -1680,7 +1714,11 @@ impl State {
     }
 
     pub fn autonomous(&self, t: &Thread) -> bool {
-        !t.walled && self.project(&t.project).is_some() && self.over(&t.project, |o| o.autonomous).unwrap_or(self.settings.autonomous)
+        !t.walled && self.project(&t.project).is_some() && !self.asks_first(&t.project)
+    }
+
+    pub fn asks_first(&self, project: &str) -> bool {
+        !self.over(project, |o| o.autonomous).unwrap_or(self.settings.autonomous)
     }
 
     pub fn runs_free(&self, thread: &str) -> Option<bool> {
@@ -1706,6 +1744,11 @@ impl State {
             (worktree.to_string(), name)
         });
         self.worktree_branches.get(&path).cloned().unwrap_or_else(|| format!("{BRANCH_PREFIX}{name}"))
+    }
+
+    pub fn works_on(&self, t: &Thread, branch: &str) -> bool {
+        !t.worktree_pending && !t.is_side_chat()
+            && t.cwd.as_deref().is_some_and(|cwd| (cwd.contains("/.leo/worktrees/") || self.worktree_branches.contains_key(cwd)) && self.branch_of(cwd) == branch)
     }
 
     /// A thread's usage plus every worker below it.
@@ -1753,6 +1796,10 @@ impl State {
     pub fn repos<'a>(&'a self, main: &'a str) -> impl Iterator<Item = &'a Project> {
         self.projects.iter().filter(move |p| p.parent.as_deref() == Some(main))
     }
+    pub fn may_leave(&self, repo: &Project) -> bool {
+        let main = repo.parent.as_deref().and_then(|id| self.project(id));
+        main.is_some_and(|main| !std::path::Path::new(&repo.path).starts_with(&main.path))
+    }
     pub fn holds_repos(&self, id: &str) -> bool {
         self.project(id).is_some_and(|p| p.holds_repos)
     }
@@ -1762,6 +1809,16 @@ impl State {
             None => p.name.clone(),
         }
     }
+    pub fn memory_project<'a>(&'a self, t: &'a Thread) -> &'a str {
+        if !t.walled {
+            return self.main_project(&t.project);
+        }
+        let leads = std::iter::successors(Some(t), |t| self.thread(t.parent.as_deref()?).filter(|lead| lead.walled && !lead.project.is_empty()));
+        leads.last().map_or(t.project.as_str(), |lead| lead.project.as_str())
+    }
+    fn closed_to(&self, t: &Thread, repo: &Project) -> bool {
+        repo.id != t.project && self.autonomous(t) && self.asks_first(&repo.id)
+    }
     pub fn reach(&self, t: &Thread) -> Reach {
         let main = self.main_project(&t.project);
         if t.fixing() || t.project.is_empty() || t.walled && main != t.project {
@@ -1770,7 +1827,7 @@ impl State {
         let others = || self.repos(main).filter(|p| p.id != t.project);
         let real = |p: &Project| std::path::Path::new(&p.path).canonicalize().ok();
         Reach {
-            open: others().filter(|p| !p.archived && !t.walled && !t.scout).filter_map(real).collect(),
+            open: others().filter(|p| !p.archived && !t.walled && !t.scout && !self.closed_to(t, p)).filter_map(real).collect(),
             kept: others().filter_map(real).collect(),
         }
     }
@@ -1780,7 +1837,14 @@ impl State {
         }
         let main = self.project(self.main_project(&t.project))?;
         let repos: Vec<String> = self.repos(&main.id).filter(|p| !p.archived)
-            .map(|p| format!("- {}: {}{}", p.name, p.path, if p.id == t.project { " (this thread's own)" } else { "" })).collect();
+            .map(|p| {
+                let about = match () {
+                    () if p.id == t.project => " (this thread's own)",
+                    () if !t.scout && self.closed_to(t, p) => " (asks the person first, so this thread cannot change it: give work there to a worker)",
+                    () => "",
+                };
+                format!("- {}: {}{about}", p.name, p.path)
+            }).collect();
         if repos.is_empty() || t.walled && main.id != t.project {
             return None;
         }
@@ -1790,9 +1854,9 @@ impl State {
         } else if t.walled {
             "\nEach has its own history, branches and pull requests, so run git inside the one you mean. Give each repository's changes to a worker with leo.delegate({ task, repo: \"name\", isolate: true }) in leo_run, so they land on their own branch."
         } else if t.is_worker() {
-            "\nYou may read and change any of them, but stay with the ones your task names. Each has its own history, so run git inside the one you mean."
+            "\nYou may read and change any of them not marked otherwise, but stay with the ones your task names. Each has its own history, so run git inside the one you mean."
         } else {
-            "\nYou may read and change all of them without asking. Each has its own history, branches and pull requests: run git inside the one you mean, read its AGENTS.md or CLAUDE.md before changing it, and commit there separately. Edits outside your own repository land in its main checkout. For larger work in another one, use leo.delegate({ task, repo: \"name\", isolate: true }) in leo_run, which gives a worker its own branch there. leo.project.threads() lists what the other threads in this project are doing and leo.project.read(id) shows one; look before changing files another thread is working on. Project memory is shared by all of them."
+            "\nYou may read and change all of them not marked otherwise without asking. Each has its own history, branches and pull requests: run git inside the one you mean, read its AGENTS.md or CLAUDE.md before changing it, and commit there separately. Edits outside your own repository land in its main checkout. For larger work in another one, use leo.delegate({ task, repo: \"name\", isolate: true }) in leo_run, which gives a worker its own branch there. leo.project.threads() lists what the other threads in this project are doing and leo.project.read(id) shows one; look before changing files another thread is working on. Project memory is shared by all of them."
         });
         Some(note)
     }
@@ -2318,7 +2382,7 @@ mod tests {
             archived,
             queue: vec![],
             queue_images: vec![],
-            settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false,
+            settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
             muted: false,
             unread: false,
             last_active: 0,
@@ -2339,7 +2403,7 @@ mod tests {
             resume_text: None,
             handoff: None,
             inherited: None,
-            recall: None, project_note: None,
+            recall: None, project_note: None, rebrief: None,
             pair: None,
             side_of: None,
             harness: Default::default(),
@@ -2450,7 +2514,7 @@ mod tests {
                 archived: false,
                 queue: vec![],
                 queue_images: vec![],
-                settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false,
+                settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
                 muted: false,
                 unread: false,
                 last_active: 0,
@@ -2471,7 +2535,7 @@ mod tests {
                 resume_text: None,
                 handoff: None,
                 inherited: None,
-                recall: None, project_note: None,
+                recall: None, project_note: None, rebrief: None,
                 pair: None,
                 side_of: None,
                 harness: Default::default(),
