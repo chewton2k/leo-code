@@ -705,6 +705,7 @@ fn provider_info(provider: Provider, path: String, check_sign_in: bool) -> Provi
 pub(super) enum GitHubCli {
     Missing,
     SignedOut,
+    Unknown,
     Ready,
 }
 
@@ -712,6 +713,7 @@ pub(super) fn check_github() -> GitHubCli {
     let Some(gh) = crate::env::resolve("gh", "") else { return GitHubCli::Missing };
     match cli(&gh, &["auth", "status", "--hostname", "github.com"], CLI_TIMEOUT) {
         Some((true, _)) => GitHubCli::Ready,
+        _ if cli(&gh, &["auth", "token", "--hostname", "github.com"], CLI_TIMEOUT).is_some_and(|(kept, _)| kept) => GitHubCli::Unknown,
         _ => GitHubCli::SignedOut,
     }
 }

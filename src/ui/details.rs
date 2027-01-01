@@ -179,6 +179,10 @@ impl App {
         self.side.git.loaded.then(|| self.side.git.place.clone())
     }
 
+    pub(super) fn side_pushed(&mut self) {
+        (self.side.git.place.unpushed, self.side.git_job) = (0, None);
+    }
+
     pub(super) fn side_totals(&self) -> Option<(usize, usize)> {
         self.side.git.totals
     }
@@ -234,6 +238,7 @@ impl App {
     pub(super) fn poll_side(&mut self, ctx: &egui::Context) {
         self.poll_repo_url(ctx);
         if let Some((pr, totals, place)) = self.side.git_job.as_ref().and_then(take) {
+            let place = crate::git::Place { github: pr.is_ok() || self.side.git.place.github, ..place };
             // A read that failed keeps what was last known.
             let pr = pr.unwrap_or_else(|_| self.side.git.pr.take());
             self.side.git = GitInfo { pr, totals, place, loaded: true };
@@ -266,8 +271,12 @@ impl App {
         let every = if away { AWAY_EVERY } else if running { CHECKS_EVERY } else { GIT_EVERY };
         if self.side.git_job.is_none() && self.side.git_at.is_none_or(|at| at.elapsed() >= every) {
             self.side.git_at = Some(Instant::now());
-            let cwd = dir.clone();
-            self.side.git_job = Some(spawn_job(ctx, move || (crate::git::pr_status(&cwd, None), crate::git::branch_totals(&cwd).ok(), crate::git::place(&cwd))));
+            let (core, cwd) = (self.core.clone(), dir.clone());
+            self.side.git_job = Some(spawn_job(ctx, move || {
+                let pr = crate::git::pr_status(&cwd, None);
+                core.settle_fixes(&cwd, pr.as_ref().ok().and_then(Option::as_ref));
+                (pr, crate::git::branch_totals(&cwd).ok(), crate::git::place(&cwd))
+            }));
         }
     }
 
@@ -704,7 +713,7 @@ impl App {
             let toggled = switch_row(ui, "Fix automatically", "Commits a fix when a check fails or a review asks for changes. You push it", &mut fix);
             self.hot.insert("pr-auto", toggled.rect);
             if fix != watch.fix {
-                self.core.set_pull_watch(&t.id, pr.number, |w| (w.fix, w.tried_head, w.tried_comments, w.committed) = (fix, String::new(), vec![], String::new()));
+                self.core.set_pull_watch(&t.id, pr.number, |w| w.set_fix(fix));
             }
         }
         if pr.conflicting {

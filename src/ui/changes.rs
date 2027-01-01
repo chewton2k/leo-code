@@ -1668,7 +1668,7 @@ impl App {
             self.changes = None;
             self.changes_at = None;
             self.changes_job = None;
-            (self.review.confirm, self.review.error, self.review.outdated) = (None, None, false);
+            (self.review.confirm, self.review.error, self.review.outdated, self.review.shipped) = (None, None, false, false);
         }
         self.finish_review();
         self.finish_draft(ctx);
@@ -1679,7 +1679,7 @@ impl App {
         {
             if self.git_project.as_ref() == Some(path) && self.changes_at.is_some() {
                 self.changes = Some(result);
-                self.review.outdated = false;
+                (self.review.outdated, self.review.shipped) = (false, false);
             }
             self.changes_job = None;
         }
@@ -1784,8 +1784,10 @@ impl App {
             let form = self.pr_forms.get(&owner).cloned().unwrap_or_default();
             // Discard a refresh that started before this Git action.
             (self.git_note, self.changes_at) = (None, None);
+            let core = self.core.clone();
             self.git_job = Some((path, owner, None, spawn_job(ctx, move || {
-                crate::git::create_pr(&cwd, form.title.trim(), form.body.trim(), form.base.as_deref())
+                let hooks = core.ship_hooks(&cwd)?;
+                crate::git::create_pr(&cwd, form.title.trim(), form.body.trim(), form.base.as_deref(), hooks)
             })));
         }
     }

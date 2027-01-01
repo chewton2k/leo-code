@@ -1,8 +1,9 @@
 use super::*;
 use crate::core::pr_helper::PullEdit;
+use crate::git::Check;
 use crate::state::Made;
 
-const ROW: f32 = 34.0;
+const WIDE: f32 = 560.0;
 const WAIT: Duration = Duration::from_secs(45);
 const AGAIN: Duration = Duration::from_secs(5);
 
@@ -15,14 +16,14 @@ pub(in crate::ui) enum PullAct {
     Merge,
 }
 
-pub(super) enum Do {
-    Fix(bool, Vec<u64>),
+enum Do {
+    Fix(Vec<Check>, Vec<u64>),
     Push,
     Log(Sub),
     Change(Made),
     Resolve,
     Merge,
-    Answer(Action),
+    Verdict(bool),
     Edit(PullEdit),
 }
 
@@ -103,49 +104,205 @@ pub(in crate::ui) fn spin(ui: &mut Ui, size: f32, color: Color32) {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Lead {
     Icon(&'static str, Color32),
     Spin(Color32),
 }
 
-fn line(ui: &mut Ui, lead: Lead, title: &str, detail: &str, buttons: impl FnOnce(&mut Ui)) {
-    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), ROW), Layout::right_to_left(Align::Center), |ui| {
-        ui.set_min_height(ROW);
-        ui.spacing_mut().item_spacing.x = 2.0;
-        buttons(ui);
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+impl Lead {
+    fn show(self, ui: &mut Ui) {
+        match self {
+            Self::Icon(glyph, color) => {
+                ui.add_sized([16.0, 16.0], egui::Label::new(ico(glyph).size(15.0).color(color)));
+            }
+            Self::Spin(color) => spin(ui, 14.0, color),
+        }
+    }
+}
+
+struct Press {
+    label: String,
+    primary: bool,
+    why_not: Option<&'static str>,
+    tip: &'static str,
+    act: Do,
+}
+
+impl Press {
+    fn new(label: impl Into<String>, act: Do) -> Self {
+        Self { label: label.into(), primary: true, why_not: None, tip: "", act }
+    }
+
+    fn quiet(self) -> Self {
+        Self { primary: false, ..self }
+    }
+
+    fn held(self, why_not: Option<&'static str>) -> Self {
+        Self { why_not, ..self }
+    }
+
+    fn tip(self, tip: &'static str) -> Self {
+        Self { tip, ..self }
+    }
+
+    fn show(self, ui: &mut Ui, width: f32) -> Option<Do> {
+        let button = if self.primary { primary_button(&self.label) } else { secondary_button(&self.label) };
+        let mut response = ui.add_enabled(self.why_not.is_none(), button.min_size(egui::vec2(width, 30.0)));
+        if let Some(why) = self.why_not {
+            response = response.on_disabled_hover_text(why);
+        } else if !self.tip.is_empty() {
+            response = response.on_hover_text(self.tip);
+        }
+        response.clicked().then_some(self.act)
+    }
+}
+
+#[derive(Default)]
+struct Step {
+    lead: Option<Lead>,
+    face: Option<String>,
+    words: String,
+    buttons: Vec<Press>,
+}
+
+impl Step {
+    fn say(lead: Lead, words: impl Into<String>) -> Self {
+        Self { lead: Some(lead), words: words.into(), ..Self::default() }
+    }
+
+    fn press(button: Press) -> Self {
+        Self { buttons: vec![button], ..Self::default() }
+    }
+
+    fn with(mut self, button: Press) -> Self {
+        self.buttons.push(button);
+        self
+    }
+
+    fn is_empty(&self) -> bool {
+        self.words.is_empty() && self.buttons.is_empty()
+    }
+
+    fn said(&self, ui: &mut Ui) {
+        if self.words.is_empty() {
+            return;
+        }
+        ui.spacing_mut().item_spacing.x = 7.0;
+        if let Some(who) = &self.face {
+            person(ui, who, login_face(who).as_deref(), 18.0);
+        }
+        if let Some(lead) = self.lead {
+            lead.show(ui);
+        }
+        ui.add(egui::Label::new(RichText::new(&self.words).size(13.0).color(p().muted)).truncate());
+    }
+
+    fn beside(self, ui: &mut Ui) -> Option<Do> {
+        let mut act = None;
+        let words = ui.painter().layout_no_wrap(self.words.clone(), egui::FontId::proportional(13.0), p().muted).size().x;
+        let lead = [self.face.is_some(), self.lead.is_some()].iter().filter(|on| **on).count() as f32 * 26.0;
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let ink = match lead {
-                Lead::Icon(glyph, color) => {
-                    ui.add_sized([16.0, 16.0], egui::Label::new(ico(glyph).size(15.0).color(color)));
-                    p().text
+            let said = Self { buttons: vec![], ..Self { lead: self.lead, face: self.face, words: self.words, buttons: vec![] } };
+            for button in self.buttons.into_iter().rev() {
+                act = button.show(ui, 0.0).or(act.take());
+            }
+            if !said.words.is_empty() {
+                ui.allocate_ui_with_layout(egui::vec2(words + lead + 2.0, 30.0), Layout::left_to_right(Align::Center), |ui| said.said(ui));
+            }
+        });
+        act
+    }
+
+    fn below(self, ui: &mut Ui) -> Option<Do> {
+        let mut act = None;
+        let width = ui.available_width();
+        let one_row = self.buttons.len() < 2;
+        if !self.words.is_empty() && !one_row {
+            ui.horizontal(|ui| self.said(ui));
+            ui.add_space(2.0);
+        }
+        if self.words.is_empty() || !one_row {
+            let each = (width - 8.0 * (self.buttons.len() as f32 - 1.0)) / self.buttons.len().max(1) as f32;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for button in self.buttons {
+                    act = button.show(ui, each).or(act.take());
                 }
-                Lead::Spin(color) => {
-                    spin(ui, 14.0, color);
-                    color
-                }
-            };
-            ui.add(egui::Label::new(RichText::new(title).size(13.0).color(ink)).truncate());
+            });
+            return act;
+        }
+        ui.allocate_ui_with_layout(egui::vec2(width, 30.0), Layout::right_to_left(Align::Center), |ui| {
+            let mut rest = self;
+            for button in std::mem::take(&mut rest.buttons) {
+                act = button.show(ui, 0.0);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| rest.said(ui));
+        });
+        act
+    }
+}
+
+fn mark(ui: &mut Ui, lead: Lead, word: &str, content: impl FnOnce(&mut Ui)) {
+    let galley = ui.painter().layout_no_wrap(word.to_owned(), egui::FontId::proportional(13.0), p().muted);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(galley.size().x + 38.0, 28.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, word));
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response)) {
+        ui.painter().rect_filled(rect, 8, p().wash);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+    }
+    let at = egui::Rect::from_center_size(egui::pos2(rect.left() + 16.0, rect.center().y), egui::Vec2::splat(16.0));
+    lead.show(&mut ui.new_child(egui::UiBuilder::new().max_rect(at).layout(Layout::centered_and_justified(egui::Direction::TopDown))));
+    ui.painter().galley(egui::pos2(rect.left() + 30.0, rect.center().y - galley.size().y / 2.0), galley, p().muted);
+    let width = (ui.ctx().content_rect().width() - 40.0).clamp(150.0, 264.0);
+    egui::Popup::from_toggle_button_response(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .frame(Frame::popup(&ui.ctx().global_style()).inner_margin(Margin::symmetric(6, 10)))
+        .show(|ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            content(ui);
+        });
+}
+
+fn heading(ui: &mut Ui, title: &str, detail: &str) {
+    Frame::new().inner_margin(Margin::symmetric(8, 0)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(RichText::new(title).font(medium(13.0)).color(p().text));
             if !detail.is_empty() {
-                ui.add(egui::Label::new(RichText::new(detail).size(12.5).color(p().faint)).truncate());
+                ui.label(RichText::new(detail).size(12.5).color(p().faint));
             }
         });
     });
 }
 
-fn top(ui: &mut Ui, mark: Option<(&str, Color32)>, words: &str, buttons: impl FnOnce(&mut Ui)) {
-    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 40.0), Layout::right_to_left(Align::Center), |ui| {
-        ui.set_min_height(40.0);
-        ui.spacing_mut().item_spacing.x = 6.0;
-        buttons(ui);
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if let Some((glyph, color)) = mark {
-                ui.label(ico(glyph).size(17.0).color(color));
+fn choices(ui: &mut Ui, buttons: Vec<Press>) -> Option<Do> {
+    let mut act = None;
+    if buttons.is_empty() {
+        return act;
+    }
+    Frame::new().inner_margin(Margin { left: 8, right: 8, top: 4, bottom: 0 }).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            for button in buttons {
+                act = button.quiet().show(ui, 0.0).or(act.take());
             }
-            ui.add(egui::Label::new(RichText::new(words).font(medium(14.0)).color(p().text)).truncate()).on_hover_text(words);
         });
     });
+    if act.is_some() {
+        egui::Popup::close_all(ui.ctx());
+    }
+    act
+}
+
+fn count(n: usize, one: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
 }
 
 fn names(list: impl IntoIterator<Item = String>) -> String {
@@ -158,8 +315,91 @@ fn names(list: impl IntoIterator<Item = String>) -> String {
     out.join(", ")
 }
 
+pub(super) fn reviewing(pull: &PullInfo) -> Option<&str> {
+    let viewer = &pull.standing.viewer;
+    let given = || pull.reviewers.iter().find(|r| r.login.eq_ignore_ascii_case(viewer)).map_or("", |r| r.state.as_str());
+    (!pull.mine && !viewer.is_empty()).then(given)
+}
+
+fn push_step(fixes: &Fixes, merge: Option<Press>) -> Option<Step> {
+    if fixes.pushing {
+        return Some(Step::say(Lead::Spin(p().running), "Pushing…"));
+    }
+    let n = fixes.made.as_ref()?.fixes();
+    let words = format!("{} ready", if n == 1 { "1 fix".to_string() } else { format!("{n} fixes") });
+    let step = Step::say(Lead::Icon(icon::CHECK, p().good), words);
+    Some(merge.into_iter().fold(step, Step::with).with(Press::new("Push", Do::Push).tip("Sends the fix to this pull request")))
+}
+
+fn check_rows(ui: &mut Ui, pr: &Pr, fix: Option<Option<&'static str>>) -> Option<Do> {
+    let mut act = None;
+    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (at, check) in pr.checks.iter().enumerate() {
+            let (glyph, color) = check_mark(check.state);
+            let failed = check.state == CheckState::Failed;
+            let name = github::one_line(&check.name, 80);
+            let online = check.link.starts_with("https://");
+            let row = ui.push_id(at, |ui| row_of(ui, 30.0, &name, false, 0.0, |ui| {
+                ui.label(ico(glyph).size(14.0).color(color));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if online {
+                        ui.add(egui::Label::new(ico(icon::ARROW_UP_RIGHT).size(12.0).color(p().faint)).selectable(false));
+                    }
+                    if let Some(held) = fix.filter(|_| failed)
+                        && word_button(ui, "Fix", held)
+                    {
+                        act = Some(Do::Fix(vec![check.clone()], vec![]));
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(RichText::new(&name).size(13.0).color(p().text)).truncate().selectable(false)));
+                });
+            })).inner;
+            if online {
+                if row.on_hover_text("Open the log in your browser").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(&check.link));
+                }
+            } else if failed && row.on_hover_text("Read the log").clicked() {
+                act = Some(Do::Log(Sub::Check { name: check.name.clone(), link: check.link.clone() }));
+            }
+        }
+    });
+    if act.is_some() {
+        egui::Popup::close_all(ui.ctx());
+    }
+    act
+}
+
 pub(super) fn people_menu(ui: &mut Ui, pull: &PullInfo) -> Option<String> {
     menu_list(ui);
+    people_list(ui, pull)
+}
+
+fn reviewers_mark(ui: &mut Ui, pull: &PullInfo) {
+    if pull.reviewers.iter().all(|r| r.login.eq_ignore_ascii_case(&pull.standing.viewer)) {
+        return;
+    }
+    let approved = pull.reviewers.iter().all(|r| r.state == "APPROVED");
+    let (lead, word) = if approved { (Lead::Icon(icon::CHECK_CIRCLE, p().good), "Approved") } else { (Lead::Icon(icon::USERS, p().muted), "Reviewers") };
+    mark(ui, lead, word, |ui| reviewer_rows(ui, pull));
+}
+
+fn reviewer_rows(ui: &mut Ui, pull: &PullInfo) {
+    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+        for reviewer in &pull.reviewers {
+            let (glyph, color, word) = review_word(&reviewer.state);
+            Frame::new().inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    person(ui, &reviewer.login, login_face(&reviewer.login).as_deref(), 18.0);
+                    ui.add(egui::Label::new(RichText::new(github::one_line(&reviewer.login, 40)).size(13.0).color(p().text)).truncate());
+                    ui.label(ico(glyph).size(14.0).color(color)).on_hover_text(word);
+                });
+            });
+        }
+    });
+}
+
+fn people_list(ui: &mut Ui, pull: &PullInfo) -> Option<String> {
     let asked = |who: &str| pull.reviewers.iter().any(|r| r.login == who && r.state == "REQUESTED");
     let may = |who: &String| !who.eq_ignore_ascii_case(&pull.author) && !who.eq_ignore_ascii_case(&pull.standing.viewer) && !asked(who);
     let earlier: Vec<&String> = pull.reviewers.iter().map(|r| &r.login).filter(|w| pull.standing.people.contains(w) && may(w)).collect();
@@ -290,225 +530,235 @@ impl Detail {
         }
     }
 
-    pub(super) fn blockers(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, state: &Session, start: &mut Option<(Action, String)>) {
+    fn next_step(&self, pull: &PullInfo, state: &Session, fixes: &Fixes) -> Step {
         let pr = &pull.pr;
-        let fixes = Fixes::read(app, pull);
-        let mut act = None;
         let base = github::one_line(&pr.base, 40);
         let posting = state.posting.then_some("Waiting for GitHub");
+        if self.merge_job.is_some() {
+            return Step::say(Lead::Spin(p().running), "Merging…");
+        }
         match pr.state.as_str() {
-            "MERGED" => return top(ui, Some((icon::GIT_MERGE, p().merged)), &format!("Merged into {base}"), |_| {}),
+            "MERGED" => return Step::say(Lead::Icon(icon::GIT_MERGE, p().merged), format!("Merged into {base}")),
             "CLOSED" => {
-                top(ui, Some((icon::X_CIRCLE, p().bad)), "Closed without merging", |ui| {
-                    if pull.standing.can_edit && ui.add_enabled(posting.is_none(), secondary_button("Reopen")).clicked() {
-                        act = Some(Do::Edit(PullEdit::Open(true)));
-                    }
-                });
-                return self.run(ui, app, target, pull, &fixes, act, start);
+                let step = Step::say(Lead::Icon(icon::X_CIRCLE, p().bad), "Closed without merging");
+                return if pull.standing.can_edit { step.with(Press::new("Reopen", Do::Edit(PullEdit::Open(true))).quiet().held(posting)) } else { step };
             }
             _ => {}
         }
-        let viewer = &pull.standing.viewer;
-        let reviewing = !pull.mine && !viewer.is_empty();
-        if reviewing {
-            let mine = pull.reviewers.iter().find(|r| r.login.eq_ignore_ascii_case(viewer)).map(|r| r.state.as_str());
-            let author = github::one_line(&pull.author, 40);
-            let words = match mine {
-                Some("APPROVED") => "You approved this".to_string(),
-                Some("CHANGES_REQUESTED") => "You asked for changes".into(),
-                Some("REQUESTED") => format!("{author} asked you to review this"),
-                _ => format!("{author} wants to merge this"),
-            };
-            let busy = state.running.is_some() || state.posting;
-            top(ui, None, &words, |ui| {
-                for action in [Action::Review, Action::Explain] {
-                    if ui.add_enabled(!busy, secondary_button(action.label())).clicked() {
-                        act = Some(Do::Answer(action));
-                    }
-                }
-            });
-        }
-        let merging = self.merge_job.is_some();
-        let (failed, pending, total) = (pr.count(CheckState::Failed), pr.count(CheckState::Pending), pr.checks.len());
-        let open: Vec<&github::Comment> = pr.open_comments(false);
+        let merge = || Press::new("Merge", Do::Merge);
         let ready = pr.can_merge();
-        let held = fixes.held();
-        let blocked = matches!(pull.merge_state.as_str(), "BEHIND" | "BLOCKED");
-        let behind = pull.standing.behind > 0 && blocked || self.updating.is_some();
-        let waiting: Vec<String> = pull.reviewers.iter().filter(|r| r.state == "REQUESTED").map(|r| github::one_line(&r.login, 40)).collect();
-        let against: Vec<String> = pull.reviewers.iter().filter(|r| r.state == "CHANGES_REQUESTED").map(|r| r.login.clone()).collect();
-        let tests = failed + pending > 0;
-        let other = !ready && !tests && open.is_empty() && !behind && !pr.draft && !pr.conflicting && !pull.review_needed && !pr.changes_requested;
-        let count = [tests, !open.is_empty(), behind, pr.draft, pr.conflicting, pull.review_needed, pr.changes_requested, other].into_iter().filter(|on| *on).count();
-        let fix = (failed > 0 && !fixes.checks) || open.iter().any(|c| !fixes.comments.contains(&c.id));
-
-        if merging {
-            top(ui, None, "Merging…", |ui| spin(ui, 16.0, p().running));
-        } else if ready {
-            top(ui, Some((icon::CHECK_CIRCLE, p().good)), "Ready to merge", |ui| {
-                let button = if reviewing { secondary_button("Merge") } else { primary_button("Merge") };
-                if (pull.standing.can_write || viewer.is_empty()) && ui.add(button).clicked() {
-                    act = Some(Do::Merge);
+        let may_merge = ready && (pull.standing.can_write || pull.standing.viewer.is_empty());
+        if let Some(given) = reviewing(pull) {
+            let author = github::one_line(&pull.author, 24);
+            let change = || Press::new("Request changes", Do::Verdict(false)).quiet().held(posting).tip("Sends what you wrote in the comment box");
+            let approve = || Press::new("Approve", Do::Verdict(true)).held(posting).tip("Approves on GitHub, with your comment if you wrote one");
+            return match given {
+                "APPROVED" if may_merge => Step::say(Lead::Icon(icon::CHECK_CIRCLE, p().good), "Ready to merge").with(change()).with(merge()),
+                "APPROVED" => Step::say(Lead::Icon(icon::CHECK_CIRCLE, p().good), "You approved this").with(change()),
+                "CHANGES_REQUESTED" => Step::say(Lead::Icon(icon::WARNING_CIRCLE, p().warn), "You asked for changes").with(approve()),
+                _ => {
+                    let words = if given == "REQUESTED" { format!("{author} wants your review") } else { format!("{author} wants to merge this") };
+                    Step { face: Some(pull.author.clone()), words, ..Step::default() }.with(change()).with(approve())
                 }
-            });
-        } else if !reviewing {
-            let words = if count == 1 { "1 thing before this can merge".to_string() } else { format!("{count} things before this can merge") };
-            top(ui, None, &words, |ui| {
-                if fixes.pushing {
-                    ui.label(RichText::new("Pushing…").size(13.0).color(p().running));
-                } else if let Some(made) = &fixes.made {
-                    let n = made.fixes();
-                    let label = if n == 1 { "Push 1 fix".to_string() } else { format!("Push {n} fixes") };
-                    if ui.add(primary_button(&label)).on_hover_text("Sends the fix to this pull request").clicked() {
-                        act = Some(Do::Push);
-                    }
-                } else if fix {
-                    let button = ui.add_enabled(held.is_none(), primary_button("Fix all"));
-                    let button = match held {
-                        Some(why) => button.on_disabled_hover_text(why),
-                        None => button.on_hover_text("An agent fixes the tests and answers the comments. You push the result."),
-                    };
-                    if button.clicked() {
-                        act = Some(Do::Fix(true, open.iter().map(|c| c.id).collect()));
-                    }
-                }
-            });
+            };
         }
-        if reviewing && (fixes.made.is_some() || fixes.pushing) {
-            line(ui, Lead::Icon(icon::CHECK, p().good), "A fix is ready", "", |ui| {
-                if word_button(ui, if fixes.pushing { "Pushing…" } else { "Push" }, fixes.pushing.then_some("Pushing")) {
-                    act = Some(Do::Push);
-                }
-            });
+        if let Some(step) = push_step(fixes, may_merge.then(|| merge().quiet())) {
+            return step;
         }
-        if tests {
-            let made = fixes.made.as_ref().filter(|m| m.checks && failed > 0);
-            if fixes.checks && failed > 0 {
-                line(ui, Lead::Spin(p().running), &format!("{} is fixing the tests", fixes.who()), "", |_| {});
-            } else if let Some(made) = made {
-                let files = if made.files == 1 { "1 file".to_string() } else { format!("{} files", made.files) };
-                line(ui, Lead::Icon(icon::CHECK, p().good), "Test fix ready", &files, |ui| {
-                    if word_button(ui, "See change", None) {
-                        act = Some(Do::Change(made.clone()));
-                    }
-                });
-            } else if failed > 0 {
-                let first = pr.failed().next().cloned();
-                line(ui, Lead::Icon(icon::X_CIRCLE, p().bad), "Tests failed", "", |ui| {
-                    if word_button(ui, "Fix", held) {
-                        act = Some(Do::Fix(true, vec![]));
-                    }
-                    if let Some(check) = first
-                        && word_button(ui, "See log", None)
-                    {
-                        act = Some(Do::Log(Sub::Check { name: check.name, link: check.link }));
-                    }
-                    self.checks_button(ui, app, target, pull, Some(format!("{failed} of {total} check{}", if total == 1 { "" } else { "s" })));
-                });
-            } else {
-                line(ui, Lead::Spin(p().orange), "Tests running", "", |ui| self.checks_button(ui, app, target, pull, Some(format!("{} of {total} done", total - pending))));
-            }
+        if fixes.running {
+            let committing = !fixes.busy && fixes.thread.as_ref().is_some_and(Thread::uncommitted);
+            let words = if committing { "Committing…".to_string() } else { format!("{} is fixing", fixes.who()) };
+            let step = Step::say(Lead::Spin(p().running), words);
+            return if may_merge { step.with(merge().quiet()) } else { step };
         }
-        if !open.is_empty() {
-            let who = names(open.iter().filter_map(|c| c.said.first()).map(|(who, _, _)| github::one_line(who, 40)));
-            let some = |ids: &dyn Fn(u64) -> bool| open.iter().any(|c| ids(c.id));
-            let made = fixes.made.as_ref().filter(|_| open.iter().all(|c| fixes.fixed(c.id)));
-            if some(&|id| fixes.comments.contains(&id)) {
-                line(ui, Lead::Spin(p().running), &format!("{} is answering the comments", fixes.who()), "", |_| {});
-            } else if let Some(made) = made {
-                let words = match open.len() {
-                    1 => "Comment fixed",
-                    2 => "Both comments fixed",
-                    _ => "All comments fixed",
-                };
-                line(ui, Lead::Icon(icon::CHECK, p().good), words, &who, |ui| {
-                    if word_button(ui, "See change", None) {
-                        act = Some(Do::Change(made.clone()));
-                    }
-                });
-            } else {
-                let (words, label) = match open.len() {
-                    1 => ("1 comment open".to_string(), "Fix"),
-                    2 => ("2 comments open".into(), "Fix both"),
-                    n => (format!("{n} comments open"), "Fix all of them"),
-                };
-                line(ui, Lead::Icon(icon::CHAT_CIRCLE, p().muted), &words, &who, |ui| {
-                    if word_button(ui, label, held) {
-                        act = Some(Do::Fix(false, open.iter().map(|c| c.id).collect()));
-                    }
-                });
-            }
+        let comments: Vec<u64> = pr.open_comments(false).iter().map(|c| c.id).collect();
+        if ready {
+            let step = Step::say(Lead::Icon(icon::CHECK_CIRCLE, p().good), "Ready to merge");
+            return if may_merge { step.with(merge()) } else { step };
+        }
+        if pr.count(CheckState::Failed) > 0 || !comments.is_empty() {
+            return Step::press(Press::new("Fix all", Do::Fix(pr.checks.clone(), comments)).held(fixes.held()).tip("An agent fixes the tests and answers the comments. You push the result."));
         }
         if pr.conflicting {
-            let why = resolve_block(pull, &fixes);
-            line(ui, Lead::Icon(icon::WARNING, p().warn), &format!("Conflicts with {base}"), "", |ui| {
-                if word_button(ui, "Resolve conflicts", why) {
-                    act = Some(Do::Resolve);
-                }
-            });
-        } else if self.updating.is_some() || state.acting == Some(PullEdit::Update) {
-            line(ui, Lead::Spin(p().running), &format!("Updating from {base}"), "", |_| {});
-        } else if behind {
-            let n = pull.standing.behind;
-            let words = format!("{n} commit{} behind {base}", if n == 1 { "" } else { "s" });
-            line(ui, Lead::Icon(icon::GIT_BRANCH, p().muted), &words, "", |ui| {
-                if pull.standing.can_update_branch && word_button(ui, "Update", held.or(posting)) {
-                    act = Some(Do::Edit(PullEdit::Update));
-                }
-            });
+            return Step::press(Press::new("Resolve conflicts", Do::Resolve).held(resolve_block(pull, fixes)));
+        }
+        if pr.count(CheckState::Pending) > 0 {
+            return Step::say(Lead::Spin(p().orange), "Tests running");
         }
         if pr.draft {
-            line(ui, Lead::Icon(icon::PENCIL_SIMPLE, p().muted), "Still a draft", "", |ui| {
-                if pull.standing.can_edit && word_button(ui, "Mark as ready", posting) {
-                    act = Some(Do::Edit(PullEdit::Draft(false)));
-                }
-            });
+            return if pull.standing.can_edit { Step::press(Press::new("Mark as ready", Do::Edit(PullEdit::Draft(false))).held(posting)) } else { Step::default() };
         }
-        if !reviewing && !against.is_empty() && pr.changes_requested {
-            let who = names(against.iter().map(|w| github::one_line(w, 40)));
-            line(ui, Lead::Icon(icon::WARNING_CIRCLE, p().warn), &format!("{who} asked for changes"), "", |ui| {
-                if let [one] = against.as_slice()
-                    && pull.standing.can_write
-                    && word_button(ui, "Ask again", posting)
-                {
-                    act = Some(Do::Edit(PullEdit::AskReview(one.clone())));
-                }
-            });
-        } else if !reviewing && pull.review_needed {
-            let words = if waiting.is_empty() { "No one has approved".to_string() } else { format!("Waiting for {}", names(waiting)) };
-            line(ui, Lead::Icon(icon::USERS, p().muted), &words, "", |ui| {
-                if pull.reviewers.iter().any(|r| r.state == "REQUESTED") || !pull.standing.can_write {
-                    return;
-                }
-                let button = egui::Button::new(RichText::new("Ask for a review").size(12.5).color(p().text)).frame_when_inactive(false).corner_radius(8).min_size(egui::vec2(0.0, 26.0));
-                let response = ui.add_enabled(posting.is_none(), button);
-                egui::Popup::menu(&response).show(|ui| {
-                    if let Some(who) = people_menu(ui, pull) {
-                        act = Some(Do::Edit(PullEdit::AskReview(who)));
-                    }
-                });
-            });
+        if self.behind(pull) || pull.review_needed || pr.changes_requested {
+            return Step::default();
         }
-        if other && !reviewing {
-            let (words, link) = if blocked { ("A rule on GitHub is not met yet", true) } else { ("GitHub is still checking this", false) };
-            line(ui, Lead::Icon(icon::GITHUB_LOGO, p().muted), words, "", |ui| {
-                if link && word_button(ui, "Open on GitHub", None) {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(&pr.url));
-                }
-            });
-        }
-        fix_retry(ui, app, pull, target);
-        self.run(ui, app, target, pull, &fixes, act, start);
+        let words = if matches!(pull.merge_state.as_str(), "BEHIND" | "BLOCKED") { "A rule on GitHub is not met yet" } else { "GitHub is still checking this" };
+        Step::say(Lead::Icon(icon::GITHUB_LOGO, p().muted), words)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run(&mut self, ui: &Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, fixes: &Fixes, act: Option<Do>, start: &mut Option<(Action, String)>) {
+    fn behind(&self, pull: &PullInfo) -> bool {
+        pull.standing.behind > 0 && matches!(pull.merge_state.as_str(), "BEHIND" | "BLOCKED") || self.updating.is_some()
+    }
+
+    fn marks(&self, ui: &mut Ui, pull: &PullInfo, state: &Session, fixes: &Fixes) -> Option<Do> {
+        let pr = &pull.pr;
+        let mut act = None;
+        let base = github::one_line(&pr.base, 40);
+        let posting = state.posting.then_some("Waiting for GitHub");
+        let held = fixes.held();
+        let live = pr.state == "OPEN";
+        let see = |made: &Made| Press::new("See change", Do::Change(made.clone()));
+        if !pr.checks.is_empty() {
+            let (failed, pending) = (pr.count(CheckState::Failed), pr.count(CheckState::Pending));
+            let fixing = fixes.checks && failed > 0;
+            let (lead, title) = match (failed, pending) {
+                _ if fixing => (Lead::Spin(p().running), format!("{} is fixing the tests", fixes.who())),
+                (0, 0) => (Lead::Icon(icon::CHECK_CIRCLE, p().good), "Tests passed".into()),
+                (0, _) => (Lead::Spin(p().orange), "Tests running".into()),
+                _ => (Lead::Icon(icon::X_CIRCLE, p().bad), "Tests failed".into()),
+            };
+            mark(ui, lead, "Tests", |ui| {
+                let shown = if failed > 0 { failed } else { pr.checks.len() - pending };
+                heading(ui, &title, &format!("{shown} of {}", pr.checks.len()));
+                act = check_rows(ui, pr, (live && !fixing && fixes.made.is_none() && failed > 1).then_some(held));
+                let made = fixes.made.as_ref().filter(|m| m.checks && failed > 0);
+                let mut buttons = vec![];
+                if let Some(made) = made {
+                    heading(ui, "Test fix ready", &count(made.files, "file"));
+                    buttons.push(see(made));
+                } else if live && failed > 0 && !fixing {
+                    buttons.push(Press::new(if failed == 1 { "Fix" } else { "Fix all" }, Do::Fix(pr.checks.clone(), vec![])).held(held).tip("An agent fixes the tests. You push the result."));
+                }
+                act = choices(ui, buttons).or(act.take());
+            });
+        }
+        if !live {
+            reviewers_mark(ui, pull);
+            return act;
+        }
+        let open = pr.open_comments(false);
+        if !open.is_empty() {
+            let n = open.len();
+            let fixing = open.iter().any(|c| fixes.comments.contains(&c.id));
+            let made = fixes.made.as_ref().filter(|_| open.iter().all(|c| fixes.fixed(c.id)));
+            let lead = if fixing { Lead::Spin(p().running) } else { Lead::Icon(icon::CHAT_CIRCLE, p().muted) };
+            mark(ui, lead, &count(n, "comment"), |ui| {
+                let who = names(open.iter().filter_map(|c| c.said.first()).map(|(who, _, _)| github::one_line(who, 40)));
+                let (title, button) = if fixing {
+                    (format!("{} is answering the comments", fixes.who()), None)
+                } else if let Some(made) = made {
+                    (if n == 1 { "Comment fixed".to_string() } else { "Comments fixed".into() }, Some(see(made)))
+                } else {
+                    let label = match n {
+                        1 => "Fix",
+                        2 => "Fix both",
+                        _ => "Fix all",
+                    };
+                    let ids = open.iter().map(|c| c.id).collect();
+                    (format!("{} open", count(n, "comment")), Some(Press::new(label, Do::Fix(vec![], ids)).held(held).tip("An agent answers them in code. You push the result.")))
+                };
+                heading(ui, &title, &who);
+                act = choices(ui, button.into_iter().collect()).or(act.take());
+            });
+        }
+        if pr.conflicting {
+            mark(ui, Lead::Icon(icon::WARNING, p().warn), "Conflicts", |ui| {
+                heading(ui, &format!("Conflicts with {base}"), "");
+                act = choices(ui, vec![Press::new("Resolve conflicts", Do::Resolve).held(resolve_block(pull, fixes))]).or(act.take());
+            });
+        } else if self.updating.is_some() || state.acting == Some(PullEdit::Update) {
+            mark(ui, Lead::Spin(p().running), "Updating", |ui| heading(ui, &format!("Updating from {base}"), ""));
+        } else if self.behind(pull) {
+            let n = pull.standing.behind;
+            mark(ui, Lead::Icon(icon::GIT_BRANCH, p().muted), &format!("{n} behind"), |ui| {
+                heading(ui, &format!("{} behind {base}", count(n as usize, "commit")), "");
+                let update = pull.standing.can_update_branch.then(|| Press::new("Update", Do::Edit(PullEdit::Update)).held(held.or(posting)));
+                act = choices(ui, update.into_iter().collect()).or(act.take());
+            });
+        }
+        if reviewing(pull).is_some() {
+            reviewers_mark(ui, pull);
+            return act;
+        }
+        let logins = |state: &str| -> Vec<String> { pull.reviewers.iter().filter(|r| r.state == state).map(|r| r.login.clone()).collect() };
+        let shown = |who: &[String]| names(who.iter().map(|w| github::one_line(w, 40)));
+        let against = logins("CHANGES_REQUESTED");
+        if pr.changes_requested && !against.is_empty() {
+            mark(ui, Lead::Icon(icon::WARNING_CIRCLE, p().warn), "Changes", |ui| {
+                heading(ui, &format!("{} asked for changes", shown(&against)), "");
+                if pull.reviewers.len() > 1 {
+                    reviewer_rows(ui, pull);
+                }
+                let again = if let [one] = against.as_slice() && pull.standing.can_write { Some(Press::new("Ask again", Do::Edit(PullEdit::AskReview(one.clone()))).held(posting)) } else { None };
+                act = choices(ui, again.into_iter().collect()).or(act.take());
+            });
+        } else if pull.review_needed {
+            let waiting = logins("REQUESTED");
+            mark(ui, Lead::Icon(icon::USERS, p().muted), "Approval", |ui| {
+                if !waiting.is_empty() {
+                    heading(ui, &format!("Waiting for {}", shown(&waiting)), "");
+                    if pull.reviewers.len() > 1 {
+                        reviewer_rows(ui, pull);
+                    }
+                    return;
+                }
+                heading(ui, "No one has approved", if pull.standing.can_write { "Ask for a review" } else { "" });
+                if pull.standing.can_write
+                    && let Some(who) = ui.add_enabled_ui(posting.is_none(), |ui| people_list(ui, pull)).inner
+                {
+                    act = Some(Do::Edit(PullEdit::AskReview(who)));
+                }
+            });
+        } else {
+            reviewers_mark(ui, pull);
+        }
+        act
+    }
+
+    pub(super) fn head(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, state: &Session) {
+        let fixes = Fixes::read(app, pull);
+        let step = self.next_step(pull, state, &fixes);
+        let ready = push_step(&fixes, None).filter(|_| pull.pr.state == "OPEN" && reviewing(pull).is_some());
+        let wide = ui.available_width() >= WIDE;
+        let mut act = None;
+        let mut below = None;
+        let words = |ui: &mut Ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let title = github::clean_text(&pull.pr.title, 256);
+            ui.add(egui::Label::new(RichText::new(&title).font(medium(18.0)).color(p().text)).wrap());
+            ui.add_space(6.0);
+            detail_meta(ui, pull, wide);
+            let rect = ui.available_rect_before_wrap();
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.with_min_x(rect.left() - 8.0)).layout(Layout::left_to_right(Align::Min).with_main_wrap(true)));
+            row.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+            let act = self.marks(&mut row, pull, state, &fixes);
+            ui.advance_cursor_after_rect(row.min_rect().with_min_x(rect.left()));
+            act
+        };
+        if wide && !step.is_empty() {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), Layout::right_to_left(Align::Min), |ui| {
+                act = step.beside(ui);
+                ui.add_space(16.0);
+                ui.vertical(|ui| act = words(ui).or(act.take()));
+            });
+        } else {
+            act = words(ui);
+            below = Some(step).filter(|s| !s.is_empty());
+        }
+        for step in below.into_iter().chain(ready.map(|s| Step { buttons: s.buttons.into_iter().map(Press::quiet).collect(), ..s })) {
+            ui.add_space(6.0);
+            act = step.below(ui).or(act.take());
+        }
+        fix_retry(ui, app, pull, target);
+        self.run(ui, app, target, pull, &fixes, act);
+    }
+
+    fn run(&mut self, ui: &Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, fixes: &Fixes, act: Option<Do>) {
         let pr = &pull.pr;
         match act {
             None => {}
             Some(Do::Fix(checks, comments)) => {
                 let only = Pr {
-                    checks: if checks { pr.checks.clone() } else { vec![] },
+                    checks,
                     comments: pr.comments.iter().filter(|c| comments.contains(&c.id)).cloned().collect(),
                     ..pr.clone()
                 };
@@ -545,9 +795,7 @@ impl Detail {
                 self.merge_error = None;
                 self.confirm_merge = Some((pr.number, pr.head.clone()));
             }
-            Some(Do::Answer(action)) => {
-                *start = Some((action, String::new()));
-            }
+            Some(Do::Verdict(approve)) => self.give_verdict(app, target, pull, approve),
             Some(Do::Edit(edit)) => {
                 app.core.act_on_pull(target.clone(), pull.clone(), edit);
             }

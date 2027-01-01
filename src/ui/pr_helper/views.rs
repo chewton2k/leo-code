@@ -224,7 +224,7 @@ impl Detail {
         };
         footer(ui, rerun, |ui| {
             if open {
-                fix_button(ui, app, pull, &only, FixLook::Primary);
+                fix_button(ui, app, pull, &only);
             }
         });
         if copied {
@@ -296,7 +296,7 @@ impl Detail {
         let open = pull.pr.state == "OPEN";
         footer(ui, post, |ui| {
             if open {
-                fix_button(ui, app, pull, &only, FixLook::Primary);
+                fix_button(ui, app, pull, &only);
             }
         });
         if send && let Some(reply) = self.replies.get_mut(&id) {
@@ -351,20 +351,15 @@ pub(super) fn merge_fix_warning(app: &App, t: &Thread, number: u64) -> Option<&'
         || app.core.lock().working(&t.id) && t.harness.pull.number == number && t.harness.pull.fixing.is_some()
     {
         Some("A fix is running, so merging now leaves it out.")
+    } else if t.harness.pull.number == number && t.harness.pull.made.is_some() {
+        Some("A fix is ready but not pushed, so merging now leaves it out.")
     } else {
         None
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum FixLook {
-    Primary,
-    Quiet,
-    Word,
-}
-
 /// Sends the failures and open comments in `only` to this branch's thread.
-pub(super) fn fix_button(ui: &mut Ui, app: &mut App, pull: &PullInfo, only: &Pr, look: FixLook) {
+pub(super) fn fix_button(ui: &mut Ui, app: &mut App, pull: &PullInfo, only: &Pr) {
     let fixes = Fixes::read(app, pull);
     if fixes.running {
         let committing = fixes.thread.as_ref().is_some_and(Thread::uncommitted) && !fixes.busy;
@@ -377,20 +372,12 @@ pub(super) fn fix_button(ui: &mut Ui, app: &mut App, pull: &PullInfo, only: &Pr,
         (Some(_), _) => "This branch's agent fixes it and leo commits the fix. You push it",
         (None, _) => "Starts an agent on this branch to fix it. leo commits the fix and you push it",
     });
-    let clicked = if look == FixLook::Word {
-        word_button(ui, "Fix", held)
-    } else {
-        let (ink, fill) = match (look, held) {
-            (FixLook::Primary, None) => (p().on_accent, p().accent),
-            (_, None) => (p().text, Color32::TRANSPARENT),
-            _ => (p().muted, p().tint),
-        };
-        let button = egui::Button::new((ico(icon::ROBOT).size(14.0).color(ink), RichText::new("Fix with an agent").size(12.5).color(ink)))
-            .corner_radius(8)
-            .min_size(egui::vec2(0.0, 32.0))
-            .fill(fill);
-        ui.add_enabled(held.is_none(), button).on_hover_text(tip).on_disabled_hover_text(tip).clicked()
-    };
+    let (ink, fill) = if held.is_none() { (p().on_accent, p().accent) } else { (p().muted, p().tint) };
+    let button = egui::Button::new((ico(icon::ROBOT).size(14.0).color(ink), RichText::new("Fix with an agent").size(12.5).color(ink)))
+        .corner_radius(8)
+        .min_size(egui::vec2(0.0, 32.0))
+        .fill(fill);
+    let clicked = ui.add_enabled(held.is_none(), button).on_hover_text(tip).on_disabled_hover_text(tip).clicked();
     if clicked {
         start_fix(ui.ctx(), app, pull, only);
     }

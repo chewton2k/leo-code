@@ -419,11 +419,14 @@ impl App {
             return;
         }
         let key = |e: &Entry| (e.group, e.label.clone(), e.detail.clone());
-        let kept = palette.results.iter().flatten().nth(palette.sel).filter(|_| !edited && palette.sel > 0).map(key);
+        let kept = palette.results.iter().flatten().nth(palette.sel).filter(|_| !edited).map(key);
         let mut rows = self.palette_items(palette.mode, &palette.query);
         let at = rows.partition_point(|e| e.group < Group::Files);
         rows.splice(at..at, palette.file_rows(self.code_dir() == self.work_dir()));
         palette.sel = kept.and_then(|kept| rows.iter().position(|e| key(e) == kept)).unwrap_or(0);
+        if !edited && palette.results.is_some() {
+            palette.shifted = ctx.input(|i| i.time);
+        }
         (palette.results, palette.reads) = (Some(rows), reads);
     }
 

@@ -84,6 +84,7 @@ pub(super) struct Review {
     pub(super) confirm: Option<Request>,
     pub(super) error: Option<(egui::Id, String)>,
     pub(super) outdated: bool,
+    pub(super) shipped: bool,
 }
 
 impl Review {
@@ -179,7 +180,7 @@ impl App {
         let Some(result) = self.review.job.as_ref().and_then(|(_, slot)| slot.lock().unwrap_or_else(|e| e.into_inner()).take()) else { return };
         let Some((work, _)) = self.review.job.take() else { return };
         self.changes_at = None;
-        self.review.outdated = true;
+        (self.review.outdated, self.review.shipped) = (true, false);
         match (work, result) {
             (Work::Review(request), Ok((discarded, tree))) => {
                 if let Some(discarded) = discarded {

@@ -185,7 +185,7 @@ impl App {
         if self.move_job.is_some() {
             return;
         }
-        if self.core.lock().thread(thread).is_some_and(|t| t.turn == 0) {
+        if self.core.lock().thread(thread).is_some_and(|t| t.turn == 0 && t.imported.is_none() && t.items.is_empty()) {
             self.start_move(ctx, thread, project);
         } else {
             self.move_ask = Some(MoveAsk { thread: thread.into(), project: project.into(), at, shown: false });

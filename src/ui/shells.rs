@@ -141,6 +141,15 @@ impl Shells {
         }
     }
 
+    pub(super) fn discard(&mut self, ids: &HashSet<u64>) {
+        for id in ids {
+            self.live.remove(id);
+            self.starting.remove(id);
+            self.folders.values_mut().for_each(|f| f.remove(*id));
+        }
+        self.wants_focus = false;
+    }
+
     pub(super) fn discard_shown(&mut self) {
         let (_, path) = std::mem::take(&mut self.shown);
         self.discard_folder(&path);

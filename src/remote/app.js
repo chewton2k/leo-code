@@ -7096,6 +7096,8 @@ async function runGit(action, body) {
   return made;
 }
 
+const UNHOOKED = "Git hooks were skipped, because a fix nobody has read or a fork could have changed them";
+
 async function runCommit(data, openPr = false) {
   const thread = current;
   const message = commitMessage.value.trim();
@@ -7107,6 +7109,7 @@ async function runCommit(data, openPr = false) {
   commitDrafts.delete(thread);
   const [sha, ...subject] = String(made.commit || "").split(" ");
   committed = { thread, sha, subject: subject.join(" "), files };
+  if (made.unhooked) note(UNHOOKED);
   if (current === thread && view.name === "changes" && changesData) {
     showChanges(changesData);
     if (openPr) openCreatePrSheet(changesData);
@@ -7117,7 +7120,7 @@ async function runPush(data) {
   const made = await runGit("push", { head: data.localHead, branch: data.branch });
   if (!made) return;
   committed = null;
-  note(`Pushed to origin/${made.branch}`, "good");
+  note(`Pushed to origin/${made.branch}${made.unhooked ? `. ${UNHOOKED}` : ""}`, "good");
   if (view.name === "changes" && changesData) showChanges(changesData);
 }
 
@@ -9941,35 +9944,19 @@ function reviewSuggestionBox(beforeText, afterText) {
   return box;
 }
 
-function reviewFixMessage(f) {
-  let text = `Fix this review finding in \`${f.path}:${f.line}\``;
-  if (f.title) text += ` \u2014 ${f.title}`;
-  text += ":\n\n";
-  if (f.text) text += `\`\`\`\n${f.text}\n\`\`\`\n\n`;
-  text += f.note || "";
-  if (f.suggestion) text += `\n\nSuggested change:\n\`\`\`\n${f.suggestion}\n\`\`\``;
-  return text;
-}
-
 async function runReviewAction(data, findings, actionName, control) {
   const thread = current;
   const many = findings.length > 1;
   const [finding] = findings;
-  let path = `/api/threads/${thread}/review/${encodeURIComponent(reviewItem)}`;
-  let body = { action: actionName, path: finding.path, line: Number(finding.line) || 0, note: finding.note || "" };
-  if (many) {
-    const text = findings.map(reviewFixMessage).join("\n\n");
-    if (tooLong(text)) return note("These are too long to send at once. Fix them one at a time.", "error");
-    path = `/api/threads/${thread}/messages`;
-    body = { text, id: draftId(viewKey(view), text) };
-  }
+  const path = `/api/threads/${thread}/review/${encodeURIComponent(reviewItem)}`;
+  const named = (f) => ({ path: f.path, line: Number(f.line) || 0, note: f.note || "" });
+  const body = many ? { action: actionName, findings: findings.map(named) } : { action: actionName, ...named(finding) };
   control.disabled = true;
   try {
     await apiAction(path, body, 15000);
     const threadCacheKey = "thread:" + thread;
     if (viewCache.has(threadCacheKey)) viewCache.delete(threadCacheKey);
     if (actionName === "fix") {
-      if (many) draft = null;
       for (const f of findings) reviewSent.add(reviewFindingKey(f));
       note(`Sent ${many ? "fixes" : "fix"} to ${data.providerLabel || "agent"}`, "good");
       if (view.name === "review" && current === thread) showReview({ ...reviewData, busy: true });
@@ -9982,7 +9969,7 @@ async function runReviewAction(data, findings, actionName, control) {
     const msg = error?.status === 403
       ? (data.walled ? "Actions on walled threads stay on your Mac." : NOT_ALLOWED)
       : error?.status === 409
-        ? (many ? OFF : actionName === "fix" && data.busy ? "Wait for the agent to finish." : "That finding is no longer available.")
+        ? (actionName === "fix" && data.busy ? "Wait for the agent to finish." : "That finding changed, or the agent is turned off in Settings on your Mac.")
         : "That did not go through. Try again.";
     note(msg, "error");
     control.disabled = false;
@@ -10390,9 +10377,10 @@ function showReview(data) {
   const locked = Boolean(data.archived || data.closed);
   const canAsk = !locked && may("send");
   const canAct = canAsk && !data.walled;
-  const isSent = (c) => reviewSent.has(reviewFindingKey(c));
-  const open = comments.filter((c) => !isSent(c));
-  const fixing = Boolean(data.busy) && open.length < comments.length;
+  const told = new Set((revObj.comments || []).filter((_, i) => data.sent?.[i]).map(reviewFindingKey));
+  const isSent = (c) => reviewSent.has(reviewFindingKey(c)) || told.has(reviewFindingKey(c));
+  const open = comments.filter((c) => c.severity !== "note" && !isSent(c));
+  const fixing = Boolean(data.busy) && comments.some(isSent);
   reviewLastRunning = isRunning || fixing;
   syncReviewBar(data, canAct ? open : [], canAct && fixing);
 
@@ -10419,9 +10407,11 @@ function showReview(data) {
     mark = ["alertCircle", open.some((c) => c.severity === "bug") ? "is-bad" : "is-warn"];
     verdict = `${open.length} to fix`;
     sentence ||= open.length === 1 ? "Fix this before merging." : open.length === 2 ? "Fix both before merging." : "Fix these before merging.";
-  } else if (comments.length > 0) {
+  } else if (comments.some(isSent)) {
     verdict = "Nothing left to send";
     sentence = "Check the changes on your Mac before you push.";
+  } else if (comments.length > 0) {
+    verdict = "Nothing to fix";
   } else if (foundCount > 0) {
     verdict = "Nothing left to fix";
     sentence = "All flagged findings are dismissed.";
@@ -11364,6 +11354,7 @@ async function poll() {
     if (failures) note("");
     failures = 0;
     offline = false;
+    if (at.name === "review") reviewSent.clear();
     if (!held) {
       screens[at.name](data);
       if (at.name === "add" || at.name === "files" || at.name === "file") return;

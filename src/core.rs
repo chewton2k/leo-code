@@ -2408,8 +2408,11 @@ impl Core {
     }
 
     pub(crate) fn add_worktree(&self, project: &str, repo: &str, name: &str, base: Option<&str>) -> Result<(String, String), String> {
-        let prefix = self.lock().branch_prefix(project).to_string();
-        let (path, branch) = crate::git::add_worktree_from(repo, name, &prefix, base)?;
+        let (prefix, hooks) = {
+            let st = self.lock();
+            (st.branch_prefix(project).to_string(), !st.unread_fixes.iter().any(|dir| Path::new(dir).starts_with(repo)))
+        };
+        let (path, branch) = crate::git::add_worktree_from(repo, name, &prefix, base, hooks)?;
         if prefix != BRANCH_PREFIX || self.lock().worktree_branches.contains_key(&path) {
             self.update(|st| {
                 if prefix == BRANCH_PREFIX {
@@ -2526,6 +2529,9 @@ impl Core {
                 core.end_turn(&id, turn, TurnEnd::SendFailed(format!("Could not restore the worktree: {error}")));
                 false
             });
+            if prepared {
+                core.mark_fix(&id);
+            }
             if !prepared || !core.set_up_worktree(&id, turn) {
                 core.wake(&id);
                 return;

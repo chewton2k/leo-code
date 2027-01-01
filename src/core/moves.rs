@@ -1,5 +1,7 @@
 use super::*;
 
+const FOREIGN: &str = "It works on a pull request from a fork, so it stays in this project";
+
 pub struct Moved {
     to: String,
     before: Vec<Thread>,
@@ -39,9 +41,32 @@ impl Core {
             return Err("This thread can't be moved there".into());
         }
         let checking = self.checking.lock().unwrap();
-        let works = |t: &&Thread| t.busy() || t.harness.measuring || !t.harness.awaiting.is_empty() || !t.harness.jobs.is_empty() || t.fixing() || checking.contains_key(&t.id);
-        if family(st, thread).iter().any(works) {
-            return Err("Wait until it finishes, then move it".into());
+        let pulls = self.pulls.lock().unwrap();
+        let works = |t: &Thread| {
+            t.busy() || t.has_running_helpers() || t.harness.measuring || !t.harness.awaiting.is_empty() || !t.harness.jobs.is_empty() || t.fixing()
+                || checking.contains_key(&t.id) || pulls.get(&t.id).is_some_and(|run| run.preparing || run.merging || run.pushing)
+        };
+        let kin = family(st, thread);
+        let has = |what: fn(&Thread) -> bool| kin.iter().any(|t| what(t));
+        let stays = if kin.iter().any(|t| works(t)) {
+            Some("Wait until it finishes, then move it")
+        } else if has(|t| t.harness.pull.made.is_some()) {
+            Some("It made a fix that is not on GitHub yet. Push that first.")
+        } else if has(|t| t.harness.pull.fix || t.harness.pull.merge) {
+            Some("It is watching a pull request. Turn that off first.")
+        } else if has(|t| t.resume_at.is_some() || t.resume_text.is_some() || !t.queue.is_empty()) {
+            Some("It has a message that is still to be sent. Send or remove it first.")
+        } else if has(|t| t.harness.goal.is_some() || t.harness.until.is_some()) {
+            Some("It is set to keep working. Turn that off first.")
+        } else if st.schedules.iter().any(|s| s.target.as_ref().is_some_and(|target| kin.iter().any(|t| t.id == *target))) {
+            Some("A scheduled task writes in it. Change that task first.")
+        } else if has(|t| t.harness.from.as_ref().is_some_and(|from| from.fork)) {
+            Some(FOREIGN)
+        } else {
+            None
+        };
+        if let Some(why) = stays {
+            return Err(why.into());
         }
         let name = |id: &str| st.project(id).map(|p| p.name.clone()).ok_or("The project is gone");
         Ok((name(&t.project)?, name(project)?))
@@ -50,6 +75,9 @@ impl Core {
     /// Runs git: call it off the UI thread.
     pub fn move_thread(self: &Arc<Self>, thread: &str, project: &str) -> Result<Moved, String> {
         let (from, _) = self.can_move(&self.lock(), thread, project)?;
+        if self.runs_foreign_code(thread) {
+            return Err(FOREIGN.into());
+        }
         if self.unlanded(&[thread.to_string()]).is_err() {
             return Err(format!("It has changes in its own copy that are not in {from} yet. Bring them over first."));
         }
@@ -60,11 +88,14 @@ impl Core {
         ids.iter().for_each(|id| self.ensure_loaded(id));
         self.update(|st| {
             let (from, to) = self.can_move(st, thread, project)?;
+            if !ids.iter().all(|id| st.thread(id).is_some_and(|t| t.loaded)) {
+                return Err("This thread is still loading".to_string());
+            }
             let mut before = Vec::new();
             for id in &ids {
                 let taken = st.threads.iter().any(|t| t.project == project && st.thread(id).is_some_and(|own| own.name == t.name));
                 let fresh = taken.then(|| pick_name(st, project));
-                let Some(t) = st.thread_mut_if(id, |t| t.loaded) else { return Err("This thread is still loading".to_string()) };
+                let Some(t) = st.thread_mut(id) else { continue };
                 before.push(t.clone());
                 let started = t.turn > 0 || !t.items.is_empty();
                 if started || t.inherited.is_some() {
@@ -199,7 +230,7 @@ mod tests {
             assert_eq!(core.lock().thread(&id).unwrap().project, from, "{why}");
         };
         type Change = fn(&mut Thread, bool);
-        let changes: [(&str, Change); 7] = [
+        let changes: [(&str, Change); 14] = [
             ("working", |t, on| t.status = if on { Status::Running } else { Status::Idle }),
             ("asking", |t, on| t.status = if on { Status::WaitingApproval } else { Status::Idle }),
             ("walled", |t, on| t.walled = on),
@@ -207,6 +238,13 @@ mod tests {
             ("one of two attempts", |t, on| t.pair = on.then(|| "x".into())),
             ("archived", |t, on| t.archived = on),
             ("still getting its folder", |t, on| t.worktree_pending = on),
+            ("a fix to push", |t, on| t.harness.pull.made = on.then(Default::default)),
+            ("watching a pull request", |t, on| t.harness.pull.fix = on),
+            ("merging when ready", |t, on| t.harness.pull.merge = on),
+            ("sends again later", |t, on| t.resume_at = on.then_some(i64::MAX)),
+            ("a message in line", |t, on| t.queue = if on { vec!["next".into()] } else { vec![] }),
+            ("works until a time", |t, on| t.harness.until = on.then(|| crate::state::Until { at: i64::MAX, started: 0, mission: "x".into(), idle: 0 })),
+            ("on a fork", |t, on| t.harness.from = on.then(|| crate::state::BranchFrom { name: "leo/pr-7".into(), pull: Some(7), fork: true, url: "https://github.com/a/b/pull/7".into() })),
         ];
         for (why, change) in changes {
             core.edit(&id, |t| change(t, true));
@@ -231,13 +269,14 @@ mod tests {
         let git = |dir: &str, args: &[&str]| assert!(Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false"]).args(args).current_dir(dir).output().unwrap().status.success(), "{args:?}");
         git(&repo, &["init", "-q", "-b", "main"]);
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "i"]);
-        let copy = format!("{repo}/.leo/worktrees/one");
-        git(&repo, &["worktree", "add", "-q", "-b", "leo/one", &copy]);
+        let copy = format!("{repo}/.leo/worktrees/pr-9-a");
+        git(&repo, &["worktree", "add", "-q", "-b", "topic", &copy]);
+        std::fs::write(format!("{repo}/.git/worktrees/pr-9-a/leo-branch"), "topic").unwrap();
         let id = talked(&core, &from, Provider::Claude);
         core.edit(&id, |t| t.cwd = Some(copy.clone()));
         let file = format!("{copy}/new.txt");
         std::fs::write(&file, "work").unwrap();
-        assert!(core.move_thread(&id, &to).err().unwrap().contains("not in campus yet"));
+        assert!(matches!(core.move_thread(&id, &to), Err(why) if why.contains("not in campus yet")));
         assert_eq!(core.lock().thread(&id).unwrap().cwd.as_ref(), Some(&copy));
         std::fs::remove_file(&file).unwrap();
         let moved = core.move_thread(&id, &to).unwrap();

@@ -239,6 +239,10 @@ pub fn has_data(text: &str) -> bool {
     text.contains(TAG) && parts(text).iter().any(|p| matches!(p, Part::Data { .. }))
 }
 
+pub fn on_github(url: &str) -> bool {
+    url.strip_prefix("https://").and_then(|rest| rest.split('/').next()).is_some_and(|host| host.contains("github") || host.ends_with(".ghe.com"))
+}
+
 /// The message as the person sees it: each copied text is only its title.
 pub fn shown(text: &str) -> std::borrow::Cow<'_, str> {
     if !has_data(text) {
@@ -849,9 +853,14 @@ pub fn pull_view(cwd: &str, number: Option<u64>) -> Result<PullInfo, String> {
         let said = comments(cwd, &pull.pr);
         (stands.join().ok().and_then(Result::ok), said)
     });
-    (pull.mine, pull.standing) = stands.unwrap_or_default();
+    (pull.mine, pull.standing) = stands.unwrap_or_else(|| (own_pull(cwd, &pull), Standing::default()));
     pull.pr.comments = said.unwrap_or_default();
     Ok(pull)
+}
+
+fn own_pull(cwd: &str, pull: &PullInfo) -> bool {
+    let Some((host, ..)) = repo_of(&pull.pr.url) else { return false };
+    read(cwd, &["api", "--hostname", host, "user", "--jq", ".login"]).is_ok_and(|me| !pull.author.is_empty() && me.trim().eq_ignore_ascii_case(&pull.author))
 }
 
 /// The whole pull request's diff, or only what one of its commits changed.

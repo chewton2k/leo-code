@@ -806,11 +806,14 @@ impl App {
         }
     }
 
+    fn close_sign_in(&mut self) {
+        let shells = std::mem::take(&mut self.auth_shells);
+        self.drawer_shells.discard(&shells);
+    }
+
     fn run_first_run(&mut self, ctx: &egui::Context, effect: FirstRunEffect) {
         if effect.uses_terminal() {
-            if !self.auth_shells.is_empty() {
-                self.drawer_shells.discard_shown();
-            }
+            self.close_sign_in();
             self.first_run.waiting = Some(effect);
             self.first_run.checked = Some(Instant::now());
         }
@@ -830,7 +833,7 @@ impl App {
                 self.first_run.waiting = None;
                 self.terminal_cmd = None;
                 self.recheck_on_terminal_exit = false;
-                self.drawer_shells.discard_shown();
+                self.close_sign_in();
                 self.hide_terminal_drawer();
             }
             FirstRunEffect::Settings => self.open_providers(),
@@ -4110,13 +4113,13 @@ fn first_run_steps(
     let github = FirstRunStep {
         provider: None,
         title: "GitHub",
-        detail: "Pull requests and issues",
+        detail: if github == Some(GitHubCli::Unknown) { "Couldn't check your sign-in" } else { "Pull requests and issues" },
         settings: None,
         hot_key: "first-run-github",
         action: match github {
             None => StepAction::Checking,
             Some(GitHubCli::Ready) => StepAction::Ready,
-            Some(GitHubCli::SignedOut) => button("Sign in", "Sign in to GitHub", FirstRunEffect::GitHubSignIn),
+            Some(GitHubCli::SignedOut | GitHubCli::Unknown) => button("Sign in", "Sign in to GitHub", FirstRunEffect::GitHubSignIn),
             Some(GitHubCli::Missing) => button("Install", "Install the GitHub command line tool", FirstRunEffect::GitHubInstall),
         },
     };
@@ -5868,6 +5871,7 @@ mod tests {
         assert_eq!(effect(&steps[4]), Some(("Sign in", FirstRunEffect::GitHubSignIn)));
         assert_eq!(effect(&first_run_steps(None, Some(GitHubCli::Missing), None)[4]), Some(("Install", FirstRunEffect::GitHubInstall)));
         assert_eq!(first_run_steps(None, Some(GitHubCli::Ready), None)[4].action, StepAction::Ready);
+        assert_eq!(first_run_steps(None, Some(GitHubCli::Unknown), None)[4].detail, "Couldn't check your sign-in");
     }
 
     #[test]

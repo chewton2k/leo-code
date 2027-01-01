@@ -48,21 +48,24 @@ pub(super) struct Link {
     raw: String,
     at: usize,
     after: String,
-    read: Option<Job<Result<Picked, String>>>,
+    read: Option<Job<Result<(Picked, bool), String>>>,
     got: Option<Picked>,
+    own: bool,
     waiting: Option<(String, bool)>,
+    failed: bool,
 }
 
-fn read_link(ctx: &egui::Context, dir: &str, entry: &Entry) -> Job<Result<Picked, String>> {
+fn read_link(ctx: &egui::Context, dir: &str, entry: &Entry) -> Job<Result<(Picked, bool), String>> {
     if cfg!(test) {
         return Job::default();
     }
     let (dir, entry) = (dir.to_string(), entry.clone());
     spawn_job(ctx, move || {
-        if !trusted_host(&entry.url, || crate::git::repo_url(&dir)) {
+        let home = crate::git::repo_url(&dir);
+        if !trusted_host(&entry.url, || home.clone()) {
             return Err("That link is on another GitHub server than this project, so Leo cannot read it.".into());
         }
-        github::pick(&dir, &entry)
+        Ok((github::pick(&dir, &entry)?, home.is_some_and(|home| github::same_repo(&home, &entry.url))))
     })
 }
 
@@ -87,8 +90,7 @@ fn link_at(draft: &str, cursor: usize, pasted: Option<&str>) -> Option<(usize, S
     }
     let url = raw.replacen("http://", "https://", 1);
     let entry = github::pasted(&url, &url)?.ok()?;
-    let (host, ..) = github::repo_of(&entry.url)?;
-    (host.contains("github") || host.ends_with(".ghe.com")).then(|| (lead.chars().count(), raw.to_string(), entry))
+    github::on_github(&entry.url).then(|| (lead.chars().count(), raw.to_string(), entry))
 }
 
 fn link_requests(pull: bool) -> [(&'static str, &'static str, &'static str); 3] {
@@ -226,7 +228,7 @@ impl App {
         });
         let Some(started) = ask.fixing else {
             self.core.send(&id, &ask.request);
-            self.toast_as(Tone::Good, "Started an agent on this branch");
+            self.toast_as(Tone::Good, "Asked an agent on this branch");
             self.open_thread(project.into(), id);
             return;
         };
@@ -245,7 +247,7 @@ impl App {
             self.core.fix_in_new_copy(&id, &ask.pull, &ask.request);
             started(id);
         }
-        self.toast_as(Tone::Good, "Started an agent on this branch");
+        self.toast_as(Tone::Good, "Asked an agent on this branch");
     }
 
     /// The pick above the message, with a way to drop it.
@@ -273,7 +275,7 @@ impl App {
         }
         self.splice(ui.ctx(), edit_id, at, end, "");
         let read = Some(read_link(ui.ctx(), &dir, &entry));
-        self.links.insert(t.id.clone(), Link { entry, dir, raw, at, after: self.draft.clone(), read, got: None, waiting: None });
+        self.links.insert(t.id.clone(), Link { entry, dir, raw, at, after: self.draft.clone(), read, got: None, own: false, waiting: None, failed: false });
     }
 
     fn drop_link(&mut self, ctx: &egui::Context, id: &str, edit_id: egui::Id) {
@@ -293,7 +295,8 @@ impl App {
         let (pull, waiting) = (link.entry.pull, link.waiting.is_some());
         let title = link.got.as_ref().map_or_else(|| link.entry.title.split('#').next().unwrap_or_default(), |got| got.title.as_str());
         let ink = if link.got.as_ref().is_some_and(|got| got.block.contains("\nState: OPEN\n")) { p().good } else { p().muted };
-        let (mut dropped, mut ask) = (undo, None);
+        let (mut dropped, mut ask, mut fix) = (undo || link.failed, None, false);
+        let fixable = !pull || link.own || self.repo_of(&link.entry.url).is_some();
         Frame::new().fill(p().tint).corner_radius(10).inner_margin(Margin { left: 12, right: 6, top: 0, bottom: 0 }).show(ui, |ui| {
             let size = egui::vec2(ui.available_width(), 40.0);
             ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
@@ -321,8 +324,10 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(7.0, 7.0);
                 for (glyph, name, request) in link_requests(pull) {
-                    if icon_pill_button(ui, glyph, name, name).clicked() {
-                        ask = Some(request);
+                    let fixes = pull && glyph == icon::LIGHTNING;
+                    if (!fixes || fixable) && icon_pill_button(ui, glyph, name, name).clicked() {
+                        fix = fixes;
+                        ask = (!fixes).then_some(request);
                     }
                 }
             });
@@ -330,6 +335,12 @@ impl App {
         ui.add_space(6.0);
         if dropped {
             self.drop_link(ui.ctx(), id, edit_id);
+            return false;
+        }
+        if fix {
+            let url = link.entry.url.clone();
+            self.links.remove(id);
+            self.act_on_pull(url, super::pr_helper::PullAct::Fix);
             return false;
         }
         if let Some(request) = ask {
@@ -362,13 +373,17 @@ impl App {
     }
 
     pub(super) fn poll_links(&mut self, ctx: &egui::Context) {
-        let (mut ready, mut failed) = (vec![], vec![]);
+        let (mut ready, mut errors) = (vec![], vec![]);
         for (id, link) in &mut self.links {
             if let Some(result) = link.read.as_ref().and_then(take) {
                 link.read = None;
                 match result {
-                    Ok(picked) => link.got = Some(picked),
-                    Err(why) => failed.extend(link.waiting.take().map(|_| why)),
+                    Ok((picked, own)) => (link.got, link.own) = (Some(picked), own),
+                    Err(why) if link.waiting.take().is_some() => {
+                        link.failed = true;
+                        errors.push(why);
+                    }
+                    Err(_) => {}
                 }
             }
             if link.waiting.is_some() && link.got.is_some() {
@@ -377,8 +392,8 @@ impl App {
                 link.read = Some(read_link(ctx, &link.dir, &link.entry));
             }
         }
-        for why in failed {
-            self.toast_as(Tone::Bad, why);
+        for why in errors {
+            self.toast_as(Tone::Bad, format!("{why} The plain link is back in your message."));
         }
         for id in ready {
             self.deliver_link(&id);
@@ -388,7 +403,7 @@ impl App {
     fn deliver_link(&mut self, id: &str) {
         let Some(link) = self.links.get_mut(id) else { return };
         let (Some(picked), Some((text, steer))) = (&link.got, link.waiting.take()) else { return };
-        let message = format!("{}\n\n{text}", picked.block);
+        let message = if text.starts_with('/') { format!("{text}\n\n{}", link.entry.url) } else { format!("{}\n\n{text}", picked.block) };
         let fixing = match self.core.lock().thread(id) {
             Some(t) => t.fixing(),
             None => {
@@ -759,6 +774,7 @@ mod tests {
         ctx: egui::Context,
         threads: [String; 2],
         project: String,
+        seen: Vec<(String, egui::Pos2)>,
         _dir: Arc<crate::core::tests::TestDir>,
     }
 
@@ -774,7 +790,7 @@ mod tests {
             let app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
             let ctx = egui::Context::default();
             crate::theme::install(&ctx);
-            let mut b = Self { app, ctx, threads, project, _dir: dir };
+            let mut b = Self { app, ctx, threads, project, seen: vec![], _dir: dir };
             b.show(0);
             b
         }
@@ -794,6 +810,9 @@ mod tests {
                 app.composer(ui, thread.as_ref(), false);
             });
             out.textures_delta.clear();
+            let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            let at = |b: egui::accesskit::Rect| egui::pos2((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0);
+            self.seen = nodes.iter().filter_map(|(_, n)| Some((n.label()?.to_string(), at(n.bounds()?)))).collect();
         }
 
         fn paste(&mut self, text: &str) {
@@ -805,6 +824,10 @@ mod tests {
         }
 
         fn read(&mut self, n: usize, result: Result<Picked, String>) {
+            self.read_from(n, result.map(|picked| (picked, true)));
+        }
+
+        fn read_from(&mut self, n: usize, result: Result<(Picked, bool), String>) {
             self.app.links.get_mut(&self.threads[n]).unwrap().read = Some(Arc::new(Mutex::new(Some(result))));
             let ctx = self.ctx.clone();
             self.app.poll_links(&ctx);
@@ -869,8 +892,12 @@ mod tests {
         b.app.send();
         assert!(b.queue(0).is_empty() && b.app.draft == "Is this safe?");
         b.read(0, Err("GitHub is not reachable.".into()));
-        assert!(b.queue(0).is_empty() && b.app.draft == "Is this safe?" && b.app.links.contains_key(&b.threads[0]));
-        assert_eq!(b.app.toasts.len(), 1);
+        b.frame(vec![]);
+        assert!(b.queue(0).is_empty() && b.app.links.is_empty());
+        assert_eq!((b.app.draft.as_str(), b.app.toasts.len()), (format!("Is this safe? {PULL}").as_str(), 1), "the message can still be sent");
+        b.app.draft.clear();
+        b.paste(PULL);
+        b.app.draft = "Is this safe?".into();
         b.app.send();
         b.show(1);
         b.app.draft = "Other words".into();
@@ -881,6 +908,34 @@ mod tests {
         assert!(b.queue(1).is_empty() && b.app.links.is_empty() && b.app.draft == "Other words");
         b.show(0);
         assert!(b.app.draft.is_empty());
+    }
+
+    #[test]
+    fn a_skill_stays_the_first_word_of_the_message() {
+        let mut b = Chat::new();
+        b.paste(PULL);
+        b.app.ask_link(&b.threads[0].clone(), "/deep-review be strict".into(), false);
+        b.read(0, Ok(found()));
+        assert_eq!(b.queue(0)[0], format!("/deep-review be strict\n\n{PULL}"), "what strangers wrote never becomes a command's arguments");
+    }
+
+    #[test]
+    fn fix_on_a_pasted_pull_request_is_offered_only_for_this_project_and_opens_its_guarded_page() {
+        for own in [false, true] {
+            let mut b = Chat::new();
+            b.paste(PULL);
+            b.read_from(0, Ok((found(), own)));
+            b.ctx.enable_accesskit();
+            b.frame(vec![]);
+            let at = b.seen.iter().find(|(label, _)| label == "Fix").map(|(_, at)| *at);
+            assert_eq!(at.is_some(), own);
+            let Some(at) = at else { continue };
+            b.frame(vec![egui::Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                b.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+            }
+            assert!(b.queue(0).is_empty() && b.app.links.is_empty() && b.app.editor.tab == super::changes::RightTab::Pulls);
+        }
     }
 
     #[test]

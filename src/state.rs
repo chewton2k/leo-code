@@ -683,6 +683,13 @@ impl PullWatch {
     pub fn of(&self, number: u64) -> Self {
         if self.number == number { self.clone() } else { Self { number, fixing: self.fixing.clone(), ..Self::default() } }
     }
+
+    pub fn set_fix(&mut self, fix: bool) {
+        (self.fix, self.tried_head, self.tried_comments) = (fix, String::new(), vec![]);
+        if self.made.is_none() {
+            self.committed.clear();
+        }
+    }
 }
 
 impl Harness {
@@ -1302,6 +1309,8 @@ pub struct State {
     pub reclaimed_worktrees: std::collections::HashMap<String, String>,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub worktree_branches: std::collections::HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub unread_fixes: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub settings: Settings,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
