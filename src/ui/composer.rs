@@ -1571,7 +1571,7 @@ impl App {
                 if stacked {
                     ui.horizontal_wrapped(|ui| {
                         ui.multiply_opacity(tools_fade);
-                        self.footer_controls(ui, t);
+                        ui.scope_builder(egui::UiBuilder::new().id(edit_id.with("controls")), |ui| self.footer_controls(ui, t));
                     });
                 }
                 ui.horizontal(|ui| {
@@ -1590,7 +1590,7 @@ impl App {
                         if !stacked {
                             let used = ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.multiply_opacity(tools_fade);
-                                self.footer_controls(ui, t);
+                                ui.scope_builder(egui::UiBuilder::new().id(edit_id.with("controls")), |ui| self.footer_controls(ui, t));
                             }).response.rect.width();
                             if known != Some(used) {
                                 ui.data_mut(|d| d.insert_temp(width_id, used));

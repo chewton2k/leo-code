@@ -2323,7 +2323,7 @@ mod tests {
         stage.core.rename(&id, "Why is the sky blue");
         assert!(group(&mut stage));
         assert!(stage.titles().contains(&"Why is the sky blue".to_string()));
-        stage.app.bar = Some(project);
+        stage.app.show_project(Some(project));
         assert!(!group(&mut stage), "a single project shows only its own threads");
     }
 
