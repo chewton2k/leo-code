@@ -2168,6 +2168,7 @@ impl App {
                 Kind::Approval { answer, .. } => {
                     self.approval(ui, t, item, *answer);
                 }
+                Kind::Notice if item.peer.is_some() => self.peer_row(ui, item, old),
                 Kind::Notice if item.text.starts_with("Note:") => {
                     let ink = arrive(ui, item, p().muted, old);
                     ui.horizontal_top(|ui| {
@@ -2180,7 +2181,7 @@ impl App {
                     let summary = if undone { "Files restored. The conversation is unchanged." } else { "Redo complete. Files are back to their pre-undo state." };
                     ui.add(egui::Label::new(RichText::new(summary).color(p().muted)).wrap());
                     ui.horizontal_wrapped(|ui| {
-                        if undone && !item.detail.is_empty() && t.items.last().is_some_and(|l| l.id == item.id) && self.core.can_undo(&t.id) {
+                        if undone && !item.detail.is_empty() && t.last_own_item().is_some_and(|l| l.id == item.id) && self.core.can_undo(&t.id) {
                             self.redo_button(ui, &t.id, &item.id);
                         }
                         if ui.small_button("Copy recovery details").on_hover_text(&item.text).clicked() {
@@ -4164,7 +4165,7 @@ impl RowHeights {
     }
 }
 
-fn arrive(ui: &Ui, item: &Item, to: Color32, old: bool) -> Color32 {
+pub(super) fn arrive(ui: &Ui, item: &Item, to: Color32, old: bool) -> Color32 {
     if ui.style().animation_time == 0.0 {
         return to;
     }

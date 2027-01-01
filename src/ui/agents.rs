@@ -175,9 +175,9 @@ pub(crate) fn activity(t: &Thread) -> String {
     }
     let step = t.harness.plan.iter().find(|s| s.status == StepStatus::Active);
     let summary = match t.status {
-        Status::Failed => t.items.last().filter(|i| i.kind == Kind::Notice).map(|i| &i.text),
+        Status::Failed => t.last_own_item().filter(|i| i.kind == Kind::Notice).map(|i| &i.text),
         Status::WaitingApproval => t.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. })).map(|i| &i.text),
-        Status::Running => step.map(|s| &s.text).or_else(|| t.items.last().filter(|i| i.kind == Kind::Tool && !i.done).map(|i| &i.text)),
+        Status::Running => step.map(|s| &s.text).or_else(|| t.last_own_item().filter(|i| i.kind == Kind::Tool && !i.done).map(|i| &i.text)),
         Status::Idle if !t.last_turn_stopped && !t.harness.measuring => t.final_text.as_ref(),
         _ => None,
     };

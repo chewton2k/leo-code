@@ -51,6 +51,7 @@ pub(crate) use media::{PAGE_CAP as MEDIA_PAGE_CAP, file_refs as media_file_refs,
 mod palette;
 mod picker;
 mod peek;
+mod peers;
 mod pictures;
 mod popout;
 mod preview;
@@ -2406,7 +2407,7 @@ impl App {
                 .filter(|t| t.busy())
                 .chain(just_stopped)
                 .map(|t| {
-                    let stopped = t.items.last().is_some_and(|item| matches!(item.kind, Kind::Notice) && item.text == "Stopped");
+                    let stopped = t.last_own_item().is_some_and(|item| matches!(item.kind, Kind::Notice) && item.text == "Stopped");
                     (t.id.clone(), (face(t).1, t.title.clone(), t.status, stopped, st.muted(t), crate::core::end_worth_telling(&st, t)))
                 })
                 .collect();

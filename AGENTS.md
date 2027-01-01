@@ -25,6 +25,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/state.rs` | `State`, `Thread`, `Item`, `Kind` — the UI/core contract |
 | `src/core.rs` | `Core`: state mutex + condvar, send/stop/cancel/answer, process spawn and sweep |
 | `src/core/turn.rs` | how a turn ends: stop and failure outcomes, queued messages, retries, switching provider, waking a waiting lead |
+| `src/core/peers.rs` | threads of one project hearing about each other: who may, which changed files they share, the one note per pair and file, and messages between their agents with their limits |
 | `src/core/pictures.rs` | which pictures a tool row shows: the ones its agent read or made, checked against walls and secret places |
 | `src/core/pr_helper.rs` | Read-only pull request answers, findings and posting a confirmed preview |
 | `src/core/review.rs` | the read-only second review by the other provider: how it is run, and its findings |
@@ -75,6 +76,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/anywhere.rs` | shortcuts that work in every app: choosing and holding them, and what each one does |
 | `src/ui/sidebar.rs` | the project bar, the project and thread list, and the fixed sidebar button |
 | `src/ui/peek.rs` | the card beside a thread in the sidebar while the pointer rests on it: what it did, its branch, model and pull requests |
+| `src/ui/peers.rs` | the small line in a chat about another thread: its change or message, what it opens to, and Open thread |
 | `src/ui/popout.rs` | the small window for one thread that stays on top: its state beside the main window, its message box, and sending as another thread |
 | `src/ui/beside.rs` | Open beside: a second chat in the side panel, which of the two chats has the keyboard, and swapping them |
 | `src/ui/carry.rs` | dragging projects and threads in the sidebar: reordering, combining projects and splitting them up |
