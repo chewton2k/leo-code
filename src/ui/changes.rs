@@ -27,6 +27,7 @@ fn editor_frame() -> Frame {
 
 const LARGE_EDIT_BYTES: usize = 200 * 1024;
 const MASTER_DETAIL: f32 = 720.0;
+const COUNTS_MIN: f32 = 220.0;
 pub(super) const OVERLAY_BELOW: f32 = 900.0;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(450);
 const AUTOSAVE_FOLLOWUP: Duration = Duration::from_millis(250);
@@ -1760,7 +1761,11 @@ impl App {
             let scope = notes_id(&self.git_project, &self.git_thread).with("all-changes");
             let all = ctx.data(|d| d.get_temp::<bool>(scope)).unwrap_or(false);
             let (cwd, thread, core) = (path.clone(), self.git_thread.clone().filter(|_| !all), self.core.clone());
+            let project = self.git_project_id();
             self.changes_job = Some((path, spawn_job(ctx, move || {
+                if let Some(project) = project {
+                    core.load_viewed(&project);
+                }
                 if let Some(id) = thread {
                     core.ensure_loaded(&id);
                     let (trees, base, paths) = {
@@ -2192,7 +2197,9 @@ impl App {
             !loaded || if *side { staged } else { files }.iter().any(|f| f.path == *path)
         });
         if wide && selected.is_none() && loaded {
-            let first = staged.first().map(|f| (true, f)).or_else(|| files.first().map(|f| (false, f)));
+            let rows = || staged.iter().map(|f| (true, f)).chain(files.iter().map(|f| (false, f)));
+            let ticks = self.ticks();
+            let first = rows().find(|(_, f)| !ticks.contains_key(&f.viewed)).or_else(|| rows().next());
             selected = first.map(|(side, f)| (side, f.path.clone()));
         }
         let listing = wide || selected.is_none();
@@ -2225,6 +2232,9 @@ impl App {
 
         let mut open_editor_path = None;
         let mut asked = None;
+        let opened = selected.clone();
+        let reading = opened.as_ref().and_then(|(side, path)| if *side { staged } else { files }.iter().find(|f| f.path == *path)).map(|f| f.viewed.clone());
+        let unread = reading.filter(|key| !key.is_empty() && !self.ticks().contains_key(key));
         if wide {
             egui::Panel::left("changes-list")
                 .resizable(true)
@@ -2241,6 +2251,9 @@ impl App {
         if let Some((side, path)) = selected.clone().filter(|_| wide || !listing)
             && let Some(file) = if side { staged } else { files }.iter().find(|f| f.path == path)
         {
+            if self.reading(ui) && diff::reading_key(ui, egui::Key::V) {
+                self.tick(&file.viewed, !self.ticks().contains_key(&file.viewed));
+            }
             let back = self.diff_header(ui, file, wide, &mut open_editor_path);
             if back {
                 selected = None;
@@ -2288,6 +2301,9 @@ impl App {
                 });
             });
         }
+        if selected == opened && unread.is_some_and(|key| self.ticks().contains_key(&key)) {
+            selected = self.next_unread(view, selected, wide);
+        }
         if loaded || selected.is_some() {
             ui.data_mut(|d| {
                 if let Some(selected) = selected {
@@ -2305,6 +2321,32 @@ impl App {
             let path = self.in_code_dir(&path);
             self.open_in_editor(ui.ctx(), path);
         }
+    }
+
+    pub(super) fn ticks(&self) -> Arc<crate::viewed::Ticks> {
+        self.git_project_id().map(|id| self.core.viewed(&id)).unwrap_or_default()
+    }
+
+    fn tick(&self, key: &str, on: bool) {
+        if let Some(id) = self.git_project_id() {
+            self.core.set_viewed(&id, key, on);
+        }
+    }
+
+    pub(super) fn reading(&self, ui: &Ui) -> bool {
+        !self.terminal_focused() && self.palette.is_none() && !self.show_shortcuts
+            && !self.show_settings && self.usage_window.is_none() && ui.memory(|m| m.top_modal_layer().is_none())
+    }
+
+    fn next_unread(&self, view: &crate::git::ChangeView, from: Option<(bool, String)>, wide: bool) -> Option<(bool, String)> {
+        if !wide {
+            return None;
+        }
+        let ticks = self.ticks();
+        let rows: Vec<_> = view.staged.iter().map(|f| (true, f)).chain(view.files.iter().map(|f| (false, f))).collect();
+        let at = rows.iter().position(|(side, f)| from.as_ref().is_some_and(|(s, path)| s == side && *path == f.path)).unwrap_or(0);
+        let next = rows.iter().cycle().skip(at + 1).take(rows.len()).find(|(_, f)| !f.viewed.is_empty() && !ticks.contains_key(&f.viewed));
+        next.map(|(side, f)| (*side, f.path.clone())).or(from)
     }
 
     fn header_buttons(&mut self, ui: &mut Ui) {
@@ -2389,6 +2431,14 @@ impl App {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
+                    if !file.viewed.is_empty() {
+                        let on = self.ticks().contains_key(&file.viewed);
+                        let mark = viewed_box(ui, on, &file.path, "Viewed (V)");
+                        self.hot.insert("viewed-open", mark.rect);
+                        if mark.clicked() {
+                            self.tick(&file.viewed, !on);
+                        }
+                    }
                     if ui.add_enabled_ui(file.status != 'D', |ui| toggle_button(ui, icon::ARROW_SQUARE_OUT, "Open in editor", "", false)).inner.clicked() {
                         *editor = Some(file.path.clone());
                     }
@@ -2436,6 +2486,14 @@ impl App {
         asked: &mut Option<(bool, String, diff::Ask)>,
     ) {
         ui.spacing_mut().item_spacing.y = 0.0;
+        let ticks = self.ticks();
+        let keys: Vec<_> = view.staged.iter().chain(&view.files).map(|f| &f.viewed).filter(|key| !key.is_empty()).collect();
+        if !keys.is_empty() {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(8.0);
+                ui.label(viewed_count(keys.iter().filter(|key| ticks.contains_key(**key)).count(), keys.len()));
+            });
+        }
         if view.staged.is_empty() {
             return self.file_rows(ui, &view.files, false, store, selected, open_editor, asked);
         }
@@ -2489,6 +2547,7 @@ impl App {
                 None => groups.push((dir, vec![f])),
             }
         }
+        let ticks = self.ticks();
         ui.push_id(staged, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (dir, group) in &groups {
@@ -2517,14 +2576,20 @@ impl App {
                     let mut hunks = self.hunk_controls(staged, (false, false), false);
                     let focus = ui.id().with(("row-actions", &f.path));
                     let mut focused = false;
+                    let viewed = ticks.contains_key(&f.viewed);
+                    let mut mark = None;
                     let resp = row(ui, &f.path, current, if dir.is_empty() { 0.0 } else { 16.0 }, |ui| {
                         ui.style_mut().interaction.selectable_labels = false;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if f.removed > 0 {
+                            if !f.viewed.is_empty() {
+                                mark = Some(viewed_box(ui, viewed, &f.path, "Viewed"));
+                            }
+                            let counts = ui.available_width() >= COUNTS_MIN;
+                            if f.removed > 0 && counts {
                                 ui.label(tag(&format!("−{}", f.removed)).color(p().removed()));
                             }
-                            if f.added > 0 {
+                            if f.added > 0 && counts {
                                 ui.label(tag(&format!("+{}", f.added)).color(p().added()));
                             }
                             if f.live {
@@ -2537,7 +2602,7 @@ impl App {
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.label(RichText::new(f.status.to_string()).font(mono(12.0)).color(status_color(f.status)));
                                 let filename = &f.path[f.path.rfind('/').map_or(0, |i| i + 1)..];
-                                ui.add(egui::Label::new(RichText::new(filename).color(p().text)).truncate().show_tooltip_when_elided(false))
+                                ui.add(egui::Label::new(RichText::new(filename).color(if viewed { p().faint } else { p().text })).truncate().show_tooltip_when_elided(false))
                                     .on_hover_text(&f.path);
                             });
                         });
@@ -2550,6 +2615,12 @@ impl App {
                         *asked = Some((staged, f.path.clone(), ask));
                     }
                     self.hot.entry(if staged { "staged-file" } else { "changed-file" }).or_insert(resp.rect);
+                    if let Some(mark) = mark {
+                        self.hot.entry("viewed-file").or_insert(mark.rect);
+                        if mark.clicked() {
+                            self.tick(&f.viewed, !viewed);
+                        }
+                    }
                     let root = self.git_dir();
                     resp.context_menu(|ui| {
                         menu_list(ui);
@@ -2594,8 +2665,7 @@ impl App {
             let st = self.core.lock();
             (st.settings.diff_split, st.settings.diff_wrap)
         };
-        let navigate = !self.terminal_focused() && self.palette.is_none() && !self.show_shortcuts
-            && !self.show_settings && self.usage_window.is_none() && ui.memory(|m| m.top_modal_layer().is_none());
+        let navigate = self.reading(ui);
         let mut hunks = self.hunk_controls(staged, layout, navigate);
         diff::diff_body(ui, file, store, true, Some(&mut hunks));
         if let Some(ask) = hunks.asked {
@@ -4021,6 +4091,53 @@ END
         click(&mut app, "undo-discard");
         settle(&mut app);
         assert_eq!(std::fs::read_to_string(&untracked).unwrap(), "fresh\n");
+    }
+
+    #[test]
+    fn a_tick_follows_the_diff_and_opens_the_next_file_only_in_full_view() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        app.project = Some(project.clone());
+        app.git_project = Some(dir.0.to_string_lossy().into_owned());
+        let file = |path: &str, viewed: &str| FileChange { path: path.into(), status: 'M', added: 1, viewed: viewed.into(), ..Default::default() };
+        let (a, b, c) = ("00000000000000aa", "00000000000000bb", "00000000000000cc");
+        let view = crate::git::ChangeView { files: vec![file("a.rs", a), file("b.rs", b), file("c.rs", c), file("sub", "")], all_files: 4, ..Default::default() };
+        app.tick(a, true);
+        app.tick(b, true);
+        let at = |path: &str| Some((false, path.to_string()));
+        assert_eq!(app.next_unread(&view, at("a.rs"), true), at("c.rs"));
+        assert_eq!(app.next_unread(&view, at("a.rs"), false), None, "the narrow panel goes back to the list");
+        app.tick(c, true);
+        assert_eq!(app.next_unread(&view, at("c.rs"), true), at("c.rs"));
+        app.tick(a, false);
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 400.0));
+        let draw = |app: &mut App, events| {
+            app.hot.clear();
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                app.changes_list(ui, &view, egui::Id::new("list"), &mut None, &mut None, &mut None);
+            });
+            out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        draw(&mut app, vec![]);
+        assert!(draw(&mut app, vec![]).iter().any(|text| text == "2 of 3 viewed"));
+        assert!(screen.contains_rect(app.hot["viewed-file"]));
+        let pos = app.hot["viewed-file"].center();
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            draw(&mut app, vec![egui::Event::PointerMoved(pos), button]);
+        }
+        assert!(app.core.viewed(&project).contains_key(a));
+        assert!(draw(&mut app, vec![]).iter().any(|text| text == "All viewed"));
     }
 
     #[test]

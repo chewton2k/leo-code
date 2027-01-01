@@ -767,6 +767,18 @@ fn row_content(ui: &mut Ui, rect: egui::Rect, indent: f32, content: impl FnOnce(
     content(&mut row_ui);
 }
 
+pub(super) fn viewed_box(ui: &mut Ui, viewed: bool, name: &str, tip: &str) -> egui::Response {
+    let mut on = viewed;
+    let mark = ui.checkbox(&mut on, "");
+    mark.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, format!("Viewed {name}")));
+    mark.on_hover_text(tip)
+}
+
+pub(super) fn viewed_count(seen: usize, files: usize) -> RichText {
+    let text = if seen == files { "All viewed".into() } else { format!("{seen} of {files} viewed") };
+    RichText::new(text).size(12.0).color(p().faint)
+}
+
 /// An on/off switch: green when on, so it reads as state at a glance.
 pub(super) fn switch(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(36.0, 22.0), Sense::click());

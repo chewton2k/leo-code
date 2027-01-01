@@ -43,6 +43,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/mcp.rs` | loopback MCP endpoint with one Code Mode tool `leo_run` (QuickJS sandbox), tier routing, delegation limits |
 | `src/memory.rs` | bounded per-project memory, per-lead swarm blackboard, each captain's note log and summary tree, secret filter, outcome-based routing trajectories |
 | `src/gate.rs` | the gate on every agent action: Block (agent told why), Ask (person decides) or Allow |
+| `src/viewed.rs` | the files a person ticked as viewed: a key made from a file's diff, and the saved ticks |
 | `src/git_log.rs` | the Git history tab's data: commits, refs, each commit's state, and the lane layout |
 | `src/graph.rs` | built-in repository index, symbol queries, relevance ranking, repo maps |
 | `src/machine.rs` | this computer's name, CPU, memory and disk |

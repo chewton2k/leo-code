@@ -3187,6 +3187,46 @@ async function reply(item, body, control, thread = current, macId = activeMac())
   if (!applied) for (const other of controls) other.disabled = false;
 }
 
+function viewedTicks(data) {
+  return Array.isArray(data.ticks) ? data.ticks : [];
+}
+
+function viewedCount(data, keys) {
+  const all = keys.filter(Boolean);
+  if (all.length === 0) return null;
+  const seen = all.filter((key) => viewedTicks(data).includes(key)).length;
+  return el("span", "viewed-count", seen === all.length ? "All viewed" : `${seen} of ${all.length} viewed`);
+}
+
+function viewedRow(row, data, key, path, redraw) {
+  if (!key) return row;
+  const on = viewedTicks(data).includes(key);
+  const thread = current;
+  const box = button("", "viewed-box", async () => {
+    const before = viewedTicks(data);
+    data.ticks = on ? before.filter((one) => one !== key) : [...before, key];
+    redraw(!on);
+    try {
+      await apiAction(`/api/threads/${thread}/viewed`, { key, on: !on });
+    } catch (error) {
+      data.ticks = before;
+      if (error?.status === 401) return signedOut();
+      if (current === thread) redraw(on);
+      note("Could not save the tick.", "error");
+    }
+  });
+  box.setAttribute("role", "checkbox");
+  box.setAttribute("aria-checked", String(on));
+  box.setAttribute("aria-label", `Viewed ${path}`);
+  box.disabled = !may("send");
+  const mark = el("span", "viewed-mark");
+  if (on) mark.append(icon("check", "viewed-check"));
+  box.append(mark);
+  const line = el("div", "viewed-row" + (on ? " is-viewed" : ""));
+  line.append(row, box);
+  return line;
+}
+
 function sectionLabel(text, opts) {
   const wrap = el("div", "section-label");
   if (opts?.group) wrap.dataset.group = opts.group;
@@ -9268,11 +9308,11 @@ function showChanges(data) {
 
     if (files.length > 0) {
       const fileSection = el("section", "block");
-      fileSection.append(sectionLabel("Files", { count: files.length + filesMore }));
+      fileSection.append(sectionLabel("Files", { count: files.length + filesMore, right: viewedCount(data, files.map((f) => f.viewed)) }));
       const card = el("div", "group");
       for (const [index, file] of files.entries()) {
         const fileKey = (file.staged ? "s:" : "u:") + file.path;
-        const isOpen = changesOpenFiles.get(fileKey) ?? index === 0;
+        const isOpen = changesOpenFiles.get(fileKey) ?? (index === 0 && !viewedTicks(data).includes(file.viewed));
         const row = button("", "row");
         row.setAttribute("aria-expanded", String(isOpen));
         const [, name] = splitFilePath(file.path);
@@ -9311,7 +9351,10 @@ function showChanges(data) {
           changesOpenFiles.set(fileKey, next);
           toggleFold(row, fold, turn, next);
         });
-        card.append(row, fold);
+        card.append(viewedRow(row, data, file.viewed, file.path, (viewed) => {
+          changesOpenFiles.set(fileKey, !viewed);
+          if (view.name === "changes" && changesData === data) showChanges(data);
+        }), fold);
       }
       if (filesMore > 0) {
         card.append(el("div", "diff-note files-more", `Showing first ${files.length} files (${filesMore} more not shown).`));
@@ -9925,6 +9968,7 @@ function effectiveReviewFiles(rev) {
     removed: Number(f.removed) || 0,
     lines: Array.isArray(f.lines) ? f.lines : [],
     nums: Array.isArray(f.nums) ? f.nums : [],
+    viewed: String(f.viewed || ""),
   })) : [];
   const comments = Array.isArray(rev?.comments) ? rev.comments : [];
   for (const c of comments) {
@@ -10365,7 +10409,7 @@ function reviewFlatFile(file, comments, opts) {
     counts.append(el("span", "add", `+${file.added}`), el("span", "del", `\u2212${file.removed}`));
     head.append(counts);
   }
-  wrap.append(head);
+  wrap.append(opts.tick ? opts.tick(head) : head);
   if (open) {
     const body = el("div", "rv-flat-code");
     reviewDiffRows(body, file, comments.filter((c) => opts.notesOpen || c.severity !== "low"), opts.isSent, (c) => {
@@ -10508,13 +10552,20 @@ function showReview(data) {
       if (reviewNotesOpen) page.append(...notes.map(finding));
     }
     if (!isFailed && files.length > 0) {
-      page.append(el("div", "rv-flat-label", "Files"));
+      const label = el("div", "rv-flat-label", "Files");
+      const count = viewedCount(data, files.map((f) => f.viewed));
+      if (count) label.append(count);
+      page.append(label);
       for (const f of files) {
         page.append(reviewFlatFile(f, comments.filter((c) => c.path === f.path), {
           notesOpen: reviewNotesOpen,
           open: reviewOpenFiles.get(f.path),
           isRunning,
           isSent,
+          tick: (row) => viewedRow(row, data, f.viewed, f.path, (viewed) => {
+            reviewOpenFiles.set(f.path, !viewed);
+            if (view.name === "review" && reviewData === data) redraw();
+          }),
           onToggle: (next) => {
             reviewOpenFiles.set(f.path, next);
             redraw();

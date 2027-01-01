@@ -566,6 +566,7 @@ fn parse_review(reply: &str, diff: &str) -> Result<(Vec<Issue>, ReviewExtra, usi
                 removed: f.removed,
                 lines,
                 nums,
+                ..Default::default()
             }
         })
         .collect();
@@ -1748,6 +1749,7 @@ mod tests {
                     removed: 0,
                     lines: vec!["@@ -1,1 +22,1 @@".into(), "+let delay = base;".into()],
                     nums: vec![(0, 0), (0, 22)],
+                    ..Default::default()
                 }],
                 issues: vec![
                     IssueExtra { title: "Backoff reset".into(), suggestion: Some("let delay = base * 2;".into()) },

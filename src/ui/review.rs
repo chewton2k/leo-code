@@ -14,6 +14,7 @@ pub(super) struct ReviewPage {
     open_files: HashMap<String, bool>,
     sent: HashMap<FindingKey, u64>,
     scroll_to: Option<(String, LineAt)>,
+    ticks: Option<Job<()>>,
 }
 
 impl ReviewPage {
@@ -24,6 +25,7 @@ impl ReviewPage {
             open_files: HashMap::new(),
             sent: HashMap::new(),
             scroll_to: None,
+            ticks: None,
         }
     }
 }
@@ -62,6 +64,8 @@ pub(super) struct FileCardState<'a> {
     pub(super) full: Option<&'a crate::git::FileChange>,
     pub(super) open: bool,
     pub(super) scroll_to: Option<LineAt>,
+    pub(super) viewed: Option<bool>,
+    pub(super) key: bool,
 }
 
 pub(super) struct SummaryView<'a> {
@@ -164,6 +168,21 @@ fn action_pill(ui: &mut Ui, glyph: &str, label: &str, fg: Color32, bg: Color32, 
     } else {
         resp
     }
+}
+
+pub(super) fn files_title(ui: &mut Ui, seen: usize, files: usize) {
+    ui.horizontal(|ui| {
+        part_title(ui, "Files");
+        if files > 0 {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(viewed_count(seen, files)));
+        }
+    });
+}
+
+pub(super) fn being_read(ui: &Ui, top: f32) -> bool {
+    const SOME: f32 = 40.0;
+    let view = ui.clip_rect();
+    ui.cursor().top() > view.top() + SOME && top < view.bottom() - SOME
 }
 
 pub(super) fn part_title(ui: &mut Ui, text: &str) {
@@ -448,7 +467,11 @@ pub(super) fn file_diff_card(ui: &mut Ui, id: egui::Id, file: &ReviewFile, comme
         let height = if file.summary.is_empty() { 36.0 } else { 54.0 };
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), if can_open { Sense::click() } else { Sense::hover() });
         ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p().line));
-        let text = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(4.0, 8.0))).layout(Layout::left_to_right(Align::Min)));
+        let mut words = rect.shrink2(vec2(4.0, 8.0));
+        if state.viewed.is_some() {
+            words.max.x -= 30.0;
+        }
+        let text = ui.new_child(egui::UiBuilder::new().max_rect(words).layout(Layout::left_to_right(Align::Min)));
         if can_open {
             resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, &file.path));
             if resp.hovered() || resp.has_focus() {
@@ -456,7 +479,14 @@ pub(super) fn file_diff_card(ui: &mut Ui, id: egui::Id, file: &ReviewFile, comme
             }
             disclosure_caret(ui, egui::Rect::from_min_size(pos2(rect.left() + 4.0, rect.top() + 9.0), vec2(14.0, 18.0)), openness, p().faint, 12.0);
         }
-        file_line(text, 22.0, &file.path, &file.summary, (file.added, file.removed));
+        file_line(text, 22.0, &file.path, &file.summary, (file.added, file.removed), if state.viewed == Some(true) { p().faint } else { p().text });
+        if let Some(on) = state.viewed {
+            let at = egui::Rect::from_min_max(pos2(words.right(), rect.top() + 6.0), pos2(rect.right() - 4.0, rect.top() + 30.0));
+            let mut side = ui.new_child(egui::UiBuilder::new().id_salt(id.with("viewed")).max_rect(at).layout(Layout::right_to_left(Align::Center)));
+            if viewed_box(&mut side, on, &file.path, "Viewed").clicked() {
+                (state.viewed, state.open) = (Some(!on), on && can_open);
+            }
+        }
         if can_open && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             state.open = !open;
         }
@@ -477,17 +507,20 @@ pub(super) fn file_diff_card(ui: &mut Ui, id: egui::Id, file: &ReviewFile, comme
             diff_rows(ui, id, lines, nums, &bars);
             ui.add_space(8.0);
         });
+        if state.key && open && state.viewed == Some(false) && being_read(ui, rect.top()) {
+            (state.key, state.viewed, state.open) = (false, Some(true), false);
+        }
     });
 }
 
-pub(super) fn file_line(mut ui: Ui, lead: f32, path: &str, about: &str, (added, removed): (usize, usize)) {
+pub(super) fn file_line(mut ui: Ui, lead: f32, path: &str, about: &str, (added, removed): (usize, usize), ink: Color32) {
     ui.add_space(lead);
     ui.spacing_mut().item_spacing = vec2(10.0, 2.0);
     let counts = (added + removed > 0).then(|| ui.painter().layout_job(line_counts(added, removed)));
     let room = ui.available_width() - counts.as_ref().map_or(0.0, |c| c.size().x + 12.0);
     ui.vertical(|ui| {
         ui.set_width(room.max(20.0));
-        ui.add(egui::Label::new(RichText::new(path).font(code_mono(12.0)).color(p().text)).truncate().selectable(false));
+        ui.add(egui::Label::new(RichText::new(path).font(code_mono(12.0)).color(ink)).truncate().selectable(false));
         if !about.is_empty() {
             ui.add(egui::Label::new(RichText::new(about).size(12.5).color(p().faint)).truncate().selectable(false));
         }
@@ -519,13 +552,19 @@ impl App {
                 let title = if t.title.is_empty() { "Thread".to_string() } else { t.title.clone() };
                 let idle = !t.busy() && !self.in_side_chat;
                 let missed = (t.last_turn_stopped || matches!(t.status, Status::Failed | Status::Cancelled)).then_some(t.turn);
-                Some((title, t.provider, (idle, missed), by, state, item.detail.clone(), item.review()))
+                Some((title, t.provider, (idle, missed), by, state, item.detail.clone(), item.review(), t.project.clone()))
             })
         };
-        let Some((thread_title, thread_provider, (idle, missed), by, state, detail, data)) = snapshot else {
+        let Some((thread_title, thread_provider, (idle, missed), by, state, detail, data, project)) = snapshot else {
             self.review_page = None;
             return;
         };
+        if let Some(page) = self.review_page.as_mut().filter(|page| page.ticks.is_none()) {
+            let (core, project) = (self.core.clone(), project.clone());
+            page.ticks = Some(spawn_job(ui.ctx(), move || {
+                core.load_viewed(&project);
+            }));
+        }
         let running = state == Reviewed::Running && self.core.reviewing(&item_id);
         let files = effective_files(&data);
 
@@ -597,16 +636,24 @@ impl App {
                             return;
                         }
                         ui.add_space(14.0);
-                        part_title(ui, "Files");
+                        let ticks = self.core.viewed(&project);
+                        let keys: Vec<_> = files.iter().map(|f| &f.viewed).filter(|key| !key.is_empty()).collect();
+                        files_title(ui, keys.iter().filter(|key| ticks.contains_key(**key)).count(), keys.len());
                         ui.add_space(8.0);
+                        let mut key = self.reading(ui) && diff::reading_key(ui, Key::V);
                         for file in &files {
                             let Some(page) = self.review_page.as_mut() else { break };
                             let on_file: Vec<CommentItem<'_>> = items.iter().filter(|i| i.finding.path == file.path).cloned().collect();
                             let card_id = ui.make_persistent_id(("review-file", &item_id, &file.path));
                             let open = page.open_files.get(&file.path).copied().unwrap_or(false);
                             let scroll_to = page.scroll_to.take_if(|(path, _)| *path == file.path).map(|(_, at)| at);
-                            let mut card = FileCardState { open, scroll_to, full: None };
+                            let viewed = (!file.viewed.is_empty()).then(|| ticks.contains_key(&file.viewed));
+                            let mut card = FileCardState { open, scroll_to, full: None, viewed, key };
                             file_diff_card(ui, card_id, file, &on_file, &mut card);
+                            key = card.key;
+                            if card.viewed != viewed {
+                                self.core.set_viewed(&project, &file.viewed, viewed == Some(false));
+                            }
                             page.scroll_to = card.scroll_to.map(|at| (file.path.clone(), at)).or(page.scroll_to.take());
                             if card.open != open {
                                 page.open_files.insert(file.path.clone(), card.open);
@@ -689,6 +736,7 @@ mod tests {
             removed: 0,
             lines,
             nums,
+            ..Default::default()
         };
         let finding = Finding {
             path: "big.rs".into(),
@@ -717,7 +765,7 @@ mod tests {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 20000.0))),
                 ..Default::default()
             };
-            let mut state = FileCardState { open: true, scroll_to: Some((650, true)), full: None };
+            let mut state = FileCardState { open: true, scroll_to: Some((650, true)), full: None, viewed: None, key: false };
             let mut actions = Vec::new();
             let out = ctx.run_ui(input, |ui| {
                 findings_list(ui, id, &items, &mut actions);

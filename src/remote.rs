@@ -3195,7 +3195,7 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
         }
     }
     core.ensure_loaded(id);
-    let (title, walled, cwd, trees, base, paths, provider_label, busy, fixing, archived, closed) = {
+    let (title, walled, cwd, trees, base, paths, provider_label, busy, fixing, archived, closed, project) = {
         let state = core.lock();
         let t = readable(&state, id).ok_or((404, "Thread not found.".into()))?;
         let base = t.items.iter().find_map(|i| i.snapshot.clone());
@@ -3213,8 +3213,11 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
             turn_is_pr_fix(t),
             t.archived,
             closed,
+            t.project.clone(),
         )
     };
+    let viewed = core.load_viewed(&project);
+    let mut ticks = vec![];
     if !has_git(&cwd) {
         return Ok(json!({
             "title": title,
@@ -3287,6 +3290,10 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
             for (f, staged) in visible.into_iter().take(DIFF_FILES_CAP) {
                 let mut row = diff_file_json(f, staged, &mut budget, all);
                 row["discard"] = json!(!all && !staged && view.committable.contains(&f.path));
+                row["viewed"] = json!(f.viewed);
+                if viewed.contains_key(&f.viewed) {
+                    ticks.push(f.viewed.clone());
+                }
                 rows.push(row);
             }
             let more = total_rows.saturating_sub(rows.len());
@@ -3323,6 +3330,7 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
         "scope": if all { "all" } else { "thread" },
         "files": files,
         "filesMore": files_more,
+        "ticks": ticks,
         "pr": pr,
         "prError": pr_error,
         "diffError": diff_error,
@@ -4607,6 +4615,8 @@ fn pr_post(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &st
 
 fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> {
     core.ensure_loaded(id);
+    let project = readable(&core.lock(), id).ok_or(404u16)?.project.clone();
+    let viewed = core.load_viewed(&project);
     let (mut out, is_running_state) = {
         let state = core.lock();
         let t = readable(&state, id).ok_or(404u16)?;
@@ -4615,6 +4625,7 @@ fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> 
             return Err(404);
         };
         let data = item.review();
+        let ticks: Vec<&String> = data.files.iter().map(|f| &f.viewed).filter(|key| viewed.contains_key(*key)).collect();
         let mut asked: Vec<&str> = t.items.iter().skip_while(|i| i.id != item_id).filter(|i| i.kind == Kind::User).map(|i| i.text.as_str()).collect();
         if t.did_not_finish() && !t.busy() {
             asked.pop();
@@ -4641,6 +4652,7 @@ fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> 
             "running": false,
             "detail": detail,
             "data": data,
+            "ticks": ticks,
             "sent": sent,
         });
         (out, rev_state == Reviewed::Running)
@@ -4904,6 +4916,12 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                 _ => return Err(400),
             }
             "review"
+        }
+        ["viewed"] => {
+            let (key, on) = body["key"].as_str().zip(body["on"].as_bool()).ok_or(400u16)?;
+            let project = visible(&core.lock(), id).ok_or(404u16)?.project.clone();
+            core.set_viewed(&project, key, on);
+            return Ok(());
         }
         ["approvals", item] => {
             decide(core, id, item, body)?;
@@ -5528,6 +5546,7 @@ mod tests {
                 ("POST", at("unsettle"), Value::Null, Send, 202),
                 ("POST", at("archive"), Value::Null, Send, 202),
                 ("POST", at("unarchive"), Value::Null, Send, 202),
+                ("POST", at("viewed"), json!({"key": "00000000000000aa", "on": true}), Send, 202),
                 ("POST", at("pr/fix"), json!({}), Send, 409),
                 ("POST", format!("/api/projects/{project}/threads"), json!({"provider": "codex", "text": "go"}), Send, 200),
                 ("PATCH", "/api/settings".into(), json!({"field": "notify", "value": false}), Approve, 200),
@@ -6958,6 +6977,18 @@ mod tests {
         assert_eq!(changes["pr"]["canMerge"], true);
         assert!(seen_cwds.lock().unwrap().iter().all(|cwd| cwd == &expected_cwd));
 
+        let key = changes["files"][0]["viewed"].as_str().unwrap().to_owned();
+        assert_eq!(changes["ticks"], json!([]));
+        assert_eq!(r.post("viewed", json!({"key": key})), 400);
+        assert_eq!(r.post("viewed", json!({"key": key, "on": true})), 202);
+        let path = format!("/api/threads/{}/changes", r.id);
+        assert_eq!(r.get(&path).1["ticks"], json!([key]));
+        std::fs::write(repo.join("app.txt"), "one\ntwo-changed\nthree \n").unwrap();
+        let later = r.get(&path).1;
+        assert_eq!(later["ticks"], json!([]), "a changed file is not viewed any more");
+        assert_eq!(r.post("viewed", json!({"key": key, "on": true})), 202);
+        assert_eq!(r.get(&path).1["ticks"], json!([]), "a tick from the older page marks nothing newer");
+
         let detail = r.read();
         assert_eq!(detail["thread"]["hasRepo"], true);
         assert_eq!(detail["thread"]["changes"]["added"], 2);
@@ -7878,6 +7909,7 @@ mod tests {
                 removed: 1,
                 lines: ["@@ -1,3 +1,3 @@", " let a = 1;", "-if !ok { return; }", "+if ok { return; }"].map(String::from).into(),
                 nums: vec![(0, 0), (1, 1), (2, 0), (0, 2)],
+                ..Default::default()
             }],
             comments: vec![crate::core::Finding {
                 path: "src/app.rs".into(),
@@ -9156,6 +9188,7 @@ mod tests {
                         removed: 1,
                         lines: vec!["@@ -1,2 +1,3 @@".into(), " one".into(), "+two-changed".into(), "+three".into()],
                         nums: vec![(0, 0), (1, 1), (0, 2), (0, 3)],
+                        ..Default::default()
                     }],
                     issues: vec![
                         crate::core::pr_helper::IssueExtra {

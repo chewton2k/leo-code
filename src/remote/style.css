@@ -8603,6 +8603,63 @@ main.terminal > .term-tabs {
   padding: 8px 0;
 }
 
+.viewed-row {
+  display: flex;
+  align-items: center;
+}
+
+.viewed-row > :first-child {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
+
+.viewed-row.is-viewed .name,
+.viewed-row.is-viewed .rv-flat-file-name {
+  color: var(--faint);
+}
+
+.viewed-box {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.viewed-mark {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 1.5px solid var(--faint);
+  border-radius: 6px;
+}
+
+.viewed-box[aria-checked="true"] .viewed-mark {
+  border-color: var(--text);
+  background: var(--text);
+}
+
+.viewed-check {
+  width: 14px;
+  height: 14px;
+  color: var(--page);
+}
+
+.viewed-count {
+  color: var(--faint);
+  font-size: 12.5px;
+  font-weight: 400;
+}
+
+.rv-flat-label .viewed-count {
+  float: right;
+}
+
 .pull-branch {
   min-width: 0;
   overflow-wrap: anywhere;

@@ -31,6 +31,7 @@ mod terminal;
 mod theme;
 mod update;
 mod usage_log;
+mod viewed;
 
 use eframe::egui;
 use std::path::PathBuf;

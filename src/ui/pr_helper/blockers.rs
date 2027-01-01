@@ -765,7 +765,7 @@ impl Detail {
             Some(Do::Change(made)) => {
                 let repo = fixes.thread.as_ref().and_then(|t| app.core.lock().project(&t.project).map(|p| p.path.clone())).unwrap_or_default();
                 let (from, oid, shown) = (pr.head.clone(), made.commit.clone(), pull.clone());
-                let job = spawn_job(ui.ctx(), move || Ok(parsed_diff(&crate::git::fix_patch(&repo, &from, &oid)?, &shown, false)));
+                let job = spawn_job(ui.ctx(), move || Ok(parsed_diff(&crate::git::fix_patch(&repo, &from, &oid)?, &shown, false, &repo)));
                 self.tab = DetailTab::Code;
                 self.commit = Some(CommitDiff { oid: made.commit, job: Some(job), diff: None });
                 self.diff_head = Some(pr.head.clone());

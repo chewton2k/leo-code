@@ -91,6 +91,8 @@ pub struct ReviewFile {
     pub lines: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nums: Vec<(usize, usize)>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub viewed: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -657,7 +659,7 @@ fn review_data(reply: &str, files: &[FileChange]) -> Option<ReviewData> {
                 .unwrap_or_default();
             let hits: Vec<&Finding> = comments.iter().filter(|c| c.path == f.path).collect();
             let (lines, nums) = keep_hunks(f, &hits, &mut budget);
-            ReviewFile { path: f.path.clone(), summary: file_summary, added: f.added, removed: f.removed, lines, nums }
+            ReviewFile { path: f.path.clone(), summary: file_summary, added: f.added, removed: f.removed, lines, nums, viewed: f.viewed.clone() }
         })
         .collect();
 

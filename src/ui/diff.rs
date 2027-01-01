@@ -591,6 +591,11 @@ fn confirm_strip(ui: &mut Ui, id: egui::Id, open: bool, question: &str, action: 
     });
 }
 
+pub(super) fn reading_key(ui: &Ui, key: Key) -> bool {
+    !ui.ctx().text_edit_focused() && !ui.ctx().any_popup_open() && ui.input(|i| i.modifiers.is_none())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key))
+}
+
 pub(super) fn file_actions(ui: &mut Ui, file: &FileChange, hunks: &mut Hunks) -> bool {
     let mut focused = false;
     let (glyph, label, action, name) = if hunks.staged {

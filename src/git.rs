@@ -1,10 +1,12 @@
 use crate::state::MergeMethod;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const DIFF_CAP: usize = 1 << 20;
@@ -30,6 +32,128 @@ pub struct FileChange {
     pub hunks: Vec<Vec<u8>>,
     pub note: Option<&'static str>,
     pub header: Vec<String>,
+    pub digest: u64,
+    pub blob: String,
+    pub viewed: String,
+}
+
+impl FileChange {
+    pub fn by_blob(&mut self) {
+        let mut mark = DefaultHasher::new();
+        self.blob.hash(&mut mark);
+        self.digest = if self.blob.is_empty() { 0 } else { mark.finish() };
+    }
+}
+
+fn line_mark(mark: &mut DefaultHasher, sign: u8, rest: &str) {
+    mark.write_u8(sign);
+    rest.hash(mark);
+}
+
+fn added_digest(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut mark = DefaultHasher::new();
+    line_mark(&mut mark, b'@', "");
+    for line in text.split_terminator('\n') {
+        line_mark(&mut mark, b'+', line);
+    }
+    if !text.ends_with('\n') {
+        line_mark(&mut mark, b'\\', "");
+    }
+    mark.finish()
+}
+
+static DISK_MARKS: Mutex<BTreeMap<String, (u64, String)>> = Mutex::new(BTreeMap::new());
+
+fn disk_mark(root: &str, file: &FileChange) -> String {
+    format!("{root}/{}/{}", file.path, file.seen)
+}
+
+fn remember_mark(root: &str, file: &FileChange) {
+    const MOST: usize = 4096;
+    let mut marks = DISK_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    if marks.len() >= MOST {
+        marks.clear();
+    }
+    marks.insert(disk_mark(root, file), (file.digest, file.blob.clone()));
+}
+
+fn mark_disk(root: &str, files: &mut [FileChange]) {
+    const AT_ONCE: usize = 500;
+    let mut ask = vec![];
+    for (at, f) in files.iter_mut().enumerate().filter(|(_, f)| f.digest == 0 && f.blob.is_empty() && !f.seen.is_empty()) {
+        if f.status == 'D' {
+            f.blob = "deleted".into();
+            continue;
+        }
+        if let Some((digest, blob)) = DISK_MARKS.lock().unwrap_or_else(|e| e.into_inner()).get(&disk_mark(root, f)).cloned() {
+            (f.digest, f.blob) = (digest, blob);
+            continue;
+        }
+        let path = Path::new(root).join(&f.path);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.is_symlink() {
+            f.digest = std::fs::read_link(&path).map_or(0, |to| added_digest(&to.to_string_lossy()));
+        } else if !meta.is_file() {
+            continue;
+        } else if meta.len() > READ_CAP as u64 {
+            f.blob = f.seen.clone();
+        } else if f.untracked && f.note.is_none() && meta.len() > 0 {
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            f.digest = added_digest(&String::from_utf8_lossy(&bytes));
+        } else if ask.len() < AT_ONCE {
+            ask.push(at);
+            continue;
+        } else {
+            continue;
+        }
+        remember_mark(root, f);
+    }
+    if ask.is_empty() {
+        return;
+    }
+    let mut args = vec!["hash-object", "--no-filters", "--"];
+    args.extend(ask.iter().map(|&at| files[at].path.as_str()));
+    let Ok(ids) = git_timed(root, &args, READ_TIMEOUT) else { return };
+    let ids: Vec<&str> = ids.lines().collect();
+    if ids.len() != ask.len() {
+        return;
+    }
+    for (at, id) in ask.into_iter().zip(ids) {
+        files[at].blob = blob_mark("0000000", id);
+        remember_mark(root, &files[at]);
+    }
+}
+
+fn mark_index(root: &str, files: &mut [FileChange]) {
+    const AT_ONCE: usize = 500;
+    let missing = |f: &FileChange| f.digest == 0 && f.blob.is_empty();
+    for f in files.iter_mut().filter(|f| f.status == 'D' && missing(f)) {
+        f.blob = "deleted".into();
+    }
+    let paths: Vec<String> = files.iter().filter(|f| missing(f)).take(AT_ONCE).map(|f| f.path.clone()).collect();
+    if paths.is_empty() {
+        return;
+    }
+    let mut args = vec!["ls-files", "-s", "-z", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let Ok(found) = git_timed(root, &args, READ_TIMEOUT) else { return };
+    let ids: HashMap<&str, &str> = found.split_terminator('\0').filter_map(|entry| {
+        let (about, path) = entry.split_once('\t')?;
+        Some((path, about.split(' ').nth(1)?))
+    }).collect();
+    for f in files.iter_mut().filter(|f| missing(f)) {
+        if let Some(id) = ids.get(f.path.as_str()) {
+            f.blob = blob_mark("0000000", id);
+        }
+    }
+}
+
+fn blob_mark(before: &str, after: &str) -> String {
+    let short = |id: &str| id.chars().take(7).collect::<String>();
+    format!("{}..{}", short(before), short(after))
 }
 
 #[derive(Default)]
@@ -266,6 +390,7 @@ pub fn changes(cwd: &str) -> Result<Vec<FileChange>, String> {
             f.lines = d.lines;
             f.nums = d.nums;
             f.header = d.header;
+            (f.digest, f.blob) = (d.digest, d.blob);
         } else if f.status == 'A' || f.status == '?' {
             preview_new(cwd, f);
         }
@@ -276,18 +401,21 @@ pub fn changes(cwd: &str) -> Result<Vec<FileChange>, String> {
 fn preview_new(cwd: &str, f: &mut FileChange) {
     f.status = 'A';
     let path = Path::new(cwd).join(&f.path);
-    if let Some(bytes) = preview_prefix(&path) {
+    if let Some((bytes, whole)) = preview_prefix(&path) {
         let text = std::str::from_utf8(&bytes).unwrap_or_default();
         f.lines = text.lines().take(400).map(|l| format!("+{l}")).collect();
         f.nums = (1..=f.lines.len()).map(|n| (0, n)).collect();
         // shortcut: count lines in the preview prefix, count the whole file if exact totals are needed.
         f.added = text.lines().count();
+        if whole {
+            f.digest = added_digest(&String::from_utf8_lossy(&bytes));
+        }
     } else if path.is_file() && !path.is_symlink() {
         f.note = Some("Binary file changed");
     }
 }
 
-fn preview_prefix(path: &Path) -> Option<Vec<u8>> {
+fn preview_prefix(path: &Path) -> Option<(Vec<u8>, bool)> {
     let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() {
@@ -303,7 +431,7 @@ fn preview_prefix(path: &Path) -> Option<Vec<u8>> {
             bytes.truncate(e.valid_up_to());
         }
     }
-    (!bytes.contains(&0)).then_some(bytes)
+    (!bytes.contains(&0)).then_some((bytes, meta.len() <= PREVIEW_CAP))
 }
 
 pub fn parse_porcelain(s: &str) -> Vec<FileChange> {
@@ -359,15 +487,19 @@ fn patch_path(path: &str, prefix: &str) -> Option<String> {
 
 pub fn parse_diff(s: &str) -> Vec<FileChange> {
     let mut out: Vec<FileChange> = vec![];
+    let mut marks: Vec<DefaultHasher> = vec![];
     let (mut old, mut new, mut in_hunk) = (0, 0, false);
-    for line in s.lines() {
+    for raw in s.split_inclusive('\n') {
+        let whole = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = if whole.len() < raw.len() { whole.strip_suffix('\r').unwrap_or(whole) } else { raw };
         if let Some(rest) = line.strip_prefix("diff --git ") {
             let path = rest.rsplit(" b/").next().unwrap_or(rest).to_string();
             out.push(FileChange { status: 'M', path, ..Default::default() });
+            marks.push(DefaultHasher::new());
             in_hunk = false;
             continue;
         }
-        let Some(f) = out.last_mut() else { continue };
+        let (Some(f), Some(mark)) = (out.last_mut(), marks.last_mut()) else { continue };
         // Inside a hunk "--- x" is a removed line, so only skip file headers before the first hunk.
         if !in_hunk
             && let Some((path, prefix)) =
@@ -379,8 +511,23 @@ pub fn parse_diff(s: &str) -> Vec<FileChange> {
             continue;
         }
         if !in_hunk && ["new file mode ", "deleted file mode ", "old mode ", "new mode ", "rename from ", "copy from ", "Binary files ", "GIT binary patch"].iter().any(|s| line.starts_with(s)) {
+            if ["old mode ", "new mode ", "rename from ", "copy from "].iter().any(|s| line.starts_with(s)) {
+                line_mark(mark, b'!', line);
+            }
             f.header.push(line.to_string());
             continue;
+        }
+        if !in_hunk && let Some((before, after)) = line.strip_prefix("index ").and_then(|ids| ids.split(' ').next()?.split_once("..")) {
+            f.blob = blob_mark(before, after);
+            continue;
+        }
+        if in_hunk || line.starts_with("@@") {
+            match whole.as_bytes().first() {
+                Some(b'@') => line_mark(mark, b'@', ""),
+                Some(b'\\') => line_mark(mark, b'\\', ""),
+                Some(&sign @ (b'+' | b'-' | b' ')) => line_mark(mark, sign, &whole[1..]),
+                _ => {}
+            }
         }
         if line.starts_with("@@") {
             let n = |sign: char| -> Option<usize> {
@@ -406,6 +553,10 @@ pub fn parse_diff(s: &str) -> Vec<FileChange> {
             old += 1;
             new += 1;
         }
+    }
+    let nothing = DefaultHasher::new().finish();
+    for (f, mark) in out.iter_mut().zip(marks) {
+        f.digest = Some(mark.finish()).filter(|&found| found != nothing).unwrap_or(0);
     }
     out
 }
@@ -560,11 +711,16 @@ fn fill(files: &mut [FileChange], patch: &[u8], cut: bool) {
             let Some(parsed) = parse_diff(&String::from_utf8_lossy(&text)).pop() else { continue };
             f.added += parsed.added;
             f.removed += parsed.removed;
+            f.digest = if f.digest == 0 { parsed.digest } else { f.digest.rotate_left(5) ^ parsed.digest };
+            f.blob.push_str(&parsed.blob);
             f.lines.extend(parsed.lines);
             f.nums.extend(parsed.nums);
             f.hunks.extend(section.hunks.iter().map(|hunk| {
                 if !whole_file_only && whole_hunk(hunk) { hunk.clone() } else { Vec::new() }
             }));
+        }
+        if last.as_ref() == Some(&f.path) {
+            f.by_blob();
         }
     }
 }
@@ -639,9 +795,11 @@ fn split_index(root: &str) -> Result<(Vec<FileChange>, Vec<FileChange>), String>
             f.note = Some("Commit the changes inside the submodule first");
         }
     }
+    mark_disk(root, &mut unstaged);
     if !staged.is_empty() {
         let (patch, cut) = diff_bytes(root, &["--cached"], &[], READ_TIMEOUT)?;
         fill(&mut staged, &patch, cut);
+        mark_index(root, &mut staged);
     }
     Ok((staged, unstaged))
 }
@@ -663,7 +821,11 @@ pub fn seen(root: &str, path: &str, renamed_from: Option<&str>) -> String {
 
 pub fn review_view(cwd: &str, thread: Option<ChangeView>) -> Result<ChangeView, String> {
     let root = git_timed(cwd, &["rev-parse", "--show-toplevel"], READ_TIMEOUT)?.trim_end_matches('\n').to_owned();
-    let (staged, unstaged) = split_index(&root)?;
+    let (mut staged, mut unstaged) = split_index(&root)?;
+    let repo = repo_identity(&root);
+    for files in [&mut staged, &mut unstaged] {
+        crate::viewed::stamp(&repo, files);
+    }
     let index = if staged.is_empty() { String::new() } else { staged_mark(&root)? };
     let all_files = staged.iter().chain(&unstaged).map(|f| &f.path).collect::<HashSet<_>>().len();
     let Some(thread) = thread else {
@@ -673,6 +835,7 @@ pub fn review_view(cwd: &str, thread: Option<ChangeView>) -> Result<ChangeView, 
     let in_index: HashSet<_> = staged.iter().flat_map(|f| std::iter::once(&f.path).chain(&f.renamed_from)).collect();
     let mut live: HashMap<_, _> = unstaged.into_iter().map(|f| (f.path.clone(), f)).collect();
     let files = thread.files.into_iter().filter_map(|mut saved| {
+        crate::viewed::stamp(&repo, std::slice::from_mut(&mut saved));
         let current = thread.committable.contains(&saved.path);
         match live.remove(&saved.path) {
             Some(now) if current => Some(now),
@@ -1160,6 +1323,11 @@ pub fn repo_url(cwd: &str) -> Option<String> {
         let url = rest.split(' ').next()?;
         canonical_repo_url(url)
     })
+}
+
+pub fn repo_identity(cwd: &str) -> String {
+    let local = || git_timed(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"], READ_TIMEOUT).ok();
+    repo_url(cwd).map(|url| url.to_lowercase()).or_else(local).unwrap_or_else(|| cwd.to_owned())
 }
 
 pub fn repos_in(folder: &str) -> Vec<String> {
@@ -2178,7 +2346,7 @@ fn lines_since(cwd: &str, base: &str) -> Result<RepoState, String> {
     }
     let new = git_timed(cwd, &["ls-files", "--others", "--exclude-standard", "-z"], READ_TIMEOUT)?;
     for path in new.split('\0').filter(|p| !p.is_empty()) {
-        let bytes = preview_prefix(&Path::new(cwd).join(path)).unwrap_or_default();
+        let (bytes, _) = preview_prefix(&Path::new(cwd).join(path)).unwrap_or_default();
         state.added += String::from_utf8_lossy(&bytes).lines().count();
         state.changed_at = state.changed_at.max(changed_at(path));
         state.files.push((path.into(), 'A'));
@@ -2265,8 +2433,13 @@ fn split_snap(snap: &str) -> (&str, Option<i64>) {
 pub fn changed_since(cwd: &str, snap: &str) -> Result<Vec<FileChange>, String> {
     let deadline = Instant::now() + ACTION_TIMEOUT;
     let (root, _index, now) = current(cwd, snap, deadline)?;
-    let (patch, _) = diff_bytes(&root, &[split_snap(snap).0, &now], &[], left(deadline))?;
-    Ok(parse_diff(&String::from_utf8_lossy(&patch)))
+    let (patch, cut) = diff_bytes(&root, &[split_snap(snap).0, &now], &[], left(deadline))?;
+    let mut files = parse_diff(&String::from_utf8_lossy(&patch));
+    if cut {
+        files.last_mut().into_iter().for_each(FileChange::by_blob);
+    }
+    crate::viewed::stamp(&repo_identity(&root), &mut files);
+    Ok(files)
 }
 
 pub fn edited_paths(cwd: &str, before: &str, after: &str, limit: Duration) -> Result<Vec<String>, String> {
@@ -2325,13 +2498,21 @@ pub fn thread_changes(
         let names = git_timed(cwd, &args, left(deadline))?;
         let mut args = vec!["diff", "--no-renames", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", before, after, "--"];
         args.extend(paths);
-        let mut diffs: HashMap<_, _> = parse_diff(&git_timed(cwd, &args, left(deadline))?).into_iter().map(|f| (f.path.clone(), f)).collect();
+        let text = git_timed(cwd, &args, left(deadline))?;
+        let mut parsed = parse_diff(&text);
+        if text.len() > DIFF_CAP / 2 {
+            parsed.last_mut().into_iter().for_each(FileChange::by_blob);
+        }
+        let mut diffs: HashMap<_, _> = parsed.into_iter().map(|f| (f.path.clone(), f)).collect();
         let mut entries = names.split_terminator('\0');
         let mut check = Vec::new();
         while let (Some(status), Some(path)) = (entries.next(), entries.next()) {
             let status = status.chars().next().unwrap_or('M');
             let mut file = diffs.remove(path).unwrap_or_else(|| FileChange { status, path: path.to_string(), ..Default::default() });
             file.status = status;
+            if file.digest == 0 && file.blob.is_empty() {
+                file.blob = after.to_owned();
+            }
             files.push(file);
             if pending.contains(path) {
                 if live.as_deref() == Some(after) || (status == 'D'
@@ -3487,6 +3668,76 @@ mod tests {
         let view = review_view(&cwd, None).unwrap();
         let offered: Vec<_> = view.files.iter().map(|f| (f.path.as_str(), f.hunks.iter().filter(|h| !h.is_empty()).count(), f.note)).collect();
         assert_eq!(offered, [("a.txt", 1, None), ("big.txt", 0, Some(CUT_NOTE)), ("z.txt", 0, Some(CUT_NOTE))]);
+    }
+
+    #[test]
+    fn a_viewed_key_follows_the_change_from_new_to_staged_to_committed() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("a.txt", b"one\ntwo\n")]);
+        let long = "line\n".repeat(900);
+        let picture = b"\x89PNG\0\x01".as_slice();
+        for (name, bytes) in [("a.txt", b"one\nTWO\n".as_slice()), ("crlf.txt", b"a\r\nb"), ("empty.txt", b""), ("long.txt", long.as_bytes()), ("pic.png", picture)] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let keys = |files: &[FileChange]| files.iter().map(|f| (f.path.clone(), f.viewed.clone())).collect::<BTreeMap<_, _>>();
+        let new = keys(&review_view(&cwd, None).unwrap().files);
+        assert_eq!(new.len(), 5);
+        assert!(new.values().all(|key| key.len() == 16), "{new:?}");
+        git(&cwd, &["add", "-A"]).unwrap();
+        let view = review_view(&cwd, None).unwrap();
+        assert_eq!(keys(&view.staged), new);
+        git(&cwd, &["commit", "-qm", "all"]).unwrap();
+        let mut pull = parse_diff(&git(&cwd, &["diff", "HEAD~1", "HEAD", "-U3", "--src-prefix=a/", "--dst-prefix=b/"]).unwrap());
+        crate::viewed::stamp(&repo_identity(&cwd), &mut pull);
+        assert_eq!(keys(&pull), new);
+    }
+
+    #[test]
+    fn a_viewed_key_changes_with_any_byte_and_not_with_line_numbers() {
+        let key = |diff: &str| {
+            let mut files = parse_diff(diff);
+            crate::viewed::stamp("repo", &mut files);
+            files.remove(0).viewed
+        };
+        let diff = |at: usize, line: &str, end: &str| format!("diff --git a/x b/x\nindex 1111111..2222222 100644\n--- a/x\n+++ b/x\n@@ -{at},2 +{at},2 @@ fn a()\n ctx\n-old\n+{line}\n{end}");
+        let first = key(&diff(4, "new", ""));
+        assert_eq!(first, key(&diff(90, "new", "")));
+        for other in [diff(4, "  new", ""), diff(4, "new ", ""), diff(4, "new\r", ""), diff(4, "new", "\\ No newline at end of file\n")] {
+            assert_ne!(first, key(&other), "{other}");
+        }
+        let binary = |id: &str| key(&format!("diff --git a/p.png b/p.png\nindex 1111111..{id} 100644\nBinary files a/p.png and b/p.png differ\n"));
+        assert_ne!(binary("2222222"), binary("3333333"));
+        assert_eq!(key("diff --git a/p.png b/p.png\nBinary files a/p.png and b/p.png differ\n"), "", "an unknown change cannot be ticked");
+    }
+
+    #[test]
+    fn a_change_past_the_size_cap_still_gets_a_new_viewed_key() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("big.txt", b"b\n"), ("z.txt", b"z\n")]);
+        let big = "x\n".repeat(700_000);
+        let write = |end: &str| {
+            std::fs::write(dir.join("big.txt"), format!("{big}{end}\n")).unwrap();
+            std::fs::write(dir.join("z.txt"), format!("{end}\n")).unwrap();
+        };
+        let keys = |staged: bool| {
+            let view = review_view(&cwd, None).unwrap();
+            let files = if staged { view.staged } else { view.files };
+            files.into_iter().map(|f| f.viewed).collect::<Vec<_>>()
+        };
+        for staged in [false, true] {
+            let shown = |end: &str| {
+                write(end);
+                if staged {
+                    git(&cwd, &["add", "-A"]).unwrap();
+                }
+                keys(staged)
+            };
+            let (before, after) = (shown("first"), shown("other"));
+            assert!(before.len() == 2 && before.iter().all(|key| !key.is_empty()), "{before:?}");
+            assert!(before[0] != after[0] && before[1] != after[1]);
+        }
     }
 
     #[test]
