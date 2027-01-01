@@ -462,7 +462,7 @@ impl App {
     }
 
     pub(super) fn thread_unread(&self, t: &Thread) -> bool {
-        t.unread || (!t.busy() && t.status != Status::Cancelled && t.turn > self.seen_turn.get(&t.id).copied().unwrap_or_default())
+        t.unread || (!t.busy() && t.status != Status::Cancelled && t.turn > self.seen_turn.get(&t.id).copied().unwrap_or_default().max(t.read_turn))
     }
 
     fn view_menu(&mut self, ui: &mut Ui) {
@@ -1568,10 +1568,11 @@ impl App {
             if menu_item(ui, eye_icon, unread_label, "", p().text).clicked() {
                 if unread {
                     self.seen_turn.insert(t.id.clone(), t.turn);
+                    self.core.mark_seen(&t.id);
                 } else {
                     self.seen_turn.remove(&t.id);
+                    self.core.set_thread(&t.id, |t| t.unread = true);
                 }
-                self.core.set_thread(&t.id, |t| if unread { t.mark_read() } else { t.unread = true });
                 ui.close();
             }
             let (bell_icon, mute_label) = if t.muted { (icon::BELL, "Unmute notifications") } else { (icon::BELL_SLASH, "Mute notifications") };

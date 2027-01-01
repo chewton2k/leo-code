@@ -2375,6 +2375,7 @@ mod tests {
             depth: 1,
             final_text: None,
             last_turn_stopped: false,
+            read_turn: 0,
             turn_ms: 0,
             usage: Default::default(),
             turn: 0,

@@ -211,7 +211,7 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
         if t.context_tokens > 0 {
             detail.push_str(&format!(" · {}% context", t.context_percent()));
         }
-        let unread = t.unread || (group == AgentGroup::Finished && t.final_text.is_some() && t.turn > seen_turn.get(&t.id).copied().unwrap_or_default());
+        let unread = t.unread || (group == AgentGroup::Finished && t.final_text.is_some() && t.turn > seen_turn.get(&t.id).copied().unwrap_or_default().max(t.read_turn));
         let from = asking.unwrap_or(t);
         let approval = (from.status == Status::WaitingApproval).then(|| {
             from.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. })).map(|i| {

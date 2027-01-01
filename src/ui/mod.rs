@@ -732,9 +732,7 @@ impl App {
     }
 
     fn clear_unread(&self, thread: &str) {
-        if self.core.lock().thread(thread).is_some_and(|t| t.unread) {
-            self.core.set_thread(thread, Thread::mark_read);
-        }
+        self.core.mark_seen(thread);
     }
 
     fn new_thread_on_show(&mut self) {
@@ -2018,7 +2016,7 @@ impl App {
     }
 
     /// Notifications while leo is in the background, and keeping the Mac awake while agents work.
-    /// Returns the count of unanswered approvals so the Dock badge shares the same state lock.
+    /// Returns the count of unanswered approvals and unread answers so the Dock badge shares the same state lock.
     fn watch_agents(&mut self, focused: bool) -> usize {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let visible = self.thread_view_visible();
@@ -2038,6 +2036,7 @@ impl App {
                 }
             }
             (st.settings.notify, st.settings.keep_awake, st.settings.remote, st.settings.stay_reachable, self.first_frame, self.thread.as_deref(), self.core.revision()).hash(&mut h);
+            self.seen_turn.values().fold(0u64, |sum, turn| sum.wrapping_add(*turn)).hash(&mut h);
             let sig = (h.finish() ^ rev_mix, busy_count, focused, visible);
             if all_seen && busy_count == self.seen_busy.len() && self.watch_sig == Some(sig) {
                 let notify_enabled = st.settings.notify;
@@ -2056,9 +2055,10 @@ impl App {
                 }
                 return self.last_pending;
             }
-            let pending = pending_approvals(&st);
             let busy: std::collections::HashSet<String> = st.threads.iter().filter(|t| t.busy()).map(|t| t.id.clone()).collect();
             let held = crate::core::still_working(&st);
+            let unread = |t: &&Thread| self.thread_unread(t) && !t.busy() && !t.settled && !t.is_worker() && !held.contains(t.id.as_str()) && crate::core::worth_telling(&st, t);
+            let pending = pending_approvals(&st) + st.threads.iter().filter(unread).count();
             let going: HashSet<String> = busy.iter().cloned().chain(held.into_iter().map(str::to_owned)).collect();
             let waiting: std::collections::HashSet<String> =
                 st.threads.iter().filter(|t| t.status == Status::WaitingApproval).map(|t| t.id.clone()).collect();
@@ -2475,6 +2475,40 @@ mod tests {
         app.core.edit(&workers[0], |t| (t.title, t.status) = ("Tests".into(), Status::WaitingApproval));
         app.watch_agents(true);
         assert_eq!(app.toasts.last().unwrap().text, "“Tests” needs you");
+    }
+
+    #[test]
+    fn the_dock_number_adds_unread_answers_to_open_approvals() {
+        let dir = crate::core::tests::TestDir::new();
+        let (mut app, project) = watched_app(&dir);
+        let [first, second, worker] = [(); 3].map(|_| app.core.new_thread(&project, Provider::Claude, "default", None));
+        app.core.edit(&worker, |t| t.parent = Some(first.clone()));
+        let finish = |app: &App, id: &str| app.core.edit(id, |t| (t.status, t.turn) = (Status::Idle, t.turn + 1));
+        assert_eq!(app.watch_agents(false), 0);
+        for id in [&first, &second, &worker] {
+            finish(&app, id);
+        }
+        assert_eq!(app.watch_agents(false), 2);
+
+        app.core.mark_seen(&first);
+        assert_eq!(app.watch_agents(false), 1, "read on the phone");
+        app.core.set_thread(&second, |t| t.muted = true);
+        assert_eq!(app.watch_agents(false), 0);
+        app.core.set_thread(&second, |t| t.muted = false);
+        app.seen_turn.insert(second.clone(), 1);
+        assert_eq!(app.watch_agents(false), 0, "read on the Mac");
+
+        finish(&app, &first);
+        app.core.edit(&first, |t| t.harness.measuring = true);
+        assert_eq!(app.watch_agents(false), 0);
+        app.core.edit(&first, |t| t.harness.measuring = false);
+        app.core.edit(&second, |t| {
+            t.status = Status::WaitingApproval;
+            t.items.push(Item::new(Kind::Approval { request: "r".into(), answer: None }, "Run"));
+        });
+        assert_eq!(app.watch_agents(false), 2);
+        app.core.set_thread(&second, |t| t.unread = true);
+        assert_eq!(app.watch_agents(false), 2);
     }
 
     #[test]

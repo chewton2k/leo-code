@@ -1041,8 +1041,8 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
         }
         ("GET", ["api", "threads", id]) => match transcript(core, remote, id, request.query.strip_prefix("rev=")) {
             Some(found) => {
-                if level >= Level::Send && core.lock().thread(id).is_some_and(|t| !t.busy() && t.unread && !t.archived) {
-                    core.set_thread(id, |t| if !t.busy() { t.mark_read() });
+                if level >= Level::Send && core.lock().thread(id).is_some_and(|t| !t.busy() && !t.archived) {
+                    core.mark_seen(id);
                 }
                 answer(200, found)
             }

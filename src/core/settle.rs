@@ -20,6 +20,21 @@ impl Thread {
 }
 
 impl Core {
+    pub(crate) fn mark_seen(&self, id: &str) {
+        let behind = |t: &Thread| !t.busy() && t.read_turn < t.turn;
+        let (unread, late) = self.lock().thread(id).map_or((false, false), |t| (t.unread, behind(t)));
+        if unread {
+            self.set_thread(id, Thread::mark_read);
+        }
+        if late {
+            self.update(|st| {
+                if let Some(t) = st.threads.iter_mut().find(|t| t.id == id && behind(t)) {
+                    t.read_turn = t.turn;
+                }
+            });
+        }
+    }
+
     pub fn set_settled(&self, id: &str, settled: bool) -> bool {
         if settled {
             return self.fold_thread(id, None);
