@@ -228,6 +228,8 @@ pub struct App {
     compare: Option<compare::Compare>,
     captain_form: Option<captains::Form>,
     review_page: Option<review::ReviewPage>,
+    bar: Option<String>,
+    bar_follows: (Option<String>, Option<String>),
     keeping: Option<compare::Keeping>,
     uncommitted: compare::Uncommitted,
     providers: Option<ProviderChecks>,
@@ -360,13 +362,14 @@ impl ResizePanel {
         let reset = handle.as_ref().is_some_and(|r| r.double_clicked());
         let released = handle.as_ref().is_some_and(|r| r.drag_stopped());
         let saved = *setting(&mut core.lock().settings);
+        let bar = if matches!(self, Self::Sidebar) { sidebar::BAR } else { 0.0 };
         let axis = matches!(self, Self::Terminal) as usize;
         ui.data_mut(|d| d.remove::<egui::panel::PanelState>(id));
         let panel = panel
             .resizable(true)
             .show_separator_line(false)
-            .default_size(if reset { default } else { saved.unwrap_or(default) })
-            .size_range(range.clone())
+            .default_size(bar + if reset { default } else { saved.unwrap_or(default) })
+            .size_range(range.start() + bar..=range.end() + bar)
             .frame(frame);
         let filled = |ui: &mut Ui| {
             if axis == 0 {
@@ -382,7 +385,7 @@ impl ResizePanel {
         }
         let response = panel.show(ui, filled);
         if reset || released {
-            let size = response.response.rect.size()[axis].clamp(*range.start(), *range.end());
+            let size = (response.response.rect.size()[axis] - bar).clamp(*range.start(), *range.end());
             let next = (!reset).then_some(size);
             if next != saved {
                 let mut settings = core.lock().settings.clone();
@@ -501,6 +504,8 @@ impl App {
             second: None,
             compare: None,
             captain_form: None,
+            bar: None,
+            bar_follows: Default::default(),
             review_page: None,
             keeping: None,
             uncommitted: Default::default(),
@@ -720,6 +725,11 @@ impl App {
         self.editor.expanded = false;
         self.shells.wants_focus = false;
         let st = self.core.lock();
+        let main = self.project.as_deref().map(|id| st.project(id).and_then(|p| p.parent.as_deref()).unwrap_or(id));
+        if self.bar.is_some() && self.bar.as_deref() != main && self.bar.as_deref() != self.project.as_deref() {
+            self.project.clone_from(&self.bar);
+            self.drawer_shells.discard_shown();
+        }
         if self.project.as_ref().is_some_and(|id| st.project(id).is_none_or(|p| p.archived)) {
             self.project = st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone());
             self.drawer_shells.discard_shown();

@@ -59,6 +59,19 @@ fn screen(id: &str, title: &str, summary: impl Into<String>, footer: &str, rows:
     json!({"id": id, "title": title, "summary": summary.into(), "footer": footer, "rows": rows})
 }
 
+fn with_current(offered: &[f32], current: f32, label: impl Fn(f32) -> String) -> Vec<(f32, String)> {
+    let mut sizes = offered.to_vec();
+    if !sizes.contains(&current) {
+        sizes.push(current);
+        sizes.sort_by(f32::total_cmp);
+    }
+    sizes.into_iter().map(|size| (size, label(size))).collect()
+}
+
+fn labelled(sizes: &[(f32, String)]) -> Vec<(Value, &str)> {
+    sizes.iter().map(|(size, label)| (json!(size), label.as_str())).collect()
+}
+
 fn groups(state: &State, facts: &Facts) -> Value {
     let settings = &state.settings;
     let all = serde_json::to_value(settings).unwrap_or_default();
@@ -90,10 +103,12 @@ fn groups(state: &State, facts: &Facts) -> Value {
     ];
 
     let font = TRANSCRIPT_FONTS.iter().find(|(key, _)| *key == settings.transcript_font).map_or("SF Pro", |(_, label)| label);
+    let zooms = with_current(&[0.8, 0.9, 1.0, 1.1, 1.25, 1.5], settings.ui_zoom, |zoom| format!("{:.0}%", zoom * 100.0));
+    let sizes = with_current(&[13.0, 14.0, 15.0, 16.0, 18.0], settings.transcript_size, |size| size.to_string());
     let reading = vec![
-        choice("ui_zoom", "Interface zoom", "", vec![(json!(0.9_f32), "90%"), (json!(1.0_f32), "100%"), (json!(1.1_f32), "110%"), (json!(1.25_f32), "125%")]),
+        choice("ui_zoom", "Everything", "", labelled(&zooms)),
         choice("transcript_font", "Transcript font", "", TRANSCRIPT_FONTS.iter().map(|&(key, label)| (json!(key), label)).collect()),
-        choice("transcript_size", "Font size", "", vec![(json!(13.0_f32), "13"), (json!(14.0_f32), "14"), (json!(15.0_f32), "15"), (json!(16.0_f32), "16"), (json!(18.0_f32), "18")]),
+        choice("transcript_size", "Chat text", "", labelled(&sizes)),
         choice("chat_width", "Chat width", "", vec![(json!(640.0_f32), "640"), (json!(DEFAULT_CHAT_WIDTH), "760"), (json!(WIDE_CHAT), "Wide")]),
         choice("send_on_enter", "Send message with", "", vec![(json!(false), "⌘↵"), (json!(true), "Enter")]),
         choice("steer_mid_turn", "While agent is working", "", vec![(json!(false), "Queue"), (json!(true), "Steer")]),

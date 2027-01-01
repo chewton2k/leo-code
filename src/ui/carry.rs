@@ -74,10 +74,13 @@ impl App {
         }
     }
 
-    pub(super) fn drop_held(&mut self, ui: &mut Ui, list: &SidebarList, collapsed: &mut HashSet<String>) {
-        let slots = std::mem::take(&mut self.slots);
+    pub(super) fn drop_held(&mut self, ui: &mut Ui, slots: Vec<Slot>, list: &SidebarList, collapsed: &mut HashSet<String>, bar: bool) {
         let Some(held) = DragAndDrop::payload::<Held>(ui.ctx()) else { return };
         let Some(at) = ui.input(|i| i.pointer.interact_pos()) else { return };
+        let edge = if bar { ui.max_rect().right() + 6.0 } else { ui.max_rect().left() - 6.0 };
+        if (at.x < edge) != bar {
+            return;
+        }
         let project = |id: &str| list.projects.iter().find(|p| p.id == id);
         let (joins, leaves) = match &*held {
             Held::Project(id) => {
@@ -93,7 +96,7 @@ impl App {
             ui.scroll_with_delta(egui::vec2(0.0, pull * 6.0));
             ui.ctx().request_repaint();
         }
-        let found = clip.x_range().contains(at.x).then(|| landing(&slots, &held, at.y, joins, leaves)).flatten();
+        let found = (bar || clip.x_range().contains(at.x)).then(|| landing(&slots, &held, at.y, joins, leaves)).flatten();
         let mut hint = None;
         if let Some(Landing { slot, way }) = &found {
             let target = &slots[*slot];
@@ -126,6 +129,9 @@ impl App {
                 match self.core.combine_projects(id, target.held.id()) {
                     Ok(main) => {
                         collapsed.remove(&main);
+                        if self.bar.is_some() {
+                            self.show_project(Some(main.clone()));
+                        }
                         if made {
                             self.rename_project_row(ui.ctx(), &main);
                         }

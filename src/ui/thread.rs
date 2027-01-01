@@ -1225,6 +1225,13 @@ impl App {
                     if let Some(t) = t {
                         self.thread_menu(ui, t, compact);
                     }
+                    if let Some(captain) = t.filter(|t| State::is_captain_lead(t)) {
+                        let edit = toggle_button(ui, icon::PENCIL_SIMPLE, "Edit captain", "", false);
+                        self.hot.insert("edit-captain", edit.rect);
+                        if edit.clicked() {
+                            self.edit_captain(captain);
+                        }
+                    }
                     if !compact || t.is_none() {
                         if t.is_none() {
                             self.overview_button(ui);

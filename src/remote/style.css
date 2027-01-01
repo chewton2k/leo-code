@@ -973,9 +973,7 @@ header .agent > .project-icon {
 }
 
 .logo.agy {
-  background: currentColor;
-  -webkit-mask: url(/agy.svg) center / contain no-repeat;
-  mask: url(/agy.svg) center / contain no-repeat;
+  background: url(/agy.svg) center / contain no-repeat;
 }
 
 .dot {

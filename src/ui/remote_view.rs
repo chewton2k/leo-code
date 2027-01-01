@@ -685,8 +685,7 @@ fn mac_header_row(ui: &mut Ui, id: impl egui::AsIdSalt, label: &str, state: Opti
 
 fn remote_project_tile(ui: &mut Ui, name: &str, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::hover());
-    ui.painter().rect_filled(rect, 5.0, super::avatar::tile_color(name));
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, super::avatar::letter(name), medium(size * 0.62), Color32::WHITE);
+    super::avatar::tile(ui.painter(), rect, name);
 }
 
 fn remote_status_color(t: &RemoteThreadSummary) -> Color32 {
@@ -1396,7 +1395,7 @@ impl App {
     }
 
     fn remote_project_height(&self) -> f32 {
-        if self.compact_sidebar { 26.0 } else { 30.0 }
+        if self.compact_sidebar { 26.0 } else { 32.0 }
     }
 
     fn remote_thread_height(&self, asks: bool) -> f32 {
@@ -1479,32 +1478,31 @@ impl App {
                                 == Some(&RemoteTarget::NewThread { mac_id: snap.mac.id.clone(), project_id: proj.id.clone() });
                             let mut plus_clicked = false;
                             let mut plus_rect = None;
-                            let prow = row_of(ui, self.remote_project_height(), &proj.name, new_selected, 0.0, |ui| {
+                            let prow = sidebar::header_bar(ui, |ui| row_of(ui, self.remote_project_height(), &proj.name, new_selected, 0.0, |ui| {
                                 ui.spacing_mut().interact_size.y = 20.0;
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                let (space, _) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), Sense::hover());
-                                let glyph = ui.painter().layout_no_wrap(icon::CARET_RIGHT.to_string(), icon_font(12.0), p().faint);
-                                let turned = egui::epaint::TextShape::new(space.center() - glyph.size() / 2.0, glyph, p().faint)
-                                    .with_angle_and_anchor(p_openness * std::f32::consts::FRAC_PI_2, egui::Align2::CENTER_CENTER);
-                                ui.painter().add(turned);
                                 remote_project_tile(ui, &proj.name, 18.0);
-                                ui.add_space(4.0);
-                                if can_create {
-                                    let size = egui::vec2((ui.available_width() - 27.0).max(0.0), 24.0);
+                                ui.add_space(5.0);
+                                let name = egui::Label::new(RichText::new(&proj.name).font(strong(13.5)).color(p().text)).truncate().selectable(false);
+                                let reserve = if can_create { 51.0 } else { 24.0 };
+                                {
+                                    let size = egui::vec2((ui.available_width() - reserve).max(0.0), 24.0);
                                     ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                                         ui.set_min_size(size);
                                         ui.set_max_width(size.x);
-                                        ui.add(egui::Label::new(RichText::new(&proj.name).size(14.0).color(if new_selected { p().text } else { p().muted })).truncate().selectable(false));
+                                        ui.add(name);
                                     });
+                                }
+                                if can_create {
                                     let add = ui.add_sized([23.0, 20.0], egui::Button::new(ico(icon::PLUS).size(13.0).color(p().muted)).frame(false))
                                         .on_hover_text(format!("New thread on {}", snap.mac.name));
                                     add.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "New thread"));
                                     plus_rect = Some(add.rect);
                                     plus_clicked = add.clicked();
-                                } else {
-                                    ui.add(egui::Label::new(RichText::new(&proj.name).size(14.0).color(p().muted)).truncate().selectable(false));
                                 }
-                            });
+                                let (space, _) = ui.allocate_exact_size(egui::vec2(20.0, 24.0), Sense::hover());
+                                disclosure_caret(ui, space, p_openness, p().faint, 12.0);
+                            }));
                             if let Some(rect) = plus_rect {
                                 self.hot.insert("remote-new", rect);
                             }
@@ -1557,12 +1555,12 @@ impl App {
                     _ if t.turn == 0 => ("New", p().faint),
                     _ => ("Done", p().faint),
                 };
-                let text = sidebar::CardText { status: Some((word.into(), ink)), place: &mac.name, branch: None };
+                let text = sidebar::CardText { status: Some((word.into(), ink)), mac: Some(&mac.name), branch: None };
                 return sidebar::thread_card(ui, &remote_face(t), t.provider, text, |ui| {
                     let age = if t.busy && !offline { "now".into() } else { compact_age(crate::core::unix_now(), t.last_active) };
-                    ui.label(RichText::new(age).size(12.0).color(p().faint));
+                    ui.label(RichText::new(age).size(11.5).color(p().faint));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let title = RichText::new(&t.title).font(medium(egui::TextStyle::Body.resolve(ui.style()).size)).color(p().text);
+                        let title = RichText::new(&t.title).font(reading(13.0)).color(color);
                         ui.add(egui::Label::new(title).truncate().selectable(false));
                     });
                 }, steps);

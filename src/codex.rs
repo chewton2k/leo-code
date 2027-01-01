@@ -2402,7 +2402,7 @@ mod tests {
             resume_text: None,
             handoff: None,
             inherited: None,
-            recall: None, project_note: None,
+            recall: None, project_note: None, rebrief: None,
             pair: None,
             side_of: None,
             harness: Default::default(),

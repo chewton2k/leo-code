@@ -1445,7 +1445,7 @@ impl egui::Widget for PressButton {
         if let Some(provider) = self.logo {
             let at = egui::pos2(text_pos.x - 13.0, painted.center().y);
             let logo = crate::theme::provider_logo(provider, 14.0);
-            let logo = if provider == crate::state::Provider::Claude { logo } else { logo.tint(ink) };
+            let logo = if matches!(provider, crate::state::Provider::Claude | crate::state::Provider::Agy) { logo } else { logo.tint(ink) };
             logo.paint_at(ui, egui::Rect::from_center_size(at, egui::Vec2::splat(14.0)));
         }
         ui.painter().galley(text_pos, galley, ink);

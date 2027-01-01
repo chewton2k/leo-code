@@ -3850,7 +3850,7 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         resume_text: None,
         handoff: None,
         inherited: None,
-        recall: None, project_note: None,
+        recall: None, project_note: None, rebrief: None,
         pair: None,
         side_of: None,
         harness: Default::default(),
@@ -4176,8 +4176,14 @@ fn turn_prompt(t: &Thread, text: &str) -> String {
     };
     let notes = if text.starts_with('/') { String::new() } else { unheard_notes(t) };
     let prompt = if notes.is_empty() { prompt } else { format!("{prompt}\n\n{notes}") };
-    if t.session.is_some() || text.starts_with('/') {
+    if text.starts_with('/') {
         return prompt;
+    }
+    if t.session.is_some() {
+        return match t.captain.as_ref().filter(|_| t.rebrief.is_some()) {
+            Some(c) => format!("{prompt}\n\n[leo] The user changed your settings. From here on these replace the ones you had.\n{}", captain_brief(c, t.project.is_empty(), t.project_note.is_some())),
+            None => prompt,
+        };
     }
     let prompt = t.project_note.as_ref().map_or_else(|| prompt.clone(), |note| format!("{prompt}\n\n{note}"));
     match &t.captain {
@@ -4208,6 +4214,10 @@ fn apply_captain(st: &mut State, thread: &str, captain: Captain) {
     t.ask_push = !captain.push || working && t.ask_push;
     if !captain.resume {
         (t.resume_at, t.resume_text) = (None, None);
+    }
+    let told = |c: &Captain| captain_brief(c, false, false);
+    if t.captain.as_ref().is_some_and(|old| told(old) != told(&captain)) {
+        t.rebrief = Some(t.turn);
     }
     t.captain = Some(captain);
 }
@@ -8105,8 +8115,34 @@ pub(crate) mod tests {
         assert_eq!(turn_prompt(&t, "/compact"), "/compact");
         t.session = Some("s".into());
         assert_eq!(turn_prompt(&t, "and now?"), "and now?");
-        core.set_captain(&id, Captain { push: true, ..captain });
+        core.set_captain(&id, Captain { push: true, ..captain.clone() });
         assert!(!core.lock().thread(&id).unwrap().ask_push);
+    }
+
+    #[test]
+    fn a_running_captain_hears_changed_instructions_once_on_its_next_message() {
+        let dir = TestDir::new();
+        let (core, _) = thread(&dir);
+        let captain = Captain { name: "Pinch".into(), role: "Bug fixer".into(), job: "Fix bugs.".into(), sprite: "pinch".into(), ..Default::default() };
+        let id = core.new_captain("", Provider::Claude, "default", None, captain.clone());
+        core.edit(&id, |t| t.session = Some("s".into()));
+        let ask = |text: &str| core.prepare_send(&id, text, vec![]).unwrap();
+        let done = |turn: u64| core.end_turn(&id, turn, TurnEnd::Completed(Some("ok".into())));
+
+        core.set_captain(&id, Captain { sprite: "iris".into(), ..captain.clone() });
+        let (_, turn, prompt, _) = ask("hello");
+        assert_eq!(prompt, "hello", "a new character changes nothing the agent was told");
+        core.set_captain(&id, Captain { job: "Fix bugs in the importer first.".into(), ..captain.clone() });
+        done(turn);
+
+        let (_, turn, prompt, _) = ask("/compact");
+        assert_eq!(prompt, "/compact");
+        done(turn);
+        let (_, turn, prompt, _) = ask("what next?");
+        assert!(prompt.starts_with("what next?\n\n[leo] The user changed your settings.") && prompt.contains("importer first"), "{prompt}");
+        done(turn);
+        let (_, _, prompt, _) = ask("and then?");
+        assert_eq!(prompt, "and then?");
     }
 
     #[test]

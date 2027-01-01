@@ -794,6 +794,8 @@ pub struct Thread {
     #[serde(skip)]
     pub project_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebrief: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side_of: Option<String>,
@@ -1101,7 +1103,7 @@ impl Thread {
             resume_text: None,
             handoff: None,
             inherited: None,
-            recall: None, project_note: None,
+            recall: None, project_note: None, rebrief: None,
             pair: self.pair.clone(),
             side_of: self.side_of.clone(),
             harness: self.harness.clone(),
@@ -1339,6 +1341,7 @@ pub struct Settings {
     pub transcript_size: f32,
     pub chat_width: f32,
     pub settle_days: u8,
+    pub sidebar_project: Option<String>,
     pub sidebar_sort: SidebarSort,
     pub row_status: bool,
     pub row_plan: bool,
@@ -1491,6 +1494,7 @@ impl Default for Settings {
             transcript_size: 14.0,
             chat_width: 760.0,
             settle_days: 7,
+            sidebar_project: None,
             sidebar_sort: SidebarSort::default(),
             row_status: true,
             row_plan: true,
@@ -2360,7 +2364,7 @@ mod tests {
             resume_text: None,
             handoff: None,
             inherited: None,
-            recall: None, project_note: None,
+            recall: None, project_note: None, rebrief: None,
             pair: None,
             side_of: None,
             harness: Default::default(),
@@ -2492,7 +2496,7 @@ mod tests {
                 resume_text: None,
                 handoff: None,
                 inherited: None,
-                recall: None, project_note: None,
+                recall: None, project_note: None, rebrief: None,
                 pair: None,
                 side_of: None,
                 harness: Default::default(),
