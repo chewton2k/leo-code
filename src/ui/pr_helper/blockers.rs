@@ -769,7 +769,10 @@ impl Detail {
                 let job = spawn_job(ui.ctx(), move || Ok(parsed_diff(&crate::git::fix_patch(&repo, &from, &oid)?, &shown, false, &repo)));
                 self.tab = DetailTab::Code;
                 self.commit = Some(CommitDiff { oid: made.commit, job: Some(job), diff: None });
-                self.diff_head = Some(pr.head.clone());
+                if self.diff_head.as_ref() != Some(&pr.head) {
+                    (self.diff_head, self.diff, self.diff_job) = (Some(pr.head.clone()), None, None);
+                    self.merged_files.clear();
+                }
                 self.toggled_files.clear();
             }
             Some(Do::Resolve) => match &fixes.thread {
@@ -796,4 +799,27 @@ impl Detail {
 
 fn fixable(pull: &PullInfo) -> (bool, Vec<u64>) {
     (pull.pr.count(CheckState::Failed) > 0, pull.pr.open_comments(false).iter().map(|c| c.id).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seeing_a_fix_drops_only_the_diff_of_an_older_commit() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let project = core.open_project(dir.0.to_str().unwrap());
+        let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
+        let target = Target { project, cwd: dir.0.to_string_lossy().into_owned(), thread: None };
+        let pull = Arc::new(PullInfo { pr: Pr { number: 42, head: "new".into(), ..Default::default() }, ..Default::default() });
+        let ctx = egui::Context::default();
+        for (head, kept) in [("old", false), ("new", true)] {
+            let mut detail = Detail { diff_head: Some(head.into()), diff: Some(Ok(Arc::new((vec![], false)))), ..Default::default() };
+            let mut act = Some(Do::Change(Made { commit: "fix".into(), checks: true, comments: vec![], files: 1 }));
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| detail.run(ui, &mut app, &target, &pull, &Fixes::default(), act.take()));
+            assert_eq!((detail.diff.is_some(), detail.diff_head.as_deref()), (kept, Some("new")), "{head}");
+            assert!(detail.commit.is_some_and(|commit| commit.oid == "fix"));
+        }
+    }
 }
