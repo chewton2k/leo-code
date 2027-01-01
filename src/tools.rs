@@ -18,6 +18,7 @@ const PROTO: &str = if cfg!(test) { "=http" } else { "=https" };
 const VERSION: &str = "2025-06-18";
 const WEB_LIMIT: Duration = Duration::from_secs(12);
 const COMMAND_LIMIT: Duration = Duration::from_secs(60);
+const CALL_LIMIT: u64 = 600;
 const CAP: usize = 8 << 20;
 const SETTINGS_CAP: usize = 16 << 20;
 const PAGES: u64 = 20;
@@ -111,17 +112,17 @@ impl Ready {
 
     pub fn claude(&self) -> Value {
         if self.url.is_empty() {
-            json!({"type": "stdio", "command": SHELL, "args": ["-c", self.command], "env": self.named()})
+            json!({"type": "stdio", "command": SHELL, "args": ["-c", self.command], "env": self.named(), "timeout": CALL_LIMIT * 1000})
         } else {
-            json!({"type": "http", "url": self.url, "headers": self.named()})
+            json!({"type": "http", "url": self.url, "headers": self.named(), "timeout": CALL_LIMIT * 1000})
         }
     }
 
     pub fn codex(&self) -> Value {
         if self.url.is_empty() {
-            json!({"command": SHELL, "args": ["-c", self.command], "env": self.named(), "default_tools_approval_mode": "prompt"})
+            json!({"command": SHELL, "args": ["-c", self.command], "env": self.named(), "default_tools_approval_mode": "prompt", "tool_timeout_sec": CALL_LIMIT})
         } else {
-            json!({"url": self.url, "http_headers": self.named(), "default_tools_approval_mode": "prompt"})
+            json!({"url": self.url, "http_headers": self.named(), "default_tools_approval_mode": "prompt", "tool_timeout_sec": CALL_LIMIT})
         }
     }
 
@@ -507,14 +508,15 @@ mod tests {
         let tools = core.lock().settings.tools.clone();
         let sent = ready(&tools, &[]);
         assert_eq!(sent.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["mydocs", "notes"]);
-        assert_eq!(sent[0].claude(), json!({"type": "http", "url": "https://example.com/mcp", "headers": {"Authorization": "Bearer hush-1"}}));
-        assert_eq!(sent[1].claude(), json!({"type": "stdio", "command": "/bin/sh", "args": ["-c", "npx -y notes"], "env": {"NOTES_KEY": "hush-2"}}));
+        assert_eq!(sent[0].claude(), json!({"type": "http", "url": "https://example.com/mcp", "headers": {"Authorization": "Bearer hush-1"}, "timeout": 600_000}));
+        assert_eq!(sent[1].claude(), json!({"type": "stdio", "command": "/bin/sh", "args": ["-c", "npx -y notes"], "env": {"NOTES_KEY": "hush-2"}, "timeout": 600_000}));
+        assert!(sent.iter().all(|tool| tool.codex()["tool_timeout_sec"] == 600), "every agent waits as long for a slow call");
         assert_eq!(sent[0].codex()["http_headers"]["Authorization"], "Bearer hush-1");
         assert_eq!((&sent[1].codex()["env"]["NOTES_KEY"], &sent[1].codex()["default_tools_approval_mode"]), (&json!("hush-2"), &json!("prompt")));
         assert_eq!(sent[0].agy()["headers"], json!([{"name": "Authorization", "value": "Bearer hush-1"}]));
         assert_eq!(sent[1].agy()["env"], json!([{"name": "NOTES_KEY", "value": "hush-2"}]));
-        assert!(matches!(sent[0].copilot(), Some((_, copilot_sdk::McpServerConfig::Http(c))) if c.headers["Authorization"] == "Bearer hush-1"));
-        assert!(matches!(sent[1].copilot(), Some((_, copilot_sdk::McpServerConfig::Stdio(c))) if c.env["NOTES_KEY"] == "hush-2"));
+        assert!(matches!(sent[0].copilot(), Some((_, copilot_sdk::McpServerConfig::Http(c))) if c.headers["Authorization"] == "Bearer hush-1" && c.timeout == Some(600_000)));
+        assert!(matches!(sent[1].copilot(), Some((_, copilot_sdk::McpServerConfig::Stdio(c))) if c.env["NOTES_KEY"] == "hush-2" && c.timeout == Some(600_000)));
         assert_eq!(ready(&tools, &["my-docs".into()]).len(), 1, "an agent's own tool keeps its name");
 
         core.store.flush();

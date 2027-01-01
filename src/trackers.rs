@@ -280,11 +280,11 @@ impl Door {
 
     fn search(&self, text: &str) -> Result<Vec<Ticket>, Fault> {
         if let Some(key) = key_of(text.trim()) {
-            return match self.read(&key) {
-                Ok(full) => Ok(vec![full.ticket]),
-                Err(Fault::Missing) => Ok(vec![]),
-                Err(fault) => Err(fault),
-            };
+            match self.read(&key) {
+                Ok(full) => return Ok(vec![full.ticket]),
+                Err(Fault::Missing) => {}
+                Err(fault) => return Err(fault),
+            }
         }
         let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).take(12).map(|w| w.chars().take(40).collect::<String>().to_lowercase()).collect();
         if words.is_empty() {
@@ -707,7 +707,8 @@ pub(crate) mod tests {
         let search = |text: &str| through_at(&stand.roots(), &tracker, |door| door.search(text)).unwrap();
         assert_eq!(search("cart \"total\"")[0].title, "cart total");
         assert_eq!(search("camp-142")[0].key, "CAMP-142");
-        assert!(search("camp-7").is_empty() && search("!!").is_empty());
+        assert_eq!(search("utf-8")[0].title, "utf 8", "words shaped like a key are still searched");
+        assert!(search("!!").is_empty());
         let full = through_at(&stand.roots(), &tracker, |door| door.read("CAMP-142")).unwrap();
         assert!(same_place(&Ticket { url: "https://linear.app/other/issue/CAMP-142".into(), ..found[0].clone() }, through_at(&stand.roots(), &tracker, |door| door.read("CAMP-142")).unwrap()).is_err());
         let picked = picked(same_place(&found[0], full).unwrap());
