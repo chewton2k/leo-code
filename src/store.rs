@@ -516,16 +516,16 @@ impl Store {
         let notice = match fs::rename(&path, &kept) {
             Ok(()) => {
                 eprintln!("leo: {} was {problem} ({error}) and was set aside as {}", path.display(), kept.display());
-                format!("Your saved state was {problem} and was set aside as {}.", kept.display())
+                format!("Your saved state was {problem}. The old file is kept in Leo's data folder.")
             }
             Err(e) => {
                 self.meta_blocked.store(true, Ordering::Relaxed);
                 eprintln!("leo: {} was {problem} ({error}) and could not be moved: {e}", path.display());
-                format!("Your saved state was {problem} and could not be moved. Saving state is disabled for this session.")
+                format!("Your saved state was {problem} and could not be moved. Saving state is disabled until you restart Leo.")
             }
         };
         let backup = backup();
-        let recovery = if backup.is_some() { "leo restored the last good copy." } else { "leo started fresh." };
+        let recovery = if backup.is_some() { "Leo restored the last good copy." } else { "Leo started fresh." };
         let mut st = backup.unwrap_or_default();
         distrust_restored(&mut st);
         st.notice = Some(format!("{notice} {recovery}"));

@@ -130,7 +130,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/toast.rs` | toasts |
 | `src/ui/palette.rs` | ⌘K command palette: commands, threads, files, pull requests and issues |
 | `src/theme.rs` | the only place colors, fonts and widget styles are defined |
-| `vendor/egui_commonmark*/` | upstream 0.24.0, patched for chat Markdown: bold weights, letter tracking, bullet size and block spacing |
+| `vendor/egui_commonmark*/` | upstream 0.24.0, patched for chat Markdown: bold weights, letter tracking, bullet size, block spacing and a line break kept where the text has one |
 | `tests/fixtures/` | captured provider streams the parsers are tested against |
 
 ## Rules

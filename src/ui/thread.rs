@@ -420,7 +420,8 @@ impl App {
     pub(super) fn main(&mut self, ui: &mut Ui, stop_shortcut: bool) {
         let notice = self.core.lock().notice.clone();
         if let Some(text) = notice {
-            card(p().raised).shadow(lift()).outer_margin(12).show(
+            let right = under_toggles(ui).max(12.0) as i8;
+            card(p().raised).shadow(lift()).outer_margin(Margin { left: 12, right, top: 12, bottom: 12 }).show(
                 ui,
                 |ui| {
                     ui.horizontal(|ui| {
@@ -5025,6 +5026,26 @@ mod tests {
         for url in ["src/main.rs", "mailto:a@github.com", "#part", "file://github.com/a", ""] {
             assert_eq!(link_site(url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn replies_keep_one_item_per_line() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        let output = ctx.run_ui(Default::default(), |ui| markdown(ui, &mut cache, "reply", "one\ntwo", p().text, false));
+        let mut shapes: Vec<&egui::Shape> = output.shapes.iter().map(|s| &s.shape).collect();
+        let mut at = HashMap::new();
+        while let Some(shape) = shapes.pop() {
+            match shape {
+                egui::Shape::Vec(more) => shapes.extend(more),
+                egui::Shape::Text(text) => {
+                    at.insert(text.galley.text().trim().to_string(), text.visual_bounding_rect());
+                }
+                _ => {}
+            }
+        }
+        assert!(at["two"].top() >= at["one"].bottom(), "{at:?}");
     }
 
     #[test]
