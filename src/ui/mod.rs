@@ -1265,23 +1265,16 @@ impl App {
         if let Some(opening) = self.opening.take() {
             self.show_view(opening.to);
         }
-        let Some(project) = &self.project else { return };
+        let Some(project) = self.project.clone() else { return };
+        let list = self.sidebar_list();
         let query = ui.data(|d| d.get_temp::<String>(egui::Id::new(sidebar::FILTER))).unwrap_or_default();
-        let st = self.core.lock();
-        let closed = st.project(project).is_some_and(|p| p.archived);
-        let scope: Vec<_> = st
-            .threads
-            .iter()
-            .rev()
-            .filter(|t| &t.project == project && (!query.is_empty() || !(closed || t.archived)))
-            .collect();
-        let visible = sidebar::matching_threads(&scope, &st.projects, &query);
-        let leads: Vec<_> = scope.iter().copied().filter(|t| t.parent.is_none() && !t.is_side_chat() && visible.contains(t.id.as_str())).collect();
-        let agents = sidebar::agent_counts(&st.threads);
-        let (settled, leads): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| query.is_empty() && t.settled);
-        let mut threads = sidebar::arrange(leads, st.settings.sidebar_sort, |t| agents.get(t.id.as_str()).is_some_and(|c| c.1 > 0), |t| self.thread_unread(t));
-        if ui.data(|d| d.get_temp::<bool>(egui::Id::new(sidebar::SETTLED))).unwrap_or(false) {
-            threads.extend(sidebar::settled_order(settled));
+        let sections = self.rows(&list, None, &query, &Default::default());
+        let mut threads = match sections.of(&project) {
+            Some(section) => section.threads(),
+            None => list.captains().into_iter().filter(|t| t.project == project).collect(),
+        };
+        if query.is_empty() && ui.data(|d| d.get_temp::<bool>(egui::Id::new(sidebar::SETTLED))).unwrap_or(false) {
+            threads.extend(list.settled().filter(|t| t.project == project));
         }
         let len = threads.len();
         if len == 0 {
