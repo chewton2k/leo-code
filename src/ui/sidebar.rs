@@ -828,6 +828,16 @@ impl App {
         }
     }
 
+    pub(super) fn uncover(&self, list: &SidebarList, t: &Thread) {
+        let mut folded = self.core.lock().folded.clone();
+        if folded.remove(&t.project) | folded.remove(list.main_of(&t.project)) {
+            self.core.set_folded(folded);
+        }
+        if let Some(folder) = list.home(t).filter(|f| f.closed && !t.pinned) {
+            self.core.close_folder(&folder.id, false);
+        }
+    }
+
     fn news(&self, list: &SidebarList) -> HashMap<String, News> {
         let mut news: HashMap<String, News> = HashMap::new();
         for t in list.threads.iter().filter(|t| !t.archived && !t.is_side_chat() && !list.asleep(t)) {
@@ -859,6 +869,11 @@ impl App {
             };
             if state > seen { state } else { seen }
         })
+    }
+
+    fn section_news(&self, list: &SidebarList, section: &Section) -> News {
+        let own: Vec<&Thread> = section.pinned.iter().chain(section.folders.iter().flat_map(|g| &g.all)).chain(&section.loose).copied().collect();
+        section.repos.iter().map(|repo| self.section_news(list, repo)).fold(self.folder_news(list, &own), |seen, news| if news > seen { news } else { seen })
     }
 
     fn project_bar(&mut self, ui: &mut Ui, list: &SidebarList) -> Option<String> {
@@ -1253,6 +1268,7 @@ impl App {
         let mut settle = false;
         let can_settle = !proj.archived && list.threads.iter().any(|t| t.project == proj.id && !(none && t.walled) && !t.settled && t.snooze.is_none() && !t.kept && t.can_fold() && !self.thread_unread(t));
         let hidden_threads = if folded { section.pinned.len() + section.folders.iter().map(|g| g.all.len()).sum::<usize>() + section.loose.len() } else { 0 };
+        let news = if folded { self.section_news(list, section) } else { News::None };
         let fold_id = egui::Id::new(("project-fold", &proj.id));
         let openness = disclosure_openness(ui.ctx(), fold_id, !folded);
         let held = Held::Project(proj.id.clone());
@@ -1262,7 +1278,7 @@ impl App {
         }
         let slot = self.slots.len();
         let height = if self.compact_sidebar { 26.0 } else { 32.0 };
-        let mut draw = |ui: &mut Ui| row_of(ui, height, &proj.name, here, 0.0, |ui| {
+        let mut draw = |ui: &mut Ui| row_of(ui, height, &format!("{}{}", proj.name, news.words()), here, 0.0, |ui| {
             ui.spacing_mut().interact_size.y = 20.0;
             ui.spacing_mut().item_spacing.x = 4.0;
             let badge = self.project_icon(ui, proj, if inside { 16.0 } else { 18.0 });
@@ -1277,7 +1293,7 @@ impl App {
                         .desired_width(f32::INFINITY),
                 ))
             } else {
-                let reserve = 51.0 + if can_settle { 26.0 } else { 0.0 } + if hidden_threads > 0 { 24.0 } else { 0.0 };
+                let reserve = 51.0 + if can_settle { 26.0 } else { 0.0 } + if hidden_threads > 0 { 24.0 } else { 0.0 } + if news == News::None { 0.0 } else { 12.0 };
                 let size = egui::vec2((ui.available_width() - reserve).max(0.0), 24.0);
                 ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                     ui.set_min_size(size);
@@ -1300,6 +1316,10 @@ impl App {
                         }
                     }
                 });
+                if let Some(color) = news.color() {
+                    let (at, _) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), Sense::hover());
+                    ui.painter().circle_filled(at.center(), 4.0, color);
+                }
                 if hidden_threads > 0 {
                     ui.add_sized([20.0, 20.0], egui::Label::new(RichText::new(hidden_threads.to_string()).size(12.0).color(p().faint)));
                 }
@@ -2041,12 +2061,15 @@ impl App {
         }
         if wake {
             self.wake_thread(&t.id);
+            self.uncover(list, t);
             mark_leaving(ui.ctx(), leave_scope, row_idx, t.title.clone(), height);
         } else if fold {
             if self.core.set_settled(&t.id, !t.settled) {
                 mark_leaving(ui.ctx(), leave_scope, row_idx, t.title.clone(), height);
                 if !t.settled {
                     self.toast_with_action(format!("Settled “{}”", t.title), "Undo", ToastAction::Unsettle(vec![t.id.clone()]));
+                } else {
+                    self.uncover(list, t);
                 }
             }
         } else if archive {
@@ -2268,6 +2291,7 @@ mod tests {
         core: Arc<Core>,
         ctx: egui::Context,
         time: f64,
+        step: f64,
         dir: Arc<crate::core::tests::TestDir>,
     }
 
@@ -2279,7 +2303,7 @@ mod tests {
             let core = Core::new(store, || {});
             let ctx = egui::Context::default();
             crate::theme::install(&ctx);
-            Self { app: App::new(core.clone(), lock, Default::default()), core, ctx, time: 0.0, dir }
+            Self { app: App::new(core.clone(), lock, Default::default()), core, ctx, time: 0.0, step: 0.4, dir }
         }
 
         fn project(&self, name: &str) -> String {
@@ -2295,7 +2319,7 @@ mod tests {
         }
 
         fn frame(&mut self, modifiers: egui::Modifiers, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
-            self.time += 0.4;
+            self.time += self.step;
             let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 1400.0)));
             let input = egui::RawInput { screen_rect, time: Some(self.time), modifiers, events, ..Default::default() };
             let app = &mut self.app;
@@ -2458,6 +2482,83 @@ mod tests {
         assert!(stage.titles().is_empty(), "the open thread's project folds too");
         click(&mut stage);
         assert_eq!(stage.titles().len(), 2);
+    }
+
+    #[test]
+    fn a_folded_project_marks_what_needs_you_inside_it() {
+        let mut stage = Stage::new();
+        let (campus, notes) = (stage.project("campus"), stage.project("notes"));
+        let id = stage.thread(&campus, "One");
+        stage.thread(&notes, "Two");
+        let folder = stage.core.new_folder(&campus, Some(&id)).unwrap();
+        stage.core.close_folder(&folder, true);
+        stage.core.set_folded([campus.clone(), notes.clone()].into());
+        let marks = |stage: &mut Stage, color: Color32| {
+            stage.rest();
+            let app = &mut stage.app;
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 1400.0))), ..Default::default() };
+            let output = stage.ctx.run_ui(input, |ui| app.sidebar(ui));
+            output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.center.x > BAR && c.fill == color)).count()
+        };
+        assert_eq!(marks(&mut stage, p().warn), 0);
+        stage.core.edit(&id, |t| t.status = Status::WaitingApproval);
+        assert_eq!(marks(&mut stage, p().warn), 1);
+        stage.core.edit(&id, |t| t.status = Status::Running);
+        assert_eq!((marks(&mut stage, p().warn), marks(&mut stage, p().running)), (0, 1));
+        stage.core.update(|st| {
+            for project in &mut st.projects {
+                project.holds_repos = project.id == notes;
+                project.parent = (project.id == campus).then(|| notes.clone());
+            }
+        });
+        assert_eq!(marks(&mut stage, p().running), 1, "a repo's threads count for its project");
+    }
+
+    #[test]
+    fn a_thread_brought_back_is_in_sight_in_a_folded_project() {
+        for snoozed in [false, true] {
+            let mut stage = Stage::new();
+            let project = stage.project("campus");
+            let id = stage.thread(&project, "One");
+            let folder = stage.core.new_folder(&project, Some(&id)).unwrap();
+            stage.core.close_folder(&folder, true);
+            stage.core.set_folded([project].into());
+            if snoozed {
+                assert!(stage.core.snooze(&id, crate::core::unix_now() + 3600));
+            } else {
+                assert!(stage.core.set_settled(&id, true));
+            }
+            stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new(if snoozed { SNOOZED } else { SETTLED }), true));
+            let row = place_of(&stage.rest(), "One");
+            stage.step = 1.0 / 60.0;
+            for _ in 0..15 {
+                stage.frame(Default::default(), vec![egui::Event::PointerMoved(row)]);
+            }
+            let shown = stage.frame(Default::default(), vec![egui::Event::PointerMoved(row)]);
+            let at = place_of(&shown, if snoozed { icon::ALARM } else { icon::ARROW_COUNTER_CLOCKWISE });
+            stage.frame(Default::default(), vec![egui::Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                stage.frame(Default::default(), vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+            }
+            stage.step = 0.4;
+            let list = stage.app.sidebar_list();
+            let back = list.get(&id).unwrap();
+            assert!(!back.settled && back.snooze.is_none());
+            assert_eq!(stage.titles(), ["One"], "snoozed: {snoozed}");
+        }
+    }
+
+    #[test]
+    fn a_moved_thread_opens_the_folded_project_it_lands_in() {
+        let mut stage = Stage::new();
+        let (campus, notes) = (stage.project("campus"), stage.project("notes"));
+        let id = stage.thread(&campus, "One");
+        stage.core.set_folded([notes.clone()].into());
+        let moved = stage.core.move_thread(&id, &notes);
+        assert!(moved.is_ok());
+        stage.app.move_job = Some(Arc::new(Mutex::new(Some(moved))));
+        stage.app.take_move();
+        assert_eq!(stage.titles(), ["One"]);
     }
 
     #[test]
