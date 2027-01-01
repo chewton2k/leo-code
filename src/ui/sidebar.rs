@@ -74,10 +74,24 @@ pub(super) struct Sections<'a> {
 }
 
 impl<'a> Sections<'a> {
+    fn open(&self) -> Vec<&'a Thread> {
+        let parts = self.list.iter().filter(|s| !s.folded).flat_map(|s| std::iter::once(s).chain(s.repos.iter().filter(|repo| !repo.folded)));
+        parts.flat_map(Section::threads).collect()
+    }
+
     pub(super) fn of(&self, project: &str) -> Option<&Section<'a>> {
         self.list.iter().flat_map(|s| std::iter::once(s).chain(&s.repos)).find(|s| s.project.id == project)
     }
 }
+
+#[derive(Default)]
+pub(super) struct Jump {
+    rows: Vec<String>,
+    since: Option<f64>,
+    shown: bool,
+}
+
+const JUMP_AFTER: f64 = 0.3;
 
 type Slot = Arc<Mutex<Option<Result<(), String>>>>;
 type Run = Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
@@ -506,6 +520,51 @@ impl App {
         t.unread || (!t.busy() && t.status != Status::Cancelled && t.turn > self.seen_turn.get(&t.id).copied().unwrap_or_default())
     }
 
+    pub(super) fn jump_keys(&mut self, ctx: &egui::Context) {
+        let blocked = ctx.memory(|m| m.top_modal_layer().is_some_and(|top| top.id != egui::Id::new("settings")))
+            || self.recording.is_some() && self.records_shortcuts()
+            || self.show_shortcuts || self.palette.is_some() || self.import.is_some() || self.issues.is_some()
+            || egui::Popup::is_any_open(ctx) || composer::menu_open(ctx) || self.terminal_focused();
+        if blocked || !ctx.input(|i| i.focused) {
+            (self.jump.since, self.jump.shown) = (None, false);
+            return;
+        }
+        let bare = |m: egui::Modifiers| m.command && !m.shift && !m.alt && !(m.ctrl && cfg!(target_os = "macos"));
+        let (now, held, digit, other) = ctx.input_mut(|i| {
+            let mut digit = None;
+            i.events.retain(|event| {
+                let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = event else { return true };
+                let Some(at) = picker::KEYS.iter().position(|k| k == key).filter(|_| bare(*modifiers)) else { return true };
+                if !repeat {
+                    digit = Some(at);
+                }
+                false
+            });
+            let other = i.events.iter().any(|event| matches!(event, egui::Event::Key { pressed: true, .. }));
+            (i.time, bare(i.modifiers), digit, other)
+        });
+        if let Some(at) = digit {
+            if self.sidebar_hidden && self.jump.rows.is_empty() {
+                let list = self.sidebar_list();
+                let folded = ctx.data(|d| d.get_temp::<HashSet<String>>(egui::Id::new(COLLAPSED))).unwrap_or_default();
+                self.jump.rows = self.rows(&list, self.bar.as_deref(), "", &folded).open().iter().take(9).map(|t| t.id.clone()).collect();
+            }
+            if let Some(id) = self.jump.rows.get(at).cloned() {
+                self.reveal_thread(id);
+            }
+        }
+        if !held {
+            (self.jump.since, self.jump.shown) = (None, false);
+            return;
+        }
+        let since = self.jump.since.filter(|_| !other).unwrap_or(now);
+        let left = JUMP_AFTER - (now - since);
+        (self.jump.since, self.jump.shown) = (Some(since), left <= 0.0);
+        if left > 0.0 {
+            ctx.request_repaint_after(Duration::from_secs_f64(left));
+        }
+    }
+
     fn view_menu(&mut self, ui: &mut Ui) {
         let button = ui.add(egui::Button::new(ico(icon::SLIDERS_HORIZONTAL).color(p().muted)).frame_when_inactive(false).min_size(egui::vec2(28.0, 32.0)));
         button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Sort and display"));
@@ -927,6 +986,9 @@ impl App {
         let mut list = |ui: &mut Ui| {
             let show_local = if has_remote_macs { self.this_mac_header(ui) } else { true };
             self.slots.clear();
+            if self.jump.since.is_none() && !self.sidebar_hidden {
+                self.jump.rows.clear();
+            }
             if show_local {
                 if !filtering && !one {
                     self.captain_rows(ui, &listed.captains(), threads);
@@ -1334,6 +1396,10 @@ impl App {
         if !settled && !paired {
             self.slots.push(carry::Slot { held: held.clone(), within: format!("{}/{}", t.project, t.pinned), rect: slot, head: slot });
         }
+        if !settled && self.jump.since.is_none() && !self.sidebar_hidden && self.jump.rows.len() < picker::KEYS.len() && ui.clip_rect().expand(4.0).contains_rect(slot) {
+            self.jump.rows.push(t.id.clone());
+        }
+        let number = self.jump.rows.iter().position(|id| self.jump.shown && !settled && *id == t.id);
         if draft.is_none()
             && !ui.is_rect_visible(slot)
             && !ui.memory(|m| m.has_focus(ui.next_auto_id()))
@@ -1420,6 +1486,9 @@ impl App {
         let mut end_slot = |ui: &mut Ui, hovered: bool, dim: bool| {
             if renaming {
                 return;
+            }
+            if let Some(at) = number {
+                return kbd_styled(ui, &format!("⌘{}", at + 1), p().selected(), p().line, p().text);
             }
             let min_slot = if t.archived || t.settled { 52.0 } else { 28.0 };
             let slot_w = if !card && (pull.is_some() || shown_word.is_some()) {
@@ -1934,6 +2003,41 @@ mod tests {
             }
         });
         assert_eq!(walked, [ids[3].clone(), ids[1].clone(), ids[0].clone()]);
+    }
+
+    #[test]
+    fn holding_command_numbers_the_rows_and_a_digit_opens_the_numbered_one() {
+        let mut stage = Stage::new();
+        let (campus, notes) = (stage.project("campus"), stage.project("notes"));
+        let ids: Vec<String> = ["One", "Two"].iter().map(|title| stage.thread(&campus, title)).collect();
+        let read = stage.thread(&notes, "Read");
+        stage.rest();
+        let cmd = egui::Modifiers::COMMAND;
+        let digit = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: cmd };
+        let caps = |shown: &[(String, egui::Pos2)]| shown.iter().filter(|(text, _)| text.starts_with('⌘') && text.ends_with(|c: char| c.is_ascii_digit())).cloned().collect::<Vec<_>>();
+        assert!(caps(&stage.frame(cmd, vec![])).is_empty(), "a quick ⌘ shows nothing");
+        let shown = stage.frame(cmd, vec![]);
+        let numbers = caps(&shown);
+        assert_eq!(numbers.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), ["⌘1", "⌘2", "⌘3"]);
+        for ((_, at), title) in numbers.iter().zip(["Two", "One", "Read"]) {
+            assert!((at.y - place_of(&shown, title).y).abs() < 6.0, "{title}");
+        }
+        stage.core.set_thread(&ids[0], |t| t.pinned = true);
+        stage.frame(cmd, vec![digit(Key::Num3)]);
+        assert_eq!(stage.app.thread.as_ref(), Some(&read));
+        stage.frame(cmd, vec![digit(Key::Num1)]);
+        assert_eq!(stage.app.thread.as_ref(), Some(&ids[1]), "the order waits until ⌘ is let go");
+        assert!(caps(&stage.rest()).is_empty());
+        stage.frame(cmd, vec![digit(Key::Num1)]);
+        assert_eq!(stage.app.thread.as_ref(), Some(&ids[0]), "a quick press needs no numbers");
+
+        stage.app.show_shortcuts = true;
+        stage.frame(cmd, vec![digit(Key::Num3)]);
+        assert_eq!(stage.app.thread.as_ref(), Some(&ids[0]));
+        stage.app.show_shortcuts = false;
+        egui::Popup::open_id(&stage.ctx, egui::Id::new("model-menu"));
+        stage.frame(cmd, vec![digit(Key::Num3)]);
+        assert_eq!(stage.app.thread.as_ref(), Some(&ids[0]), "an open menu keeps its own numbers");
     }
 
     #[test]

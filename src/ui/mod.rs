@@ -202,6 +202,7 @@ pub struct App {
     default_seen: (String, String),
     row_fields: (bool, bool, bool),
     pinned_at: Option<(String, Instant)>,
+    jump: sidebar::Jump,
     settle_job: Option<Job<Vec<String>>>,
     move_ask: Option<carry::MoveAsk>,
     move_job: Option<Job<Result<crate::core::moves::Moved, String>>>,
@@ -492,6 +493,7 @@ impl App {
             compact_sidebar: settings.compact_sidebar,
             slots: vec![],
             pinned_at: None,
+            jump: Default::default(),
             toasts: Vec::new(),
             seen_busy: Default::default(),
             seen_stopping: HashSet::new(),
@@ -1041,6 +1043,7 @@ impl App {
     fn shortcuts(&mut self, ui: &Ui) -> bool {
         use egui::{KeyboardShortcut as K, Modifiers as M};
         let ctx = ui.ctx();
+        self.jump_keys(ctx);
         if let Some(action) = self.recording.filter(|_| self.records_shortcuts()) {
             self.record_shortcut(ctx, action);
             return false;

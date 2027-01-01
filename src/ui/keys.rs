@@ -69,6 +69,7 @@ pub fn overlay_groups() -> [(&'static str, Vec<&'static (Bound, &'static str)>);
                 find_action(Action::Threads),
                 find_fixed("Ctrl+Tab"),
                 find_fixed("Ctrl+Shift+Tab"),
+                find_fixed("⌘1–9"),
                 find_action(Action::Waiting),
                 find_action(Action::Agents),
                 find_action(Action::Filter),
@@ -135,6 +136,7 @@ pub const SHORTCUTS: &[(Bound, &str)] = &[
     (Bound::Set(Action::NextPrompt, ALT_CMD, Key::ArrowDown), "Next message of yours"),
     (Bound::Fixed("Ctrl+Tab"), "Next thread"),
     (Bound::Fixed("Ctrl+Shift+Tab"), "Previous thread"),
+    (Bound::Fixed("⌘1–9"), "Go to thread 1–9"),
     (Bound::Set(Action::Shortcuts, M::COMMAND, Key::Slash), "Toggle shortcuts"),
     (Bound::Set(Action::Details, M::CTRL, Key::O), "Details: show thinking and tool output"),
 ];

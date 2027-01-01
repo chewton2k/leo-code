@@ -4,7 +4,7 @@ use egui::{AtomExt as _, Button, Label, Modifiers};
 const WIDTH: f32 = 400.0;
 const HEIGHT: f32 = 264.0;
 const RAIL: f32 = 36.0;
-const KEYS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+pub(super) const KEYS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
 
 type Model = (Provider, String, String);
 
