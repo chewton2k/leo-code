@@ -352,7 +352,7 @@ fn compare(ui: &mut Ui, [before, after]: [&Shown; 2], sizes: [Vec2; 2], scale: f
     let middle = egui::pos2(line, rect.center().y);
     let ring = if resp.has_focus() { p().text } else { p().line };
     painter.circle(middle, 15.0, p().raised, Stroke::new(1.0, ring));
-    painter.text(middle, egui::Align2::CENTER_CENTER, icon::ARROWS_LEFT_RIGHT, egui::FontId::proportional(16.0), p().text);
+    painter.text(middle, egui::Align2::CENTER_CENTER, icon::ARROWS_LEFT_RIGHT, icon_font(15.0), p().text);
     resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
 }
 

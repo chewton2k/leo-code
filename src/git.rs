@@ -10,12 +10,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const DIFF_CAP: usize = 1 << 20;
-const READ_CAP: usize = 16 << 20;
+pub(crate) const READ_CAP: usize = 16 << 20;
 const PREVIEW_CAP: u64 = 64 * 1024;
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const BINARY_NOTE: &str = "Binary file changed";
-const CUT_NOTE: &str = "Diff too large to show in full. Whole-file actions include the changes not shown";
+pub(crate) const CUT_NOTE: &str = "Diff too large to show in full. Whole-file actions include the changes not shown";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileChange {

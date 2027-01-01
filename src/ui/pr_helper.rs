@@ -2058,6 +2058,7 @@ impl Detail {
         let store = egui::Id::new(("pr-diff", &pull.pr.url, shown));
         let whole = self.commit.is_none();
         let review = state.answers.iter().enumerate().rev().find(|(_, a)| whole && a.action == Action::Review && a.head == pull.pr.head);
+        let quiet = app.core.lock().settings.diff_spacing;
         let mut mark_read = app.reading(ui) && diff::reading_key(ui, Key::V);
         for (idx, file) in files.iter().enumerate() {
             let viewed = self.ticks.contains_key(&file.viewed);
@@ -2086,7 +2087,9 @@ impl Detail {
             } else if row_resp.clicked() && !self.toggled_files.remove(&file.path) {
                 self.toggled_files.insert(file.path.clone());
             }
+            let slot = store.with((idx, "open-lines"));
             if !open {
+                lines::Reader::close(ui, slot);
                 continue;
             }
             ui.push_id(("pr-file", idx), |ui| {
@@ -2095,7 +2098,9 @@ impl Detail {
                 }
                 let pair = pictures::pair(&target.cwd, &file.path, &file.blob, false).filter(|_| file.lines.is_empty());
                 let Some(pair) = pair else {
-                    review::diff_rows(ui, store.with(idx), &file.lines, &file.nums, &HashMap::new());
+                    let source = lines::Source::of(&target.cwd, file, false).filter(|_| !data.1);
+                    let reader = lines::Reader::open(ui, slot, file.into(), source, quiet);
+                    review::diff_rows(ui, store.with(idx), (&file.lines, &file.nums), Some(&reader), &HashMap::new());
                     return;
                 };
                 if !pictures::show(ui, &pair, ui.ctx().content_rect().height() - review::PAGE_EDGES) && ui.add(secondary_button("Open on GitHub")).clicked() {
@@ -2292,6 +2297,7 @@ impl Detail {
                 review::files_title(ui, keys.iter().filter(|key| self.ticks.contains_key(**key)).count(), keys.len());
                 ui.add_space(8.0);
             }
+            let quiet = call.app.core.lock().settings.diff_spacing;
             let mut mark_read = call.app.reading(ui) && diff::reading_key(ui, Key::V);
             for (at, file) in files.iter().enumerate() {
                 let on_file: Vec<review::CommentItem<'_>> = items.iter().filter(|i| i.finding.path == file.path).cloned().collect();
@@ -2301,7 +2307,7 @@ impl Detail {
                 let card_id = ui.make_persistent_id(("pr-review-file", &call.pull.pr.url, index, &file.path));
                 let here = self.review_scroll_to.take_if(|(at, path, _)| *at == index && *path == file.path).map(|(.., line)| line);
                 let viewed = (!file.viewed.is_empty()).then(|| self.ticks.contains_key(&file.viewed));
-                let mut card = review::FileCardState { open, scroll_to: here, full, cwd: &call.target.cwd, viewed, key: mark_read };
+                let mut card = review::FileCardState { open, scroll_to: here, full, cwd: &call.target.cwd, quiet, viewed, key: mark_read };
                 review::file_diff_card(ui, card_id, file, &on_file, &mut card);
                 mark_read = card.key;
                 if card.viewed != viewed {

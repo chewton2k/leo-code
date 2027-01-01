@@ -4136,6 +4136,38 @@ main.pairing-screen > .loading-preview {
   color: var(--muted);
 }
 
+.diff-note.is-warn {
+  color: var(--warn);
+}
+
+.diff-fold {
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: 14px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  text-align: left;
+}
+
+.files-tools {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.files-spacing {
+  min-height: 44px;
+  margin: -14px 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+}
+
 .checks-list {
   padding: 6px 14px 14px 14px;
   display: grid;

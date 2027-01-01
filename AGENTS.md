@@ -88,6 +88,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/task.rs` | the Overview card's steps for the task in hand: build, check, review, fix, merge |
 | `src/ui/repos.rs` | a project that holds several repos: the picked repo behind the Git views, its rows and picker, pull requests from all of them |
 | `src/ui/setup.rs` | a project's setup check: agent instructions, check command, review, Git remote |
+| `src/ui/lines.rs` | which lines an open diff draws: spacing changes hidden, more lines opened around a change; never what Git stages or discards |
 | `src/ui/diff.rs` | diffs in the side panel: unified and split rows, line comments, hunk stage/unstage/discard and undo |
 | `src/ui/review.rs` | a thread's review page: verdict, diffs with comments, fix, ask and dismiss |
 | `src/ui/details.rs` | the Overview card: folder, editor, scripts, branch, PR checks and merge, agents, context, machine load |

@@ -33,6 +33,7 @@ mod keys;
 mod import;
 mod issues;
 mod limits;
+mod lines;
 mod lists;
 mod spend;
 mod task;

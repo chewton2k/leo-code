@@ -298,6 +298,7 @@ let changesFixing = false;
 let changesFixingThread = "";
 let changesErrorShown = false;
 const changesOpenFiles = new Map();
+const changesSpacing = new Set();
 const changesOpenLogs = new Set();
 const changesCheckLogs = new Map();
 let filesData = null;
@@ -2789,6 +2790,76 @@ function loadMedia(threadId, itemId, entry) {
     });
   mediaCache.set(key, slot);
   return slot;
+}
+
+function sameButSpacing(lines, olds, news) {
+  const bare = (at) => {
+    const text = lines[at][1];
+    return text.startsWith("[redacted") || text.includes("\n") ? null : text.replace(/[ \t]/g, "");
+  };
+  const left = olds.map(bare);
+  const right = news.map(bare);
+  const equal = (a, b) => left[a] !== null && left[a] === right[b];
+  const found = [];
+  if (left.length * right.length > 40000) {
+    for (let at = 0; at < Math.min(left.length, right.length); at += 1) if (equal(at, at)) found.push([at, at]);
+    return found;
+  }
+  const best = Array.from({ length: left.length + 1 }, () => new Array(right.length + 1).fill(0));
+  for (let a = left.length - 1; a >= 0; a -= 1) {
+    for (let b = right.length - 1; b >= 0; b -= 1) {
+      best[a][b] = equal(a, b) ? best[a + 1][b + 1] + 1 : Math.max(best[a + 1][b], best[a][b + 1]);
+    }
+  }
+  for (let a = 0, b = 0; a < left.length && b < right.length;) {
+    if (equal(a, b)) found.push([a++, b++]);
+    else if (best[a + 1][b] >= best[a][b + 1]) a += 1;
+    else b += 1;
+  }
+  return found;
+}
+
+function withoutSpacing(lines) {
+  const out = [];
+  let hidden = 0;
+  let hunk = { at: 0, joined: 0, changed: 0 };
+  const close = () => {
+    if (hunk.joined > 0 && hunk.joined * 2 === hunk.changed) out.splice(hunk.at, out.length - hunk.at, ["fold", ""]);
+  };
+  for (let at = 0; at < lines.length;) {
+    const kind = lines[at][0];
+    if (kind === "h") {
+      close();
+      hunk = { at: out.length, joined: 0, changed: 0 };
+    }
+    if (kind !== "m" && kind !== "p") {
+      out.push(lines[at]);
+      at += 1;
+      continue;
+    }
+    const olds = [];
+    const news = [];
+    while (lines[at]?.[0] === "m") olds.push(at++);
+    while (lines[at]?.[0] === "p") news.push(at++);
+    let a = 0;
+    let b = 0;
+    const upTo = (nextOld, nextNew) => {
+      while (a < nextOld) out.push(lines[olds[a++]]);
+      while (b < nextNew) out.push(lines[news[b++]]);
+    };
+    for (const [old, fresh] of sameButSpacing(lines, olds, news)) {
+      upTo(old, fresh);
+      out.push(["c", lines[news[fresh]][1]]);
+      a += 1;
+      b += 1;
+      hidden += 1;
+      hunk.joined += 1;
+    }
+    upTo(olds.length, news.length);
+    hunk.changed += olds.length + news.length;
+  }
+  close();
+  return { lines: out, hidden };
 }
 
 function changePictures(data, index, file) {
@@ -9198,7 +9269,7 @@ function showChanges(data) {
   const done = committed && committed.thread === current ? committed : null;
   const canDiscard = may("approve") && !data.gitBlocked;
   const scope = data.scope || "thread";
-  const drawKey = "changes:" + JSON.stringify([current, data, done, canDiscard]);
+  const drawKey = "changes:" + JSON.stringify([current, data, done, canDiscard, recall("leo-spacing").hide, [...changesSpacing]]);
   draw(data, () => {
     const browse = el("section", "block");
     const all = el("div", "group");
@@ -9338,7 +9409,21 @@ function showChanges(data) {
 
     if (files.length > 0) {
       const fileSection = el("section", "block");
-      fileSection.append(sectionLabel("Files", { count: files.length + filesMore, right: viewedCount(data, files.map((f) => f.viewed)) }));
+      const quiet = Boolean(recall("leo-spacing").hide);
+      const calm = files.map((file) => withoutSpacing(Array.isArray(file.lines) ? file.lines : []));
+      const side = el("span", "files-tools");
+      if (quiet || calm.some((one) => one.hidden > 0)) {
+        const toggle = button(quiet ? "Show spacing" : "Hide spacing", "files-spacing", () => {
+          store("leo-spacing", { hide: !quiet });
+          changesSpacing.clear();
+          showChanges(data);
+        });
+        toggle.setAttribute("aria-label", quiet ? "Show spacing changes" : "Hide spacing changes");
+        side.append(toggle);
+      }
+      const seen = viewedCount(data, files.map((f) => f.viewed));
+      if (seen) side.append(seen);
+      fileSection.append(sectionLabel("Files", { count: files.length + filesMore, right: side.childElementCount ? side : null }));
       const card = el("div", "group");
       for (const [index, file] of files.entries()) {
         const fileKey = (file.staged ? "s:" : "u:") + file.path;
@@ -9357,7 +9442,16 @@ function showChanges(data) {
 
         const diff = el("div", "diff-view");
         if (Array.isArray(file.lines) && file.lines.length > 0) {
-          for (const [kind, text] of file.lines) {
+          const real = !quiet || changesSpacing.has(fileKey);
+          if (!real && /(^|\/)makefile$|\.(py|ya?ml|mk)$/i.test(file.path)) diff.append(el("div", "diff-note is-warn", "Spacing matters in this file"));
+          for (const [kind, text] of real ? file.lines : calm[index].lines) {
+            if (kind === "fold") {
+              diff.append(button("Only spacing changed \u00b7 Show", "diff-fold", () => {
+                changesSpacing.add(fileKey);
+                showChanges(data);
+              }));
+              continue;
+            }
             const cls = kind === "p" ? "diff-line is-add" : kind === "m" ? "diff-line is-del" : kind === "h" ? "diff-line is-hunk" : "diff-line";
             diff.append(el("div", cls, text || " "));
           }
@@ -11747,6 +11841,7 @@ function route() {
     changesFixingThread = "";
     changesErrorShown = false;
     changesOpenFiles.clear();
+    changesSpacing.clear();
     changesOpenLogs.clear();
     changesCheckLogs.clear();
     prDraft = { title: "", body: "" };

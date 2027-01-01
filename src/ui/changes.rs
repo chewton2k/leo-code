@@ -2305,6 +2305,9 @@ impl App {
         if selected == opened && unread.is_some_and(|key| self.ticks().contains_key(&key)) {
             selected = self.next_unread(view, selected, wide);
         }
+        if selected.is_none() {
+            lines::Reader::close(ui, open_lines(store));
+        }
         if loaded || selected.is_some() {
             ui.data_mut(|d| {
                 if let Some(selected) = selected {
@@ -2370,6 +2373,16 @@ impl App {
         }
     }
 
+    fn spacing_button(&mut self, ui: &mut Ui) {
+        let hidden = self.core.lock().settings.diff_spacing;
+        let tip = if hidden { "Show spacing changes" } else { "Hide spacing changes" };
+        let spacing = toggle_button(ui, icon::PARAGRAPH, tip, "", hidden);
+        self.hot.insert("diff-spacing", spacing.rect);
+        if spacing.clicked() {
+            self.core.update(|st| st.settings.diff_spacing = !hidden);
+        }
+    }
+
     fn changes_summary(&mut self, ui: &mut Ui, view: &crate::git::ChangeView, folders: &BTreeSet<&str>, store: egui::Id, all: bool) -> bool {
         let mut scope = all;
         let split = self.core.lock().settings.diff_split;
@@ -2401,6 +2414,7 @@ impl App {
                             self.editor.expanded = true;
                         }
                     }
+                    self.spacing_button(ui);
                     self.wrap_button(ui);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         if self.git_thread.is_some() {
@@ -2454,7 +2468,8 @@ impl App {
                         ui.ctx().copy_text(file.path.clone());
                         self.toast_as(Tone::Good, "Copied path");
                     }
-                    if !wide {
+                    if !wide && !file.lines.is_empty() {
+                        self.spacing_button(ui);
                         self.wrap_button(ui);
                         ui.add_space(4.0);
                     }
@@ -2663,15 +2678,16 @@ impl App {
             navigate,
             ready: !self.review.busy() && !self.review.outdated && self.git_job.is_none(),
             review: &self.review,
+            reader: None,
             asked: None,
             hot: &mut self.hot,
         }
     }
 
     fn file_review(&mut self, ui: &mut Ui, root: &str, file: &FileChange, staged: bool, store: egui::Id, asked: &mut Option<(bool, String, diff::Ask)>) {
-        let layout = {
+        let (layout, quiet) = {
             let st = self.core.lock();
-            (st.settings.diff_split, st.settings.diff_wrap)
+            ((st.settings.diff_split, st.settings.diff_wrap), st.settings.diff_spacing)
         };
         if let Some(pair) = pictures::pair(root, &file.path, &file.blob, file.live && !staged).filter(|_| file.lines.is_empty()) {
             if let Some(note) = file.note.filter(|note| *note != crate::git::BINARY_NOTE) {
@@ -2680,8 +2696,17 @@ impl App {
             pictures::show(ui, &pair, ui.clip_rect().height() - 16.0);
             return;
         }
+        let reader = lines::Reader::open(ui, open_lines(store), file.into(), lines::Source::of(root, file, file.live && !staged), quiet);
+        if reader.moved {
+            self.refresh_changes(ui.ctx());
+        }
+        if quiet && lines::spacing_matters(&file.path) {
+            ui.add(egui::Label::new(RichText::new("Spacing matters in this file").size(12.5).color(p().warn)).wrap());
+            ui.add_space(6.0);
+        }
         let navigate = self.reading(ui);
         let mut hunks = self.hunk_controls(staged, layout, navigate);
+        hunks.reader = Some(&reader);
         diff::diff_body(ui, file, store, true, Some(&mut hunks));
         if let Some(ask) = hunks.asked {
             *asked = Some((staged, file.path.clone(), ask));
@@ -2707,8 +2732,17 @@ impl App {
         }
         let list = if staged { &view.staged } else { &view.files };
         let Some(file) = list.iter().find(|f| f.path == path) else { return };
+        let spacing = if !self.core.lock().settings.diff_spacing {
+            0
+        } else if let Some(hunk) = &hunk {
+            let text = String::from_utf8_lossy(hunk);
+            lines::spacing_changes(&text.lines().filter(|line| !line.starts_with('\\')).map(str::to_owned).collect::<Vec<_>>())
+        } else {
+            lines::spacing_changes(&file.lines)
+        };
         let request = diff::Request {
             action,
+            spacing,
             thread: self.git_thread.clone().filter(|_| view.committable.contains(&path)),
             target: crate::git::Target { root: view.root.clone(), renamed_from: file.renamed_from.clone(), seen: file.seen.clone(), path, staged, hunk },
             owner: notes_id(&self.git_project, &self.git_thread),
@@ -3289,6 +3323,10 @@ pub(super) fn diff_colors(line: &str) -> (Color32, Color32) {
         Some(b'@') => (p().faint, Color32::TRANSPARENT),
         _ => (p().muted, Color32::TRANSPARENT),
     }
+}
+
+fn open_lines(store: egui::Id) -> egui::Id {
+    store.with("open-lines")
 }
 
 fn folder(path: &str) -> &str {
