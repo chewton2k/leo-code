@@ -305,6 +305,7 @@ pub(super) struct CodeEditor {
     lines_dirty: bool,
     find_open: bool,
     find_focus: bool,
+    find_scroll: bool,
     find_query: String,
     find_idx: usize,
     cached_find_key: (String, usize),
@@ -422,6 +423,7 @@ impl CodeEditor {
         if self.cached_find_key.0 == self.find_query && self.cached_find_key.1 == self.buffer_rev {
             return;
         }
+        self.find_scroll |= self.cached_find_key.0 != self.find_query;
         self.cached_matches = if self.find_open && !self.find_query.trim().is_empty() {
             super::syntax::find_matches(&self.buffer, &self.find_query)
         } else {
@@ -440,7 +442,9 @@ impl CodeEditor {
             return;
         }
         self.find_idx = if forward { (self.find_idx + 1) % n } else { (self.find_idx + n - 1) % n };
+        self.find_scroll = true;
     }
+
     pub(super) fn is_dirty(&self) -> bool {
         self.open_path.is_some() && self.load_job.is_none() && !self.load_error && self.buffer != self.saved
     }
@@ -1721,6 +1725,12 @@ impl App {
                         }
                         if let Some(cr) = output.cursor_range {
                             self.editor.cursor_pos = super::syntax::cursor_line_col(&self.editor.buffer, cr.primary.index.into());
+                        }
+                        if std::mem::take(&mut self.editor.find_scroll)
+                            && let Some(before) = self.editor.cached_matches.get(self.editor.find_idx).and_then(|&(start, _)| self.editor.buffer.get(..start))
+                        {
+                            let start = egui::text::CCursor::new(before.chars().count());
+                            ui.scroll_to_rect(output.galley.pos_from_cursor(start).translate(output.galley_pos.to_vec2()), Some(Align::Center));
                         }
                         if !ui.input(|i| i.key_down(Key::Enter))
                             && let Some((_, line, words)) = self.editor.jump.take_if(|jump| jump.0 == open_path)
