@@ -35,6 +35,15 @@ mod imp {
         })
     }
 
+    pub fn png(tiff: &[u8]) -> Option<Vec<u8>> {
+        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let bitmap = NSBitmapImageRep::imageRepWithData(&objc2_foundation::NSData::with_bytes(tiff))?;
+            let png = bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &objc2_foundation::NSDictionary::new())?;
+            Some(png.bytes().to_vec())
+        })
+    }
+
     pub fn default_app(file: &std::path::Path) -> Option<std::path::PathBuf> {
         let url = unsafe { objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(file.to_str()?)) };
         let app = unsafe { objc2_app_kit::NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&url) }?;
@@ -463,6 +472,14 @@ mod imp {
             url.map(|url| url.to_string())
         }
 
+        pub fn snapshot(&self, shot: super::Shot) {
+            let done = block2::RcBlock::new(move |image: *mut objc2_app_kit::NSImage, _error: *mut objc2_foundation::NSError| {
+                let tiff = unsafe { image.as_ref().and_then(|image| image.TIFFRepresentation()) };
+                *shot.borrow_mut() = Some(tiff.map(|data| data.bytes().to_vec()));
+            });
+            unsafe { self.view.takeSnapshotWithConfiguration_completionHandler(None, &done) };
+        }
+
         /// Runs in a world of its own, which the page's scripts cannot see, call or answer for.
         pub fn run(&self, script: &str, answers: std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
             use objc2::runtime::AnyObject;
@@ -647,6 +664,9 @@ mod imp {
         pub fn failed(&self) -> bool {
             false
         }
+        pub fn snapshot(&self, shot: super::Shot) {
+            *shot.borrow_mut() = Some(None);
+        }
     }
 
     pub fn check_spelling(_: &str, _: impl Fn(&[(usize, usize)]) + Send + Sync + 'static) {}
@@ -656,6 +676,9 @@ mod imp {
     pub fn learn_spelling(_: &str) {}
     pub fn hide_app() {}
     pub fn app_icon(_path: &str) -> Option<Vec<u8>> {
+        None
+    }
+    pub fn png(_tiff: &[u8]) -> Option<Vec<u8>> {
         None
     }
     pub fn default_app(_file: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -693,6 +716,8 @@ mod imp {
 fn stays_in_the_page(scheme: &str) -> bool {
     ["http", "https", "about", "data", "blob", "file"].iter().any(|allowed| scheme.eq_ignore_ascii_case(allowed))
 }
+
+pub type Shot = std::rc::Rc<std::cell::RefCell<Option<Option<Vec<u8>>>>>;
 
 pub const TEST_ALERT: &str = "test-alert";
 
