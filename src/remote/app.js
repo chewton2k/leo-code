@@ -6971,7 +6971,8 @@ function openThreadActionsSheet() {
     caps.remote ? macInfo(caps.macId)?.name : "",
     caps.showModel ? "" : [threadProviderTitle(thread), thread.modelLabel].filter(Boolean).join(" · "),
   ].filter(Boolean).join(" · ");
-  openActionSheet("More", [...(about ? [el("p", "hint", about)] : []), card]);
+  const used = Array.isArray(thread.used) ? thread.used : [];
+  openActionSheet("More", [...[about, ...used].filter(Boolean).map((line) => el("p", "hint", line)), card]);
 }
 
 function localSyncWarning(data) {

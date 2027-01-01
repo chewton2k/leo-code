@@ -622,6 +622,7 @@ pub struct Core {
     pub(crate) agy: Mutex<HashMap<String, Arc<crate::agy::AgyProc>>>,
     pub(crate) codex: Mutex<Option<Arc<codex::Server>>>,
     codex_stale: AtomicBool,
+    used: Mutex<HashMap<String, crate::usage_log::Used>>,
     pub(crate) codex_starting: Mutex<()>,
     pub mcp: OnceLock<crate::mcp::Endpoint>,
     pub remote: OnceLock<crate::remote::Remote>,
@@ -782,6 +783,7 @@ impl Core {
             agy: Mutex::new(HashMap::new()),
             codex: Mutex::new(None),
             codex_stale: AtomicBool::new(false),
+            used: Mutex::default(),
             codex_starting: Mutex::new(()),
             mcp: OnceLock::new(),
             remote: OnceLock::new(),
@@ -849,6 +851,14 @@ impl Core {
 
     pub fn take_usage_warnings(&self) -> Vec<(String, f64)> {
         std::mem::take(&mut self.usage_warned.lock().unwrap_or_else(|e| e.into_inner()).1)
+    }
+
+    pub fn used(&self, thread: &str) -> Option<crate::usage_log::Used> {
+        self.used.lock().unwrap_or_else(|e| e.into_inner()).get(thread).copied()
+    }
+
+    pub fn keep_used(&self, thread: &str, used: crate::usage_log::Used) {
+        self.used.lock().unwrap_or_else(|e| e.into_inner()).insert(thread.to_string(), used);
     }
 
     pub fn codex_stale(&self) -> bool {
@@ -3944,6 +3954,7 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         captain: None,
         ask_push: false,
         approvals: None,
+        sessions: vec![],
         routed_note: None,
         tried_providers: Vec::new(),
         overload: Default::default(),

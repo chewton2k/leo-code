@@ -847,7 +847,7 @@ fn open(core: &Arc<Core>, id: &str, turn: u64, p: &AgyProc, t: &Thread, dir: &st
         let mut live = p.live();
         (live.session, live.sandboxed) = (session.clone(), mode == "auto");
     }
-    core.edit_turn(id, turn, |t| t.session = Some(session));
+    core.edit_turn(id, turn, |t| t.hold_session(session, crate::core::unix_now()));
     Ok(())
 }
 

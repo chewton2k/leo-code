@@ -1310,7 +1310,7 @@ impl Host {
             return Err("Copilot turn cancelled before dispatch".into());
         }
         self.core.edit_turn(&self.id, self.turn, |t| {
-            t.session = Some(session.id().to_string());
+            t.hold_session(session.id().to_string(), crate::core::unix_now());
             t.copilot_account = Some(login.clone());
         });
         self.core.checkpoint(&self.id);

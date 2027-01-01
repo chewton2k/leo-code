@@ -488,7 +488,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
         if t.session.as_deref() != Some(codex_id.as_str()) {
             t.usage.seen = srv.restored_usage.lock().unwrap().remove(&codex_id).unwrap_or_default();
         }
-        t.session = Some(codex_id.clone());
+        t.hold_session(codex_id.clone(), crate::core::unix_now());
     }) {
         return Ok(None);
     }
@@ -2398,6 +2398,7 @@ mod tests {
             captain: None,
             ask_push: false,
             approvals: None,
+            sessions: vec![],
             routed_note: None,
             tried_providers: Vec::new(),
             overload: Default::default(),

@@ -56,6 +56,7 @@ mod settings;
 mod setup;
 #[cfg(not(test))]
 pub(crate) use settings::check_signed_in;
+pub(crate) use spend::used_lines;
 mod side_chat;
 mod sidebar;
 mod overview;

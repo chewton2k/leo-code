@@ -348,6 +348,23 @@ impl Cache {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Used {
+    pub tokens: [u64; 2],
+    pub priced: [Option<(u64, f64)>; 2],
+}
+
+pub fn session_cost(rows: &[Row], sessions: &[(String, i64)], used: u64) -> Option<(u64, f64)> {
+    let since: HashMap<&str, i64> = sessions.iter().map(|(id, at)| (id.as_str(), *at)).collect();
+    let (mut tokens, mut dollars) = (0u64, 0.0);
+    for row in rows.iter().filter(|row| row.tokens.total() > 0 && since.get(row.session.as_str()).is_some_and(|at| row.at >= *at)) {
+        tokens = tokens.saturating_add(row.tokens.total());
+        let cost = row.cost()?;
+        dollars += cost.input + cost.cache_read + cost.cache_write + cost.output;
+    }
+    (used > 0 && tokens as f64 >= used as f64 * 0.95).then_some((tokens, dollars))
+}
+
 pub fn scan(home: &Path, homes: &Homes, store: &Store, since_unix: i64) -> io::Result<Vec<Row>> {
     let mut cache = load_cache(store);
     let mut dirty = false;

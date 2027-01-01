@@ -832,6 +832,9 @@ impl App {
         if self.shows(Part::SideChats) {
             self.side_chat_rows(ui);
         }
+        if self.shows(Part::Cost) {
+            self.used_rows(ui);
+        }
     }
 
     fn agent_and_context_rows(&mut self, ui: &mut Ui) {

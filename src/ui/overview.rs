@@ -16,6 +16,7 @@ pub(super) enum Part {
     Branch,
     Changes,
     Agent,
+    Cost,
     Task,
     Machine,
     Limits,
@@ -24,12 +25,13 @@ pub(super) enum Part {
     SideChats,
 }
 
-const PARTS: [(Part, &str, &str, bool); 11] = [
+const PARTS: [(Part, &str, &str, bool); 12] = [
     (Part::Folder, "folder", "Folder and IDE", true),
     (Part::Terminal, "terminal", "Terminal and scripts", true),
     (Part::Branch, "branch", "Branch and pull requests", true),
     (Part::Changes, "changes", "Changes and code", true),
     (Part::Agent, "agent", "Agent and context", true),
+    (Part::Cost, "cost", "Tokens and cost", true),
     (Part::Task, "task", "This task", true),
     (Part::Machine, "machine", "CPU, memory, disk", true),
     (Part::Limits, "limits", "Usage limits", false),

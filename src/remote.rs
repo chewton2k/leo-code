@@ -1837,6 +1837,10 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, signed: [bool; Provi
     out["folder"] = json!(folder);
     out["contextTokens"] = json!(t.context_tokens);
     out["contextWindow"] = json!(t.effective_context_window());
+    let tokens = state.used_tokens(&t.id);
+    let used = core.used(&t.id).filter(|used| used.tokens == tokens).unwrap_or(crate::usage_log::Used { tokens, ..Default::default() });
+    let lines = crate::ui::used_lines(&used).into_iter().map(|(name, tokens, price)| [Some(format!("{name} {tokens}")), price].into_iter().flatten().collect::<Vec<_>>().join(" · "));
+    out["used"] = json!(lines.collect::<Vec<_>>());
     out["scriptRunning"] = json!(core.script_run(&t.id).is_some_and(|r| r.running()));
     out["changes"] = totals.map_or(Value::Null, |(added, removed)| json!({"added": added, "removed": removed}));
     out["planOffer"] = plan_offer_json(state, signed, t);

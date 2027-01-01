@@ -644,7 +644,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     if t.session.as_ref() != Some(&s) {
                         *proc.background.lock().unwrap() = BackgroundTasks::default();
                     }
-                    t.session = Some(s);
+                    t.hold_session(s, crate::core::unix_now());
                 }) {
                     core.checkpoint(id);
                 }
@@ -1745,6 +1745,7 @@ pub(crate) mod tests {
             captain: None,
             ask_push: false,
             approvals: None,
+            sessions: vec![],
             routed_note: None,
             tried_providers: Vec::new(),
             overload: Default::default(),

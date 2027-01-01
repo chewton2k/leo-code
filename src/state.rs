@@ -459,6 +459,8 @@ pub fn branch_prefix(raw: &str) -> Result<Option<String>, &'static str> {
     Ok(Some(format!("{body}/")).filter(|prefix| prefix != BRANCH_PREFIX))
 }
 
+const SESSIONS_KEPT: usize = 50;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Usage {
     /// Input tokens excluding cache reads.
@@ -474,6 +476,10 @@ pub struct Usage {
 }
 
 impl Usage {
+    pub fn tokens(&self) -> u64 {
+        self.input.saturating_add(self.cached).saturating_add(self.output)
+    }
+
     /// Fold in a cumulative Codex report: only the growth since the last one is added, so a replaced
     /// session (totals start over) or a Claude stretch on the same thread is neither lost nor counted twice.
     pub fn add_cumulative(&mut self, now: [u64; 3]) {
@@ -824,6 +830,8 @@ pub struct Thread {
     pub ask_push: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvals: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<(String, i64)>,
     /// Why this worker moved to another provider, shown on its card.
     #[serde(default)]
     pub routed_note: Option<String>,
@@ -1040,6 +1048,23 @@ impl Thread {
         !self.is_worker() && (self.walled || self.fixing() || self.captain.is_some())
     }
 
+    pub fn hold_session(&mut self, id: String, now: i64) {
+        if !self.sessions.iter().any(|(known, _)| *known == id) {
+            let since = if self.session.as_ref() == Some(&id) && self.imported.is_none() { 0 } else { now - 5 };
+            self.sessions.push((id.clone(), since));
+            let extra = self.sessions.len().saturating_sub(SESSIONS_KEPT);
+            self.sessions.drain(..extra);
+        }
+        self.session = Some(id);
+    }
+
+    pub fn logged_sessions(&self) -> Vec<(String, i64)> {
+        match &self.session {
+            Some(id) if self.sessions.is_empty() && self.imported.is_none() => vec![(id.clone(), 0)],
+            _ => self.sessions.clone(),
+        }
+    }
+
     pub fn on_fork(&self) -> bool {
         self.harness.from.as_ref().is_some_and(|from| from.fork) || self.cwd.as_deref().is_some_and(|cwd| cwd.contains("/.leo/worktrees/pr-"))
     }
@@ -1154,6 +1179,7 @@ impl Thread {
             captain: self.captain.clone(),
             ask_push: self.ask_push,
             approvals: self.approvals,
+            sessions: self.sessions.clone(),
             routed_note: self.routed_note.clone(),
             tried_providers: Vec::new(),
             overload: self.overload.clone(),
@@ -1864,6 +1890,12 @@ impl State {
             && t.cwd.as_deref().is_some_and(|cwd| (cwd.contains("/.leo/worktrees/") || self.worktree_branches.contains_key(cwd)) && self.branch_of(cwd) == branch)
     }
 
+    pub fn used_tokens(&self, thread: &str) -> [u64; 2] {
+        let all = self.usage_with_workers(thread).tokens();
+        let own = self.thread(thread).map_or(0, |t| t.usage.tokens());
+        [own, all.saturating_sub(own)]
+    }
+
     /// A thread's usage plus every worker below it.
     pub fn usage_with_workers(&self, thread: &str) -> Usage {
         let mut sum = Usage::default();
@@ -2394,6 +2426,25 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_remembers_each_session_it_held_and_since_when() {
+        let json = serde_json::json!({"id": "t", "project": "p", "title": "t", "provider": "claude", "model": "default", "status": "Idle", "session": "old"});
+        let mut t: super::Thread = serde_json::from_value(json).unwrap();
+        assert_eq!(t.logged_sessions(), [("old".to_string(), 0)], "a thread saved before this build");
+        t.hold_session("old".into(), 100);
+        t.session = None;
+        t.hold_session("new".into(), 200);
+        t.hold_session("new".into(), 300);
+        assert_eq!(t.logged_sessions(), [("old".to_string(), 0), ("new".to_string(), 195)]);
+        assert_eq!(t.session.as_deref(), Some("new"));
+        (t.session, t.imported, t.sessions) = (Some("chat".into()), Some("chat".into()), vec![]);
+        assert!(t.logged_sessions().is_empty(), "a terminal chat's own past is not this thread's");
+        for n in 0..60 {
+            t.hold_session(n.to_string(), n);
+        }
+        assert_eq!((t.sessions.len(), t.sessions[0].0.as_str()), (50, "10"));
+    }
+
+    #[test]
     fn a_project_override_wins_an_unset_one_inherits_and_walled_threads_ignore_it() {
         use super::{Overrides, Provider, State, Thread};
         let thread = |id: &str, project: &str, parent: Option<&str>, walled: bool| -> Thread {
@@ -2566,6 +2617,7 @@ mod tests {
             captain: None,
             ask_push: false,
             approvals: None,
+            sessions: vec![],
             routed_note: None,
             tried_providers: Vec::new(),
             overload: Default::default(),
@@ -2699,6 +2751,7 @@ mod tests {
                 captain: None,
                 ask_push: false,
                 approvals: None,
+                sessions: vec![],
                 routed_note: None,
                 tried_providers: Vec::new(),
                 overload: Default::default(),
