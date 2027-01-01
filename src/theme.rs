@@ -554,40 +554,37 @@ pub fn prose_code(size: f32) -> FontId {
 const MONO_PROSE: [(usize, i16); 2] = [(4, 2196), (8, 120)];
 const TEXT_PROSE: [(usize, i16); 2] = [(4, 2438), (6, -890)];
 
-static SYSTEM_TEXT: LazyLock<Option<[Vec<u8>; 2]>> = LazyLock::new(|| {
-    let data = std::fs::read("/System/Library/Fonts/SFNS.ttf").ok()?;
-    Some([data.clone(), line_metrics(data, &TEXT_PROSE)])
-});
-
 const WORLD_FONTS: [(&str, &str, f32); 2] = [
     ("hiragino", "/System/Library/Fonts/Hiragino Sans GB.ttc", 0.25),
     ("arial-unicode", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0.0),
 ];
 
-fn mapped(path: &'static str) -> Option<&'static [u8]> {
-    static MAPS: LazyLock<std::sync::Mutex<std::collections::HashMap<&str, &[u8]>>> = LazyLock::new(Default::default);
+fn mapped(path: &'static str, metrics: &'static [(usize, i16)]) -> Option<&'static [u8]> {
+    type Maps = std::collections::HashMap<(&'static str, &'static [(usize, i16)]), &'static [u8]>;
+    static MAPS: LazyLock<std::sync::Mutex<Maps>> = LazyLock::new(Default::default);
     let mut maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(data) = maps.get(path) {
+    if let Some(data) = maps.get(&(path, metrics)) {
         return Some(data);
     }
     let file = std::fs::File::open(path).ok()?;
-    let data: &[u8] = Box::leak(Box::new(unsafe { memmap2::Mmap::map(&file) }.ok()?));
-    maps.insert(path, data);
+    let mut data = unsafe { memmap2::MmapOptions::new().map_copy(&file) }.ok()?;
+    line_metrics(&mut data, metrics);
+    let data: &[u8] = Box::leak(Box::new(data));
+    maps.insert((path, metrics), data);
     Some(data)
 }
 
-fn line_metrics(mut font: Vec<u8>, fields: &[(usize, i16)]) -> Vec<u8> {
+fn line_metrics(font: &mut [u8], fields: &[(usize, i16)]) {
     let read = |font: &[u8], at: usize, len: usize| font.get(at..at + len).map(|bytes| bytes.iter().fold(0usize, |n, &b| n << 8 | usize::from(b)));
-    let hhea = (0..read(&font, 4, 2).unwrap_or(0))
+    let hhea = (0..read(font, 4, 2).unwrap_or(0))
         .map(|table| 12 + 16 * table)
         .find(|&record| font.get(record..record + 4) == Some(b"hhea"))
-        .and_then(|record| read(&font, record + 8, 4));
+        .and_then(|record| read(font, record + 8, 4));
     if let Some(hhea) = hhea.filter(|&at| at + 10 <= font.len()) {
         for &(at, value) in fields {
             font[hhea + at..hhea + at + 2].copy_from_slice(&value.to_be_bytes());
         }
     }
-    font
 }
 
 pub const INTER: [&[u8]; 2] = [include_bytes!("../assets/fonts/Inter-Regular.ttf"), include_bytes!("../assets/fonts/Inter-Medium.ttf")];
@@ -609,9 +606,10 @@ pub fn install(ctx: &egui::Context) {
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "inter".into());
     fonts.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "jbmono".into());
     let mut prose_code = fonts.families[&FontFamily::Monospace].clone();
-    if let Ok(data) = std::fs::read("/System/Library/Fonts/SFNSMono.ttf") {
-        for (name, bytes) in [("sf-mono", data.clone()), ("sf-mono-prose", line_metrics(data, &MONO_PROSE))] {
-            let mut face = FontData::from_owned(bytes);
+    let both = |path, prose| Some([mapped(path, &[])?, mapped(path, prose)?]);
+    if let Some([regular, tall]) = both("/System/Library/Fonts/SFNSMono.ttf", &MONO_PROSE) {
+        for (name, bytes) in [("sf-mono", regular), ("sf-mono-prose", tall)] {
+            let mut face = FontData::from_static(bytes);
             face.tweak.coords = VariationCoords::new([(b"wght", 400.0)]);
             fonts.font_data.insert(name.into(), Arc::new(face));
         }
@@ -619,12 +617,12 @@ pub fn install(ctx: &egui::Context) {
         prose_code.insert(0, "sf-mono-prose".into());
     }
     fonts.families.insert(FontFamily::Name("prose-code".into()), prose_code);
-    if let Ok(data) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
-        fonts.font_data.insert("apple-symbols".into(), Arc::new(FontData::from_owned(data)));
+    if let Some(data) = mapped("/System/Library/Fonts/Apple Symbols.ttf", &[]) {
+        fonts.font_data.insert("apple-symbols".into(), Arc::new(FontData::from_static(data)));
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("apple-symbols".into());
     }
     for (name, path, lower) in WORLD_FONTS {
-        if let Some(data) = mapped(path) {
+        if let Some(data) = mapped(path, &[]) {
             let mut face = FontData::from_static(data);
             face.tweak.y_offset_factor = lower;
             fonts.font_data.insert(name.into(), Arc::new(face));
@@ -634,7 +632,7 @@ pub fn install(ctx: &egui::Context) {
         }
     }
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("phosphor".into());
-    let system = SYSTEM_TEXT.as_ref();
+    let system = both("/System/Library/Fonts/SFNS.ttf", &TEXT_PROSE);
     if let Some([regular, tall]) = system {
         for (name, bytes, weight) in [("sf", regular, 460.0), ("sf-medium", regular, 520.0), ("sf-strong", regular, 640.0), ("sf-prose", tall, 400.0)] {
             let mut face = FontData::from_static(bytes);
@@ -778,11 +776,25 @@ mod tests {
     #[test]
     fn line_metrics_changes_only_the_line_metrics() {
         let font = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").to_vec();
-        let tall = super::line_metrics(font.clone(), &super::MONO_PROSE);
+        let mut tall = font.clone();
+        super::line_metrics(&mut tall, &super::MONO_PROSE);
         assert_eq!(tall.len(), font.len());
         let changed: Vec<usize> = (0..font.len()).filter(|&i| font[i] != tall[i]).collect();
         assert!(!changed.is_empty() && changed.len() <= 4 && changed[changed.len() - 1] - changed[0] < 6, "{changed:?}");
-        assert_eq!(super::line_metrics(b"not a font".to_vec(), &super::MONO_PROSE), b"not a font");
+        let mut other = *b"not a font";
+        super::line_metrics(&mut other, &super::MONO_PROSE);
+        assert_eq!(&other, b"not a font");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_taller_copy_leaves_the_system_font_as_it_is() {
+        let path = "/System/Library/Fonts/SFNS.ttf";
+        let tall = super::mapped(path, &super::TEXT_PROSE).unwrap();
+        let plain = super::mapped(path, &[]).unwrap();
+        assert!(plain == std::fs::read(path).unwrap());
+        assert_eq!(plain.len(), tall.len());
+        assert!((1..=4).contains(&plain.iter().zip(tall).filter(|(a, b)| a != b).count()));
     }
 
     #[cfg(target_os = "macos")]
