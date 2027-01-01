@@ -2408,18 +2408,6 @@ impl Core {
         });
     }
 
-    pub fn set_option(&self, thread: &str, option: &str, value: &str) -> bool {
-        self.update(|st| {
-            let offered = st.thread(thread).is_some_and(|t| !t.auto && st.extras_for(t).iter().any(|e| e.id == option && e.accepts(value)));
-            let Some(t) = st.thread_mut_if(thread, |t| offered && !t.busy()) else { return false };
-            t.options.insert(option.into(), value.into());
-            self.kill_agent(thread);
-            self.save_thread(t);
-            self.store.save_meta(st);
-            true
-        })
-    }
-
     /// The move an Auto thread set to ask is waiting on.
     pub fn auto_offer(&self, thread: &str) -> Option<(Provider, String)> {
         let st = self.lock();

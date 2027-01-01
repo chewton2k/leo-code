@@ -939,7 +939,6 @@ mod tests {
         picker.app.core.use_last_options(&id);
         let kept = picker.app.core.lock().thread(&id).unwrap().options.clone();
         assert_eq!(kept, last(&picker));
-        assert!(!picker.app.core.set_option(&id, options::ULTRACODE, options::ON), "Codex has no Ultracode");
         (picker.app.provider, picker.app.model) = (Provider::Claude, "claude-opus-5-6".into());
         picker.click("picker-claude");
         assert!(!picker.app.hot.contains_key("picker-speed") && picker.app.hot.contains_key("picker-ultracode"));

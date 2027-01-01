@@ -1040,6 +1040,9 @@ impl Detail {
                         self.confirm_merge = None;
                         self.merge_error = Some("This pull request moved to a new commit. Confirm again for the latest commit.".into());
                     }
+                    if self.pull.as_ref().is_some_and(|old| old.pr.url == info.pr.url && old.pr != info.pr) {
+                        app.relist_pulls();
+                    }
                     self.number = Some(info.pr.number);
                     self.url = Some(info.pr.url.clone());
                     self.pull = Some(Arc::new(info));
