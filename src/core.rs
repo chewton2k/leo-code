@@ -99,6 +99,8 @@ const LIFTED_DETAIL: &str = "lifted";
 pub(crate) const UNDONE: &str = "Files restored to before this message";
 const STILL_REMEMBERS: &str = " The agent still remembers later turns.";
 const CONTINUING: &str = "Continuing with ";
+const LIMIT_MOVE: &str = " hit its usage limit, so this task moved to ";
+const RESUMING: &str = "Resuming automatically";
 pub(crate) const REWOUND: &str = "Rewound: the agent starts again from here. Files are unchanged.";
 
 pub(crate) const JOB_PREFIX: &str = "[leo] A job from captain";
@@ -118,6 +120,14 @@ pub(crate) fn last_request(items: &[Item]) -> Option<&Item> {
 
 /// Sent after leo closed mid-turn; also the guard against resuming the same cut twice.
 const CUT_OFF: &str = "Continue where you left off. Your last turn was cut short when leo closed, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, check whether it already took effect.";
+
+fn after_restart(t: &Thread) -> Option<String> {
+    let request = last_request(&t.items).filter(|i| i.text != CUT_OFF)?;
+    let last = t.items.iter().rposition(|i| i.kind != Kind::Notice)?;
+    let replayed = last > 0 && t.items[last - 1].text == RESUMING;
+    let unheard = t.items[last].id == request.id && !t.harness.self_started && !replayed;
+    Some(if unheard { request.text.clone() } else { CUT_OFF.into() })
+}
 
 /// Index of the user message that opened the latest turn; a steer lands mid-turn.
 fn turn_opening(items: &[Item]) -> Option<usize> {
@@ -799,15 +809,11 @@ impl Core {
                 t.loaded = true;
                 let stopped = t.status == Status::Stopping;
                 t.status = Status::Failed;
-                let resumes = t.parent.is_none()
-                    && t.session.is_some()
-                    && !stopped
-                    && !waiting
-                    && last_request(&t.items).is_some_and(|i| i.text != CUT_OFF);
-                let next = if resumes { "It continues by itself" } else { "Send again to continue" };
+                let resume = after_restart(t).filter(|_| t.parent.is_none() && t.session.is_some() && !stopped && !waiting);
+                let next = if resume.is_some() { "It continues by itself" } else { "Send again to continue" };
                 t.items.push(Item::new(Kind::Notice, format!("Leo closed during this turn. {next}")));
-                if resumes {
-                    (t.resume_at, t.resume_text) = (Some(now), Some(CUT_OFF.into()));
+                if resume.is_some() {
+                    (t.resume_at, t.resume_text) = (Some(now), resume);
                 }
                 store.save_items(&t.id, &t.items);
             }
@@ -1145,9 +1151,13 @@ impl Core {
         self.update(|st| {
             let Some(t) = st.thread_mut_if(thread, |t| !t.loaded) else { return };
             t.items = items;
-            tidy_switches(t);
+            let tidied = tidy_switches(t);
             t.loaded = true;
             t.touched = Some(std::time::Instant::now());
+            if tidied {
+                self.save_thread(t);
+                self.store.save_meta(st);
+            }
         });
     }
 
@@ -2486,7 +2496,7 @@ impl Core {
                     }
                     t.harness.pokes = 0;
                     self.cancel_measure(t);
-                    t.items.push(Item::new(Kind::Notice, "Resuming automatically"));
+                    t.items.push(Item::new(Kind::Notice, RESUMING));
                     let start = begin_turn_with(t, text, images);
                     self.log_turn_start(t, false);
                     self.save_thread(t);
@@ -4252,7 +4262,7 @@ fn switch_line(item: &Item) -> bool {
 }
 
 /// Older chats kept a line for every model and provider picked; only the last switch before a message stays.
-fn tidy_switches(t: &mut Thread) {
+fn tidy_switches(t: &mut Thread) -> bool {
     let mut drop = vec![false; t.items.len()];
     let (mut now, mut run) = (None::<String>, Vec::new());
     for n in 0..=t.items.len() {
@@ -4262,6 +4272,8 @@ fn tidy_switches(t: &mut Thread) {
                 drop[n] = true;
             } else if switch_line(item) {
                 run.push(n);
+            } else if item.text.contains(LIMIT_MOVE) {
+                now = None;
             }
             continue;
         }
@@ -4270,20 +4282,26 @@ fn tidy_switches(t: &mut Thread) {
             run.drain(..).chain(back.then_some(last)).for_each(|n| drop[n] = true);
             now = Some(t.items[last].text.clone());
         }
+        if let Some(sent) = item.and_then(|i| i.dispatch.as_ref()) {
+            now = Some(format!("{CONTINUING}{}", sent.provider.spoken()));
+        }
     }
     if !drop.contains(&true) {
-        return;
+        return false;
     }
     let kept = |to: usize| drop[..to.min(drop.len())].iter().filter(|gone| !**gone).count();
     t.context.start = kept(t.context.start);
-    for part in &mut t.context.collapses {
-        (part.from, part.to) = (kept(part.from), kept(part.to));
-    }
+    t.context.collapses.retain_mut(|part| {
+        let (from, end) = (kept(part.from), kept(part.to.saturating_add(1)));
+        (part.from, part.to) = (from, end.saturating_sub(1));
+        from < end
+    });
     if let Some(at) = t.read_to.as_ref().and_then(|id| t.items.iter().position(|i| i.id == *id)).filter(|&at| drop[at]) {
         t.read_to = (0..at).rev().find(|&n| !drop[n]).map(|n| t.items[n].id.clone());
     }
     let mut gone = drop.into_iter();
     t.items.retain(|_| !gone.next().unwrap_or_default());
+    true
 }
 
 /// Hand the conversation to another provider: it starts a new session with a summary.
@@ -6861,7 +6879,7 @@ pub(crate) mod tests {
 
     #[test]
     fn leo_closing_mid_turn_resumes_a_lead_once_unless_stopped_or_asking() {
-        let t = reopened(|_| {});
+        let t = reopened(|t| t.items.push(Item::new(Kind::Assistant, "looking")));
         assert_eq!((t.status, t.resume_text.as_deref()), (Status::Failed, Some(CUT_OFF)));
         assert!(t.resume_at.is_some_and(|at| at <= unix_now()));
         assert_eq!(t.items.last().unwrap().text, "Leo closed during this turn. It continues by itself");
@@ -6871,6 +6889,15 @@ pub(crate) mod tests {
         assert!(reopened(|t| t.items.push(Item::new(Kind::User, CUT_OFF))).resume_at.is_none());
         assert!(reopened(|t| t.session = None).resume_at.is_none());
         assert!(reopened(|t| t.parent = Some("p".into())).resume_at.is_none());
+    }
+
+    #[test]
+    fn a_message_the_agent_never_answered_is_sent_again_once_after_a_restart() {
+        let text = |t: Thread| t.resume_text;
+        assert_eq!(text(reopened(|_| {})).as_deref(), Some("first"));
+        assert_eq!(text(reopened(|t| t.items.push(Item::new(Kind::Notice, "Was due 09:00")))).as_deref(), Some("first"));
+        assert_eq!(text(reopened(|t| t.items.push(Item::new(Kind::Tool, "ls")))).as_deref(), Some(CUT_OFF));
+        assert_eq!(text(reopened(|t| t.items.insert(0, Item::new(Kind::Notice, RESUMING)))).as_deref(), Some(CUT_OFF));
     }
 
     #[test]
@@ -8195,6 +8222,50 @@ pub(crate) mod tests {
             assert_eq!(text, ["one", "Continuing with Claude", "two", "The check passed", "three", "Continuing with Codex"]);
             assert_eq!((t.context.start, t.context.collapses[0].from, t.context.collapses[0].to), (4, 2, 4));
             assert_eq!(t.read_to.as_deref(), Some(t.items[3].id.as_str()));
+        });
+    }
+
+    #[test]
+    fn an_old_chat_is_tidied_once_and_keeps_what_the_agent_still_sees() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let note = |text: &str| Item::new(Kind::Notice, text);
+        core.edit(&id, |t| {
+            t.items = vec![
+                note("Next turn uses gpt-x · High"), note("Next turn uses gpt-x · Low"), Item::new(Kind::User, "one"), Item::new(Kind::Assistant, "a"),
+                Item::new(Kind::User, "two"), Item::new(Kind::Assistant, "b"), Item::new(Kind::User, "three"),
+            ];
+            t.context.start = 4;
+        });
+        core.checkpoint(&id);
+        for _ in 0..2 {
+            core.store.flush();
+            core.edit(&id, |t| (t.items, t.loaded) = (vec![], false));
+            core.store.forget(&id);
+            core.ensure_loaded(&id);
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!((t.items.len(), t.items[t.context.start].text.as_str()), (5, "two"));
+        }
+        core.store.flush();
+        assert_eq!(core.store.load().thread(&id).unwrap().context.start, 2);
+    }
+
+    #[test]
+    fn tidying_keeps_a_switch_after_leo_moved_the_task_and_what_follows_a_collapse() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let note = |text: &str| Item::new(Kind::Notice, text);
+        core.edit(&id, |t| {
+            t.items = vec![
+                Item::new(Kind::User, "one"), note("Continuing with Claude"), Item::new(Kind::User, "two"), note("Claude hit its usage limit, so this task moved to Codex"),
+                Item::new(Kind::User, "two"), note("Next turn uses gpt-x · Low"), note("Continuing with Claude"), Item::new(Kind::User, "three"),
+            ];
+            t.context.collapses = vec![Collapse { from: 2, to: 5, summary: "s".into() }, Collapse { from: 5, to: 5, summary: "gone".into() }];
+            assert!(tidy_switches(t));
+            assert!(!tidy_switches(t));
+            assert_eq!(t.items.iter().filter(|i| i.text == "Continuing with Claude").count(), 2);
+            assert_eq!(t.context.collapses.iter().map(|c| (c.from, c.to)).collect::<Vec<_>>(), [(2, 4)]);
         });
     }
 
