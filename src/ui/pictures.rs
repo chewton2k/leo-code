@@ -86,8 +86,7 @@ impl Version {
 impl Facts {
     fn of(found: Option<&FileBytes>) -> Self {
         let Some(found) = found else { return Self { bytes: 0, pixels: None, look: Look::Missing } };
-        let reader = image::ImageReader::new(std::io::Cursor::new(&found.bytes)).with_guessed_format().ok();
-        let pixels = reader.and_then(|reader| reader.into_dimensions().ok()).map(|(width, height)| [width, height]);
+        let pixels = composer::upright_size(&found.bytes);
         let look = if found.bytes.starts_with(b"version https://git-lfs.github.com/spec/v1") {
             Look::Lfs
         } else if found.size > FILE_CAP || pixels.is_none_or(|size| size.iter().any(|&n| n == 0 || n > PIXELS_MAX)) {

@@ -25,6 +25,7 @@ mod composer;
 mod details;
 mod diff;
 mod drafts;
+mod draw;
 mod drawing;
 mod environments;
 mod git_history;
@@ -186,7 +187,8 @@ pub struct App {
     in_side_chat: bool,
     selection_bar: Option<selection::SelectionBar>,
     selection_press: Option<egui::Pos2>,
-    image_previews: HashMap<PathBuf, composer::ImagePreview>,
+    image_previews: HashMap<(PathBuf, u32), composer::ImagePreview>,
+    sketch: Option<draw::Sketch>,
     shown_files: HashMap<(String, PathBuf), media::Card>,
     media_viewer: Option<media::Viewer>,
     provider: Provider,
@@ -491,6 +493,7 @@ impl App {
             selection_bar: None,
             selection_press: None,
             image_previews: Default::default(),
+            sketch: None,
             shown_files: Default::default(),
             media_viewer: None,
             provider: settings.provider(),
@@ -1779,6 +1782,7 @@ impl eframe::App for App {
         self.poll_sound();
         self.sync_draft();
         let was_settings = self.show_settings;
+        self.sketch_ui(&ctx);
         let stop_shortcut = self.shortcuts(ui);
         self.palette_ui(&ctx);
         self.poll_cloning();
@@ -1808,7 +1812,7 @@ impl eframe::App for App {
         self.settings_modal(&ctx);
         self.removal_modal(&ctx);
         self.usage_ui(&ctx);
-        for id in ["usage-window", "issues", "import-project", "schedule-form", "pair-device", "add-mac", "remove-mac", "allow-terminal", "remove-device", "keep-attempt", "keep-conflicts", "comment-pull", "post-pull", sidebar::REMOVE] {
+        for id in ["usage-window", "issues", "import-project", "schedule-form", "pair-device", "add-mac", "remove-mac", "allow-terminal", "remove-device", "keep-attempt", "keep-conflicts", "comment-pull", "post-pull", draw::THROW_AWAY, sidebar::REMOVE] {
             linger(&ctx, egui::Id::new(id));
         }
         if let Some(text) = self.diag.take_copy() {

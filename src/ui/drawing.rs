@@ -189,8 +189,8 @@ fn formula(source: &str, inks: &Inks) -> Result<String, &'static str> {
     Ok(ratex_svg::render_to_svg(&list, &options))
 }
 
-fn raster(svg: &str, scale: f32, wide_letters: bool) -> Outcome {
-    use resvg::{tiny_skia, usvg};
+pub(super) fn letters(wide_letters: bool) -> resvg::usvg::Options<'static> {
+    use resvg::usvg;
     let mut options = usvg::Options {
         font_family: "Inter".into(),
         image_href_resolver: usvg::ImageHrefResolver { resolve_data: Box::new(|_, _, _| None), resolve_string: Box::new(|_, _| None) },
@@ -211,6 +211,12 @@ fn raster(svg: &str, scale: f32, wide_letters: bool) -> Outcome {
     fonts.set_serif_family("Inter");
     fonts.set_sans_serif_family("Inter");
     fonts.set_monospace_family("Inter");
+    options
+}
+
+fn raster(svg: &str, scale: f32, wide_letters: bool) -> Outcome {
+    use resvg::{tiny_skia, usvg};
+    let options = letters(wide_letters);
     let tree = usvg::Tree::from_str(svg, &options).map_err(|_| FAILED)?;
     let (width, height) = (tree.size().width(), tree.size().height());
     let scale = scale.min((PIXELS / (width * height)).sqrt()).min(SIDE / width.max(height));
@@ -221,7 +227,7 @@ fn raster(svg: &str, scale: f32, wide_letters: bool) -> Outcome {
     Ok((image, egui::vec2(width, height)))
 }
 
-fn hex(color: Color32) -> String {
+pub(super) fn hex(color: Color32) -> String {
     format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b())
 }
 

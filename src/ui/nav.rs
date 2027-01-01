@@ -172,7 +172,7 @@ impl App {
             let place = self.place();
             self.nav.record(place);
         }
-        let covered = self.palette.is_some() || self.usage_window.is_some() || self.import.is_some() || self.issues.is_some() || self.media_viewer.is_some() || drawing::is_big(ctx) || self.show_shortcuts;
+        let covered = self.palette.is_some() || self.usage_window.is_some() || self.import.is_some() || self.issues.is_some() || self.media_viewer.is_some() || self.sketch.is_some() || drawing::is_big(ctx) || self.show_shortcuts;
         if covered {
             return;
         }

@@ -417,19 +417,22 @@ pub(super) enum ImagePreview {
 
 pub(super) const FILE_CAP: u64 = 50 * 1024 * 1024;
 
-static DECODING: Mutex<()> = Mutex::new(());
+pub(super) static DECODING: Mutex<()> = Mutex::new(());
+const CHIP_PIXELS: u32 = 96;
+const TILE_PIXELS: u32 = 640;
 
 pub(super) fn decode_preview(path: &Path, max: u32) -> Option<egui::ColorImage> {
     let _decoding = DECODING.lock().ok()?;
+    decode(picture_bytes(path)?, max)
+}
+
+pub(super) fn picture_bytes(path: &Path) -> Option<Vec<u8>> {
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path).ok()?, FILE_CAP + 1), &mut bytes).ok()?;
-    if bytes.len() as u64 > FILE_CAP {
-        return None;
-    }
-    decode(bytes, max)
+    (bytes.len() as u64 <= FILE_CAP).then_some(bytes)
 }
 
 pub(super) fn decode_bytes(bytes: Vec<u8>, max: u32) -> Option<egui::ColorImage> {
@@ -437,15 +440,38 @@ pub(super) fn decode_bytes(bytes: Vec<u8>, max: u32) -> Option<egui::ColorImage>
     decode(bytes, max)
 }
 
+pub(super) fn upright(bytes: Vec<u8>, mut limits: image::Limits, most_pixels: u64) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
+    use image::ImageDecoder;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    limits.reserve(decoder.total_bytes()).ok()?;
+    if u64::from(width) * u64::from(height) > most_pixels {
+        return None;
+    }
+    let colors = decoder.icc_profile().ok().flatten().filter(|profile| profile.get(16..20) == Some(b"RGB ".as_slice()));
+    let turn = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(turn);
+    Some((image, colors))
+}
+
+pub(super) fn upright_size(bytes: &[u8]) -> Option<[u32; 2]> {
+    use image::{ImageDecoder, metadata::Orientation as O};
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    let turned = matches!(decoder.orientation(), Ok(O::Rotate90 | O::Rotate270 | O::Rotate90FlipH | O::Rotate270FlipH));
+    Some(if turned { [height, width] } else { [width, height] })
+}
+
 fn decode(bytes: Vec<u8>, max: u32) -> Option<egui::ColorImage> {
     // shortcut: GIF and WebP use system Preview until inline decoding is needed.
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(12_000);
     limits.max_image_height = Some(12_000);
     limits.max_alloc = Some(128 * 1024 * 1024);
-    reader.limits(limits);
-    let image = reader.decode().ok()?;
+    let (image, _) = upright(bytes, limits, u64::MAX)?;
     let image = if image.width() > max || image.height() > max { image.thumbnail(max, max) } else { image }.to_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw()))
 }
@@ -502,6 +528,10 @@ fn slash_source(provider: Provider, source: &str) -> &'static str {
 }
 
 pub(super) fn attachment_chip(ui: &mut Ui, glyph: &str, label: &str, tint: Color32, remove_label: &str) -> (egui::Response, bool) {
+    chip_with(ui, None, glyph, label, tint, remove_label)
+}
+
+fn chip_with(ui: &mut Ui, picture: Option<egui::load::SizedTexture>, glyph: &str, label: &str, tint: Color32, remove_label: &str) -> (egui::Response, bool) {
     let max_label = (ui.available_width() - 56.0).clamp(40.0, 220.0);
     let mut remove_clicked = false;
     let shown = Frame::new()
@@ -511,7 +541,10 @@ pub(super) fn attachment_chip(ui: &mut Ui, glyph: &str, label: &str, tint: Color
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(ico(glyph).size(12.5).color(tint));
+                match picture {
+                    Some(picture) => ui.add(egui::Image::from_texture(picture).fit_to_exact_size(egui::vec2(24.0, 16.0)).corner_radius(3)),
+                    None => ui.label(ico(glyph).size(12.5).color(tint)),
+                };
                 let shown = ui.scope(|ui| {
                     ui.set_max_width(max_label);
                     ui.add(egui::Label::new(RichText::new(label).font(medium(12.0)).color(if tint == p().link { p().link } else { p().muted })).truncate().selectable(false).sense(Sense::click()))
@@ -1051,11 +1084,11 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                 for path in paths {
-                    if self.image_chip(ui, &path) {
+                    if self.image_chip(ui, owner, &path) {
                         if let Some(draft) = images().get_mut(owner) {
                             draft.retain(|p| p != &path);
                         }
-                        self.image_previews.remove(&path);
+                        self.image_previews.remove(&(path, CHIP_PIXELS));
                         if edit_id == draft_id().with(owner) && owner.starts_with("side:") {
                             self.side_focus_composer = true;
                         } else {
@@ -1083,7 +1116,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
             for path in &paths {
-                if self.image_chip(ui, path) {
+                if self.image_chip(ui, owner, path) {
                     remove_image = Some(path.clone());
                 }
             }
@@ -1107,7 +1140,7 @@ impl App {
             if let Some(draft) = images().get_mut(owner) {
                 draft.retain(|p| p != &path);
             }
-            self.image_previews.remove(&path);
+            self.image_previews.remove(&(path, CHIP_PIXELS));
             self.focus_composer = true;
         }
         if let Some(key) = remove_paste {
@@ -1117,11 +1150,11 @@ impl App {
         }
     }
 
-    fn image_chip(&mut self, ui: &mut Ui, path: &Path) -> bool {
+    fn image_chip(&mut self, ui: &mut Ui, owner: &str, path: &Path) -> bool {
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-        let preview = self.image_previews.entry(path.to_owned()).or_insert_with(|| {
+        let preview = self.image_previews.entry((path.to_owned(), CHIP_PIXELS)).or_insert_with(|| {
             let path = path.to_owned();
-            ImagePreview::Loading(spawn_job(ui.ctx(), move || decode_preview(&path, 640)))
+            ImagePreview::Loading(spawn_job(ui.ctx(), move || decode_preview(&path, CHIP_PIXELS)))
         });
         if let ImagePreview::Loading(job) = preview {
             let loaded = job.lock().unwrap().take();
@@ -1133,12 +1166,11 @@ impl App {
             ImagePreview::Ready(Some(texture)) => Some(egui::load::SizedTexture::from_handle(texture)),
             _ => None,
         };
-        let (chip, removed) = attachment_chip(ui, icon::FILE, &name, p().muted, &format!("Remove {name}"));
-        let id = chip.id.with(("image-preview", path));
+        let (chip, removed) = chip_with(ui, texture, icon::FILE, &name, p().muted, &format!("Remove {name}"));
+        self.hot.insert("picture-chip", chip.rect);
         if chip.on_hover_text(&name).clicked() {
-            ui.data_mut(|d| d.insert_temp(id, true));
+            self.draw_on(ui.ctx(), owner, path);
         }
-        image_preview(ui, id, &name, path, texture, matches!(preview, ImagePreview::Loading(_)));
         removed
     }
 
@@ -1149,9 +1181,9 @@ impl App {
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
         let resp = resp.on_hover_text(name.as_ref());
         ui.painter().rect_filled(rect, 8, p().tint);
-        let preview = self.image_previews.entry(path.to_owned()).or_insert_with(|| {
+        let preview = self.image_previews.entry((path.to_owned(), TILE_PIXELS)).or_insert_with(|| {
             let path = path.to_owned();
-            ImagePreview::Loading(spawn_job(ui.ctx(), move || decode_preview(&path, 640)))
+            ImagePreview::Loading(spawn_job(ui.ctx(), move || decode_preview(&path, TILE_PIXELS)))
         });
         if let ImagePreview::Loading(job) = preview {
             let loaded = job.lock().unwrap().take();
@@ -1172,7 +1204,10 @@ impl App {
         if resp.clicked() {
             ui.data_mut(|d| d.insert_temp(id, true));
         }
-        image_preview(ui, id, &name, path, texture, matches!(preview, ImagePreview::Loading(_)));
+        let loading = matches!(preview, ImagePreview::Loading(_));
+        if image_preview(ui, id, &name, path, texture, loading, self.may_draw()) {
+            self.draw_copy(ui.ctx(), path.to_owned());
+        }
         if !removable {
             return false;
         }
@@ -2552,7 +2587,13 @@ fn mend_buttons(ui: &mut Ui, mend: Mend, provider: Provider, can_retry: bool) ->
     act
 }
 
-fn image_preview(ui: &mut Ui, id: egui::Id, name: &str, path: &Path, texture: Option<egui::load::SizedTexture>, loading: bool) {
+pub(super) fn open_in_preview(path: &Path) {
+    let path = path.to_owned();
+    std::thread::spawn(move || { let _ = std::process::Command::new("open").args(["-a", "Preview"]).arg(path).status(); });
+}
+
+fn image_preview(ui: &mut Ui, id: egui::Id, name: &str, path: &Path, texture: Option<egui::load::SizedTexture>, loading: bool, may_draw: bool) -> bool {
+    let mut draw = false;
     if ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
         let modal = egui::Modal::new(id).show(ui.ctx(), |ui| {
             if let Some(source) = texture {
@@ -2567,9 +2608,12 @@ fn image_preview(ui: &mut Ui, id: egui::Id, name: &str, path: &Path, texture: Op
             }
             ui.horizontal(|ui| {
                 ui.label(name);
+                if may_draw && texture.is_some() && ui.button("Draw").clicked() {
+                    draw = true;
+                    ui.close();
+                }
                 if cfg!(target_os = "macos") && ui.button("Open in Preview").clicked() {
-                    let path = path.to_owned();
-                    std::thread::spawn(move || { let _ = std::process::Command::new("open").args(["-a", "Preview"]).arg(path).status(); });
+                    open_in_preview(path);
                 }
                 if ui.button("Close").clicked() {
                     ui.close();
@@ -2581,6 +2625,7 @@ fn image_preview(ui: &mut Ui, id: egui::Id, name: &str, path: &Path, texture: Op
         }
     }
     linger(ui.ctx(), id);
+    draw
 }
 
 fn dismissed_failure(t: &Thread) -> egui::Id {

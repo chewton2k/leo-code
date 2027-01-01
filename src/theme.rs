@@ -443,6 +443,19 @@ pub fn strong(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("strong".into()))
 }
 
+pub const INKS: [(&str, Color32); 6] = [
+    ("Blue", Color32::from_rgb(0x2f, 0x7c, 0xf6)),
+    ("Red", Color32::from_rgb(0xf0, 0x34, 0x2c)),
+    ("Amber", Color32::from_rgb(0xf5, 0xa5, 0x24)),
+    ("Green", Color32::from_rgb(0x2f, 0xb4, 0x57)),
+    ("White", Color32::WHITE),
+    ("Black", Color32::BLACK),
+];
+
+pub fn marks(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("marks".into()))
+}
+
 pub fn medium(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("medium".into()))
 }
@@ -607,6 +620,9 @@ pub fn install(ctx: &egui::Context) {
     if system.is_some() {
         medium.insert(0, "sf-medium".into());
     }
+    let mut marks = medium.clone();
+    marks.insert(0, "inter-medium".into());
+    fonts.families.insert(FontFamily::Name("marks".into()), marks);
     let mut strong = medium.clone();
     if system.is_some() {
         strong.insert(0, "sf-strong".into());
