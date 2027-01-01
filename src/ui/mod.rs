@@ -24,6 +24,7 @@ mod compare;
 mod composer;
 mod details;
 mod diff;
+mod drafts;
 mod environments;
 mod git_history;
 mod history;
@@ -61,6 +62,8 @@ mod side_chat;
 mod sidebar;
 mod overview;
 mod sky;
+mod spelling;
+mod suggest;
 pub(crate) use sky::{render as sky_render, scene as sky_scene};
 mod sprites;
 pub(crate) use sprites::web_art;
@@ -163,6 +166,10 @@ pub struct App {
     draft_owner: Option<String>,
     /// Large pastes shown as chips in the draft, chip text to full text; expanded on send.
     pastes: HashMap<String, String>,
+    desk: drafts::Desk,
+    spell: spelling::Speller,
+    effort_pick: Option<(String, composer::Choice, Instant)>,
+    effort_note: Option<(egui::Id, &'static str, Instant)>,
     side_draft: String,
     side_drafts: HashMap<String, (String, HashMap<String, String>)>,
     side_draft_owner: Option<String>,
@@ -457,6 +464,10 @@ impl App {
             draft: String::new(),
             drafts: Default::default(),
             pastes: Default::default(),
+            desk: Default::default(),
+            spell: Default::default(),
+            effort_pick: None,
+            effort_note: None,
             side_draft: String::new(),
             side_drafts: Default::default(),
             side_draft_owner: None,
@@ -611,6 +622,7 @@ impl App {
             Ok(_) => {}
             Err(error) => app.toast_as(Tone::Bad, error),
         }
+        app.restore_drafts();
         app
     }
 
@@ -873,6 +885,9 @@ impl App {
         self.preview.stop_pointing();
         self.draft.clear();
         self.pastes.clear();
+        if let Some(owner) = &self.draft_owner {
+            self.desk.forget(owner);
+        }
     }
 
     fn can_copy(&self) -> bool {
@@ -905,6 +920,10 @@ impl App {
         if composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return;
         }
+        if self.draft_held() {
+            return;
+        }
+        self.settle_effort();
         if self.send_link(false) {
             return;
         }
@@ -1038,7 +1057,7 @@ impl App {
             return;
         }
         self.sync_draft();
-        if self.send_link(true) {
+        if self.draft_held() || self.send_link(true) {
             return;
         }
         if composer::has_images(self.draft_key()) || composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 || composer::is_leo_command(&self.draft) {
@@ -1606,7 +1625,7 @@ impl eframe::App for App {
         }
         // egui may surrender text focus while processing Escape, before shortcuts run.
         self.escape_text_edit = if raw.events.iter().any(first_escape) {
-            focused_text_edit(ctx)
+            focused_text_edit(ctx).or_else(|| self.desk.focused_button(ctx))
         } else {
             None
         };
@@ -1848,6 +1867,7 @@ impl eframe::App for App {
         }
         self.sidebar_toggle(ui);
         self.selection_bar_ui(&ctx);
+        self.terminal_bar_ui(&ctx);
         self.shortcuts_overlay(&ctx);
         self.draw_toasts(&ctx);
         self.leave_dialog(&ctx);
@@ -1855,6 +1875,8 @@ impl eframe::App for App {
         self.media_viewer_ui(&ctx);
         self.preview.settle(&ctx);
         self.navigate(&ctx, stage);
+        self.tick_drafts(&ctx);
+        self.tick_effort(&ctx);
         if self.draft_key() != self.draft_owner.as_deref() {
             ctx.request_repaint();
         }
@@ -1917,6 +1939,8 @@ impl eframe::App for App {
         self.stop_cloning();
         self.editor.flush_sync();
         self.save_editor_recovery();
+        self.save_drafts();
+        self.settle_effort();
         self.drawer_shells.clear();
         self.shells.clear();
         self.core.shutdown();

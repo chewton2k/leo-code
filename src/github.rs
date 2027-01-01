@@ -28,7 +28,7 @@ fn clip(text: &str, cap: usize) -> String {
 }
 
 /// Drops what a person reading the page would not see: control, zero-width, direction and tag characters, and escape codes.
-fn strip_invisible(text: &str) -> String {
+pub(crate) fn strip_invisible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {

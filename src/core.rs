@@ -20,6 +20,7 @@ pub(crate) mod pr_helper;
 mod review;
 mod run;
 mod settle;
+pub(crate) mod suggest;
 pub(crate) mod schedule;
 mod turn;
 pub(crate) use review::{Finding, REVIEW_FIX, ReviewData, ReviewFile, Severity, count_words, model_maker, off_limits, reviewer_for, severity_counts};
@@ -702,6 +703,7 @@ pub struct Core {
     settled_pulls: Mutex<Vec<(String, u64)>>,
     /// Async steer failures waiting for the UI to toast on the matching open thread. Not persisted.
     steer_notes: Mutex<Vec<(String, String)>>,
+    suggestions: Mutex<suggest::Suggestions>,
     reviews: Mutex<HashSet<String>>,
     checking: Mutex<HashMap<String, String>>,
     pr_helpers: Mutex<pr_helper::Sessions>,
@@ -848,6 +850,7 @@ impl Core {
             pulls: Mutex::default(),
             settled_pulls: Mutex::default(),
             steer_notes: Mutex::default(),
+            suggestions: Mutex::default(),
             reviews: Mutex::default(),
             checking: Mutex::default(),
             pr_helpers: Mutex::default(),

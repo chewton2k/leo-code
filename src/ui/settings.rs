@@ -42,7 +42,7 @@ fn shortcut_group(bound: &Bound) -> usize {
     match bound {
         Bound::Set(Action::NewThread | Action::Threads | Action::Waiting | Action::Agents | Action::Filter, ..)
         | Bound::Fixed("Ctrl+Tab" | "Ctrl+Shift+Tab") => 0,
-        Bound::Set(Action::SendQueued | Action::Files | Action::Symbols | Action::Find | Action::PrevPrompt | Action::NextPrompt | Action::Details, ..)
+        Bound::Set(Action::SendQueued | Action::ThinkMore | Action::ThinkLess | Action::Files | Action::Symbols | Action::Find | Action::PrevPrompt | Action::NextPrompt | Action::Details, ..)
         | Bound::Fixed("⌘↵" | "esc") => 1,
         Bound::Set(Action::OpenProject | Action::Pulls | Action::Issues | Action::Changes | Action::Terminal | Action::Settings | Action::Palette | Action::Sidebar | Action::Shortcuts, ..)
         | Bound::Fixed(_) => 2,
@@ -2971,6 +2971,8 @@ impl App {
                         (true, false) => "⌘↵ sends into the running turn; ↵ queues",
                     };
                     choice_setting(ui, false, "While agent is working", note, &mut next.steer_mid_turn, &DEFAULTS.steer_mid_turn, &[(false, "Queue"), (true, "Steer")]);
+                    switch_setting(ui, false, "Check spelling", "", &mut next.check_spelling, DEFAULTS.check_spelling);
+                    switch_setting(ui, false, "Suggest my next message", "Uses a little of your plan after each reply", &mut next.suggest_next, DEFAULTS.suggest_next);
                 });
                 section(ui, "Threads", |ui| {
                     let first = (&DEFAULTS.model, &DEFAULTS.effort);
@@ -3012,6 +3014,8 @@ impl App {
                     self.core.save_settings(crate::state::Settings {
                         send_on_enter: next.send_on_enter,
                         steer_mid_turn: next.steer_mid_turn,
+                        check_spelling: next.check_spelling,
+                        suggest_next: next.suggest_next,
                         separate_copy: next.separate_copy,
                         terse_replies: next.terse_replies,
                         auto_continue: next.auto_continue,

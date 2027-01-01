@@ -392,7 +392,7 @@ impl App {
             ui.add(egui::TextEdit::singleline(&mut view.query).frame(Frame::NONE).hint_text("Search models").desired_width(f32::INFINITY))
         }).inner;
         ui.separator();
-        if std::mem::take(&mut view.focus) && ui.is_enabled() {
+        if ui.is_enabled() && std::mem::take(&mut view.focus) {
             search.request_focus();
         }
         if view.auto && view.query.trim().is_empty() {
@@ -772,6 +772,7 @@ mod tests {
         picker.app.model = AUTO.into();
         picker.settle();
         picker.click("model-chip");
+        picker.settle();
         picker.frame(vec![egui::Event::Text("sonnet".into())]);
         picker.settle();
         picker.click("picker-model");

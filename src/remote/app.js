@@ -76,6 +76,7 @@ const sendBtn = byId("send-btn");
 const modelChip = byId("model-chip");
 const composerHint = byId("composer-hint");
 const pendingEl = byId("pending-files");
+const keyRowEl = byId("key-row");
 const noteEl = byId("note");
 const noteText = byId("note-text");
 const noteClose = byId("note-close");
@@ -119,7 +120,37 @@ const openJobReports = new Set();
 const foldedTools = new Set();
 const promotedGroups = new Set();
 const sending = new Set();
-const unsent = new Map();
+const KEY_TEXT = /-----BEGIN [^\n-]*PRIVATE KEY(?: BLOCK)?-----(?=[\s\S]*?[A-Za-z0-9+/=]{16})[\s\S]*?(?:-----END [^\n]*?-----|$)|(^|[^\w-])(?:sk-|sk_live_|rk_live_|gh[oprsu]_|github_pat_|xox[abprs]-|AIza|AKIA)[\w-]{16,}/g;
+
+class SavedDrafts extends Map {
+  set(key, text) {
+    super.delete(key);
+    super.set(key, text);
+    this.save();
+    return this;
+  }
+
+  delete(key) {
+    const had = super.delete(key);
+    this.save();
+    return had;
+  }
+
+  save() {
+    const kept = [...this].filter(([key, text]) => text && !key.startsWith("name ")).slice(-200);
+    store("leo-drafts", kept.map(([key, text]) => [key, text.replace(KEY_TEXT, "$1[key not saved]")]));
+  }
+
+  load() {
+    const saved = recall("leo-drafts");
+    for (const [key, text] of Array.isArray(saved) ? saved : []) super.set(key, text);
+  }
+}
+const unsent = new SavedDrafts();
+unsent.load();
+const keptKeys = new Map();
+const heldAnswers = new Map();
+let heldKeys = null;
 const built = new Map();
 const scrolled = new Map();
 const pendingFiles = new Map();
@@ -1863,11 +1894,89 @@ function updateComposerControls(animateLayout) {
   composerHint.textContent = hint;
   composerHint.hidden = !hint;
   sendBtn.classList.remove("is-sending");
-  sendBtn.disabled = uploading || (!inThread && sending.has("send" + key));
+  if (heldKeys && heldKeys.key !== key) holdKeys(null);
+  sendBtn.disabled = uploading || Boolean(heldKeys) || (!inThread && sending.has("send" + key));
   attachBtn.hidden = remote;
   attachBtn.disabled = remote || list.length >= MAX_FILES;
   renderPendingFiles(key);
   syncComposerLayout(Boolean(animateLayout));
+}
+
+async function keysIn(slot, text) {
+  if (text.search(KEY_TEXT) < 0) return [];
+  const found = (await api("/api/secrets", { text })).secrets || [];
+  return found.filter((secret) => !keptKeys.get(slot)?.has(secret.text));
+}
+
+function keepKeys(slot, found) {
+  keptKeys.set(slot, new Set([...(keptKeys.get(slot) || []), ...found.map((secret) => secret.text)]));
+}
+
+function withoutKeys(text, found) {
+  return found.reduce((left, secret) => left.split(secret.text).join("[key removed]"), text);
+}
+
+function keyQuestion(found, remove, keep) {
+  const words = el("p", "key-words");
+  words.append(icon("warning"), el("span", "", found.length > 1 ? `${found.length} things look like secret keys` : "This looks like a secret key"));
+  if (found.length === 1) words.append(el("code", "", found[0].label));
+  const row = el("div", "actions approval-actions");
+  row.append(button("Remove", "primary", remove), button("Keep", "", keep));
+  return [words, row];
+}
+
+function holdKeys(held) {
+  heldKeys = held;
+  keyRowEl.hidden = !held;
+  if (!held) return keyRowEl.replaceChildren();
+  const { key, found } = held;
+  keyRowEl.replaceChildren(...keyQuestion(found, () => {
+    message.value = withoutKeys(message.value, found);
+    unsent.set(key, message.value);
+    holdKeys(null);
+    updateComposerControls(true);
+    message.focus();
+  }, () => {
+    keepKeys(key, found);
+    holdKeys(null);
+    updateComposerControls(true);
+  }));
+}
+
+async function sendAnswers(item, control) {
+  const slots = item.questions.map((_, index) => item.id + index);
+  const chosen = picked.get(`${activeMac()}:${current}:${item.id}`);
+  const answers = slots.map((slot, index) => {
+    const own = (typed.get(slot) || "").trim();
+    return own ? [...chosen[index], own] : chosen[index];
+  });
+  if (answers.some((a) => !a.length)) return note("Answer every question first.", "error");
+  const thread = current;
+  const macId = activeMac();
+  const written = () => slots.map((slot) => typed.get(slot) || "").join("\n\n");
+  const text = written();
+  if (text.search(KEY_TEXT) >= 0) {
+    control.disabled = true;
+    try {
+      const found = await keysIn(item.id, text);
+      if (written() !== text || current !== thread || activeMac() !== macId) return;
+      if (found.length) {
+        heldAnswers.set(item.id, found);
+        return redrawThread();
+      }
+    } catch (error) {
+      return error === 401 ? signedOut() : note("That did not go through. Try again.", "error");
+    } finally {
+      control.disabled = false;
+    }
+  }
+  reply(item, { answers }, control, thread, macId);
+}
+
+function redrawThread() {
+  if (!activeThread) return;
+  shown = "";
+  showThread({ thread: activeThread, items, rev });
 }
 
 function formatBytes(bytes) {
@@ -6013,20 +6122,34 @@ function questions(card, item) {
     own.placeholder = "Or type an answer";
     own.setAttribute("aria-label", question.question);
     own.value = typed.get(slot) || "";
-    own.addEventListener("input", () => typed.set(slot, own.value));
+    own.addEventListener("input", () => {
+      typed.set(slot, own.value);
+      if (heldAnswers.delete(item.id)) {
+        card.querySelector(".key-question")?.remove();
+        send.disabled = sending.has(item.id);
+      }
+    });
     card.append(choices, own);
   });
   const row = el("div", "actions approval-actions");
   const skip = button("Skip", "", () => reply(item, { allow: false }, skip));
-  const send = button("Send answer", "primary", () => {
-    const answers = item.questions.map((question, index) => {
-      const own = (typed.get(item.id + index) || "").trim();
-      return own ? [...chosen[index], own] : chosen[index];
-    });
-    if (answers.some((a) => !a.length)) note("Answer every question first.", "error");
-    else reply(item, { answers }, send);
-  });
+  const send = button("Send answer", "primary", () => sendAnswers(item, send));
   send.disabled = skip.disabled = sending.has(item.id);
+  const held = heldAnswers.get(item.id);
+  if (held) {
+    const ask = el("div", "key-question");
+    const settle = (change) => () => {
+      change();
+      heldAnswers.delete(item.id);
+      redrawThread();
+    };
+    ask.append(...keyQuestion(held, settle(() => item.questions.forEach((_, index) => {
+      const slot = item.id + index;
+      if (typed.has(slot)) typed.set(slot, withoutKeys(typed.get(slot), held));
+    })), settle(() => keepKeys(item.id, held))));
+    card.append(ask);
+    send.disabled = true;
+  }
   row.append(skip, send);
   card.append(row);
 }
@@ -11302,6 +11425,10 @@ function signedOut(reason) {
     route();
     return;
   }
+  if (reason === "manual") {
+    unsent.clear();
+    unsent.save();
+  }
   clearTimeout(timer);
   round += 1;
   token = "";
@@ -12129,6 +12256,21 @@ composer.addEventListener("submit", async (event) => {
     return;
   }
   if (tooLong(text)) return note("That message is too long to send from here.", "error");
+  if (text.search(KEY_TEXT) >= 0) {
+    let found;
+    try {
+      found = await keysIn(key, text);
+    } catch (error) {
+      return error === 401 ? signedOut() : note("That did not go through. Try again.", "error");
+    }
+    if (draftKey() !== key || message.value.trim() !== text) return;
+    if (found.length) {
+      if (altMode) note("");
+      holdKeys({ key, found });
+      updateComposerControls(true);
+      return;
+    }
+  }
 
   if (view.name === "new") {
     if (altMode) note("");
@@ -12150,6 +12292,7 @@ composer.addEventListener("submit", async (event) => {
       const made = await api(`${apiBaseForMac(macId)}/projects/${encodeURIComponent(projectId)}/threads`, body);
       draft = null;
       unsent.delete(key);
+      keptKeys.delete(key);
       folderChoices.delete(key);
       clearSentFiles(key, sentLocalIds);
       sending.delete("send" + key);
@@ -12201,7 +12344,8 @@ composer.addEventListener("submit", async (event) => {
   pendingOutbound.set(thread, list);
 
   draft = null;
-  unsent.delete(thread);
+  unsent.delete(key);
+  keptKeys.delete(key);
   clearSentFiles(thread, sentLocalIds);
   if (current === thread) {
     message.value = "";
@@ -12228,8 +12372,8 @@ composer.addEventListener("submit", async (event) => {
   const nextOut = curOut.filter((o) => o.id !== reqId);
   if (nextOut.length) pendingOutbound.set(thread, nextOut);
   else pendingOutbound.delete(thread);
-  if (!unsent.get(thread)) {
-    unsent.set(thread, savedDraftText);
+  if (!unsent.get(key)) {
+    unsent.set(key, savedDraftText);
     if (current === thread && !message.value) {
       message.value = savedDraftText;
       updateComposerControls(true);
@@ -12244,6 +12388,10 @@ message.addEventListener("input", () => {
   const key = draftKey();
   if (key) unsent.set(key, message.value);
   if (!message.value) draft = null;
+  if (heldKeys) {
+    holdKeys(null);
+    updateComposerControls(false);
+  }
   syncComposerLayout(true);
 });
 window.addEventListener("popstate", () => {

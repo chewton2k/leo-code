@@ -44,6 +44,15 @@ enum DraftKey {
     NewThread(String, String),
 }
 
+impl DraftKey {
+    fn owner(&self) -> String {
+        match self {
+            Self::Thread(mac, id) => format!("{mac}:{id}"),
+            Self::NewThread(mac, id) => format!("{mac}:new:{id}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct RemoteDraft {
     text: String,
@@ -1738,7 +1747,7 @@ impl App {
             if dismiss && let Some(d) = self.remote_ui.drafts.get_mut(&key) {
                 d.error = None;
             }
-            if retry {
+            if retry && !self.remote_held(&key) {
                 self.submit_remote_new_thread(mac_id, project_id);
             }
         }
@@ -1777,6 +1786,11 @@ impl App {
                 }
                 let entry = self.remote_ui.drafts.entry(key.clone()).or_default();
                 let before = entry.text.clone();
+                let owner = key.owner();
+                if before.is_empty() {
+                    self.desk.forget(&owner);
+                }
+                let secret = !sending && self.desk.secret_row(ui, &owner, edit_id, &mut entry.text, &mut HashMap::new(), self.escape_text_edit);
                 let edit = egui::TextEdit::multiline(&mut entry.text)
                     .id(edit_id)
                     .hint_text(RichText::new(format!("Describe the task on {}", snap.mac.name)).font(writing(15.0)).color(p().faint))
@@ -1799,13 +1813,15 @@ impl App {
                         ui.add(egui::Label::new(tag(&format!("No provider on {}", snap.mac.name))).truncate());
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let enabled = has_draft && !offline && !sending && choice.is_some();
+                        let enabled = has_draft && !secret && !offline && !sending && choice.is_some();
                         let tip = if sending {
                             "Starting thread…"
                         } else if offline {
                             "Offline"
                         } else if choice.is_none() {
                             "No provider enabled on the other Mac"
+                        } else if secret {
+                            super::drafts::CHOOSE_FIRST
                         } else {
                             "Start thread"
                         };
@@ -1826,7 +1842,7 @@ impl App {
         if let Some(new_choice) = picked_choice {
             self.remote_ui.new_choices.insert((mac_id.to_string(), project_id.to_string()), new_choice);
         }
-        if send_now {
+        if send_now && !self.remote_held(&key) {
             self.submit_remote_new_thread(mac_id, project_id);
         }
     }
@@ -2087,6 +2103,10 @@ impl App {
         });
     }
 
+    fn remote_held(&mut self, key: &DraftKey) -> bool {
+        self.remote_ui.drafts.get(key).is_some_and(|draft| self.desk.holds(&key.owner(), &draft.text, &HashMap::new()))
+    }
+
     fn remote_composer(&mut self, ui: &mut Ui, snap: &MacSnapshot, mac_id: &str, thread_id: &str, tr: &RemoteTranscript, offline: bool) {
         let key = DraftKey::Thread(mac_id.to_string(), thread_id.to_string());
         let edit_id = egui::Id::new(("remote-draft", mac_id, thread_id));
@@ -2104,7 +2124,7 @@ impl App {
             if dismiss && let Some(d) = self.remote_ui.drafts.get_mut(&key) {
                 d.error = None;
             }
-            if retry {
+            if retry && !self.remote_held(&key) {
                 self.submit_remote_message(mac_id, thread_id, last_steer, true);
             }
         }
@@ -2149,6 +2169,11 @@ impl App {
                 }
                 let entry = self.remote_ui.drafts.entry(key.clone()).or_default();
                 let before = entry.text.clone();
+                let owner = key.owner();
+                if before.is_empty() {
+                    self.desk.forget(&owner);
+                }
+                let secret = !sending && self.desk.secret_row(ui, &owner, edit_id, &mut entry.text, &mut HashMap::new(), self.escape_text_edit);
                 let edit = egui::TextEdit::multiline(&mut entry.text)
                     .id(edit_id)
                     .hint_text(RichText::new(format!("Message this agent on {}", snap.mac.name)).font(writing(15.0)).color(p().faint))
@@ -2162,7 +2187,7 @@ impl App {
                     entry.msg_id.clear();
                 }
                 let has_draft = !entry.text.trim().is_empty();
-                let can_send = has_draft && !offline && !sending;
+                let can_send = has_draft && !secret && !offline && !sending;
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.set_min_height(32.0);
@@ -2192,7 +2217,7 @@ impl App {
                             if steer_first {
                                 let now = icon_button(ui, icon::LIGHTNING, "Send now", true, can_send)
                                     .on_hover_text("Send now: delivered after the agent's current step")
-                                    .on_disabled_hover_text(if sending { "Sending…" } else if offline { "Offline" } else { "Write a message to send" });
+                                    .on_disabled_hover_text(if sending { "Sending…" } else if offline { "Offline" } else if secret { super::drafts::CHOOSE_FIRST } else { "Write a message to send" });
                                 if now.clicked() {
                                     send_mode = Some(true);
                                 }
@@ -2202,7 +2227,7 @@ impl App {
                             } else {
                                 let queue = icon_button(ui, icon::ARROW_UP, "Queue", true, can_send)
                                     .on_hover_text("Queue for after this turn")
-                                    .on_disabled_hover_text(if sending { "Sending…" } else if offline { "Offline" } else { "Write a message to queue" });
+                                    .on_disabled_hover_text(if sending { "Sending…" } else if offline { "Offline" } else if secret { super::drafts::CHOOSE_FIRST } else { "Write a message to queue" });
                                 if queue.clicked() {
                                     send_mode = Some(false);
                                 }
@@ -2219,7 +2244,7 @@ impl App {
                         } else {
                             let send = icon_button(ui, icon::ARROW_UP, if sending { "Sending…" } else { "Send" }, true, can_send)
                                 .on_hover_text("Send")
-                                .on_disabled_hover_text(if sending { "Sending…" } else if offline { "Offline" } else { "Write a message to send" });
+                                .on_disabled_hover_text(if sending { "Sending…" } else if offline { "Offline" } else if secret { super::drafts::CHOOSE_FIRST } else { "Write a message to send" });
                             if send.clicked() {
                                 send_mode = Some(false);
                             }
@@ -2236,7 +2261,9 @@ impl App {
         if stop_now {
             self.submit_remote_stop(mac_id, thread_id);
         }
-        if let Some(steer) = send_mode {
+        if let Some(steer) = send_mode
+            && !self.remote_held(&key)
+        {
             self.submit_remote_message(mac_id, thread_id, steer, false);
         }
     }
@@ -2279,6 +2306,7 @@ impl App {
         let mut stop_now = false;
         let mut dismiss_err = false;
         let ui_key = egui::Id::new(("remote-answers", mac_id, thread_id, item_id));
+        let owner = format!("{mac_id}:{item_id}:{step}");
         let idle = !terminal_focused && ui.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none());
         if idle && !sending && !decided {
             const DIGITS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
@@ -2357,6 +2385,8 @@ impl App {
                     }
                 }
                 let (picked, typed) = &mut chosen[step];
+                let secret = !sending && !decided
+                    && self.desk.secret_row(ui, &owner, ui_key.with(("typed", step)), typed, &mut HashMap::new(), self.escape_text_edit);
                 let field = ui.add(
                     text_field(egui::TextEdit::singleline(typed))
                         .id(ui_key.with(("typed", step)))
@@ -2368,7 +2398,7 @@ impl App {
                     picked.clear();
                 }
                 forward |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let ready = !picked.is_empty() || !typed.trim().is_empty();
+                let ready = !secret && (!picked.is_empty() || !typed.trim().is_empty());
                 ui.horizontal(|ui| {
                     ui.set_min_height(32.0);
                     let stopping = tr.summary.status == Status::Stopping || stop_sending;
@@ -2386,6 +2416,7 @@ impl App {
                             "Next"
                         };
                         let send = ui.add_enabled(ready && !sending && !decided, primary_button(send_label));
+                        let send = if secret { send.on_disabled_hover_text(super::drafts::CHOOSE_FIRST) } else { send };
                         self.hot.insert("question-send", send.rect);
                         forward |= send.clicked();
                         skip = !sending && !decided && ui.button("Skip").on_hover_text("Tell the agent to decide").clicked();
@@ -2393,6 +2424,7 @@ impl App {
                     });
                 });
             });
+        forward = forward && !self.desk.holds(&owner, &chosen[step].1, &HashMap::new());
         let answered = |(picked, typed): &(Vec<String>, String)| !picked.is_empty() || !typed.trim().is_empty();
         let mut next_step = step;
         let mut send_answers: Option<Option<Vec<Vec<String>>>> = None;

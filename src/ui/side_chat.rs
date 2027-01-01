@@ -34,6 +34,20 @@ impl App {
         ctx.request_repaint();
     }
 
+    pub(super) fn side_box_last(&self, ctx: &egui::Context) -> bool {
+        self.show_changes && self.editor.tab == changes::RightTab::SideChat
+            && self.thread.as_deref().is_some_and(|source| ctx.data(|d| d.get_temp::<String>(composer::draft_id())) == Some(side_draft_key(source)))
+    }
+
+    pub(super) fn add_to_side_chat(&mut self, ctx: &egui::Context, label: &str, full: String) {
+        let Some(source) = self.thread.clone() else { return };
+        let edit_id = side_edit_id(&source);
+        let at = composer::cursor_in(ctx, edit_id, &self.side_draft);
+        let at = composer::place_chip(&mut self.side_draft, &mut self.side_pastes, at, label, full);
+        composer::cursor_to(ctx, edit_id, at);
+        self.side_focus_composer = true;
+    }
+
     pub(super) fn sync_side_draft(&mut self) {
         if self.side_draft_owner == self.thread {
             return;
@@ -56,6 +70,10 @@ impl App {
 
     pub(super) fn side_chat_send(&mut self) {
         self.sync_side_draft();
+        if self.side_draft_held() {
+            return;
+        }
+        self.settle_effort();
         if composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return;
         }
@@ -91,13 +109,22 @@ impl App {
         }
         let images = composer::take_images(Some(&owner));
         self.core.send_with(&side_id, &text, images);
+        self.desk.forget(&owner);
         self.side_draft.clear();
         self.side_pastes.clear();
         self.side_focus_composer = true;
     }
 
+    fn side_draft_held(&mut self) -> bool {
+        let Some(source) = &self.thread else { return false };
+        self.desk.holds(&side_draft_key(source), &self.side_draft, &self.side_pastes)
+    }
+
     pub(super) fn side_chat_steer(&mut self) {
         self.sync_side_draft();
+        if self.side_draft_held() {
+            return;
+        }
         let Some(source) = self.thread.clone() else { return };
         let owner = side_draft_key(&source);
         if composer::has_images(Some(&owner)) || composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
@@ -122,6 +149,7 @@ impl App {
         }
         match self.core.steer(&side_id, &text) {
             Ok(()) => {
+                self.desk.forget(&owner);
                 self.side_draft.clear();
                 self.side_pastes.clear();
                 self.side_focus_composer = true;
@@ -215,6 +243,7 @@ impl App {
             self.core.trash_side_chat(&source_id);
             let owner = side_draft_key(&source_id);
             composer::take_images(Some(&owner));
+            self.desk.forget(&owner);
             self.side_draft.clear();
             self.side_pastes.clear();
             self.side_focused = None;
@@ -338,11 +367,13 @@ impl App {
         let names = skills.iter().flat_map(|list| list.iter()).map(|skill| skill.name.as_str()).collect();
         let (enter_sends, steer_mid_turn) = {
             let st = self.core.lock();
+            self.spell.on = st.settings.check_spelling;
             (st.settings.send_on_enter, st.settings.steer_mid_turn)
         };
-        let mut choice = t.map(|t| composer::shown_choice(&self.core.lock(), t)).unwrap_or_else(|| {
+        let mut choice = t.map(|t| self.thread_choice(t)).unwrap_or_else(|| {
             self.side_choice.clone().unwrap_or_else(|| side_default_choice(&self.core))
         });
+        let shown_choice = choice.clone();
 
         Frame::new()
             .fill(p().raised)
@@ -362,6 +393,11 @@ impl App {
                     ui.data_mut(|d| d.insert_temp(composer::draft_id(), owner.clone()));
                 }
                 let composing = composer::ime_composing_for(ui, edit_id);
+                if focused && !composing && self.side_draft.is_empty()
+                    && let Some(next) = self.think(ui.ctx(), edit_id, busy, &choice)
+                {
+                    self.pick_effort(t, next, &mut choice);
+                }
                 let plain_enter_sends = (busy || enter_sends)
                     && !composing
                     && focused
@@ -369,6 +405,10 @@ impl App {
                 let cmd_enter_sends = focused
                     && ui.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::Enter)));
 
+                let secret = self.desk.secret_row(ui, &owner, edit_id, &mut self.side_draft, &mut self.side_pastes, self.escape_text_edit);
+                if !secret {
+                    self.desk.from_disk(ui, &owner, &self.side_draft, &self.side_pastes);
+                }
                 let files = composer::take_pasted(&owner);
                 if !files.is_empty() {
                     self.attach_to_side(ui.ctx(), &owner, &root, edit_id, files);
@@ -389,9 +429,11 @@ impl App {
                 }
 
                 composer::handle_chip_keys(ui, edit_id, &mut self.side_draft, &mut self.side_pastes, composing);
-                let pastes = &self.side_pastes;
+                let (pastes, spell) = (&self.side_pastes, &self.spell);
+                let after_cursor = focused.then(|| super::spelling::after_cursor(ui.ctx(), edit_id, &self.side_draft));
                 let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, width: f32| {
                     let mut job = composer::draft_layout(buf.as_str(), pastes, &names, false, p().text, width);
+                    spell.underline(&mut job, pastes, after_cursor);
                     job.keep_trailing_whitespace = true;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
@@ -403,18 +445,22 @@ impl App {
                     .desired_rows(2)
                     .frame(egui::Frame::NONE)
                     .desired_width(f32::INFINITY);
-                egui::ScrollArea::vertical().id_salt(("side-draft", source_id)).max_height(132.0).min_scrolled_height(0.0).show(ui, |ui| {
-                    let resp = ui.add(edit);
-                    self.hot.insert("side-chat-input", resp.rect);
-                });
+                let edited = egui::ScrollArea::vertical().id_salt(("side-draft", source_id)).max_height(132.0).min_scrolled_height(0.0).show(ui, |ui| edit.show(ui)).inner;
+                self.hot.insert("side-chat-input", edited.response.response.rect);
+                if self.spell.menu(ui, edit_id, &edited, &mut self.side_draft, &self.side_pastes) {
+                    self.side_focus_composer = true;
+                }
+                self.spell.check(ui.ctx(), edit_id, &self.side_draft, &self.side_pastes, composing);
 
                 let has_images = composer::has_images(Some(&owner));
-                let has_draft = !self.side_draft.trim().is_empty() || has_images;
+                let has_draft = !secret && (!self.side_draft.trim().is_empty() || has_images);
+                let why = if secret { super::drafts::CHOOSE_FIRST } else { "Write a message to send" };
                 let narrow = ui.available_width() < 250.0;
                 let approve = t.map_or(Approve::Everywhere, |t| Approve::Thread(&t.id));
                 if narrow {
                     ui.horizontal(|ui| {
                         self.pick_for(ui, &mut choice, approve);
+                        self.effort_note_ui(ui, edit_id);
                     });
                 }
                 ui.horizontal(|ui| {
@@ -432,6 +478,7 @@ impl App {
                     }
                     if !narrow {
                         self.pick_for(ui, &mut choice, approve);
+                        self.effort_note_ui(ui, edit_id);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -443,7 +490,8 @@ impl App {
                                 self.core.stop_only(&t.id);
                             }
                             let send = icon_button(ui, icon::ARROW_UP, "Queue", true, has_draft)
-                                .on_hover_text("Queue for after this turn");
+                                .on_hover_text("Queue for after this turn")
+                                .on_disabled_hover_text(why);
                             self.hot.insert("side-chat-send", send.rect);
                             if send.clicked() {
                                 self.side_chat_send();
@@ -451,7 +499,8 @@ impl App {
                         } else {
                             let blocked = t.is_some_and(|t| !t.loaded);
                             let send = icon_button(ui, icon::ARROW_UP, "Send", true, has_draft && !blocked)
-                                .on_hover_text("Send");
+                                .on_hover_text("Send")
+                                .on_disabled_hover_text(if blocked { "Loading this thread…" } else { why });
                             self.hot.insert("side-chat-send", send.rect);
                             if send.clicked() {
                                 self.side_chat_send();
@@ -470,7 +519,7 @@ impl App {
             });
 
         if let Some(t) = t {
-            self.apply_choice(t, &choice);
+            self.keep_choice(t, &shown_choice, &choice);
         } else {
             self.side_choice = Some(choice);
         }

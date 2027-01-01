@@ -25,6 +25,8 @@ pub enum Action {
     Shortcuts,
     Details,
     SendQueued,
+    ThinkMore,
+    ThinkLess,
 }
 
 pub enum Bound {
@@ -99,6 +101,8 @@ pub fn overlay_groups() -> [(&'static str, Vec<&'static (Bound, &'static str)>);
                 find_action(Action::Find),
                 find_action(Action::PrevPrompt),
                 find_action(Action::NextPrompt),
+                find_action(Action::ThinkMore),
+                find_action(Action::ThinkLess),
                 find_action(Action::Details),
                 find_fixed("esc"),
             ],
@@ -133,6 +137,8 @@ pub const SHORTCUTS: &[(Bound, &str)] = &[
     (Bound::Set(Action::Find, SHIFT_CMD, Key::F), "Find in this thread"),
     (Bound::Set(Action::PrevPrompt, ALT_CMD, Key::ArrowUp), "Previous message of yours"),
     (Bound::Set(Action::NextPrompt, ALT_CMD, Key::ArrowDown), "Next message of yours"),
+    (Bound::Set(Action::ThinkMore, M::SHIFT, Key::ArrowUp), "Think more, while the message is empty"),
+    (Bound::Set(Action::ThinkLess, M::SHIFT, Key::ArrowDown), "Think less, while the message is empty"),
     (Bound::Fixed("Ctrl+Tab"), "Next thread"),
     (Bound::Fixed("Ctrl+Shift+Tab"), "Previous thread"),
     (Bound::Set(Action::Shortcuts, M::COMMAND, Key::Slash), "Toggle shortcuts"),
@@ -302,6 +308,8 @@ mod tests {
         assert_eq!(keys.label(Action::Symbols), "⇧⌘O");
         assert_eq!(keys.label(Action::PrevPrompt), "⌥⌘↑");
         assert_eq!(keys.label(Action::Terminal), "⌃`");
+        assert_eq!((keys.label(Action::ThinkMore), keys.label(Action::ThinkLess)), ("⇧↑".to_owned(), "⇧↓".to_owned()));
+        assert!(keys.refusal(Action::Changes, chord(M::SHIFT, Key::ArrowLeft)).is_some());
     }
 
     #[test]

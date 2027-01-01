@@ -2922,6 +2922,43 @@ main.pairing-screen > .loading-preview {
   text-align: center;
 }
 
+.key-question {
+  display: grid;
+  gap: 10px;
+}
+
+.key-question[hidden] {
+  display: none;
+}
+
+#key-row {
+  padding: 12px;
+  background: var(--raised);
+  border: 1px solid var(--card-line);
+  border-radius: 18px;
+  box-shadow: 0 3px 12px var(--shadow);
+}
+
+.key-words {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 0;
+}
+
+.key-words svg {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  color: var(--warn);
+}
+
+.key-words code {
+  color: var(--faint);
+  font-size: 12px;
+}
+
 #pending-files {
   display: flex;
   align-items: center;

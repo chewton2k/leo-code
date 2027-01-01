@@ -375,6 +375,7 @@ mod tests {
     #[test]
     fn the_install_is_read_from_the_real_path() {
         let dir = TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
         let root = dir.0.canonicalize().unwrap();
         for made in ["bin", "lib/node_modules", "Caskroom/claude-code@latest", "Cellar/copilot-cli", ".local/bin", ".local/share/claude/versions"] {
             std::fs::create_dir_all(root.join(made)).unwrap();

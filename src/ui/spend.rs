@@ -243,7 +243,7 @@ fn summarize(rows: &[Row], only: Option<Provider>, period: Period, now: i64) -> 
     sum
 }
 
-fn grouped(n: u64) -> String {
+pub(super) fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, digit) in digits.chars().enumerate() {

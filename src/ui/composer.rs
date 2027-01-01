@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const MENU_ROWS: usize = 8;
+const EFFORT_SETTLES: Duration = Duration::from_millis(600);
+const EFFORT_NOTE: Duration = Duration::from_secs(2);
 const IMAGE_EXT: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
 /// The native paste callback can finish writing after the active draft changes.
@@ -15,7 +17,7 @@ static FILES: skills::Slots<String> = skills::Slots::new();
 /// Frame number + 1 of the last frame a popup was open, so `shortcuts` leaves Esc to it.
 static MENU_FRAME: AtomicU64 = AtomicU64::new(0);
 
-fn images() -> std::sync::MutexGuard<'static, HashMap<String, Vec<PathBuf>>> {
+pub(super) fn images() -> std::sync::MutexGuard<'static, HashMap<String, Vec<PathBuf>>> {
     IMAGES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -95,6 +97,23 @@ pub(super) fn insert_chip(draft: &mut String, pastes: &mut HashMap<String, Strin
     chip
 }
 
+pub(super) fn place_chip(draft: &mut String, pastes: &mut HashMap<String, String>, at: usize, label: &str, full: String) -> usize {
+    let chip = (1..)
+        .map(|k| if k == 1 { format!("{} {label}", icon::QUOTES) } else { format!("{} {label} #{k}", icon::QUOTES) })
+        .find(|chip| !pastes.contains_key(chip))
+        .unwrap_or_default();
+    let at = chip_ranges(draft, pastes).into_iter().find(|&(_, _, start, end, _)| start < at && at < end).map_or(at, |chip| chip.3);
+    let split = byte_at_char(draft, at);
+    let (before, after) = draft.split_at(split);
+    let lead = if before.is_empty() || before.ends_with("\n\n") { "" } else if before.ends_with('\n') { "\n" } else { "\n\n" };
+    let tail = if after.starts_with('\n') { "" } else { "\n\n" };
+    let placed = format!("{lead}{chip}{tail}");
+    let cursor = before.chars().count() + placed.chars().count();
+    draft.insert_str(split, &placed);
+    pastes.insert(chip, full);
+    cursor
+}
+
 pub(super) fn cited(draft: &str, pastes: &HashMap<String, String>, chip: &str) -> Option<usize> {
     draft.match_indices(chip).map(|(at, _)| at).find(|&at| chip_at(draft, at, pastes).is_some_and(|(len, _)| len == chip.len()))
 }
@@ -111,7 +130,7 @@ pub(super) fn remove_cite(draft: &mut String, pastes: &mut HashMap<String, Strin
     pastes.remove(chip);
 }
 
-fn chip_ranges(text: &str, pastes: &HashMap<String, String>) -> Vec<(usize, usize, usize, usize, String)> {
+pub(super) fn chip_ranges(text: &str, pastes: &HashMap<String, String>) -> Vec<(usize, usize, usize, usize, String)> {
     let mut out = Vec::new();
     let mut byte = 0;
     let mut ch = 0;
@@ -131,7 +150,7 @@ fn chip_ranges(text: &str, pastes: &HashMap<String, String>) -> Vec<(usize, usiz
     out
 }
 
-fn byte_at_char(text: &str, target: usize) -> usize {
+pub(super) fn byte_at_char(text: &str, target: usize) -> usize {
     text.char_indices().nth(target).map_or(text.len(), |(b, _)| b)
 }
 
@@ -323,8 +342,12 @@ pub(super) fn draft_id() -> egui::Id {
 }
 
 pub(super) fn cursor_to_end(ctx: &egui::Context, edit_id: egui::Id, text: &str) {
+    cursor_to(ctx, edit_id, text.chars().count());
+}
+
+pub(super) fn cursor_to(ctx: &egui::Context, edit_id: egui::Id, at: usize) {
     if let Some(mut state) = egui::TextEdit::load_state(ctx, edit_id) {
-        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()))));
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
         state.store(ctx, edit_id);
     }
 }
@@ -373,6 +396,10 @@ pub(super) fn menu_open(ctx: &egui::Context) -> bool {
 
 pub(super) fn mark_menu_open(ctx: &egui::Context) {
     MENU_FRAME.store(ctx.cumulative_frame_nr() + 1, Relaxed);
+}
+
+pub(super) fn cursor_in(ctx: &egui::Context, edit_id: egui::Id, draft: &str) -> usize {
+    egui::TextEdit::load_state(ctx, edit_id).and_then(|s| s.cursor.char_range()).map_or(draft.chars().count(), |r| r.primary.index.into())
 }
 
 fn is_image(path: &Path) -> bool {
@@ -805,7 +832,7 @@ impl App {
     }
 
     pub(super) fn cursor(&self, ctx: &egui::Context, edit_id: egui::Id) -> usize {
-        egui::TextEdit::load_state(ctx, edit_id).and_then(|s| s.cursor.char_range()).map_or(self.draft.chars().count(), |r| r.primary.index.into())
+        cursor_in(ctx, edit_id, &self.draft)
     }
 
     fn draft_hash(&self, end: usize, root: &str, provider: Provider, list_ptr: usize) -> u64 {
@@ -1360,21 +1387,37 @@ impl App {
                 }
                 let (enter_sends, steer_mid_turn) = {
                     let st = self.core.lock();
+                    self.spell.on = st.settings.check_spelling;
                     (st.settings.send_on_enter, st.settings.steer_mid_turn)
                 };
                 let plain_enter_sends = (busy || enter_sends)
                     && !composing
                     && ui.memory(|m| m.has_focus(edit_id))
                     && ui.input_mut(|input| consume_bare(input, Key::Enter));
+                if !composing && self.draft.is_empty() && ui.memory(|m| m.has_focus(edit_id)) {
+                    let mut choice = t.map_or_else(|| (self.provider, self.model.clone(), self.effort.clone()), |t| self.thread_choice(t));
+                    if let Some(next) = self.think(ui.ctx(), edit_id, busy, &choice) {
+                        self.pick_effort(t, next, &mut choice);
+                        if t.is_none() {
+                            self.effort = choice.2;
+                        }
+                    }
+                }
                 if let Some(t) = t.filter(|_| ui.memory(|m| m.has_focus(edit_id))) {
                     self.prompt_history(ui, t, edit_id);
                 }
-                let linked = self.link_row(ui, t, edit_id);
+                let owner = self.draft_key().unwrap_or_default().to_owned();
+                let secret = self.desk.secret_row(ui, &owner, edit_id, &mut self.draft, &mut self.pastes, self.escape_text_edit);
+                let linked = !secret && self.link_row(ui, t, edit_id);
+                if !secret && !linked {
+                    self.desk.from_disk(ui, &owner, &self.draft, &self.pastes);
+                }
                 if let Some(owner) = self.draft_key().map(str::to_owned) {
                     self.draft_attachments(ui, &owner, edit_id);
                 } else {
                     self.picked_row(ui);
                 }
+                let suggestion = t.filter(|_| !secret && !linked && !preview).and_then(|t| self.next_message(ui, t, edit_id, composing));
                 let skills = self.draft.contains('/').then(|| {
                     let ctx = ui.ctx().clone();
                     skills::known(&root, provider, move || ctx.request_repaint())
@@ -1393,15 +1436,17 @@ impl App {
                     });
                 }
                 handle_chip_keys(ui, edit_id, &mut self.draft, &mut self.pastes, composing);
-                let pastes = &self.pastes;
+                let (pastes, spell) = (&self.pastes, &self.spell);
+                let after_cursor = ui.memory(|m| m.has_focus(edit_id)).then(|| super::spelling::after_cursor(ui.ctx(), edit_id, &self.draft));
                 let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, width: f32| {
                     let mut job = draft_layout(buf.as_str(), pastes, &names, false, p().text, width);
+                    spell.underline(&mut job, pastes, after_cursor);
                     job.keep_trailing_whitespace = true;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
                 let edit = egui::TextEdit::multiline(&mut self.draft)
                     .id(edit_id)
-                    .hint_text(RichText::new(if linked { "Or say what you want done" } else { "Describe the task, / for skills, @ for files" }).font(writing(14.0)).color(p().faint))
+                    .hint_text(RichText::new(if suggestion.is_some() { "" } else if linked { "Or say what you want done" } else { "Describe the task, / for skills, @ for files" }).font(writing(14.0)).color(p().faint))
                     .font(writing(14.0))
                     .layouter(&mut layouter)
                     .desired_rows(2)
@@ -1423,8 +1468,15 @@ impl App {
                         }
                     });
                 } else {
-                    let edited = egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| ui.add(edit)).inner;
-                    if edited.changed() {
+                    let edited = egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| edit.show(ui)).inner;
+                    if self.spell.menu(ui, edit_id, &edited, &mut self.draft, &self.pastes) {
+                        self.focus_composer = true;
+                    }
+                    if let Some(text) = suggestion.filter(|_| self.draft.is_empty()) {
+                        super::suggest::show(ui, edit_id, &edited, &text);
+                    }
+                    self.spell.check(ui.ctx(), edit_id, &self.draft, &self.pastes, composing);
+                    if edited.response.response.changed() {
                         self.take_link(ui, t, edit_id);
                     }
                 }
@@ -1516,6 +1568,7 @@ impl App {
             });
         }
         let (mut back, mut skip) = (false, false);
+        let owner = format!("{}:{step}", item.id);
         let margin = Margin { left: 16, right: 16, top: 6, bottom: 12 };
         Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).shadow(lift()).corner_radius(14).inner_margin(margin).outer_margin(Margin { bottom: 16, ..Default::default() }).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1588,6 +1641,10 @@ impl App {
             }
             let (picked, typed) = &mut chosen[step];
             super::checks::hairline(ui);
+            if !self.desk.found(&owner, typed, &HashMap::new()).is_empty() {
+                ui.add_space(8.0);
+            }
+            let secret = self.desk.secret_row(ui, &owner, key.with(("typed", step)), typed, &mut HashMap::new(), self.escape_text_edit);
             let field = ui.horizontal(|ui| {
                 ui.set_min_height(44.0);
                 ui.spacing_mut().item_spacing.x = 12.0;
@@ -1600,7 +1657,7 @@ impl App {
                 picked.clear();
             }
             forward |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let ready = !picked.is_empty() || !typed.trim().is_empty();
+            let ready = !secret && (!picked.is_empty() || !typed.trim().is_empty());
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
@@ -1615,6 +1672,7 @@ impl App {
                 self.stop_prompt(lead, &stop, !stopping && stop_shortcut);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let send = ui.add_enabled(ready, primary_button(if last { "Send answer" } else { "Next" }));
+                    let send = if secret { send.on_disabled_hover_text(super::drafts::CHOOSE_FIRST) } else { send };
                     self.hot.insert("question-send", send.rect);
                     forward |= send.clicked();
                     skip = ui.add(egui::Button::new(RichText::new("Skip").color(p().muted)).frame_when_inactive(false)).on_hover_text("Tell the agent to decide").clicked();
@@ -1622,6 +1680,7 @@ impl App {
                 });
             });
         });
+        forward = forward && !self.desk.holds(&owner, &chosen[step].1, &HashMap::new());
         let answered = |(picked, typed): &Answer| !picked.is_empty() || !typed.trim().is_empty();
         if skip {
             self.core.answer(&t.id, &item.id, false);
@@ -1646,6 +1705,8 @@ impl App {
     fn footer_actions(&mut self, ui: &mut Ui, t: Option<&Thread>, stop_shortcut: bool, reserved: f32) {
         let has_images = has_images(self.draft_key());
         let has_draft = !self.draft.trim().is_empty() || has_images;
+        let held = !self.desk.found(self.draft_owner.as_deref().unwrap_or_default(), &self.draft, &self.pastes).is_empty();
+        let can_send = has_draft && !held;
         let (enter_sends, steer_mid_turn) = {
             let st = self.core.lock();
             (st.settings.send_on_enter, st.settings.steer_mid_turn)
@@ -1661,24 +1722,24 @@ impl App {
             let can_steer = !has_images && !command;
             let steer_first = steer_mid_turn && can_steer;
             if steer_first {
-                let now = icon_button(ui, icon::LIGHTNING, "Send now", true, has_draft)
+                let now = icon_button(ui, icon::LIGHTNING, "Send now", true, can_send)
                     .on_hover_text("Send now: delivered after the agent's current step")
-                    .on_disabled_hover_text("Write a message to send");
+                    .on_disabled_hover_text(if held { super::drafts::CHOOSE_FIRST } else { "Write a message to send" });
                 if now.clicked() {
                     self.steer();
                 }
-                if has_draft && icon_button(ui, icon::ARROW_UP, "Queue", false, true).on_hover_text("Queue for after this turn").clicked() {
+                if has_draft && icon_button(ui, icon::ARROW_UP, "Queue", false, can_send).on_hover_text("Queue for after this turn").clicked() {
                     self.send();
                 }
                 hint = Some((send_key, "to send now"));
             } else {
-                let queue = icon_button(ui, icon::ARROW_UP, "Queue", true, has_draft)
+                let queue = icon_button(ui, icon::ARROW_UP, "Queue", true, can_send)
                     .on_hover_text("Queue for after this turn")
-                    .on_disabled_hover_text("Write a message to queue");
+                    .on_disabled_hover_text(if held { super::drafts::CHOOSE_FIRST } else { "Write a message to queue" });
                 if queue.clicked() {
                     self.send();
                 }
-                if has_draft && can_steer && icon_button(ui, icon::LIGHTNING, "Send now", false, true).on_hover_text("Send now: delivered after the agent's current step").clicked() {
+                if has_draft && can_steer && icon_button(ui, icon::LIGHTNING, "Send now", false, can_send).on_hover_text("Send now: delivered after the agent's current step").clicked() {
                     self.steer();
                 }
                 hint = Some(if command { (send_key, "to run") } else { ("↵", "to queue") });
@@ -1690,8 +1751,8 @@ impl App {
             let pair = t.is_none() && self.second.is_some();
             let label = if pair { "Send to both" } else { "Send" };
             let blocked = pair && self.project_path().is_none_or(|path| self.uncommitted.blocked(&path));
-            let why = if blocked { "Try two isn't ready in this folder" } else { "Write a message to send" };
-            let send = icon_button(ui, icon::ARROW_UP, label, true, has_draft && !blocked)
+            let why = if held { super::drafts::CHOOSE_FIRST } else if blocked { "Try two isn't ready in this folder" } else { "Write a message to send" };
+            let send = icon_button(ui, icon::ARROW_UP, label, true, can_send && !blocked)
                 .on_hover_text(label)
                 .on_disabled_hover_text(why);
             if send.clicked() {
@@ -1735,9 +1796,11 @@ impl App {
 
     fn footer_controls(&mut self, ui: &mut Ui, t: Option<&Thread>) {
         if let Some(t) = t {
-            let mut choice = shown_choice(&self.core.lock(), t);
+            let shown = self.thread_choice(t);
+            let mut choice = shown.clone();
             self.pick_for(ui, &mut choice, Approve::Thread(&t.id));
-            self.apply_choice(t, &choice);
+            self.effort_note_ui(ui, draft_id().with(&t.id));
+            self.keep_choice(t, &shown, &choice);
             self.checks_chip(ui, t);
             if ui.available_width() >= 48.0 && let Some(cwd) = t.cwd.as_deref().filter(|c| c.contains("/.leo/worktrees/")) {
                 let branch = self.core.lock().branch_of(cwd);
@@ -1746,6 +1809,7 @@ impl App {
             }
         } else {
             self.model_menu(ui, Approve::Draft, &Provider::ALL);
+            self.effort_note_ui(ui, draft_id().with(self.draft_key().unwrap_or_default()));
             if !self.can_copy() {
                 self.second = None;
                 self.project_pills(ui, false);
@@ -1845,6 +1909,84 @@ impl App {
         swap(self, choice);
         self.model_menu(ui, approve, allowed);
         swap(self, choice);
+    }
+
+    pub(super) fn thread_choice(&self, t: &Thread) -> Choice {
+        match &self.effort_pick {
+            Some((thread, choice, _)) if *thread == t.id => choice.clone(),
+            _ => shown_choice(&self.core.lock(), t),
+        }
+    }
+
+    pub(super) fn keep_choice(&mut self, t: &Thread, shown: &Choice, choice: &Choice) {
+        if choice != shown {
+            self.effort_pick.take_if(|(thread, ..)| *thread == t.id);
+            self.apply_choice(t, choice);
+        }
+    }
+
+    pub(super) fn think(&mut self, ctx: &egui::Context, edit_id: egui::Id, busy: bool, choice: &Choice) -> Option<Choice> {
+        let more = self.keys.consume(ctx, Action::ThinkMore);
+        if !more && !self.keys.consume(ctx, Action::ThinkLess) {
+            return None;
+        }
+        if choice.1 == AUTO || busy {
+            let note = if choice.1 == AUTO { "Auto picks this" } else { "Change this after the current turn" };
+            self.effort_note = Some((edit_id, note, Instant::now()));
+            return None;
+        }
+        let efforts = self.core.lock().efforts(choice.0, &choice.1);
+        let at = efforts.iter().position(|effort| *effort == choice.2)?;
+        let next = efforts.get(if more { at + 1 } else { at.checked_sub(1)? })?;
+        Some((choice.0, choice.1.clone(), next.clone()))
+    }
+
+    pub(super) fn pick_effort(&mut self, t: Option<&Thread>, next: Choice, choice: &mut Choice) {
+        if let Some(t) = t {
+            if self.effort_pick.as_ref().is_some_and(|(thread, ..)| *thread != t.id) {
+                self.settle_effort();
+            }
+            self.effort_pick = Some((t.id.clone(), next.clone(), Instant::now()));
+        }
+        *choice = next;
+    }
+
+    pub(super) fn tick_effort(&mut self, ctx: &egui::Context) {
+        let Some((_, _, at)) = &self.effort_pick else { return };
+        match EFFORT_SETTLES.checked_sub(at.elapsed()) {
+            Some(left) if !left.is_zero() => ctx.request_repaint_after(left),
+            _ => self.settle_effort(),
+        }
+    }
+
+    pub(super) fn settle_effort(&mut self) {
+        let Some((thread, choice, _)) = self.effort_pick.take() else { return };
+        let listed = self.core.lock().thread(&thread).map(Thread::list_entry);
+        if let Some(t) = listed {
+            self.apply_choice(&t, &choice);
+        }
+    }
+
+    pub(super) fn effort_note_ui(&mut self, ui: &Ui, edit_id: egui::Id) {
+        let Some((_, note, at)) = self.effort_note.filter(|(owner, ..)| *owner == edit_id) else { return };
+        let Some(left) = EFFORT_NOTE.checked_sub(at.elapsed()).filter(|left| !left.is_zero()) else {
+            self.effort_note = None;
+            return;
+        };
+        ui.ctx().request_repaint_after(left);
+        let Some(chip) = self.hot.get("model-chip") else { return };
+        egui::Area::new(edit_id.with("effort-note"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(chip.left_top() - egui::vec2(0.0, 6.0))
+            .constrain_to(ui.ctx().content_rect().shrink(8.0))
+            .interactable(false)
+            .fade_in(false)
+            .show(ui.ctx(), |ui| {
+                Frame::popup(ui.style()).inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(note).size(13.0).color(p().muted)).extend());
+                });
+            });
     }
 
     pub(super) fn apply_choice(&self, t: &Thread, choice: &Choice) -> bool {
@@ -2015,7 +2157,12 @@ impl App {
     /// Up in an empty composer recalls earlier prompts of this thread, Down goes forward.
     fn prompt_history(&mut self, ui: &mut Ui, t: &Thread, edit_id: egui::Id) {
         let (at, back) = recall(ui, t, &expand_pastes(&self.draft, &self.pastes));
-        let press = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        let press = |key| {
+            ui.input_mut(|i| {
+                let shifted = i.events.iter().any(|event| matches!(event, egui::Event::Key { key: k, pressed: true, modifiers, .. } if *k == key && modifiers.shift));
+                !shifted && i.consume_key(egui::Modifiers::NONE, key)
+            })
+        };
         let next = if (back > 0 || self.draft.is_empty()) && press(Key::ArrowUp) {
             back + 1
         } else if back > 0 && press(Key::ArrowDown) {
@@ -2658,6 +2805,18 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_chip_lands_at_the_cursor_and_never_inside_another() {
+        let (mut draft, mut pastes) = ("before after".to_string(), HashMap::new());
+        let at = place_chip(&mut draft, &mut pastes, 7, "Terminal · 2 lines", "> a\n> b".into());
+        let chip = format!("{} Terminal · 2 lines", icon::QUOTES);
+        assert_eq!(draft, format!("before \n\n{chip}\n\nafter"));
+        assert_eq!(draft.chars().skip(at).collect::<String>(), "after");
+        let inside = draft.chars().take_while(|c| *c != 'T').count() + 3;
+        place_chip(&mut draft, &mut pastes, inside, "Terminal · 2 lines", "> c".into());
+        assert_eq!(expand_pastes(&draft, &pastes), "before \n\n> a\n> b\n\n> c\n\nafter");
+    }
+
+    #[test]
     fn token_is_the_trigger_word_at_the_cursor() {
         assert_eq!(token("/co", 3), Some(('/', 0, "co".into())));
         assert_eq!(token("fix @src/ma", 11), Some(('@', 4, "src/ma".into())));
@@ -2848,6 +3007,170 @@ mod tests {
         fn queue(&self) -> Vec<String> {
             self.app.core.lock().thread(&self.threads[0]).unwrap().queue.clone()
         }
+    }
+
+    #[test]
+    fn a_secret_key_holds_the_message_until_remove_or_keep() {
+        let key = "ghp_x7Qm2LpV9aTn4RkW8sYd";
+        let mut d = Draft::new(&[]);
+        d.app.pastes.insert("[Pasted 50 lines]".into(), format!("TOKEN={key}"));
+        d.typed("run [Pasted 50 lines]");
+        d.key(Key::Enter);
+        assert!(d.queue().is_empty());
+        d.frame(vec![]);
+        d.key(Key::Enter);
+        assert_eq!(d.app.draft, "run [Pasted 50 lines #2]");
+        assert!(d.queue().is_empty() && d.focused());
+        d.press(Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(d.app.draft, "run [Pasted 50 lines]");
+        d.press(Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+        d.key(Key::Enter);
+        assert_eq!(d.queue(), ["run TOKEN=[key removed]"]);
+
+        d.typed(&format!("use {key}"));
+        d.key(Key::Enter);
+        d.frame(vec![]);
+        d.press(Key::Tab, egui::Modifiers::SHIFT);
+        d.key(Key::Space);
+        assert_eq!(d.app.draft, format!("use {key}"));
+        d.key(Key::Enter);
+        assert_eq!(d.queue()[1], format!("use {key}"));
+        d.typed(&format!("again {key}"));
+        d.key(Key::Enter);
+        assert_eq!(d.queue().len(), 2);
+    }
+
+    #[test]
+    fn escape_on_the_key_question_goes_back_to_the_message() {
+        let mut d = Draft::new(&[]);
+        d.typed("use ghp_x7Qm2LpV9aTn4RkW8sYd");
+        d.key(Key::Enter);
+        d.frame(vec![]);
+        assert!(!d.focused());
+        d.key(Key::Escape);
+        d.frame(vec![]);
+        assert!(d.focused());
+        assert_eq!(d.app.core.lock().thread(&d.threads[0]).unwrap().status, Status::Running);
+    }
+
+    #[test]
+    fn shift_arrows_change_thinking_only_in_an_empty_box_and_once() {
+        let mut d = Draft::new(&[]);
+        let id = d.threads[0].clone();
+        d.app.core.edit(&id, |t| {
+            t.status = Status::Idle;
+            t.model = "claude-opus-5-6".into();
+            t.effort = Some("medium".into());
+            t.items.push(Item::new(Kind::User, "an old message"));
+        });
+        d.typed("");
+        let notices = |d: &Draft| d.app.core.lock().thread(&id).unwrap().items.iter().filter(|i| i.kind == Kind::Notice).count();
+        let effort = |d: &Draft| d.app.core.lock().thread(&id).unwrap().effort.clone();
+        for _ in 0..2 {
+            d.press(Key::ArrowUp, egui::Modifiers::SHIFT);
+        }
+        assert_eq!((d.app.draft.as_str(), effort(&d).as_deref(), notices(&d)), ("", Some("medium"), 0));
+        let thread = d.app.core.lock().thread(&id).cloned().unwrap();
+        assert_eq!(d.app.thread_choice(&thread).2, "xhigh");
+        d.press(Key::ArrowDown, egui::Modifiers::SHIFT);
+        d.app.settle_effort();
+        assert_eq!((effort(&d).as_deref(), notices(&d)), (Some("high"), 1));
+        for _ in 0..9 {
+            d.press(Key::ArrowUp, egui::Modifiers::SHIFT);
+        }
+        d.app.settle_effort();
+        assert_eq!(effort(&d).as_deref(), Some("max"));
+
+        d.key(Key::ArrowUp);
+        assert_eq!(d.app.draft, "an old message");
+        d.press(Key::ArrowUp, egui::Modifiers::SHIFT);
+        assert!(d.app.effort_pick.is_none());
+        assert_eq!(d.app.draft, "an old message");
+
+        d.app.core.edit(&id, |t| t.status = Status::Running);
+        d.typed("");
+        d.press(Key::ArrowDown, egui::Modifiers::SHIFT);
+        assert!(d.app.effort_pick.is_none());
+        assert_eq!(d.app.effort_note.map(|(_, note, _)| note), Some("Change this after the current turn"));
+    }
+
+    #[test]
+    fn a_right_click_on_a_typo_offers_fixes_and_escape_only_closes_them() {
+        let mut d = Draft::new(&[]);
+        super::super::spelling::teach(&d.app.spell, &["teh"]);
+        d.typed("teh button");
+        let menu = d.edit_id().with("spelling");
+        let click = |d: &mut Draft, pos: egui::Pos2, button| {
+            d.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                d.frame(vec![egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }]);
+            }
+        };
+        let text = d.ctx.read_response(d.edit_id()).unwrap().rect;
+        click(&mut d, text.left_top() + egui::vec2(120.0, 8.0), egui::PointerButton::Secondary);
+        assert!(!egui::Popup::is_id_open(&d.ctx, menu));
+        let typo = text.left_top() + egui::vec2(6.0, 8.0);
+        click(&mut d, typo, egui::PointerButton::Secondary);
+        assert!(egui::Popup::is_id_open(&d.ctx, menu));
+        d.key(Key::Escape);
+        d.frame(vec![]);
+        assert!(!egui::Popup::is_id_open(&d.ctx, menu) && d.focused());
+        assert_eq!(d.app.core.lock().thread(&d.threads[0]).unwrap().status, Status::Running);
+
+        click(&mut d, typo, egui::PointerButton::Secondary);
+        super::super::spelling::offer(&mut d.app.spell, "the");
+        d.frame(vec![]);
+        d.frame(vec![]);
+        let first = d.ctx.memory(|m| m.area_rect(menu)).unwrap().left_top() + egui::vec2(28.0, 20.0);
+        click(&mut d, first, egui::PointerButton::Primary);
+        assert_eq!(d.app.draft, "the button");
+        d.frame(vec![]);
+        assert_eq!(d.cursor(), 3);
+        d.press(Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(d.app.draft, "teh button");
+    }
+
+    #[test]
+    fn tab_takes_the_suggestion_without_sending_and_escape_only_hides_it() {
+        let mut d = Draft::new(&[]);
+        let id = d.threads[0].clone();
+        d.app.core.update(|st| st.settings.suggest_next = true);
+        let reply = |d: &mut Draft, turn: u64| {
+            d.app.core.edit(&id, |t| {
+                t.status = Status::Idle;
+                t.turn = turn;
+                t.items.push(Item::new(Kind::Assistant, "Done."));
+            });
+            d.app.draft.clear();
+            d.app.core.suggested(&id, turn, "Now add a test for it");
+            d.typed("");
+        };
+        let items = |d: &Draft| d.app.core.lock().thread(&id).unwrap().items.len();
+        reply(&mut d, 1);
+        d.key(Key::Tab);
+        assert_eq!((d.app.draft.as_str(), d.cursor(), d.focused()), ("Now add a test for it", 21, true));
+        assert!(d.queue().is_empty() && items(&d) == 1);
+        d.press(Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(d.app.draft, "");
+        d.key(Key::Tab);
+        assert_eq!(d.app.draft, "");
+
+        reply(&mut d, 2);
+        d.key(Key::Escape);
+        d.frame(vec![]);
+        assert!(d.focused());
+        d.key(Key::Tab);
+        assert_eq!(d.app.draft, "");
+
+        reply(&mut d, 3);
+        d.press(Key::Tab, egui::Modifiers::SHIFT);
+        d.frame(vec![]);
+        assert!(!d.focused() && d.app.draft.is_empty());
+
+        reply(&mut d, 4);
+        d.frame(vec![egui::Event::Text("x".into())]);
+        d.key(Key::Tab);
+        assert_eq!(d.app.draft.trim_end(), "x");
     }
 
     #[test]

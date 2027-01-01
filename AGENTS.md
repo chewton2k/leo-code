@@ -29,6 +29,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/core/opinion.rs` | the plan card: when it shows, and the other provider checking a plan before building |
 | `src/core/checks.rs` | the project's check command after a turn and the review that follows it |
 | `src/core/plan.rs` | each day's share of a provider's weekly plan, estimated per thread |
+| `src/core/suggest.rs` | a likely next message after a reply: when one may be shown, asking for it, and what text is refused |
 | `src/core/schedule.rs` | scheduled runs: when each is next due, firing it once, and its thread |
 | `src/core/pulls.rs` | watches a thread's pull request: fetching the base branch and asking for conflict resolution, fixing failed checks up to a cap, committing each fix, pushing it when the person clicks Push, merging when ready; whether a folder's Git hooks may run (`ship_hooks`) |
 | `src/core/moves.rs` | moving a thread to another project, what keeps it where it is, and undoing the move |
@@ -71,6 +72,9 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/thread.rs` | header, transcript, approvals, child cards |
 | `src/ui/visit.rs` | where a thread opens, and the line above what came while you were away |
 | `src/ui/composer.rs` | composer |
+| `src/ui/drafts.rs` | message drafts kept after quitting, and the question before a secret key is sent |
+| `src/ui/suggest.rs` | the gray suggested message in an empty message box: showing, taking and hiding it |
+| `src/ui/spelling.rs` | red underlines under typos in the message boxes and the menu that fixes them |
 | `src/ui/picker.rs` | model, effort and approvals picker, favorite models |
 | `src/ui/media.rs` | pictures and HTML mockups shown inside replies |
 | `src/ui/preview.rs` | the Preview tab: a local server or HTML file in a native web view (`src/mac.rs`); pointing at its elements (`src/ui/point.js`) |
