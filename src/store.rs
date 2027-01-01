@@ -784,9 +784,12 @@ impl Store {
         }
     }
 
-    /// Drop what is known of this thread's file (its transcript was dropped from memory), unless a save is still queued or the last one failed: then it says no.
+    /// Drop what is known of this thread's file (its transcript was dropped from memory), unless a save is still queued, the last one failed or saving is off: then it says no.
     pub fn forget(&self, thread: &str) -> bool {
         let path = self.thread_path(thread);
+        if self.damaged_blocked.lock().unwrap_or_else(|e| e.into_inner()).contains(&path) {
+            return false;
+        }
         let mut disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         if disk.get(&path).is_some_and(|d| d.landing == Landing::Landed) {
             disk.remove(&path);
@@ -1263,6 +1266,11 @@ mod tests {
         original.extend_from_slice(b"\ninvalid json\n\xff\n");
         original.extend(serde_json::to_vec(&after).unwrap());
         fs::write(&path, &original).unwrap();
+        for (mode, unloads) in [(0o555, false), (0o755, true)] {
+            fs::set_permissions(path.parent().unwrap(), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+            store.read_items("t");
+            assert_eq!(store.forget("t"), unloads, "a chat leo cannot save stays in memory: {mode:o}");
+        }
         let recovered = store.read_items("t");
         assert_eq!(&recovered[..2], &[before, after]);
         let [notice] = &recovered[2..] else { panic!("missing damage notice") };

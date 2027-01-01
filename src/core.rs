@@ -7777,6 +7777,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_chat_whose_save_failed_stays_in_memory_until_one_lands() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.store.flush();
+        let folder = dir.0.join("threads");
+        std::fs::create_dir_all(&folder).unwrap();
+        for (mode, loaded) in [(0o555, true), (0o755, false)] {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+            core.edit(&id, |t| t.items.push(Item::new(Kind::User, "hello")));
+            core.turn_done(&id, None);
+            core.store.flush();
+            core.collect_garbage(Duration::ZERO);
+            assert_eq!(core.lock().thread(&id).unwrap().loaded, loaded, "{mode:o}");
+        }
+        core.ensure_loaded(&id);
+        assert_eq!(core.lock().thread(&id).unwrap().items.len(), 2);
+    }
+
+    #[test]
     fn child_line_reads_loaded_items_and_the_file_tail() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
