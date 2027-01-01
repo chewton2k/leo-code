@@ -20,11 +20,12 @@ pub(super) struct DiffNote {
     pub(super) note: String,
     pub(super) by: Option<(Provider, String)>,
     seen_in: String,
+    opened: bool,
 }
 
 impl DiffNote {
     pub(super) fn from_review(f: crate::core::Finding, by: Provider, card: &str) -> Self {
-        DiffNote { path: f.path, line: f.line, new_side: f.new_side, text: f.text, note: f.note, by: Some((by, card.to_string())), seen_in: String::new() }
+        DiffNote { path: f.path, line: f.line, new_side: f.new_side, text: f.text, note: f.note, by: Some((by, card.to_string())), seen_in: String::new(), opened: false }
     }
 
     pub(super) fn dropped(store: egui::Id) -> egui::Id {
@@ -33,7 +34,7 @@ impl DiffNote {
 
     pub(super) fn still_in<'a>(&self, files: impl IntoIterator<Item = &'a FileChange>) -> bool {
         files.into_iter().filter(|f| f.path == self.path).any(|f| {
-            !self.seen_in.is_empty() && f.viewed == self.seen_in || f.lines.iter().zip(&f.nums).any(|(l, &(old, new))| {
+            self.opened || !self.seen_in.is_empty() && f.viewed == self.seen_in || f.lines.iter().zip(&f.nums).any(|(l, &(old, new))| {
                 self.line == if self.new_side { new } else { old } && l.get(1..).is_some_and(|t| t.trim() == self.text)
             })
         })
@@ -309,6 +310,7 @@ struct Notes {
     draft: Option<DiffDraft>,
     staged: bool,
     commentable: bool,
+    opened: bool,
     width: f32,
 }
 
@@ -316,7 +318,7 @@ impl Notes {
     fn load(ui: &Ui, store: egui::Id, staged: bool, commentable: bool) -> Self {
         let notes = ui.data(|d| d.get_temp::<Vec<DiffNote>>(store)).unwrap_or_default();
         let draft = ui.data(|d| d.get_temp::<DiffDraft>(store.with("draft")));
-        Notes { store, notes, draft, staged, commentable, width: ui.available_width() }
+        Notes { store, notes, draft, staged, commentable, opened: false, width: ui.available_width() }
     }
 
     fn save(self, ui: &Ui) {
@@ -411,7 +413,7 @@ impl Notes {
         if done.is_some() {
             let note = d.note.trim().to_string();
             if !note.is_empty() {
-                self.notes.push(DiffNote { path: file.path.clone(), line: number, new_side, text, note, by: None, seen_in: file.viewed.clone() });
+                self.notes.push(DiffNote { path: file.path.clone(), line: number, new_side, text, note, by: None, seen_in: file.viewed.clone(), opened: self.opened });
             }
             self.draft = None;
         }
@@ -812,7 +814,9 @@ pub(super) fn diff_body(ui: &mut Ui, file: &FileChange, store: egui::Id, comment
                 lines::Block::Hunk(hunk) => (hunk.at, hunk.range.clone()),
                 lines::Block::Around(range) => {
                     let pairs: Vec<_> = (range.start..range.end.min(shown)).map(|idx| (Some(idx), Some(idx))).collect();
+                    notes.opened = true;
                     draw_lines(ui, view, (&pairs, &none, &HashMap::new()), gutter, (wants_split && width >= SPLIT_MIN, wrap), &mut notes, all.with(("around", range.start)));
+                    notes.opened = false;
                     continue;
                 }
                 &lines::Block::Gap { gap, left } => {
@@ -917,6 +921,15 @@ mod tests {
         assert_eq!(changed("aaa", "aaaa"), Some((3..3, 3..4)));
         assert_eq!(chunks(&lines).as_slice(), std::slice::from_ref(&(0..6)));
         assert_eq!(chunks(&["+new".to_owned()]).as_slice(), std::slice::from_ref(&(0..1)));
+    }
+
+    #[test]
+    fn a_comment_on_an_opened_line_stays_while_its_file_has_changes() {
+        let file = |path: &str, viewed: &str| FileChange { path: path.into(), viewed: viewed.into(), lines: vec!["+new".into()], nums: vec![(0, 5)], ..Default::default() };
+        let note = DiffNote { path: "a.rs".into(), line: 90, new_side: true, text: "far away".into(), note: "why?".into(), by: None, seen_in: "before".into(), opened: true };
+        assert!(note.still_in(&[file("a.rs", "after staging")]));
+        assert!(!note.still_in(&[file("b.rs", "before")]));
+        assert!(!DiffNote { opened: false, ..note }.still_in(&[file("a.rs", "after staging")]));
     }
 
     #[test]
