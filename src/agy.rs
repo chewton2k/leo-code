@@ -992,7 +992,10 @@ fn finish(core: &Arc<Core>, id: &str, p: &AgyProc, turn: u64, reply: Reply) {
         },
     };
     let over = if matches!(end, TurnEnd::Completed(_)) && !stopping { HelperStatus::Done } else { HelperStatus::Stopped };
-    core.edit_turn(id, turn, |t| t.end_helpers(over));
+    core.edit_turn(id, turn, |t| {
+        t.end_helpers(over);
+        t.usage.turns = t.usage.turns.saturating_add(u64::from(reply.is_ok()));
+    });
     core.end_turn(id, turn, end);
 }
 
@@ -1885,6 +1888,7 @@ next
         rig.done("again");
         let t = rig.thread();
         assert_eq!((t.usage.input, t.usage.cached, t.usage.output, t.final_text.as_deref()), (1510, 720, 43, Some("four")));
+        assert_eq!(t.usage.turns, 2);
         assert_eq!(rig.log().matches("\"method\":\"initialize\"").count(), 1, "the process is reused");
         assert_eq!(rig.log().matches("draws pictures and HTML mockups").count(), 1, "the first message alone says what the app can show");
     }
