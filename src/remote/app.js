@@ -3277,6 +3277,255 @@ function formulaAt(lines, first) {
   return null;
 }
 
+const CHART_UNITS = {
+  k: [1e3, "n"], K: [1e3, "n"], M: [1e6, "n"], B: [1e9, "n"], T: [1e12, "n"],
+  KB: [1e3, "b"], kB: [1e3, "b"], KiB: [1e3, "b"], MB: [1e6, "b"], MiB: [1e6, "b"], GB: [1e9, "b"], GiB: [1e9, "b"], TB: [1e12, "b"], TiB: [1e12, "b"],
+  ms: [1e-3, "t"], s: [1, "t"], sec: [1, "t"], secs: [1, "t"], second: [1, "t"], seconds: [1, "t"],
+  m: [60, "t"], min: [60, "t"], mins: [60, "t"], minute: [60, "t"], minutes: [60, "t"],
+  h: [3600, "t"], hr: [3600, "t"], hrs: [3600, "t"], hour: [3600, "t"], hours: [3600, "t"], d: [86400, "t"], day: [86400, "t"], days: [86400, "t"],
+};
+const CHART_TYPES = { bar: "bar", bars: "bar", split: "split", stacked: "split", pie: "split", donut: "split", line: "line", lines: "line", area: "line" };
+
+function chartNumber(text) {
+  const start = text.search(/\d/);
+  if (start < 0) return null;
+  const before = text.slice(0, start);
+  const negative = /[-−]$/.test(before.replace(/[$€£¥. ]+$/, ""));
+  let rest = text.slice(start);
+  let total = 0;
+  let unit = null;
+  while (/^\d/.test(rest)) {
+    const digits = rest.match(/^[\d.,]+/)[0].replace(/[.,]+$/, "");
+    if (!/^(\d+|\d{1,3}(,\d{3})+)(\.\d+)?$/.test(digits)) return null;
+    const plain = digits.replace(/,/g, "");
+    const value = Number(before.endsWith(".") && !unit ? "." + plain : plain);
+    rest = rest.slice(digits.length).trimStart();
+    const word = rest.match(/^[A-Za-z]*/)[0];
+    const [times, kind] = Object.hasOwn(CHART_UNITS, word) ? CHART_UNITS[word] : [1, "n"];
+    if (unit && (kind !== "t" || unit !== "t")) return null;
+    total += value * times;
+    unit = kind;
+    if (kind !== "t") break;
+    rest = rest.slice(word.length).trimStart();
+  }
+  if (/\d/.test(rest) || !Number.isFinite(total)) return null;
+  return [negative ? -total : total, unit];
+}
+
+const chartWords = (text) => text.replaceAll("**", "").replaceAll("`", "").trim();
+
+function parseChart(code) {
+  if (code.length > 16384) return null;
+  const chart = { title: "", note: "", type: "bar", unit: null, series: [], rows: [] };
+  for (const raw of code.split("\n")) {
+    let line = raw.trim().replace(/^- /, "");
+    if (!line) continue;
+    const head = chart.rows.length ? null : line.match(/^(title|note|series|type)\s*:(.*)$/i);
+    if (head) {
+      const key = head[1].toLowerCase();
+      if (key === "series") chart.series = head[2].split(",").map(chartWords).filter(Boolean);
+      else if (key === "type") {
+        const type = head[2].trim().toLowerCase();
+        if (!Object.hasOwn(CHART_TYPES, type)) return null;
+        chart.type = CHART_TYPES[type];
+      } else chart[key] = chartWords(head[2]);
+      continue;
+    }
+    const bar = line.indexOf(" | ");
+    const detail = bar < 0 ? "" : chartWords(line.slice(bar + 3));
+    if (bar >= 0) line = line.slice(0, bar);
+    const at = line.lastIndexOf(":");
+    const label = line.slice(0, Math.max(at, 0));
+    const value = line.slice(at + 1);
+    if (!label.trim() || !value.trim() || (/\d$/.test(label) && /^\d/.test(value))) return null;
+    const count = chart.series.length;
+    const cells = count < 2 ? [value] : [value.split(", "), value.split(",")].find((parts) => parts.length === count);
+    if (!cells) return null;
+    const shown = cells.map(chartWords);
+    const values = [];
+    for (const text of shown) {
+      const read = chartNumber(text);
+      if (!read && /\d/.test(text)) return null;
+      if (read && chart.unit && chart.unit !== read[1]) return null;
+      if (read) chart.unit = read[1];
+      values.push(read ? read[0] : null);
+    }
+    chart.rows.push({ label: chartWords(label), detail, shown, values });
+  }
+  if (!chart.unit || chart.series.length > 8 || chart.rows.length > (chart.type === "line" ? 400 : 60)) return null;
+  if (chart.type === "split") {
+    const parts = chart.rows.map((row) => row.values[0]);
+    if (chart.series.length > 1 || parts.some((part) => part === null || part < 0) || !parts.some((part) => part > 0)) return null;
+    if (parts.length > 8) chart.type = "bar";
+  }
+  return chart;
+}
+
+function chartAxis(low, high) {
+  if (low >= 0 && low <= high * 0.6) low = 0;
+  if (high <= 0 && high >= low * 0.6) high = 0;
+  const rough = (high > low ? high - low : Math.abs(high) || 1) / 3;
+  const size = 10 ** Math.floor(Math.log10(rough));
+  const step = [1, 2, 2.5, 5, 10].map((n) => n * size).find((n) => n >= rough * 0.999) || rough;
+  const bottom = Math.floor(low / step + 1e-9) * step;
+  return [bottom, Math.max(Math.ceil(high / step - 1e-9) * step, bottom + step), step];
+}
+
+function chartShort(value, step, unit, like) {
+  const scales = {
+    n: [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "k"]],
+    b: [[1e12, " TB"], [1e9, " GB"], [1e6, " MB"], [1e3, " KB"]],
+    t: [[3600, " h"], [60, " min"], [1, " s"], [1e-3, " ms"]],
+  }[unit];
+  const [scale, mark] = scales.find(([scale]) => Math.abs(value) >= scale * 0.999) || [1, ""];
+  const fine = [0, 1, 2, 3].find((places) => Math.abs((step / scale) * 10 ** places - Math.round((step / scale) * 10 ** places)) < 1e-6) ?? 4;
+  const money = like.match(/[$€£¥]/)?.[0] || "";
+  return `${value < 0 ? "−" : ""}${money}${Number((Math.abs(value) / scale).toFixed(fine))}${mark}${like.endsWith("%") ? "%" : ""}`;
+}
+
+function swatch(at) {
+  const node = el("i", "chart-swatch");
+  node.style.background = `var(--chart-${at})`;
+  return node;
+}
+
+function chartBars(chart) {
+  const box = el("div", "chart-bars");
+  const all = chart.rows.flatMap((row) => row.values).filter((value) => value !== null);
+  const low = Math.min(0, ...all);
+  const span = Math.max(0, ...all) - low || 1;
+  for (const row of chart.rows) {
+    const item = el("div", "chart-row");
+    item.append(el("span", "chart-label", row.label));
+    row.values.forEach((value, at) => {
+      const track = el("span", "chart-track");
+      const fill = el("i", value < 0 ? "chart-fill is-below" : "chart-fill");
+      fill.style.background = `var(--chart-${at})`;
+      fill.style.left = `${((Math.min(value, 0) - low) / span) * 100}%`;
+      fill.style.width = `${(Math.abs(value) / span) * 100}%`;
+      if (value) track.append(fill);
+      item.append(track, el("b", "", row.shown[at]));
+    });
+    if (row.detail) item.append(el("span", "chart-detail", row.detail));
+    box.append(item);
+  }
+  return box;
+}
+
+function chartSplit(chart) {
+  const box = el("div");
+  const strip = el("div", "chart-split");
+  strip.setAttribute("aria-hidden", "true");
+  const list = el("div", "chart-parts");
+  chart.rows.forEach((row, at) => {
+    if (row.values[0] > 0) {
+      const part = el("i");
+      part.style.flexGrow = row.values[0];
+      part.style.background = `var(--chart-${at})`;
+      strip.append(part);
+    }
+    const item = el("div");
+    const name = el("span", "", row.label);
+    if (row.detail) name.append(el("span", "chart-muted", ` · ${row.detail}`));
+    item.append(swatch(at), name, el("b", "", row.shown[0]));
+    list.append(item);
+  });
+  box.append(strip, list);
+  return box;
+}
+
+function chartLines(chart) {
+  const box = el("div", "chart-lines");
+  const all = chart.rows.flatMap((row) => row.values).filter((value) => value !== null);
+  const [bottom, top, step] = chartAxis(Math.min(...all), Math.max(...all));
+  const like = chart.rows.flatMap((row) => row.shown).find((text) => chartNumber(text)) || "";
+  const last = chart.rows.length - 1;
+  const x = (at) => (last ? (at / last) * 100 : 50);
+  const y = (value) => 100 - ((value - bottom) / (top - bottom)) * 100;
+  const scale = el("div", "chart-scale");
+  const plot = el("div", "chart-plot");
+  for (let n = 0; n <= Math.round((top - bottom) / step); n += 1) {
+    const mark = el("span", "", chartShort(bottom + n * step, step, chart.unit, like));
+    const rule = el("i", "chart-rule");
+    mark.style.top = rule.style.top = `${y(bottom + n * step)}%`;
+    scale.append(mark);
+    plot.append(rule);
+  }
+  const widest = Math.max(...[...scale.children].map((mark) => mark.textContent.length));
+  scale.style.width = `${widest * 7 + 8}px`;
+  const svg = shape("svg", { viewBox: "0 0 100 100", preserveAspectRatio: "none", "aria-hidden": "true" });
+  const cursor = el("i", "chart-cursor");
+  const dots = [];
+  for (let at = 0; at < Math.max(chart.series.length, 1); at += 1) {
+    let path = "";
+    let down = false;
+    chart.rows.forEach((row, n) => {
+      const value = row.values[at];
+      if (value !== null) path += `${down ? "L" : "M"}${x(n)} ${y(value)}${down ? "" : "h0"}`;
+      down = value !== null;
+    });
+    const line = shape("path", { d: path || "M0 0", fill: "none", "vector-effect": "non-scaling-stroke" });
+    line.style.stroke = `var(--chart-${at})`;
+    svg.append(line);
+    const dot = el("i", "chart-dot");
+    dot.style.background = `var(--chart-${at})`;
+    dots.push(dot);
+  }
+  plot.append(svg, cursor, ...dots);
+  const names = el("div", "chart-names");
+  names.append(el("span", "", chart.rows[0].label));
+  if (last && last % 2 === 0) names.append(el("span", "", chart.rows[last / 2].label));
+  if (last) names.append(el("span", "", chart.rows[last].label));
+  const said = el("p", "chart-said");
+  const pick = (at) => {
+    const row = chart.rows[at];
+    cursor.style.left = `${x(at)}%`;
+    dots.forEach((dot, n) => {
+      dot.hidden = row.values[n] === null;
+      dot.style.left = `${x(at)}%`;
+      dot.style.top = `${y(row.values[n] ?? bottom)}%`;
+    });
+    said.replaceChildren(el("span", "", row.label), ...row.shown.map((text, n) => {
+      const item = el("span");
+      if (chart.series[n]) item.append(swatch(n), chart.series[n] + " ");
+      item.append(el("b", "", text));
+      return item;
+    }));
+  };
+  const follow = (event) => {
+    const area = plot.getBoundingClientRect();
+    pick(Math.min(last, Math.max(0, Math.round(((event.clientX - area.left) / area.width) * last))));
+  };
+  plot.addEventListener("pointerdown", follow);
+  plot.addEventListener("pointermove", follow);
+  pick(last);
+  box.append(said, scale, plot, names);
+  return box;
+}
+
+function chartNode(code) {
+  const chart = parseChart(code);
+  if (!chart) return null;
+  const box = el("div", "chart");
+  box.setAttribute("role", "figure");
+  if (chart.title) {
+    box.setAttribute("aria-label", chart.title);
+    box.append(el("h4", "", chart.title));
+  }
+  if (chart.note) box.append(el("p", "chart-muted", chart.note));
+  if (chart.series.length > 1 && chart.type === "bar") {
+    const legend = el("div", "chart-legend");
+    chart.series.forEach((name, at) => {
+      const item = el("span", "", name);
+      item.prepend(swatch(at));
+      legend.append(item);
+    });
+    box.append(legend);
+  }
+  box.append({ bar: chartBars, split: chartSplit, line: chartLines }[chart.type](chart));
+  return box;
+}
+
 function markdown(text, mediaOpts) {
   const root = el("div", "assistant");
   const lines = text.split("\n");
@@ -3295,10 +3544,13 @@ function markdown(text, mediaOpts) {
     const line = lines[i];
     if (line.trimStart().startsWith("```")) {
       if (fence) {
+        const chart = fence.chart && chartNode(fence.textContent);
+        if (chart) fence.parentNode.replaceWith(chart);
         fence = null;
       } else {
         flush();
         fence = el("code");
+        fence.chart = line.trim() === "```chart";
         const block = el("pre");
         block.append(fence);
         root.append(block);

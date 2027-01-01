@@ -4035,6 +4035,12 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
             }
             MarkdownBlock::Code(mark, code, closed) => {
                 let id = ui.make_persistent_id(("copy-code", index));
+                if mark == "chart" && closed && !asks.typed && let Some(chart) = super::chart::parse(code) {
+                    ui.add_space(6.0);
+                    super::chart::show(ui, &chart, code, id);
+                    ui.add_space(14.0);
+                    continue;
+                }
                 let subject = drawing::subject(mark).filter(|_| closed && !asks.typed && !code.trim().is_empty());
                 let (again, note) = match subject.map(|subject| drawing::show(ui, subject, code, id)) {
                     Some(drawing::Shown::Drawn) => continue,
@@ -4082,64 +4088,111 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                 }
             }
             MarkdownBlock::Table(rows) => {
-                ui.push_id(("table", index), |ui| markdown_table(ui, cache, &rows, width));
+                egui::ScrollArea::horizontal().id_salt(("table", index)).min_scrolled_width(0.0).show(ui, |ui| {
+                    ui.push_id(index, |ui| markdown_table(ui, cache, &rows, width));
+                });
             }
         }
     }
 }
 
+fn fit_columns(natural: &[f32], width: f32) -> Vec<f32> {
+    let mut left = width;
+    let mut order: Vec<usize> = (0..natural.len()).collect();
+    order.sort_by(|a, b| natural[*a].total_cmp(&natural[*b]));
+    let mut fitted = natural.to_vec();
+    for (done, column) in order.into_iter().enumerate() {
+        fitted[column] = natural[column].min((left / (natural.len() - done) as f32).max(TABLE_MIN));
+        left -= fitted[column];
+    }
+    fitted
+}
+
+fn bare_cell(cell: &str) -> String {
+    let mut out = String::new();
+    let mut rest = cell;
+    while let Some(at) = rest.find("](") {
+        let (Some(open), Some(close)) = (rest[..at].rfind('['), rest[at..].find(')')) else { break };
+        out.push_str(&rest[..open]);
+        out.push_str(&rest[open + 1..at]);
+        rest = &rest[at + close + 1..];
+    }
+    out.push_str(rest);
+    out.replace("**", "").replace('`', "")
+}
+
+const TABLE_PAD: egui::Vec2 = egui::vec2(12.0, 8.0);
+const TABLE_MIN: f32 = 72.0;
+
 fn markdown_table(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, rows: &[Vec<&str>], width: f32) {
     let columns = rows[0].len();
     let id = ui.id().with("columns");
-    let equal = 1.0 / columns as f32;
+    let size = egui::TextStyle::Body.resolve(ui.style()).size;
+    let natural: Vec<f32> = (0..columns).map(|column| {
+        let widest = rows.iter().enumerate().filter_map(|(row, cells)| {
+            let cell = bare_cell(cells.get(column)?);
+            let font = if row == 0 || cells[column].contains("**") { strong(size) } else { egui::TextStyle::Body.resolve(ui.style()) };
+            Some(ui.painter().layout_no_wrap(cell, font, p().text).size().x)
+        }).fold(0.0, f32::max);
+        (widest * 1.05 + TABLE_PAD.x * 2.0 + 6.0).ceil().max(44.0)
+    }).collect();
     let mut widths = ui.data(|d| d.get_temp::<Vec<f32>>(id))
-        .filter(|widths| widths.len() == columns)
-        .unwrap_or_else(|| vec![equal; columns]);
+        .filter(|widths| widths.len() == columns && widths.iter().sum::<f32>() <= width + 1.0)
+        .unwrap_or_else(|| fit_columns(&natural, width));
+    let total: f32 = widths.iter().sum();
     let start = ui.next_widget_position();
-    let padding = (width * equal * 0.12).min(6.0);
     let mut edges = vec![start.x];
-    for fraction in widths.iter().take(columns - 1) {
-        edges.push(edges.last().copied().unwrap_or(start.x) + width * fraction);
+    for column in &widths {
+        edges.push(edges.last().copied().unwrap_or(start.x) + column);
     }
-    edges.push(start.x + width);
     ui.spacing_mut().item_spacing.y = 0.0;
+    let head = ui.painter().add(egui::Shape::Noop);
     for (row, cells) in rows.iter().enumerate() {
         let y = ui.next_widget_position().y;
         let mut height = ui.text_style_height(&egui::TextStyle::Body);
         for (column, cell) in cells.iter().take(columns).enumerate() {
-            let left = edges[column] + padding;
-            let right = (edges[column + 1] - padding).max(left);
-            let rect = egui::Rect::from_min_max(egui::pos2(left, y + 4.0), egui::pos2(right, y + 4.0));
+            let left = edges[column] + TABLE_PAD.x;
+            let right = (edges[column + 1] - TABLE_PAD.x).max(left);
+            let rect = egui::Rect::from_min_max(egui::pos2(left, y + TABLE_PAD.y), egui::pos2(right, y + TABLE_PAD.y));
             let mut cell_ui = ui.new_child(egui::UiBuilder::new().id_salt((row, column)).max_rect(rect).layout(Layout::top_down(Align::Min)));
             let clip = ui.clip_rect();
             cell_ui.set_clip_rect(egui::Rect::from_min_max(egui::pos2(left, clip.top()), egui::pos2(right, clip.bottom())).intersect(clip));
             cell_ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             if !cell.is_empty() {
-                egui_commonmark::CommonMarkViewer::new().link_icon(link_icon).show(&mut cell_ui, cache, &format!("&#8203;{}", github_links(cell)));
+                let bold = if row == 0 && !cell.contains('*') { "**" } else { "" };
+                egui_commonmark::CommonMarkViewer::new().link_icon(link_icon).show(&mut cell_ui, cache, &format!("&#8203;{bold}{}{bold}", github_links(cell)));
             }
             height = height.max(cell_ui.min_rect().height());
         }
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height + 8.0), Sense::hover());
-        ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(if row == 0 { 2.0 } else { 1.0 }, p().line));
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(total, height + TABLE_PAD.y * 2.0), Sense::hover());
+        if row == 0 {
+            let round = if rows.len() > 1 { egui::CornerRadius { nw: 10, ne: 10, ..egui::CornerRadius::ZERO } } else { 10.into() };
+            ui.painter().set(head, egui::Shape::rect_filled(rect, round, p().code_bg));
+        }
+        if row + 1 < rows.len() {
+            ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, p().line));
+        }
     }
     let bottom = ui.next_widget_position().y;
+    let whole = egui::Rect::from_min_max(start, egui::pos2(start.x + total, bottom));
+    ui.painter().rect_stroke(whole, 10, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
     for (column, &x) in edges.iter().enumerate().skip(1).take(columns - 1) {
         let top = egui::pos2(x, start.y);
         let end = egui::pos2(x, bottom);
-        let handle = egui::Rect::from_min_max(top, end).expand2(egui::vec2(padding.min(3.0), 0.0));
+        let handle = egui::Rect::from_min_max(top, end).expand2(egui::vec2(3.0, 0.0));
         let response = ui.interact(handle, id.with(column), Sense::click_and_drag()).on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::DragValue, response.enabled(), format!("Resize table column {column}")));
-        let ink = if response.hovered() || response.dragged() || response.has_focus() { p().muted } else { p().line };
-        ui.painter().line_segment([top, end], Stroke::new(1.0, ink));
+        if response.hovered() || response.dragged() || response.has_focus() {
+            ui.painter().line_segment([top, end], Stroke::new(1.0, p().muted));
+        }
         let keyboard = if response.has_focus() {
             ui.input(|i| (u8::from(i.key_pressed(egui::Key::ArrowRight)) as f32 - u8::from(i.key_pressed(egui::Key::ArrowLeft)) as f32) * 8.0)
         } else {
             0.0
         };
         let delta = response.drag_delta().x + keyboard;
-        if delta != 0.0 && width > 0.0 {
-            let min = equal * 0.5;
-            let change = (delta / width).clamp((min - widths[column - 1]).min(0.0), (widths[column] - min).max(0.0));
+        if delta != 0.0 {
+            let change = delta.clamp((44.0 - widths[column - 1]).min(0.0), (widths[column] - 44.0).max(0.0));
             widths[column - 1] += change;
             widths[column] -= change;
             ui.data_mut(|d| d.insert_temp(id, widths.clone()));
@@ -5134,6 +5187,15 @@ mod tests {
             assert_eq!(split(text), [own(text)], "{text}");
         }
         assert!(matches!(markdown_blocks("$$x$$", false).as_slice(), [MarkdownBlock::Text("$$x$$")]));
+    }
+
+    #[test]
+    fn short_table_columns_keep_their_width_and_long_ones_share_the_rest() {
+        assert_eq!(fit_columns(&[80.0, 120.0], 600.0), [80.0, 120.0]);
+        assert_eq!(fit_columns(&[80.0, 900.0, 700.0], 600.0), [80.0, 260.0, 260.0]);
+        assert!(fit_columns(&[400.0; 10], 300.0).iter().all(|&width| width == TABLE_MIN));
+        assert_eq!(bare_cell("**Bold** `code` and [a link](https://example.com/a)"), "Bold code and a link");
+        assert_eq!(bare_cell("](["), "]([");
     }
 
     #[test]

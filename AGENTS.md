@@ -90,6 +90,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/spelling.rs` | red underlines under typos in the message boxes and the menu that fixes them |
 | `src/ui/picker.rs` | model, effort and approvals picker, favorite models |
 | `src/ui/media.rs` | pictures and HTML mockups shown inside replies |
+| `src/ui/chart.rs` | charts in replies: reading a ```chart block's lines and drawing bars, a split total or lines |
 | `src/ui/drawing.rs` | Mermaid diagrams and formulas in replies, drawn off the UI thread in theme colors, and the big view |
 | `src/ui/draw.rs` | drawing on a picture: the editor, its marks and undo, and the new picture with the marks burned in |
 | `src/ui/pictures.rs` | a changed picture before and after: reading both versions, sliding between them or showing both |

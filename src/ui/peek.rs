@@ -63,7 +63,7 @@ fn card_beside(resp: &egui::Response) -> Option<egui::Tooltip<'_>> {
     if !tip.popup.is_open() || egui::DragAndDrop::has_any_payload(&resp.ctx) {
         return None;
     }
-    tip.popup = tip.popup.align(egui::RectAlign::RIGHT_START).width(WIDTH);
+    tip.popup = tip.popup.align(egui::RectAlign::RIGHT_START).width(WIDTH).frame(Frame::popup(&resp.ctx.global_style()).inner_margin(12));
     Some(tip.gap(10.0))
 }
 

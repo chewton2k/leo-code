@@ -18,6 +18,7 @@ use avatar::{login_face, person};
 mod captains;
 mod carry;
 mod changes;
+mod chart;
 mod checks;
 mod opinion;
 mod compare;

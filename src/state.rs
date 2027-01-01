@@ -1960,7 +1960,15 @@ pub struct Limits {
     pub resets_at: Option<i64>,
 }
 
-pub const SHOW_FILES: &str = "Your replies are read in a desktop app that draws pictures and HTML mockups inline. To show one, save a .png or .jpg, or one self-contained .html file that needs no scripts or remote files, then put ![name](/absolute/path.png) or [name](/absolute/path.html) alone on its own line.";
+pub const SHOW_FILES: &str = "Your replies are read in a desktop app that draws pictures and HTML mockups inline. To show one, save a .png or .jpg, or one self-contained .html file that needs no scripts or remote files, then put ![name](/absolute/path.png) or [name](/absolute/path.html) alone on its own line. \
+Numbers you compare, split up or follow over time are easier to read as a chart than as a table or HTML page. The app draws this block:
+```chart
+title: Lines per file
+type: bar
+orders.py: 1,200 | most of it is tests
+README.md: 300
+```
+Use `type: split` for parts of a total and `type: line` for change over time. For several values per row add `series: App, Tests` and write `Jan: 900, 400`. The app also draws ```mermaid blocks. Use both only in replies, never in files or pull requests.";
 
 pub fn system_hints(terse: bool, worker: bool) -> Option<String> {
     let hints: Vec<&str> = [terse.then_some(TERSE_REPLIES), (!worker).then_some(SHOW_FILES)].into_iter().flatten().collect();

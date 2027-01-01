@@ -469,7 +469,16 @@ pub fn author_color(name: &str) -> Color32 {
 pub fn author_hues(light: bool) -> [Color32; 8] {
     const DARK: [u32; 8] = [0x58a6ff, 0x3fb950, 0xbc8cff, 0xf0883e, 0xf778ba, 0xd29922, 0x39c5cf, 0xff7b72];
     const LIGHT: [u32; 8] = [0x0969da, 0x1a7f37, 0x8250df, 0xbc4c00, 0xbf3989, 0x9a6700, 0x1b7c83, 0xcf222e];
-    let hues = if light { LIGHT } else { DARK };
+    solid(if light { LIGHT } else { DARK })
+}
+
+pub fn chart_hues(light: bool) -> [Color32; 8] {
+    const DARK: [u32; 8] = [0x388bfd, 0xdb6d28, 0xa371f7, 0x2ea043, 0xdb61a2, 0xbb8009, 0x1a9ba8, 0xe5534b];
+    const LIGHT: [u32; 8] = [0x0969da, 0xbc4c00, 0x8250df, 0x1a7f37, 0xbf3989, 0x9a6700, 0x0087a8, 0xcf222e];
+    solid(if light { LIGHT } else { DARK })
+}
+
+fn solid(hues: [u32; 8]) -> [Color32; 8] {
     hues.map(|color| {
         let [_, r, g, b] = color.to_be_bytes();
         Color32::from_rgb(r, g, b)

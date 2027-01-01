@@ -2603,7 +2603,9 @@ mod tests {
     }
 
     fn parent(core: &Arc<Core>, depth: u8) -> String {
-        let p = core.open_project("/tmp");
+        let folder = core.store.dir().join("project");
+        std::fs::create_dir_all(&folder).unwrap();
+        let p = core.open_project(&folder.to_string_lossy());
         let t = core.new_thread(&p, Provider::Claude, "default", None);
         core.edit(&t, |th| th.depth = depth);
         t
