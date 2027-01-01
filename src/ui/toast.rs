@@ -27,7 +27,7 @@ impl Tone {
 pub(super) struct Toast {
     pub(super) tone: Tone,
     provider: Option<Provider>,
-    text: String,
+    pub(super) text: String,
     pub(super) action: Option<(String, ToastAction)>,
     born: Instant,
     leaving: Option<Instant>,

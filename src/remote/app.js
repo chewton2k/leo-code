@@ -7052,7 +7052,7 @@ function syncChangesBar(data) {
     changesBarBtn.textContent = busy ? "Committing…" : "Commit";
     if (may("approve") && !data.onDefaultBranch && !data.prError && data.pr?.state !== "OPEN") {
       changesBarAlt.hidden = false;
-      changesBarAlt.textContent = "Commit and open PR";
+      changesBarAlt.textContent = "Commit, push & PR";
       changesBarAlt.disabled = busy || !commitMessage.value.trim();
       changesBarAlt.onclick = () => runCommit(data, true);
     }

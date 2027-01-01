@@ -50,8 +50,14 @@ impl Issues {
 
 pub(super) struct Ask {
     pub(super) pull: crate::git::Pr,
-    pub(super) request: String,
-    pub(super) fixing: Option<Box<dyn FnOnce(String) + Send>>,
+    pub(super) work: Work,
+}
+
+type Started = Box<dyn FnOnce(String) + Send>;
+
+pub(super) enum Work {
+    Resolve,
+    Fix(Option<(String, Started)>),
 }
 
 pub(super) struct Link {
@@ -239,28 +245,24 @@ impl App {
             t.effort = Some(effort).filter(|e| !e.is_empty());
             (t.title, t.worktree_pending, t.harness.from) = (picked.title, !here, Some(picked.from));
         });
-        let Some(started) = ask.fixing else {
-            self.core.resolve_conflicts(&id, &ask.pull);
-            self.toast_as(Tone::Good, "Asked an agent on this branch");
-            self.open_thread(project.into(), id);
-            return;
-        };
-        if here {
-            let dir = self.core.lock().project(project).map(|p| p.path.clone()).unwrap_or_default();
-            let thread = id.clone();
-            if ask.request.is_empty() {
-                self.core.fix_pull(&id, &dir, &ask.pull, true);
-            } else {
-                self.core.fix_pull_finding(&id, &dir, &ask.pull, &ask.request, move || started(thread));
-            }
-        } else if ask.request.is_empty() {
-            let dir = self.core.lock().project(project).map(|p| p.path.clone()).unwrap_or_default();
-            self.core.fix_pull_in_new_copy(&id, &dir, &ask.pull);
-        } else {
-            self.core.fix_in_new_copy(&id, &ask.pull, &ask.request);
-            started(id);
-        }
         self.toast_as(Tone::Good, "Asked an agent on this branch");
+        let dir = self.core.lock().project(project).map(|p| p.path.clone()).unwrap_or_default();
+        match (ask.work, here) {
+            (Work::Resolve, _) => {
+                self.core.resolve_conflicts(&id, &ask.pull);
+                self.open_thread(project.into(), id);
+            }
+            (Work::Fix(None), true) => self.core.fix_pull(&id, &dir, &ask.pull, true),
+            (Work::Fix(None), false) => self.core.fix_pull_in_new_copy(&id, &dir, &ask.pull),
+            (Work::Fix(Some((request, started))), true) => {
+                let thread = id.clone();
+                self.core.fix_pull_finding(&id, &dir, &ask.pull, &request, move || started(thread));
+            }
+            (Work::Fix(Some((request, started))), false) => {
+                self.core.fix_in_new_copy(&id, &ask.pull, &request);
+                started(id);
+            }
+        }
     }
 
     /// The pick above the message, with a way to drop it.
@@ -997,13 +999,13 @@ mod tests {
         let pull = crate::git::Pr { number: 42, url: url.clone(), head: "abc".into(), branch: "topic".into(), base: "main".into(), state: "OPEN".into(), ..Default::default() };
         let from = crate::state::BranchFrom { name: "topic".into(), pull: Some(42), fork: false, url };
         let told = Arc::new(Mutex::new(None));
-        for findings in [true, false] {
-            let heard = told.clone();
-            let fixing: Option<Box<dyn FnOnce(String) + Send>> = findings.then(|| Box::new(move |id| *heard.lock().unwrap() = Some(id)) as _);
+        let heard = told.clone();
+        let finding: Started = Box::new(move |id| *heard.lock().unwrap() = Some(id));
+        for work in [Work::Fix(Some(("Close the file.".into(), finding))), Work::Resolve] {
             let picked = Picked { title: "Retry".into(), block: "the description".into(), from: from.clone(), here: false };
-            app.start_asked(&own, picked, Ask { pull: pull.clone(), request: "Close the file.".into(), fixing });
+            app.start_asked(&own, picked, Ask { pull: pull.clone(), work });
         }
-        assert!(core.wait_until(std::time::Duration::from_secs(20), |st| st.threads.iter().all(|t| !t.items.is_empty())));
+        assert!(core.wait_until(std::time::Duration::from_secs(20), |st| st.threads.iter().all(|t| t.items.len() > usize::from(!t.fixing()))));
         let st = core.lock();
         let [fix, resolve] = &st.threads[..] else { panic!("{} threads", st.threads.len()) };
         assert_eq!(told.lock().unwrap().as_ref(), Some(&fix.id));
@@ -1011,7 +1013,7 @@ mod tests {
         assert_eq!((fix.project.as_str(), fix.harness.pull.number, fix.harness.pull.fixing.as_ref()), (own.as_str(), 42, Some(&guard)));
         assert!(!resolve.fixing() && resolve.project == own && app.thread.as_ref() == Some(&resolve.id));
         assert!(fix.items[0].text.contains("Close the file.") && !fix.items[0].text.contains("the description"), "{}", fix.items[0].text);
-        assert!(resolve.items[0].kind == Kind::Notice && resolve.items[0].text.starts_with("Could not fetch main"), "{}", resolve.items[0].text);
+        assert!(resolve.items[1].kind == Kind::Notice && resolve.items[1].text.starts_with("Could not fetch main"), "{}", resolve.items[1].text);
         assert_eq!(app.draft, "Mine.");
     }
 }

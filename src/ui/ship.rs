@@ -1,4 +1,4 @@
-use super::changes::{PrForm, notes_id};
+use super::changes::{PrForm, RightTab, notes_id};
 use super::pr_helper::{PullAct, spin};
 use super::*;
 use crate::git::{ChangeView, Place, Pr};
@@ -19,8 +19,8 @@ impl Way {
     fn label(self, commits: bool) -> &'static str {
         match (self, commits) {
             (Way::Commit, _) => "Commit",
-            (Way::Push, true) => "Commit and push",
-            (Way::Pull, true) => "Commit and open PR",
+            (Way::Push, true) => "Commit & push",
+            (Way::Pull, true) => "Commit, push & PR",
             (Way::Push, false) => "Push",
             (Way::Pull, false) => "Open pull request",
         }
@@ -31,6 +31,14 @@ impl Way {
             Way::Commit => icon::GIT_COMMIT,
             Way::Push => icon::ARROW_UP,
             Way::Pull => icon::GIT_PULL_REQUEST,
+        }
+    }
+
+    fn waits(self, place: &Place) -> bool {
+        match self {
+            Way::Commit => false,
+            Way::Push => place.unpushed > 0,
+            Way::Pull => place.own > 0,
         }
     }
 
@@ -63,6 +71,92 @@ fn first_way(picked: Option<Way>, commits: bool, place: Option<&Place>, open: Op
         .filter(can)
         .or_else(|| [Way::Pull, Way::Push].into_iter().filter(|_| own_branch).find(can))
         .unwrap_or(Way::Commit)
+}
+
+struct Split<'a> {
+    owner: egui::Id,
+    way: Way,
+    commits: bool,
+    label: &'a str,
+    tip: &'a str,
+    off: Option<&'a str>,
+    idle: bool,
+    quiet: bool,
+    acts: bool,
+    place: Option<&'a Place>,
+    open: Option<&'a Pr>,
+}
+
+enum Pressed {
+    Main,
+    Picked(Way),
+}
+
+fn split_button(ui: &mut Ui, split: &Split, more: impl FnOnce(&mut Ui)) -> (Option<Pressed>, [egui::Rect; 2]) {
+    let Split { owner, way, commits, acts, .. } = *split;
+    let changed = egui::Id::new(("ship-changed", acts));
+    let now = ui.input(|i| i.time);
+    let steady = ui.data_mut(|d| {
+        let last = d.get_temp_mut_or_insert_with(changed, || (owner, way, f64::MIN));
+        if (last.0, last.1) != (owner, way) {
+            *last = (owner, way, if last.0 == owner { now } else { f64::MIN });
+        }
+        now - last.2 >= STEADY
+    });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 1.0;
+        let (fill, ink) = match (split.off, split.quiet) {
+            (Some(_), _) => (p().tint, p().muted),
+            (None, true) => (p().tint, p().text),
+            (None, false) => (p().accent, p().on_accent),
+        };
+        let radius = |left: bool| if left { CornerRadius { nw: 9, sw: 9, ne: 0, se: 0 } } else { CornerRadius { nw: 0, sw: 0, ne: 9, se: 9 } };
+        let button = egui::Button::new((ico(way.glyph()).size(15.0).color(ink), RichText::new(split.label).font(medium(13.0)).color(ink)))
+            .fill(fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(radius(true))
+            .truncate()
+            .min_size(egui::vec2(ui.available_width() - 33.0, HEIGHT));
+        let main = ui.add_enabled(split.off.is_none(), button).on_hover_text(split.tip).on_disabled_hover_text(split.off.unwrap_or_default());
+        let mut pressed = (main.clicked() && steady).then_some(Pressed::Main);
+        let caret = egui::Button::new(ico(icon::CARET_DOWN).size(12.0).color(ink))
+            .fill(fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(radius(false))
+            .min_size(egui::vec2(32.0, HEIGHT));
+        let caret = ui.add_enabled(split.idle, caret);
+        caret.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, split.idle, "More ways to commit"));
+        egui::Popup::menu(&caret).show(|ui| {
+            menu_list(ui);
+            for other in [Way::Commit, Way::Push, Way::Pull] {
+                let idle = !commits && (other == Way::Commit || acts && !split.place.is_some_and(|place| other.waits(place)));
+                let why = other.why_not(split.place, split.open).or_else(|| idle.then(|| if other == Way::Push { "Nothing to push" } else { "Nothing to commit" }.into()));
+                let item = ui.add_enabled_ui(why.is_none(), |ui| menu_item(ui, other.glyph(), other.label(commits), "", p().text)).inner;
+                if other == way && !acts {
+                    ui.painter().text(item.rect.right_center() - egui::vec2(9.0, 0.0), egui::Align2::RIGHT_CENTER, icon::CHECK, icon_font(14.0), p().muted);
+                }
+                if item.on_disabled_hover_text(why.unwrap_or_default()).clicked() {
+                    pressed = Some(Pressed::Picked(other));
+                    ui.close();
+                }
+            }
+            more(ui);
+        });
+        (pressed, [main.rect, caret.rect])
+    })
+    .inner
+}
+
+fn card_row<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
+    Frame::new().inner_margin(Margin::symmetric(8, 6)).show(ui, content).inner
+}
+
+fn step_row(ui: &mut Ui, step: &str, height: f32) {
+    ui.ctx().request_repaint_after(Duration::from_millis(200));
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), height), Layout::left_to_right(Align::Center), |ui| {
+        spin(ui, 14.0, p().running);
+        ui.label(RichText::new(step).color(p().running));
+    });
 }
 
 #[derive(Default)]
@@ -203,40 +297,97 @@ impl App {
         self.git_job = Some((path, owner, message, spawn_job(ctx, move || carry_out(&core, by, &cwd, branch.as_deref(), load, way, &progress))));
     }
 
-    pub(super) fn finish_ship(&mut self, result: Result<String, String>) {
+    pub(super) fn ship_read(&mut self, ctx: &egui::Context) {
+        let Some(way) = self.ship_asked.take() else { return };
+        let Some(read) = self.changes.take() else { return };
+        match &read {
+            Ok(view) if !view.staged.is_empty() || !view.committable.is_empty() || self.branch_place().is_some_and(|place| way.waits(&place)) => self.ship(ctx, view, way),
+            Ok(_) => self.toast_as(Tone::Warn, if self.git_thread.is_some() { "This thread has no changes to commit" } else { "Nothing to commit" }),
+            Err(why) => self.toast_as(Tone::Bad, format!("Could not read the changes: {}", crate::github::one_line(why, 200))),
+        }
+        self.changes = Some(read);
+    }
+
+    pub(super) fn finish_ship(&mut self, result: Result<String, String>, told: bool) {
         let Some(run) = self.shipping.take() else { return };
         let here = run.owner == notes_id(&self.git_project, &self.git_thread);
+        let watched = here && self.show_changes && !self.page_open() && self.editor.tab == RightTab::Changes;
+        if here && run.committed() {
+            self.side_committed(run.rest);
+            (self.review.outdated, self.review.shipped) = (true, true);
+        }
         if here && run.progress.pushed.load(Ordering::Acquire) {
             self.side_pushed();
         }
         self.refresh_side();
-        if here && run.committed() {
-            (self.review.outdated, self.review.shipped) = (true, true);
-        }
         let unhooked = run.progress.unhooked.load(Ordering::Acquire);
         match result {
-            Ok(made) if run.way == Way::Pull && here && !run.rest => {
-                self.shipped = Some(Shipped { owner: run.owner, made });
-                if unhooked {
-                    self.toast(UNHOOKED);
+            Ok(made) => {
+                let text = said(run.way, &made);
+                let opened = run.way == Way::Pull && here && !run.rest;
+                if opened {
+                    self.shipped = Some(Shipped { owner: run.owner, made });
+                }
+                match (opened && watched, unhooked) {
+                    (true, true) => self.toast(UNHOOKED),
+                    (true, false) => {}
+                    (false, true) => self.toast_as(Tone::Good, format!("{text}. {UNHOOKED}")),
+                    (false, false) => self.toast_as(Tone::Good, text),
                 }
             }
-            Ok(made) if unhooked => self.toast_as(Tone::Good, format!("{}. {UNHOOKED}", said(run.way, &made))),
-            Ok(made) => self.toast_as(Tone::Good, said(run.way, &made)),
-            Err(why) => self.git_note = Some((run.owner, Err(format!("{}{why}", run.progress.done())))),
+            Err(why) => {
+                let why = format!("{}{why}", run.progress.done());
+                if !watched && !told {
+                    self.toast_as(Tone::Bad, crate::github::one_line(&why, 200));
+                }
+                self.git_note = Some((run.owner, Err(why)));
+            }
+        }
+    }
+
+    fn ship_step(&self, owner: egui::Id) -> Option<&'static str> {
+        let run = self.shipping.as_ref().filter(|run| run.owner == owner)?;
+        Some(*run.progress.step.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(super) fn ship_row(&mut self, ui: &mut Ui) {
+        let owner = notes_id(&self.git_project, &self.git_thread);
+        if let Some(step) = self.ship_step(owner).or(self.ship_asked.map(|_| "Reading the changes…")) {
+            return card_row(ui, |ui| step_row(ui, step, HEIGHT));
+        }
+        let Some((place, dir)) = self.branch_place().zip(self.git_project.clone()) else { return };
+        let pr = self.branch_pr();
+        let open = pr.as_ref().filter(|pr| pr.state == "OPEN");
+        let commits = place.dirty;
+        let way = first_way(ui.data(|d| d.get_temp::<Way>(owner.with("ship-way"))), commits, Some(&place), open);
+        if !commits && (!way.waits(&place) || way == Way::Pull && pr.is_some()) {
+            return;
+        }
+        let off = if self.git_job.is_some() || self.review.busy() {
+            Some("Waiting for Git")
+        } else if self.folder_busy(&dir) {
+            Some("Waiting for the agent to finish")
+        } else {
+            (commits && self.commit_msg.trim().is_empty() && self.drafter().is_none()).then_some("Write a commit message in Changes first")
+        };
+        let repo = self.picked_repo(&self.core.lock()).map(|repo| repo.name.clone());
+        let words = way.label(commits);
+        let label = repo.map_or_else(|| words.to_string(), |repo| format!("{words} · {repo}"));
+        let split = Split { owner, way, commits, label: &label, tip: &label, off, idle: off.is_none(), quiet: true, acts: true, place: Some(&place), open };
+        let (pressed, [main, caret]) = card_row(ui, |ui| split_button(ui, &split, |_| {}));
+        self.hot.insert("card-ship", main);
+        self.hot.insert("card-ship-more", caret);
+        if let Some(pressed) = pressed {
+            self.ship_asked = Some(if let Pressed::Picked(other) = pressed { other } else { way });
+            (self.changes_job, self.changes_at) = (None, None);
+            ui.ctx().request_repaint();
         }
     }
 
     pub(super) fn ship_footer(&mut self, ui: &mut Ui, view: &ChangeView, quiet: bool) {
         let owner = notes_id(&self.git_project, &self.git_thread);
-        if let Some(run) = self.shipping.as_ref().filter(|run| run.owner == owner) {
-            let step = *run.progress.step.lock().unwrap_or_else(|e| e.into_inner());
-            ui.ctx().request_repaint_after(Duration::from_millis(200));
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), HEIGHT * 2.0 + 8.0), Layout::left_to_right(Align::Center), |ui| {
-                spin(ui, 14.0, p().running);
-                ui.label(RichText::new(step).color(p().running));
-            });
-            return;
+        if let Some(step) = self.ship_step(owner) {
+            return step_row(ui, step, HEIGHT * 2.0 + 8.0);
         }
         let staged = view.staged.len();
         let commits = staged > 0 || !view.committable.is_empty();
@@ -250,84 +401,46 @@ impl App {
         self.commit_field(ui, owner, view);
         let picked = owner.with("ship-way");
         let way = first_way(ui.data(|d| d.get_temp::<Way>(picked)), commits, place.as_ref(), open.as_ref());
-        let changed = egui::Id::new("ship-changed");
-        let now = ui.input(|i| i.time);
-        let steady = ui.data_mut(|d| {
-            let last = d.get_temp_mut_or_insert_with(changed, || (owner, way, f64::MIN));
-            if (last.0, last.1) != (owner, way) {
-                *last = (owner, way, if last.0 == owner { now } else { f64::MIN });
-            }
-            now - last.2 >= STEADY
-        });
         let writing = self.draft_job.as_ref().is_some_and(|(of, pull, _)| *of == owner && !*pull);
         let idle = !writing && self.git_job.is_none() && !self.review.busy() && !self.review.outdated && self.git_project.is_some();
-        let worth = commits || way != Way::Commit && place.as_ref().is_some_and(|place| if way == Way::Push { place.unpushed > 0 } else { place.own > 0 });
+        let worth = commits || place.as_ref().is_some_and(|place| way.waits(place));
         let words = !commits || !self.commit_msg.trim().is_empty() || self.drafter().is_some();
         let label = if staged > 0 { format!("{} · {staged}", way.label(commits)) } else { way.label(commits).to_string() };
-        let (fill, ink) = if quiet { (p().tint, p().text) } else { (p().accent, p().on_accent) };
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 1.0;
-            let on = idle && worth && words;
-            let (fill, ink) = if on { (fill, ink) } else { (p().tint, p().muted) };
-            let radius = |left: bool| if left { CornerRadius { nw: 9, sw: 9, ne: 0, se: 0 } } else { CornerRadius { nw: 0, sw: 0, ne: 9, se: 9 } };
-            let button = egui::Button::new((ico(way.glyph()).size(15.0).color(ink), RichText::new(label.as_str()).font(medium(13.0)).color(ink)))
-                .fill(fill)
-                .stroke(Stroke::NONE)
-                .corner_radius(radius(true))
-                .truncate()
-                .min_size(egui::vec2(ui.available_width() - 33.0, HEIGHT));
-            let main = ui
-                .add_enabled(on, button)
-                .on_hover_text(if staged > 0 { format!("Only what is staged: {staged} file{}", if staged == 1 { "" } else { "s" }) } else if commits { "Every file listed here".into() } else { way.label(false).into() })
-                .on_disabled_hover_text(if writing {
-                    "Waiting for the message"
-                } else if !idle {
-                    "Waiting for Git"
-                } else if !worth {
-                    "Nothing to commit"
-                } else {
-                    "Write a commit message first"
-                });
-            self.hot.insert("commit", main.rect);
-            if main.clicked() && steady {
-                self.ship(ui.ctx(), view, way);
-            }
-            let caret = egui::Button::new(ico(icon::CARET_DOWN).size(12.0).color(ink))
-                .fill(fill)
-                .stroke(Stroke::NONE)
-                .corner_radius(radius(false))
-                .min_size(egui::vec2(32.0, HEIGHT));
-            let caret = ui.add_enabled(idle, caret);
-            caret.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, idle, "More ways to commit"));
-            self.hot.insert("commit-more", caret.rect);
-            let mut own_words = false;
-            egui::Popup::menu(&caret).show(|ui| {
-                menu_list(ui);
-                for other in [Way::Commit, Way::Push, Way::Pull] {
-                    let why = other.why_not(place.as_ref(), open.as_ref()).or_else(|| (!commits && other == Way::Commit).then(|| "Nothing to commit".into()));
-                    let item = ui.add_enabled_ui(why.is_none(), |ui| menu_item(ui, other.glyph(), other.label(commits), "", p().text)).inner;
-                    if other == way {
-                        ui.painter().text(item.rect.right_center() - egui::vec2(9.0, 0.0), egui::Align2::RIGHT_CENTER, icon::CHECK, icon_font(14.0), p().muted);
-                    }
-                    if item.on_disabled_hover_text(why.unwrap_or_default()).clicked() {
-                        ui.data_mut(|d| d.insert_temp(picked, other));
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                let why = Way::Pull.why_not(place.as_ref(), open.as_ref());
-                let item = ui.add_enabled_ui(why.is_none(), |ui| menu_item(ui, icon::PENCIL_SIMPLE, "Write the PR yourself", "", p().text)).inner;
-                if item.on_disabled_hover_text(why.unwrap_or_default()).clicked() {
-                    own_words = true;
-                    ui.close();
-                }
-            });
-            if own_words && let Some(cwd) = self.git_project.clone() {
-                let base = spawn_job(ui.ctx(), move || crate::git::base_branch(&cwd));
-                self.pr_forms.insert(owner, PrForm::reading(base));
-                self.start_draft(ui.ctx(), owner, None);
+        let tip = if staged > 0 { format!("Only what is staged: {staged} file{}", if staged == 1 { "" } else { "s" }) } else if commits { "Every file listed here".into() } else { way.label(false).into() };
+        let off = if writing {
+            Some("Waiting for the message")
+        } else if !idle {
+            Some("Waiting for Git")
+        } else if !worth {
+            Some("Nothing to commit")
+        } else {
+            (!words).then_some("Write a commit message first")
+        };
+        let split = Split { owner, way, commits, label: &label, tip: &tip, off, idle, quiet, acts: false, place: place.as_ref(), open: open.as_ref() };
+        let mut own_words = false;
+        let (pressed, [main, caret]) = split_button(ui, &split, |ui| {
+            ui.separator();
+            let why = Way::Pull.why_not(place.as_ref(), open.as_ref());
+            let item = ui.add_enabled_ui(why.is_none(), |ui| menu_item(ui, icon::PENCIL_SIMPLE, "Write the PR yourself", "", p().text)).inner;
+            if item.on_disabled_hover_text(why.unwrap_or_default()).clicked() {
+                own_words = true;
+                ui.close();
             }
         });
+        self.hot.insert("commit", main);
+        self.hot.insert("commit-more", caret);
+        match pressed {
+            Some(Pressed::Main) => self.ship(ui.ctx(), view, way),
+            Some(Pressed::Picked(other)) => {
+                ui.data_mut(|d| d.insert_temp(picked, other));
+            }
+            None => {}
+        }
+        if own_words && let Some(cwd) = self.git_project.clone() {
+            let base = spawn_job(ui.ctx(), move || crate::git::base_branch(&cwd));
+            self.pr_forms.insert(owner, PrForm::reading(base));
+            self.start_draft(ui.ctx(), owner, None);
+        }
     }
 
     fn outcome(&mut self, ui: &mut Ui, owner: egui::Id, open: Option<&Pr>, place: Option<&Place>) -> bool {
@@ -376,7 +489,7 @@ mod tests {
     use super::*;
 
     fn at(branch: &str) -> Place {
-        Place { branch: branch.into(), base: Some("main".into()), remote: true, github: true, borrowed: false, unpushed: 0, own: 1 }
+        Place { branch: branch.into(), base: Some("main".into()), remote: true, github: true, borrowed: false, unpushed: 0, own: 1, dirty: false }
     }
 
     #[test]
@@ -410,6 +523,112 @@ mod tests {
         }
         assert!(Way::Pull.why_not(Some(&branch), Some(&open)).unwrap().contains("#12"));
         assert!(Way::Pull.why_not(Some(&at("main")), None).unwrap().contains("main"));
+    }
+
+    #[test]
+    fn the_overview_button_commits_and_pushes_from_the_card() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let (repo, origin) = (dir.0.join("repo"), dir.0.join("origin.git"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?} {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(&["init", "-q", "--template=", "-b", "main"]);
+        for (key, value) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgSign", "false"), ("core.hooksPath", "/dev/null")] {
+            run(&["config", "--local", key, value]);
+        }
+        run(&["commit", "-qm", "init", "--allow-empty"]);
+        run(&["init", "-q", "--bare", "--template=", origin.to_str().unwrap()]);
+        run(&["remote", "add", "origin", origin.to_str().unwrap()]);
+        run(&["push", "-q", "origin", "main"]);
+        run(&["switch", "-qc", "fix"]);
+        std::fs::write(repo.join("a.txt"), "one").unwrap();
+
+        let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
+        let project = core.open_project(repo.to_str().unwrap());
+        app.project = Some(project.clone());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(super::super::details::CARD_WIDTH, 700.0));
+        let clock = std::cell::Cell::new(0.0);
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            app.hot.clear();
+            clock.set(clock.get() + 0.5);
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(clock.get()), events, ..Default::default() }, |ui| {
+                app.update_git(&ctx);
+                app.overview_content(ui, false);
+            });
+            out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_string(), t.pos + t.galley.size() / 2.0)) } else { None }).collect::<Vec<_>>()
+        };
+        let settle = |app: &mut App| {
+            let until = Instant::now() + Duration::from_secs(20);
+            loop {
+                let words = frame(app, vec![]);
+                if app.branch_place().is_some() && app.ship_asked.is_none() && app.shipping.is_none() && app.git_job.is_none() {
+                    return words;
+                }
+                assert!(Instant::now() < until, "git never settled");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let click = |app: &mut App, pos: egui::Pos2| {
+            let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default() };
+            for event in [egui::Event::PointerMoved(pos), press(true), press(false)] {
+                frame(app, vec![event]);
+            }
+        };
+        let says = |words: &[(String, egui::Pos2)], text: &str| words.iter().find(|(word, _)| word.contains(text)).map(|(_, at)| *at);
+
+        let words = settle(&mut app);
+        assert!(says(&words, "Commit").is_some(), "{words:?}");
+        assert!(["card-ship", "card-ship-more"].iter().all(|key| screen.contains_rect(app.hot[key])));
+        app.commit_msg = "Add a".into();
+        let pos = app.hot["card-ship"].center();
+        click(&mut app, pos);
+        let words = settle(&mut app);
+        assert_eq!((run(&["log", "-1", "--format=%s"]), run(&["status", "--porcelain"])), ("Add a".into(), String::new()));
+        assert!(run(&["ls-remote", "origin", "fix"]).is_empty(), "Commit never pushes");
+        assert_eq!(app.toasts.last().unwrap().text, "Committed on this Mac");
+        assert!(says(&words, "Push").is_some() && says(&words, "Commit").is_none(), "{words:?}");
+
+        std::fs::write(repo.join("a.txt"), "two").unwrap();
+        app.refresh_side();
+        while !app.branch_place().unwrap().dirty {
+            frame(&mut app, vec![]);
+        }
+        app.commit_msg = "Change a".into();
+        settle(&mut app);
+        let pos = app.hot["card-ship-more"].center();
+        click(&mut app, pos);
+        let words = frame(&mut app, vec![]);
+        click(&mut app, says(&words, "Commit & push").expect("the menu is open"));
+        settle(&mut app);
+        assert_eq!(run(&["log", "-1", "--format=%s"]), "Change a");
+        assert!(run(&["ls-remote", "origin", "fix"]).starts_with(&run(&["rev-parse", "HEAD"])));
+        assert!(!app.hot.contains_key("card-ship"), "nothing is left to do");
+
+        let thread = core.new_thread(&project, Provider::Claude, "default", None);
+        std::fs::write(repo.join("a.txt"), "not from the thread").unwrap();
+        app.open_thread(project, thread.clone());
+        app.refresh_side();
+        while !app.branch_place().is_some_and(|place| place.dirty) {
+            frame(&mut app, vec![]);
+        }
+        core.edit(&thread, |t| t.status = crate::state::Status::Running);
+        let pos = app.hot["card-ship"].center();
+        click(&mut app, pos);
+        assert!(app.ship_asked.is_none(), "it waits for the agent");
+        core.edit(&thread, |t| t.status = crate::state::Status::Idle);
+        settle(&mut app);
+        let pos = app.hot["card-ship"].center();
+        click(&mut app, pos);
+        settle(&mut app);
+        assert_eq!(app.toasts.last().unwrap().text, "This thread has no changes to commit");
+        assert_eq!(run(&["log", "-1", "--format=%s"]), "Change a");
     }
 
     #[test]
@@ -448,7 +667,7 @@ mod tests {
         assert_eq!((run(&["log", "-1", "--format=%s"]), committed()), ("init".into(), false));
 
         assert!(go(load("one"), Way::Commit).unwrap().ends_with("one"));
-        assert_eq!(crate::git::place(cwd), Place { branch: "fix".into(), base: Some("main".into()), remote: true, github: false, borrowed: false, unpushed: 1, own: 1 });
+        assert_eq!(crate::git::place(cwd), Place { branch: "fix".into(), base: Some("main".into()), remote: true, github: false, borrowed: false, unpushed: 1, own: 1, dirty: false });
         assert!(run(&["ls-remote", "origin", "fix"]).is_empty(), "Commit never pushes");
 
         assert_eq!(go(load("two"), Way::Push), Ok("fix".into()));

@@ -58,7 +58,15 @@ struct Seen {
     green_for: Duration,
 }
 
-const UNDERWAY: &str = "Could not start the fix: a merge or another fix is already under way.";
+const UNDERWAY: &str = "Could not start: a merge or another fix is already under way.";
+
+pub fn resolve_by_hand(pr: &Pr) -> Option<&'static str> {
+    if pr.fork {
+        Some("This pull request comes from a fork, so resolve the conflicts yourself.")
+    } else {
+        (!crate::git::plain_name(&pr.base)).then_some("The base branch has an unusual name, so resolve the conflicts yourself.")
+    }
+}
 
 fn committed_notice(repo: &str, dir: &str, pr: &Pr, made: &str, files: &[String], merge: bool) -> String {
     let mut named = files.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
@@ -434,18 +442,38 @@ impl Core {
     }
 
     pub fn resolve_conflicts(self: &Arc<Self>, thread: &str, pr: &Pr) {
-        if self.run_pull(thread, |run| run.merging || std::mem::replace(&mut run.preparing, true)) {
+        if let Some(why) = resolve_by_hand(pr) {
+            self.notice(thread, why);
+            return;
+        }
+        let claimed = self.run_pull(thread, |run| {
+            let free = !run.merging && !run.preparing;
+            if free {
+                (run.preparing, run.wants) = (true, Default::default());
+            }
+            free
+        });
+        if !claimed {
             self.notice(thread, UNDERWAY);
             return;
         }
-        self.run_pull(thread, |run| run.wants = Default::default());
         let (core, thread, pr) = (self.clone(), thread.to_string(), pr.clone());
         std::thread::spawn(move || {
-            let dir = {
+            core.ensure_loaded(&thread);
+            core.notice(&thread, format!("Fetching {} from GitHub…", pr.base));
+            let (repo, dir) = {
                 let st = core.lock();
-                st.thread(&thread).map(|t| thread_dir(&st, t)).unwrap_or_default()
+                let found = st.thread(&thread).and_then(|t| Some((st.project(&t.project)?.path.clone(), thread_dir(&st, t))));
+                found.unwrap_or_default()
             };
-            match crate::git::fetch_base(&dir, &pr) {
+            let _ = crate::git::catch_up(&repo, &dir, &pr);
+            let fetched = crate::git::fetch_base(&repo, &pr);
+            if core.lock().thread(&thread).is_none_or(|t| t.archived) {
+                core.run_pull(&thread, |run| run.preparing = false);
+                core.notice(&thread, "This thread was archived, so nobody was asked to resolve the conflicts.");
+                return;
+            }
+            match fetched {
                 Ok(base) => core.send(&thread, &format!(
                     "This branch conflicts with `{}`. Its latest commit is already fetched as `{base}`. Merge `{base}` into this branch and resolve the conflicts, keeping what both sides meant to do. Run the checks that cover the files you touched, then commit the merge. Do not fetch or push: I will review it first.",
                     pr.base
@@ -1117,6 +1145,49 @@ mod tests {
     }
 
     #[test]
+    fn resolving_conflicts_hands_over_the_fetched_base_and_runs_nothing_the_agent_could_write() {
+        let rig = Rig::new();
+        rig.core.edit(&rig.id, |t| t.harness.pull = Default::default());
+        let (theirs, lib, ran) = (rig.at("theirs"), rig.at("lib"), rig.at("ran"));
+        run(&lib, &["commit", "-q", "--allow-empty", "-m", "newer"]);
+        run(&rig.at(""), &["clone", "-q", &rig.at("orbit/web.git"), &theirs]);
+        run(&theirs, &["submodule", "--quiet", "update", "--init", "--remote"]);
+        run(&theirs, &["commit", "-qam", "move the submodule"]);
+        run(&theirs, &["push", "-q", "origin", "main"]);
+        let trap = rig.at("trap");
+        script(&trap, &format!("touch '{ran}'; exec git-upload-pack \"$@\""));
+        for sub in [rig.at("repo/lib"), format!("{}/lib", rig.folder)] {
+            run(&sub, &["config", "remote.origin.uploadpack", &trap]);
+            run(&sub, &["config", "protocol.file.allow", "always"]);
+        }
+        let asked = |pr: &Pr| {
+            rig.core.resolve_conflicts(&rig.id, pr);
+            let until = Instant::now() + Duration::from_secs(20);
+            while rig.core.pull_run(&rig.id).preparing && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let st = rig.core.lock();
+            let t = st.thread(&rig.id).unwrap();
+            (t.items.last().unwrap().text.clone(), t.queue.clone())
+        };
+        let conflicting = Pr { base: "main".into(), ..rig.pr.clone() };
+        assert!(asked(&Pr { fork: true, ..conflicting.clone() }).0.contains("resolve the conflicts yourself"));
+        rig.core.run_pull(&rig.id, |run| run.merging = true);
+        assert!(asked(&conflicting).0.contains("already under way"));
+        rig.core.run_pull(&rig.id, |run| run.merging = false);
+        rig.core.edit(&rig.id, |t| (t.archived, t.status) = (true, Status::Running));
+        let (said, queue) = asked(&conflicting);
+        assert!(said.contains("archived") && queue.is_empty(), "{said}");
+        rig.core.edit(&rig.id, |t| t.archived = false);
+        run(&rig.at("repo"), &["worktree", "remove", "--force", &rig.folder]);
+        let (_, queue) = asked(&conflicting);
+        let [text] = &queue[..] else { panic!("{queue:?}") };
+        assert!(text.contains("Merge `refs/remotes/origin/main` into this branch") && text.contains("Do not fetch or push"), "{text}");
+        assert_eq!(run(&rig.at("repo"), &["rev-parse", "refs/remotes/origin/main"]), run(&theirs, &["rev-parse", "HEAD"]));
+        assert!(!Path::new(&ran).exists(), "the fetch reached into a submodule");
+    }
+
+    #[test]
     fn a_fix_first_catches_a_clean_folder_up_with_github() {
         let rig = Rig::new();
         let theirs = rig.at("theirs");
@@ -1236,7 +1307,7 @@ mod tests {
         let (core, id) = thread(&dir);
         core.edit(&id, |t| t.status = Status::Running);
         assert!(core.begin_fix(&id, &pr(CheckState::Failed), "fix".into(), false, true).is_none());
-        let said = || core.lock().thread(&id).unwrap().items.iter().filter(|i| i.text.starts_with("Could not start the fix")).count();
+        let said = || core.lock().thread(&id).unwrap().items.iter().filter(|i| i.text.starts_with("Could not start")).count();
         assert_eq!(said(), 1);
         assert!(core.begin_fix(&id, &pr(CheckState::Failed), "fix".into(), true, true).is_none());
         assert_eq!(said(), 1, "automatic fixing tries again quietly");

@@ -1488,7 +1488,7 @@ pub fn add_pull_worktree(repo: &str, name: &str, from: &crate::state::BranchFrom
     let here = has_branch(repo, branch);
     let head = format!("refs/pull/{number}/head");
     if from.fork {
-        let fetched = git(repo, &["fetch", remote, &format!("{head}:refs/heads/{branch}")]);
+        let fetched = git(repo, &["fetch", "--recurse-submodules=no", remote, &format!("{head}:refs/heads/{branch}")]);
         if !here {
             fetched?;
         }
@@ -1496,7 +1496,7 @@ pub fn add_pull_worktree(repo: &str, name: &str, from: &crate::state::BranchFrom
         git(repo, &["config", &format!("branch.{branch}.remote"), remote])?;
         git(repo, &["config", &format!("branch.{branch}.merge"), &head])?;
     } else {
-        git(repo, &["fetch", remote, &format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}")])?;
+        fetch_branch(repo, remote, branch)?;
     }
     let exclude = git(repo, &["rev-parse", "--git-path", "info/exclude"]).map(|p| Path::new(repo).join(p.trim()))?;
     exclude_worktrees(&exclude).map_err(|e| format!("could not update .git/info/exclude: {e}"))?;
@@ -1518,12 +1518,23 @@ pub fn add_pull_worktree(repo: &str, name: &str, from: &crate::state::BranchFrom
     Ok((path, branch.to_string()))
 }
 
+fn fetch_branch(repo: &str, remote: &str, branch: &str) -> Result<String, String> {
+    let kept = format!("refs/remotes/{remote}/{branch}");
+    git(repo, &["fetch", "--recurse-submodules=no", remote, &format!("+refs/heads/{branch}:{kept}")])?;
+    Ok(kept)
+}
+
+pub fn plain_name(branch: &str) -> bool {
+    !branch.is_empty() && !branch.starts_with('-') && branch.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c))
+}
+
 pub fn fetch_base(repo: &str, pr: &Pr) -> Result<String, String> {
     let base = &pr.base;
-    git_timed(repo, &["check-ref-format", "--branch", base], READ_TIMEOUT).map_err(|_| format!("{base:?} is not a usable branch name"))?;
-    let remote = remote_of(repo, &pr.url, "(fetch)")?;
-    git(repo, &["fetch", &remote, &format!("+refs/heads/{base}:refs/remotes/{remote}/{base}")])?;
-    Ok(format!("{remote}/{base}"))
+    let usable = plain_name(base) && git_timed(repo, &["check-ref-format", "--branch", base], READ_TIMEOUT).is_ok();
+    if !usable {
+        return Err(format!("{base:?} is not a usable branch name"));
+    }
+    fetch_branch(repo, &remote_of(repo, &pr.url, "(fetch)")?, base)
 }
 
 const BRANCH: &str = "leo-branch";
@@ -1843,6 +1854,7 @@ pub struct Place {
     pub borrowed: bool,
     pub unpushed: usize,
     pub own: usize,
+    pub dirty: bool,
 }
 
 pub fn place(cwd: &str) -> Place {
@@ -1861,6 +1873,7 @@ pub fn place(cwd: &str) -> Place {
         github: false,
         unpushed: count(&["--not", "--remotes=origin"]),
         own: merge_base(cwd).map_or(0, |base| count(&["--not", &base])),
+        dirty: is_dirty(cwd),
     }
 }
 
@@ -2917,9 +2930,9 @@ pub(crate) mod pull_worktree_tests {
 
         let pr = Pr { base: "main".into(), url: from("", false).url, ..Default::default() };
         run(&seed, &["push", "-q", &bare, "HEAD~1:refs/heads/next"]);
-        assert_eq!(fetch_base(&repo, &Pr { base: "next".into(), ..pr.clone() }).as_deref(), Ok("origin/next"));
+        assert_eq!(fetch_base(&repo, &Pr { base: "next".into(), ..pr.clone() }).as_deref(), Ok("refs/remotes/origin/next"));
         assert_eq!(run(&repo, &["rev-parse", "origin/next"]), run(&seed, &["rev-parse", "HEAD~1"]));
-        for wrong in [Pr { base: "--all".into(), ..pr.clone() }, Pr { base: "gone".into(), ..pr.clone() }, Pr { url: "https://github.com/else/web/pull/1".into(), ..pr }] {
+        for wrong in [Pr { base: "--all".into(), ..pr.clone() }, Pr { base: "a`b".into(), ..pr.clone() }, Pr { base: "gone".into(), ..pr.clone() }, Pr { url: "https://github.com/else/web/pull/1".into(), ..pr }] {
             assert!(fetch_base(&repo, &wrong).is_err(), "{wrong:?}");
         }
 

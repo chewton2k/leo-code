@@ -2364,7 +2364,7 @@ impl Detail {
                         let (folder, thread) = (thread_dir(&call.app.core.lock(), t), t.id.clone());
                         call.app.core.fix_pull_finding(&t.id, &folder, &call.pull.pr, &text, move || started(thread));
                     } else {
-                        let ask = issues::Ask { pull: call.pull.pr.clone(), request: text, fixing: Some(Box::new(started)) };
+                        let ask = issues::Ask { pull: call.pull.pr.clone(), work: issues::Work::Fix(Some((text, Box::new(started)))) };
                         call.app.start_asking(ui.ctx(), entry(call.pull), ask);
                     }
                 }
@@ -3474,7 +3474,7 @@ mod tests {
             git(&at(""), &["init", "-q", "-b", "main", &seed]);
             let core = Core::new(crate::store::Store::open(at("data").into()), || {});
             let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
-            app.own_choice = Some((Provider::Claude, "claude-haiku-5-5".into(), String::new()));
+            app.own_choice = Some((Provider::Claude, "claude-sonnet-5-6".into(), String::new()));
             let ctx = egui::Context::default();
             crate::theme::install(&ctx);
             ctx.all_styles_mut(|s| s.animation_time = 0.0);

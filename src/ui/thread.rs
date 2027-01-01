@@ -2509,13 +2509,14 @@ impl App {
         } else {
             ui.data(|d| d.get_temp::<usize>(egui::Id::new((READING, &t.id)))).unwrap_or(0)
         };
-        let mut drawn = f32::NEG_INFINITY;
+        let apart = (4.0 / gap).ceil() as usize;
+        let kept = [Some(reading), hovered];
         for idx in 0..count {
             let y = at(idx);
-            if idx != reading && hovered != Some(idx) && y - drawn < 4.0 {
+            let crowded = kept.iter().flatten().any(|&kept| kept.abs_diff(idx) < apart);
+            if !kept.contains(&Some(idx)) && (idx % apart != 0 || crowded) {
                 continue;
             }
-            drawn = y;
             let pull = near * (1.0 - (y - peak).abs() / 24.0).max(0.0).powi(2);
             let color = if idx == reading { p().text } else { p().faint.lerp_to_gamma(p().text, pull) };
             let dash = egui::Rect::from_min_size(egui::pos2(left, y - 1.0), egui::vec2(egui::lerp(longest / 3.0..=longest, pull), 2.0));
@@ -3915,7 +3916,7 @@ fn message_line(item: &Item) -> String {
         crate::github::Part::Data { title, .. } => Some(title.to_string()),
         crate::github::Part::Text(text) => line(text),
     });
-    found.unwrap_or_else(|| "Picture".into())
+    found.map_or_else(|| "Picture".into(), |line| line.chars().take(200).collect())
 }
 
 /// Laid-out row heights for one thread at one column width; unmeasured rows are estimated by the mean.

@@ -29,7 +29,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/core/checks.rs` | the project's check command after a turn and the review that follows it |
 | `src/core/plan.rs` | each day's share of a provider's weekly plan, estimated per thread |
 | `src/core/schedule.rs` | scheduled runs: when each is next due, firing it once, and its thread |
-| `src/core/pulls.rs` | watches a thread's pull request: fixing failed checks up to a cap, committing each fix, pushing it when the person clicks Push, merging when ready; whether a folder's Git hooks may run (`ship_hooks`) |
+| `src/core/pulls.rs` | watches a thread's pull request: fetching the base branch and asking for conflict resolution, fixing failed checks up to a cap, committing each fix, pushing it when the person clicks Push, merging when ready; whether a folder's Git hooks may run (`ship_hooks`) |
 | `src/core/moves.rs` | moving a thread to another project, what keeps it where it is, and undoing the move |
 | `src/core/provider.rs` | what differs by provider: send, steer, answer, interrupt, ending processes, reset times, the model a task moves to |
 | `src/confine.rs` | the macOS sandbox around a provider that cannot keep itself inside its folder |
@@ -89,7 +89,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/details.rs` | the Overview card: folder, editor, scripts, branch, PR checks and merge, agents, context, machine load |
 | `src/ui/sky.rs` | pixel-art backgrounds behind threads, dark mode only |
 | `src/ui/changes.rs` | the side panel (launcher, Changes, Files editor, full view), terminal drawer |
-| `src/ui/ship.rs` | the Changes footer: commit, push and open a pull request in one press |
+| `src/ui/ship.rs` | the Changes footer and the Overview card's button: commit, push and open a pull request in one press |
 | `src/ui/shells.rs` | the side panel's terminals: tabs, splits, trash |
 | `src/ui/git_history.rs` | the side panel's Git history: commit graph, search, folding, commit details and diffs |
 | `src/ui/pr_helper.rs` | Pull request browser, answers, questions and GitHub preview dialog |

@@ -1667,7 +1667,7 @@ impl App {
             self.git_thread = owner;
             self.changes = None;
             self.changes_at = None;
-            self.changes_job = None;
+            (self.changes_job, self.ship_asked) = (None, None);
             (self.review.confirm, self.review.error, self.review.outdated, self.review.shipped) = (None, None, false, false);
         }
         self.finish_review();
@@ -1682,6 +1682,9 @@ impl App {
                 (self.review.outdated, self.review.shipped) = (false, false);
             }
             self.changes_job = None;
+            if self.changes_at.is_some() {
+                self.ship_read(ctx);
+            }
         }
         if let Some((path, owner, message, mut result)) = self.git_job.as_ref().and_then(|(path, owner, msg, slot)| {
             slot.lock().unwrap_or_else(|e| e.into_inner()).take().map(|result| (path.clone(), *owner, msg.clone(), result))
@@ -1708,17 +1711,15 @@ impl App {
                 self.pr_forms.remove(&owner);
                 self.refresh_side();
             }
-            if let Err(error) = &result
-                && !self.pulling
-                && ["[rejected]", "fetch first", "non-fast-forward"].iter().any(|sign| error.contains(sign))
-            {
+            let rejected = !self.pulling && result.as_ref().is_err_and(|error| ["[rejected]", "fetch first", "non-fast-forward"].iter().any(|sign| error.contains(sign)));
+            if rejected {
                 let text = "Push failed — The remote has newer commits. Pull, then try again.";
                 self.toast_with_action(text, "Pull", toast::ToastAction::Pull(path.clone())).tone = toast::Tone::Bad;
             }
             match result {
                 Ok(done) if self.pulling => self.toast_as(toast::Tone::Good, &done),
                 Err(error) if self.pulling => self.toast_as(toast::Tone::Bad, &error),
-                result if self.shipping.is_some() => self.finish_ship(result),
+                result if self.shipping.is_some() => self.finish_ship(result, rejected),
                 result => self.git_note = Some((owner, result)),
             }
             self.git_job = None;
@@ -1734,7 +1735,8 @@ impl App {
         // Polling git spawns several processes; skip it while the window is in the background. A refresh is
         // already due when focus returns.
         let focused = ctx.input(|i| i.viewport().focused != Some(false));
-        if focused && self.show_changes && !self.show_settings && !self.page_open() && self.git_project.is_some() && self.changes_job.is_none() && self.git_job.is_none() && !self.review.busy() {
+        let shown = focused && self.show_changes && !self.show_settings && !self.page_open();
+        if (shown || self.ship_asked.is_some()) && self.git_project.is_some() && self.changes_job.is_none() && self.git_job.is_none() && !self.review.busy() {
             // Other tabs only show the header's line counts.
             let diff_shown = matches!(self.editor.tab, RightTab::Changes | RightTab::Code);
             let fast = Duration::from_secs(2);
