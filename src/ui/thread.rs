@@ -2503,7 +2503,7 @@ impl App {
         if !self.draft.starts_with(text.as_str()) {
             self.draft = if self.draft.trim().is_empty() { text.to_string() } else { format!("{text}\n\n{}", self.draft) };
         }
-        self.focus_composer = true;
+        (self.focus_composer, self.caret_at_end) = (true, true);
     }
 
     pub(super) fn toggle_expanded(&mut self, key: &str, clicked: bool) -> bool {
@@ -3494,7 +3494,7 @@ impl App {
         }
         let text = job_fix_prompt(project, title, verdict);
         self.draft = if self.draft.trim().is_empty() { text } else { format!("{}\n\n{text}", self.draft) };
-        self.focus_composer = true;
+        (self.focus_composer, self.caret_at_end) = (true, true);
     }
 }
 

@@ -475,6 +475,7 @@ impl App {
     fn take_pick(&mut self, project: String, picked: Picked) {
         if self.draft.trim().is_empty() || self.draft == starter(true) || self.draft == starter(false) {
             self.draft = starter(picked.from.pull.is_some()).into();
+            self.caret_at_end = true;
         }
         self.copy_picks.remove(&project);
         (self.worktree, self.second, self.focus_composer) = (!picked.here, None, true);
@@ -711,8 +712,11 @@ impl App {
                             Some(Ok(glance)) => {
                                 ui.label(RichText::new(glance_meta(entry.number, glance, crate::core::unix_now())).size(12.0).color(p().faint));
                                 ui.add_space(12.0);
-                                let body = if glance.body.is_empty() { "No description." } else { &glance.body };
-                                ui.add(egui::Label::new(RichText::new(body).color(p().muted)).wrap());
+                                if glance.body.is_empty() {
+                                    ui.label(RichText::new("No description.").color(p().muted));
+                                } else {
+                                    super::pr_helper::rich(ui, &mut self.side_md, &format!("glance-{}", entry.url), &glance.body);
+                                }
                             }
                             Some(Err(why)) => {
                                 ui.add_space(8.0);

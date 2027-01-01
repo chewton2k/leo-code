@@ -401,7 +401,7 @@ impl App {
                 }
             }
             _ => {
-                let more = egui::containers::menu::SubMenuButton::from_button(egui::Button::new((ico(icon::ARROW_RIGHT).size(14.0), if t.project.is_empty() { "Move to project" } else { "Move to" })).right_text(ico(icon::CARET_RIGHT).size(12.0)));
+                let more = submenu_button(icon::ARROW_RIGHT, if t.project.is_empty() { "Move to project" } else { "Move to" });
                 more.ui(ui, |ui| {
                     menu_rows(ui);
                     ui.set_width(200.0);

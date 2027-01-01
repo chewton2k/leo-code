@@ -1546,7 +1546,7 @@ impl App {
         }
         let own = list.folder_of(t).map(|f| f.id.as_str());
         let (mut picked, mut make) = (None, false);
-        let more = egui::containers::menu::SubMenuButton::from_button(egui::Button::new((ico(icon::FOLDER_SIMPLE).size(14.0), "Move to folder")).right_text(ico(icon::CARET_RIGHT).size(12.0)));
+        let more = submenu_button(icon::FOLDER_SIMPLE, "Move to folder");
         more.ui(ui, |ui| {
             menu_rows(ui);
             ui.set_width(204.0);

@@ -168,7 +168,7 @@ impl App {
         }
         let at = ui.min_rect().left_bottom();
         let mut picked = None;
-        let more = egui::containers::menu::SubMenuButton::from_button(egui::Button::new((ico(icon::CLOCK).size(14.0), "Snooze")).right_text(ico(icon::CARET_RIGHT).size(12.0)));
+        let more = submenu_button(icon::CLOCK, "Snooze");
         more.ui(ui, |ui| {
             menu_rows(ui);
             ui.set_width(232.0);

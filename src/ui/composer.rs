@@ -1400,6 +1400,9 @@ impl App {
         if let Some(owner) = self.draft_key() {
             edit_id = draft_id().with(owner);
         }
+        if std::mem::take(&mut self.caret_at_end) {
+            cursor_to_end(ui.ctx(), edit_id, &self.draft);
+        }
         let (root, provider) = self.menu_scope(t);
         self.skill_typo_note(ui, &root, provider, edit_id);
         let mut shown = None;
@@ -2311,6 +2314,7 @@ impl App {
         texts.push(std::mem::take(&mut self.draft));
         texts.retain(|text| !text.trim().is_empty());
         self.draft = texts.join("\n");
+        self.caret_at_end = true;
     }
 
     pub(super) fn back_to_draft(&mut self, thread: &str, text: &str, images: Vec<String>) {
@@ -2319,7 +2323,7 @@ impl App {
         for path in images.into_iter().map(PathBuf::from) {
             add_image(thread, path);
         }
-        self.focus_composer = true;
+        (self.focus_composer, self.caret_at_end) = (true, true);
     }
 
     fn queued_messages(&mut self, ui: &mut Ui, t: &Thread, height: f32) {
@@ -2890,7 +2894,9 @@ mod tests {
 
         app.core.edit(&id, |t| t.last_turn_stopped = true);
         let stopped = app.core.lock().thread(&id).unwrap().clone();
+        assert!(!app.caret_at_end);
         app.restore_stopped_queue(&stopped);
+        assert!(app.caret_at_end);
         assert_eq!(app.draft, "first\nsecond\ntyping");
         assert!(app.core.lock().thread(&id).unwrap().queue.is_empty());
     }

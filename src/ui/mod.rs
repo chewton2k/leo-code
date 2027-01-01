@@ -285,6 +285,7 @@ pub struct App {
     recheck_providers_due: bool,
     first_run: thread::FirstRun,
     focus_composer: bool,
+    caret_at_end: bool,
     escape_text_edit: Option<egui::Id>,
     models_requested: bool,
     editor: changes::CodeEditor,
@@ -588,6 +589,7 @@ impl App {
             recheck_providers_due: false,
             first_run: Default::default(),
             focus_composer: true,
+            caret_at_end: false,
             escape_text_edit: None,
             models_requested: false,
             editor: Default::default(),
@@ -860,6 +862,7 @@ impl App {
         } else if !text.trim().is_empty() {
             self.draft = format!("{}\n\n{}", self.draft.trim_end(), composer::expand_pastes(&text, &pastes));
         }
+        self.caret_at_end = true;
     }
 
     fn draft_key(&self) -> Option<&str> {

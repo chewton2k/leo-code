@@ -1230,7 +1230,7 @@ impl Detail {
                         menu = Some(Menu::Merge);
                     }
                     if pull.standing.can_write {
-                        let ask = egui::containers::menu::SubMenuButton::from_button(egui::Button::new((ico(icon::USERS).size(14.0), "Ask for a review")).right_text(ico(icon::CARET_RIGHT).size(12.0)));
+                        let ask = submenu_button(icon::USERS, "Ask for a review");
                         ask.ui(ui, |ui| {
                             if let Some(who) = people_menu(ui, pull) {
                                 menu = Some(Menu::Edit(PullEdit::AskReview(who)));

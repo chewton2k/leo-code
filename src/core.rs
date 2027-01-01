@@ -3704,8 +3704,9 @@ impl Core {
 
     /// Stop a thread, its descendants and their side chats, marking them cancelled.
     pub fn cancel(self: &Arc<Self>, thread: &str) {
-        let cancelled = self.update(|st| {
+        let (cancelled, sessions) = self.update(|st| {
             let ids = st.family_ids(thread);
+            let sessions: Vec<_> = ids.iter().filter_map(|id| st.thread(id)).filter(|t| t.provider == Provider::Codex).filter_map(|t| t.session.clone()).collect();
             for id in &ids {
                 if let Some(t) = st.thread_mut_if(id, |t| !t.harness.awaiting.is_empty() || !t.harness.jobs.is_empty()) {
                     t.harness.awaiting.clear();
@@ -3732,7 +3733,7 @@ impl Core {
             if st.thread(thread).is_some_and(|t| t.parent.is_some()) {
                 st.settling.insert(thread.to_string());
             }
-            cancelled
+            (cancelled, sessions)
         });
         for (id, provider, turn, pid) in cancelled {
             if let Some(pid) = pid {
@@ -3741,6 +3742,7 @@ impl Core {
                 self.interrupt(&id, provider, turn);
             }
         }
+        sessions.iter().for_each(|session| crate::codex::clean_shells(self, session));
         self.wake(thread);
     }
 

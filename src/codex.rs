@@ -848,6 +848,10 @@ pub(crate) fn stop_shell(core: &Arc<Core>, id: &str, process: &str) {
     refresh_shells(core, id);
 }
 
+fn unfinished_command(t: &crate::state::Thread) -> Option<String> {
+    t.items.last().filter(|i| i.kind == Kind::Tool && !i.done).map(|i| i.id.clone())
+}
+
 fn runs_shells(srv: &Server) -> bool {
     let sessions: Vec<String> = srv.loaded.lock().unwrap().keys().cloned().collect();
     for session in sessions {
@@ -1605,7 +1609,13 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
         Ev::TurnDone { status, error, final_text } => {
             core.edit_turn(id, number, |t| t.usage.turns = t.usage.turns.saturating_add(1));
             let (owner, thread) = (core.clone(), id.to_string());
-            std::thread::spawn(move || refresh_shells(&owner, &thread));
+            let waited_on = (status == "interrupted").then(|| core.lock().thread(id).and_then(unfinished_command)).flatten();
+            std::thread::spawn(move || {
+                refresh_shells(&owner, &thread);
+                if let Some(shell) = shells(&owner, &thread).into_iter().find(|s| s.item_id.is_some() && s.item_id == waited_on) {
+                    stop_shell(&owner, &thread, &shell.id);
+                }
+            });
             let end = match status.as_str() {
                 "failed" => TurnEnd::Failed(error.unwrap_or_else(|| "Codex could not finish this turn".into())),
                 "interrupted" => TurnEnd::Stopped(final_text),
@@ -2178,6 +2188,47 @@ mod tests {
             drop(srv);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn stopping_a_turn_ends_the_command_it_waited_on_and_leaves_the_dev_server() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, reader) = fake_server();
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        core.edit(&id, |t| {
+            t.session = Some("s".into());
+            t.status = Status::Stopping;
+            for id in ["dev", "tests"] {
+                t.items.push(Item { id: id.into(), done: false, ..Item::new(Kind::Tool, "Bash") });
+            }
+        });
+        let number = core.lock().thread(&id).unwrap().turn;
+        let (weak, replies) = (Arc::downgrade(&srv), core.clone());
+        let (ended, heard) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for line in BufReader::new(reader).lines() {
+                let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let result = match request["method"].as_str().unwrap() {
+                    "thread/backgroundTerminals/list" => json!({"data": [
+                        {"processId": "1", "command": "npm run dev", "itemId": "dev"},
+                        {"processId": "2", "command": "sleep 60", "itemId": "tests"},
+                    ]}),
+                    "thread/backgroundTerminals/terminate" => {
+                        ended.send(request["params"]["processId"].as_str().unwrap().to_string()).unwrap();
+                        json!({})
+                    }
+                    other => panic!("{other}"),
+                };
+                dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": result}));
+            }
+        });
+        apply(&core, &srv, &id, number, Ev::TurnDone { status: "interrupted".into(), error: None, final_text: None });
+        assert_eq!(heard.recv_timeout(Duration::from_secs(5)).unwrap(), "2");
+        assert!(heard.recv_timeout(Duration::from_millis(200)).is_err());
+        core.codex.lock().unwrap().take();
+        drop(srv);
+        server.join().unwrap();
     }
 
     #[test]

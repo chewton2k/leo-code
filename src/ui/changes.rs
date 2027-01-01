@@ -2468,6 +2468,7 @@ impl App {
             self.review.confirm = None;
             self.review.error = None;
             self.changes = changes;
+            self.changes_job = None;
             self.refresh_changes(ui.ctx());
             ui.label(tag("Checking for changes…"));
             return;
@@ -2647,7 +2648,7 @@ impl App {
         let mut scope = all;
         let split = self.core.lock().settings.diff_split;
         let whole = ui.available_width();
-        let idle = self.changes_job.is_none() && self.git_job.is_none() && !self.review.busy();
+        let idle = self.git_job.is_none() && !self.review.busy();
         Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2679,7 +2680,8 @@ impl App {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         if self.git_thread.is_some() {
                             let label = format!("All · {}", view.all_files);
-                            ui.add_enabled_ui(idle, |ui| segmented(ui, &mut scope, &[(false, "This thread"), (true, label.as_str())], Some("Change scope")));
+                            let switch = ui.add_enabled_ui(idle, |ui| segmented(ui, &mut scope, &[(false, "This thread"), (true, label.as_str())], Some("Change scope")));
+                            self.hot.insert("changes-scope", switch.response.rect);
                         } else {
                             ui.label(tag(&format!("All · {}", view.all_files)));
                         }
@@ -4318,6 +4320,16 @@ END
         assert_eq!(run(&["log", "-1", "--format=%s"]), "staged only\n");
         assert_eq!(run(&["show", "HEAD:a.txt"]), text("first", "line 18"));
         assert_eq!(disk(), text("first", "line 18").replace("line 9\n", "mine\n"));
+
+        app.changes_job = Some((cwd.into(), Default::default()));
+        let all = app.hot["changes-scope"].right_center() - egui::vec2(14.0, 0.0);
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton { pos: all, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            frame(&mut app, vec![egui::Event::PointerMoved(all), button]);
+        }
+        let scope = notes_id(&app.git_project, &app.git_thread).with("all-changes");
+        assert_eq!(ctx.data(|d| d.get_temp::<bool>(scope)), Some(true), "a background refresh must not swallow the click");
+        settle(&mut app);
     }
 
     #[test]

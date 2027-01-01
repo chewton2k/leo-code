@@ -337,6 +337,10 @@ pub(super) fn menu_check(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
     menu_choice(ui, None, label, "", on)
 }
 
+pub(super) fn submenu_button<'a>(glyph: &'a str, label: &'a str) -> egui::containers::menu::SubMenuButton<'a> {
+    egui::containers::menu::SubMenuButton::from_button(egui::Button::new((ico(glyph).size(14.0), label)).gap(9.0).right_text(ico(icon::CARET_RIGHT).size(12.0)))
+}
+
 pub(super) fn menu_choice(ui: &mut Ui, lead: Option<egui::Atom<'_>>, label: &str, note: &str, on: bool) -> egui::Response {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let full = ui.painter().layout_no_wrap(label.to_owned(), font, p().text).size().x;
