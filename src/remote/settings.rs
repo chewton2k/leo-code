@@ -3,6 +3,7 @@ use crate::core::Core;
 use crate::state::*;
 use crate::theme::{DEFAULT_CHAT_WIDTH, TRANSCRIPT_FONTS, WIDE_CHAT};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -18,6 +19,7 @@ pub(super) type Usage = (Option<u64>, Vec<(String, Option<u64>)>);
 struct Facts {
     reach: Option<Reach>,
     storage: Option<Usage>,
+    programs: HashMap<Provider, (String, bool)>,
 }
 
 fn facts(core: &Arc<Core>, remote: &Remote) -> Facts {
@@ -32,7 +34,8 @@ fn facts(core: &Arc<Core>, remote: &Remote) -> Facts {
             }
         });
     }
-    Facts { reach: Some(remote.reach()), storage: storage.1.clone() }
+    let programs = Provider::ALL.into_iter().filter_map(|p| core.program(p).map(|program| (p, (program.version.clone(), program.outdated())))).collect();
+    Facts { reach: Some(remote.reach()), storage: storage.1.clone(), programs }
 }
 
 fn size(bytes: Option<u64>) -> String {
@@ -255,7 +258,7 @@ fn groups(state: &State, facts: &Facts) -> Value {
     ])
 }
 
-fn provider_details(state: &State) -> Vec<Value> {
+fn provider_details(state: &State, facts: &Facts) -> Vec<Value> {
     let settings = &state.settings;
     settings
         .normalized_order()
@@ -269,6 +272,8 @@ fn provider_details(state: &State) -> Vec<Value> {
                 "enabled": settings.prefs(p).enabled,
                 "priority": at + 1,
                 "autoSwitch": settings.auto_switch,
+                "version": facts.programs.get(&p).map(|(version, _)| version),
+                "update": facts.programs.get(&p).is_some_and(|(_, newer)| *newer),
             })
         })
         .collect()
@@ -279,7 +284,7 @@ fn model(state: &State, facts: &Facts) -> Value {
         "api": 1,
         "version": env!("CARGO_PKG_VERSION"),
         "groups": groups(state, facts),
-        "providers": provider_details(state),
+        "providers": provider_details(state, facts),
         "theme": state.settings.theme,
         "background": super::phone_sky(&state.settings.background),
         "backgroundStrength": state.settings.background_strength,

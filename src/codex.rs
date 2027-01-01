@@ -863,7 +863,8 @@ fn runs_shells(srv: &Server) -> bool {
 /// it and resumes each thread from its saved id.
 pub fn reap_idle(core: &Arc<Core>, idle: Duration) {
     let quiet = core.codex.lock().unwrap().clone().filter(|s| s.last_used.lock().unwrap().elapsed() >= idle);
-    let busy = |st: &State| st.threads.iter().any(|t| t.provider == Provider::Codex && t.busy());
+    let held = core.program_held(Provider::Codex);
+    let busy = |st: &State| !held && st.threads.iter().any(|t| t.provider == Provider::Codex && t.busy());
     let Some(quiet) = quiet.filter(|_| !busy(&core.lock())).filter(|s| !runs_shells(s)) else { return };
     let mut slot = core.codex.lock().unwrap();
     let state = core.lock();

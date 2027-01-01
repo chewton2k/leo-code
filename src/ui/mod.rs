@@ -69,6 +69,7 @@ mod thread;
 pub(crate) use thread::code_fence;
 pub(crate) use thread::{JOB_CARD, even_pace_left, job_fix_prompt, job_helpers, job_verdict};
 mod toast;
+mod updates;
 mod usage;
 mod widgets;
 
@@ -249,6 +250,7 @@ pub struct App {
     turned_on: [bool; Provider::ALL.len()],
     extras: overview::Extras,
     update_wanted: bool,
+    programs: updates::Updates,
     auth_shells: HashSet<u64>,
     sign_in: composer::SignIn,
     recheck_providers_due: bool,
@@ -535,6 +537,7 @@ impl App {
             turned_on: [false; Provider::ALL.len()],
             extras: Default::default(),
             update_wanted: false,
+            programs: Default::default(),
             auth_shells: Default::default(),
             sign_in: Default::default(),
             recheck_providers_due: false,
@@ -1622,12 +1625,11 @@ impl eframe::App for App {
                 self.update_wanted = false;
             }
             if let Some((version, bundle)) = ready {
-                if asked {
-                    self.restart_into(ctx, bundle);
-                } else {
+                if !asked {
                     self.toast_with_action(format!("Leo Code {version} is ready"), "Restart to update", ToastAction::Restart(bundle));
                 }
             } else if asked {
+                self.programs.leo_failed();
                 self.toast_as(Tone::Bad, "Could not install the update");
             }
         }
@@ -1651,6 +1653,7 @@ impl eframe::App for App {
             self.recheck_providers(ctx);
         }
         self.follow_sign_in();
+        self.follow_updates(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             crate::mac::hide_app();

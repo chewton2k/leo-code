@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::programs::Stage;
 use crate::state::{BRANCH_PREFIX, Overrides, branch_prefix};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -1094,7 +1095,7 @@ impl App {
         });
         ui.add_space(8.0);
 
-        let mut sign = None;
+        let (mut sign, mut asked) = (None, None);
         let order = next.normalized_order();
         let enabled_count = order.iter().filter(|&&p| next.prefs(p).enabled).count();
         let drag_id = egui::Id::new("provider-order-grab");
@@ -1146,7 +1147,7 @@ impl App {
                 }
                 let surface = floating.then(|| row.painter().add(egui::Shape::Noop));
                 let rank = in_auto.iter().position(|&p| p == provider).map(|i| i + 1);
-                let (moved_by_key, cmd) = self.provider_row(&mut row, &mut next, provider, position, order.len(), enabled_count, rank, floating, checks.as_ref(), &codex_models, &agy_models);
+                let (moved_by_key, cmd, ask) = self.provider_row(&mut row, &mut next, provider, position, order.len(), enabled_count, rank, floating, checks.as_ref(), &codex_models, &agy_models);
                 if let Some(surface) = surface {
                     row.painter().set(surface, egui::Shape::rect_filled(row.min_rect(), 8, p().page));
                 }
@@ -1156,6 +1157,9 @@ impl App {
                 }
                 if cmd.is_some() {
                     sign = cmd;
+                }
+                if ask.is_some() {
+                    asked = ask;
                 }
             }
         });
@@ -1195,6 +1199,12 @@ impl App {
             self.recheck_on_terminal_exit = true;
             self.launch_terminal_command(command);
         }
+        if let Some(ask) = asked {
+            self.answer_updates(ask);
+        }
+        if needs_refresh || check_again || self.programs.looked.is_none() {
+            self.look_for_updates();
+        }
         if needs_refresh || check_again {
             self.recheck_providers(ui.ctx());
         }
@@ -1223,7 +1233,7 @@ impl App {
         info: Option<&[ProviderInfo; Provider::ALL.len()]>,
         codex_models: &[(String, String)],
         agy_models: &[(String, String)],
-    ) -> (Option<(usize, usize)>, Option<String>) {
+    ) -> (Option<(usize, usize)>, Option<String>, Option<updates::Ask>) {
         let index = provider_index(provider);
         let name = PROVIDERS[index].1;
         let fold_id = egui::Id::new(("provider-fold", provider.name()));
@@ -1242,6 +1252,8 @@ impl App {
             Some(x) if x.signed_in => (Some(p().good), format!("Signed in · {}", x.version)),
             Some(x) => (Some(p().warn), format!("Signed out · {}", x.version)),
         };
+        let newer = enabled && self.program_update(provider);
+        let short_status = if newer { format!("{short_status} · Update available") } else { short_status };
 
         let (row_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), PROVIDER_ROW_HEIGHT), Sense::hover());
         let handle_rect = egui::Rect::from_min_size(row_rect.min, egui::vec2(26.0, row_rect.height()));
@@ -1362,6 +1374,7 @@ impl App {
         }
 
         let mut sign = None;
+        let mut ask = None;
         fold.show_body_unindented(ui, |ui| {
             let detail_note = match status {
                 None => "Checking CLI…".into(),
@@ -1386,9 +1399,32 @@ impl App {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         let prefs = next.prefs_mut(provider);
+                        let program = self.core.program(provider).filter(|_| enabled);
+                        if let Some(program) = &program {
+                            let stage = self.core.program_stage(provider);
+                            let note = match stage {
+                                Some(Stage::Failed) => "The last update did not finish".into(),
+                                _ if newer || program.newest.is_none() => updates::by_hand(&program.how).unwrap_or_default(),
+                                _ => String::new(),
+                            };
+                            setting(ui, true, |ui| label_with_note(ui, "Version", &note), |ui| {
+                                if stage == Some(Stage::Updating) {
+                                    ui.add_enabled(false, secondary_button("Updating…"));
+                                } else if self.update_waits(provider) {
+                                    ui.add_enabled(false, secondary_button("Waiting…")).on_disabled_hover_text(format!("Waits until {} is idle", provider.spoken()));
+                                } else if newer {
+                                    if ui.add(secondary_button("See updates")).clicked() {
+                                        ask = Some(updates::Ask::See);
+                                    }
+                                } else if program.newest.is_none() && program.can_update() && ui.add(secondary_button("Update")).clicked() {
+                                    ask = Some(updates::Ask::Update(provider));
+                                }
+                                quiet(ui, &program.version, p().muted);
+                            });
+                        }
                         setting(
                             ui,
-                            true,
+                            program.is_none(),
                             |ui| label_with_note(ui, "Account", &detail_note),
                             |ui| {
                                 if let Some(status) = status
@@ -1501,7 +1537,7 @@ impl App {
             });
         });
 
-        (key_move, sign)
+        (key_move, sign, ask)
     }
 
     fn notification_settings(&mut self, ui: &mut Ui, next: &mut crate::state::Settings) {

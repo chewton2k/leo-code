@@ -6678,6 +6678,8 @@ mod tests {
             assert_eq!(r.request("PATCH", "/api/settings", token, r#"{"field":"notify","value":false}"#).0, 401);
         }
         assert!(r.core.lock().settings.notify);
+        let how = crate::core::programs::How::Brew { brew: "/secret/bin/brew".into(), name: "codex", cask: true };
+        r.core.set_program(Provider::Codex, crate::core::programs::Program { binary: "/secret/bin/codex".into(), version: "1.0.0".into(), newest: Some("1.1.0".into()), how });
         r.core.edit(&r.id, |t| {
             t.title = "shelved".into();
             t.archived = true;
@@ -6691,6 +6693,8 @@ mod tests {
         let read: Value = serde_json::from_str(&body).unwrap();
         assert_eq!((read["theme"].as_str(), read["reduceMotion"].as_bool(), read["steerMidTurn"].as_bool()), (Some("system"), Some(false), Some(false)));
         assert_eq!(settings_row(&read, "autonomous")["value"], true);
+        let told = |id: &str| read["providers"].as_array().unwrap().iter().find(|p| p["id"] == id).map(|p| (p["version"].clone(), p["update"].clone())).unwrap();
+        assert_eq!((told("codex"), told("claude")), ((json!("1.0.0"), json!(true)), (Value::Null, json!(false))));
         assert!(body.contains("shelved"));
         r.core.update(|st| st.settings.remote = false);
         assert_eq!(r.request("PATCH", "/api/settings", &r.token, r#"{"field":"notify","value":false}"#).0, 403);

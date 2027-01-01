@@ -13,6 +13,7 @@ pub(crate) mod checks;
 pub(crate) mod opinion;
 pub(crate) mod moves;
 mod plan;
+pub(crate) mod programs;
 mod provider;
 pub(crate) mod pulls;
 pub(crate) mod pr_helper;
@@ -622,6 +623,8 @@ pub struct Core {
     pub(crate) agy: Mutex<HashMap<String, Arc<crate::agy::AgyProc>>>,
     pub(crate) codex: Mutex<Option<Arc<codex::Server>>>,
     codex_stale: AtomicBool,
+    programs: Mutex<programs::Programs>,
+    program_free: Condvar,
     used: Mutex<HashMap<String, crate::usage_log::Used>>,
     pub(crate) codex_starting: Mutex<()>,
     pub mcp: OnceLock<crate::mcp::Endpoint>,
@@ -783,6 +786,8 @@ impl Core {
             agy: Mutex::new(HashMap::new()),
             codex: Mutex::new(None),
             codex_stale: AtomicBool::new(false),
+            programs: Mutex::default(),
+            program_free: Condvar::new(),
             used: Mutex::default(),
             codex_starting: Mutex::new(()),
             mcp: OnceLock::new(),
@@ -2616,6 +2621,10 @@ impl Core {
                 core.mark_fix(&id);
             }
             if !prepared || !core.set_up_worktree(&id, turn) {
+                core.wake(&id);
+                return;
+            }
+            if !core.wait_for_program(provider, &id, turn) {
                 core.wake(&id);
                 return;
             }

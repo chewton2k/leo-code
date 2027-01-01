@@ -5242,6 +5242,7 @@ function openProviderSheet(prov) {
   const card = el("div", "s-group");
   card.append(
     sFact("Used for new work", prov.enabled ? "On" : "Off", true),
+    ...(prov.version ? [sFact("Version", prov.update ? `${prov.version} · Update available` : prov.version, true)] : []),
     sFact("Sign-in", "Set on the Mac", true),
     sFact("Auto-switch on limit", prov.autoSwitch ? "On" : "Off", true),
   );
@@ -5264,7 +5265,7 @@ function renderProvidersScreen() {
     const lbl = el("span", "s-lbl");
     lbl.append(el("b", "", prov.label || prov.short || prov.id));
     const st = el("small", "s-st");
-    st.append(el("i", prov.enabled ? "s-dot is-on" : "s-dot is-off"), el("span", "", `${prov.enabled ? "On" : "Off"} · ${ord[(prov.priority || 1) - 1] || `Priority ${prov.priority}`}`));
+    st.append(el("i", prov.enabled ? "s-dot is-on" : "s-dot is-off"), el("span", "", `${prov.enabled ? "On" : "Off"} · ${ord[(prov.priority || 1) - 1] || `Priority ${prov.priority}`}${prov.enabled && prov.update ? " · Update available" : ""}`));
     lbl.append(st);
     row.append(tileBox, lbl, sIcon("dots", "s-ico is-dots"));
     card.append(row);
