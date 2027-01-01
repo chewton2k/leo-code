@@ -86,7 +86,7 @@ pub(super) fn transcript_area(
     let resized = height != Some(scroll.content_size.y);
     if resized {
         ui.data_mut(|d| d.insert_temp(size_id, scroll.content_size.y));
-        ui.ctx().request_repaint();
+        repaint_in(ui.ctx(), Duration::from_millis(1));
     }
     (scroll, resized)
 }
@@ -2292,7 +2292,7 @@ impl App {
                 shifted |= !hidden && (height - estimate).abs() > 0.5;
             }
             if (height - estimate).abs() > 0.5 {
-                ui.ctx().request_repaint();
+                repaint_in(ui.ctx(), Duration::from_millis(1));
             }
             rows.measure(&item.id, height);
         }

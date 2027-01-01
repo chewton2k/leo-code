@@ -112,13 +112,18 @@ pub(super) fn scrim(ctx: &egui::Context, id: &str, shown: f32, open: bool) -> bo
         .inner
 }
 
+pub fn repaint_in(ctx: &egui::Context, after: Duration) {
+    const EGUI_TAKES_OFF: Duration = Duration::from_nanos(16_666_667);
+    ctx.request_repaint_after(after + EGUI_TAKES_OFF);
+}
+
 /// Opacity of a breathing mark: 0.45 to 1 and back, 1.6 s each way. Asks for repaints, so call it only while something is busy.
 pub fn breathe(ctx: &egui::Context) -> f32 {
     if ctx.global_style().animation_time == 0.0 {
         return 1.0;
     }
     // A 3.2 s fade reads smooth at 10 fps; 20 fps doubled the full-frame cost of every busy minute.
-    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    repaint_in(ctx, Duration::from_millis(100));
     let ph = (ctx.input(|i| i.time) as f32 % 3.2) / 1.6;
     0.45 + 0.55 * egui::emath::easing::sin_in_out(if ph < 1.0 { ph } else { 2.0 - ph })
 }
@@ -1633,6 +1638,20 @@ pub(super) fn icon_button(ui: &mut Ui, glyph: &str, label: &str, primary: bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delayed_repaint_waits_the_whole_delay_and_draws_once() {
+        for after in [1, 33, 100].map(Duration::from_millis) {
+            let ctx = egui::Context::default();
+            let frame = |draw: &mut dyn FnMut(&egui::Context)| ctx.run_ui(Default::default(), |ui| draw(ui.ctx())).viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            for _ in 0..3 {
+                frame(&mut |_| {});
+            }
+            let waits = frame(&mut |ctx| repaint_in(ctx, after));
+            assert!(waits.abs_diff(after) < Duration::from_micros(1), "{waits:?}");
+            assert_eq!(frame(&mut |_| {}), Duration::MAX);
+        }
+    }
 
     #[test]
     fn a_reload_button_turns_until_the_work_is_done_and_ends_upright() {
