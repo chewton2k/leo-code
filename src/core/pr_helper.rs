@@ -7,11 +7,24 @@ const MAX_REVIEWS_PER_PULL: usize = 10;
 const MAX_ISSUES_PER_REVIEW: usize = 30;
 const MAX_LINE_TEXT: usize = 400;
 const MAX_COMMENT_TEXT: usize = 2000;
+const MAX_ANSWERED_PULLS: usize = 30;
+const MAX_ANSWERS_PER_PULL: usize = 10;
+const MAX_ANSWER_BYTES: usize = 64_000;
 
 #[derive(Default)]
 pub(super) struct Sessions {
     live: HashMap<(String, String), Arc<Mutex<Session>>>,
     saved: HashMap<String, ProjectFindings>,
+    answered: Option<Vec<PullAnswers>>,
+}
+
+impl Sessions {
+    fn answered(&mut self, store: &Store) -> &mut Vec<PullAnswers> {
+        self.answered.get_or_insert_with(|| {
+            let bytes = std::fs::read(store.dir().join("pr-answers.json")).unwrap_or_default();
+            serde_json::from_slice(&bytes).unwrap_or_default()
+        })
+    }
 }
 
 #[derive(Clone, Default)]
@@ -58,7 +71,7 @@ pub(crate) enum PullEdit {
     Resolve(u64, bool),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Action {
     Explain,
     Review,
@@ -166,6 +179,25 @@ pub(crate) struct Answer {
     pub skipped: usize,
     pub repeat: bool,
     pub fixed: Vec<FixedIssue>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PullAnswers {
+    project: String,
+    url: String,
+    answers: Vec<SavedAnswer>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedAnswer {
+    action: Action,
+    by: Provider,
+    head: String,
+    cut: bool,
+    question: String,
+    text: String,
+    model: String,
+    at: i64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -436,6 +468,53 @@ fn load_project_findings(store: &Store, project: &str) -> ProjectFindings {
         .read_pr_findings(project)
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
+}
+
+fn answers_to_save(session: &Session) -> Vec<SavedAnswer> {
+    let hide = |text: &str| crate::remote::masked(&[], &crate::memory::hide_secrets(text, "[key not saved]", &|_| false));
+    let mut room = MAX_ANSWER_BYTES;
+    let mut saved = vec![];
+    for (index, answer) in session.answers.iter().enumerate().rev().take(MAX_ANSWERS_PER_PULL) {
+        let text = if answer.action == Action::Review { String::new() } else { hide(&answer.text) };
+        let question = hide(&answer.question);
+        let Some(left) = room.checked_sub(text.len() + question.len()) else { break };
+        room = left;
+        let (model, at) = session.made.get(&index).cloned().unwrap_or_default();
+        let action = if matches!(answer.action, Action::Ask(_)) { Action::Ask(None) } else { answer.action };
+        saved.push(SavedAnswer { action, by: answer.by, head: answer.head.clone(), cut: answer.cut, question, text, model, at });
+    }
+    saved.reverse();
+    saved
+}
+
+fn restored(saved: Vec<SavedAnswer>, review: Option<(Answer, ReviewExtra, Vec<usize>)>) -> Session {
+    let place = review.as_ref().and_then(|(answer, ..)| saved.iter().rposition(|a| a.action == Action::Review && a.head == answer.head));
+    let mut review = review.map(|(answer, extra, dismissed)| (answer, Some((extra, dismissed))));
+    let mut found = vec![];
+    if place.is_none() {
+        found.extend(review.take().map(|review| (review, None)));
+    }
+    for (index, a) in saved.into_iter().enumerate() {
+        let made = Some((a.model, a.at));
+        if a.action != Action::Review {
+            let answer = Answer { action: a.action, by: a.by, head: a.head, cut: a.cut, question: a.question, text: a.text, issues: vec![], skipped: 0, repeat: false, fixed: vec![] };
+            found.push(((answer, None), made));
+        } else if Some(index) == place {
+            found.extend(review.take().map(|review| (review, made)));
+        }
+    }
+    let mut session = Session::default();
+    for (index, ((answer, findings), made)) in found.into_iter().enumerate() {
+        session.answers.push(Arc::new(answer));
+        session.made.extend(made.map(|made| (index, made)));
+        if let Some((extra, dismissed)) = findings {
+            session.review_extras.insert(index, Arc::new(extra));
+            if !dismissed.is_empty() {
+                session.dismissed.insert(index, dismissed.into_iter().collect());
+            }
+        }
+    }
+    session
 }
 
 fn answer_from_history(reviews: &[SavedReview]) -> Option<(Answer, ReviewExtra, Vec<usize>)> {
@@ -725,17 +804,9 @@ impl Core {
             let loaded = load_project_findings(&self.store, project);
             sessions.saved.insert(project.to_string(), loaded);
         }
-        let mut session = Session::default();
-        if let Some(history) = sessions.saved.get(project).and_then(|p| p.pulls.iter().find(|h| h.url == url))
-            && let Some((answer, extra, dismissed)) = answer_from_history(&history.reviews)
-        {
-            let idx = session.answers.len();
-            session.review_extras.insert(idx, Arc::new(extra));
-            if !dismissed.is_empty() {
-                session.dismissed.insert(idx, dismissed.into_iter().collect());
-            }
-            session.answers.push(Arc::new(answer));
-        }
+        let review = sessions.saved.get(project).and_then(|p| p.pulls.iter().find(|h| h.url == url)).and_then(|h| answer_from_history(&h.reviews));
+        let saved = sessions.answered(&self.store).iter().find(|p| p.project == project && p.url == url).map(|p| p.answers.clone());
+        let session = restored(saved.unwrap_or_default(), review);
         let arc = Arc::new(Mutex::new(session));
         sessions.live.insert(key, arc.clone());
         arc
@@ -784,6 +855,41 @@ impl Core {
         sessions.saved.remove(project);
         sessions.live.retain(|(p, _), _| p != project);
         self.store.remove_pr_findings(project);
+        let answered = sessions.answered(&self.store);
+        let before = answered.len();
+        answered.retain(|p| p.project != project);
+        if answered.len() < before
+            && let Ok(bytes) = serde_json::to_vec(answered)
+        {
+            self.store.save_pr_answers(bytes);
+        }
+    }
+
+    fn keep_answer(&self, project: &str, url: &str, session: &Arc<Mutex<Session>>, answer: Answer, extra: Option<ReviewExtra>, model: String) {
+        let now = {
+            let mut s = session.lock().unwrap();
+            let index = s.answers.len();
+            s.running = None;
+            s.made.insert(index, (model, unix_now()));
+            s.answers.push(Arc::new(answer));
+            if let Some(extra) = extra {
+                s.review_extras.insert(index, Arc::new(extra));
+            }
+            s.clone()
+        };
+        let answers = answers_to_save(&now);
+        let mut sessions = self.pr_helpers.lock().unwrap();
+        if !sessions.live.get(&(project.to_string(), url.to_string())).is_some_and(|live| Arc::ptr_eq(live, session)) {
+            return;
+        }
+        let answered = sessions.answered(&self.store);
+        answered.retain(|p| p.project != project || p.url != url);
+        answered.push(PullAnswers { project: project.to_string(), url: url.to_string(), answers });
+        let extra = answered.len().saturating_sub(MAX_ANSWERED_PULLS);
+        answered.drain(..extra);
+        if let Ok(bytes) = serde_json::to_vec(answered) {
+            self.store.save_pr_answers(bytes);
+        }
     }
 
     pub(crate) fn record_review(&self, project: &str, url: &str, answer: &mut Answer, extra: Option<&ReviewExtra>) {
@@ -942,24 +1048,15 @@ impl Core {
                 }
                 Ok((ans, extra, model))
             };
-            let result = run();
-            let mut s = session.lock().unwrap();
-            s.running = None;
-            match result {
-                Ok((answer, extra, model)) => {
-                    let idx = s.answers.len();
-                    s.made.insert(idx, (model, unix_now()));
-                    s.answers.push(Arc::new(answer));
-                    if let Some(extra) = extra {
-                        s.review_extras.insert(idx, Arc::new(extra));
-                    }
-                }
+            match run() {
+                Ok((answer, extra, model)) => core.keep_answer(&target.project, &pull.pr.url, &session, answer, extra, model),
                 Err(e) => {
+                    let mut s = session.lock().unwrap();
+                    s.running = None;
                     s.error = Some(e);
                     s.unsent = (!question.is_empty()).then_some(question);
                 }
             }
-            drop(s);
             (core.repaint)();
         });
     }
@@ -1820,6 +1917,58 @@ mod tests {
         let saved: ProjectFindings = serde_json::from_slice(&restarted.store.read_pr_findings(&project).unwrap()).unwrap();
         assert_eq!(saved.pulls.len(), MAX_PULLS_PER_PROJECT);
         assert!(saved.pulls.iter().all(|p| p.reviews.len() <= MAX_REVIEWS_PER_PULL));
+    }
+
+    #[test]
+    fn answers_come_back_after_a_restart_in_order_without_secrets() {
+        let dir = crate::core::tests::TestDir::new();
+        let url = |n: usize| format!("https://github.com/team/repo/pull/{n}");
+        let key = "ghp_1234567890abcdefghijklmnopqrstuv";
+        let project = {
+            let core = dir.core();
+            let project = core.open_project(dir.0.to_str().unwrap());
+            let keep = |n: usize, a: Answer| core.keep_answer(&project, &url(n), &core.pull_session(&project, &url(n)), a, None, "opus".into());
+            keep(1, answer(Action::Explain));
+            for n in 2..MAX_ANSWERED_PULLS + 1 {
+                keep(n, answer(Action::Explain));
+            }
+            keep(42, Answer { head: "old".into(), text: format!("Fine\nIt logs {key} here"), ..answer(Action::Explain) });
+            let mut review = answer(Action::Review);
+            core.record_review(&project, &url(42), &mut review, None);
+            keep(42, review);
+            keep(42, Answer { question: format!("Is {key} safe?"), text: "No.".into(), ..answer(Action::Ask(Some((1, 0)))) });
+            core.store.flush();
+            project
+        };
+        let bytes = std::fs::read_to_string(dir.0.join("pr-answers.json")).unwrap();
+        assert!(!bytes.contains(key), "{bytes}");
+
+        let core = dir.core();
+        {
+            let session = core.pull_session(&project, &url(42));
+            let s = session.lock().unwrap();
+            let seen: Vec<_> = s.answers.iter().map(|a| (a.action, a.head.as_str())).collect();
+            assert_eq!(seen, [(Action::Explain, "old"), (Action::Review, "abc"), (Action::Ask(None), "abc")]);
+            assert!(s.answers[0].text.starts_with("Fine\n") && s.answers[2].text == "No.");
+            assert!((0..3usize).all(|n| s.made[&n].0 == "opus" && s.made[&n].1 > 0) && s.review_extras.contains_key(&1));
+        }
+        assert!(core.pull_session(&project, &url(1)).lock().unwrap().answers.is_empty(), "only the newest pull requests are kept");
+        assert_eq!(core.pull_session(&project, &url(2)).lock().unwrap().answers.len(), 1);
+
+        let long = |n: usize| Answer { text: n.to_string().repeat(30_000), ..answer(Action::Explain) };
+        let session = core.pull_session(&project, &url(2));
+        for n in 1..5 {
+            core.keep_answer(&project, &url(2), &session, long(n), None, String::new());
+        }
+        let kept: Vec<_> = answers_to_save(&session.lock().unwrap()).iter().map(|a| a.text[..1].to_string()).collect();
+        assert_eq!(kept, ["3", "4"]);
+
+        core.forget_pr_findings(&project);
+        core.keep_answer(&project, &url(2), &session, long(6), None, String::new());
+        core.store.flush();
+        assert_eq!(std::fs::read(dir.0.join("pr-answers.json")).unwrap(), b"[]");
+        std::fs::write(dir.0.join("pr-answers.json"), "{damaged").unwrap();
+        assert!(dir.core().pull_session(&project, &url(42)).lock().unwrap().answers.is_empty());
     }
 
     #[test]

@@ -812,6 +812,10 @@ impl Store {
         }
     }
 
+    pub(crate) fn save_pr_answers(&self, bytes: Vec<u8>) {
+        self.tx.send(Job::Write(self.dir.join("pr-answers.json"), bytes, Durability::Full));
+    }
+
     pub(crate) fn read_viewed(&self, project: &str) -> Option<Vec<u8>> {
         fs::read(self.project_json_path("viewed", project)?).ok()
     }
