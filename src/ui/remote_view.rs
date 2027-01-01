@@ -479,6 +479,20 @@ fn parse_review(v: &Value) -> Option<(Provider, Reviewed)> {
     Some((by, state))
 }
 
+fn parse_peer(v: &Value) -> Option<Peer> {
+    let mut peer = serde_json::from_value::<Peer>(v.clone()).ok()?;
+    peer.thread = clean_line(&peer.thread, 128);
+    (peer.art, peer.who) = (clean_line(&peer.art, MAX_NAME_CHARS), clean_line(&peer.who, MAX_NAME_CHARS));
+    match &mut peer.what {
+        PeerNote::Changed { files, .. } => {
+            files.truncate(crate::core::peers::FILES_MAX);
+            files.iter_mut().for_each(|file| *file = clean_line(file, 300));
+        }
+        PeerNote::Said(text) | PeerNote::Told(text) => *text = clean_multiline(text, MAX_DETAIL_CHARS),
+    }
+    Some(peer)
+}
+
 fn parse_item(v: &Value) -> Option<RemoteItem> {
     let id = clean_line(v["id"].as_str()?, 128);
     if id.is_empty() {
@@ -541,6 +555,7 @@ fn parse_item(v: &Value) -> Option<RemoteItem> {
             Some(crate::state::Running { since: Instant::now().checked_sub(Duration::from_secs(secs))?, output: v["live"] == true })
         }),
         pictures: vec![],
+        peer: parse_peer(&v["peer"]),
     };
     Some(RemoteItem { item, failed, attachment_count, waiting, is_question, questions, child_thread })
 }
@@ -721,6 +736,17 @@ fn remote_status_color(t: &RemoteThreadSummary) -> Color32 {
         Status::Running | Status::WaitingApproval => p().agent,
         Status::Failed => p().bad,
         _ => p().faint,
+    }
+}
+
+fn remote_word(t: &RemoteThreadSummary) -> &'static str {
+    match t.status {
+        Status::WaitingApproval => "Needs you",
+        Status::Running => "Working",
+        Status::Stopping => "Stopping",
+        Status::Failed => "Failed",
+        Status::Cancelled => "Stopped",
+        Status::Idle => "Idle",
     }
 }
 
@@ -2947,6 +2973,19 @@ impl App {
                     let open = [self.tool_open_default(&fold, false)];
                     if super::checks::show(ui, ui.make_persistent_id(("remote-check", &item.id)), &[line], None, false, &[], &open).is_some() {
                         self.toggle_tool_default(&fold, false, true);
+                    }
+                }
+                Kind::Notice if item.peer.is_some() => {
+                    let Some(peer) = &item.peer else { return };
+                    let now = self.remote_ui.parsed_listings.get(&snap.mac.id)
+                        .and_then(|(_, listing)| listing.threads.iter().find(|t| t.id == peer.thread))
+                        .map(|t| peers::Now { title: t.title.clone(), word: remote_word(t), ink: remote_status_color(t), provider: t.provider });
+                    let key = format!("rpeer:{}", item.id);
+                    let open = self.tool_open_default(&key, false);
+                    let pressed = peers::row(ui, &item.id, peer, p().muted, open, now);
+                    self.toggle_tool_default(&key, false, pressed.toggle);
+                    if pressed.open {
+                        self.open_remote_thread(snap.mac.id.clone(), peer.thread.clone());
                     }
                 }
                 Kind::Notice if checks::goal_row(ui, &item.text, goal) => {}

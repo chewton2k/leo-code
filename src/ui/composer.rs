@@ -2208,7 +2208,7 @@ impl App {
     fn continue_chip(&self, ui: &mut Ui, t: &Thread) {
         let dismissed = ui.make_persistent_id(("dismissed-continue", &t.id));
         // shortcut: item order cannot say if a worker finished after the lead's last item, so a trailing Child or Tool row stands in.
-        let waiting = matches!(t.items.last().map(|i| &i.kind), Some(Kind::Child { .. } | Kind::Tool));
+        let waiting = matches!(t.last_own_item().map(|i| &i.kind), Some(Kind::Child { .. } | Kind::Tool));
         if t.status != Status::Idle || !waiting || ui.data(|d| d.get_temp::<u64>(dismissed)) == Some(t.turn) {
             return;
         }
@@ -2732,7 +2732,7 @@ pub(super) fn shown_failure<'a>(ui: &Ui, t: &'a Thread) -> Option<&'a Item> {
 }
 
 pub(super) fn failure_notice(t: &Thread) -> Option<&Item> {
-    t.items.iter().rev().find(|item| item.kind == Kind::Notice && !super::thread::model_switch_notice(&item.text) && !super::thread::resume_notice(item))
+    t.items.iter().rev().find(|item| item.kind == Kind::Notice && item.peer.is_none() && !super::thread::model_switch_notice(&item.text) && !super::thread::resume_notice(item))
 }
 
 #[cfg(test)]

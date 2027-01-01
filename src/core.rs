@@ -17,6 +17,7 @@ pub(crate) mod moves;
 mod plan;
 pub(crate) mod programs;
 mod provider;
+pub(crate) mod peers;
 pub(crate) mod pictures;
 pub(crate) mod pulls;
 pub(crate) mod pr_helper;
@@ -174,7 +175,7 @@ pub(crate) fn agents_at_work(st: &State) -> usize {
 }
 
 pub(crate) fn ended_by_person(t: &Thread) -> bool {
-    t.last_turn_stopped || t.items.last().is_some_and(|i| i.kind == Kind::Notice && i.text == MEASUREMENT_CANCELLED)
+    t.last_turn_stopped || t.last_own_item().is_some_and(|i| i.kind == Kind::Notice && i.text == MEASUREMENT_CANCELLED)
 }
 
 pub(crate) fn worth_telling(st: &State, t: &Thread) -> bool {
@@ -711,6 +712,7 @@ pub struct Core {
     last_turn: Mutex<HashMap<String, (u64, u64, u64)>>,
     /// (receiver, path) -> when a peer notice about it was last steered in. Locked innermost.
     peer_notes: Mutex<HashMap<(String, String), Instant>>,
+    meetings: Mutex<peers::Meetings>,
     /// Thread -> (turn, duplicate notes sent that turn, symbols already noted); see `take_dupe_note`. Locked innermost.
     dupe_notes: Mutex<HashMap<String, DupeState>>,
     /// Plan windows already warned about, and the warnings the UI has not shown yet. Not persisted.
@@ -866,6 +868,7 @@ impl Core {
             cache_hit: Mutex::new(HashMap::new()),
             last_turn: Mutex::default(),
             peer_notes: Mutex::new(HashMap::new()),
+            meetings: Mutex::default(),
             dupe_notes: Mutex::new(HashMap::new()),
             usage_warned: Mutex::default(),
             pulls: Mutex::default(),
@@ -2265,6 +2268,7 @@ impl Core {
         });
         crate::graph::touch(&root, paths);
         if let Some((provider, cwd, rels, touched)) = dupes {
+            self.watch_peers(thread, &rels);
             let (core, id) = (self.clone(), thread.to_string());
             std::thread::spawn(move || core.nudge_dupes(&id, provider, turn, &cwd, &rels, &touched));
         }
@@ -2996,7 +3000,7 @@ impl Core {
         let dir = if self.can_undo(thread) {
             let st = self.lock();
             st.thread(thread).and_then(|t| {
-                let item = t.items.last().filter(|i| i.id == notice && !i.detail.is_empty() && i.text.starts_with(UNDONE))?;
+                let item = t.last_own_item().filter(|i| i.id == notice && !i.detail.is_empty() && i.text.starts_with(UNDONE))?;
                 Some((thread_dir(&st, t), item.detail.clone()))
             }).ok_or("No current undo to redo".to_string())
         } else {

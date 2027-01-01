@@ -275,6 +275,30 @@ pub struct Item {
     pub(crate) running: Option<Running>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pictures: Vec<Picture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<Peer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Peer {
+    pub thread: String,
+    pub art: String,
+    pub who: String,
+    pub what: PeerNote,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PeerNote {
+    Changed { files: Vec<String>, folder: PeerFolder, live: bool },
+    Said(String),
+    Told(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PeerFolder {
+    Shared,
+    TheirCopy,
+    OwnCopy,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -402,6 +426,7 @@ impl Item {
             dispatch: None,
             running: None,
             pictures: vec![],
+            peer: None,
         }
     }
 
@@ -1268,6 +1293,9 @@ impl Thread {
     pub fn queue_take(&mut self, at: usize) -> (String, Vec<String>) {
         let images = if at < self.queue_images.len() { self.queue_images.remove(at) } else { vec![] };
         (self.queue.remove(at), images)
+    }
+    pub fn last_own_item(&self) -> Option<&Item> {
+        self.items.iter().rev().find(|i| i.peer.is_none())
     }
     pub fn item_mut(&mut self, id: &str) -> Option<&mut Item> {
         self.items.iter_mut().rev().find(|i| i.id == id)

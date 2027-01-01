@@ -249,8 +249,9 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
             }
             let captain_api = t.and_then(|t| if is_chief(t) { Some(CHIEF_API) } else { is_home(t).then_some(HOME_API) });
             let journal_api = t.filter(|t| State::is_captain_lead(t)).map(|_| JOURNAL_API);
-            let project_api = t.filter(|t| in_group(&st, t) && !crate::core::from_fork(&st, thread)).map(|_| PROJECT_API);
-            for extra in captain_api.into_iter().chain(journal_api).chain(project_api) {
+            let project_api = t.filter(|t| in_group(&st, t) && st.holds_repos(st.main_project(&t.project)) && !crate::core::from_fork(&st, thread)).map(|_| PROJECT_API);
+            let peers_api = t.filter(|t| crate::core::peers::meets(&st, t) && !crate::core::from_fork(&st, thread)).map(|_| if project_api.is_some() { SEND_API } else { PEERS_API });
+            for extra in captain_api.into_iter().chain(journal_api).chain(project_api).chain(peers_api) {
                 if let Some(api) = tool["description"].as_str() {
                     tool["description"] = format!("{api}\n\n{extra}").into();
                 }
@@ -399,6 +400,10 @@ const PROJECT_API: &str = r#"This project holds several Git repositories, so you
 };
 delegate also takes repo: "name", which runs the worker in that repository; with isolate: true it gets its own branch there."#;
 
+const SEND_API: &str = "leo.project.send(id: string, text: string): string gives a thread's agent one note.";
+
+const PEERS_API: &str = "leo.project: this project's other threads. threads(): { id, title, status, branch, touched }[]; read(id): also asked, answer, folder; send(id, text): string gives its agent one note.";
+
 const CHIEF_SENDS: usize = 8;
 const LIST_REPORT: usize = 1500;
 const WAIT_REPORT: usize = 12_000;
@@ -487,11 +492,11 @@ fn one_line<'a>(v: &'a Value, key: &str, max: usize) -> Result<&'a str, String> 
 }
 
 fn in_group(st: &State, t: &Thread) -> bool {
-    !t.walled && !t.fixing() && st.holds_repos(st.main_project(&t.project))
+    !t.walled && !t.fixing() && !t.scout && (st.holds_repos(st.main_project(&t.project)) || crate::core::peers::meets(st, t))
 }
 
 fn project_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
-    let alone = "this thread's project is a single repository";
+    let alone = "this thread works apart from the project's other threads";
     if core.runs_foreign_code(thread) {
         return Err("this thread runs code from a fork, so it stays apart from the other threads".into());
     }
@@ -506,7 +511,7 @@ fn project_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
         let t = st.thread(thread).filter(|t| in_group(&st, t)).ok_or(alone)?;
         let main = st.main_project(&t.project).to_string();
         let listed: Vec<String> = st.threads.iter()
-            .filter(|o| o.id != thread && t.parent.as_deref() != Some(&o.id) && !o.archived && o.parent.is_none() && !o.is_side_chat() && in_group(&st, o) && st.main_project(&o.project) == main)
+            .filter(|o| o.id != thread && (t.pair.is_none() || o.pair != t.pair) && t.parent.as_deref() != Some(&o.id) && !o.archived && o.parent.is_none() && !o.is_side_chat() && in_group(&st, o) && st.main_project(&o.project) == main)
             .map(|o| o.id.clone()).collect();
         (main, listed)
     };
@@ -541,11 +546,12 @@ fn project_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
             let t = st.thread(id).filter(|t| in_group(&st, t)).ok_or("that thread is gone")?;
             let asked = t.items.iter().rev().find(|i| i.kind == Kind::User && i.detail.is_empty()).map(|i| crate::state::truncate(&crate::github::shown(&i.text), 2000));
             let mut out = row(&st, t);
-            out["asked"] = json!(asked);
-            out["answer"] = json!(t.final_text.as_deref().map(|text| crate::state::truncate(text, 6000)));
+            out["asked"] = json!(asked.map(|text| crate::remote::masked(&[], &text)));
+            out["answer"] = json!(t.final_text.as_deref().map(|text| crate::remote::masked(&[], &crate::state::truncate(text, 6000))));
             out["folder"] = thread_dir(&st, t).into();
             Ok(out)
         }
+        "send" => core.message_peer(thread, v["id"].as_str().unwrap_or_default(), v["text"].as_str().unwrap_or_default()).map(Value::from),
         _ => Err("unknown project operation".into()),
     }
 }
@@ -2388,6 +2394,7 @@ const leo = Object.freeze({
     repos: () => __call(__project, { op: 'repos' }),
     threads: () => __call(__project, { op: 'threads' }),
     read: (id) => __call(__project, { op: 'read', id }),
+    send: (id, text) => __call(__project, { op: 'send', id, text }),
   }),
   delegate: (o) => __call(__delegate, o),
   wait: (id, seconds, o) => __call(__wait, { ids: [id], ...__opts(seconds, o) })[0],
@@ -2457,7 +2464,7 @@ mod tests {
         let read = call(&own, json!({"op": "read", "id": other})).unwrap();
         assert_eq!((&read["asked"], &read["answer"], &read["repo"]), (&json!("Fix the cart"), &json!("Totals fixed"), &json!("web")));
         assert!(call(&own, json!({"op": "read", "id": outside})).is_err());
-        assert!(call(&outside, json!({"op": "threads"})).is_err());
+        assert!(ids(&outside).is_empty());
 
         let repo = |id: &str, name: &str| {
             let st = core.lock();
@@ -2476,6 +2483,41 @@ mod tests {
         core.edit(&whole, |t| t.walled = true);
         assert!(call(&whole, json!({"op": "threads"})).is_err());
         assert_eq!(repo(&whole, "web"), Some(web));
+    }
+
+    #[test]
+    fn a_project_with_one_repo_lists_reads_and_messages_its_other_threads() {
+        let dir = TestDir::new();
+        let (core, own) = crate::core::tests::thread(&dir);
+        let project = core.lock().thread(&own).unwrap().project.clone();
+        let new = || core.new_thread(&project, Provider::Claude, "default", None);
+        let (other, scout) = (new(), new());
+        core.edit(&scout, |t| t.scout = true);
+        core.edit(&other, |t| {
+            (t.title, t.final_text) = ("Cart".into(), Some("Done, key ghp_abcdefghijklmnop".into()));
+            t.touched_paths = vec!["src/cart.rs".into()];
+        });
+        let script = format!("const [t, ...rest] = leo.project.threads(); return [rest.length, t.id === '{other}', t.touched[0], leo.project.read(t.id).answer, leo.project.send(t.id, 'Use total_for()')].join('|')");
+        let out = run(&core, &own, &script).unwrap();
+        assert!(out.starts_with("0|true|src/cart.rs|[redacted: looks like a secret]|kept"), "{out}");
+        assert!(core.lock().thread(&other).unwrap().items.last().unwrap().text.ends_with("> Use total_for()"));
+        assert!(run(&core, &scout, "return leo.project.threads()").unwrap_err().contains("apart"));
+        assert!(run(&core, &own, &format!("return leo.project.read('{scout}')")).is_err());
+    }
+
+    #[test]
+    fn only_threads_that_may_talk_are_told_how() {
+        let dir = TestDir::new();
+        let (core, main, _) = crate::core::tests::shop(&dir);
+        let new = |project: &str| core.new_thread(project, Provider::Claude, "default", None);
+        let (several, single) = (new(&main), new(&core.open_project("/tmp")));
+        let text = |id: &str| handle(&core, id, &json!({"id": 1, "method": "tools/list"})).unwrap()["result"]["tools"][0]["description"].as_str().unwrap().to_string();
+        assert!(text(&several).contains(PROJECT_API) && text(&several).contains(SEND_API) && !text(&several).contains(PEERS_API));
+        assert!(text(&single).contains(PEERS_API) && !text(&single).contains(PROJECT_API));
+        for id in [&several, &single] {
+            core.edit(id, |t| t.walled = true);
+            assert!(!text(id).contains(SEND_API) && !text(id).contains(PEERS_API));
+        }
     }
 
     #[test]

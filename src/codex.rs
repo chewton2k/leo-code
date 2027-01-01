@@ -892,7 +892,7 @@ pub(crate) fn stop_shell(core: &Arc<Core>, id: &str, process: &str) {
 }
 
 fn unfinished_command(t: &crate::state::Thread) -> Option<String> {
-    t.items.last().filter(|i| i.kind == Kind::Tool && !i.done).map(|i| i.id.clone())
+    t.last_own_item().filter(|i| i.kind == Kind::Tool && !i.done).map(|i| i.id.clone())
 }
 
 fn runs_shells(srv: &Server) -> bool {

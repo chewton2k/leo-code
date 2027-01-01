@@ -7041,6 +7041,63 @@ function toolFold(item, insideGroup) {
   return el("div", item.failed ? "tool-line failed" : "tool-line", firstLine);
 }
 
+const PEER_FOLDERS = {
+  Shared: () => "Both work in the same folder, so one can overwrite the other.",
+  TheirCopy: (who) => `${who} has its own copy of the code, so nothing gets overwritten.`,
+  OwnCopy: () => "This thread has its own copy of the code, so nothing gets overwritten.",
+};
+
+function peerLine({ who, what }) {
+  const name = el("b", "", who);
+  if (what.Told !== undefined) return ["Told ", name];
+  if (!what.Changed) return [name, " sent a message"];
+  const { files, live } = what.Changed;
+  const more = files.length > 1 ? [` and ${files.length - 1} more`] : [];
+  return [name, live ? " is changing " : " changed ", el("code", "", (files[0] || "a file").split("/").pop()), ...more];
+}
+
+function peerNames(files) {
+  const names = files.slice(0, 8).map((file) => "`" + file + "`");
+  if (files.length > 8) names.push(`${files.length - 8} more`);
+  const last = names.pop() || "";
+  return names.length ? `${names.join(", ")} and ${last}` : last;
+}
+
+function peerRow(item) {
+  const { who, art: face, what, thread } = item.peer;
+  const other = item.other;
+  const fold = el("details", "tool-item peer");
+  const head = el("summary");
+  const line = el("span", "tool-label");
+  line.append(...peerLine(item.peer));
+  const portrait = el("span", "peer-art");
+  portrait.setAttribute("aria-hidden", "true");
+  const drawn = sprite(String(face).split(" ")[0]);
+  if (drawn) portrait.append(drawn);
+  head.append(icon("chevron", "peer-chevron"), portrait, line);
+  const more = el("div", "peer-more");
+  if (what.Changed) {
+    if (other) {
+      const top = el("div", "peer-other");
+      const word = el("span", "status-word", other.word);
+      word.dataset.tone = other.tone;
+      top.append(el("b", "", other.title), word, el("span", "", "· " + other.provider));
+      more.append(top);
+    }
+    more.append(ticked(el("p"), `Both threads change ${peerNames(what.Changed.files)}. ${PEER_FOLDERS[what.Changed.folder](who)}`));
+  } else {
+    more.append(ticked(el("p"), what.Said ?? what.Told));
+  }
+  if (other) more.append(button("Open thread", "peer-open", () => go(threadHash(thread, activeMac()))));
+  const body = el("div", "tool-collapse");
+  const inner = el("div", "tool-collapse-inner");
+  inner.append(more);
+  body.append(inner);
+  bindDisclosure(fold, head, item.id, body, unfolded.has(item.id));
+  fold.append(head, body);
+  return fold;
+}
+
 function toolGroup(run) {
   const groupKey = "group:" + run[0].id;
   if (!promotedGroups.has(groupKey) && run.some((i) => unfolded.has(i.id))) {
@@ -7436,6 +7493,7 @@ function entry(item) {
     return markdown(item.text + pictures, opts);
   }
   if (item.kind === "user") return userBubble(item);
+  if (item.peer) return peerRow(item);
   const pictures = item.attachments ? ` [${item.attachments} image${item.attachments > 1 ? "s" : ""}]` : "";
   if (item.kind === "notice" && /^(Context compacted|Compacted the earlier conversation$|Compacted .* tokens$)/.test(item.text)) {
     const row = el("div", "compacted");
@@ -10447,6 +10505,7 @@ function showThread(data) {
   const remote = isRemoteMac(macId);
   viewCache.set(viewKey(view), data.items ? data : { ...data, items, ran, rev });
   const thread = data.thread;
+  thread.peers ||= (activeThread?.id === thread.id && activeThread.peers) || [];
   activeThread = thread;
   if (remote) envRowPreviews.set(previewKey(thread.id, macId), thread);
   else rowPreview.set(thread.id, thread);
@@ -10476,12 +10535,17 @@ function showThread(data) {
   const jobs = thread.jobs || null;
   const openReports = [...openJobReports];
   const jobStops = [...sending].filter((k) => k.startsWith("jobstop"));
-  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.engine, thread.status, thread.queue, thread.later, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, thread.settled, thread.snoozedUntil, thread.changes, thread.hasRepo, outbound, ruleKey]);
+  const peers = thread.peers.map((peer) => {
+    const { word, tone } = threadStatusMeta(peer);
+    return { id: peer.id, title: peer.title, provider: peer.provider, word, tone };
+  });
+  const key = macId + ":" + current + JSON.stringify([peers, level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.engine, thread.status, thread.queue, thread.later, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, thread.settled, thread.snoozedUntil, thread.changes, thread.hasRepo, outbound, ruleKey]);
   if (key === shown) return;
   const isInitial = seededThread !== `${macId}:${current}`;
   const atEnd = isInitial || pinnedToBottom;
   shown = key;
   const crew = new Map(thread.crew.map((agent) => [agent.id, agent]));
+  const met = new Map(peers.map((peer) => [peer.id, peer]));
   const lastJobItem = new Map();
   for (const it of items) {
     if (it.kind === "child" && isJobCard(it) && it.thread) lastJobItem.set(it.thread, it.id);
@@ -10520,6 +10584,7 @@ function showThread(data) {
     else if (item.kind === "child") enriched = isJobCard(item)
       ? { ...item, job: jobs?.[item.thread] || null, isLatestJob: lastJobItem.get(item.thread) === item.id, jobOpen: openJobReports.has(item.id), canSend: canSendHere && !locked, stopping: sending.has("jobstop" + item.thread) }
       : { ...item, agent: crew.get(item.thread) };
+    else if (item.peer) enriched = { ...item, other: met.get(item.peer.thread) };
     else if (item.kind === "approval") enriched = { ...item, who: threadProviderTitle(thread), ...((locked || !canApproveHere) && item.waiting ? { locked: true } : {}) };
     const node = cached(item.id, enriched, () => entry(enriched), isNew);
     const echo = isNew && item.kind === "user" && outbound.find((o) => o.text === stripAttachmentRefs(item.text));
