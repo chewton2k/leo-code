@@ -364,7 +364,7 @@ fn command(by: Provider, settings: &Settings, cwd: &Path, walls: &[PathBuf], hid
         Provider::Claude => {
             let git = cwd.join(".git");
             let denied: Vec<String> = walls.iter().chain(hidden).chain([&git]).flat_map(|dir| [format!("Read(/{})", dir.display()), format!("Read(/{}/**)", dir.display())]).collect();
-            let rules = json!({"permissions": {"deny": denied}}).to_string();
+            let rules = json!({"permissions": {"deny": denied}, "promptCacheTtl": "5m"}).to_string();
             add(&["-p", "--output-format", "json", "--tools", "Read,Grep,Glob", "--strict-mcp-config", "--setting-sources", ""]);
             add(&["--no-session-persistence", "--permission-mode", "default", "--disable-slash-commands", "--settings", &rules]);
             if !prefs.model.is_empty() && prefs.model != "default" {

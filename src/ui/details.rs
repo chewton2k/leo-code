@@ -550,6 +550,7 @@ impl App {
         let changed = line(ui, "Changes", icon::GIT_DIFF, p().muted, |ui| {
             name(ui, "Changes");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| match totals {
+                Some((0, 0)) => {}
                 Some((added, removed)) => counts(ui, added, removed),
                 None => {
                     ui.label(small("…"));

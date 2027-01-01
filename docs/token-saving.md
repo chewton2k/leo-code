@@ -6,7 +6,7 @@ Delegation happens in one script, so worker output is filtered in JavaScript bef
 
 ## 1-hour lead cache
 
-Lead Claude threads request the 1-hour prompt cache instead of 5 minutes. Workers keep the default. Model and effort stay fixed per thread so the cache keeps working.
+Lead Claude threads request the 1-hour prompt cache instead of 5 minutes. Workers and reviewers ask for 5 minutes, which costs less to write, because they work without long pauses. Model and effort stay fixed per thread so the cache keeps working.
 
 ## Context windows
 

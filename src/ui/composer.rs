@@ -2509,9 +2509,10 @@ impl App {
                     ui,
                     |ui| {
                         let mut copy = egui::text::LayoutJob::default();
-                        copy.append(&title, 0.0, egui::TextFormat::simple(medium(14.0), p().text));
-                        copy.append("  ", 0.0, egui::TextFormat::simple(writing(13.0), p().muted));
-                        copy.append(&detail, 0.0, egui::TextFormat::simple(writing(13.0), p().muted));
+                        let middle = |font, color| egui::TextFormat { valign: Align::Center, ..egui::TextFormat::simple(font, color) };
+                        copy.append(&title, 0.0, middle(medium(14.0), p().text));
+                        copy.append("  ", 0.0, middle(writing(13.0), p().muted));
+                        copy.append(&detail, 0.0, middle(writing(13.0), p().muted));
                         ui.add(egui::Label::new(copy).wrap());
                     },
                 );

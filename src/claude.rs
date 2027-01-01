@@ -234,6 +234,7 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if let Some(sources) = sources {
         a.extend(["--setting-sources".into(), sources.into()]);
     }
+    settings["promptCacheTtl"] = json!(if prefs.lead_cache_1h && !t.is_worker() { "1h" } else { "5m" });
     if t.is_worker() {
         if !t.connectors || t.walled || t.fixing() || fence.foreign {
             a.push("--strict-mcp-config".into());
@@ -244,9 +245,6 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
             settings["hooks"] = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}]});
         }
     } else {
-        if prefs.lead_cache_1h {
-            settings["promptCacheTtl"] = json!("1h");
-        }
         // Leads keep the user's own settings, rtk hook included; without rtk they get leo's.
         if !rtk && let Some(command) = crate::compact::hook_command() {
             settings["hooks"] = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}]});
@@ -1876,7 +1874,7 @@ pub(crate) mod tests {
         assert!(command.starts_with("'/") && command.ends_with("' --leo-hook claude"));
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert!(settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"].as_str().unwrap().ends_with(" --leo-hook claude-output"));
-        assert!(settings.get("promptCacheTtl").is_none());
+        assert_eq!(settings["promptCacheTtl"], "5m");
         assert!(settings.get("idleCompaction").is_none());
     }
 
@@ -2333,7 +2331,7 @@ pub(crate) mod tests {
         prefs.lead_cache_1h = false;
         let a = args(&t, &prefs, None, None, &Fence::default(), true);
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
-        assert!(settings.get("promptCacheTtl").is_none());
+        assert_eq!(settings["promptCacheTtl"], "5m");
     }
 
     #[test]
