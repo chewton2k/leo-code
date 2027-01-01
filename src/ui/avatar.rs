@@ -164,20 +164,76 @@ fn keep_picture(core: &Core, project: &str, path: &Path) -> Result<(), String> {
     core.set_project_picture(project, &png)
 }
 
-pub(super) fn cubes(painter: &egui::Painter, rect: egui::Rect) {
+type Face = (u8, [(f32, f32); 4]);
+
+const SHAPES: [&[(u8, u8, u8)]; STACKS] = [
+    &[(0, 0, 1), (0, 1, 0), (1, 0, 0)],
+    &[(0, 0, 0), (0, 0, 1), (0, 0, 2), (0, 1, 0), (0, 1, 1), (0, 2, 0)],
+    &[(0, 0, 0), (0, 0, 1), (0, 0, 2)],
+    &[(0, 1, 0), (0, 1, 1), (1, 0, 0), (1, 0, 1)],
+    &[(0, 2, 0), (1, 2, 0), (2, 2, 0)],
+    &[(0, 0, 0), (0, 1, 0), (1, 0, 0), (1, 1, 0)],
+    &[(0, 0, 0), (0, 0, 1), (0, 0, 2), (0, 1, 0), (1, 0, 0)],
+    &[(0, 1, 0), (1, 0, 0), (1, 1, 0), (0, 0, 0), (0, 0, 1), (0, 1, 1)],
+    &[(0, 0, 0)],
+    &[(1, 1, 0), (0, 1, 0), (1, 0, 0), (2, 1, 0), (1, 2, 0), (1, 1, 1)],
+    &[(0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1), (1, 0, 0), (1, 0, 1), (1, 1, 0), (1, 1, 1)],
+    &[(0, 0, 0), (0, 0, 1), (1, 0, 0), (1, 0, 1), (2, 0, 0)],
+    &[(0, 1, 0), (1, 0, 0)],
+    &[(0, 2, 0), (1, 1, 0), (1, 1, 1), (2, 0, 0)],
+    &[(0, 2, 0), (0, 2, 1), (1, 1, 0), (2, 0, 0), (2, 0, 1)],
+    &[(0, 2, 0), (0, 2, 1), (2, 0, 0), (2, 0, 1), (0, 2, 2), (1, 1, 2), (2, 0, 2)],
+    &[(1, 1, 0), (1, 1, 1), (0, 2, 1), (2, 0, 1)],
+    &[(0, 0, 0), (0, 1, 0), (0, 2, 0), (1, 0, 0), (1, 2, 0), (2, 0, 0), (2, 1, 0), (2, 2, 0)],
+    &[(0, 0, 0), (1, 0, 0), (1, 1, 0), (2, 1, 0)],
+    &[(0, 0, 0), (0, 1, 0), (1, 0, 0), (1, 1, 0), (0, 1, 1), (1, 0, 1)],
+    &[(0, 1, 0), (0, 1, 1), (0, 1, 2), (1, 0, 0)],
+];
+const EDGE: f32 = 0.35;
+
+fn faces(stack: usize) -> Vec<Face> {
+    let (half, slope, tall, gap) = (3.6, 1.8, 3.42, 0.34);
+    let mut cells = SHAPES[stack % STACKS].to_vec();
+    cells.sort_by_key(|(i, j, k)| (i + j, *k));
+    let tops: Vec<(f32, f32)> = cells
+        .into_iter()
+        .map(|(i, j, k)| (f32::from(i), f32::from(j), f32::from(k)))
+        .map(|(i, j, k)| ((i - j) * (half + gap), (i + j) * (slope + gap / 2.0) - k * (tall + gap * 0.55)))
+        .collect();
+    let span = |at: fn(&(f32, f32)) -> f32, before: f32, after: f32| {
+        let (low, high) = tops.iter().map(at).fold((f32::MAX, f32::MIN), |(low, high), v| (low.min(v), high.max(v)));
+        (low - before, high + after)
+    };
+    let ((left, right), (top, bottom)) = (span(|t| t.0, half, half), span(|t| t.1, 0.0, 2.0 * slope + tall));
+    let most = if tops.len() > 1 { 1.28 } else { 1.75 };
+    let scale = (15.0 / (right - left)).min(15.0 / (bottom - top)).min(most);
+    let place = |x: f32, y: f32| (8.0 + (x - (left + right) / 2.0) * scale, 8.0 + (y - (top + bottom) / 2.0) * scale);
+    let block = |(x, y): (f32, f32)| {
+        let at = |dx: f32, dy: f32| place(x + dx, y + dy);
+        [
+            (239, [at(0.0, 0.0), at(half, slope), at(0.0, 2.0 * slope), at(-half, slope)]),
+            (160, [at(-half, slope), at(0.0, 2.0 * slope), at(0.0, 2.0 * slope + tall), at(-half, slope + tall)]),
+            (92, [at(half, slope), at(0.0, 2.0 * slope), at(0.0, 2.0 * slope + tall), at(half, slope + tall)]),
+        ]
+    };
+    tops.into_iter().flat_map(block).collect()
+}
+
+pub(super) fn blocks(painter: &egui::Painter, rect: egui::Rect, stack: usize) {
     let scale = rect.width() / 16.0;
-    let edge = Stroke::new(0.35 * scale, Color32::from_gray(9));
-    for (x, top, bottom) in [(8.0, 1.4, 8.42), (4.2, 6.8, 13.82), (11.8, 6.8, 13.82)] {
-        let at = |dx: f32, y: f32| rect.min + egui::vec2(x + dx, y) * scale;
-        let faces = [
-            (239, [at(0.0, top), at(3.6, top + 1.8), at(0.0, top + 3.6), at(-3.6, top + 1.8)]),
-            (160, [at(-3.6, top + 1.8), at(0.0, top + 3.6), at(0.0, bottom), at(-3.6, bottom - 1.8)]),
-            (92, [at(3.6, top + 1.8), at(0.0, top + 3.6), at(0.0, bottom), at(3.6, bottom - 1.8)]),
-        ];
-        for (gray, points) in faces {
-            painter.add(egui::Shape::convex_polygon(points.to_vec(), Color32::from_gray(gray), edge));
-        }
+    for (gray, points) in faces(stack) {
+        let points = points.iter().map(|(x, y)| rect.min + egui::vec2(*x, *y) * scale).collect();
+        painter.add(egui::Shape::convex_polygon(points, Color32::from_gray(gray), Stroke::new(EDGE * scale, Color32::from_gray(9))));
     }
+}
+
+pub(crate) fn blocks_picture(stack: usize) -> Option<egui::ColorImage> {
+    let face = |(gray, points): Face| {
+        let points: Vec<String> = points.iter().map(|(x, y)| format!("{x:.2},{y:.2}")).collect();
+        format!(r#"<polygon points="{}" fill="rgb({gray},{gray},{gray})"/>"#, points.join(" "))
+    };
+    let faces: String = faces(stack).into_iter().map(face).collect();
+    vector(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><g stroke="rgb(9,9,9)" stroke-width="{EDGE}" stroke-linejoin="round">{faces}</g></svg>"#).as_bytes())
 }
 
 impl App {
@@ -200,8 +256,8 @@ impl App {
             return response;
         }
         let picture = project.icon.picture;
-        if project.holds_repos && picture == 0 {
-            cubes(ui.painter(), rect);
+        if let Some(stack) = project.blocks() {
+            blocks(ui.painter(), rect, stack);
             return response;
         }
         let key = if picture > 0 { format!("{}:{picture}", project.id) } else { project.path.clone() };
@@ -310,6 +366,15 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_stack_looks_different_and_fits_its_square() {
+        let pictures: std::collections::HashSet<Vec<u8>> = (0..STACKS).map(|stack| blocks_picture(stack).unwrap().as_raw().to_vec()).collect();
+        assert_eq!(pictures.len(), STACKS);
+        for (x, y) in (0..STACKS).flat_map(faces).flat_map(|(_, points)| points) {
+            assert!((0.4..=15.6).contains(&x) && (0.4..=15.6).contains(&y), "{x} {y}");
+        }
+    }
 
     struct Temp(PathBuf);
 

@@ -654,7 +654,7 @@ mod tests {
             })).unwrap()
         };
         let projects = [("one", false), ("two", false), ("archive", true)].into_iter().map(|(name, archived)| Project {
-            id: name.into(), name: name.into(), path: "/tmp".into(), archived, setup: String::new(), cleanup: String::new(), muted: false, overrides: Default::default(), scripts: vec![], checks: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default(),
+            id: name.into(), name: name.into(), path: "/tmp".into(), archived, setup: String::new(), cleanup: String::new(), muted: false, overrides: Default::default(), scripts: vec![], checks: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default(), stack: None,
         }).collect();
         let mut st = State {
             projects,

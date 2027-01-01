@@ -14,7 +14,7 @@ mod agents;
 pub(crate) use agents::{activity as agent_activity, classify as agent_classify};
 mod avatar;
 mod beside;
-pub(crate) use avatar::find as project_icon;
+pub(crate) use avatar::{blocks_picture, find as project_icon};
 use avatar::{login_face, person};
 mod captains;
 mod carry;

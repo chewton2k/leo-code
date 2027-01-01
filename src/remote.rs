@@ -1180,11 +1180,14 @@ pub(crate) fn png_of(pixels: &eframe::egui::ColorImage) -> Option<Vec<u8>> {
 }
 
 fn project_icon_png(core: &Core, remote: &Remote, project_id: &str) -> Result<Vec<u8>, u16> {
-    let (path, icon) = {
+    let (path, icon, stack) = {
         let state = core.lock();
         let project = state.project(project_id).filter(|p| !p.archived).ok_or(404u16)?;
-        (project.path.clone(), project.icon.clone())
+        (project.path.clone(), project.icon.clone(), project.blocks())
     };
+    if let Some(stack) = stack {
+        return crate::ui::blocks_picture(stack).and_then(|img| png_of(&img)).ok_or(404);
+    }
     if icon.picture > 0 {
         return std::fs::read(core.store.icon_path(project_id)).map_err(|_| 404);
     }
@@ -2158,7 +2161,7 @@ fn listing(state: &State, level: Level) -> Value {
     let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(row).collect();
     let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| {
         let (letters, tint) = p.tile();
-        let icon = if p.icon.is_tile() { "tile".into() } else if p.icon.picture > 0 { p.icon.picture.to_string() } else { String::new() };
+        let icon = if p.icon.is_tile() { "tile".into() } else if let Some(stack) = p.blocks() { format!("stack-{stack}") } else if p.icon.picture > 0 { p.icon.picture.to_string() } else { String::new() };
         json!({"id": p.id, "name": state.full_name(p), "letters": letters, "tint": tint, "icon": icon, "worktree": !p.holds_repos && state.starts_in_copy(&p.id)})
     }).collect();
     json!({
@@ -6885,6 +6888,14 @@ mod tests {
         assert_eq!(r.request("GET", &route, &r.token, "").0, 200);
         assert_ne!(shown()["icon"], "tile");
 
+        r.core.set_project_icon(&project, Icon::default());
+        r.core.update(|st| {
+            let p = st.projects.iter_mut().find(|p| p.id == project).unwrap();
+            (p.holds_repos, p.stack) = (true, Some(4));
+        });
+        assert_eq!(shown()["icon"], "stack-4");
+        assert_eq!(r.request("GET", &route, &r.token, "").0, 200);
+
         r.core.set_project_archived(&project, true);
         assert_eq!(r.request("GET", &format!("/api/projects/{project}/icon"), &r.token, "").0, 404);
     }
@@ -7166,7 +7177,7 @@ mod tests {
                 muted: false,
                 overrides: Overrides::default(),
                 parent: None,
-                holds_repos: false, closed_with_main: false, icon: Default::default(),
+                holds_repos: false, closed_with_main: false, icon: Default::default(), stack: None,
             });
             let t = st.thread_mut(&r.id).unwrap();
             t.walled = true;

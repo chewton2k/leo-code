@@ -85,7 +85,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/usage_log.rs` | token counts and API-price estimates read from Claude, Codex and Antigravity logs on this Mac |
 | `src/ui/schedules.rs` | the Scheduled tasks tab in Settings, its form and missed-run banners |
 | `src/ui/history.rs` | settled and archived threads, searchable |
-| `src/ui/avatar.rs` | a project's own icon from its folder, or a lettered tile |
+| `src/ui/avatar.rs` | a project's own icon from its folder, a lettered tile, or a stack of blocks for a project that holds several repos |
 | `src/ui/thread.rs` | header, transcript, approvals, child cards |
 | `src/ui/visit.rs` | where a thread opens, and the line above what came while you were away |
 | `src/ui/composer.rs` | composer |

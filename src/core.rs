@@ -822,6 +822,7 @@ impl Core {
         for t in st.threads.iter_mut().filter(|t| t.scout && t.parent.is_none()) {
             leave_plan_mode(&store, t);
         }
+        st.give_stacks();
         store.save_meta(&st);
         let core = Arc::new(Core {
             state: Mutex::new(st),
@@ -1466,7 +1467,7 @@ impl Core {
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
-            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), cleanup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default() });
+            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), cleanup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default(), stack: None });
             self.store.save_meta(st);
             id
         })
@@ -1478,6 +1479,7 @@ impl Core {
             if let Some(p) = st.projects.iter_mut().find(|p| p.id == main) {
                 (p.holds_repos, p.parent) = (true, None);
             }
+            st.give_stacks();
             self.store.save_meta(st);
         });
         main
@@ -3413,6 +3415,7 @@ impl Core {
             if !target.holds_repos {
                 let at = st.projects.iter().position(|p| p.id == with).unwrap_or_default();
                 st.projects.insert(at, Project { id: main.clone(), name, path: folder.to_string_lossy().into_owned(), holds_repos: true, ..Project::default() });
+                st.give_stacks();
                 joining.insert(0, with.to_string());
             }
             let asked: Vec<String> = joining.iter().filter(|id| st.asks_first(id)).cloned().collect();
@@ -5332,6 +5335,7 @@ pub(crate) mod tests {
         let own = core.new_thread(&api, Provider::Claude, "default", None);
         core.memory.put(&core.store, &api, Some("decisions"), "db", "postgres", vec![], "", false).unwrap();
         let main = core.combine_projects(&web, &api).unwrap();
+        assert_eq!(core.lock().project(&main).unwrap().stack, Some(0));
         let names = |main: &str| core.lock().repos(main).map(|p| p.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(&main), ["api", "web"]);
         assert_eq!(core.lock().project(&main).unwrap().name, "api and web");

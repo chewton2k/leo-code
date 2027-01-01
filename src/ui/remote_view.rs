@@ -124,6 +124,7 @@ pub(super) struct RemoteProject {
     pub(super) id: String,
     pub(super) name: String,
     tile: (String, u8),
+    stack: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -398,7 +399,8 @@ pub(super) fn parse_listing(val: &Value) -> ParsedListing {
                 let letters = Some(clean_line(p["letters"].as_str().unwrap_or(""), 2)).filter(|letters| !letters.is_empty());
                 let tint = p["tint"].as_u64().filter(|tint| *tint < u64::from(ICON_TINTS)).map(|tint| tint as u8);
                 let tile = (letters.unwrap_or_else(|| project_letters(&name)), tint.unwrap_or_else(|| project_tint(&id)));
-                RemoteProject { id, name, tile }
+                let stack = p["icon"].as_str().and_then(|icon| icon.strip_prefix("stack-")?.parse().ok());
+                RemoteProject { id, name, tile, stack }
             })
         })
         .collect();
@@ -706,9 +708,12 @@ fn mac_header_row(ui: &mut Ui, id: impl egui::AsIdSalt, label: &str, state: Opti
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn remote_project_tile(ui: &mut Ui, (letters, tint): &(String, u8), size: f32) {
+fn remote_project_icon(ui: &mut Ui, project: &RemoteProject, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::hover());
-    super::avatar::tile(ui.painter(), rect, letters, *tint);
+    match project.stack {
+        Some(stack) => super::avatar::blocks(ui.painter(), rect, stack),
+        None => super::avatar::tile(ui.painter(), rect, &project.tile.0, project.tile.1),
+    }
 }
 
 fn remote_status_color(t: &RemoteThreadSummary) -> Color32 {
@@ -1504,7 +1509,7 @@ impl App {
                             let prow = sidebar::header_bar(ui, |ui| row_of(ui, self.remote_project_height(), &proj.name, new_selected, 0.0, |ui| {
                                 ui.spacing_mut().interact_size.y = 20.0;
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                remote_project_tile(ui, &proj.tile, 18.0);
+                                remote_project_icon(ui, proj, 18.0);
                                 ui.add_space(5.0);
                                 let name = egui::Label::new(RichText::new(&proj.name).font(strong(13.5)).color(p().text)).truncate().selectable(false);
                                 let reserve = if can_create { 51.0 } else { 24.0 };

@@ -444,6 +444,8 @@ pub struct Project {
     pub closed_with_main: bool,
     #[serde(default, skip_serializing_if = "Icon::is_automatic")]
     pub icon: Icon,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -492,6 +494,7 @@ impl Icon {
 }
 
 pub const ICON_TINTS: u8 = 5;
+pub const STACKS: usize = 21;
 
 pub fn project_letters(name: &str) -> String {
     let mut words: Vec<String> = vec![];
@@ -534,6 +537,10 @@ impl Project {
     pub fn tile(&self) -> (String, u8) {
         let letters = if self.icon.letters.is_empty() { project_letters(&self.name) } else { self.icon.letters.clone() };
         (letters, self.icon.tint.filter(|tint| *tint < ICON_TINTS).unwrap_or_else(|| project_tint(&self.id)))
+    }
+
+    pub fn blocks(&self) -> Option<usize> {
+        (self.holds_repos && self.icon.is_automatic()).then(|| self.stack.map_or(0, usize::from) % STACKS)
     }
 
     pub fn leave(&mut self, main: &Project) {
@@ -2257,6 +2264,18 @@ impl State {
         let main = repo.parent.as_deref().and_then(|id| self.project(id));
         main.is_some_and(|main| !std::path::Path::new(&repo.path).starts_with(&main.path))
     }
+    pub fn give_stacks(&mut self) {
+        let mut used = [0; STACKS];
+        for stack in self.projects.iter().filter_map(|p| p.stack) {
+            used[usize::from(stack) % STACKS] += 1;
+        }
+        for p in self.projects.iter_mut().filter(|p| p.holds_repos && p.stack.is_none()) {
+            let next = (0..STACKS).min_by_key(|stack| used[*stack]).unwrap_or_default();
+            used[next] += 1;
+            p.stack = Some(next as u8);
+        }
+    }
+
     pub fn holds_repos(&self, id: &str) -> bool {
         self.project(id).is_some_and(|p| p.holds_repos)
     }
@@ -2630,6 +2649,27 @@ pub fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn projects_of_several_repos_get_their_own_blocks_until_every_stack_is_used() {
+        let main = |id: usize| Project { id: id.to_string(), holds_repos: true, ..Default::default() };
+        let mut st = State { projects: (0..STACKS).map(main).collect(), ..Default::default() };
+        st.projects[4].stack = Some(0);
+        st.projects.push(Project { id: "plain".into(), ..Default::default() });
+        st.give_stacks();
+        let given: std::collections::HashSet<_> = st.projects.iter().filter_map(Project::blocks).collect();
+        assert_eq!((given.len(), st.projects[4].blocks(), st.projects[STACKS].blocks()), (STACKS, Some(0), None));
+        let before: Vec<_> = st.projects.iter().map(|p| p.stack).collect();
+        st.projects.remove(7);
+        st.projects.push(main(99));
+        st.give_stacks();
+        assert_eq!(st.projects.last().unwrap().stack, before[7], "the stack that was freed is given again");
+        st.projects.push(main(100));
+        st.give_stacks();
+        assert!(st.projects.last().unwrap().stack.is_some());
+        st.projects[0].icon.letters = "AB".into();
+        assert_eq!(st.projects[0].blocks(), None, "a chosen icon wins");
+    }
+
+    #[test]
     fn a_project_tile_takes_two_letters_from_its_name() {
         for (name, letters) in [
             ("leo-code", "LC"), ("campus", "CA"), ("courseNotes", "CN"), ("my_big.app", "MB"), ("HTTPServer", "HT"), ("x", "X"),
@@ -2983,7 +3023,7 @@ mod tests {
             muted: false,
             overrides: Default::default(),
             parent: None,
-            holds_repos: false, closed_with_main: false, icon: Default::default(),
+            holds_repos: false, closed_with_main: false, icon: Default::default(), stack: None,
         };
         let mut st = State { projects: vec![project("a", false), project("b", false), project("closed", true)], ..Default::default() };
         st.threads.push(stub_thread("1", "a", NAMES[0].into(), Status::Idle, true));
