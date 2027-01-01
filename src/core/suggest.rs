@@ -44,6 +44,7 @@ fn nothing_waits(st: &State, t: &Thread) -> bool {
         && !t.did_not_finish()
         && !t.worktree_pending
         && t.queue.is_empty()
+        && t.later.is_empty()
         && t.resume_at.is_none()
         && t.overload.waiting.is_none()
         && t.harness.awaiting.is_empty()
@@ -194,11 +195,12 @@ mod tests {
     #[test]
     fn nothing_is_suggested_while_something_waits_or_for_threads_strangers_can_reach() {
         type Change = fn(&mut Thread);
-        let cases: [(&str, Change); 7] = [
+        let cases: [(&str, Change); 8] = [
             ("running", |t| t.status = Status::Running),
             ("failed", |t| t.status = Status::Failed),
             ("stopped", |t| t.last_turn_stopped = true),
             ("queued", |t| t.queue_insert(0, "next".into(), vec![])),
+            ("timed", |t| t.later.push(crate::state::Later { id: "l".into(), text: "next".into(), images: vec![], at: i64::MAX, reset_of: None })),
             ("limit", |t| t.resume_at = Some(1)),
             ("walled", |t| t.walled = true),
             ("captain", |t| t.captain = Some(Default::default())),

@@ -622,7 +622,7 @@ impl Core {
                     t.handoff = Some(handoff(t, Some(&task)));
                     t.reset_context();
                     t.context_window = 0;
-                    t.items.push(Item::new(Kind::Notice, format!("{} hit its usage limit, so this task moved to {}", from.short_label(), next.short_label())));
+                    t.items.push(Item::new(Kind::Notice, format!("{}{LIMIT_MOVE}{}", from.short_label(), next.short_label())));
                     t.routed_note = Some(format!("{} hit its usage limit; moved to {}", from.short_label(), next.short_label()));
                     t.provider = next;
                     t.model = model;
