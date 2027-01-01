@@ -72,6 +72,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/terminal.rs` | egui_term drawer, and the running shells a paired phone can read and type into |
 | `src/ui/mod.rs` | `App` state, shortcuts, frame loop, driver host, notifications |
 | `src/ui/keys.rs` | every keyboard shortcut, its default and the person's changes |
+| `src/ui/anywhere.rs` | shortcuts that work in every app: choosing and holding them, and what each one does |
 | `src/ui/sidebar.rs` | the project bar, the project and thread list, and the fixed sidebar button |
 | `src/ui/peek.rs` | the card beside a thread in the sidebar while the pointer rests on it: what it did, its branch, model and pull requests |
 | `src/ui/carry.rs` | dragging projects and threads in the sidebar: reordering, combining projects and splitting them up |

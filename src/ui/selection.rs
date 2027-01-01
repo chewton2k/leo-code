@@ -209,7 +209,7 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn question_waits(&self) -> bool {
+    pub(super) fn question_waits(&self) -> bool {
         let st = self.core.lock();
         let Some(t) = self.thread.as_deref().and_then(|id| st.thread(id)) else { return false };
         let asks = |t: &Thread| t.status == Status::WaitingApproval && composer::pending_question(t).is_some();

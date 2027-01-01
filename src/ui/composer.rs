@@ -3428,6 +3428,21 @@ mod tests {
     }
 
     #[test]
+    fn dictated_text_arrives_once_and_the_next_return_sends_it() {
+        let mut d = Draft::new(&[]);
+        d.typed("say ");
+        let marked = |text: &str| egui::Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None });
+        let inserted = |text: &str| vec![marked(text), marked(""), egui::Event::Ime(egui::ImeEvent::Commit(text.into())), marked("")];
+        d.frame(inserted("hello"));
+        assert_eq!(d.app.draft, "say hello");
+        d.frame(inserted(" \n"));
+        d.frame(inserted("👍"));
+        assert_eq!(d.app.draft, "say hello \n👍");
+        d.key(Key::Enter);
+        assert_eq!(d.queue(), ["say hello \n👍"]);
+    }
+
+    #[test]
     fn backspace_and_delete_remove_a_citation_as_one_block() {
         let mut d = Draft::new(&[]);
         let first = insert_cite(&mut d.app.draft, &mut d.app.pastes, "first quoted line").unwrap();

@@ -575,7 +575,7 @@ impl App {
 
     pub(super) fn jump_keys(&mut self, ctx: &egui::Context) {
         let blocked = ctx.memory(|m| m.top_modal_layer().is_some_and(|top| top.id != egui::Id::new("settings")))
-            || self.recording.is_some() && self.records_shortcuts()
+            || (self.recording.is_some() || self.anywhere.recording.is_some()) && self.records_shortcuts()
             || self.show_shortcuts || self.palette.is_some() || self.import.is_some() || self.issues.is_some()
             || egui::Popup::is_any_open(ctx) || composer::menu_open(ctx);
         if blocked || !ctx.input(|i| i.focused) {

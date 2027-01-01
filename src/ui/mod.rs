@@ -60,6 +60,7 @@ mod shells;
 mod ship;
 mod activity;
 mod animals;
+mod anywhere;
 mod sections;
 mod selection;
 mod settings;
@@ -357,6 +358,7 @@ pub struct App {
     diag: Diag,
     keys: Keys,
     recording: Option<Action>,
+    anywhere: anywhere::Anywhere,
     environments: environments::Panel,
     remote_ui: remote_view::RemoteUi,
     rebind_refused: Option<String>,
@@ -465,6 +467,7 @@ impl App {
         let mut app = App {
             keys: Keys::new(&settings.shortcuts),
             recording: None,
+            anywhere: anywhere::Anywhere::new(&settings.shortcuts),
             environments: Default::default(),
             remote_ui: Default::default(),
             rebind_refused: None,
@@ -1187,6 +1190,9 @@ impl App {
             self.record_shortcut(ctx, action);
             return false;
         }
+        if self.record_anywhere(ctx) {
+            return false;
+        }
         self.recording = None;
         if ctx.memory(|m| m.top_modal_layer().is_some()) {
             return false;
@@ -1438,28 +1444,20 @@ impl App {
     }
 
     fn record_shortcut(&mut self, ctx: &egui::Context, action: Action) {
-        let pressed = ctx.input_mut(|i| {
-            let pressed = i.events.iter().find_map(|event| match event {
-                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
-                _ => None,
-            });
-            i.events.retain(|event| {
-                !matches!(event, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_))
-            });
-            pressed
-        });
-        match pressed {
-            Some((Key::Escape, modifiers)) if !modifiers.any() => {
+        match take_press(ctx) {
+            Some((Key::Escape, _, modifiers)) if !modifiers.any() => {
                 self.recording = None;
                 self.rebind_refused = None;
             }
-            Some((key, modifiers)) => self.rebind(action, keys::chord(modifiers, key)),
+            Some((key, _, modifiers)) => self.rebind(action, keys::chord(modifiers, key)),
             None => {}
         }
     }
 
     fn rebind(&mut self, action: Action, wanted: egui::KeyboardShortcut) {
-        self.rebind_refused = self.keys.refusal(action, wanted);
+        self.rebind_refused = self.keys.refusal(action, wanted).or_else(|| {
+            self.anywhere.user_of(wanted).map(|what| format!("{} is already used by \"{what}\".", keys::show(wanted)))
+        });
         if self.rebind_refused.is_some() {
             return;
         }
@@ -1794,6 +1792,7 @@ impl eframe::App for App {
             crate::mac::hide_app();
         }
         self.open_clicked_notification(ctx);
+        self.follow_anywhere(ctx);
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.core.note_use(focused, ctx.input(|i| !i.events.is_empty()));
         self.watch_visit(focused);
@@ -1972,6 +1971,7 @@ impl eframe::App for App {
         self.draw_toasts(&ctx);
         self.leave_dialog(&ctx);
         linger(&ctx, egui::Id::new(LEAVE_DIALOG));
+        self.recording_dialog(&ctx);
         self.media_viewer_ui(&ctx);
         drawing::big(&ctx);
         self.preview.settle(&ctx);
@@ -1989,6 +1989,8 @@ impl eframe::App for App {
             let click_ctx = ctx.clone();
             crate::mac::watch_clicks(move || click_ctx.request_repaint_after(Duration::from_millis(50)));
             crate::mac::watch_page_keys();
+            crate::mac::accept_direct_text();
+            anywhere::watch(&ctx);
             let paste_ctx = ctx.clone();
             let data_dir = crate::store::Store::default_dir();
             crate::mac::watch_paste(move |pasted| {
@@ -2036,6 +2038,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.anywhere.release();
         self.end_visit();
         self.stop_cloning();
         self.editor.flush_sync();
@@ -2180,6 +2183,19 @@ impl App {
             ctx.request_repaint();
         }
     }
+}
+
+fn take_press(ctx: &egui::Context) -> Option<(Key, Option<Key>, egui::Modifiers)> {
+    ctx.input_mut(|i| {
+        let pressed = i.events.iter().find_map(|event| match event {
+            egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } => Some((*key, *physical_key, *modifiers)),
+            _ => None,
+        });
+        i.events.retain(|event| {
+            !matches!(event, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_))
+        });
+        pressed
+    })
 }
 
 fn first_escape(event: &egui::Event) -> bool {

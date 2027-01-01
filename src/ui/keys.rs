@@ -189,7 +189,7 @@ pub fn write(shortcut: KeyboardShortcut) -> String {
         .join("+")
 }
 
-fn read(text: &str) -> Option<KeyboardShortcut> {
+pub fn read(text: &str) -> Option<KeyboardShortcut> {
     let mut parts: Vec<&str> = text.split('+').collect();
     let key = Key::from_name(parts.pop()?)?;
     let mut modifiers = M::NONE;
@@ -205,7 +205,7 @@ fn read(text: &str) -> Option<KeyboardShortcut> {
     Some(KeyboardShortcut::new(modifiers, key))
 }
 
-fn show(shortcut: KeyboardShortcut) -> String {
+pub fn show(shortcut: KeyboardShortcut) -> String {
     let m = shortcut.modifiers;
     let held: String = [(m.ctrl, "⌃"), (m.alt, "⌥"), (m.shift, "⇧"), (m.command, "⌘")]
         .into_iter()
@@ -223,6 +223,17 @@ fn show(shortcut: KeyboardShortcut) -> String {
         key => key.symbol_or_name(),
     };
     format!("{held}{key}")
+}
+
+pub fn key_code(key: Key) -> Option<u16> {
+    let name = match key {
+        Key::Delete => "forwarddelete",
+        Key::Minus => "-",
+        Key::Quote => "'",
+        Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight => key.name(),
+        key => key.symbol_or_name(),
+    };
+    crate::computer::parse_combo(name).ok().map(|(code, _)| code)
 }
 
 fn reserved(shortcut: KeyboardShortcut) -> bool {
@@ -278,6 +289,12 @@ impl Keys {
         actions()
             .find(|&(other, _)| other != action && self.chord(other) == wanted)
             .map(|(_, what)| format!("{} is already used by \"{what}\".", show(wanted)))
+    }
+
+    pub fn taken(&self, wanted: KeyboardShortcut) -> bool {
+        let KeyboardShortcut { modifiers: m, logical_key: key } = wanted;
+        let kept = m.command || m.ctrl && !m.alt && (!m.shift || key == Key::Tab);
+        kept && reserved(wanted) || self.0.values().any(|chord| *chord == wanted)
     }
 
     pub fn consume(&self, ctx: &egui::Context, action: Action) -> bool {

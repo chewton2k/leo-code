@@ -159,8 +159,20 @@ mod imp {
         }
     }
 
+    unsafe extern "C" {
+        static _dispatch_main_q: u8;
+        fn dispatch_async_f(queue: *const u8, context: *mut std::ffi::c_void, work: extern "C" fn(*mut std::ffi::c_void));
+    }
+
+    extern "C" fn come_forward_on_main(_: *mut std::ffi::c_void) {
+        come_forward();
+    }
+
     pub fn come_forward() {
-        let Some(mtm) = MainThreadMarker::new() else { return };
+        let Some(mtm) = MainThreadMarker::new() else {
+            unsafe { dispatch_async_f(&raw const _dispatch_main_q, std::ptr::null_mut(), come_forward_on_main) };
+            return;
+        };
         let app = NSApplication::sharedApplication(mtm);
         unsafe { app.unhide(None) };
         #[allow(deprecated)]
@@ -169,6 +181,148 @@ mod imp {
             unsafe { window.deminiaturize(None) };
             window.makeKeyAndOrderFront(None);
         }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct HotKeyId {
+        app: u32,
+        at: u32,
+    }
+
+    #[repr(C)]
+    struct EventKind {
+        class: u32,
+        kind: u32,
+    }
+
+    type HotKeyHandler = extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void) -> i32;
+
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        fn GetApplicationEventTarget() -> *mut std::ffi::c_void;
+        fn InstallEventHandler(target: *mut std::ffi::c_void, handler: HotKeyHandler, count: usize, kinds: *const EventKind, data: *mut std::ffi::c_void, out: *mut *mut std::ffi::c_void) -> i32;
+        fn GetEventParameter(event: *mut std::ffi::c_void, name: u32, wanted: u32, actual: *mut u32, size: usize, read: *mut usize, out: *mut std::ffi::c_void) -> i32;
+        fn RegisterEventHotKey(code: u32, modifiers: u32, id: HotKeyId, target: *mut std::ffi::c_void, options: u32, out: *mut *mut std::ffi::c_void) -> i32;
+        fn UnregisterEventHotKey(key: *mut std::ffi::c_void) -> i32;
+        fn CopySymbolicHotKeys(out: *mut *mut objc2::runtime::AnyObject) -> i32;
+    }
+
+    const LEO: u32 = u32::from_be_bytes(*b"LeoC");
+    const HOT_KEY_PRESSED: EventKind = EventKind { class: u32::from_be_bytes(*b"keyb"), kind: 5 };
+    const NOT_HANDLED: i32 = -9874;
+    const EXCLUSIVE: u32 = 1;
+    const FN_KEY: u32 = 1 << 17;
+    const FIRST_FN_CODE: u32 = 96;
+
+    type OnHotKey = Box<dyn Fn(u32) + Send + Sync>;
+
+    static ON_HOT_KEY: std::sync::OnceLock<OnHotKey> = std::sync::OnceLock::new();
+    static HOT_KEYS: [std::sync::atomic::AtomicPtr<std::ffi::c_void>; 2] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; 2];
+
+    pub fn watch_hot_keys(on: impl Fn(u32) + Send + Sync + 'static) {
+        if MainThreadMarker::new().is_none() || ON_HOT_KEY.set(Box::new(on)).is_err() {
+            return;
+        }
+        unsafe { InstallEventHandler(GetApplicationEventTarget(), hot_key_pressed, 1, &HOT_KEY_PRESSED, std::ptr::null_mut(), std::ptr::null_mut()) };
+    }
+
+    extern "C" fn hot_key_pressed(_: *mut std::ffi::c_void, event: *mut std::ffi::c_void, _: *mut std::ffi::c_void) -> i32 {
+        let mut key = HotKeyId { app: 0, at: 0 };
+        let (name, kind) = (u32::from_be_bytes(*b"----"), u32::from_be_bytes(*b"hkid"));
+        let read = unsafe {
+            GetEventParameter(event, name, kind, std::ptr::null_mut(), std::mem::size_of::<HotKeyId>(), std::ptr::null_mut(), (&raw mut key).cast())
+        };
+        let Some(on) = ON_HOT_KEY.get().filter(|_| read == 0 && key.app == LEO) else { return NOT_HANDLED };
+        on(key.at);
+        0
+    }
+
+    pub fn hold_hot_key(at: usize, keys: Option<(u32, u32)>) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if MainThreadMarker::new().is_none() {
+            return keys.is_none();
+        }
+        let old = HOT_KEYS[at].swap(std::ptr::null_mut(), SeqCst);
+        if !old.is_null() {
+            unsafe { UnregisterEventHotKey(old) };
+        }
+        let Some((code, modifiers)) = keys else { return true };
+        if mac_uses(code, modifiers) {
+            return false;
+        }
+        let mut key = std::ptr::null_mut();
+        let id = HotKeyId { app: LEO, at: at as u32 };
+        unsafe {
+            let target = GetApplicationEventTarget();
+            if RegisterEventHotKey(code, modifiers, id, target, EXCLUSIVE, &mut key) != 0 {
+                return false;
+            }
+            UnregisterEventHotKey(key);
+            key = std::ptr::null_mut();
+            if RegisterEventHotKey(code, modifiers, id, target, 0, &mut key) != 0 {
+                return false;
+            }
+        }
+        HOT_KEYS[at].store(key, SeqCst);
+        true
+    }
+
+    fn mac_uses(code: u32, modifiers: u32) -> bool {
+        let mut list = std::ptr::null_mut();
+        if unsafe { CopySymbolicHotKeys(&mut list) } != 0 {
+            return false;
+        }
+        let wanted = modifiers | if code >= FIRST_FN_CODE { FN_KEY } else { 0 };
+        unsafe { owned_entries(list) }.iter().any(|entry| {
+            number(entry, "kHISymbolicHotKeyEnabled") != 0.0
+                && number(entry, "kHISymbolicHotKeyCode") == f64::from(code)
+                && number(entry, "kHISymbolicHotKeyModifiers") == f64::from(wanted)
+        })
+    }
+
+    unsafe fn owned_entries(list: *mut objc2::runtime::AnyObject) -> Vec<objc2::rc::Retained<objc2::runtime::AnyObject>> {
+        let Some(list) = (unsafe { objc2::rc::Retained::from_raw(list) }) else { return vec![] };
+        let count: usize = unsafe { objc2::msg_send![&*list, count] };
+        (0..count).map(|at| unsafe { objc2::msg_send_id![&*list, objectAtIndex: at] }).collect()
+    }
+
+    fn value(entry: &objc2::runtime::AnyObject, name: &str) -> Option<objc2::rc::Retained<objc2::runtime::AnyObject>> {
+        unsafe { objc2::msg_send_id![entry, objectForKey: &*NSString::from_str(name)] }
+    }
+
+    fn number(entry: &objc2::runtime::AnyObject, name: &str) -> f64 {
+        value(entry, name).map_or(0.0, |value| unsafe { objc2::msg_send![&*value, doubleValue] })
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGWindowListCopyWindowInfo(options: u32, relative_to: u32) -> *mut objc2::runtime::AnyObject;
+    }
+
+    const ON_SCREEN_WITHOUT_DESKTOP: u32 = 1 | 16;
+
+    pub fn front_window() -> Result<u32, &'static str> {
+        const NONE: &str = "No window in front";
+        let workspace = unsafe { objc2_app_kit::NSWorkspace::sharedWorkspace() };
+        let front: Option<objc2::rc::Retained<objc2::runtime::AnyObject>> = unsafe { objc2::msg_send_id![&*workspace, frontmostApplication] };
+        let front = front.ok_or(NONE)?;
+        let pid: i32 = unsafe { objc2::msg_send![&*front, processIdentifier] };
+        if pid as u32 == std::process::id() {
+            return Err("Open the app you want a picture of first");
+        }
+        let windows = unsafe { owned_entries(CGWindowListCopyWindowInfo(ON_SCREEN_WITHOUT_DESKTOP, 0)) };
+        let windows = windows.iter().map(|entry| {
+            let side = |name| value(entry, "kCGWindowBounds").map_or(0.0, |bounds| number(&bounds, name));
+            super::OnScreen {
+                id: number(entry, "kCGWindowNumber") as u32,
+                pid: number(entry, "kCGWindowOwnerPID") as i32,
+                layer: number(entry, "kCGWindowLayer") as i32,
+                alpha: number(entry, "kCGWindowAlpha"),
+                size: (side("Width"), side("Height")),
+            }
+        });
+        super::front_of(windows, pid).ok_or(NONE)
     }
 
     /// Cmd+V that egui cannot see: a file copied in Finder or an image on the pasteboard. `on`
@@ -218,6 +372,77 @@ mod imp {
             // The monitor lives for the whole app, so its token is never released.
             std::mem::forget(unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler) });
         });
+    }
+
+    type KeyDown = extern "C" fn(&objc2::runtime::AnyObject, objc2::runtime::Sel, *mut objc2::runtime::AnyObject);
+    type InsertText = extern "C" fn(&objc2::runtime::AnyObject, objc2::runtime::Sel, *const objc2::runtime::AnyObject, objc2_foundation::NSRange);
+    type SelectedRange = extern "C" fn(&objc2::runtime::AnyObject, objc2::runtime::Sel) -> objc2_foundation::NSRange;
+
+    static WINIT_TEXT: std::sync::OnceLock<[objc2::runtime::Imp; 3]> = std::sync::OnceLock::new();
+    static IN_KEY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub fn accept_direct_text() {
+        use objc2::runtime::{AnyClass, Imp};
+        let Some(class) = MainThreadMarker::new().and_then(|_| AnyClass::get("WinitView")) else { return };
+        let methods = [objc2::sel!(keyDown:), objc2::sel!(insertText:replacementRange:), objc2::sel!(selectedRange)].map(|name| class.instance_method(name));
+        let [Some(key), Some(insert), Some(selected)] = methods else { return };
+        if WINIT_TEXT.set([key.implementation(), insert.implementation(), selected.implementation()]).is_err() {
+            return;
+        }
+        unsafe {
+            key.set_implementation(std::mem::transmute::<KeyDown, Imp>(key_down));
+            insert.set_implementation(std::mem::transmute::<InsertText, Imp>(insert_text));
+            selected.set_implementation(std::mem::transmute::<SelectedRange, Imp>(selected_range));
+        }
+    }
+
+    extern "C" fn key_down(view: &objc2::runtime::AnyObject, name: objc2::runtime::Sel, event: *mut objc2::runtime::AnyObject) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some([winit, ..]) = WINIT_TEXT.get() else { return };
+        let outer = IN_KEY.swap(true, SeqCst);
+        unsafe { std::mem::transmute::<objc2::runtime::Imp, KeyDown>(*winit)(view, name, event) };
+        IN_KEY.store(outer, SeqCst);
+    }
+
+    extern "C" fn insert_text(view: &objc2::runtime::AnyObject, name: objc2::runtime::Sel, text: *const objc2::runtime::AnyObject, replaces: objc2_foundation::NSRange) {
+        use objc2_foundation::{NSNotFound, NSRange};
+        let Some([_, winit, _]) = WINIT_TEXT.get() else { return };
+        let insert = |text: *const objc2::runtime::AnyObject| unsafe { std::mem::transmute::<objc2::runtime::Imp, InsertText>(*winit)(view, name, text, replaces) };
+        if IN_KEY.load(std::sync::atomic::Ordering::SeqCst) {
+            return insert(text);
+        }
+        let mark = |text: &NSString| {
+            let (end, nowhere) = (NSRange::new(text.len_utf16(), 0), NSRange::new(NSNotFound as usize, 0));
+            let _: () = unsafe { objc2::msg_send![view, setMarkedText: text, selectedRange: end, replacementRange: nowhere] };
+        };
+        let Some(words) = (unsafe { text.as_ref() }).map(plain) else { return };
+        let composing: bool = unsafe { objc2::msg_send![view, hasMarkedText] };
+        let text = match super::direct_text(&words, if composing { 0 } else { replaces.length }) {
+            Some(text) => NSString::from_str(&text),
+            None if composing && words.is_empty() => NSString::new(),
+            None => return,
+        };
+        if !composing {
+            mark(&text);
+        }
+        insert(std::ptr::from_ref(&*text).cast());
+        mark(&NSString::new());
+    }
+
+    fn plain(text: &objc2::runtime::AnyObject) -> String {
+        let styled: bool = unsafe { objc2::msg_send![text, isKindOfClass: objc2::class!(NSAttributedString)] };
+        if styled {
+            let text: objc2::rc::Retained<NSString> = unsafe { objc2::msg_send_id![text, string] };
+            return text.to_string();
+        }
+        unsafe { &*std::ptr::from_ref(text).cast::<NSString>() }.to_string()
+    }
+
+    extern "C" fn selected_range(view: &objc2::runtime::AnyObject, name: objc2::runtime::Sel) -> objc2_foundation::NSRange {
+        match WINIT_TEXT.get().filter(|_| IN_KEY.load(std::sync::atomic::Ordering::SeqCst)) {
+            Some([.., winit]) => unsafe { std::mem::transmute::<objc2::runtime::Imp, SelectedRange>(*winit)(view, name) },
+            None => objc2_foundation::NSRange::new(0, 0),
+        }
     }
 
     /// A previewed page that has the keyboard swallows every shortcut, so a ⌘ chord that is not an
@@ -694,10 +919,18 @@ mod imp {
     pub fn clear_native_quit_shortcut() {}
     pub fn watch_quit(_: impl Fn() -> bool + Send + Sync + 'static) {}
     pub fn come_forward() {}
+    pub fn watch_hot_keys(_: impl Fn(u32) + Send + Sync + 'static) {}
+    pub fn hold_hot_key(_: usize, keys: Option<(u32, u32)>) -> bool {
+        keys.is_none()
+    }
+    pub fn front_window() -> Result<u32, &'static str> {
+        Err("No window in front")
+    }
     pub fn watch_paste(_: impl Fn(super::Pasted) -> bool + 'static) {}
     pub fn choose_file(_: &[&str], _: impl Fn(std::path::PathBuf) + 'static) {}
     pub fn watch_clicks(_: impl Fn() + 'static) {}
     pub fn watch_page_keys() {}
+    pub fn accept_direct_text() {}
     pub fn place_traffic_lights(_: f64, _: f64) {}
     pub fn show_for_tests() {}
     pub fn window_number() -> Option<isize> {
@@ -721,6 +954,30 @@ fn stays_in_the_page(scheme: &str) -> bool {
     ["http", "https", "about", "data", "blob", "file"].iter().any(|allowed| scheme.eq_ignore_ascii_case(allowed))
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn direct_text(text: &str, replaces: usize) -> Option<String> {
+    match text.chars().next()? {
+        _ if replaces > 0 => None,
+        '\n' => Some(format!(" {text}")),
+        first => (!first.is_control()).then(|| text.to_string()),
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct OnScreen {
+    id: u32,
+    pid: i32,
+    layer: i32,
+    alpha: f64,
+    size: (f64, f64),
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn front_of(windows: impl IntoIterator<Item = OnScreen>, app: i32) -> Option<u32> {
+    let real = |w: &OnScreen| w.pid == app && w.layer == 0 && w.alpha > 0.0 && w.size.0 >= 100.0 && w.size.1 >= 120.0;
+    windows.into_iter().find(real).map(|w| w.id)
+}
+
 pub type Shot = std::rc::Rc<std::cell::RefCell<Option<Option<Vec<u8>>>>>;
 
 pub const TEST_ALERT: &str = "test-alert";
@@ -742,6 +999,35 @@ mod tests {
         }
         for scheme in ["mailto", "tel", "vscode", "x-apple.systempreferences", "javascript", ""] {
             assert!(!super::stays_in_the_page(scheme), "{scheme}");
+        }
+    }
+
+    #[test]
+    fn the_picture_is_of_the_front_apps_first_real_window() {
+        let windows = || {
+            [
+                (1, 7, 25, 1.0, (400.0, 300.0)),
+                (2, 50, 0, 1.0, (1200.0, 800.0)),
+                (3, 7, 0, 0.0, (1200.0, 800.0)),
+                (4, 7, 0, 1.0, (1440.0, 52.0)),
+                (5, 7, 0, 1.0, (1440.0, 848.0)),
+                (6, 7, 0, 1.0, (900.0, 600.0)),
+            ]
+            .map(|(id, pid, layer, alpha, size)| super::OnScreen { id, pid, layer, alpha, size })
+        };
+        assert_eq!(super::front_of(windows(), 7), Some(5));
+        assert_eq!(super::front_of(windows(), 50), Some(2));
+        assert_eq!(super::front_of(windows(), 9), None);
+    }
+
+    #[test]
+    fn text_from_macos_is_taken_unless_it_is_a_control_key_or_rewrites_what_is_there() {
+        assert_eq!(super::direct_text("Also keep it open", 0).as_deref(), Some("Also keep it open"));
+        assert_eq!(super::direct_text("👍🏽", 0).as_deref(), Some("👍🏽"));
+        assert_eq!(super::direct_text("one\ntwo", 0).as_deref(), Some("one\ntwo"));
+        assert_eq!(super::direct_text("\n", 0).as_deref(), Some(" \n"), "egui drops a line break that arrives alone");
+        for (text, replaces) in [("", 0), ("\u{1b}", 0), ("\u{7f}", 0), ("\r", 0), ("é", 1)] {
+            assert_eq!(super::direct_text(text, replaces), None, "{text:?}");
         }
     }
 }
