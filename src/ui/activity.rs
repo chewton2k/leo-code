@@ -5,7 +5,17 @@ use crate::state::{Helper, HelperStatus};
 const ENTRY: f32 = 42.0;
 
 #[derive(Default)]
-pub(super) struct Pulls(HashMap<String, (u64, Vec<String>)>, Option<(String, u64, Job<Vec<String>>)>);
+pub(super) struct Pulls(HashMap<String, Links>, Option<(String, u64, Job<Links>)>);
+
+#[derive(Default)]
+struct Links {
+    rev: u64,
+    finished: Vec<String>,
+    scanned: usize,
+    length: usize,
+    last: String,
+    all: Vec<String>,
+}
 
 fn pr_links(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split("https://github.com/").skip(1).filter_map(|rest| {
@@ -17,12 +27,14 @@ fn pr_links(text: &str) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-fn thread_links(items: &[Item]) -> Vec<String> {
-    let mut links: Vec<String> = vec![];
+fn add_links(links: &mut Vec<String>, items: &[Item]) {
     for item in items {
-        let said = crate::github::shown(&item.text);
+        let said;
         let text = match item.kind {
-            Kind::Assistant | Kind::User => said.as_ref(),
+            Kind::Assistant | Kind::User => {
+                said = crate::github::shown(&item.text);
+                said.as_ref()
+            }
             // The row shows only a command's first line; the detail holds all of it.
             Kind::Tool if item.text.contains("gh pr create") || item.detail.contains("gh pr create") => &item.detail,
             _ => continue,
@@ -32,8 +44,19 @@ fn thread_links(items: &[Item]) -> Vec<String> {
             links.push(link);
         }
     }
-    links.reverse();
-    links
+}
+
+fn thread_links(before: Option<Links>, rev: u64, items: &[Item]) -> Links {
+    let size = |items: &[Item]| items.iter().map(|i| i.text.len() + i.detail.len()).sum::<usize>();
+    let same = |l: &Links| items.get(..l.scanned).is_some_and(|old| old.last().is_some_and(|i| i.id == l.last) && size(old) == l.length);
+    let mut links = before.filter(same).unwrap_or_default();
+    let finished = links.scanned + items[links.scanned..].iter().take_while(|i| i.done).count();
+    add_links(&mut links.finished, &items[links.scanned..finished]);
+    links.all.clone_from(&links.finished);
+    add_links(&mut links.all, &items[finished..]);
+    links.all.reverse();
+    let last = items[..finished].last().map(|i| i.id.clone()).unwrap_or_default();
+    Links { rev, scanned: finished, length: size(&items[..finished]), last, ..links }
 }
 
 fn ordered(helpers: &[Helper]) -> Vec<(&Helper, bool)> {
@@ -316,31 +339,32 @@ impl App {
     }
 
     pub(super) fn links_of(&mut self, ctx: &egui::Context, t: &Thread) -> Vec<String> {
-        if let Some((id, rev, found)) = self.pulls.1.as_ref().and_then(|(id, rev, job)| Some((id.clone(), *rev, details::take(job)?))) {
-            self.pulls.0.insert(id, (rev, found));
+        if let Some((id, found)) = self.pulls.1.as_ref().and_then(|(id, _, job)| Some((id.clone(), details::take(job)?))) {
+            self.pulls.0.insert(id, found);
             self.pulls.1 = None;
         }
-        if self.pulls.0.get(&t.id).is_none_or(|(rev, _)| *rev != t.rev) && self.pulls.1.is_none() {
-            let (core, id) = (self.core.clone(), t.id.clone());
+        if self.pulls.0.get(&t.id).is_none_or(|links| links.rev != t.rev) && self.pulls.1.is_none() {
+            let (core, id, rev) = (self.core.clone(), t.id.clone(), t.rev);
             self.pulls.1 = Some((t.id.clone(), t.rev, spawn_job(ctx, move || {
                 let open = core.lock().thread(&id).filter(|t| t.loaded).map(|t| t.items.clone());
-                thread_links(&open.unwrap_or_else(|| core.store.read_items(&id)))
+                thread_links(None, rev, &open.unwrap_or_else(|| core.store.read_items(&id)))
             })));
         }
-        self.pulls.0.get(&t.id).map(|(_, links)| links.clone()).unwrap_or_default()
+        self.pulls.0.get(&t.id).map(|links| links.all.clone()).unwrap_or_default()
     }
 
     pub(super) fn family_links(&mut self, ctx: &egui::Context, load: bool) -> (Vec<String>, bool) {
         let mut links: Vec<String> = vec![];
         let mut loading = false;
         for t in &self.family() {
-            let scanned = self.pulls.0.get(&t.id).map(|found| found.0);
+            let scanned = self.pulls.0.get(&t.id).map(|links| links.rev);
             if let Some(t) = self.core.lock().thread(&t.id).filter(|t| t.loaded && scanned != Some(t.rev)) {
-                self.pulls.0.insert(t.id.clone(), (t.rev, thread_links(&t.items)));
+                let before = self.pulls.0.remove(&t.id);
+                self.pulls.0.insert(t.id.clone(), thread_links(before, t.rev, &t.items));
             }
             match self.pulls.0.get(&t.id) {
-                Some((_, found)) => {
-                    let new: Vec<String> = found.iter().filter(|l| !links.contains(l)).cloned().collect();
+                Some(links_of) => {
+                    let new: Vec<String> = links_of.all.iter().filter(|l| !links.contains(l)).cloned().collect();
                     links.extend(new);
                 }
                 None if load => {
@@ -643,7 +667,31 @@ mod tests {
             item(Kind::Assistant, "Merged https://github.com/o/r/pull/1.", ""),
         ];
         let expected: Vec<String> = [1, 2, 8].map(|n| format!("https://github.com/o/r/pull/{n}")).into();
-        assert_eq!(thread_links(&items), expected);
+        assert_eq!(thread_links(None, 1, &items).all, expected);
+    }
+
+    #[test]
+    fn a_later_scan_finds_what_a_full_one_would() {
+        let said = |n: u32, done: bool| Item { done, ..Item::new(Kind::Assistant, format!("https://github.com/o/r/pull/{n}")) };
+        let mut items = vec![said(1, true), said(2, true), said(3, false), said(4, true)];
+        let mut kept = thread_links(None, 1, &items);
+        assert_eq!(kept.scanned, 2);
+        let mut check = |items: &[Item]| {
+            kept = thread_links(Some(std::mem::take(&mut kept)), 2, items);
+            assert_eq!(kept.all, thread_links(None, 2, items).all);
+            kept.scanned
+        };
+        items[2].text.push_str("7 and https://github.com/o/r/pull/1");
+        assert_eq!(check(&items), 2);
+        items[2].done = true;
+        items.push(said(2, false));
+        assert_eq!(check(&items), 4);
+        items[0].text = "nothing here".into();
+        assert_eq!(check(&items), 4);
+        items.truncate(1);
+        assert_eq!(check(&items), 1);
+        items.clear();
+        assert_eq!(check(&items), 0);
     }
 
     #[test]
