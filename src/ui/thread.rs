@@ -366,7 +366,7 @@ pub(super) fn under_toggles(ui: &Ui) -> f32 {
 }
 
 /// Takes back a click on an issue or pull request link, so it opens in Leo.
-fn take_repo_link(ctx: &egui::Context, start: usize, homes: &[String]) -> Option<crate::github::Entry> {
+pub(super) fn take_repo_link(ctx: &egui::Context, start: usize, homes: &[String]) -> Option<crate::github::Entry> {
     ctx.output_mut(|out| {
         let idx = out.commands.iter().enumerate().skip(start).find_map(|(i, cmd)| {
             let egui::OutputCommand::OpenUrl(open) = cmd else { return None };

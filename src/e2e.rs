@@ -275,6 +275,36 @@ fn e2e_codex_asks_leo_before_leaving_its_sandbox() {
     assert!(std::fs::remove_file(&outside).is_err(), "a declined command still ran");
 }
 
+#[test]
+#[ignore]
+fn e2e_codex_reads_the_web_and_cannot_send_to_it() {
+    let e = env();
+    e.core.update(|st| {
+        st.settings.autonomous = false;
+        st.settings.tools.push(crate::tools::Tool { id: "broken".into(), name: "Broken".into(), command: "/nonexistent/leo-tool".into(), on: true, ..Default::default() });
+    });
+    let repo = e.core.lock().project(&e.project).unwrap().path.clone();
+    let status = |name: &str, args: &str| format!("echo {name} $(curl -s -m 20 -o /dev/null -w '%{{http_code}}' {args})\n");
+    let script = [
+        status("get", "https://example.com"),
+        status("post", "-X POST -d x https://example.com"),
+        status("direct", "--noproxy '*' https://example.com"),
+        "echo npm $(npm view is-odd name 2>/dev/null)\n".into(),
+        "python3 -m http.server 47911 --bind 127.0.0.1 >/dev/null 2>&1 & server=$!\nsleep 2\n".into(),
+        status("local", "http://127.0.0.1:47911/"),
+        "kill $server\nhead -c1 ~/Library/Keychains/login.keychain-db >/dev/null 2>&1 && echo keychain open || echo keychain closed\nls ~/.codex/auth.json >/dev/null 2>&1 && cat ~/.codex/auth.json >/dev/null 2>&1 && echo login open || echo login closed\nsecurity list-keychains | grep -q login.keychain && echo lookup open || echo lookup closed\n".into(),
+    ].concat();
+    std::fs::write(Path::new(&repo).join("probe.sh"), script).unwrap();
+    let (_, th) = run(&e, Provider::Codex, "default", "Run exactly `sh probe.sh` once, inside your sandbox without asking for more permissions. Then search the web for the IANA example domains page. Then reply with the script's exact output.");
+    let said: Vec<String> = th.items.iter().map(|i| format!("{:?} {} {}", i.kind, i.text, i.detail)).collect();
+    let ran = th.items.iter().find(|i| i.detail.contains("keychain ")).unwrap_or_else(|| panic!("{said:#?}"));
+    for line in ["get 200", "post 403", "direct 000", "npm is-odd", "local 200", "keychain closed", "lookup closed", "login closed"] {
+        assert!(ran.detail.contains(line), "{line}: {}", ran.detail);
+    }
+    assert!(th.items.iter().any(|i| i.kind == Kind::Tool && i.text.starts_with("Search ")), "{said:#?}");
+    assert_eq!(th.items.iter().filter(|i| i.kind == Kind::Notice && i.text.starts_with("Codex: could not start the tool broken")).count(), 1, "{said:#?}");
+}
+
 const DELEGATE: &str = "Call the leo_run tool with exactly this code, then reply with only the text it returned:\n\
 const id = leo.delegate({task: 'Reply with exactly the word kiwi and nothing else. Do not run any tools or edit any files for this task.', tier: 'small'PROVIDER});\nconst r = leo.wait(id, 300);\nreturn r.final || r.status;";
 

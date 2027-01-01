@@ -4,6 +4,8 @@ use egui::Event;
 
 type Jump = (Option<(String, u8)>, Option<(String, f64)>);
 
+type RepoOf = (Option<String>, Job<Option<String>>, Option<String>);
+
 pub(super) struct Beside {
     pub(super) thread: String,
     shown: Option<(u64, Thread)>,
@@ -19,6 +21,7 @@ pub(super) struct Beside {
     focused: Option<egui::Id>,
     area: egui::Rect,
     layer: egui::LayerId,
+    repo: Option<RepoOf>,
 }
 
 impl Beside {
@@ -38,6 +41,7 @@ impl Beside {
             focused: None,
             area: egui::Rect::NOTHING,
             layer: egui::LayerId::background(),
+            repo: None,
         }
     }
 }
@@ -318,6 +322,22 @@ impl App {
         }
     }
 
+    fn beside_homes(&mut self, ctx: &egui::Context) -> Vec<String> {
+        let (dir, mut homes) = (self.git_dir(), self.repo_urls());
+        let Some(beside) = &mut self.beside else { return homes };
+        if beside.repo.as_ref().is_none_or(|(of, ..)| *of != dir) {
+            let cwd = dir.clone();
+            beside.repo = Some((dir, spawn_job(ctx, move || crate::git::repo_url(&cwd?)), None));
+        }
+        if let Some((_, job, url)) = &mut beside.repo {
+            if let Some(found) = details::take(job) {
+                *url = found.map(crate::github::known);
+            }
+            homes.extend(url.clone());
+        }
+        homes
+    }
+
     fn beside_chat(&mut self, ui: &mut Ui) {
         let Some(shown) = self.focused.take() else { return };
         let (ctx, t) = (ui.ctx().clone(), &shown.1);
@@ -335,14 +355,18 @@ impl App {
         if let Some(beside) = &mut self.beside {
             swap_jump(&ctx, &mut beside.jump);
         }
+        let homes = self.beside_homes(&ctx);
+        let mut link = None;
         let (scroll, _) = thread::transcript_area(ui, ("beside-transcript", &t.id), true, |ui| {
             Frame::new().inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
                 column_beside(ui, 0.0, |ui| {
+                    let start = ctx.output(|o| o.commands.len());
                     if !t.loaded {
                         thread::transcript_loading(ui, ui.id().with(("beside-loading", &t.id)), !t.is_worker());
                     } else if !t.items.is_empty() || t.busy() {
                         self.transcript(ui, t);
                     }
+                    link = thread::take_repo_link(&ctx, start, &homes);
                 });
             });
         });
@@ -370,6 +394,11 @@ impl App {
         }
         self.overlaps = shared;
         self.focused = Some(shown);
+        match link {
+            Some(entry) if entry.pull => self.open_pull(entry.url),
+            Some(entry) => self.open_issue(entry.url),
+            None => {}
+        }
     }
 }
 
@@ -585,6 +614,29 @@ mod tests {
         pair.app.open_beside(&right);
         assert!(pair.app.beside.is_none());
         assert!(pair.app.toasts.iter().any(|toast| toast.text == "Already open on the left"));
+    }
+
+    #[test]
+    fn a_pull_request_link_in_the_right_chat_opens_in_leo() {
+        let mut pair = Pair::new();
+        let (left, right, dir) = (pair.left.clone(), pair.right.clone(), pair.app.work_dir().unwrap());
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/orbit/web.git"]] {
+            assert!(std::process::Command::new("git").args(args).current_dir(&dir).status().unwrap().success());
+        }
+        pair.app.beside.as_mut().unwrap().repo = None;
+        let started = Instant::now();
+        while pair.app.beside.as_ref().unwrap().repo.as_ref().is_none_or(|(.., url)| url.is_none()) && started.elapsed() < Duration::from_secs(10) {
+            pair.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for (link, name, opens) in [("https://github.com/other/repo/pull/7", "theirs", false), ("https://github.com/orbit/web/pull/7", "ours", true)] {
+            pair.app.core.edit(&right, |t| t.items.push(Item { done: true, ..Item::new(Kind::Assistant, format!("[{name}]({link})")) }));
+            pair.rest();
+            let at = pair.seen.iter().find(|(label, _)| label.ends_with(name)).unwrap_or_else(|| panic!("{:?}", pair.seen)).1;
+            pair.click(at);
+            assert_eq!(pair.app.editor.tab == RightTab::Pulls, opens, "{link}");
+        }
+        assert_eq!((pair.app.thread.as_ref(), pair.app.beside.as_ref().map(|b| &b.thread)), (Some(&right), Some(&left)));
     }
 
     #[test]

@@ -2513,6 +2513,12 @@ pub(crate) const SECRETS: [&str; 17] = [
     ".npmrc", ".cargo/credentials.toml", ".codex/auth.json", ".copilot", ".claude/.credentials.json", ".gemini", "Library/Keychains",
 ];
 
+pub(crate) fn login_files(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let named = SECRETS.map(|name| home.join(name));
+    let linked = named.iter().filter_map(|path| path.canonicalize().ok().filter(|real| real != path)).collect::<Vec<_>>();
+    named.into_iter().chain(linked).collect()
+}
+
 pub(crate) fn git_entry(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     dir.ancestors().map(|a| a.join(".git")).find(|g| g.exists())
 }

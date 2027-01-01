@@ -1,7 +1,7 @@
 use crate::core::{Core, TurnEnd, unix_now};
 use crate::github::one_line;
 use crate::options::{self, Choice, Extra, Offer};
-use crate::state::{Item, Kind, Provider, QUESTION, Question, ShellCommand, State, Status, Step, StepStatus, Thread, WallPlan, short_tokens, thread_dir, truncate};
+use crate::state::{Helper, HelperStatus, Item, Kind, Provider, QUESTION, Question, ShellCommand, State, Status, Step, StepStatus, Thread, WallPlan, short_tokens, thread_dir, truncate};
 use copilot_sdk::{self as sdk, Client, ClientMode, CreateSessionOptions, ResumeSessionOptions, SessionId, session::Session};
 use serde_json::{Value, json};
 use std::{
@@ -22,9 +22,11 @@ pub const EXHAUSTED: &str = "Monthly Copilot usage limit reached";
 const UNATTENDED_HINT: &str = " To let it go on, turn on Unattended use under GitHub Copilot in Settings.";
 const WAIT: Duration = Duration::from_secs(30);
 const COMPACT_LIMIT: Duration = Duration::from_secs(600);
+const UNASKED: &str = "Copilot ran a tool leo does not allow. Turn stopped.";
 const DENIED: &str = "leo blocked this: this task may only use files and commands inside its project. Use a full path there, or do the task another way.";
 const TOOLS: [&str; 7] = ["view", "skill", "edit", "create", "bash", "ask_user", "exit_plan_mode"];
 const OPEN_TOOLS: [&str; 5] = ["grep", "glob", "web_fetch", "web_search", "sql"];
+const AGENT_TOOLS: [&str; 4] = ["task", "read_agent", "write_agent", "list_agents"];
 const LEO_RUN: &str = "leo-leo_run";
 
 pub struct Account {
@@ -522,6 +524,7 @@ fn shared_tools(host: &Host, found: &[sdk::rpc::DiscoveredMcpServer]) -> Vec<(St
 async fn open(client: &Client, host: Option<Arc<Host>>, reader: Option<Arc<Reader>>, resume: Option<String>, cwd: &str, model: &str) -> Result<Session, String> {
     let custom = host.as_ref().is_some_and(|h| h.custom);
     let keep = host.as_ref().is_some_and(|h| h.keeps_servers());
+    let delegates = host.as_ref().is_some_and(|h| h.delegates());
     let mut request = sdk::rpc::McpDiscoverOptions::new().working_directory(cwd);
     if keep {
         request = request.include_configuration(true);
@@ -552,7 +555,7 @@ async fn open(client: &Client, host: Option<Arc<Host>>, reader: Option<Arc<Reade
             } else {
                 vec![]
             });
-            $o.agents.included_builtin_agents = Some(vec![]);
+            $o.agents.included_builtin_agents = (!delegates).then(Vec::new);
             $o.agents.directories = Some(vec![]);
             $o.plugins.directories = Some(vec![]);
             $o.inference.providers = Some(vec![]);
@@ -682,6 +685,8 @@ fn action(name: &str, input: &Value, servers: &[String]) -> Option<(String, Valu
         "ask_user" if field(input, "question").or(field(input, "message")).is_some() => ("AskUserQuestion", input.clone()),
         "exit_plan_mode" => ("ExitPlanMode", input.clone()),
         "skill" => ("Skill", input.clone()),
+        "task" => ("Agent", json!({"prompt":field(input,"prompt")?,"description":field(input,"description").unwrap_or("Agent")})),
+        "read_agent" | "write_agent" | "list_agents" => ("TaskOutput", input.clone()),
         _ => return None,
     };
     Some((tool.into(), input))
@@ -709,7 +714,7 @@ fn sandbox(cwd: &str, tokens: &Path, walls: &[PathBuf], reach: &crate::state::Re
         writable.extend(crate::claude::TEMP_FOLDERS.map(PathBuf::from));
     }
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        hidden.extend(crate::state::SECRETS.map(|name| home.join(name)));
+        hidden.extend(crate::state::login_files(&home));
         kept.extend([if open { ".cargo/bin" } else { ".cargo" }, ".cargo/config.toml", ".cargo/env", ".rustup"].map(|name| home.join(name)));
         if open {
             writable.extend(crate::claude::PACKAGE_CACHES.iter().filter_map(|path| Some(home.join(path.strip_prefix("~/")?))));
@@ -776,7 +781,14 @@ impl Host {
         self.custom && self.core.lock().thread(&self.id).is_some_and(|t| !t.is_worker() || t.connectors)
     }
 
+    fn delegates(&self) -> bool {
+        self.custom && self.core.lock().thread(&self.id).is_some_and(|t| !t.leads_only_through_leo())
+    }
+
     fn offers(&self, tool: &str) -> bool {
+        if AGENT_TOOLS.contains(&tool) {
+            return self.delegates();
+        }
         tool == LEO_RUN || TOOLS.contains(&tool) || self.custom && (OPEN_TOOLS.contains(&tool) || user_tool(tool, self.servers()).is_some())
     }
 
@@ -801,7 +813,8 @@ impl Host {
         let (token, server) = endpoint.copilot_config(&self.id);
         self.bearer.set(token).map_err(|_| "Duplicate leo MCP setup")?;
         mcp.servers = Some([("leo".into(), server)].into_iter().collect());
-        let builtin = TOOLS.iter().chain(OPEN_TOOLS.iter().filter(|_| self.custom)).map(|tool| format!("builtin:{tool}"));
+        let delegates = self.delegates();
+        let builtin = TOOLS.iter().chain(OPEN_TOOLS.iter().filter(|_| self.custom)).chain(AGENT_TOOLS.iter().filter(|_| delegates)).map(|tool| format!("builtin:{tool}"));
         let served = if self.servers().is_empty() { format!("mcp:{LEO_RUN}") } else { "mcp:*".into() };
         tools.available_tools = Some(builtin.chain([served]).collect());
         let (plan, fixing) = {
@@ -998,7 +1011,7 @@ impl SessionHooks for Host {
             st.thread(&self.id).map(|t| (thread_dir(&st, t), t.is_worker())).unwrap_or_default()
         };
         let ours = self.session.get() == Some(&ctx.session_id)
-            && ctx.session_id == input.session_id.as_str()
+            && (ctx.session_id == input.session_id.as_str() || self.delegates())
             && self.offers(&input.tool_name)
             && gate::resolve(&input.working_directory) == gate::resolve(Path::new(&cwd));
         let judged = if ours { self.judge(&input.tool_name, &input.tool_args, false).await } else { Err(DENIED.into()) };
@@ -1162,6 +1175,65 @@ fn steps(rows: Vec<sdk::rpc::PlanSqlTodosRow>) -> Vec<Step> {
         .collect()
 }
 
+fn helper(kind: &str, d: &Value) -> Option<(Helper, Option<HelperStatus>)> {
+    let status = match kind {
+        "subagent.started" => HelperStatus::Running,
+        "subagent.completed" if d["cancelled"] == true => HelperStatus::Stopped,
+        "subagent.completed" => HelperStatus::Done,
+        "subagent.failed" => HelperStatus::Failed,
+        "tool.execution_start" if d["toolName"] == "task" => HelperStatus::Running,
+        "tool.execution_complete" if d["success"] == false => HelperStatus::Stopped,
+        _ => return None,
+    };
+    let started = kind == "tool.execution_start";
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let seen = Helper {
+        id: field(d, "toolCallId")?.into(),
+        name: if started { field(&d["arguments"], "description").unwrap_or("Agent").into() } else { String::new() },
+        model: if kind.starts_with("subagent.") { text(&d["model"]) } else { String::new() },
+        tokens: d["totalTokens"].as_u64().unwrap_or_default(),
+        millis: d["durationMs"].as_u64().unwrap_or_default(),
+        report: text(&d["error"]),
+        ..Default::default()
+    };
+    Some((seen, Some(status)))
+}
+
+fn spend(store: &crate::store::Store, t: &mut Thread, d: &Value, quiet: bool) -> Result<(), String> {
+    if d["isByok"] == true {
+        return Err("Copilot unexpected BYOK usage. Check CLI provider configuration.".into());
+    }
+    let model = field(d, "responseModel").filter(|s| *s != "auto").or(field(d, "model")).ok_or("Copilot assistant.usage omitted model")?;
+    if !quiet && model != "auto" && !t.served_models.iter().any(|m| m == model) {
+        t.served_models.push(model.into());
+        if t.harness.routed.as_deref() != Some(model) {
+            t.items.push(Item::new(Kind::Notice, format!("Copilot used {model}")));
+        }
+    }
+    let count = |key: &str| d[key].as_u64().unwrap_or_default();
+    let cache_read = count("cacheReadTokens");
+    let uncached = count("inputTokens").saturating_sub(cache_read);
+    let cache_write = count("cacheWriteTokens").min(uncached);
+    let tokens = Tokens {
+        input: uncached - cache_write,
+        cache_read,
+        cache_write,
+        output: count("outputTokens"),
+        thinking: count("reasoningTokens"),
+        ..Default::default()
+    };
+    t.usage.input = t.usage.input.saturating_add(uncached);
+    t.usage.cached = t.usage.cached.saturating_add(cache_read);
+    t.usage.output = t.usage.output.saturating_add(tokens.output);
+    if let Some(session) = &t.session && tokens.total() > 0 {
+        store.record_copilot_usage(&Row {
+            provider: Provider::Copilot, session: session.clone(), at: unix_now(),
+            model: model.into(), tokens, pricing: Default::default(),
+        });
+    }
+    Ok(())
+}
+
 fn event(store: &crate::store::Store, t: &mut Thread, servers: &[String], kind: &str, d: &Value) -> Result<(), String> {
     let required = |key: &str| field(d, key).ok_or_else(|| format!("Copilot {kind} omitted {key}"));
     match kind {
@@ -1189,39 +1261,7 @@ fn event(store: &crate::store::Store, t: &mut Thread, servers: &[String], kind: 
                 t.items.push(i);
             }
         }
-        "assistant.usage" => {
-            if d["isByok"] == true {
-                return Err("Copilot unexpected BYOK usage. Check CLI provider configuration.".into());
-            }
-            let model = field(d, "responseModel").filter(|s| *s != "auto").unwrap_or(required("model")?);
-            if model != "auto" && !t.served_models.iter().any(|m| m == model) {
-                t.served_models.push(model.into());
-                if t.harness.routed.as_deref() != Some(model) {
-                    t.items.push(Item::new(Kind::Notice, format!("Copilot used {model}")));
-                }
-            }
-            let count = |key: &str| d[key].as_u64().unwrap_or_default();
-            let cache_read = count("cacheReadTokens");
-            let uncached = count("inputTokens").saturating_sub(cache_read);
-            let cache_write = count("cacheWriteTokens").min(uncached);
-            let tokens = Tokens {
-                input: uncached - cache_write,
-                cache_read,
-                cache_write,
-                output: count("outputTokens"),
-                thinking: count("reasoningTokens"),
-                ..Default::default()
-            };
-            t.usage.input = t.usage.input.saturating_add(uncached);
-            t.usage.cached = t.usage.cached.saturating_add(cache_read);
-            t.usage.output = t.usage.output.saturating_add(tokens.output);
-            if let Some(session) = &t.session && tokens.total() > 0 {
-                store.record_copilot_usage(&Row {
-                    provider: Provider::Copilot, session: session.clone(), at: unix_now(),
-                    model: model.into(), tokens, pricing: Default::default(),
-                });
-            }
-        }
+        "assistant.usage" => spend(store, t, d, false)?,
         "session.usage_info" => {
             t.context_window = d["tokenLimit"].as_u64().filter(|n| *n > 0).ok_or("Copilot session.usage_info missing tokenLimit")?;
             t.measure_context(d["currentTokens"].as_u64().ok_or("Copilot session.usage_info missing currentTokens")?);
@@ -1266,7 +1306,7 @@ fn event(store: &crate::store::Store, t: &mut Thread, servers: &[String], kind: 
                 );
                 i.done = true;
             } else if d["success"] == true {
-                return Err("Copilot ran a tool leo does not allow. Turn stopped.".into());
+                return Err(UNASKED.into());
             }
         }
         "session.error" if spent(d) => return Err(EXHAUSTED.into()),
@@ -1327,6 +1367,37 @@ impl Host {
         });
         let _ = timeout(Duration::from_secs(3), session.disconnect()).await;
         Ok(())
+    }
+
+    fn inside(&self, kind: &str, d: &Value, asked: &mut HashSet<String>) -> Result<(), String> {
+        let call = field(d, "toolCallId").unwrap_or_default();
+        let mut wrote = false;
+        if kind == "tool.execution_start"
+            && let Some(tool) = field(d, "toolName").filter(|tool| self.offers(tool))
+            && let Some((name, _)) = action(tool, &d["arguments"], self.servers())
+        {
+            asked.insert(call.into());
+            wrote = matches!(name.as_str(), "Edit" | "Write");
+        }
+        if kind == "tool.execution_complete" && d["success"] == true && !asked.contains(call) {
+            return Err(UNASKED.into());
+        }
+        if !self.active() {
+            return Err("Copilot turn stopped".into());
+        }
+        self.core.alive(&self.id, self.turn);
+        let mut result = Ok(());
+        if kind == "assistant.usage" {
+            self.core.edit_turn(&self.id, self.turn, |t| result = spend(&self.core.store, t, d, true));
+        }
+        if let Some(model) = field(d, "model").filter(|model| wrote && *model != "auto") {
+            self.core.edit_turn(&self.id, self.turn, |t| {
+                if !t.served_models.iter().any(|m| m == model) {
+                    t.served_models.push(model.into());
+                }
+            });
+        }
+        result
     }
 
     async fn turn(
@@ -1439,6 +1510,7 @@ impl Host {
         let mut seen = HashSet::new();
         let mut replied = false;
         let mut named = false;
+        let mut asked = HashSet::new();
         loop {
             let e = tokio::select! {
                 biased;
@@ -1468,6 +1540,21 @@ impl Host {
             if !seen.insert(e.id.clone()) {
                 continue;
             }
+            if let Some((seen, status)) = helper(&e.event_type, d).filter(|_| self.active()).filter(|_| e.event_type != "tool.execution_start" || self.offers("task")) {
+                self.core.see_helpers(&self.id, vec![(seen, status)]);
+            }
+            let inside = e.agent_id.as_deref().is_some_and(|agent| !agent.is_empty());
+            if e.event_type == "tool.execution_complete" {
+                let paths: Vec<_> =
+                    d["fileEdits"].as_array().into_iter().flatten().filter_map(|x| field(x, "path").map(String::from)).collect();
+                if !paths.is_empty() {
+                    self.core.record_touched(&self.id, self.turn, &paths);
+                }
+            }
+            if inside {
+                self.inside(&e.event_type, d, &mut asked)?;
+                continue;
+            }
             if e.event_type == "session.idle" {
                 drop(steering);
                 self.core.edit_turn(&self.id, self.turn, |t| t.usage.turns = t.usage.turns.saturating_add(1));
@@ -1489,13 +1576,6 @@ impl Host {
             }
             if e.event_type == "assistant.message" && field(d, "content").is_some() {
                 replied = true;
-            }
-            if e.event_type == "tool.execution_complete" {
-                let paths: Vec<_> =
-                    d["fileEdits"].as_array().into_iter().flatten().filter_map(|x| field(x, "path").map(String::from)).collect();
-                if !paths.is_empty() {
-                    self.core.record_touched(&self.id, self.turn, &paths);
-                }
             }
             if e.event_type == "session.todos_changed"
                 && let Ok(Ok(todos)) = timeout(Duration::from_secs(3), session.rpc().plan().read_sql_todos()).await
@@ -2232,6 +2312,7 @@ pub(crate) mod tests {
             for (name, input) in [
                 ("bash", json!({})),
                 ("task", json!({"task":"run"})),
+                ("task", json!({"prompt":"run","run_in_background":true})),
                 ("mcp", json!({"serverName":"other","toolName":"leo_run"})),
                 ("view", json!({"path":" " })),
                 ("shell", json!({"fullCommandText":"ls","requestSandboxBypass":true})),
@@ -2341,6 +2422,8 @@ pub(crate) mod tests {
         assert_eq!(hook("leo-leo_run", json!({"code":"return 1"})), "allow");
         assert_eq!(hook("skill", json!({"skill":"run"})), "allow");
         assert_eq!(hook("bash", json!({"command":"sleep 1","detach":true})), "deny");
+        assert_eq!(hook("task", json!({"prompt":"x"})), "allow");
+        h.core.edit(&h.id, |t| t.captain = Some(Default::default()));
         assert_eq!(hook("task", json!({"prompt":"x"})), "deny");
         assert!(action("mcp", &json!({"serverName":"leo","toolName":"leo-leo_run","args":{"code":"return 1"}}), &[]).is_some());
     }
@@ -2696,10 +2779,76 @@ pub(crate) mod tests {
     fn denied_tools_leave_the_turn_running_and_unexpected_success_stops_it() {
         let h = host();
         h.core.edit_turn(&h.id, h.turn, |t| {
-            event(&h.core.store, t, &[], "tool.execution_start", &json!({"toolCallId":"a","toolName":"task","arguments":{}})).unwrap();
+            event(&h.core.store, t, &[], "tool.execution_start", &json!({"toolCallId":"a","toolName":"mystery","arguments":{}})).unwrap();
             event(&h.core.store, t, &[], "tool.execution_complete", &json!({"toolCallId":"a","success":false})).unwrap();
             assert!(event(&h.core.store, t, &[], "tool.execution_complete", &json!({"toolCallId":"a","success":true})).is_err());
         });
+    }
+
+    #[test]
+    fn sub_agents_pass_the_same_gate_and_stay_out_of_the_chat() {
+        let mut h = host();
+        let call = |h: &Host, name: &str, args: Value| {
+            let cwd = {
+                let st = h.core.lock();
+                thread_dir(&st, st.thread(&h.id).unwrap())
+            };
+            let input: PreToolUseInput =
+                serde_json::from_value(json!({"sessionId":"child","timestamp":0.0,"cwd":cwd,"toolName":name,"toolArgs":args})).unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(h.on_pre_tool_use(input, HookContext { session_id: SessionId::new("test") })).unwrap().permission_decision.unwrap()
+        };
+        assert_eq!(call(&h, "view", json!({"path":"Cargo.toml"})), "allow");
+        assert_eq!(call(&h, "bash", json!({"command":"git reset --hard"})), "deny");
+        assert_eq!(call(&h, "mystery", json!({})), "deny");
+        h.core.edit(&h.id, |t| t.scout = true);
+        assert_eq!(call(&h, "create", json!({"path":"a","file_text":"x"})), "deny");
+        h.core.edit(&h.id, |t| (t.scout, t.session) = (false, Some("test".into())));
+
+        let see = |h: &Host, kind: &str, d: Value| h.core.see_helpers(&h.id, helper(kind, &d).into_iter().collect());
+        let before = h.core.lock().thread(&h.id).unwrap().items.len();
+        see(&h, "tool.execution_start", json!({"toolCallId":"a","toolName":"task","arguments":{"prompt":"look","description":"Find the cause"}}));
+        see(&h, "subagent.started", json!({"toolCallId":"a","agentDisplayName":"Explore","model":"gpt-5"}));
+        let mut asked = HashSet::new();
+        for (kind, d) in [
+            ("assistant.message", json!({"messageId":"m","content":"child words"})),
+            ("assistant.usage", json!({"model":"gpt-5","inputTokens":100,"outputTokens":7})),
+            ("session.error", json!({"errorType":"query"})),
+            ("tool.execution_start", json!({"toolCallId":"v","toolName":"view","arguments":{"path":"a"}})),
+            ("tool.execution_complete", json!({"toolCallId":"v","success":true})),
+            ("tool.execution_start", json!({"toolCallId":"x","toolName":"mystery"})),
+            ("tool.execution_complete", json!({"toolCallId":"x","success":false})),
+        ] {
+            assert_eq!(h.inside(kind, &d, &mut asked), Ok(()), "{kind}");
+        }
+        let unasked = |call: &str, asked: &mut HashSet<String>| h.inside("tool.execution_complete", &json!({"toolCallId":call,"success":true}), asked).is_err();
+        assert!(unasked("x", &mut asked) && unasked("never started", &mut asked));
+        let loose = json!({"toolCallId":"l","toolName":"bash","arguments":{"command":"ls","requestSandboxBypass":true}});
+        assert_eq!(h.inside("tool.execution_start", &loose, &mut asked), Ok(()));
+        assert!(unasked("l", &mut asked));
+        {
+            let st = h.core.lock();
+            let t = st.thread(&h.id).unwrap();
+            assert_eq!((t.items.len(), t.usage.input, t.usage.output, t.served_models.len()), (before, 100, 7, 0), "a helper that only read wrote nothing");
+            assert_eq!((t.helpers[0].name.as_str(), t.helpers[0].model.as_str(), t.helpers[0].status), ("Find the cause", "gpt-5", HelperStatus::Running));
+        }
+        let edit = json!({"toolCallId":"e","toolName":"create","model":"claude-haiku-5.5","arguments":{"path":"a","file_text":"x"}});
+        assert_eq!(h.inside("tool.execution_start", &edit, &mut asked), Ok(()));
+        assert_eq!(h.core.lock().thread(&h.id).unwrap().served_models, ["claude-haiku-5.5"]);
+        see(&h, "subagent.completed", json!({"toolCallId":"a","totalTokens":107,"durationMs":1200}));
+        see(&h, "tool.execution_start", json!({"toolCallId":"c","toolName":"task","model":"gpt-5","arguments":{}}));
+        see(&h, "tool.execution_complete", json!({"toolCallId":"c","success":false}));
+        see(&h, "tool.execution_complete", json!({"toolCallId":"other","success":false}));
+        see(&h, "tool.execution_start", json!({"toolCallId":"b","toolName":"task","arguments":{"prompt":"more"}}));
+        see(&h, "subagent.failed", json!({"toolCallId":"b","error":"no model"}));
+        let helpers = h.core.lock().thread(&h.id).unwrap().helpers.clone();
+        assert_eq!((helpers[0].status, helpers[0].tokens, helpers[0].millis), (HelperStatus::Done, 107, 1200));
+        assert_eq!((helpers[1].model.as_str(), helpers[1].status), ("", HelperStatus::Stopped), "a refused helper does not keep running");
+        assert_eq!((helpers[2].name.as_str(), helpers[2].status, helpers[2].report.as_str()), ("Agent", HelperStatus::Failed, "no model"));
+
+        h.custom = false;
+        assert!(AGENT_TOOLS.iter().all(|tool| !h.offers(tool)));
+        assert_eq!(call(&h, "view", json!({"path":"Cargo.toml"})), "deny", "a walled thread has no sub-agents to answer for");
     }
 
     #[test]
