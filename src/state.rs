@@ -1378,6 +1378,7 @@ pub struct Settings {
     pub task_collapsed: bool,
     pub pr_provider: Option<Provider>,
     pub reduce_motion: bool,
+    pub swipe_back: bool,
     pub remote: bool,
     pub stay_reachable: bool,
     /// System notification when an agent finishes or needs you while leo is in the background.
@@ -1532,6 +1533,7 @@ impl Default for Settings {
             task_collapsed: false,
             pr_provider: None,
             reduce_motion: false,
+            swipe_back: true,
             remote: false,
             stay_reachable: true,
             notify: true,

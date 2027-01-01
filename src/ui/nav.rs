@@ -186,7 +186,9 @@ impl App {
         });
         let lifting = wheel.iter().any(|(phase, _)| matches!(phase, TouchPhase::End | TouchPhase::Cancel));
         let mut swiped = None;
-        for (phase, delta) in wheel {
+        let swipes = self.core.lock().settings.swipe_back;
+        self.nav.swipe.spent |= !swipes;
+        for (phase, delta) in wheel.into_iter().filter(|_| swipes) {
             let scrolled = !lifting && phase == TouchPhase::Move && delta.x.abs() > 0.5 && left == 0.0;
             swiped = self.nav.swipe.wheel(now, phase, delta, scrolled).or(swiped);
         }
@@ -314,6 +316,43 @@ mod tests {
         see(&mut app);
         app.go_back(true);
         assert!(app.show_settings && app.editor.expanded);
+    }
+
+    #[test]
+    fn a_switched_off_swipe_stays_put_and_mouse_buttons_still_go_back() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let first = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let second = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut time = 10.0;
+        let mut frame = |app: &mut App, events: Vec<Event>| {
+            time += 1.0;
+            let _ = ctx.run_ui(egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| app.navigate(ui.ctx(), egui::Rect::ZERO));
+        };
+        let wheel = |phase, x| Event::MouseWheel { unit: MouseWheelUnit::Point, delta: egui::vec2(x, 0.0), phase, modifiers: Default::default() };
+        let pull = || vec![wheel(TouchPhase::Start, 0.0), wheel(TouchPhase::Move, 200.0)];
+        app.open_thread(project.clone(), first.clone());
+        frame(&mut app, vec![]);
+        app.open_thread(project.clone(), second.clone());
+        frame(&mut app, vec![]);
+        frame(&mut app, pull());
+        app.core.update(|st| st.settings.swipe_back = false);
+        frame(&mut app, vec![wheel(TouchPhase::End, 0.0)]);
+        assert!(app.thread.as_ref() == Some(&second) && app.nav.swipe.pull(14.0).is_none());
+        frame(&mut app, pull().into_iter().chain([wheel(TouchPhase::End, 0.0)]).collect());
+        assert_eq!(app.thread.as_ref(), Some(&second));
+        let press = |pressed| Event::PointerButton { pos: egui::Pos2::ZERO, button: PointerButton::Extra1, pressed, modifiers: Default::default() };
+        frame(&mut app, vec![press(true), press(false)]);
+        assert_eq!(app.thread.as_ref(), Some(&first));
+        app.go_back(false);
+        app.core.update(|st| st.settings.swipe_back = true);
+        frame(&mut app, pull().into_iter().chain([wheel(TouchPhase::End, 0.0)]).collect());
+        assert_eq!(app.thread.as_ref(), Some(&first));
     }
 
     #[test]
