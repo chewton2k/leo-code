@@ -144,6 +144,9 @@ fn update_command(provider: Provider, program: &Program) -> Option<Command> {
     let mut command = Command::new(tool);
     let beside = tool.parent().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default();
     command.args(args).env("PATH", format!("{beside}:{}", crate::env::login_path())).env("CODEX_NON_INTERACTIVE", "1").current_dir("/");
+    if let How::Npm { npm, .. } = &program.how {
+        command.arg("--prefix").arg(npm.parent()?.parent()?);
+    }
     Some(command)
 }
 
@@ -264,8 +267,14 @@ impl Core {
             }
             st.threads.iter().filter(|t| t.provider == provider).map(|t| t.id.clone()).collect()
         };
-        let claude = self.claude.lock().unwrap();
-        provider == Provider::Claude && ids.iter().any(|id| claude.get(id).is_some_and(|proc| proc.has_background()))
+        match provider {
+            Provider::Claude => {
+                let claude = self.claude.lock().unwrap();
+                ids.iter().any(|id| claude.get(id).is_some_and(|proc| proc.has_background()))
+            }
+            Provider::Agy => ids.iter().any(|id| !crate::agy::background(self, id).is_empty()),
+            Provider::Codex | Provider::Copilot => false,
+        }
     }
 
     pub(crate) fn use_program(&self, provider: Provider) -> Using<'_> {
@@ -402,10 +411,10 @@ mod tests {
             let command = update_command(provider, &program(how))?;
             Some(std::iter::once(command.get_program()).chain(command.get_args()).map(|part| part.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" "))
         };
-        let npm = || How::Npm { npm: "/n/npm".into(), package: "" };
-        assert_eq!(said(Provider::Claude, npm()).unwrap(), "/n/npm install -g @anthropic-ai/claude-code@latest");
-        assert_eq!(said(Provider::Codex, npm()).unwrap(), "/n/npm install -g @openai/codex");
-        assert_eq!(said(Provider::Copilot, npm()).unwrap(), "/n/npm install -g @github/copilot@latest");
+        let npm = || How::Npm { npm: "/n/bin/npm".into(), package: "" };
+        assert_eq!(said(Provider::Claude, npm()).unwrap(), "/n/bin/npm install -g @anthropic-ai/claude-code@latest --prefix /n");
+        assert_eq!(said(Provider::Codex, npm()).unwrap(), "/n/bin/npm install -g @openai/codex --prefix /n");
+        assert_eq!(said(Provider::Copilot, npm()).unwrap(), "/n/bin/npm install -g @github/copilot@latest --prefix /n");
         assert_eq!(said(Provider::Codex, How::Brew { brew: "/b/brew".into(), name: "codex", cask: true }).unwrap(), "/b/brew upgrade --cask codex");
         assert_eq!(said(Provider::Codex, How::Own).unwrap(), "/bin/sh");
         for provider in [Provider::Claude, Provider::Agy, Provider::Copilot] {
@@ -425,6 +434,39 @@ mod tests {
         for (told, version) in [("2.1.358 (Claude Code)", "2.1.358"), ("codex-cli 0.180.0", "0.180.0"), ("GitHub Copilot CLI 1.0.14.", "1.0.14"), ("v1.6.7", "1.6.7")] {
             assert_eq!(words(told).as_deref(), Some(version));
         }
+    }
+
+    #[test]
+    fn a_command_antigravity_left_running_holds_back_its_update() {
+        use std::os::unix::fs::PermissionsExt;
+        const FAKE: &str = r#"#!/bin/sh
+options='[{"id":"model","currentValue":"gemini-helium","options":[{"value":"gemini-helium"}]}]'
+while IFS= read -r line; do
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case $line in
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"b","name":"run_command","rawInput":{"CommandLine":"sleep 900"},"status":"in_progress"}}}'
+      result='{"stopReason":"end_turn","usage":{}}';;
+    *'"method":"session/'*) result="{\"sessionId\":\"s\",\"modes\":{\"availableModes\":[{\"id\":\"default\"},{\"id\":\"auto\"}]},\"configOptions\":$options}";;
+    *) result='{}';;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+        let (dir, folder) = (TestDir::new(), TestDir::new());
+        let core = dir.core();
+        let script = folder.file("agy", FAKE.as_bytes());
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.update(|st| (st.settings.agy.enabled, st.settings.agy.path) = (true, script));
+        let project = core.open_project(folder.0.to_str().unwrap());
+        let id = core.new_thread(&project, Provider::Agy, "default", None);
+        assert!(!core.provider_busy(Provider::Agy));
+        core.send(&id, "serve it");
+        assert!(core.wait_until(Duration::from_secs(20), |st| st.thread(&id).is_some_and(|t| t.turn > 0 && !t.busy())));
+        assert!(core.provider_busy(Provider::Agy), "{:?}", core.lock().thread(&id).unwrap().items);
+        assert!(!core.update_with(Provider::Agy, program(How::Own), |_, _| Ok("1.10.0".into())));
+        core.kill_agent(&id);
+        assert!(!core.provider_busy(Provider::Agy));
     }
 
     #[test]
