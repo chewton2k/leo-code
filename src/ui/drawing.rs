@@ -1,7 +1,7 @@
 use super::*;
 use eframe::egui::{ColorImage, Id, Rect, TextureHandle, TextureOptions, Vec2};
 
-const SOURCE: usize = 4096;
+const SOURCE: usize = 16 * 1024;
 const PIXELS: f32 = 2048.0 * 2048.0;
 const SIDE: f32 = 8192.0;
 const KEPT_BYTES: usize = 64 * 1024 * 1024;
@@ -14,7 +14,8 @@ const PADDING: f32 = 14.0;
 const TALLEST: f32 = 1400.0;
 const WIDEST_FORMULA: f32 = 20_000.0;
 const WIDE_LETTERS: &str = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf";
-const MERMAID_GRAYS: [&str; 2] = ["#ececff", "#c7c7f1"];
+const MEMORY: usize = 128 * 1024 * 1024;
+const PELE: &str = include_str!("../../vendor/pele/pele.js");
 
 const MISTAKE: &str = "This diagram has a mistake, so here is its code.";
 const TOO_BIG: &str = "This diagram is too big to draw, so here is its code.";
@@ -172,14 +173,44 @@ fn draw(subject: Subject, source: &str, inks: &Inks) -> Outcome {
     Ok((image, size))
 }
 
-fn diagram(source: &str, inks: &Inks) -> Result<String, &'static str> {
-    let layout = mermaid_rs_renderer::LayoutConfig { fast_text_metrics: true, ..Default::default() };
-    let options = mermaid_rs_renderer::RenderOptions { theme: inks.theme(), layout };
-    let svg = mermaid_rs_renderer::render_with_options(source, options).map_err(|_| MISTAKE)?;
-    if svg.contains("class=\"error-text\"") {
-        return Err(MISTAKE);
+pub(crate) fn diagram_svg(source: &str, light: bool) -> Result<String, &'static str> {
+    if source.len() > SOURCE {
+        return Err(TOO_BIG);
     }
-    Ok(inks.recolor(&svg.replacen(&format!("fill=\"{}\"/>", inks.page), "fill=\"none\"/>", 1)))
+    let (source, inks) = (source.to_owned(), Inks::new(light));
+    std::thread::Builder::new().name("drawing".into()).stack_size(STACK).spawn(move || diagram(&source, &inks))
+        .ok().and_then(|job| job.join().ok()).unwrap_or(Err(FAILED))
+}
+
+fn diagram(source: &str, inks: &Inks) -> Result<String, &'static str> {
+    let runtime = rquickjs::Runtime::new().map_err(|_| FAILED)?;
+    runtime.set_memory_limit(MEMORY);
+    runtime.set_max_stack_size(STACK / 2);
+    let deadline = Instant::now() + PATIENCE;
+    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
+    let context = rquickjs::Context::full(&runtime).map_err(|_| FAILED)?;
+    let drawn: String = context.with(|ctx| {
+        ctx.eval::<(), _>(PELE)?;
+        let draw: rquickjs::Function = ctx.eval(include_str!("diagram.js"))?;
+        draw.call((source, serde_json::json!(inks.vars).to_string(), rquickjs::Function::new(ctx.clone(), letter_widths()?)?))
+    }).map_err(|_: rquickjs::Error| FAILED)?;
+    match drawn.as_str() {
+        svg if svg.starts_with('<') => Ok(inks.recolor(svg)),
+        "syntax" | "semantic" | "unsupported-diagram" => Err(MISTAKE),
+        "limit" => Err(TOO_BIG),
+        _ => Err(FAILED),
+    }
+}
+
+fn letter_widths() -> rquickjs::Result<impl Fn(String, f64, u32) -> f64> {
+    let [regular, medium] = INTER.map(|face| ttf_parser::Face::parse(face, 0).ok());
+    let (regular, medium) = regular.zip(medium).ok_or(rquickjs::Error::Unknown)?;
+    Ok(move |text: String, size: f64, style: u32| {
+        let face = if style & 1 == 1 { &medium } else { &regular };
+        let wide = f64::from(face.units_per_em());
+        let units: f64 = text.chars().map(|letter| face.glyph_index(letter).and_then(|glyph| face.glyph_hor_advance(glyph)).map_or(wide, f64::from)).sum();
+        units / wide * size
+    })
 }
 
 fn formula(source: &str, inks: &Inks) -> Result<String, &'static str> {
@@ -269,94 +300,66 @@ enum Role {
     Fill,
 }
 
+const DIM: f32 = 0.45;
+
 struct Inks {
     page: String,
     text: String,
     line: String,
-    border: String,
     fill: String,
-    group: String,
-    hues: [(f32, String, String, String); 8],
+    vars: HashMap<String, String>,
+    hues: [(f32, String, String); 8],
+    series: [(String, String); 8],
 }
 
 impl Inks {
     fn new(light: bool) -> Self {
         let colors = palette(light);
         let mix = |color: Color32, much: f32| hex(colors.page.lerp_to_gamma(color, much));
-        Self {
-            page: hex(colors.page),
-            text: hex(colors.text),
-            line: hex(colors.faint),
-            border: mix(colors.faint, 0.5),
-            fill: hex(colors.tint),
-            group: mix(colors.tint, 0.5),
-            hues: author_hues(light).map(|color| {
-                (hue([color.r(), color.g(), color.b()]).unwrap_or_default(), hex(color), mix(color, 0.25), mix(color, 0.45))
-            }),
-        }
-    }
-
-    fn theme(&self) -> mermaid_rs_renderer::Theme {
-        let (page, text, line, border, fill) = (|| self.page.clone(), || self.text.clone(), || self.line.clone(), || self.border.clone(), || self.fill.clone());
-        mermaid_rs_renderer::Theme {
-            font_family: "Inter".into(),
-            font_size: 13.0,
-            primary_color: fill(),
-            primary_text_color: text(),
-            primary_border_color: border(),
-            line_color: line(),
-            secondary_color: fill(),
-            tertiary_color: fill(),
-            edge_label_background: page(),
-            cluster_background: self.group.clone(),
-            cluster_border: border(),
-            background: page(),
-            sequence_actor_fill: fill(),
-            sequence_actor_border: border(),
-            sequence_actor_line: border(),
-            sequence_note_fill: fill(),
-            sequence_note_border: border(),
-            sequence_activation_fill: fill(),
-            sequence_activation_border: border(),
-            text_color: text(),
-            git_colors: std::array::from_fn(|at| self.hues[at].1.clone()),
-            git_inv_colors: std::array::from_fn(|at| self.hues[at].1.clone()),
-            git_branch_label_colors: std::array::from_fn(|_| text()),
-            git_commit_label_color: text(),
-            git_commit_label_background: page(),
-            git_tag_label_color: text(),
-            git_tag_label_background: fill(),
-            git_tag_label_border: border(),
-            pie_colors: std::array::from_fn(|at| if at < 8 { self.hues[at].3.clone() } else { self.hues[at - 8].2.clone() }),
-            pie_title_text_color: text(),
-            pie_section_text_color: text(),
-            pie_legend_text_color: text(),
-            pie_stroke_color: page(),
-            pie_outer_stroke_color: border(),
-            pie_opacity: 1.0,
-            ..mermaid_rs_renderer::Theme::modern()
-        }
-    }
-
-    fn ours(&self, color: &str) -> bool {
-        [&self.page, &self.text, &self.line, &self.border, &self.fill, &self.group].into_iter()
-            .chain(self.hues.iter().flat_map(|hue| [&hue.2, &hue.3])).any(|own| own == color)
+        let (text, line, fill) = (hex(colors.text), hex(colors.faint), hex(colors.tint));
+        let hues = author_hues(light).map(|color| (hue([color.r(), color.g(), color.b()]).unwrap_or_default(), hex(color), mix(color, 0.25)));
+        let mut vars: HashMap<String, String> = [
+            ("bg", hex(colors.page)),
+            ("fg", text.clone()),
+            ("fg-on-light", text.clone()),
+            ("fg-on-dark", text.clone()),
+            ("muted", line.clone()),
+            ("line", line.clone()),
+            ("surface", fill.clone()),
+            ("surface-alt", mix(colors.tint, 0.5)),
+            ("border", mix(colors.faint, 0.5)),
+            ("accent", mix(chart_hues(light)[0], DIM)),
+            ("critical", mix(colors.bad, DIM)),
+            ("radius", "6px".into()),
+            ("font", "Inter, -apple-system, sans-serif".into()),
+            ("font-mono", "Inter, -apple-system, sans-serif".into()),
+            ("title-weight", "500".into()),
+            ("heading-weight", "500".into()),
+            ("bold-weight", "500".into()),
+        ].map(|(name, value)| (format!("--pele-{name}"), value)).into();
+        let series = chart_hues(light).map(|color| (mix(color, DIM), hex(color)));
+        vars.extend(series.iter().enumerate().map(|(at, (dim, _))| (format!("--pele-series-{}", at + 1), dim.clone())));
+        Self { page: hex(colors.page), text, line, fill, vars, hues, series }
     }
 
     fn swap(&self, color: &str, role: Role) -> String {
         let color = color.trim();
-        if color.is_empty() || color == "none" || color == "transparent" || color.starts_with("url(") {
+        if role == Role::Words && color == self.page {
+            return self.text.clone();
+        }
+        if role == Role::Line
+            && let Some((_, bright)) = self.series.iter().find(|(dim, _)| dim == color)
+        {
+            return bright.clone();
+        }
+        let ours = || self.vars.values().chain(self.hues.iter().flat_map(|hue| [&hue.1, &hue.2])).chain(self.series.iter().map(|hue| &hue.1)).any(|own| own == color);
+        if color.is_empty() || matches!(color, "none" | "transparent" | "currentColor") || color.starts_with("url(") || ours() {
             return color.to_owned();
         }
         if role == Role::Words {
             return self.text.clone();
         }
-        if self.ours(color) {
-            return color.to_owned();
-        }
-        let gray = MERMAID_GRAYS.iter().any(|gray| gray.eq_ignore_ascii_case(color));
-        let hue = rgb(color).filter(|_| !gray).and_then(hue);
-        let Some(hue) = hue else {
+        let Some(hue) = rgb(color).and_then(hue) else {
             return if role == Role::Fill { self.fill.clone() } else { self.line.clone() };
         };
         let apart = |other: f32| (other - hue).abs().min(1.0 - (other - hue).abs());
@@ -366,24 +369,17 @@ impl Inks {
 
     fn recolor(&self, svg: &str) -> String {
         let mut out = String::with_capacity(svg.len() + 64);
-        let mut marker = false;
         for (index, part) in svg.split('<').enumerate() {
             if index == 0 {
-                out.push_str(part);
                 continue;
             }
             out.push('<');
             let (mut tag, text) = part.split_at(part.find('>').unwrap_or(part.len()));
-            if tag.starts_with("marker") || tag.starts_with("/marker") {
-                marker = tag.starts_with("marker");
-            }
-            let words = tag.starts_with("text") || tag.starts_with("tspan");
-            let radius = tag.split_once(" r=\"").and_then(|(_, rest)| rest.split('"').next()).and_then(|radius| radius.parse::<f32>().ok());
-            let small = marker || tag.starts_with("circle") && radius.is_some_and(|radius| radius <= 12.0);
-            while let Some((at, name)) = [" fill=\"", " stroke=\"", " stop-color=\""].into_iter().filter_map(|name| Some((tag.find(name)?, name))).min() {
+            let words = tag.starts_with("text") || tag.starts_with("tspan") || tag.starts_with("g ") && tag.contains("text-anchor");
+            while let Some((at, name)) = [" fill=\"", " stroke=\""].into_iter().filter_map(|name| Some((tag.find(name)?, name))).min() {
                 let from = at + name.len();
                 let to = tag[from..].find('"').map_or(tag.len(), |length| from + length);
-                let role = if words { Role::Words } else if small || name != " fill=\"" { Role::Line } else { Role::Fill };
+                let role = if words { Role::Words } else if name == " fill=\"" { Role::Fill } else { Role::Line };
                 out.push_str(&tag[..from]);
                 out.push_str(&self.swap(&tag[from..to], role));
                 tag = &tag[to..];
@@ -584,9 +580,9 @@ mod tests {
             let inks = Inks::new(light);
             for source in KINDS {
                 let svg = diagram(source, &inks).unwrap_or_else(|note| panic!("{note}\n{source}"));
-                for name in [" fill=\"", " stroke=\""] {
+                for (name, role) in [(" fill=\"", Role::Fill), (" stroke=\"", Role::Line)] {
                     for color in svg.split(name).skip(1).filter_map(|rest| rest.split('"').next()) {
-                        let known = color == "none" || inks.ours(color) || inks.hues.iter().any(|hue| hue.1 == color);
+                        let known = inks.swap(color, role) == color;
                         assert!(known, "{color} in\n{source}");
                     }
                 }

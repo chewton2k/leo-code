@@ -91,7 +91,8 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/picker.rs` | model, effort and approvals picker, favorite models |
 | `src/ui/media.rs` | pictures and HTML mockups shown inside replies |
 | `src/ui/chart.rs` | charts in replies: reading a ```chart block's lines and drawing bars, a split total or lines |
-| `src/ui/drawing.rs` | Mermaid diagrams and formulas in replies, drawn off the UI thread in theme colors, and the big view |
+| `src/ui/drawing.rs` | Mermaid diagrams (with `vendor/pele` in QuickJS, for the phone too) and formulas in replies, drawn off the UI thread in theme colors, and the big view |
+| `src/ui/diagram.js` | runs pele on one diagram and turns its CSS into plain SVG attributes |
 | `src/ui/draw.rs` | drawing on a picture: the editor, its marks and undo, and the new picture with the marks burned in |
 | `src/ui/pictures.rs` | a changed picture before and after: reading both versions, sliding between them or showing both |
 | `src/ui/preview.rs` | the Preview tab: a local server or HTML file in a native web view (`src/mac.rs`); pointing at its elements (`src/ui/point.js`) |
@@ -132,6 +133,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/palette.rs` | ⌘K command palette: commands, threads, files, pull requests and issues |
 | `src/theme.rs` | the only place colors, fonts and widget styles are defined |
 | `vendor/egui_commonmark*/` | upstream 0.24.0, patched for chat Markdown: bold weights, letter tracking, bullet size, block spacing and a line break kept where the text has one |
+| `vendor/pele/` | upstream pele 1.13.0 browser build (MIT), which lays out Mermaid diagrams |
 | `tests/fixtures/` | captured provider streams the parsers are tested against |
 
 ## Rules

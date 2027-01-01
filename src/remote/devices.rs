@@ -50,7 +50,7 @@ pub(super) fn needs(method: &str, parts: &[&str]) -> Level {
         ("GET", ["api", "envs", "peers"]) => Approve,
         ("GET", ["api", "threads", _] | ["api", "threads", _, "changes" | "files" | "file" | "pulls"] | ["api", "threads", _, "pr", "check-log" | "detail"] | ["api", "threads", _, "review", _] | ["api", "threads", _, "media", _, _] | ["api", "threads", _, "picture", _, _, _]) => Look,
         ("GET", ["api", "projects", _, "icon"] | ["api", "sky", _]) => Look,
-        ("POST", ["api", "history" | "search"] | ["api", "push", "status" | "subscribe" | "unsubscribe"] | ["api", "preview", "stop"]) => Look,
+        ("POST", ["api", "history" | "search" | "drawing"] | ["api", "push", "status" | "subscribe" | "unsubscribe"] | ["api", "preview", "stop"]) => Look,
         ("POST", ["api", "env", "unlink"] | ["api", "envs", "refresh"]) => Look,
         ("POST", ["api", "envs", "pair"] | ["api", "envs", _, "remove"]) => Approve,
         ("PATCH", ["api", "envs", _, "notify"]) => Look,

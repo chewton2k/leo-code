@@ -694,6 +694,7 @@ function applyLook() {
   root.style.setProperty("--sky-opacity", skyOpacityFor(strength));
   for (const meta of document.querySelectorAll('meta[name="theme-color"]')) meta.content = isDark() ? "#0e0e0e" : "#fafafa";
   if (skyScene && token) syncSky(skyScene);
+  for (const box of document.querySelectorAll(".diagram")) drawDiagram(box);
 }
 
 function followMac(data) {
@@ -2911,6 +2912,53 @@ function safeHtmlSrcdoc(raw) {
   return MOCKUP_CSP + html;
 }
 
+function roomForMedia() {
+  if (mediaCache.size < MEDIA_CACHE_CAP) return;
+  const oldestKey = mediaCache.keys().next().value;
+  const oldest = mediaCache.get(oldestKey);
+  if (oldest?.url) URL.revokeObjectURL(oldest.url);
+  mediaCache.delete(oldestKey);
+}
+
+function loadDiagram(source, light) {
+  const key = `diagram:${light}:${source}`;
+  const cached = mediaCache.get(key);
+  if (cached) return cached;
+  roomForMedia();
+  const slot = { key, kind: "diagram", url: "", html: "", error: false, ready: false, promise: null };
+  slot.promise = api("/api/drawing", { source, light }, "POST", 20000)
+    .then(({ svg }) => {
+      slot.url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+      slot.ready = true;
+    })
+    .catch((why) => {
+      slot.error = true;
+      slot.ready = true;
+      if (why !== 422 && mediaCache.get(key) === slot) mediaCache.delete(key);
+    });
+  mediaCache.set(key, slot);
+  return slot;
+}
+
+function drawDiagram(box) {
+  const slot = loadDiagram(box.source, !isDark());
+  box.slot = slot;
+  const apply = () => {
+    if (slot.error || box.slot !== slot) return;
+    const hit = el("button");
+    hit.type = "button";
+    hit.setAttribute("aria-label", "Open the diagram");
+    const img = el("img");
+    img.alt = "Diagram";
+    img.src = slot.url;
+    hit.append(img);
+    hit.addEventListener("click", () => openMediaViewer(slot, "Diagram"));
+    box.replaceChildren(hit);
+  };
+  if (slot.ready) apply();
+  else slot.promise.then(apply);
+}
+
 function loadMedia(threadId, itemId, entry) {
   // Pictures and mockups are not passed on from another Mac.
   if (isRemoteMac(activeMac())) {
@@ -2920,12 +2968,7 @@ function loadMedia(threadId, itemId, entry) {
   const key = entry.from || `${threadId}:${itemId}:${entry.index}`;
   const cached = mediaCache.get(key);
   if (cached) return cached;
-  if (mediaCache.size >= MEDIA_CACHE_CAP) {
-    const oldestKey = mediaCache.keys().next().value;
-    const oldest = mediaCache.get(oldestKey);
-    if (oldest?.url) URL.revokeObjectURL(oldest.url);
-    mediaCache.delete(oldestKey);
-  }
+  roomForMedia();
   const slot = { key, kind: entry.kind, url: "", html: "", error: false, ready: false, promise: null };
   slot.promise = authed(entry.from || `/api/threads/${encodeURIComponent(threadId)}/media/${encodeURIComponent(itemId)}/${entry.index}`, {})
     .then(async (res) => {
@@ -3149,6 +3192,7 @@ function openMediaViewer(slot, name) {
     img.src = slot.url;
     img.alt = name || "Image preview";
     img.draggable = false;
+    img.classList.toggle("is-diagram", slot.kind === "diagram");
     mediaViewState.img = img;
     mediaViewerStage.append(img);
   }
@@ -3546,11 +3590,19 @@ function markdown(text, mediaOpts) {
       if (fence) {
         const chart = fence.chart && chartNode(fence.textContent);
         if (chart) fence.parentNode.replaceWith(chart);
+        if (fence.diagram) {
+          const box = el("div", "diagram");
+          box.source = fence.textContent;
+          fence.parentNode.replaceWith(box);
+          box.append(fence.parentNode);
+          drawDiagram(box);
+        }
         fence = null;
       } else {
         flush();
         fence = el("code");
         fence.chart = line.trim() === "```chart";
+        fence.diagram = line.trim().toLowerCase() === "```mermaid";
         const block = el("pre");
         block.append(fence);
         root.append(block);

@@ -1973,6 +1973,12 @@ input:focus,
   will-change: transform;
 }
 
+.media-viewer-stage img.is-diagram {
+  width: 100%;
+  padding: 12px;
+  background: var(--page);
+}
+
 .media-viewer-stage img.is-settling {
   transition: transform var(--base) var(--ease-out);
 }
@@ -2109,6 +2115,23 @@ input:focus,
 
 .assistant p {
   white-space: pre-wrap;
+}
+
+.diagram {
+  margin: 12px 0;
+}
+
+.diagram button {
+  display: block;
+  width: 100%;
+  padding: 0;
+  background: none;
+}
+
+.diagram img {
+  display: block;
+  max-width: 100%;
+  margin: 0 auto;
 }
 
 .chart {

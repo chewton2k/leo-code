@@ -1113,6 +1113,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             let outcome = match body {
                 Err(code) => Err(answer(code, json!({"error": "Invalid JSON request body."}))),
                 Ok(body) => match rest {
+                    ["drawing"] => drawing(&body).map(|out| (200, out)).map_err(reply_err),
                     ["threads", id, "run"] => script_start(core, remote, id, &body, &request.token, peer).map(|()| (202, json!({}))),
                     ["threads", id, "run", "stop"] => script_stop(core, remote, id, &request.token, peer).map(|()| (200, json!({}))),
                     ["threads", id, "preview"] => preview_open(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
@@ -2433,6 +2434,13 @@ fn mime_matching_bytes(expected: &str, bytes: &[u8]) -> Option<&'static str> {
         "html" if std::str::from_utf8(bytes).is_ok() => Some("text/html; charset=utf-8"),
         _ => None,
     }
+}
+
+fn drawing(body: &Value) -> Result<Value, (u16, String)> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let source = body["source"].as_str().ok_or((400, String::new()))?;
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    crate::ui::diagram_svg(source, body["light"] == true).map(|svg| json!({"svg": svg})).map_err(|note| (422, note.into()))
 }
 
 fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(&'static str, Vec<u8>), u16> {
@@ -7370,6 +7378,23 @@ mod tests {
         let runtime = rquickjs::Runtime::new().unwrap();
         let context = rquickjs::Context::full(&runtime).unwrap();
         assert!(context.with(|ctx| ctx.eval::<bool, _>(format!("{}{test}", &script[start..end])).unwrap()));
+    }
+
+    #[test]
+    fn a_phone_gets_a_diagram_as_a_picture_that_holds_no_page() {
+        let r = Running::new();
+        let source = "graph LR\n  A[\"<script>alert(1)</script>\"] -->|yes| B\n  click B \"javascript:alert(1)\"";
+        let (code, reply) = r.send("/api/drawing", json!({"source": source, "light": true}));
+        let svg = reply["svg"].as_str().unwrap_or_default();
+        assert!(code == 200 && svg.starts_with("<svg ") && svg.contains(">yes<"), "{code} {reply}");
+        for never in ["<script", "javascript:", "href", "foreignObject", "<image", "var("] {
+            assert!(!svg.contains(never), "{never} in {svg}");
+        }
+        assert_ne!(reply, r.send("/api/drawing", json!({"source": source})).1);
+        assert_eq!(r.send("/api/drawing", json!({"source": "not a diagram"})).0, 422);
+        assert_eq!(r.send("/api/drawing", json!({})).0, 400);
+        assert_eq!(r.request("POST", "/api/drawing", "", r#"{"source":"graph LR\nA-->B"}"#).0, 401);
+        assert_eq!(devices::needs("POST", &["api", "drawing"]), Level::Look);
     }
 
     #[test]

@@ -31,6 +31,7 @@ mod drawing;
 mod environments;
 mod git_history;
 mod history;
+pub(crate) use drawing::diagram_svg;
 pub(crate) use history::past_matches;
 mod schedules;
 mod keys;
