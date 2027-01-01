@@ -1087,7 +1087,7 @@ impl App {
                 self.jump.rows.clear();
             }
             if show_local {
-                if !filtering && !one {
+                if !filtering {
                     self.captain_rows(ui, &listed.captains(), threads);
                     ui.add_space(6.0);
                 }
@@ -3059,6 +3059,18 @@ mod tests {
         assert_eq!(follow(&mut app, &web, Some(&ask)), Some(main.clone()), "the chosen project follows an opened thread");
         app.show_project(Some(solo.clone()));
         assert_eq!(follow(&mut app, &web, Some(&ask)), Some(solo.clone()), "looking at another project is not undone");
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for _ in 0..3 {
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 900.0)));
+            app.hot.clear();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| app.sidebar(ui));
+            out.textures_delta.clear();
+        }
+        assert!(app.bar.is_some() && app.hot.contains_key("new-captain"), "captains show in every project");
+        assert_eq!(follow(&mut app, "", Some(&captain)), Some(solo.clone()), "opening a captain keeps the project on show");
+        follow(&mut app, &web, Some(&ask));
+        app.show_project(Some(solo.clone()));
         app.new_thread();
         assert_eq!(app.project.as_deref(), Some(web.as_str()), "work started from a repo's own page stays in that repo");
         app.new_thread_on_show();

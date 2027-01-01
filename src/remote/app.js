@@ -2772,7 +2772,7 @@ function renderPicker() {
         const selected = choice.provider === prov.id && choice.model === model.id;
         const fav = catalog.favorites.includes(model.id);
         const wrap = el("div", selected ? "picker-model-row is-selected" : "picker-model-row");
-        const pick = button("", "picker-model-pick", () => applyModelChoice(prov.id, model.id, choice.effort));
+        const pick = button("", "picker-model-pick", () => applyModelChoice(prov.id, model.id, choice.effort, selected ? choice.options : null));
         pick.setAttribute("aria-pressed", String(selected));
         if (searching || pickerTab === "favorites") pick.append(logo(prov.id));
         pick.append(el("span", "picker-model-name", model.label));
@@ -2804,7 +2804,8 @@ function renderPicker() {
     pickerModels.replaceChildren(wrap);
   }
 
-  const activeProv = forModel(effortProvider(providers, choice), choice.model);
+  const shown = choiceInView(providers, choice);
+  const activeProv = forModel(effortProvider(providers, choice), shown.model);
   if (!activeProv?.efforts?.length) {
     pickerOptions.hidden = true;
     pickerEffort.replaceChildren();
@@ -2812,9 +2813,9 @@ function renderPicker() {
     return;
   }
   pickerOptions.hidden = false;
-  pickerExtras.replaceChildren(...extraRows(choice));
-  const activeEffort = activeProv.efforts.some((e) => e.id === choice.effort)
-    ? choice.effort
+  pickerExtras.replaceChildren(...extraRows(shown));
+  const activeEffort = activeProv.efforts.some((e) => e.id === shown.effort)
+    ? shown.effort
     : activeProv.defaultEffort && activeProv.efforts.some((e) => e.id === activeProv.defaultEffort)
       ? activeProv.defaultEffort
       : activeProv.efforts.some((e) => e.id === "high")
@@ -2825,14 +2826,14 @@ function renderPicker() {
     opt.value = effort.id;
     return opt;
   });
-  if (choice.model === "auto") {
+  if (shown !== choice) {
     const unset = el("option", "", "Choose");
     unset.value = "";
     unset.disabled = true;
     opts.unshift(unset);
   }
   pickerEffort.replaceChildren(...opts);
-  pickerEffort.value = choice.model === "auto" ? "" : activeEffort;
+  pickerEffort.value = shown === choice ? activeEffort : "";
 }
 
 function extraRows(choice) {
@@ -2870,8 +2871,14 @@ function effortProvider(providers, choice) {
   const searching = Boolean(pickerQuery.trim());
   if (pickerTab === "auto" && !searching) return null;
   const tab = providers.find((p) => p.id === pickerTab);
-  if (choice.model === "auto") return searching ? null : tab;
-  return providerInfo(choice.provider) || tab || providers[0];
+  if (tab && !searching) return tab;
+  return choice.model === "auto" ? null : providerInfo(choice.provider) || providers[0];
+}
+
+function choiceInView(providers, choice) {
+  const prov = effortProvider(providers, choice);
+  if (!prov || (choice.provider === prov.id && choice.model && choice.model !== "auto")) return choice;
+  return { provider: prov.id, model: prov.defaultModel || prov.models[0]?.id || "default", effort: "" };
 }
 
 function pickAuto() {
@@ -13244,12 +13251,9 @@ pickerSearch.addEventListener("input", () => {
 pickerEffort.addEventListener("change", () => {
   const providers = allowedProviders();
   const choice = currentChoice();
-  const prov = effortProvider(providers, choice);
-  if (!prov) return;
-  const model = choice.provider === prov.id && choice.model && choice.model !== "auto"
-    ? choice.model
-    : prov.defaultModel || prov.models[0]?.id || "default";
-  applyModelChoice(prov.id, model, pickerEffort.value);
+  if (!effortProvider(providers, choice)) return;
+  const shown = choiceInView(providers, choice);
+  applyModelChoice(shown.provider, shown.model, pickerEffort.value, shown.options || null);
 });
 function clearSentDraft(key, sent) {
   if ((unsent.get(key) || "") !== sent) return false;

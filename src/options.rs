@@ -106,7 +106,11 @@ impl State {
     }
 
     pub fn extras_for(&self, t: &Thread) -> Vec<Extra> {
-        allowed(t, self.offer(t.provider, t.run_model()).extras)
+        self.extras_with(t, t.provider, t.run_model())
+    }
+
+    pub fn extras_with(&self, t: &Thread, provider: Provider, model: &str) -> Vec<Extra> {
+        allowed(t, self.offer(provider, model).extras)
     }
 
     pub fn picks_for(&self, t: &Thread) -> Picks {
