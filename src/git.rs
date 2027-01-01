@@ -54,6 +54,40 @@ fn git(cwd: &str, args: &[&str]) -> Result<String, String> {
     git_timed(cwd, args, ACTION_TIMEOUT)
 }
 
+fn git_unhooked(cwd: &str, args: &[&str]) -> Result<String, String> {
+    git_hooked(cwd, args, ACTION_TIMEOUT, None, None, false)
+}
+
+fn configured_hooks(cwd: &str) -> Result<Vec<String>, String> {
+    let found = match git_timed(cwd, &["config", "--name-only", "-z", "--get-regexp", r"^hook\..+\.(command|event)$"], READ_TIMEOUT) {
+        Err(e) if e.is_empty() => return Ok(vec![]),
+        found => found?,
+    };
+    if found.contains(char::REPLACEMENT_CHARACTER) {
+        return Err("This repository's git config names a hook that is not UTF-8".into());
+    }
+    let mut names: Vec<String> = found.split_terminator('\0').filter_map(|key| Some(key.rsplit_once('.')?.0.to_string())).collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+fn unhook(command: &mut Command, cwd: &str) -> Result<(), String> {
+    command.args(["-c", NO_HOOKS]).env("LEO_HOOK", "false");
+    command.args(configured_hooks(cwd)?.iter().map(|name| format!("--config-env={name}.enabled=LEO_HOOK")));
+    Ok(())
+}
+
+pub fn same_checkout(one: &str, other: &str) -> bool {
+    let top = |dir: &str| git_timed(dir, &["rev-parse", "--show-toplevel"], READ_TIMEOUT).ok();
+    one == other || top(one).is_some_and(|found| top(other) == Some(found))
+}
+
+pub fn all_pushed(cwd: &str) -> bool {
+    let empty = |args: &[&str]| git_timed(cwd, args, READ_TIMEOUT).is_ok_and(|out| out.trim().is_empty());
+    empty(&["status", "--porcelain=v1", "--untracked-files=all"]) && empty(&["rev-list", "-n1", "HEAD", "--not", "--remotes"])
+}
+
 /// Current branch name, or `@<short-sha>` when HEAD is detached.
 pub fn current_branch(cwd: &str) -> Option<String> {
     let branch = git_timed(cwd, &["branch", "--show-current"], READ_TIMEOUT).ok()?;
@@ -84,6 +118,17 @@ pub fn can_auto_stage_or_commit(cwd: &str) -> bool {
     if !hooks.is_absolute() {
         return false;
     }
+    bare_hooks(hooks)
+}
+
+pub fn has_hooks(cwd: &str) -> bool {
+    configured_hooks(cwd).is_ok_and(|names| !names.is_empty()) || git_timed(cwd, &["rev-parse", "--path-format=absolute", "--git-path", "hooks"], READ_TIMEOUT).is_ok_and(|dir| {
+        let dir = Path::new(dir.trim_end_matches('\n'));
+        dir.is_dir() && !bare_hooks(dir)
+    })
+}
+
+fn bare_hooks(hooks: &Path) -> bool {
     match std::fs::read_dir(hooks) {
         Ok(mut entries) => entries.all(|entry| {
             entry.is_ok_and(|entry| {
@@ -132,6 +177,10 @@ pub(crate) fn git_timed(cwd: &str, args: &[&str], limit: Duration) -> Result<Str
 
 /// `index` replaces the repository's index file, so the person's staging area is never read or written.
 fn git_timed_at(cwd: &str, args: &[&str], limit: Duration, git_dir: Option<&Path>, index: Option<&Path>) -> Result<String, String> {
+    git_hooked(cwd, args, limit, git_dir, index, true)
+}
+
+fn git_hooked(cwd: &str, args: &[&str], limit: Duration, git_dir: Option<&Path>, index: Option<&Path>, hooks: bool) -> Result<String, String> {
     let (&subcommand, args) = args.split_first().ok_or("Missing Git subcommand")?;
     let mut command = Command::new("git");
     command.args(["--no-optional-locks", "-c", "core.quotePath=false"]).env("GIT_TERMINAL_PROMPT", "0");
@@ -145,8 +194,10 @@ fn git_timed_at(cwd: &str, args: &[&str], limit: Duration, git_dir: Option<&Path
         command.args(["-c", "apply.ignoreWhitespace=no"]);
     }
     // The project's own hooks run for actions the person or leo takes on purpose; background reads skip them.
-    if !matches!(subcommand, "config" | "commit" | "push" | "worktree") && !args.ends_with(&["--git-path", "hooks"]) {
-        command.args(["-c", "core.hooksPath=/dev/null"]);
+    if !hooks {
+        unhook(&mut command, cwd)?;
+    } else if !matches!(subcommand, "config" | "commit" | "push" | "worktree") && !args.ends_with(&["--git-path", "hooks"]) {
+        command.args(["-c", NO_HOOKS]);
     }
     if let Some(git_dir) = git_dir {
         command.arg("--git-dir").arg(git_dir).args(["--work-tree", cwd]);
@@ -353,7 +404,7 @@ pub fn parse_diff(s: &str) -> Vec<FileChange> {
     out
 }
 
-pub fn commit(cwd: &str, message: &str, paths: &[String]) -> Result<String, String> {
+pub fn commit(cwd: &str, message: &str, paths: &[String], hooks: bool) -> Result<String, String> {
     if message.trim().is_empty() {
         return Err("Write a commit message first".into());
     }
@@ -373,7 +424,7 @@ pub fn commit(cwd: &str, message: &str, paths: &[String]) -> Result<String, Stri
     git(cwd, &add)?;
     let mut commit = vec!["commit", "--only", "-m", message, "--"];
     commit.extend(paths.iter().map(String::as_str));
-    if let Err(err) = git(cwd, &commit) {
+    if let Err(err) = git_hooked(cwd, &commit, ACTION_TIMEOUT, None, None, hooks) {
         let unstage: Vec<&str> = paths.iter().map(String::as_str).filter(|p| !already.contains(*p)).collect();
         if !unstage.is_empty() {
             let mut reset = vec!["reset", "-q", "HEAD", "--"];
@@ -589,7 +640,7 @@ fn split_index(root: &str) -> Result<(Vec<FileChange>, Vec<FileChange>), String>
     Ok((staged, unstaged))
 }
 
-fn seen(root: &str, path: &str, renamed_from: Option<&str>) -> String {
+pub fn seen(root: &str, path: &str, renamed_from: Option<&str>) -> String {
     let one = |path: &str| {
         let file = Path::new(root).join(path);
         match std::fs::symlink_metadata(&file) {
@@ -765,8 +816,11 @@ pub fn pull_rebase(cwd: &str) -> Result<(), String> {
     })
 }
 
-pub fn push_head(cwd: &str) -> Result<(), String> {
-    git(cwd, &["push", "-u", "origin", "HEAD"]).map(drop)
+pub fn push_head(cwd: &str, hooks: bool) -> Result<(), String> {
+    if current_branch(cwd).is_some_and(|branch| branch.starts_with(FORK_BRANCH)) {
+        return Err(FROM_FORK.into());
+    }
+    git_hooked(cwd, &["push", "-u", "origin", "HEAD"], ACTION_TIMEOUT, None, None, hooks).map(drop)
 }
 
 fn read_saved(root: &str, path: &str) -> Result<Option<Saved>, String> {
@@ -882,14 +936,14 @@ fn staged_mark(root: &str) -> Result<String, String> {
     git_timed(root, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z"], READ_TIMEOUT)
 }
 
-pub fn commit_staged(root: &str, message: &str, shown: &str) -> Result<String, String> {
+pub fn commit_staged(root: &str, message: &str, shown: &str, hooks: bool) -> Result<String, String> {
     if message.trim().is_empty() {
         return Err("Write a commit message first".into());
     }
     if staged_mark(root)? != shown {
         return Err("The staged changes moved since they were shown. Nothing was committed; check them and try again.".into());
     }
-    git(root, &["commit", "-m", message])?;
+    git_hooked(root, &["commit", "-m", message], ACTION_TIMEOUT, None, None, hooks)?;
     git(root, &["log", "-1", "--format=%h %s"]).map(|s| s.trim().to_string())
 }
 
@@ -991,10 +1045,10 @@ pub fn pr_brief(cwd: &str, url: &str) -> Result<Pr, String> {
 /// A new worktree on branch `<prefix><name>` under `<repo>/.leo/worktrees/`; returns (path, branch).
 #[cfg(test)]
 pub fn add_worktree(repo: &str, name: &str, prefix: &str) -> Result<(String, String), String> {
-    add_worktree_from(repo, name, prefix, None)
+    add_worktree_from(repo, name, prefix, None, true)
 }
 
-pub fn add_worktree_from(repo: &str, name: &str, prefix: &str, base: Option<&str>) -> Result<(String, String), String> {
+pub fn add_worktree_from(repo: &str, name: &str, prefix: &str, base: Option<&str>, hooks: bool) -> Result<(String, String), String> {
     if base.is_some_and(|base| base.starts_with(FORK_BRANCH)) {
         return Err("A fork's branch cannot be the starting point, because nothing would guard it. Open the pull request instead.".into());
     }
@@ -1007,7 +1061,7 @@ pub fn add_worktree_from(repo: &str, name: &str, prefix: &str, base: Option<&str
     args.extend(base.map(|_| "--no-track"));
     args.extend(["--", &path]);
     args.extend(base);
-    git(repo, &args)?;
+    git_hooked(repo, &args, ACTION_TIMEOUT, None, None, hooks)?;
     if prefix != crate::state::BRANCH_PREFIX
         && let Err(error) = record_branch(repo, &path, &branch)
     {
@@ -1020,6 +1074,7 @@ pub fn add_worktree_from(repo: &str, name: &str, prefix: &str, base: Option<&str
 
 /// Where leo keeps a pull request that comes from a fork, by number.
 pub const FORK_BRANCH: &str = "leo/pr-";
+pub const FROM_FORK: &str = "This pull request comes from a fork, so leo can't push to it";
 
 fn has_branch(repo: &str, branch: &str) -> bool {
     git_timed(repo, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")], READ_TIMEOUT).is_ok()
@@ -1371,6 +1426,46 @@ pub fn commit_fix(repo: &str, dir: &str, pr: &Pr, from: &str) -> Result<Option<(
     Ok(Some((made, changed.split_terminator('\0').map(str::to_string).collect())))
 }
 
+pub fn push_fix(repo: &str, pr: &Pr, made: &str) -> Result<(), String> {
+    if pr.fork || pr.state != "OPEN" || pr.branch.is_empty() || pr.branch == pr.base {
+        return Err(format!("#{} changed on GitHub meanwhile", pr.number));
+    }
+    if made.len() < 40 || !made.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("leo lost track of the fix's commit".into());
+    }
+    git_timed(repo, &["merge-base", "--is-ancestor", &pr.head, made], READ_TIMEOUT).map_err(|_| "the fix is no longer on top of this pull request".to_string())?;
+    let remote = remote_of(repo, &pr.url, "(push)")?;
+    let mut command = Command::new("git");
+    unhook(&mut command, repo)?;
+    command.env("GIT_TERMINAL_PROMPT", "0").args(["-c", "core.fsmonitor=false", "push", "--recurse-submodules=no", &remote, &format!("{made}:refs/heads/{}", pr.branch)]);
+    timed(command, repo, "git push", ACTION_TIMEOUT, None).map(drop)
+}
+
+pub fn holds(repo: &str, refs: &str, commit: &str) -> Result<bool, String> {
+    git_timed(repo, &["for-each-ref", "--count=1", "--contains", commit, refs], READ_TIMEOUT).map(|found| !found.trim().is_empty())
+}
+
+pub fn fix_patch(repo: &str, from: &str, made: &str) -> Result<String, String> {
+    if [from, made].iter().any(|id| id.len() < 7 || !id.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err("leo lost track of the fix's commit".into());
+    }
+    git_timed(repo, &["diff-tree", "-r", "-p", "--no-color", "--no-renames", from, made], READ_TIMEOUT)
+}
+
+pub fn catch_up(repo: &str, dir: &str, pr: &Pr) -> Result<(), String> {
+    let folder = fix_folder(repo, dir, pr)?;
+    if folder.head == pr.head {
+        return Ok(());
+    }
+    let read = |args: &[&str]| git_timed_at(&folder.top, args, ACTION_TIMEOUT, Some(&folder.git_dir), None);
+    if !read(&["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=all"])?.is_empty() {
+        return Err("this folder has changes that are not committed".into());
+    }
+    let remote = remote_of(repo, &pr.url, "(fetch)")?;
+    git_timed(repo, &["fetch", "--recurse-submodules=no", &remote, &format!("refs/heads/{}", pr.branch)], ACTION_TIMEOUT)?;
+    read(&["merge", "--ff-only", "--no-overwrite-ignore", &pr.head]).map(drop)
+}
+
 /// The command that pushes `made`, a commit from `commit_fix`, for the person to run.
 /// It runs no hooks: the project can keep them in a folder the fix could have written.
 pub fn push_command(repo: &str, pr: &Pr, made: &str) -> Result<String, String> {
@@ -1408,13 +1503,13 @@ pub fn add_pull_worktree(repo: &str, name: &str, from: &crate::state::BranchFrom
     let path = format!("{}/.leo/worktrees/{name}", repo.trim_end_matches('/'));
     let upstream = format!("{remote}/{branch}");
     if here || from.fork {
-        git(repo, &["-c", NO_HOOKS, "worktree", "add", "--", &path, branch])?;
+        git_unhooked(repo, &["worktree", "add", "--", &path, branch])?;
         if !from.fork {
             // Commits made here and not pushed yet stay; the agent sees both sides.
             let _ = git(&path, &["merge", "--ff-only", &upstream]);
         }
     } else {
-        git(repo, &["-c", NO_HOOKS, "worktree", "add", "--track", "-b", branch, "--", &path, &upstream])?;
+        git_unhooked(repo, &["worktree", "add", "--track", "-b", branch, "--", &path, &upstream])?;
     }
     if let Err(error) = record_branch(repo, &path, branch) {
         let _ = remove_worktree(repo, &path);
@@ -1575,9 +1670,9 @@ pub(crate) fn restore_worktree(repo: &str, path: &str, head: &str, branch: &str)
             return Err(format!("{branch} changed since its worktree was cleaned up"));
         }
         let add = ["worktree", "add", "--", path, branch];
-        git(repo, &if branch.starts_with(FORK_BRANCH) { [&["-c", NO_HOOKS], &add[..]].concat() } else { add.to_vec() })?;
+        git_hooked(repo, &add, ACTION_TIMEOUT, None, None, !branch.starts_with(FORK_BRANCH))?;
     } else if branch.starts_with(FORK_BRANCH) {
-        git(repo, &["-c", NO_HOOKS, "worktree", "add", "-b", branch, "--", path, head])?;
+        git_unhooked(repo, &["worktree", "add", "-b", branch, "--", path, head])?;
     } else {
         git(repo, &["worktree", "add", "-b", branch, "--", path, head])?;
     }
@@ -1705,11 +1800,15 @@ pub fn branch_work(cwd: &str) -> Result<(String, String), String> {
     Ok((log.chars().take(8000).collect(), crate::draft::diff_text(parse_diff(&diff).iter())))
 }
 
-pub fn create_pr(cwd: &str, title: &str, body: &str, base: Option<&str>) -> Result<String, String> {
+pub fn create_pr(cwd: &str, title: &str, body: &str, base: Option<&str>, hooks: bool) -> Result<String, String> {
     if base.is_some() && current_branch(cwd).as_deref() == base {
         return Err(format!("This folder is on {}. A pull request needs its own branch.", base.unwrap_or_default()));
     }
-    git(cwd, &["push", "-u", "origin", "HEAD"])?;
+    push_head(cwd, hooks)?;
+    open_pr(cwd, title, body, base)
+}
+
+pub fn open_pr(cwd: &str, title: &str, body: &str, base: Option<&str>) -> Result<String, String> {
     let mut args = vec!["pr".to_string(), "create".into(), format!("--title={title}"), format!("--body={body}")];
     args.extend(base.map(|b| format!("--base={b}")));
     gh(cwd, &args.iter().map(String::as_str).collect::<Vec<_>>(), ACTION_TIMEOUT)
@@ -1723,10 +1822,43 @@ pub fn default_branch(cwd: &str) -> Option<String> {
             return Some(branch.to_string());
         }
     }
-    ["main", "master"]
-        .into_iter()
-        .find(|b| git_timed(cwd, &["rev-parse", "--verify", "-q", &format!("refs/heads/{b}")], READ_TIMEOUT).is_ok())
-        .map(str::to_string)
+    let known = |place: &str| ["main", "master"].into_iter().find(|b| git_timed(cwd, &["rev-parse", "--verify", "-q", &format!("{place}/{b}")], READ_TIMEOUT).is_ok());
+    known("refs/remotes/origin").or_else(|| known("refs/heads")).map(str::to_string)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Place {
+    pub branch: String,
+    pub base: Option<String>,
+    pub remote: bool,
+    pub github: bool,
+    pub borrowed: bool,
+    pub unpushed: usize,
+    pub own: usize,
+}
+
+pub fn place(cwd: &str) -> Place {
+    let count = |range: &[&str]| {
+        let args: Vec<&str> = ["rev-list", "--count", "HEAD"].into_iter().chain(range.iter().copied()).collect();
+        git_timed(cwd, &args, READ_TIMEOUT).ok().and_then(|n| n.trim().parse().ok()).unwrap_or(0)
+    };
+    let branch = current_branch(cwd).unwrap_or_default();
+    let set = |key: &str| git_timed(cwd, &["config", "--get", &format!("branch.{branch}.{key}")], READ_TIMEOUT).unwrap_or_default().trim().to_string();
+    let (from, merge) = (set("remote"), set("merge"));
+    Place {
+        borrowed: merge.starts_with("refs/pull/") || from.contains([':', '/']) || !matches!(from.as_str(), "" | "origin" | ".") && merge == format!("refs/heads/{branch}"),
+        branch,
+        base: default_branch(cwd),
+        remote: git_timed(cwd, &["remote", "get-url", "origin"], READ_TIMEOUT).is_ok(),
+        github: false,
+        unpushed: count(&["--not", "--remotes=origin"]),
+        own: merge_base(cwd).map_or(0, |base| count(&["--not", &base])),
+    }
+}
+
+pub fn last_subject(cwd: &str) -> Option<String> {
+    let subject = git_timed(cwd, &["log", "-1", "--format=%s"], READ_TIMEOUT).ok()?;
+    Some(subject.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 pub fn head_commit(cwd: &str) -> Option<String> {
@@ -1741,13 +1873,13 @@ pub fn is_dirty(cwd: &str) -> bool {
         .is_ok_and(|out| !out.trim().is_empty())
 }
 
-pub fn create_pr_with(cwd: &str, title: &str, body: &str) -> Result<String, String> {
+pub fn create_pr_with(cwd: &str, title: &str, body: &str, hooks: bool) -> Result<String, String> {
     if let (Some(branch), Some(default)) = (current_branch(cwd), default_branch(cwd))
         && branch == default
     {
         return Err(format!("Cannot create a pull request from the default branch ({branch})."));
     }
-    git(cwd, &["push", "-u", "origin", "HEAD"])?;
+    push_head(cwd, hooks)?;
     let mut command = Command::new("gh");
     command.args(["pr", "create"]);
     if title.is_empty() {
@@ -2735,12 +2867,12 @@ pub(crate) mod pull_worktree_tests {
         commit(&theirs, "b", "theirs");
         run(&theirs, &["push", "-q", "origin", "HEAD:main"]);
         commit(&mine, "c", "mine");
-        assert!(push_head(&mine).unwrap_err().contains("rejected"));
+        assert!(push_head(&mine, true).unwrap_err().contains("rejected"));
         pull_rebase(&mine).unwrap();
-        push_head(&mine).unwrap();
+        push_head(&mine, true).unwrap();
 
         commit(&theirs, "d", "one side");
-        assert!(push_head(&theirs).is_err());
+        assert!(push_head(&theirs, true).is_err());
         run(&theirs, &["pull", "-q", "--rebase", "origin", "main"]);
         run(&theirs, &["push", "-q", "origin", "HEAD:main"]);
         commit(&theirs, "a", "their edit");
@@ -2804,7 +2936,7 @@ pub(crate) mod pull_worktree_tests {
         remove_worktree(&repo, &path).unwrap();
         restore_worktree(&repo, &path, &fix, "leo/pr-42").unwrap();
         assert!(!dir.0.join("hooked").exists(), "a pull request's own hook ran when its worktree came back");
-        assert!(add_worktree_from(&repo, "on-fork", "leo/", Some("leo/pr-42")).unwrap_err().contains("guard"));
+        assert!(add_worktree_from(&repo, "on-fork", "leo/", Some("leo/pr-42"), true).unwrap_err().contains("guard"));
         assert_eq!(run(&repo, &["config", "branch.leo/pr-42.merge"]), "refs/pull/42/head");
         assert!(add_pull_worktree(&repo, "pr-43", &from("fix/uploads", true)).is_err(), "a fork's branch always carries leo's own name");
         std::fs::create_dir_all(at("notorbit")).unwrap();
@@ -3331,9 +3463,9 @@ mod tests {
         review(&target(&view(), "a.txt", false, 0), Move::Stage).unwrap();
         let shown = view();
         git(&cwd, &["add", "b.txt"]).unwrap();
-        assert!(commit_staged(&shown.root, "partial", &shown.index).unwrap_err().contains("moved"));
+        assert!(commit_staged(&shown.root, "partial", &shown.index, true).unwrap_err().contains("moved"));
         git(&cwd, &["reset", "-q", "--", "b.txt"]).unwrap();
-        assert!(commit_staged(&shown.root, "partial", &shown.index).unwrap().ends_with(" partial"));
+        assert!(commit_staged(&shown.root, "partial", &shown.index, true).unwrap().ends_with(" partial"));
         assert_eq!(git(&cwd, &["show", "HEAD:a.txt"]).unwrap().into_bytes(), two_hunks("first", "line 18", "\n"));
         assert_eq!(git(&cwd, &["show", "HEAD:b.txt"]).unwrap(), "b\n");
         assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), two_hunks("first", "second", "\n"));
@@ -3872,11 +4004,11 @@ mod tests {
         let files = changes(d).unwrap();
         let file = files.iter().find(|f| f.path == unusual).unwrap();
         assert!(file.lines.iter().any(|line| line == "+new"));
-        assert!(commit(d, " ", std::slice::from_ref(&file.path)).is_err());
-        assert!(commit(d, "empty", &[]).is_err());
+        assert!(commit(d, " ", std::slice::from_ref(&file.path), true).is_err());
+        assert!(commit(d, "empty", &[], true).is_err());
         assert!(git(d, &["diff", "--cached", "--name-only"]).unwrap().is_empty());
         git(d, &["add", "--", "other.txt"]).unwrap();
-        let summary = commit(d, "update", std::slice::from_ref(&file.path)).unwrap();
+        let summary = commit(d, "update", std::slice::from_ref(&file.path), true).unwrap();
         assert!(summary.ends_with(" update"));
         assert_eq!(git(d, &["show", &format!("HEAD:{unusual}")]).unwrap(), "new\n");
         assert_eq!(git(d, &["show", "HEAD:other.txt"]).unwrap(), "old\n");
@@ -3902,7 +4034,7 @@ mod tests {
         std::fs::write(&hook, "#!/bin/sh\necho nope >&2\nexit 1\n").unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         git(d, &["config", "core.hooksPath", hooks.to_str().unwrap()]).unwrap();
-        assert!(commit(d, "will fail", &["a.txt".into(), "b.txt".into()]).is_err());
+        assert!(commit(d, "will fail", &["a.txt".into(), "b.txt".into()], true).is_err());
         assert_eq!(git(d, &["diff", "--cached", "--name-only"]).unwrap(), "b.txt\n");
     }
 
@@ -3969,7 +4101,7 @@ mod tests {
         std::fs::write(dir.join("before.txt"), "user work\n").unwrap();
         let before = snapshot(cwd, READ_TIMEOUT).unwrap();
         std::fs::write(dir.join("agent.txt"), "agent work\n").unwrap();
-        commit(cwd, "add agent.txt", &["agent.txt".into()]).unwrap();
+        commit(cwd, "add agent.txt", &["agent.txt".into()], true).unwrap();
         let view = thread_changes(cwd, &Default::default(), Some(&before), &["agent.txt".into(), "before.txt".into()]).unwrap();
         assert_eq!(view.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["agent.txt"]);
         assert!(view.committable.is_empty());

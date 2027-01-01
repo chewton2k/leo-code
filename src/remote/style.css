@@ -976,6 +976,13 @@ header .agent > .project-icon {
   background: url(/agy.svg) center / contain no-repeat;
 }
 
+.logo.copilot svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  fill: currentColor;
+}
+
 .dot {
   position: absolute;
   top: -3px;
@@ -3728,6 +3735,28 @@ main.pairing-screen > .loading-preview {
 
 .readonly-bar.is-single button {
   flex: 1;
+}
+
+.readonly-bar.review-bar {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  max-width: none;
+  padding: 13px max(18px, env(safe-area-inset-right), (100% - 680px) / 2) calc(13px + env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left), (100% - 680px) / 2);
+  background: var(--page);
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.review-bar button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 54px;
+  border-radius: 15px;
 }
 
 .files-search {
@@ -7097,8 +7126,7 @@ main.terminal.is-kb .term-tools {
   cursor: default;
 }
 
-.card.rv-card.is-failed,
-.card.rv-summary.is-failed {
+.card.rv-card.is-failed {
   border-color: color-mix(in srgb, var(--bad) 36%, transparent);
 }
 
@@ -7297,11 +7325,6 @@ main.terminal.is-kb .term-tools {
   background: var(--bad-bg);
 }
 
-.rv-badge.is-busy {
-  color: var(--agent);
-  background: var(--agent-bg);
-}
-
 .rv-badge.is-quiet {
   color: var(--muted);
   background: var(--tint);
@@ -7338,19 +7361,6 @@ main.terminal.is-kb .term-tools {
   line-height: 1.45;
   color: var(--text);
   overflow-wrap: anywhere;
-}
-
-.rv-reading-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.rv-reading-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
 }
 
 .rv-file-list {
@@ -7801,6 +7811,250 @@ main.terminal.is-kb .term-tools {
   flex: none;
   font-size: 12px;
   color: var(--faint);
+}
+
+main[data-screen="review"] {
+  padding-left: max(20px, env(safe-area-inset-left), (100% - 680px) / 2);
+  padding-right: max(20px, env(safe-area-inset-right), (100% - 680px) / 2);
+}
+
+.rv-page {
+  overflow-wrap: anywhere;
+}
+
+.rv-flat,
+.rv-tone {
+  --tone: var(--warn);
+}
+
+.rv-flat.is-bug,
+.rv-tone.is-bug,
+.rv-tone.is-bad {
+  --tone: var(--bad);
+}
+
+.rv-flat.is-note,
+.rv-tone.is-note {
+  --tone: var(--link);
+}
+
+.rv-flat.is-good,
+.rv-tone.is-good {
+  --tone: var(--good);
+}
+
+.rv-tone.is-quiet {
+  --tone: var(--faint);
+}
+
+.rv-tone {
+  flex: none;
+  color: var(--tone);
+  font-size: 14px;
+}
+
+.rv-flat-verdict {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.rv-flat-verdict h3 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 21px;
+  font-weight: 600;
+}
+
+.rv-flat-mark-ico {
+  width: 23px;
+  height: 23px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+}
+
+.rv-flat-verdict .logo {
+  width: 15px;
+  height: 15px;
+}
+
+.rv-flat-by {
+  margin-left: -3px;
+  color: var(--faint);
+  font-size: 14px;
+}
+
+.rv-flat-sentence {
+  margin: 7px 0 0;
+  color: var(--muted);
+  white-space: pre-line;
+}
+
+.rv-flat {
+  margin-top: 28px;
+  padding-left: 15px;
+  border-left: 2px solid var(--tone);
+}
+
+.rv-flat-sentence + .rv-flat {
+  margin-top: 24px;
+}
+
+.rv-flat-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.rv-flat-head h4 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.rv-flat p {
+  margin: 5px 0;
+  color: var(--muted);
+  font-size: 15px;
+}
+
+.rv-flat-place {
+  display: block;
+  color: var(--faint);
+  font: 13px/1.5 var(--mono);
+}
+
+.rv-flat .rv-sugg {
+  margin-top: 10px;
+}
+
+.rv-flat .rv-sugg button {
+  min-height: 44px;
+}
+
+.rv-flat-notes {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  margin-top: 20px;
+  padding: 0;
+  background: none;
+  color: var(--faint);
+  font-weight: 400;
+  text-align: left;
+}
+
+.rv-flat-notes span:nth-child(2) {
+  flex: 1;
+}
+
+.rv-flat-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 12px;
+}
+
+.rv-flat-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 17px;
+  border-radius: 11px;
+}
+
+.rv-flat-actions .rv-flat-text {
+  padding: 0 12px;
+  background: none;
+}
+
+.rv-flat-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  margin-right: 8px;
+  color: var(--good);
+}
+
+.rv-flat-status.is-busy {
+  color: var(--running);
+}
+
+.rv-flat-status .rv-pulse {
+  background: var(--running);
+}
+
+.rv-flat-label {
+  margin-top: 28px;
+  padding-bottom: 10px;
+  color: var(--faint);
+}
+
+.rv-flat-file {
+  border-top: 1px solid var(--line);
+}
+
+.rv-flat-file-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 13px 0;
+  background: none;
+  border-radius: 0;
+  text-align: left;
+  font-weight: 400;
+}
+
+.rv-flat-file-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.rv-flat-file-name span {
+  display: block;
+  font: 14px/1.5 var(--mono);
+}
+
+.rv-flat-file-name small {
+  display: block;
+  color: var(--faint);
+  font-size: 14px;
+}
+
+.rv-flat-code {
+  margin-bottom: 13px;
+  overflow: hidden;
+  background: var(--code);
+  border-radius: 9px;
+}
+
+.rv-flat.rv-flat-mark {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 0;
+  padding: 4px 10px;
+  font-size: 13px;
+}
+
+.rv-flat-mark > span:first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.rv-flat-code .rv-inline-findings {
+  gap: 6px;
+  padding: 8px 10px;
+  background: none;
 }
 
 .job-card {

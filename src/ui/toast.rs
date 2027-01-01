@@ -28,7 +28,7 @@ pub(super) struct Toast {
     pub(super) tone: Tone,
     provider: Option<Provider>,
     text: String,
-    action: Option<(String, ToastAction)>,
+    pub(super) action: Option<(String, ToastAction)>,
     born: Instant,
     leaving: Option<Instant>,
 }
@@ -38,6 +38,7 @@ pub(super) enum ToastAction {
     OpenRemoteThread { mac_id: String, thread_id: String },
     Restart(PathBuf), Unarchive(String),
     Unsettle(Vec<String>),
+    UndoMove(Box<crate::core::moves::Moved>),
     OpenProject(String),
     ShowImport,
     Pull(String),
@@ -266,6 +267,7 @@ impl App {
                 }
                 Some((_, ToastAction::Restart(bundle))) => self.restart_into(ctx, bundle),
                 Some((_, ToastAction::Unsettle(ids))) => { for id in ids { self.core.set_settled(&id, false); } }
+                Some((_, ToastAction::UndoMove(moved))) => self.undo_move(&moved),
                 Some((_, ToastAction::Unarchive(id))) => self.core.set_archived(&id, false),
                 Some((_, ToastAction::OpenProject(id))) => self.select_project(id),
                 Some((_, ToastAction::ShowImport)) => self.open_project(),

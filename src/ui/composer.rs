@@ -804,7 +804,7 @@ impl App {
         }
     }
 
-    fn cursor(&self, ctx: &egui::Context, edit_id: egui::Id) -> usize {
+    pub(super) fn cursor(&self, ctx: &egui::Context, edit_id: egui::Id) -> usize {
         egui::TextEdit::load_state(ctx, edit_id).and_then(|s| s.cursor.char_range()).map_or(self.draft.chars().count(), |r| r.primary.index.into())
     }
 
@@ -938,7 +938,7 @@ impl App {
     }
 
     /// Replace chars `start..end` of the draft and put the cursor after the new text.
-    fn splice(&mut self, ctx: &egui::Context, edit_id: egui::Id, start: usize, end: usize, text: &str) {
+    pub(super) fn splice(&mut self, ctx: &egui::Context, edit_id: egui::Id, start: usize, end: usize, text: &str) {
         let at = |c: usize| self.draft.char_indices().nth(c).map_or(self.draft.len(), |(i, _)| i);
         let (a, b) = (at(start), at(end));
         self.draft.replace_range(a..b, text);
@@ -1249,7 +1249,7 @@ impl App {
         let Some((key, modifiers)) = approval_key(ui) else { return false };
         let Some(thread) = self.thread.as_deref() else { return false };
         let edit = draft_id().with(thread);
-        if !self.draft.is_empty() || has_images(self.draft_key()) || PASTING.load(Relaxed) > 0
+        if !self.draft.is_empty() || has_images(self.draft_key()) || self.links.contains_key(thread) || PASTING.load(Relaxed) > 0
             || self.remote_open() || self.find.is_some() || self.approval_input_blocked(ui, edit)
         {
             return false;
@@ -1369,6 +1369,7 @@ impl App {
                 if let Some(t) = t.filter(|_| ui.memory(|m| m.has_focus(edit_id))) {
                     self.prompt_history(ui, t, edit_id);
                 }
+                let linked = self.link_row(ui, t, edit_id);
                 if let Some(owner) = self.draft_key().map(str::to_owned) {
                     self.draft_attachments(ui, &owner, edit_id);
                 } else {
@@ -1400,7 +1401,7 @@ impl App {
                 };
                 let edit = egui::TextEdit::multiline(&mut self.draft)
                     .id(edit_id)
-                    .hint_text(RichText::new("Describe the task, / for skills, @ for files").font(writing(14.0)).color(p().faint))
+                    .hint_text(RichText::new(if linked { "Or say what you want done" } else { "Describe the task, / for skills, @ for files" }).font(writing(14.0)).color(p().faint))
                     .font(writing(14.0))
                     .layouter(&mut layouter)
                     .desired_rows(2)
@@ -1422,7 +1423,10 @@ impl App {
                         }
                     });
                 } else {
-                    egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| ui.add(edit));
+                    let edited = egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| ui.add(edit)).inner;
+                    if edited.changed() {
+                        self.take_link(ui, t, edit_id);
+                    }
                 }
                 self.dropped(ui, t, edit_id);
                 self.pasted(ui, t, edit_id);

@@ -191,7 +191,7 @@ impl Detail {
                 }
             }
             if failed && open {
-                fix_retry(ui, app, &only.url, target);
+                fix_retry(ui, app, pull, target);
             }
         });
         let copyable = match log {
@@ -224,7 +224,7 @@ impl Detail {
         };
         footer(ui, rerun, |ui| {
             if open {
-                fix_button(ui, app, pull, &only, target, FixLook::Primary);
+                fix_button(ui, app, pull, &only);
             }
         });
         if copied {
@@ -248,7 +248,7 @@ impl Detail {
                     ui.label(RichText::new(format!("line {line}")).size(12.0).color(p().muted));
                 }
                 if comment.answered {
-                    chip(ui, p().faint, "Resolved");
+                    chip(ui, p().faint, if comment.resolved { "Resolved" } else { "Answered" });
                 }
             });
             if !comment.hunk.is_empty() {
@@ -282,7 +282,7 @@ impl Detail {
                 ui.colored_label(p().bad, error);
                 reopen = !self.replies.get(&id).is_some_and(|reply| reply.contains(text.as_str())) && ui.button("Reopen reply").clicked();
             }
-            fix_retry(ui, app, &only.url, target);
+            fix_retry(ui, app, pull, target);
         });
         if reopen && let Some((text, _, _)) = &state.comment_error {
             add_to_draft(self.replies.entry(id).or_default(), text);
@@ -296,7 +296,7 @@ impl Detail {
         let open = pull.pr.state == "OPEN";
         footer(ui, post, |ui| {
             if open {
-                fix_button(ui, app, pull, &only, target, FixLook::Primary);
+                fix_button(ui, app, pull, &only);
             }
         });
         if send && let Some(reply) = self.replies.get_mut(&id) {
@@ -351,58 +351,42 @@ pub(super) fn merge_fix_warning(app: &App, t: &Thread, number: u64) -> Option<&'
         || app.core.lock().working(&t.id) && t.harness.pull.number == number && t.harness.pull.fixing.is_some()
     {
         Some("A fix is running, so merging now leaves it out.")
+    } else if t.harness.pull.number == number && t.harness.pull.made.is_some() {
+        Some("A fix is ready but not pushed, so merging now leaves it out.")
     } else {
         None
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum FixLook {
-    Primary,
-    Quiet,
-    Word,
-}
-
 /// Sends the failures and open comments in `only` to this branch's thread.
-pub(super) fn fix_button(ui: &mut Ui, app: &mut App, pull: &PullInfo, only: &Pr, target: &Target, look: FixLook) {
-    let label = if look == FixLook::Word { "Fix" } else { "Fix with an agent" };
-    let button = |ink: Color32, fill: Color32| {
-        if look == FixLook::Word {
-            return egui::Button::new(RichText::new(label).size(12.0).color(if fill == p().tint { p().faint } else { p().link })).frame(false);
-        }
-        egui::Button::new((ico(icon::ROBOT).size(14.0).color(ink), RichText::new(label).size(12.5).color(ink)))
-            .corner_radius(8)
-            .min_size(egui::vec2(0.0, 32.0))
-            .fill(fill)
-    };
-    let Some(t) = matching(app, pull) else {
-        ui.add_enabled(false, button(p().muted, p().tint)).on_disabled_hover_text("Open this pull request's branch thread to fix it.");
-        return;
-    };
-    let run = app.core.pull_run(&t.id);
-    let busy = app.core.lock().working(&t.id);
-    let committing = t.uncommitted();
-    if run.preparing || committing || busy && t.harness.pull.of(pull.pr.number).fixing.is_some() {
-        ui.label(RichText::new(if committing && !busy { "Committing…" } else { "Fixing…" }).size(12.0).color(p().agent));
+pub(super) fn fix_button(ui: &mut Ui, app: &mut App, pull: &PullInfo, only: &Pr) {
+    let fixes = Fixes::read(app, pull);
+    if fixes.running {
+        let committing = fixes.thread.as_ref().is_some_and(Thread::uncommitted) && !fixes.busy;
+        ui.label(RichText::new(if committing { "Committing…" } else { "Fixing…" }).size(12.5).color(p().running));
         return;
     }
-    let tip = if busy {
-        "Waiting for the agent to finish"
-    } else if pull.pr.fork {
-        "Send this to the branch's thread. This PR is from a fork, so you review, commit and push the fix"
-    } else {
-        "Send this to the branch's thread. leo commits the fix and you push it"
-    };
-    let styled = if look == FixLook::Primary { button(p().on_accent, p().accent) } else { button(p().text, if busy { p().tint } else { Color32::TRANSPARENT }) };
-    if ui.add_enabled(!busy, styled).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
-        app.core.fix_pull(&t.id, &target.cwd, only, true);
+    let held = fixes.held();
+    let tip = held.unwrap_or(match (&fixes.thread, pull.pr.fork) {
+        (_, true) => "An agent fixes this. The pull request is from a fork, so you review, commit and push the fix",
+        (Some(_), _) => "This branch's agent fixes it and leo commits the fix. You push it",
+        (None, _) => "Starts an agent on this branch to fix it. leo commits the fix and you push it",
+    });
+    let (ink, fill) = if held.is_none() { (p().on_accent, p().accent) } else { (p().muted, p().tint) };
+    let button = egui::Button::new((ico(icon::ROBOT).size(14.0).color(ink), RichText::new("Fix with an agent").size(12.5).color(ink)))
+        .corner_radius(8)
+        .min_size(egui::vec2(0.0, 32.0))
+        .fill(fill);
+    let clicked = ui.add_enabled(held.is_none(), button).on_hover_text(tip).on_disabled_hover_text(tip).clicked();
+    if clicked {
+        start_fix(ui.ctx(), app, pull, only);
     }
 }
 
 /// Offered when the last fix could not read a check's log.
-pub(super) fn fix_retry(ui: &mut Ui, app: &mut App, url: &str, target: &Target) {
-    let Some(t) = app.pull_thread().filter(|_| app.branch_pr().is_some_and(|b| b.url.eq_ignore_ascii_case(url))) else { return };
-    let Some((check, asked)) = app.core.pull_run(&t.id).no_log.filter(|(_, asked)| asked.url.eq_ignore_ascii_case(url)) else { return };
+pub(super) fn fix_retry(ui: &mut Ui, app: &mut App, pull: &PullInfo, target: &Target) {
+    let Some(t) = branch_thread(app, pull) else { return };
+    let Some((check, asked)) = app.core.pull_run(&t.id).no_log.filter(|(_, asked)| asked.url.eq_ignore_ascii_case(&pull.pr.url)) else { return };
     let busy = app.core.lock().working(&t.id);
     let mut logs = None;
     ui.add_space(8.0);
@@ -415,7 +399,8 @@ pub(super) fn fix_retry(ui: &mut Ui, app: &mut App, url: &str, target: &Target) 
         }
     });
     if let Some(logs) = logs {
-        app.core.fix_pull(&t.id, &target.cwd, &asked, logs);
+        let dir = if t.worktree_pending { target.cwd.clone() } else { thread_dir(&app.core.lock(), &t) };
+        app.core.fix_pull(&t.id, &dir, &asked, logs);
     }
 }
 

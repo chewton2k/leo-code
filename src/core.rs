@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod checks;
 pub(crate) mod opinion;
+pub(crate) mod moves;
 mod plan;
 mod provider;
 pub(crate) mod pulls;
@@ -2236,12 +2237,7 @@ impl Core {
         self.update(|st| {
             let enabled = st.settings.prefs(provider).enabled;
             let t = st.thread_mut_if(thread, |t| !t.busy())?;
-            let name = match provider {
-                Provider::Claude => "Claude",
-                Provider::Codex => "Codex",
-                Provider::Copilot => "GitHub Copilot",
-        Provider::Agy => "Antigravity",
-            };
+            let name = provider.spoken();
             if !enabled {
                 t.items.push(Item::new(Kind::Notice, format!("{name} is turned off in Settings")));
                 self.save_thread(t);
@@ -2412,8 +2408,11 @@ impl Core {
     }
 
     pub(crate) fn add_worktree(&self, project: &str, repo: &str, name: &str, base: Option<&str>) -> Result<(String, String), String> {
-        let prefix = self.lock().branch_prefix(project).to_string();
-        let (path, branch) = crate::git::add_worktree_from(repo, name, &prefix, base)?;
+        let (prefix, hooks) = {
+            let st = self.lock();
+            (st.branch_prefix(project).to_string(), !st.unread_fixes.iter().any(|dir| Path::new(dir).starts_with(repo)))
+        };
+        let (path, branch) = crate::git::add_worktree_from(repo, name, &prefix, base, hooks)?;
         if prefix != BRANCH_PREFIX || self.lock().worktree_branches.contains_key(&path) {
             self.update(|st| {
                 if prefix == BRANCH_PREFIX {
@@ -2530,6 +2529,9 @@ impl Core {
                 core.end_turn(&id, turn, TurnEnd::SendFailed(format!("Could not restore the worktree: {error}")));
                 false
             });
+            if prepared {
+                core.mark_fix(&id);
+            }
             if !prepared || !core.set_up_worktree(&id, turn) {
                 core.wake(&id);
                 return;
@@ -4362,12 +4364,7 @@ fn handoff(t: &Thread, resend: Option<&str>) -> String {
 }
 
 fn wrap_handoff(provider: Provider, body: &str) -> String {
-    let name = match provider {
-        Provider::Claude => "Claude",
-        Provider::Codex => "Codex",
-        Provider::Copilot => "GitHub Copilot",
-        Provider::Agy => "Antigravity",
-    };
+    let name = provider.spoken();
     let header = format!("[Earlier in this thread, with {name}. Carried over by leo; the new request follows after the line.]\n");
     let suffix = "\n---";
     let body: String = body.chars().take(HANDOFF_CAP - header.len() - suffix.len()).collect();

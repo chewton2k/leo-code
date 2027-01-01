@@ -24,6 +24,8 @@ pub(crate) struct Session {
     pub dismissed: HashMap<usize, HashSet<usize>>,
     pub sent_fixes: HashMap<usize, HashMap<usize, (String, u64)>>,
     pub posting: bool,
+    pub acting: Option<PullEdit>,
+    pub acted: Option<(PullEdit, Result<(), String>)>,
     pub posted: HashMap<usize, String>,
     pub failed_post: Option<(Preview, String)>,
     pub comment_posted: Option<(String, Option<u64>)>,
@@ -43,6 +45,17 @@ pub(crate) struct Edit {
     pub body: String,
     pub error: String,
     pub tick: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PullEdit {
+    Approve(String),
+    AskChanges(String),
+    AskReview(String),
+    Update,
+    Draft(bool),
+    Open(bool),
+    Resolve(u64, bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1082,6 +1095,56 @@ fn comment_request(pr: &crate::git::Pr, current: &PullInfo, body: &str, reply_to
     Ok(("POST", path, json!({"body": body})))
 }
 
+fn act_request(act: &PullEdit, shown: &PullInfo, current: &PullInfo) -> Result<(&'static str, String, Value), String> {
+    let pr = &shown.pr;
+    let (_, owner, repo) = github::repo_of(&pr.url).ok_or("Invalid pull request link.")?;
+    if current.pr.number != pr.number || current.pr.url != pr.url {
+        return Err("This folder now points to a different repository.".into());
+    }
+    let open = current.pr.state == "OPEN";
+    let wanted = if matches!(act, PullEdit::Open(true)) { current.pr.state == "CLOSED" } else { open };
+    if !wanted {
+        return Err("This pull request changed on GitHub. Look at it again first.".into());
+    }
+    let pulls = format!("repos/{owner}/{repo}/pulls/{}", pr.number);
+    let same_head = || if current.pr.head == pr.head { Ok(()) } else { Err("This pull request has new commits. Look at them first.".to_string()) };
+    let graph = |call: &str, input: &str, id: &str| {
+        if id.is_empty() {
+            return Err("GitHub did not say enough about this to change it. Refresh and try again.".to_string());
+        }
+        Ok(("POST", "graphql".to_string(), json!({"query": format!("mutation($id:ID!){{{call}(input:{{{input}:$id}}){{clientMutationId}}}}"), "variables": {"id": id}})))
+    };
+    match act {
+        PullEdit::Approve(body) | PullEdit::AskChanges(body) => {
+            same_head()?;
+            let asks = matches!(act, PullEdit::AskChanges(_));
+            if current.mine {
+                return Err("You opened this pull request, so someone else has to review it.".into());
+            }
+            if *body != github::post_text(body, 32_000) || asks && body.is_empty() {
+                return Err("Check the comment text before posting.".into());
+            }
+            let event = if asks { "REQUEST_CHANGES" } else { "APPROVE" };
+            Ok(("POST", format!("{pulls}/reviews"), json!({"event": event, "commit_id": pr.head, "body": body})))
+        }
+        PullEdit::AskReview(who) if github::is_login(who) && !who.eq_ignore_ascii_case(&current.author) => {
+            Ok(("POST", format!("{pulls}/requested_reviewers"), json!({"reviewers": [who]})))
+        }
+        PullEdit::AskReview(_) => Err("That person cannot review this pull request.".into()),
+        PullEdit::Update => {
+            same_head()?;
+            Ok(("PUT", format!("{pulls}/update-branch"), json!({"expected_head_sha": pr.head})))
+        }
+        PullEdit::Draft(true) => graph("convertPullRequestToDraft", "pullRequestId", &current.standing.id),
+        PullEdit::Draft(false) => graph("markPullRequestReadyForReview", "pullRequestId", &current.standing.id),
+        PullEdit::Open(open) => Ok(("PATCH", pulls, json!({"state": if *open { "open" } else { "closed" }}))),
+        PullEdit::Resolve(id, done) => {
+            let thread = current.pr.comments.iter().find(|c| c.id == *id).ok_or("That comment is no longer on this pull request.")?;
+            graph(if *done { "resolveReviewThread" } else { "unresolveReviewThread" }, "threadId", &thread.thread)
+        }
+    }
+}
+
 fn edit_request(shown: &PullInfo, current: &PullInfo, title: &str, body: &str) -> Result<(String, Value), String> {
     let pr = &shown.pr;
     let (_, owner, repo) = github::repo_of(&pr.url).ok_or("Invalid pull request link.")?;
@@ -1166,6 +1229,30 @@ impl Core {
                 }
                 Err(error) => s.failed_post = Some((preview, error)),
             }
+            drop(s);
+            (core.repaint)();
+        });
+        true
+    }
+
+    pub(crate) fn act_on_pull(self: &Arc<Self>, target: Target, pull: Arc<PullInfo>, act: PullEdit) -> bool {
+        let session = self.pull_session(&target.project, &pull.pr.url);
+        {
+            let mut s = session.lock().unwrap();
+            if s.posting {
+                return false;
+            }
+            (s.posting, s.acting, s.acted) = (true, Some(act.clone()), None);
+        }
+        let core = self.clone();
+        std::thread::spawn(move || {
+            let result = github::pull_view(&target.cwd, Some(pull.pr.number)).and_then(|current| {
+                let (method, path, data) = act_request(&act, &pull, &current)?;
+                let host = github::repo_of(&pull.pr.url).ok_or("Invalid pull request link.")?.0;
+                github::submit(&target.cwd, host, method, &path, &data).map(drop)
+            });
+            let mut s = session.lock().unwrap();
+            (s.posting, s.acting, s.acted) = (false, None, Some((act, result)));
             drop(s);
             (core.repaint)();
         });
@@ -1435,6 +1522,45 @@ mod tests {
         current.mine = true;
         current.body = "Another edit".into();
         assert!(draft.request(&a, &current).is_err());
+    }
+
+    #[test]
+    fn review_and_state_changes_match_what_the_person_saw() {
+        let mut shown = pull();
+        (shown.pr.state, shown.author) = ("OPEN".into(), "sam".into());
+        let mut now = shown.clone();
+        now.standing.id = "PR_1".into();
+        now.pr.comments = vec![crate::github::Comment { id: 7, path: "a.rs".into(), thread: "T_7".into(), ..Default::default() }];
+        let ask = |act: PullEdit, now: &PullInfo| act_request(&act, &shown, now);
+        assert_eq!(ask(PullEdit::Approve(String::new()), &now), Ok(("POST", "repos/team/repo/pulls/42/reviews".into(), json!({"event": "APPROVE", "commit_id": "abc", "body": ""}))));
+        assert_eq!(ask(PullEdit::AskChanges("Add a test".into()), &now).unwrap().2["event"], "REQUEST_CHANGES");
+        assert!(ask(PullEdit::AskChanges(String::new()), &now).is_err() && ask(PullEdit::Approve("ping @team".into()), &now).is_err());
+        assert_eq!(ask(PullEdit::AskReview("maya".into()), &now), Ok(("POST", "repos/team/repo/pulls/42/requested_reviewers".into(), json!({"reviewers": ["maya"]}))));
+        assert!(["sam", "a/b", ""].iter().all(|who| ask(PullEdit::AskReview((*who).into()), &now).is_err()));
+        assert_eq!(ask(PullEdit::Update, &now), Ok(("PUT", "repos/team/repo/pulls/42/update-branch".into(), json!({"expected_head_sha": "abc"}))));
+        assert_eq!(ask(PullEdit::Open(false), &now), Ok(("PATCH", "repos/team/repo/pulls/42".into(), json!({"state": "closed"}))));
+        assert!(ask(PullEdit::Open(true), &now).is_err());
+        for (act, call, id) in [
+            (PullEdit::Draft(true), "convertPullRequestToDraft(input:{pullRequestId:$id})", "PR_1"),
+            (PullEdit::Draft(false), "markPullRequestReadyForReview(input:{pullRequestId:$id})", "PR_1"),
+            (PullEdit::Resolve(7, true), "resolveReviewThread(input:{threadId:$id})", "T_7"),
+            (PullEdit::Resolve(7, false), "unresolveReviewThread(input:{threadId:$id})", "T_7"),
+        ] {
+            let (_, path, data) = ask(act, &now).unwrap();
+            assert!(path == "graphql" && data["query"].as_str().unwrap().contains(call) && data["variables"]["id"] == id, "{data}");
+        }
+        assert!(ask(PullEdit::Resolve(9, true), &now).is_err());
+        now.pr.head = "new".into();
+        assert!(ask(PullEdit::Approve(String::new()), &now).is_err() && ask(PullEdit::Update, &now).is_err());
+        now.pr.head = "abc".into();
+        now.mine = true;
+        assert!(ask(PullEdit::Approve(String::new()), &now).is_err());
+        now.pr.state = "CLOSED".into();
+        assert!(ask(PullEdit::Open(true), &now).is_ok() && ask(PullEdit::Draft(true), &now).is_err());
+        now.pr.state = "MERGED".into();
+        assert!(ask(PullEdit::Open(true), &now).is_err() && ask(PullEdit::Open(false), &now).is_err());
+        now.pr.url = "https://github.com/team/other/pull/42".into();
+        assert!(ask(PullEdit::Open(true), &now).is_err());
     }
 
     #[test]

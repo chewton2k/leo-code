@@ -47,6 +47,7 @@ mod remote_view;
 mod repos;
 mod review;
 mod shells;
+mod ship;
 mod activity;
 mod animals;
 mod sections;
@@ -194,6 +195,7 @@ pub struct App {
     issues: Option<issues::Issues>,
     /// Project -> the issue or pull request its next thread starts from.
     picked: HashMap<String, crate::github::Picked>,
+    links: HashMap<String, issues::Link>,
     cloning: Option<import::Cloning>,
     sidebar_hidden: bool,
     zoom: f32,
@@ -201,6 +203,8 @@ pub struct App {
     row_fields: (bool, bool, bool),
     pinned_at: Option<(String, Instant)>,
     settle_job: Option<Job<Vec<String>>>,
+    move_ask: Option<carry::MoveAsk>,
+    move_job: Option<Job<Result<crate::core::moves::Moved, String>>>,
     /// Turn last viewed per thread this session; a finished turn beyond it is unread.
     seen_turn: std::collections::HashMap<String, u64>,
     toasts: Vec<Toast>,
@@ -223,6 +227,8 @@ pub struct App {
     review: diff::Review,
     bringing: bool,
     pulling: bool,
+    shipping: Option<ship::Run>,
+    shipped: Option<ship::Shipped>,
     conflicts: Conflicts,
     second: Option<(Provider, String, String)>,
     compare: Option<compare::Compare>,
@@ -241,6 +247,7 @@ pub struct App {
     update_wanted: bool,
     auth_shells: HashSet<u64>,
     recheck_providers_due: bool,
+    first_run: thread::FirstRun,
     focus_composer: bool,
     escape_text_edit: Option<egui::Id>,
     models_requested: bool,
@@ -472,9 +479,12 @@ impl App {
             import: None,
             issues: None,
             picked: HashMap::new(),
+            links: HashMap::new(),
             cloning: None,
             sidebar_hidden: false,
             settle_job: None,
+            move_ask: None,
+            move_job: None,
             seen_turn,
             zoom: 1.0,
             row_fields: (true, true, false),
@@ -501,6 +511,8 @@ impl App {
             review: Default::default(),
             bringing: false,
             pulling: false,
+            shipping: None,
+            shipped: None,
             conflicts: Default::default(),
             second: None,
             compare: None,
@@ -518,6 +530,7 @@ impl App {
             update_wanted: false,
             auth_shells: Default::default(),
             recheck_providers_due: false,
+            first_run: Default::default(),
             focus_composer: true,
             escape_text_edit: None,
             models_requested: false,
@@ -868,6 +881,9 @@ impl App {
         if composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return;
         }
+        if self.send_link(false) {
+            return;
+        }
         let text = composer::expand_pastes(self.draft.trim(), &self.pastes);
         if text.is_empty() && !composer::has_images(self.draft_key()) {
             return;
@@ -995,6 +1011,9 @@ impl App {
             return;
         }
         self.sync_draft();
+        if self.send_link(true) {
+            return;
+        }
         if composer::has_images(self.draft_key()) || composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 || composer::is_leo_command(&self.draft) {
             self.send();
             return;
@@ -1695,6 +1714,7 @@ impl eframe::App for App {
         self.poll_cloning();
         self.import_ui(&ctx);
         self.issues_ui(&ctx);
+        self.poll_links(&ctx);
         self.sidebar(ui);
         self.hold_view(&ctx);
         self.sync_draft();

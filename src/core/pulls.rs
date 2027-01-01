@@ -1,6 +1,6 @@
 use super::*;
 use crate::git::{CheckState, Pr};
-use crate::state::{Fixing, PullWatch};
+use crate::state::{Fixing, Made, PullWatch};
 
 const TICK: Duration = Duration::from_secs(20);
 /// Checks can appear a moment after a push, so a green commit has to stay green this long.
@@ -13,6 +13,9 @@ const COMMIT_READS: u32 = 6;
 pub struct PullRun {
     pub preparing: bool,
     pub merging: bool,
+    pub pushing: bool,
+    pub wants: (bool, Vec<u64>),
+    pushed: Option<Result<(), String>>,
     /// The check whose log could not be read.
     pub no_log: Option<(String, Pr)>,
     checking: bool,
@@ -70,7 +73,7 @@ fn committed_notice(repo: &str, dir: &str, pr: &Pr, made: &str, files: &[String]
         crate::github::one_line(&named, 300),
     );
     match crate::git::push_command(repo, pr, made) {
-        Ok(command) => said.push_str(&format!("run this in a terminal (it skips Git hooks, which the fix could have changed):\n{command}")),
+        Ok(command) => said.push_str(&format!("press Push on the pull request page, or run this in a terminal (it skips Git hooks, which the fix could have changed):\n{command}")),
         Err(why) => said.push_str(&format!("push {} yourself. {why}.", pr.branch)),
     }
     if merge {
@@ -142,9 +145,82 @@ pub fn may_fix_alone(t: &Thread, pr: &Pr) -> bool {
     may_watch(t) && !pr.fork
 }
 
+fn wants(pr: &Pr) -> (bool, Vec<u64>) {
+    (pr.count(CheckState::Failed) > 0, pr.open_comments(false).iter().map(|c| c.id).collect())
+}
+
+fn fixing(t: &Thread, pr: &Pr, merge: bool) -> Fixing {
+    let (checks, comments) = wants(pr);
+    Fixing { turn: t.turn + 1, from: (!pr.fork).then(|| pr.head.clone()), merge, checks, comments }
+}
+
 impl Core {
     pub fn pull_run(&self, thread: &str) -> PullRun {
         self.pulls.lock().unwrap().get(thread).cloned().unwrap_or_default()
+    }
+
+    pub fn ship_hooks(&self, dir: &str) -> Result<bool, String> {
+        self.settle_fixes(dir, None);
+        let preparing: Vec<String> = self.pulls.lock().unwrap().iter().filter(|(_, run)| run.preparing).map(|(id, _)| id.clone()).collect();
+        let (fixing, unread, here, fork): (Vec<String>, Vec<String>, Vec<String>, bool) = {
+            let st = self.lock();
+            let settled = || st.threads.iter().filter(|t| !t.worktree_pending);
+            let here = || settled().filter(|t| thread_dir(&st, t) == dir);
+            (
+                settled().filter(|t| t.fix_pending() || preparing.contains(&t.id)).map(|t| thread_dir(&st, t)).collect(),
+                st.unread_fixes.iter().cloned().collect(),
+                here().map(|t| t.id.clone()).collect(),
+                here().any(|t| t.harness.from.as_ref().is_some_and(|from| from.fork)),
+            )
+        };
+        if fixing.iter().any(|other| crate::git::same_checkout(dir, other)) {
+            return Err("A fix is still being made in this folder. Wait for leo to commit it.".into());
+        }
+        let foreign = || crate::git::current_branch(dir).is_none_or(|branch| branch.starts_with(crate::git::FORK_BRANCH));
+        Ok(!fork && !foreign() && !unread.iter().any(|other| crate::git::same_checkout(dir, other)) && !here.iter().any(|id| self.runs_foreign_code(id)))
+    }
+
+    pub(crate) fn mark_fix(&self, thread: &str) {
+        self.update(|st| {
+            let Some(dir) = st.thread(thread).filter(|t| t.fixing()).map(|t| thread_dir(st, t)) else { return };
+            st.unread_fixes.retain(|dir| Path::new(dir).is_dir());
+            if st.unread_fixes.insert(dir) {
+                self.store.save_meta(st);
+            }
+        });
+    }
+
+    pub fn settle_fixes(&self, dir: &str, pr: Option<&Pr>) {
+        let (made, unread): (Vec<(String, u64, String)>, Vec<String>) = {
+            let st = self.lock();
+            let here = st.threads.iter().filter(|t| thread_dir(&st, t) == dir);
+            let waiting = |dir: &String| st.threads.iter().any(|t| t.fixing() && (t.busy() || t.uncommitted()) && thread_dir(&st, t) == *dir);
+            (
+                here.filter_map(|t| Some((t.id.clone(), t.harness.pull.number, t.harness.pull.made.as_ref()?.commit.clone()))).collect(),
+                st.unread_fixes.iter().filter(|dir| !waiting(dir)).cloned().collect(),
+            )
+        };
+        for (thread, number, commit) in made {
+            let over = pr.is_some_and(|pr| {
+                pr.number == number && (pr.state != "OPEN" || crate::git::holds(dir, &format!("refs/heads/{}", pr.branch), &commit) == Ok(false))
+            });
+            if over || crate::git::holds(dir, "refs/remotes", &commit) == Ok(true) {
+                self.forget_made(&thread, number, &commit);
+            }
+        }
+        let read: Vec<String> = unread.into_iter().filter(|other| crate::git::same_checkout(dir, other) && crate::git::all_pushed(other)).collect();
+        if !read.is_empty() {
+            self.update(|st| {
+                st.unread_fixes.retain(|dir| !read.contains(dir));
+                self.store.save_meta(st);
+            });
+        }
+    }
+
+    fn forget_made(&self, thread: &str, number: u64, commit: &str) {
+        self.set_pull_watch(thread, number, |w| {
+            w.made.take_if(|made| made.commit == commit);
+        });
     }
 
     fn run_pull<T>(&self, thread: &str, change: impl FnOnce(&mut PullRun) -> T) -> T {
@@ -199,15 +275,16 @@ impl Core {
 
     /// Commit what a fix that ended well changed; the person pushes it. False when there is none, so the pull request can be stepped on.
     fn commit_fix(&self, thread: &str, dir: &str, pr: &Pr) -> bool {
-        let (repo, turn, from, was_merging) = {
+        let (repo, turn, from, was_merging, checks, comments) = {
             let st = self.lock();
             let Some(t) = st.thread(thread).filter(|t| t.uncommitted()) else { return false };
             if !free(&st, t) {
                 return true;
             }
             let fix = t.harness.pull.fixing.clone().unwrap_or_default();
-            (st.project(&t.project).map(|p| p.path.clone()).unwrap_or_default(), fix.turn, fix.from.unwrap_or_default(), fix.merge)
+            (st.project(&t.project).map(|p| p.path.clone()).unwrap_or_default(), fix.turn, fix.from.unwrap_or_default(), fix.merge, fix.checks, fix.comments)
         };
+        self.mark_fix(thread);
         let said = match crate::git::commit_fix(&repo, dir, pr, &from) {
             Ok(None) if was_merging => {
                 self.set_pull_watch(thread, pr.number, |w| w.merge = true);
@@ -225,6 +302,7 @@ impl Core {
                     }
                     w.committed = pr.head.clone();
                     w.fixed_turns.push(turn);
+                    w.made = Some(Made { commit: made.clone(), checks, comments, files: files.len() });
                 });
                 committed_notice(&repo, dir, pr, &made, &files, merge)
             }
@@ -341,7 +419,7 @@ impl Core {
             };
             let checked = if pr.fork { Ok(()) } else { crate::git::check_fix(&repo, &dir, &pr) };
             let start = match checked {
-                Ok(()) => core.begin_fix(&thread, &pr, request, false, false),
+                Ok(()) => core.begin_fix(&thread, &Pr { checks: vec![], comments: vec![], ..pr.clone() }, request, false, false),
                 Err(why) => {
                     core.notice(&thread, format!("Could not start the fix: {}.", crate::github::one_line(&why, 300)));
                     None
@@ -356,14 +434,71 @@ impl Core {
     }
 
     pub fn fix_in_new_copy(self: &Arc<Self>, thread: &str, pr: &Pr, finding: &str) {
-        self.edit(thread, |t| {
-            t.harness.pull = PullWatch {
-                number: pr.number,
-                fixing: Some(Fixing { turn: t.turn + 1, from: (!pr.fork).then(|| pr.head.clone()), merge: false }),
-                ..Default::default()
-            };
+        self.send_fix(thread, &Pr { checks: vec![], comments: vec![], ..pr.clone() }, &crate::github::finding_request(pr.number, finding));
+    }
+
+    fn send_fix(self: &Arc<Self>, thread: &str, pr: &Pr, request: &str) {
+        let claimed = self.update(|st| {
+            let Some(t) = st.thread_mut(thread).filter(|t| t.turn == 0 && !t.busy() && t.queue.is_empty()) else { return false };
+            t.harness.pull = PullWatch { number: pr.number, fixing: Some(fixing(t, pr, false)), ..Default::default() };
+            self.save_thread(t);
+            self.store.save_meta(st);
+            true
         });
-        self.send(thread, &crate::github::finding_request(pr.number, finding));
+        if claimed {
+            self.send(thread, request);
+        } else {
+            self.notice(thread, "The fix did not start, because this thread was given other work first.");
+        }
+    }
+
+    pub fn fix_pull_in_new_copy(self: &Arc<Self>, thread: &str, dir: &str, pr: &Pr) {
+        let (core, thread, dir, pr) = (self.clone(), thread.to_string(), dir.to_string(), pr.clone());
+        self.run_pull(&thread, |run| (run.preparing, run.wants) = (true, wants(&pr)));
+        std::thread::spawn(move || {
+            let logs = crate::github::failed_logs(&dir, &pr).unwrap_or_else(|check| {
+                core.notice(&thread, format!("GitHub did not send the {} log, so the fix starts without it.", crate::github::one_line(&check, 80)));
+                crate::github::no_logs(&pr)
+            });
+            core.send_fix(&thread, &pr, &crate::github::fix_request(&pr, &logs, false));
+            core.run_pull(&thread, |run| run.preparing = false);
+        });
+    }
+
+    pub fn push_fix(self: &Arc<Self>, thread: &str, pr: &Pr) -> bool {
+        let found = {
+            let st = self.lock();
+            st.thread(thread).filter(|t| !pr.fork && may_watch(t) && t.harness.pull.number == pr.number && t.harness.pull.committed == pr.head).and_then(|t| {
+                Some((st.project(&t.project)?.path.clone(), t.harness.pull.made.clone()?.commit))
+            })
+        };
+        let Some((repo, made)) = found else { return false };
+        if self.run_pull(thread, |run| run.merging || run.preparing || std::mem::replace(&mut run.pushing, true)) {
+            return false;
+        }
+        let (core, thread, pr) = (self.clone(), thread.to_string(), pr.clone());
+        std::thread::spawn(move || {
+            let kept = crate::git::holds(&repo, &format!("refs/heads/{}", pr.branch), &made);
+            let pushed = match &kept {
+                Ok(true) => crate::git::push_fix(&repo, &pr, &made),
+                Ok(false) => Err("the fix is no longer on this branch, so nothing was pushed".into()),
+                Err(why) => Err(why.clone()),
+            };
+            if pushed.is_ok() || kept == Ok(false) {
+                core.forget_made(&thread, pr.number, &made);
+            }
+            let said = match &pushed {
+                Ok(()) => format!("Pushed the fix to {} as {}", pr.branch, made.get(..7).unwrap_or(&made)),
+                Err(why) => format!("Could not push the fix: {}", crate::github::one_line(why, 300)),
+            };
+            core.notice(&thread, said);
+            core.run_pull(&thread, |run| (run.pushing, run.pushed) = (false, Some(pushed)));
+        });
+        true
+    }
+
+    pub fn take_pushed(&self, thread: &str) -> Option<Result<(), String>> {
+        self.pulls.lock().unwrap().get_mut(thread)?.pushed.take()
     }
 
     fn fix(self: &Arc<Self>, thread: &str, dir: &str, pr: &Pr, logs: bool, auto: bool) -> bool {
@@ -377,6 +512,10 @@ impl Core {
             let st = self.lock();
             st.thread(thread).and_then(|t| st.project(&t.project)).map(|p| p.path.clone()).unwrap_or_default()
         };
+        self.run_pull(thread, |run| run.wants = wants(pr));
+        if !auto && !pr.fork {
+            let _ = crate::git::catch_up(&repo, dir, pr);
+        }
         // leo never commits for a fork, so there is nothing to protect in its folder.
         if !pr.fork && let Err(why) = crate::git::check_fix(&repo, dir, pr) {
             self.run_pull(thread, |run| run.preparing = false);
@@ -419,7 +558,9 @@ impl Core {
             let before = t.harness.pull.clone();
             let mut watch = before.of(pr.number);
             if mark_tried {
-                watch.tried_head = pr.head.clone();
+                if auto || pr.count(CheckState::Failed) > 0 {
+                    watch.tried_head = pr.head.clone();
+                }
                 for c in pr.open_comments(auto) {
                     if !watch.tried_comments.contains(&c.id) {
                         watch.tried_comments.push(c.id);
@@ -451,7 +592,7 @@ impl Core {
             if t.harness.goal.take().is_some() {
                 t.items.push(Item::new(Kind::Notice, "Cleared the goal before fixing, so its check command does not run on unreviewed changes."));
             }
-            t.harness.pull.fixing = Some(Fixing { turn: t.turn + 1, from: (!pr.fork).then(|| pr.head.clone()), merge: merge && !pr.fork });
+            t.harness.pull.fixing = Some(fixing(t, pr, merge && !pr.fork));
             let start = self.start_request(t, ("", None), request, vec![]);
             self.save_thread(t);
             self.store.save_meta(st);
@@ -829,6 +970,151 @@ mod tests {
         assert!(out.status.success(), "{command}: {}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(rig.on_github(), made);
         assert!(!Path::new(&ran).exists(), "the command ran a hook");
+    }
+
+    #[test]
+    fn the_push_button_sends_exactly_the_fix_once_and_never_overwrites() {
+        let rig = Rig::new();
+        rig.core.edit(&rig.id, |t| t.harness.pull.fixing = Some(Fixing { turn: t.turn, from: Some(rig.pr.head.clone()), checks: true, comments: vec![7], ..Default::default() }));
+        rig.write("b.rs");
+        rig.commit(&rig.pr);
+        let made = run(&rig.folder, &["rev-parse", "HEAD"]);
+        let waiting = || rig.core.lock().thread(&rig.id).unwrap().harness.pull.made.clone();
+        assert_eq!(waiting(), Some(Made { commit: made.clone(), checks: true, comments: vec![7], files: 1 }));
+        let ran = rig.at("hooked");
+        script(&rig.at("repo/tools/hooks/pre-push"), &format!("touch '{ran}'"));
+        run(&rig.at("repo"), &["config", "core.hooksPath", "tools/hooks"]);
+        let pushed = || {
+            for _ in 0..200 {
+                if let Some(done) = rig.core.take_pushed(&rig.id) {
+                    return done;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            panic!("the push never ended");
+        };
+        for other in [Pr { fork: true, ..rig.pr.clone() }, Pr { head: "b".repeat(40), ..rig.pr.clone() }, Pr { number: 43, ..rig.pr.clone() }] {
+            assert!(!rig.core.push_fix(&rig.id, &other));
+        }
+        let theirs = rig.at("theirs");
+        run(&rig.at(""), &["clone", "-q", "-b", "fix", &rig.at("orbit/web.git"), &theirs]);
+        std::fs::write(format!("{theirs}/c.rs"), "c\n").unwrap();
+        run(&theirs, &["add", "-A"]);
+        run(&theirs, &["commit", "-qm", "theirs"]);
+        run(&theirs, &["push", "-q", "origin", "fix"]);
+        let newer = rig.on_github();
+        assert!(rig.core.push_fix(&rig.id, &rig.pr));
+        assert!(pushed().is_err());
+        assert_eq!((rig.on_github(), waiting().is_some()), (newer, true), "a commit someone else pushed stays");
+
+        run(&theirs, &["push", "-q", "--force", "origin", &format!("{}:fix", rig.pr.head)]);
+        assert!(rig.core.push_fix(&rig.id, &rig.pr));
+        assert_eq!(pushed(), Ok(()));
+        assert_eq!((rig.on_github(), waiting()), (made, None));
+        assert!(!Path::new(&ran).exists(), "the push ran a hook");
+        assert!(!rig.core.push_fix(&rig.id, &rig.pr), "it is pushed once");
+    }
+
+    #[test]
+    fn a_fix_thrown_away_by_hand_is_not_pushed_and_stops_waiting() {
+        let rig = Rig::new();
+        rig.core.edit(&rig.id, |t| t.harness.pull.fixing = Some(Fixing { turn: t.turn, from: Some(rig.pr.head.clone()), checks: true, ..Default::default() }));
+        rig.write("b.rs");
+        rig.commit(&rig.pr);
+        assert_eq!(rig.core.ship_hooks(&rig.folder), Ok(false), "a fix is waiting here");
+        let waits = || rig.core.lock().thread(&rig.id).unwrap().harness.pull.clone();
+        rig.core.set_pull_watch(&rig.id, 42, |w| w.set_fix(true));
+        assert_eq!((waits().fix, waits().committed), (true, rig.pr.head.clone()), "the switch keeps a fix that waits for its push");
+        rig.core.settle_fixes(&rig.folder, Some(&rig.pr));
+        assert!(waits().made.is_some());
+        let git_dir = rig.at("repo/.git");
+        std::fs::rename(&git_dir, rig.at("away")).unwrap();
+        assert!(rig.core.push_fix(&rig.id, &rig.pr));
+        let until = Instant::now() + Duration::from_secs(5);
+        while rig.core.take_pushed(&rig.id).is_none() {
+            assert!(Instant::now() < until, "the push never ended");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        std::fs::rename(rig.at("away"), &git_dir).unwrap();
+        assert!(waits().made.is_some(), "Git failing to answer does not lose the fix");
+        rig.core.edit(&rig.id, |t| t.harness = Default::default());
+        assert_eq!(rig.core.ship_hooks(&rig.folder), Ok(false), "a later message or a rewind does not make it read");
+        rig.core.edit(&rig.id, |t| t.harness.pull = PullWatch { number: 42, committed: rig.pr.head.clone(), made: Some(Made { commit: run(&rig.folder, &["rev-parse", "HEAD"]), ..Default::default() }), ..Default::default() });
+        run(&rig.folder, &["reset", "-q", "--hard", &rig.pr.head]);
+        let before = rig.on_github();
+        assert!(rig.core.push_fix(&rig.id, &rig.pr));
+        let until = Instant::now() + Duration::from_secs(5);
+        let said = loop {
+            if let Some(done) = rig.core.take_pushed(&rig.id) {
+                break done;
+            }
+            assert!(Instant::now() < until, "the push never ended");
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert!(said.unwrap_err().contains("no longer on this branch"));
+        assert_eq!(rig.on_github(), before);
+        assert!(rig.core.lock().thread(&rig.id).unwrap().harness.pull.made.is_none());
+    }
+
+    #[test]
+    fn a_fix_stops_waiting_once_it_is_on_github_or_its_pull_request_is_over() {
+        for over in [false, true] {
+            let rig = Rig::new();
+            rig.write("b.rs");
+            rig.commit(&rig.pr);
+            if !over {
+                run(&rig.folder, &["push", "-q", "origin", "HEAD:fix"]);
+            }
+            let pr = Pr { state: if over { "MERGED" } else { "OPEN" }.into(), ..rig.pr.clone() };
+            rig.core.settle_fixes(&rig.folder, Some(&pr));
+            assert!(rig.core.lock().thread(&rig.id).unwrap().harness.pull.made.is_none());
+            assert_eq!(rig.core.ship_hooks(&rig.folder), Ok(!over), "what nobody read still runs no hooks");
+        }
+    }
+
+    #[test]
+    fn a_fix_in_a_new_copy_starts_only_in_an_untouched_thread() {
+        let dir = TestDir::new();
+        let core = dir.core();
+        let project = core.open_project(dir.0.to_str().unwrap());
+        for used in [true, false] {
+            let id = core.new_thread(&project, Provider::Claude, "default", None);
+            core.edit(&id, |t| {
+                t.worktree_pending = true;
+                if used {
+                    t.queue = vec!["Something else first".into()];
+                }
+            });
+            core.fix_in_new_copy(&id, &pr(CheckState::Passed), "Fix it");
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!((t.fixing(), t.items.iter().any(|i| i.kind == Kind::Notice && i.text.contains("did not start"))), (!used, used));
+            assert_eq!(t.queue.iter().any(|q| q == "Something else first"), used);
+        }
+    }
+
+    #[test]
+    fn a_fix_first_catches_a_clean_folder_up_with_github() {
+        let rig = Rig::new();
+        let theirs = rig.at("theirs");
+        run(&rig.at(""), &["clone", "-q", "-b", "fix", &rig.at("orbit/web.git"), &theirs]);
+        std::fs::write(format!("{theirs}/c.rs"), "c\n").unwrap();
+        run(&theirs, &["add", "-A"]);
+        run(&theirs, &["commit", "-qm", "updated from main"]);
+        run(&theirs, &["push", "-q", "origin", "fix"]);
+        let now = Pr { head: rig.on_github(), ..rig.pr.clone() };
+        let (repo, head) = (rig.at("repo"), || run(&rig.folder, &["rev-parse", "HEAD"]));
+        rig.write("mine.rs");
+        assert!(crate::git::catch_up(&repo, &rig.folder, &now).is_err());
+        assert_eq!(head(), rig.pr.head, "unsaved work is left alone");
+        std::fs::remove_file(format!("{}/mine.rs", rig.folder)).unwrap();
+        assert_eq!(crate::git::catch_up(&repo, &rig.folder, &now), Ok(()));
+        assert_eq!(head(), now.head);
+        assert_eq!(crate::git::check_fix(&repo, &rig.folder, &now), Ok(()));
+        run(&rig.folder, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        let own = head();
+        let _ = crate::git::catch_up(&repo, &rig.folder, &now);
+        assert_eq!(head(), own, "a local commit stays");
     }
 
     #[test]

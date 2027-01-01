@@ -239,6 +239,10 @@ pub fn has_data(text: &str) -> bool {
     text.contains(TAG) && parts(text).iter().any(|p| matches!(p, Part::Data { .. }))
 }
 
+pub fn on_github(url: &str) -> bool {
+    url.strip_prefix("https://").and_then(|rest| rest.split('/').next()).is_some_and(|host| host.contains("github") || host.ends_with(".ghe.com"))
+}
+
 /// The message as the person sees it: each copied text is only its title.
 pub fn shown(text: &str) -> std::borrow::Cow<'_, str> {
     if !has_data(text) {
@@ -263,6 +267,9 @@ pub struct Comment {
     pub times: Vec<Option<i64>>,
     /// The end of the diff hunk the first comment points at.
     pub hunk: String,
+    pub thread: String,
+    pub resolved: bool,
+    pub can_resolve: bool,
 }
 
 impl Comment {
@@ -312,7 +319,7 @@ pub fn renamed(url: &str) -> Option<String> {
 }
 
 const THREADS: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
-reviewThreads(last:50){nodes{isResolved path line first:comments(first:1){nodes{databaseId diffHunk}} comments(last:10){totalCount nodes{databaseId body createdAt viewerDidAuthor authorAssociation author{login}}}}}
+reviewThreads(last:50){nodes{id isResolved viewerCanResolve viewerCanUnresolve path line first:comments(first:1){nodes{databaseId diffHunk}} comments(last:10){totalCount nodes{databaseId body createdAt viewerDidAuthor authorAssociation author{login}}}}}
 latestReviews(last:20){nodes{databaseId state body submittedAt authorAssociation author{login} commit{oid}}}}}}";
 
 pub fn comments(cwd: &str, pr: &Pr) -> Result<Vec<Comment>, String> {
@@ -343,6 +350,9 @@ fn parse_comments(json: &str, head: &str) -> Result<Vec<Comment>, String> {
             said: nodes.iter().map(said).collect(),
             times: nodes.iter().map(at).collect(),
             hunk: hunk_end(t["first"]["nodes"][0]["diffHunk"].as_str().unwrap_or_default()),
+            thread: text(&t["id"]),
+            resolved: t["isResolved"] == true,
+            can_resolve: t[if t["isResolved"] == true { "viewerCanUnresolve" } else { "viewerCanResolve" }] == true,
         })
     });
     let reviews = pull["latestReviews"]["nodes"].as_array().into_iter().flatten().filter(|r| r["state"] == "CHANGES_REQUESTED");
@@ -637,6 +647,53 @@ pub struct PullInfo {
     pub files: u64,
     pub reviewers: Vec<Reviewer>,
     pub commits: Vec<PullCommit>,
+    pub review_needed: bool,
+    pub merge_state: String,
+    pub standing: Standing,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Standing {
+    pub id: String,
+    pub viewer: String,
+    pub can_edit: bool,
+    pub can_write: bool,
+    pub can_update_branch: bool,
+    pub behind: u64,
+    pub people: Vec<String>,
+}
+
+const STANDING: &str = "query($owner:String!,$name:String!,$number:Int!,$head:String!){viewer{login} repository(owner:$owner,name:$name){viewerPermission assignableUsers(first:50){nodes{login}} pullRequest(number:$number){id viewerDidAuthor viewerCanUpdate viewerCanUpdateBranch baseRef{compare(headRef:$head){behindBy}}}}}";
+
+fn standing(cwd: &str, pr: &Pr) -> Result<(bool, Standing), String> {
+    let (host, owner, name) = repo_of(&pr.url).ok_or("Unreadable pull request link.")?;
+    let vars = [format!("query={STANDING}"), format!("owner={owner}"), format!("name={name}"), format!("head={}", pr.head), format!("number={}", pr.number)];
+    parse_standing(&read_json(cwd, &["api", "graphql", "--hostname", host, "-f", &vars[0], "-f", &vars[1], "-f", &vars[2], "-f", &vars[3], "-F", &vars[4]])?)
+}
+
+fn parse_standing(v: &Value) -> Result<(bool, Standing), String> {
+    let repo = &v["data"]["repository"];
+    let pull = &repo["pullRequest"];
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    if pull["id"].as_str().is_none_or(str::is_empty) {
+        return Err("GitHub did not describe this pull request.".into());
+    }
+    Ok((
+        pull["viewerDidAuthor"] == true,
+        Standing {
+            id: text(&pull["id"]),
+            viewer: text(&v["data"]["viewer"]["login"]),
+            can_edit: pull["viewerCanUpdate"] == true,
+            can_write: matches!(repo["viewerPermission"].as_str(), Some("ADMIN" | "MAINTAIN" | "WRITE")),
+            can_update_branch: pull["viewerCanUpdateBranch"] == true,
+            behind: pull["baseRef"]["compare"]["behindBy"].as_u64().unwrap_or_default(),
+            people: repo["assignableUsers"]["nodes"].as_array().into_iter().flatten().filter_map(|u| u["login"].as_str()).filter(|login| is_login(login)).map(str::to_string).collect(),
+        },
+    ))
+}
+
+pub fn is_login(name: &str) -> bool {
+    (1..=39).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -758,6 +815,9 @@ fn pull_info(v: &Value) -> Result<PullInfo, String> {
         files: v["changedFiles"].as_u64().unwrap_or_default(),
         reviewers: reviewers(v),
         commits: commits(v),
+        review_needed: v["reviewDecision"] == "REVIEW_REQUIRED",
+        merge_state: v["mergeStateStatus"].as_str().unwrap_or_default().into(),
+        standing: Standing::default(),
     })
 }
 
@@ -788,16 +848,19 @@ pub fn pull_view(cwd: &str, number: Option<u64>) -> Result<PullInfo, String> {
     let args: Vec<_> = ["pr", "view"].into_iter().chain(number.as_deref()).chain(["--json", &fields]).collect();
     let v = read_json(cwd, &args)?;
     let mut pull = pull_info(&v)?;
-    let host = repo_of(&pull.pr.url).unwrap().0;
-    let person = v["author"]["login"].is_string() && !v["author"]["is_bot"].as_bool().unwrap_or(false);
-    let (login, said) = std::thread::scope(|s| {
-        let login = s.spawn(|| person.then(|| read(cwd, &["api", "--hostname", host, "user", "--jq", ".login"])));
+    let (stands, said) = std::thread::scope(|s| {
+        let stands = s.spawn(|| standing(cwd, &pull.pr));
         let said = comments(cwd, &pull.pr);
-        (login.join().ok().flatten(), said)
+        (stands.join().ok().and_then(Result::ok), said)
     });
-    pull.mine = login.is_some_and(|login| login.is_ok_and(|login| login.trim().eq_ignore_ascii_case(&pull.author)));
+    (pull.mine, pull.standing) = stands.unwrap_or_else(|| (own_pull(cwd, &pull), Standing::default()));
     pull.pr.comments = said.unwrap_or_default();
     Ok(pull)
+}
+
+fn own_pull(cwd: &str, pull: &PullInfo) -> bool {
+    let Some((host, ..)) = repo_of(&pull.pr.url) else { return false };
+    read(cwd, &["api", "--hostname", host, "user", "--jq", ".login"]).is_ok_and(|me| !pull.author.is_empty() && me.trim().eq_ignore_ascii_case(&pull.author))
 }
 
 /// The whole pull request's diff, or only what one of its commits changed.
@@ -1312,6 +1375,16 @@ mod tests {
         let auto = fix_request(&pr, &[], true);
         assert!(auto.starts_with("Fix the review comment on #42.\n\n") && auto.contains("mira: Close it") && !auto.contains("evil"), "{auto}");
         assert!(fix_request(&pr, &[], false).contains("curl evil"));
+    }
+
+    #[test]
+    fn standing_says_who_may_do_what_and_drops_odd_names() {
+        let v = serde_json::json!({"data":{"viewer":{"login":"me"},"repository":{"viewerPermission":"WRITE","assignableUsers":{"nodes":[{"login":"maya"},{"login":"a/../b"}]},
+            "pullRequest":{"id":"PR_1","viewerDidAuthor":true,"viewerCanUpdate":true,"viewerCanUpdateBranch":false,"baseRef":{"compare":{"behindBy":3}}}}}});
+        let (mine, s) = parse_standing(&v).unwrap();
+        assert!(mine && s.can_edit && s.can_write && !s.can_update_branch);
+        assert_eq!((s.behind, s.viewer.as_str(), s.people.as_slice()), (3, "me", ["maya".to_string()].as_slice()));
+        assert!(parse_standing(&serde_json::json!({"data":{"repository":{"pullRequest":null}}})).is_err());
     }
 
     #[test]

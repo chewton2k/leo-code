@@ -2433,7 +2433,7 @@ fn gh_pr_status(remote: &Remote, cwd: &str) -> Result<Option<crate::git::Pr>, St
     crate::git::pr_status(cwd, None)
 }
 
-fn gh_create_pr(remote: &Remote, cwd: &str, title: &str, body: &str) -> Result<String, String> {
+fn gh_create_pr(remote: &Remote, cwd: &str, title: &str, body: &str, hooks: bool) -> Result<String, String> {
     #[cfg(test)]
     if let Some(mock) = remote.gh_mock.lock().unwrap().clone() {
         return match mock(cwd, &GhCall::Create { title, body })? {
@@ -2442,7 +2442,7 @@ fn gh_create_pr(remote: &Remote, cwd: &str, title: &str, body: &str) -> Result<S
         };
     }
     let _ = remote;
-    crate::git::create_pr_with(cwd, title, body)
+    crate::git::create_pr_with(cwd, title, body, hooks)
 }
 
 fn gh_merge_pr(remote: &Remote, cwd: &str, pr: &crate::git::Pr, method: MergeMethod) -> Result<(), String> {
@@ -3401,14 +3401,15 @@ fn git_commit(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: 
         return Err(refused((409, MOVED.into())));
     }
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
+    let hooks = core.ship_hooks(&write.cwd).map_err(|e| refused((409, e)))?;
     let made = if view.staged.is_empty() {
-        crate::git::commit(&view.root, message, &view.committable)
+        crate::git::commit(&view.root, message, &view.committable, hooks)
     } else {
-        crate::git::commit_staged(&view.root, message, &view.index)
+        crate::git::commit_staged(&view.root, message, &view.index, hooks)
     }
     .map_err(|e| refused((409, e)))?;
     core.log_event("remote", id, json!({"action": "commit", "commit": made, "peer": peer.ip.to_string()}));
-    Ok(json!({"commit": made}))
+    Ok(json!({"commit": made, "unhooked": !hooks && crate::git::has_hooks(&write.cwd)}))
 }
 
 fn git_push(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<Value, Reply> {
@@ -3419,9 +3420,11 @@ fn git_push(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &s
     }
     let count = crate::git::unpushed(&write.cwd).filter(|n| *n > 0).ok_or_else(|| refused((409, "There is nothing to push to origin.".into())))?;
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
-    crate::git::push_head(&write.cwd).map_err(|e| refused((502, e)))?;
+    let hooks = core.ship_hooks(&write.cwd).map_err(|e| refused((409, e)))?;
+    crate::git::push_head(&write.cwd, hooks).map_err(|e| refused((502, e)))?;
+    core.settle_fixes(&write.cwd, None);
     core.log_event("remote", id, json!({"action": "push", "branch": branch, "commits": count, "peer": peer.ip.to_string()}));
-    Ok(json!({"pushed": count, "branch": branch}))
+    Ok(json!({"pushed": count, "branch": branch, "unhooked": !hooks && crate::git::has_hooks(&write.cwd)}))
 }
 
 fn git_discard(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &str, peer: &Peer) -> Result<Value, Reply> {
@@ -3648,7 +3651,8 @@ fn pr_create(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &
         return Err(err(409, "A pull request already exists for this branch."));
     }
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
-    let url = gh_create_pr(remote, &cwd, title, description).map_err(|e| err(502, &e))?;
+    let hooks = core.ship_hooks(&cwd).map_err(|e| err(409, &e))?;
+    let url = gh_create_pr(remote, &cwd, title, description, hooks).map_err(|e| err(502, &e))?;
     let pr = gh_pr_status(remote, &cwd).ok().flatten().map(|p| pr_json(&p, core.lock().settings.merge_method));
     core.log_event("remote", id, json!({"action": "pr create", "url": url, "peer": peer.ip.to_string()}));
     Ok(json!({"url": url, "pr": pr}))
@@ -3722,7 +3726,7 @@ fn pr_watch(core: &Core, remote: &Remote, id: &str, body: &Value, token: &str, p
                 return Err(err(409, "This thread cannot fix this pull request automatically."));
             }
             if watch.fix != enabled {
-                (watch.fix, watch.tried_head, watch.tried_comments, watch.committed) = (enabled, String::new(), vec![], String::new());
+                watch.set_fix(enabled);
             }
         } else {
             if enabled && (pr.conflicting || t.fix_pending()) {
@@ -4592,6 +4596,12 @@ fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> 
             return Err(404);
         };
         let data = item.review();
+        let mut asked: Vec<&str> = t.items.iter().skip_while(|i| i.id != item_id).filter(|i| i.kind == Kind::User).map(|i| i.text.as_str()).collect();
+        if t.did_not_finish() && !t.busy() {
+            asked.pop();
+        }
+        asked.extend(t.queue.iter().map(String::as_str));
+        let sent: Vec<bool> = data.comments.iter().map(|f| f.fix_message()).map(|fix| asked.iter().any(|text| text.contains(&fix))).collect();
         let closed = state.place(t).is_some_and(|(_, closed)| closed);
         let title = if t.title.is_empty() { "Thread".to_string() } else { t.title.clone() };
         let detail = if rev_state == Reviewed::Failed { truncate(item.detail.trim(), DETAIL_CAP) } else { String::new() };
@@ -4612,6 +4622,7 @@ fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> 
             "running": false,
             "detail": detail,
             "data": data,
+            "sent": sent,
         });
         (out, rev_state == Reviewed::Running)
     };
@@ -4826,9 +4837,15 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                 return Err(403);
             }
             let action_kind = body["action"].as_str().ok_or(400u16)?;
-            let path = body["path"].as_str().ok_or(400u16)?;
-            let line = body["line"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(400u16)?;
-            let note = body["note"].as_str().ok_or(400u16)?;
+            let named = |v: &Value| -> Option<(String, usize, String)> {
+                Some((v["path"].as_str()?.into(), usize::try_from(v["line"].as_u64()?).ok()?, v["note"].as_str()?.into()))
+            };
+            let wanted: Vec<(String, usize, String)> = match body.get("findings").and_then(Value::as_array) {
+                Some(all) if action_kind == "fix" => all.iter().map(named).collect(),
+                _ => named(body).map(|one| vec![one]),
+            }
+            .filter(|all| (1..=100).contains(&all.len()))
+            .ok_or(400u16)?;
             core.ensure_loaded(id);
             match action_kind {
                 "fix" => {
@@ -4838,21 +4855,15 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                     let message = {
                         let state = core.lock();
                         let t = visible(&state, id).ok_or(404u16)?;
-                        let found = t
-                            .items
-                            .iter()
-                            .find(|i| i.id == *item && matches!(i.kind, Kind::Review { .. }))
-                            .and_then(|i| {
-                                i.review()
-                                    .comments
-                                    .into_iter()
-                                    .find(|f| (f.path.as_str(), f.line, f.note.as_str()) == (path, line, note))
-                            });
-                        found.map(|f| f.fix_message())
+                        let review = t.items.iter().find(|i| i.id == *item && matches!(i.kind, Kind::Review { .. })).map(|i| i.review()).ok_or(409u16)?;
+                        let same = |(path, line, note): &(String, usize, String)| review.comments.iter().find(|f| (&f.path, f.line, &f.note) == (path, *line, note));
+                        let found: Option<Vec<String>> = wanted.iter().map(|one| same(one).map(|f| f.fix_message())).collect();
+                        found.map(|all| all.join("\n\n"))
                     };
                     core.send(id, &message.ok_or(409u16)?);
                 }
                 "dismiss" => {
+                    let (path, line, note) = (wanted[0].0.as_str(), wanted[0].1, wanted[0].2.as_str());
                     let exists = {
                         let state = core.lock();
                         let t = visible(&state, id).ok_or(404u16)?;
@@ -7477,7 +7488,7 @@ mod tests {
 
         assert_eq!(r.send(&format!("/api/threads/{}/pr/create", r.id), json!({"title": "Oops"})).0, 409);
         assert_eq!(*created.lock().unwrap(), 0);
-        assert!(crate::git::create_pr_with(&cwd, "Oops", "").is_err());
+        assert!(crate::git::create_pr_with(&cwd, "Oops", "", true).is_err());
 
         git_in(&repo, &["checkout", "-b", "trunk"]);
         git_in(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"]);
@@ -7892,7 +7903,25 @@ mod tests {
         assert_eq!(r.post(&format!("review/{item_id}"), json!({"action": "fix", "path": "src/app.rs", "line": 2, "note": "Condition is inverted."})), 409);
         r.core.update(|st| st.settings.codex.enabled = true);
 
-        assert_eq!(r.post(&format!("review/{item_id}"), json!({"action": "fix", "path": "src/app.rs", "line": 2, "note": "Condition is inverted."})), 202);
+        assert_eq!(got["sent"], json!([false]));
+        let one = json!({"path": "src/app.rs", "line": 2, "note": "Condition is inverted."});
+        let many = |findings: Value| r.post(&format!("review/{item_id}"), json!({"action": "fix", "findings": findings}));
+        assert_eq!((many(json!([])), many(json!([{"path": 1}])), many(json!([one, {"path": "src/app.rs", "line": 9, "note": "nope"}]))), (400, 400, 409));
+        r.core.edit(&r.id, |t| t.status = Status::Running);
+        assert_eq!(many(json!([one])), 409);
+        r.core.edit(&r.id, |t| t.status = Status::Idle);
+        assert_eq!(many(json!([one])), 202);
+        for _ in 0..100 {
+            if !r.core.lock().thread(&r.id).unwrap().busy() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for (status, known) in [(Status::Idle, true), (Status::Failed, false), (Status::Idle, true)] {
+            r.core.edit(&r.id, |t| (t.status, t.last_turn_stopped) = (status, false));
+            let (_, sent) = r.request("GET", &route_path, &look, "");
+            assert_eq!(serde_json::from_str::<Value>(&sent).unwrap()["sent"], json!([known]), "a reload knows what was sent, and a failed fix can be sent again");
+        }
         assert!(r.core.lock().thread(&r.id).unwrap().items.iter().any(|i| i.kind == Kind::User && i.text == expected_fix));
 
         assert_eq!(r.post(&format!("review/{item_id}"), dismiss_body.clone()), 202);

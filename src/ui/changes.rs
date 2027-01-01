@@ -11,6 +11,10 @@ const TREE_INDENT: f32 = 12.0;
 const EDITOR_GUTTER_GAP: f32 = 12.0;
 const EDITOR_CONTENT_MARGIN: Margin = Margin::symmetric(12, 10);
 
+fn without_git(changes: &Option<Result<crate::git::ChangeView, String>>) -> bool {
+    matches!(changes, Some(Err(why)) if why.contains("not a git repository"))
+}
+
 fn editor_footer() -> egui::Panel {
     egui::Panel::bottom("code-editor-footer")
         .show_separator_line(true)
@@ -767,6 +771,12 @@ pub(super) struct PrForm {
     body: String,
     base: Option<String>,
     base_job: Option<Job<Option<String>>>,
+}
+
+impl PrForm {
+    pub(super) fn reading(base: Job<Option<String>>) -> Self {
+        Self { base_job: Some(base), ..Default::default() }
+    }
 }
 
 impl App {
@@ -1594,7 +1604,7 @@ impl App {
         Some(self.picked_repo(&self.core.lock()).map_or(own, |repo| repo.path.clone()))
     }
 
-    fn code_dir(&self) -> Option<String> {
+    pub(super) fn code_dir(&self) -> Option<String> {
         let (own, shown) = (self.work_dir()?, self.git_dir()?);
         Some(if std::path::Path::new(&shown).starts_with(&own) { own } else { shown })
     }
@@ -1658,7 +1668,7 @@ impl App {
             self.changes = None;
             self.changes_at = None;
             self.changes_job = None;
-            (self.review.confirm, self.review.error, self.review.outdated) = (None, None, false);
+            (self.review.confirm, self.review.error, self.review.outdated, self.review.shipped) = (None, None, false, false);
         }
         self.finish_review();
         self.finish_draft(ctx);
@@ -1669,14 +1679,15 @@ impl App {
         {
             if self.git_project.as_ref() == Some(path) && self.changes_at.is_some() {
                 self.changes = Some(result);
-                self.review.outdated = false;
+                (self.review.outdated, self.review.shipped) = (false, false);
             }
             self.changes_job = None;
         }
         if let Some((path, owner, message, mut result)) = self.git_job.as_ref().and_then(|(path, owner, msg, slot)| {
             slot.lock().unwrap_or_else(|e| e.into_inner()).take().map(|result| (path.clone(), *owner, msg.clone(), result))
         }) {
-            if let (Err(error), Some(message)) = (&mut result, &message) {
+            let committed = self.shipping.as_ref().is_some_and(super::ship::Run::committed);
+            if let (Err(error), Some(message)) = (&mut result, message.as_ref().filter(|text| !committed && !text.is_empty())) {
                 let mut restore = |draft: &mut String| {
                     if draft.is_empty() {
                         draft.clone_from(message);
@@ -1693,7 +1704,7 @@ impl App {
             if self.git_project.as_ref() == Some(&path) {
                 self.changes_at = None;
             }
-            if message.is_none() && !self.bringing && !self.pulling && result.is_ok() {
+            if message.is_none() && self.shipping.is_none() && !self.bringing && !self.pulling && result.is_ok() {
                 self.pr_forms.remove(&owner);
                 self.refresh_side();
             }
@@ -1707,6 +1718,7 @@ impl App {
             match result {
                 Ok(done) if self.pulling => self.toast_as(toast::Tone::Good, &done),
                 Err(error) if self.pulling => self.toast_as(toast::Tone::Bad, &error),
+                result if self.shipping.is_some() => self.finish_ship(result),
                 result => self.git_note = Some((owner, result)),
             }
             self.git_job = None;
@@ -1763,30 +1775,20 @@ impl App {
         }
     }
 
-    fn start_git_action(&mut self, ctx: &egui::Context, message: Option<String>, paths: Vec<String>, staged: Option<(String, String)>) {
+    fn create_pull(&mut self, ctx: &egui::Context) {
         if self.git_job.is_none()
             && !self.review.busy()
             && let Some(path) = self.git_project.clone()
         {
-            let cwd = path.clone();
-            if message.is_some() {
-                self.commit_msg.clear();
-            }
-            self.git_note = None;
-            let form = self.pr_forms.get(&notes_id(&self.git_project, &self.git_thread)).cloned().unwrap_or_default();
-            let commit = message.clone();
+            let (cwd, owner) = (path.clone(), notes_id(&self.git_project, &self.git_thread));
+            let form = self.pr_forms.get(&owner).cloned().unwrap_or_default();
             // Discard a refresh that started before this Git action.
-            self.changes_at = None;
-            self.git_job = Some((
-                path,
-                notes_id(&self.git_project, &self.git_thread),
-                message,
-                spawn_job(ctx, move || match (commit, staged) {
-                    (Some(message), Some((root, shown))) => crate::git::commit_staged(&root, &message, &shown),
-                    (Some(message), None) => crate::git::commit(&cwd, &message, &paths),
-                    (None, _) => crate::git::create_pr(&cwd, form.title.trim(), form.body.trim(), form.base.as_deref()),
-                }),
-            ));
+            (self.git_note, self.changes_at) = (None, None);
+            let core = self.core.clone();
+            self.git_job = Some((path, owner, None, spawn_job(ctx, move || {
+                let hooks = core.ship_hooks(&cwd)?;
+                crate::git::create_pr(&cwd, form.title.trim(), form.body.trim(), form.base.as_deref(), hooks)
+            })));
         }
     }
 
@@ -2108,7 +2110,7 @@ impl App {
         });
         match self.editor.tab {
             RightTab::Overview => {
-                self.overview_content(ui);
+                self.overview_content(ui, true);
                 self.changes = changes;
                 return;
             }
@@ -2199,12 +2201,14 @@ impl App {
             ui.label(tag("Checking for changes…"));
             return;
         }
+        let mut tools = false;
         if self.git_project.is_some() && self.git_thread == self.thread {
             let focused = self.focused.take();
             let thread = focused.as_ref().map(|(_, t)| t).filter(|t| {
                 Some(&t.id) == self.thread.as_ref() && t.loaded && !t.archived && !t.is_worker() && !t.worktree_pending
             });
-            let history = thread.is_some_and(|t| self.review_tools(ui, t, store));
+            tools = thread.is_some();
+            let history = thread.is_some_and(|t| self.review_tools(ui, t, store, view));
             self.focused = focused;
             if history {
                 self.changes = changes;
@@ -2212,8 +2216,8 @@ impl App {
             }
         }
         self.review_error(ui, store);
-        if listing {
-            self.changes_footer(ui, view);
+        if listing && !without_git(&changes) {
+            self.changes_footer(ui, view, tools);
         }
 
         let mut open_editor_path = None;
@@ -2260,6 +2264,8 @@ impl App {
                     let next = pr.map_or("Create a pull request when you are ready.".into(), |pr| format!("Pull request #{} is open.", pr.number));
                     super::activity::empty(ui, "Everything is committed", &next);
                 }
+            } else if without_git(&changes) {
+                super::activity::empty(ui, "No Git here", "Changes show once this folder is a Git repository.");
             } else if files.is_empty() && staged.is_empty() {
                 let (text, color) = match &changes {
                     Some(Err(e)) => (e.as_str(), p().muted),
@@ -2506,6 +2512,8 @@ impl App {
                 for f in group {
                     let current = selected.as_ref().is_some_and(|(side, path)| *side == staged && *path == f.path);
                     let mut hunks = self.hunk_controls(staged, (false, false), false);
+                    let focus = ui.id().with(("row-actions", &f.path));
+                    let mut focused = false;
                     let resp = row(ui, &f.path, current, if dir.is_empty() { 0.0 } else { 16.0 }, |ui| {
                         ui.style_mut().interaction.selectable_labels = false;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2517,7 +2525,11 @@ impl App {
                                 ui.label(tag(&format!("+{}", f.added)).color(p().good));
                             }
                             if f.live {
-                                diff::file_actions(ui, f, &mut hunks);
+                                let shown = ui.rect_contains_pointer(ui.max_rect().expand2(egui::vec2(8.0, 0.0))) || ui.data(|d| d.get_temp::<bool>(focus)).unwrap_or(false);
+                                ui.scope(|ui| {
+                                    ui.set_opacity(if shown { 1.0 } else { 0.0 });
+                                    focused = diff::file_actions(ui, f, &mut hunks);
+                                });
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.label(RichText::new(f.status.to_string()).font(mono(12.0)).color(status_color(f.status)));
@@ -2527,6 +2539,7 @@ impl App {
                             });
                         });
                     });
+                    ui.data_mut(|d| d.insert_temp(focus, focused));
                     if f.live && !staged {
                         diff::file_confirmation(ui, f, &mut hunks);
                     }
@@ -2620,7 +2633,7 @@ impl App {
         }
     }
 
-    fn review_tools(&mut self, ui: &mut Ui, t: &Thread, store: egui::Id) -> bool {
+    fn review_tools(&mut self, ui: &mut Ui, t: &Thread, store: egui::Id, view: &crate::git::ChangeView) -> bool {
         let open = store.with("checkpoints");
         let mut expanded = ui.data(|d| d.get_temp::<bool>(open)).unwrap_or(false);
         let (enabled, available) = {
@@ -2631,7 +2644,7 @@ impl App {
         Frame::new().inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
             let width = ui.available_rect_before_wrap().x_range();
             let mut tabs = [egui::Rect::NOTHING; 2];
-            let nav = ui.horizontal_wrapped(|ui| {
+            let nav = ui.horizontal(|ui| {
                 for (active, label) in [(false, "Files"), (true, "Checkpoints")] {
                     let color = if expanded == active { p().text } else { p().muted };
                     let tab = ui.add(egui::Button::new(RichText::new(label).color(color)).frame_when_inactive(false));
@@ -2643,20 +2656,37 @@ impl App {
                 }
                 self.hot.insert("checkpoints", tabs[1]);
                 ui.data_mut(|d| d.insert_temp(open, expanded));
-                let review = ui.add_enabled(available && enabled, egui::Button::new((RichText::new("Review").color(p().muted), ico(icon::CARET_DOWN).color(p().faint))).frame_when_inactive(false))
-                    .on_disabled_hover_text(if enabled { "Wait for the current operation to finish" } else { "Enable this provider in Settings" });
-                egui::Popup::menu(&review).show(|ui| {
-                    menu_list(ui);
-                    let last = crate::core::last_request(&t.items).is_some_and(|i| i.snapshot.is_some());
-                    for (glyph, label, scope) in [(icon::GIT_DIFF, "Uncommitted changes", ""), (icon::CLOCK_COUNTER_CLOCKWISE, "Last turn", "last"), (icon::GIT_BRANCH, "Current branch", "branch")] {
-                        if ui.add_enabled_ui(enabled && available && (scope != "last" || last), |ui| menu_item(ui, glyph, label, "", p().text))
-                            .inner
-                            .on_disabled_hover_text("No checkpoint for the last turn").clicked()
-                        {
-                            self.core.review(&t.id, scope);
+                let reviewer = self.reviewer();
+                let (by, running, why) = self.opinion_from(&reviewer, view);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if running { "Reviewing…" } else { "Review" };
+                    let review = ui.add(egui::Button::new((ico(icon::EYE).color(p().muted), RichText::new(label).color(p().muted), ico(icon::CARET_DOWN).size(12.0).color(p().faint))).frame_when_inactive(false));
+                    self.hot.insert("review-menu", review.rect);
+                    egui::Popup::menu(&review).show(|ui| {
+                        menu_list(ui);
+                        let last = crate::core::last_request(&t.items).is_some_and(|i| i.snapshot.is_some());
+                        for (glyph, label, scope) in [(icon::GIT_DIFF, "Uncommitted changes", ""), (icon::CLOCK_COUNTER_CLOCKWISE, "Last turn", "last"), (icon::GIT_BRANCH, "Current branch", "branch")] {
+                            let tip = if !enabled {
+                                "Enable this provider in Settings"
+                            } else if !available {
+                                "Wait for the current operation to finish"
+                            } else {
+                                "No checkpoint for the last turn"
+                            };
+                            if ui.add_enabled_ui(enabled && available && (scope != "last" || last), |ui| menu_item(ui, glyph, label, "", p().text)).inner.on_disabled_hover_text(tip).clicked() {
+                                self.core.review(&t.id, scope);
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        let item = ui.add_enabled_ui(why.is_none(), |ui| menu_item(ui, icon::USERS, "Second opinion", "", p().text)).inner;
+                        let item = item.on_hover_text(opinion_tip(by)).on_disabled_hover_text(why.unwrap_or_default());
+                        self.hot.insert("review", item.rect);
+                        if item.clicked() {
+                            self.ask_reviewer(by, reviewer.own, view);
                             ui.close();
                         }
-                    }
+                    });
                 });
             });
             ui.painter().hline(width, nav.response.rect.bottom(), Stroke::new(1.0, p().line));
@@ -2711,13 +2741,13 @@ impl App {
     }
 
     /// The provider that writes this thread's drafts: its own, when it can.
-    fn drafter(&self) -> Option<Provider> {
+    pub(super) fn drafter(&self) -> Option<Provider> {
         let st = self.core.lock();
         let provider = self.git_thread.as_ref().and_then(|id| st.thread(id)).map_or_else(|| st.settings.provider(), |t| t.provider);
         st.settings.prefs(provider).enabled.then_some(provider)
     }
 
-    fn start_draft(&mut self, ctx: &egui::Context, owner: egui::Id, diff: Option<String>) {
+    pub(super) fn start_draft(&mut self, ctx: &egui::Context, owner: egui::Id, diff: Option<String>) {
         let (Some(provider), Some(cwd), None) = (self.drafter(), self.git_project.clone(), &self.draft_job) else { return };
         self.draft_error = None;
         let (core, for_pull) = (self.core.clone(), diff.is_none());
@@ -2818,7 +2848,7 @@ impl App {
             let create = create.on_disabled_hover_text(if idle { "Write a title first" } else { "Waiting for Git" });
             self.hot.insert("pr-create", create.rect);
             if create.clicked() {
-                self.start_git_action(ui.ctx(), None, vec![], None);
+                self.create_pull(ui.ctx());
             }
             if ui.add_enabled(!creating, egui::Button::new("Cancel").min_size(egui::vec2(0.0, 28.0))).clicked() {
                 self.pr_forms.remove(&owner);
@@ -2841,7 +2871,7 @@ impl App {
         }
     }
 
-    fn commit_field(&mut self, ui: &mut Ui, owner: egui::Id, view: &crate::git::ChangeView) {
+    pub(super) fn commit_field(&mut self, ui: &mut Ui, owner: egui::Id, view: &crate::git::ChangeView) {
         let staged = !view.staged.is_empty();
         let nothing = !staged && view.committable.is_empty();
         let drafter = self.drafter();
@@ -2963,33 +2993,38 @@ impl App {
         auto_reviewer(&st, reviewer.own, |p| author.is_none_or(|t| t.independent(p, &st.settings.copilot.model))).unwrap_or(reviewer.own)
     }
 
-    fn review_action(&mut self, ui: &mut Ui, reviewer: &Reviewer, view: &crate::git::ChangeView) -> Option<String> {
+    fn opinion_from(&mut self, reviewer: &Reviewer, view: &crate::git::ChangeView) -> (Provider, bool, Option<String>) {
         let running = reviewer.last.as_ref().and_then(|(card, _)| match card.kind {
             Kind::Review { by, state: Reviewed::Running } if self.core.reviewing(&card.id) => Some(by),
             _ => None,
         });
         let by = running.unwrap_or_else(|| self.picked_reviewer(reviewer));
-        let unready = self.unready(by);
-        let empty = view.files.is_empty() && view.staged.is_empty();
-        let label = if running.is_some() { "Reviewing…" } else { "Second opinion" };
-        let enabled = running.is_none() && !empty && unready.is_none() && self.git_project.is_some();
-        let tip = match &unready {
-            Some(why) => why.clone(),
-            None if empty => "No changes to review".into(),
-            None if running.is_some() => format!("{} is reviewing the diff", by.short_label()),
-            None => format!("Review with {}. A second agent reads the diff. It cannot change files.", by.short_label()),
+        let why = if running.is_some() {
+            Some(format!("{} is reviewing the diff", by.short_label()))
+        } else if let Some(why) = self.unready(by) {
+            Some(why)
+        } else if view.files.is_empty() && view.staged.is_empty() {
+            Some("No changes to review".into())
+        } else {
+            None
         };
+        (by, running.is_some(), why)
+    }
+
+    fn second_opinion(&mut self, ui: &mut Ui, reviewer: &Reviewer, view: &crate::git::ChangeView) {
+        let (by, running, why) = self.opinion_from(reviewer, view);
+        let enabled = why.is_none() && self.git_project.is_some();
         let ink = if enabled { p().muted } else { p().faint };
+        let label = if running { "Reviewing…" } else { "Second opinion" };
         let button = egui::Button::new((ico(icon::EYE).size(14.0).color(ink), RichText::new(label).color(ink)))
             .frame_when_inactive(false)
             .corner_radius(8)
             .min_size(egui::vec2(0.0, 28.0));
-        let review = ui.add_enabled(enabled, button).on_hover_text(&tip).on_disabled_hover_text(&tip);
+        let review = ui.add_enabled(enabled, button).on_hover_text(opinion_tip(by)).on_disabled_hover_text(why.unwrap_or_default());
         self.hot.insert("review", review.rect);
         if review.clicked() {
             self.ask_reviewer(by, reviewer.own, view);
         }
-        unready
     }
 
     fn ask_reviewer(&mut self, by: Provider, own: Provider, view: &crate::git::ChangeView) {
@@ -3007,9 +3042,7 @@ impl App {
         self.core.second_review(&thread, by, view.root.clone(), files, true);
     }
 
-    fn changes_footer(&mut self, ui: &mut Ui, view: &crate::git::ChangeView) {
-        let committable = view.committable.as_slice();
-        let staged = view.staged.len();
+    fn changes_footer(&mut self, ui: &mut Ui, view: &crate::git::ChangeView, tools: bool) {
         let available = ui.available_rect_before_wrap();
         let margin = Margin::symmetric(16, 12);
         #[allow(deprecated)]
@@ -3027,7 +3060,6 @@ impl App {
                 }
                 let reviewer = self.reviewer();
                 self.review_outcome(ui, &reviewer, view);
-                self.commit_field(ui, store, view);
                 let notes = ui.data(|d| d.get_temp::<Vec<DiffNote>>(store)).unwrap_or_default();
                 if !notes.is_empty() {
                     let label = format!("Send {} comment{}", notes.len(), if notes.len() == 1 { "" } else { "s" });
@@ -3050,64 +3082,9 @@ impl App {
                         }
                     }
                 }
-                let mut unready = None;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let idle = self.git_job.is_none() && !self.review.busy() && !self.review.outdated && self.git_project.is_some();
-                    let pending = self.git_job.as_ref().filter(|(_, owner, ..)| *owner == store).map(|(_, _, msg, _)| msg.is_some());
-                    let committing = pending == Some(true);
-                    let count = if staged > 0 { staged } else { committable.len() };
-                    let label = if committing {
-                        "Committing…".into()
-                    } else if count > 0 {
-                        format!("Commit {count}")
-                    } else {
-                        "Commit".into()
-                    };
-                    let nothing = staged == 0 && committable.is_empty();
-                    let commit = ui
-                        .add_enabled(idle && !nothing && !self.commit_msg.trim().is_empty(), primary_button(&label).truncate())
-                        .on_hover_text(if staged > 0 {
-                            format!("Commits only what is staged: {staged} file{}", if staged == 1 { "" } else { "s" })
-                        } else {
-                            "Commits every file listed here".into()
-                        })
-                        .on_disabled_hover_text(if !idle {
-                            "Waiting for Git"
-                        } else if nothing {
-                            "No changes to commit"
-                        } else {
-                            "Write a commit message first"
-                        });
-                    self.hot.insert("commit", commit.rect);
-                    if commit.clicked() {
-                        let index = (staged > 0).then(|| (view.root.clone(), view.index.clone()));
-                        self.start_git_action(ui.ctx(), Some(self.commit_msg.clone()), committable.to_vec(), index);
-                    }
-                    let create = if pending == Some(false) && !self.bringing && !self.pulling { "Creating…" } else { "PR" };
-                    let pr = egui::Button::new((ico(icon::GITHUB_LOGO).size(14.0).color(p().link), create))
-                        .corner_radius(8)
-                        .min_size(egui::vec2(0.0, 28.0))
-                        .truncate();
-                    let open = self.branch_pr().filter(|pr| pr.state == "OPEN");
-                    let pr = ui
-                        .add_enabled(idle && open.is_none(), pr)
-                        .on_hover_text("Create a pull request")
-                        .on_disabled_hover_text(open.map_or("Waiting for Git".into(), |pr| format!("Pull request #{} is open", pr.number)));
-                    self.hot.insert("create-pr", pr.rect);
-                    if pr.clicked()
-                        && let Some(cwd) = self.git_project.clone()
-                    {
-                        let base_job = Some(spawn_job(ui.ctx(), move || crate::git::base_branch(&cwd)));
-                        self.pr_forms.insert(store, PrForm { base_job, ..Default::default() });
-                        self.start_draft(ui.ctx(), store, None);
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        unready = self.review_action(ui, &reviewer, view);
-                    });
-                });
-                if let Some(why) = unready {
-                    ui.add(egui::Label::new(RichText::new(why).size(12.0).color(p().muted)).wrap());
+                self.ship_footer(ui, view, !notes.is_empty());
+                if !tools {
+                    self.second_opinion(ui, &reviewer, view);
                 }
                 self.bring_controls(ui, store);
                 self.git_result(ui, store);
@@ -3198,6 +3175,10 @@ impl App {
     }
 }
 
+fn opinion_tip(by: Provider) -> String {
+    format!("Review with {}. A second agent reads the diff. It cannot change files.", by.short_label())
+}
+
 fn checkpoints(items: &[Item]) -> Vec<&Item> {
     items.iter().rev().filter(|item| {
         item.kind == Kind::User && item.snapshot.is_some() && item.detail != crate::core::STEER_DETAIL && item.detail != crate::core::AUTO_DETAIL
@@ -3208,7 +3189,7 @@ fn folded(ui: &Ui, store: egui::Id, dir: &str) -> bool {
     ui.data(|d| d.get_temp(store.with(("folder", dir)))).unwrap_or(false)
 }
 
-fn notes_id(project: &Option<String>, thread: &Option<String>) -> egui::Id {
+pub(super) fn notes_id(project: &Option<String>, thread: &Option<String>) -> egui::Id {
     egui::Id::new(("diff-notes", project, thread))
 }
 
@@ -3519,11 +3500,12 @@ mod tests {
         let a = app.core.new_thread(&project, Provider::Codex, "default", None);
         let b = app.core.new_thread(&project, Provider::Codex, "default", None);
         let ctx = egui::Context::default();
+        let gone = crate::git::ChangeView { committable: vec!["gone.rs".into()], ..Default::default() };
         for next in ["", "New message"] {
             app.open_thread(project.clone(), a.clone());
             app.update_git(&ctx);
             app.commit_msg = "Keep me".into();
-            app.start_git_action(&ctx, Some(app.commit_msg.clone()), vec![], None);
+            app.ship(&ctx, &gone, super::super::ship::Way::Commit);
             assert!(app.commit_msg.is_empty());
             app.commit_msg = next.into();
             app.open_thread(project.clone(), b.clone());
@@ -3582,7 +3564,7 @@ mod tests {
                     app.agents_page(ui);
                 } else {
                     let thread = app.core.lock().thread(app.thread.as_ref().unwrap()).unwrap().clone();
-                    app.review_tools(ui, &thread, ui.id());
+                    app.review_tools(ui, &thread, ui.id(), &Default::default());
                 }
             });
         };
@@ -3937,15 +3919,14 @@ END
         crate::theme::install(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 400.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            app.changes_footer(ui, &view);
+            app.changes_footer(ui, &view, false);
         });
         out.textures_delta.clear();
-        for key in ["draft-commit", "commit", "create-pr", "review"] {
+        for key in ["draft-commit", "commit", "commit-more", "review"] {
             let rect = app.hot[key];
             assert!(screen.contains_rect(rect), "{key} clipped: {rect:?}");
         }
-        assert!((app.hot["commit"].center().y - app.hot["create-pr"].center().y).abs() < 2.0);
-        assert!((app.hot["commit"].center().y - app.hot["review"].center().y).abs() < 2.0);
+        assert!((app.hot["commit"].center().y - app.hot["commit-more"].center().y).abs() < 2.0);
     }
 
     #[test]
@@ -4018,16 +3999,25 @@ END
         assert!(screen.contains_rect(app.hot["discard-file"]));
         click(&mut app, "discard-file");
         settle(&mut app);
-        assert!(app.hot.contains_key("confirm-discard"));
-        assert!(!app.hot.contains_key("diff-back"));
-        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "two\n");
-        click(&mut app, "confirm-discard");
-        settle(&mut app);
+        assert!(!app.hot.contains_key("confirm-discard") && !app.hot.contains_key("diff-back"));
         assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "one\n");
         assert_eq!(std::fs::read_to_string(&untracked).unwrap(), "fresh\n");
         click(&mut app, "undo-discard");
         settle(&mut app);
         assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "two\n");
+        std::fs::write(&tracked, "one\n").unwrap();
+        app.changes_at = None;
+        frame(&mut app, vec![]);
+        settle(&mut app);
+        click(&mut app, "discard-file");
+        settle(&mut app);
+        assert!(untracked.exists(), "a new file is asked about first");
+        click(&mut app, "confirm-discard");
+        settle(&mut app);
+        assert!(!untracked.exists());
+        click(&mut app, "undo-discard");
+        settle(&mut app);
+        assert_eq!(std::fs::read_to_string(&untracked).unwrap(), "fresh\n");
     }
 
     #[test]

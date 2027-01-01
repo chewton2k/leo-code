@@ -64,13 +64,6 @@ fn drop_place(order: &[Section], centres: &[(Section, f32)], dragged: Section, c
     passed.max_by_key(|at| at.abs_diff(from))
 }
 
-fn provider_name(provider: crate::state::Provider) -> &'static str {
-    match provider {
-        crate::state::Provider::Agy | crate::state::Provider::Copilot => provider.label(),
-        _ => provider.short_label(),
-    }
-}
-
 impl App {
     fn agent_heading(&self) -> Option<(crate::state::Provider, String)> {
         let thread = &self.focused.as_ref()?.1;
@@ -88,7 +81,7 @@ impl App {
         parts.iter().any(|part| self.shows(*part))
     }
 
-    pub(super) fn panel_sections(&mut self, ui: &mut Ui) {
+    pub(super) fn panel_sections(&mut self, ui: &mut Ui, flat: bool) {
         let mut order = self.side.order.clone().unwrap_or_else(|| ordered(&self.core.lock().settings.panel_order));
         let mut centres = Vec::new();
         let (mut dragged, mut released, mut step) = (None, false, None);
@@ -126,7 +119,7 @@ impl App {
             let card = if lifted { card.fill(p().raised).stroke(Stroke::new(1.0, p().link)).shadow(pop()) } else { card };
             let mut body = |ui: &mut Ui| card.show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.spacing_mut().item_spacing.y = if flat { 6.0 } else { 1.0 };
                     let titled = matches!(section, Section::Git | Section::Agent | Section::Task);
                     let (header, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), if titled { 18.0 } else { 10.0 }), Sense::hover());
                     let start = header.left_center() + egui::vec2(8.0, 0.0);
@@ -146,11 +139,11 @@ impl App {
                     } else if section == Section::Agent && let Some((provider, label)) = self.agent_heading() {
                         ui.put(egui::Rect::from_center_size(start + egui::vec2(7.0, 0.0), egui::Vec2::splat(14.0)), provider_logo(provider, 14.0));
                         let room = (header.width() - 60.0).max(1.0);
-                        let galley = egui::WidgetText::from(RichText::new(format!("{} · {label}", provider_name(provider))).font(medium(12.0)).color(p().muted))
+                        let galley = egui::WidgetText::from(RichText::new(format!("{} · {label}", provider.spoken())).font(medium(12.0)).color(p().muted))
                             .into_galley(ui, Some(egui::TextWrapMode::Truncate), room, medium(12.0));
                         ui.painter().galley(start + egui::vec2(21.0, -galley.size().y / 2.0), galley, p().muted);
                     }
-                    if !lifted {
+                    if !lifted && !(flat && centres.is_empty()) {
                         ui.painter().hline(header.x_range().shrink(8.0), header.top() - 8.0, Stroke::new(1.0, p().line));
                     }
                     let at = if titled { header.right_center() - egui::vec2(16.0, 0.0) } else { header.center() };
@@ -206,7 +199,7 @@ impl App {
         if let Some(line) = self.setup_line(ui) {
             covered = covered.union(line);
         }
-        if covered.is_positive() {
+        if covered.is_positive() && !flat {
             ui.painter().set(sheet, egui::Shape::Vec(vec![
                 lift().as_shape(covered, 14).into(),
                 egui::Shape::rect_filled(covered, 14, p().raised),
@@ -260,7 +253,7 @@ mod tests {
             time += 0.05;
             let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 900.0)));
             let input = egui::RawInput { screen_rect: screen, time: Some(time), events, ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| app.panel_sections(ui));
+            let _ = ctx.run_ui(input, |ui| app.panel_sections(ui, false));
         };
         frame(&mut app, vec![]);
         frame(&mut app, vec![]);

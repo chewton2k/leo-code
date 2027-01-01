@@ -684,130 +684,264 @@ impl App {
         self.core.lock().thread(id)?.captain.clone()
     }
 
-    fn first_run(&mut self, ui: &mut Ui) {
-        let info = self.providers.as_ref().and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone());
-        if let Some(info) = &info {
-            self.turn_on_found(info);
+    fn follow_first_run(&mut self, ctx: &egui::Context) {
+        self.signed_in();
+        let fresh = self.providers.as_ref().and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let checking = fresh.is_none();
+        if let Some(info) = fresh {
+            self.turn_on_found(&info);
+            self.first_run.known = Some(info);
         }
-        let steps = first_run_steps(info.as_ref());
+        let terminal_open = self.terminal_cmd.is_some() || !self.auth_shells.is_empty();
+        let run = &mut self.first_run;
+        if let Some(github) = finished(&mut run.github_job) {
+            run.github = Some(github);
+        }
+        if let Some(folders) = finished(&mut run.folders_job) {
+            run.folders = folders;
+        }
+        let _ = finished(&mut run.provider_job);
+        let closed = run.waiting.is_some() && !terminal_open;
+        if closed {
+            run.waiting = None;
+        }
+        if cfg!(test) {
+            return;
+        }
+        let (returned, focused) = ctx.input(|i| (i.events.contains(&egui::Event::WindowFocused(true)), i.viewport().focused != Some(false)));
+        let first = run.checked.is_none();
+        let rested = run.checked.is_none_or(|at| at.elapsed() >= FIRST_RUN_EVERY);
+        let waiting = run.waiting;
+        if waiting.is_some() {
+            ctx.request_repaint_after(FIRST_RUN_EVERY);
+        }
+        let all = first || closed || (returned && rested);
+        if !all && !(waiting.is_some() && focused && rested) {
+            return;
+        }
+        run.checked = Some(Instant::now());
+        if (all || waiting == Some(FirstRunEffect::GitHubSignIn)) && run.github_job.is_none() {
+            run.github_job = Some(spawn_job(ctx, check_github));
+        }
+        if first {
+            self.first_run.folders_job = Some(self.past_folders(ctx));
+        } else if returned && !checking {
+            self.recheck_providers(ctx);
+        } else if !checking
+            && let Some(FirstRunEffect::SignIn(provider) | FirstRunEffect::Install(provider)) = waiting
+            && self.first_run.provider_job.is_none()
+        {
+            self.first_run.provider_job = self.recheck_provider(ctx, provider);
+        }
+    }
+
+    fn first_run(&mut self, ui: &mut Ui) {
+        self.follow_first_run(ui.ctx());
+        let steps = first_run_steps(self.first_run.known.as_ref(), self.first_run.github, self.first_run.waiting);
+        if !steps.iter().any(|step| matches!(step.action, StepAction::Waiting(_))) {
+            self.first_run.waiting = None;
+        }
+        let folders = self.first_run.folders.clone();
         let mut clicked = None;
+        let mut opened = None;
         egui::ScrollArea::vertical().id_salt("first-run").auto_shrink([false, true]).show(ui, |ui| {
-            let width = (ui.available_width() - 40.0).clamp(240.0, 430.0);
-            ui.add_space((ui.available_height() * 0.14).max(24.0));
+            let width = (ui.available_width() - 40.0).clamp(240.0, 520.0);
+            ui.add_space((ui.available_height() * 0.1).max(24.0));
             ui.vertical_centered(|ui| {
                 app_mark(ui, 48.0);
                 ui.add_space(10.0);
-                ui.label(RichText::new("Welcome to Leo").font(medium(18.0)).color(p().text));
-                ui.add_space(8.0);
+                ui.label(RichText::new("Welcome to Leo").font(medium(20.0)).color(p().text));
+                ui.add_space(6.0);
                 ui.label(RichText::new("Set up any one agent to start.").color(p().muted));
-                ui.add_space(16.0);
+                ui.add_space(20.0);
                 ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(width);
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    checks::hairline(ui);
-                    for step in &steps[..Provider::ALL.len()] {
+                    for step in &steps {
+                        checks::hairline(ui);
                         if let Some(effect) = self.first_run_row(ui, step) {
                             clicked = Some(effect);
+                        }
+                    }
+                    checks::hairline(ui);
+                    if !folders.is_empty() {
+                        ui.add_space(24.0);
+                        ui.label(RichText::new("Projects found on this Mac").color(p().muted));
+                        ui.add_space(10.0);
+                        for (at, folder) in folders.iter().enumerate() {
+                            checks::hairline(ui);
+                            if self.found_folder_row(ui, at, folder) {
+                                opened = Some(folder.0.clone());
+                            }
                         }
                         checks::hairline(ui);
                     }
                 });
-                ui.add_space(26.0);
-                let open = &steps[Provider::ALL.len()];
-                if let StepAction::Button { primary, accessible, effect, .. } = &open.action {
-                    let (fill, ink) = if *primary { (p().accent, p().on_accent) } else { (p().tint, p().text) };
-                    let content = (ico(icon::FOLDER).color(ink), RichText::new(*accessible).font(medium(13.0)).color(ink));
-                    let button = egui::Button::new(content).fill(fill).corner_radius(8).min_size(egui::vec2(0.0, 38.0));
-                    let resp = ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand);
-                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *accessible));
-                    if resp.has_focus() {
-                        ui.painter().rect_stroke(resp.rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
-                    }
-                    self.hot.insert(open.hot_key, resp.rect);
-                    if resp.clicked() {
-                        clicked = Some(*effect);
-                    }
+                ui.add_space(24.0);
+                let label = if folders.is_empty() { "Open a project" } else { "Open another project" };
+                let content = (ico(icon::FOLDER).color(p().on_accent), RichText::new(label).font(medium(13.0)).color(p().on_accent));
+                let button = egui::Button::new(content).fill(p().accent).corner_radius(8).min_size(egui::vec2(0.0, 38.0));
+                let resp = ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+                if resp.has_focus() {
+                    ui.painter().rect_stroke(resp.rect.expand(3.0), 10, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                }
+                if resp.gained_focus() {
+                    resp.scroll_to_me(None);
+                }
+                self.hot.insert("first-run-open", resp.rect);
+                if resp.clicked() {
+                    clicked = Some(FirstRunEffect::OpenProject);
                 }
                 ui.add_space(8.0);
-                ui.label(RichText::new(open.detail).size(12.0).color(p().faint));
+                ui.label(RichText::new("A folder, a Git URL or a past terminal chat").size(12.0).color(p().faint));
                 ui.add_space(24.0);
             });
         });
-        match clicked {
-            Some(FirstRunEffect::SignIn(provider)) => {
-                let (binary, path) = info
-                    .as_ref()
-                    .map(|all| {
-                        let idx = match provider {
-                            Provider::Claude => 0,
-                            Provider::Codex => 1,
-                            Provider::Agy => 2,
-                            Provider::Copilot => 3,
-                        };
-                        (all[idx].binary.as_deref(), all[idx].path.as_str())
-                    })
-                    .unwrap_or((None, ""));
-                self.start_provider_sign_in(provider, binary, path);
+        if let Some(folder) = opened {
+            self.open_past_folder(&folder);
+        }
+        if let Some(effect) = clicked {
+            self.run_first_run(ui.ctx(), effect);
+        }
+    }
+
+    fn close_sign_in(&mut self) {
+        let shells = std::mem::take(&mut self.auth_shells);
+        self.drawer_shells.discard(&shells);
+    }
+
+    fn run_first_run(&mut self, ctx: &egui::Context, effect: FirstRunEffect) {
+        if effect.uses_terminal() {
+            self.close_sign_in();
+            self.first_run.waiting = Some(effect);
+            self.first_run.checked = Some(Instant::now());
+        }
+        match effect {
+            FirstRunEffect::SignIn(provider) => {
+                let at = Provider::ALL.iter().position(|p| *p == provider);
+                let info = at.and_then(|at| self.first_run.known.as_ref().map(|all| all[at].clone())).unwrap_or_default();
+                self.start_provider_sign_in(provider, info.binary.as_deref(), &info.path);
             }
-            Some(FirstRunEffect::Settings) => self.open_providers(),
-            Some(FirstRunEffect::OpenProject) => self.open_project(),
-            None => {}
+            FirstRunEffect::Install(provider) => self.start_provider_install(provider),
+            FirstRunEffect::GitHubSignIn => {
+                self.recheck_on_terminal_exit = true;
+                self.launch_terminal_command("gh auth login".into());
+            }
+            FirstRunEffect::GitHubInstall => ctx.open_url(egui::OpenUrl::new_tab("https://cli.github.com")),
+            FirstRunEffect::Stop => {
+                self.first_run.waiting = None;
+                self.terminal_cmd = None;
+                self.recheck_on_terminal_exit = false;
+                self.close_sign_in();
+                self.hide_terminal_drawer();
+            }
+            FirstRunEffect::Settings => self.open_providers(),
+            FirstRunEffect::OpenProject => self.open_project(),
         }
     }
 
     fn first_run_row(&mut self, ui: &mut Ui, step: &FirstRunStep) -> Option<FirstRunEffect> {
+        let busy = self.first_run.waiting.is_some();
         let mut clicked = None;
-        let size = egui::vec2(ui.available_width(), 54.0);
-        let rect = ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-            ui.set_min_size(size);
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let hot = match &step.action {
+        let mut hot = None;
+        let mut set_up = None;
+        first_run_line(
+            ui,
+            |ui| match &step.action {
                 StepAction::Ready => {
-                    ui.label(ico(icon::CHECK).color(p().muted));
-                    None
+                    ui.label(RichText::new("Ready").color(p().faint));
+                    ui.label(ico(icon::CHECK).color(p().good));
                 }
                 StepAction::Checking => {
-                    ui.label(RichText::new("Checking…").size(12.0).color(p().faint));
-                    None
+                    ui.label(RichText::new("Checking…").color(p().faint));
                 }
-                StepAction::Button { label, accessible, primary, effect } => {
-                    let button = if *primary { primary_button(label) } else { secondary_button(label) };
-                    let resp = ui.add(button);
-                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *accessible));
-                    if resp.has_focus() {
-                        ui.painter().rect_stroke(resp.rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
+                StepAction::Waiting(label) => {
+                    let stop = tip_icon_button(ui, icon::X, "Stop and close the terminal", true);
+                    hot = Some(("first-run-stop", stop.rect));
+                    if stop.clicked() {
+                        clicked = Some(FirstRunEffect::Stop);
                     }
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    ui.label(RichText::new(*label).color(p().faint));
+                    loading_spinner(ui, 14.0);
+                }
+                StepAction::Button { label, accessible, effect } => {
+                    let enabled = !(busy && effect.uses_terminal());
+                    let resp = ui.add_enabled(enabled, secondary_button(label));
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, *accessible));
+                    if resp.gained_focus() {
+                        resp.scroll_to_me(None);
+                    }
+                    hot = Some((step.hot_key, resp.rect));
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_disabled_hover_text("Finish the one in the terminal first");
+                    let resp = match effect {
+                        FirstRunEffect::Install(provider) => resp.on_hover_text(format!("Runs in the terminal: {}", install_command(*provider))),
+                        FirstRunEffect::GitHubInstall => resp.on_hover_text("Opens cli.github.com"),
+                        FirstRunEffect::Settings => resp.on_hover_text("Could not run the configured CLI"),
+                        _ => resp.on_hover_text("Not signed in. Runs its own sign-in in the terminal"),
+                    };
                     if resp.clicked() {
                         clicked = Some(*effect);
                     }
-                    Some(resp.rect)
+                    if let (FirstRunEffect::Install(_), Some(label)) = (effect, step.settings) {
+                        let settings = tip_icon_button(ui, icon::GEAR_SIX, label, true);
+                        if settings.gained_focus() {
+                            settings.scroll_to_me(None);
+                        }
+                        if settings.clicked() {
+                            clicked = Some(FirstRunEffect::Settings);
+                        }
+                        set_up = Some(settings.rect);
+                    }
                 }
-            };
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            },
+            |ui| {
                 ui.allocate_ui_with_layout(egui::vec2(24.0, 24.0), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                    if let Some(provider) = step.provider {
-                        ui.add(provider_logo(provider, 16.0));
+                    match step.provider {
+                        Some(provider) => ui.add(provider_logo(provider, 19.0)),
+                        None => ui.label(ico(icon::GITHUB_LOGO).size(19.0).color(p().text)),
                     }
                 });
-                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::top_down(Align::Min), |ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.add(egui::Label::new(RichText::new(step.title).font(medium(13.0)).color(p().text)).truncate());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if step.ready {
-                            let (mark, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), Sense::hover());
-                            ui.painter().circle_filled(mark.center(), 3.0, p().good);
-                        }
-                        ui.add(egui::Label::new(RichText::new(step.detail).size(12.0).color(p().faint)).truncate());
-                    });
+                ui.add(egui::Label::new(RichText::new(step.title).font(medium(14.0)).color(p().text)).truncate());
+                if !step.detail.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(step.detail).color(p().faint)).truncate());
+                }
+            },
+        );
+        if let Some((key, rect)) = hot {
+            self.hot.insert(key, rect);
+        }
+        if let Some(rect) = set_up {
+            self.hot.insert("first-run-settings", rect);
+        }
+        clicked
+    }
+
+    fn found_folder_row(&mut self, ui: &mut Ui, at: usize, (folder, chats): &(std::path::PathBuf, usize)) -> bool {
+        let name = import::short_name(folder);
+        let path = tilde(&folder.to_string_lossy(), &std::env::var("HOME").unwrap_or_default());
+        let mut open = None;
+        first_run_line(
+            ui,
+            |ui| {
+                let resp = ui.add(secondary_button("Open")).on_hover_cursor(egui::CursorIcon::PointingHand);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Open {name}")));
+                if resp.gained_focus() {
+                    resp.scroll_to_me(None);
+                }
+                open = Some((resp.rect, resp.clicked()));
+                ui.label(RichText::new(format!("{chats} past chat{}", if *chats == 1 { "" } else { "s" })).color(p().faint));
+            },
+            |ui| {
+                ui.allocate_ui_with_layout(egui::vec2(24.0, 24.0), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                    ui.label(ico(icon::FOLDER).size(18.0).color(p().muted));
                 });
-            });
-            hot
-        })
-        .inner;
-        if let Some(rect) = rect {
-            self.hot.insert(step.hot_key, rect);
+                ui.add(egui::Label::new(RichText::new(&name).font(medium(14.0)).color(p().text)).truncate()).on_hover_text(path);
+            },
+        );
+        let Some((rect, clicked)) = open else { return false };
+        if at == 0 {
+            self.hot.insert("first-run-folder", rect);
         }
         clicked
     }
@@ -2900,6 +3034,7 @@ impl App {
             match answer {
                 None => {
                     let keys = !self.in_side_chat
+                        && !self.links.contains_key(&t.id)
                         && self.draft.is_empty()
                         && !composer::has_images(self.draft_key())
                         && !composer::menu_open(ui.ctx())
@@ -3885,21 +4020,61 @@ const CAPTAIN_STARTERS: [(&str, &str, &str, &str); 3] = [
     (icon::USERS_THREE, "Split up a task", "Plan it and send workers", "Help me plan this task and split it among workers:"),
 ];
 
+const FIRST_RUN_EVERY: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub(super) struct FirstRun {
+    known: Option<[ProviderInfo; Provider::ALL.len()]>,
+    github: Option<GitHubCli>,
+    folders: Vec<(std::path::PathBuf, usize)>,
+    waiting: Option<FirstRunEffect>,
+    checked: Option<Instant>,
+    github_job: Option<Job<GitHubCli>>,
+    folders_job: Option<Job<Vec<(std::path::PathBuf, usize)>>>,
+    provider_job: Option<Job<()>>,
+}
+
+fn finished<T>(job: &mut Option<Job<T>>) -> Option<T> {
+    let result = job.as_ref()?.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    *job = None;
+    Some(result)
+}
+
+fn first_run_line(ui: &mut Ui, right: impl FnOnce(&mut Ui), left: impl FnOnce(&mut Ui)) {
+    let size = egui::vec2(ui.available_width(), 52.0);
+    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+        ui.set_min_size(size);
+        ui.spacing_mut().item_spacing.x = 10.0;
+        right(ui);
+        ui.with_layout(Layout::left_to_right(Align::Center), left);
+    });
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FirstRunEffect {
     SignIn(Provider),
+    Install(Provider),
+    GitHubSignIn,
+    GitHubInstall,
+    Stop,
     Settings,
     OpenProject,
+}
+
+impl FirstRunEffect {
+    fn uses_terminal(self) -> bool {
+        matches!(self, Self::SignIn(_) | Self::Install(_) | Self::GitHubSignIn)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum StepAction {
     Ready,
     Checking,
+    Waiting(&'static str),
     Button {
         label: &'static str,
         accessible: &'static str,
-        primary: bool,
         effect: FirstRunEffect,
     },
 }
@@ -3909,47 +4084,52 @@ struct FirstRunStep {
     provider: Option<Provider>,
     title: &'static str,
     detail: &'static str,
-    ready: bool,
+    settings: Option<&'static str>,
     hot_key: &'static str,
     action: StepAction,
 }
 
-fn first_run_steps(info: Option<&[ProviderInfo; Provider::ALL.len()]>) -> [FirstRunStep; Provider::ALL.len() + 1] {
-    let agent = |at: usize, provider: Provider, title, hot_key, sign_in, settings| {
-        let (detail, ready, action) = match info.map(|all| &all[at]) {
-            None => ("Checking CLI…", false, StepAction::Checking),
-            Some(i) if i.installed && i.signed_in => ("Ready", true, StepAction::Ready),
-            Some(i) if i.installed => (
-                "Not signed in",
-                false,
-                StepAction::Button { label: "Sign in", accessible: sign_in, primary: false, effect: FirstRunEffect::SignIn(provider) },
-            ),
-            Some(_) => (
-                "Not installed",
-                false,
-                StepAction::Button { label: "Settings", accessible: settings, primary: false, effect: FirstRunEffect::Settings },
-            ),
-        };
-        FirstRunStep { provider: Some(provider), title, detail, ready, hot_key, action }
+fn first_run_steps(
+    info: Option<&[ProviderInfo; Provider::ALL.len()]>,
+    github: Option<GitHubCli>,
+    waiting: Option<FirstRunEffect>,
+) -> [FirstRunStep; Provider::ALL.len() + 1] {
+    let button = |label: &'static str, accessible: &'static str, effect: FirstRunEffect| match effect {
+        FirstRunEffect::Install(_) if waiting == Some(effect) => StepAction::Waiting("Installing…"),
+        _ if waiting == Some(effect) => StepAction::Waiting("Finish in your browser"),
+        _ => StepAction::Button { label, accessible, effect },
     };
-    let claude = agent(0, Provider::Claude, "Claude Code", "first-run-claude", "Sign in to Claude Code", "Set up Claude Code in Settings");
-    let codex = agent(1, Provider::Codex, "Codex", "first-run-codex", "Sign in to Codex", "Set up Codex in Settings");
-    let agy = agent(2, Provider::Agy, "Antigravity", "first-run-antigravity", "Sign in to Antigravity", "Set up Antigravity in Settings");
-    let copilot = agent(3, Provider::Copilot, "GitHub Copilot", "first-run-copilot", "Sign in to Copilot", "Set up Copilot in Settings");
-    let open = FirstRunStep {
+    let agent = |at: usize, title, hot_key, [sign_in, install, settings]: [&'static str; 3]| {
+        let provider = Provider::ALL[at];
+        let action = match info.map(|all| &all[at]) {
+            None => StepAction::Checking,
+            Some(i) if i.installed && i.signed_in => StepAction::Ready,
+            Some(i) if i.installed => button("Sign in", sign_in, FirstRunEffect::SignIn(provider)),
+            Some(i) if !i.path.is_empty() => button("Settings", settings, FirstRunEffect::Settings),
+            Some(_) => button("Install", install, FirstRunEffect::Install(provider)),
+        };
+        FirstRunStep { provider: Some(provider), title, detail: "", settings: Some(settings), hot_key, action }
+    };
+    let github = FirstRunStep {
         provider: None,
-        title: "Open a project",
-        detail: "A folder, a Git URL or a past terminal chat",
-        ready: false,
-        hot_key: "first-run-open",
-        action: StepAction::Button {
-            label: "Open",
-            accessible: "Open a project",
-            primary: info.is_none() || [&claude, &codex, &agy, &copilot].iter().any(|step| step.ready),
-            effect: FirstRunEffect::OpenProject,
+        title: "GitHub",
+        detail: if github == Some(GitHubCli::Unknown) { "Couldn't check your sign-in" } else { "Pull requests and issues" },
+        settings: None,
+        hot_key: "first-run-github",
+        action: match github {
+            None => StepAction::Checking,
+            Some(GitHubCli::Ready) => StepAction::Ready,
+            Some(GitHubCli::SignedOut | GitHubCli::Unknown) => button("Sign in", "Sign in to GitHub", FirstRunEffect::GitHubSignIn),
+            Some(GitHubCli::Missing) => button("Install", "Install the GitHub command line tool", FirstRunEffect::GitHubInstall),
         },
     };
-    [claude, codex, agy, copilot, open]
+    [
+        agent(0, "Claude Code", "first-run-claude", ["Sign in to Claude Code", "Install Claude Code", "Set up Claude Code in Settings"]),
+        agent(1, "Codex", "first-run-codex", ["Sign in to Codex", "Install Codex", "Set up Codex in Settings"]),
+        agent(2, "Antigravity", "first-run-antigravity", ["Sign in to Antigravity", "Install Antigravity", "Set up Antigravity in Settings"]),
+        agent(3, "GitHub Copilot", "first-run-copilot", ["Sign in to Copilot", "Install Copilot", "Set up Copilot in Settings"]),
+        github,
+    ]
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -5671,23 +5851,45 @@ mod tests {
 
     #[test]
     fn first_run_steps_reflect_real_provider_states() {
-        let checking = first_run_steps(None);
-        assert!(checking[..Provider::ALL.len()].iter().all(|step| matches!(step.action, StepAction::Checking)));
-        assert!(matches!(checking[4].action, StepAction::Button { primary: true, effect: FirstRunEffect::OpenProject, .. }));
+        let effect = |step: &FirstRunStep| match &step.action {
+            StepAction::Button { label, effect, .. } => Some((*label, *effect)),
+            _ => None,
+        };
+        assert!(first_run_steps(None, None, None).iter().all(|step| step.action == StepAction::Checking));
 
         let ready = provider_info(true, true, None, "");
         let signed_out = provider_info(true, false, None, "");
         let missing = provider_info(false, false, None, "");
+        let broken = provider_info(false, false, None, "/gone/copilot");
+        let info = [signed_out, missing, ready, broken];
 
-        let only_agy = first_run_steps(Some(&[signed_out.clone(), missing.clone(), ready, missing.clone()]));
-        assert!(matches!(only_agy[0].action, StepAction::Button { label: "Sign in", primary: false, effect: FirstRunEffect::SignIn(Provider::Claude), .. }));
-        assert!(matches!(only_agy[1].action, StepAction::Button { label: "Settings", effect: FirstRunEffect::Settings, .. }));
-        assert!(only_agy[2].ready && only_agy[2].provider == Some(Provider::Agy));
-        assert!(matches!(only_agy[4].action, StepAction::Button { label: "Open", primary: true, .. }));
+        let steps = first_run_steps(Some(&info), Some(GitHubCli::SignedOut), None);
+        assert_eq!(effect(&steps[0]), Some(("Sign in", FirstRunEffect::SignIn(Provider::Claude))));
+        assert_eq!(effect(&steps[1]), Some(("Install", FirstRunEffect::Install(Provider::Codex))));
+        assert!(steps[2].action == StepAction::Ready && steps[2].provider == Some(Provider::Agy));
+        assert_eq!(effect(&steps[3]), Some(("Settings", FirstRunEffect::Settings)));
+        assert_eq!(effect(&steps[4]), Some(("Sign in", FirstRunEffect::GitHubSignIn)));
+        assert_eq!(effect(&first_run_steps(None, Some(GitHubCli::Missing), None)[4]), Some(("Install", FirstRunEffect::GitHubInstall)));
+        assert_eq!(first_run_steps(None, Some(GitHubCli::Ready), None)[4].action, StepAction::Ready);
+        assert_eq!(first_run_steps(None, Some(GitHubCli::Unknown), None)[4].detail, "Couldn't check your sign-in");
+    }
 
-        let none = first_run_steps(Some(&[signed_out.clone(), missing.clone(), signed_out, missing]));
-        assert!(matches!(none[2].action, StepAction::Button { effect: FirstRunEffect::SignIn(Provider::Agy), .. }));
-        assert!(matches!(none[4].action, StepAction::Button { primary: false, .. }));
+    #[test]
+    fn first_run_waits_until_the_check_sees_the_change() {
+        let signed_out = provider_info(true, false, None, "");
+        let missing = provider_info(false, false, None, "");
+        let action = |codex: &ProviderInfo, waiting| {
+            let info = [missing.clone(), codex.clone(), missing.clone(), missing.clone()];
+            first_run_steps(Some(&info), Some(GitHubCli::SignedOut), Some(waiting))[1].action.clone()
+        };
+        let install = FirstRunEffect::Install(Provider::Codex);
+        let sign_in = FirstRunEffect::SignIn(Provider::Codex);
+        assert_eq!(action(&missing, install), StepAction::Waiting("Installing…"));
+        assert!(matches!(action(&signed_out, install), StepAction::Button { label: "Sign in", .. }));
+        assert_eq!(action(&signed_out, sign_in), StepAction::Waiting("Finish in your browser"));
+        assert_eq!(action(&provider_info(true, true, None, ""), sign_in), StepAction::Ready);
+        let github = first_run_steps(None, Some(GitHubCli::SignedOut), Some(FirstRunEffect::GitHubSignIn));
+        assert_eq!(github[4].action, StepAction::Waiting("Finish in your browser"));
     }
 
     #[test]
@@ -5724,10 +5926,8 @@ mod tests {
         ]);
     }
 
-    #[test]
-    fn first_run_wires_sign_in_and_open_at_940x640() {
-        let dir = crate::core::tests::TestDir::new();
-        let store = crate::store::Store::open(dir.0.clone());
+    fn first_run_app(dir: &crate::core::tests::TestDir) -> App {
+        let store = crate::store::Store::open(dir.0.join("data"));
         let lock = store.lock().unwrap();
         let mut app = App::new(Core::new(store, || {}), lock, Default::default());
         app.project = None;
@@ -5737,32 +5937,93 @@ mod tests {
             provider_info(false, false, None, ""),
             provider_info(false, false, None, ""),
         ]))));
+        app.first_run.github = Some(GitHubCli::SignedOut);
+        app
+    }
+
+    fn first_run_frame(app: &mut App, ctx: &egui::Context, size: egui::Vec2, events: Vec<egui::Event>) {
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
+        let _ = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.main(ui, false));
+        });
+    }
+
+    fn first_run_click(app: &mut App, ctx: &egui::Context, size: egui::Vec2, key: &str) {
+        let pos = app.hot[key].center();
+        let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        first_run_frame(app, ctx, size, vec![egui::Event::PointerMoved(pos)]);
+        first_run_frame(app, ctx, size, vec![press(true)]);
+        first_run_frame(app, ctx, size, vec![press(false)]);
+    }
+
+    #[test]
+    fn first_run_wires_sign_in_and_open_at_940x640() {
+        let dir = crate::core::tests::TestDir::new();
+        let mut app = first_run_app(&dir);
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(940.0, 640.0));
-        let run = |app: &mut App, events| {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
-                egui::CentralPanel::default().show(ui, |ui| app.main(ui, false));
-            })
-        };
-        run(&mut app, vec![]);
-        assert!(!app.hot.contains_key("first-run-claude"));
-        let codex = app.hot["first-run-codex"];
-        let open = app.hot["first-run-open"];
-        assert!(screen.contains_rect(codex) && screen.contains_rect(open));
+        let size = egui::vec2(940.0, 640.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        first_run_frame(&mut app, &ctx, size, vec![]);
+        assert!(!app.hot.contains_key("first-run-claude") && !app.hot.contains_key("first-run-folder"));
+        assert!(["first-run-codex", "first-run-github", "first-run-open"].iter().all(|key| screen.contains_rect(app.hot[key])));
 
-        let click_at = |app: &mut App, pos| {
-            let ev = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-            run(app, vec![egui::Event::PointerMoved(pos)]);
-            run(app, vec![ev(true)]);
-            run(app, vec![ev(false)]);
-        };
-        click_at(&mut app, codex.center());
+        first_run_click(&mut app, &ctx, size, "first-run-codex");
         assert_eq!(app.terminal_cmd.as_deref(), Some("'/bin/codex' login"));
         assert!(app.show_terminal && app.recheck_on_terminal_exit);
 
-        click_at(&mut app, open.center());
+        first_run_click(&mut app, &ctx, size, "first-run-open");
         assert!(app.import.is_some());
+    }
+
+    #[test]
+    fn first_run_installs_one_at_a_time_and_can_stop() {
+        let dir = crate::core::tests::TestDir::new();
+        let mut app = first_run_app(&dir);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let size = egui::vec2(940.0, 640.0);
+        first_run_frame(&mut app, &ctx, size, vec![]);
+        first_run_click(&mut app, &ctx, size, "first-run-settings");
+        assert!(app.show_settings && app.settings_tab == 1);
+        app.show_settings = false;
+        first_run_click(&mut app, &ctx, size, "first-run-antigravity");
+        assert_eq!(app.terminal_cmd.as_deref(), Some(install_command(Provider::Agy)));
+        first_run_frame(&mut app, &ctx, size, vec![]);
+        assert_eq!(app.first_run.waiting, Some(FirstRunEffect::Install(Provider::Agy)));
+
+        first_run_click(&mut app, &ctx, size, "first-run-copilot");
+        assert_eq!(app.terminal_cmd.as_deref(), Some(install_command(Provider::Agy)));
+
+        first_run_click(&mut app, &ctx, size, "first-run-stop");
+        assert!(app.first_run.waiting.is_none() && app.terminal_cmd.is_none() && !app.show_terminal);
+        first_run_frame(&mut app, &ctx, size, vec![]);
+        first_run_click(&mut app, &ctx, size, "first-run-github");
+        assert_eq!(app.terminal_cmd.as_deref(), Some("gh auth login"));
+
+        app.terminal_cmd = None;
+        first_run_frame(&mut app, &ctx, size, vec![]);
+        assert!(app.first_run.waiting.is_none());
+    }
+
+    #[test]
+    fn first_run_opens_a_found_folder_as_a_project() {
+        let dir = crate::core::tests::TestDir::new();
+        let work = dir.0.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        for size in [egui::vec2(600.0, 760.0), egui::vec2(1140.0, 900.0)] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let data = crate::core::tests::TestDir::new();
+            let mut app = first_run_app(&data);
+            app.first_run.folders = vec![(work.clone(), 14)];
+            first_run_frame(&mut app, &ctx, size, vec![]);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            assert!(screen.contains_rect(app.hot["first-run-folder"]), "{size:?}");
+            first_run_click(&mut app, &ctx, size, "first-run-folder");
+            let project = app.project.clone().expect("the folder opened");
+            assert_eq!(app.core.lock().project(&project).unwrap().path, work.canonicalize().unwrap().to_str().unwrap());
+        }
     }
 
     #[test]
