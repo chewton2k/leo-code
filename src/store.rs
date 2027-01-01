@@ -26,7 +26,7 @@ enum Job {
     Append(PathBuf, Vec<u8>),
     Drafts(Vec<MessageDraft>),
     /// Cut the file to the given length, then append: keeps the finished prefix, replaces the in-flight tail.
-    Splice(PathBuf, u64, Vec<u8>, Durability),
+    Splice(PathBuf, u64, Vec<u8>, Durability, u64),
     Remove(PathBuf),
     SweepAttachments(HashSet<std::ffi::OsString>),
     Prune,
@@ -104,7 +104,7 @@ fn supersede(q: &mut VecDeque<Job>, path: &Path) -> bool {
     let newer = q.split_off(start);
     let mut full = false;
     q.extend(newer.into_iter().filter(|j| match j {
-        Job::Write(p, _, durability) | Job::Splice(p, _, _, durability) if p == path => {
+        Job::Write(p, _, durability) | Job::Splice(p, _, _, durability, _) if p == path => {
             full |= *durability == Durability::Full;
             false
         }
@@ -237,8 +237,8 @@ fn settled(i: &Item) -> bool {
 }
 
 fn feed(h: &mut DefaultHasher, i: &Item) {
-    let Item { id, kind, text, detail, done, attachments, approval_generation: _, promoted_turn, snapshot, diff, dispatch, running: _, pictures } = i;
-    (id, text, detail, done, attachments, promoted_turn, snapshot, diff, std::mem::discriminant(kind)).hash(h);
+    let Item { id, kind, text, detail, done, attachments, approval_generation: _, promoted_turn, snapshot, diff, dispatch, running: _, pictures, peer } = i;
+    (id, text, detail, done, attachments, promoted_turn, snapshot, diff, peer, std::mem::discriminant(kind)).hash(h);
     dispatch.as_ref().map(|d| (d.provider, &d.model, &d.why)).hash(h);
     pictures.iter().map(|p| (&p.path, p.time)).collect::<Vec<_>>().hash(h);
     match kind {
@@ -248,6 +248,15 @@ fn feed(h: &mut DefaultHasher, i: &Item) {
         Kind::Check { state, ms, then } => (state, ms, then).hash(h),
         Kind::User | Kind::Assistant | Kind::Tool | Kind::Notice | Kind::Thinking => {}
     }
+}
+
+fn holds_prefix(path: &Path, keep: u64, prefix: u64) -> bool {
+    let mut bytes = Vec::new();
+    let read = fs::File::open(path).and_then(|f| f.take(keep).read_to_end(&mut bytes));
+    let mut h = DefaultHasher::new();
+    read.is_ok_and(|n| n as u64 == keep)
+        && bytes.split_inclusive(|b| *b == b'\n').all(|line| serde_json::from_slice::<Item>(line).map(|i| feed(&mut h, &i)).is_ok())
+        && h.finish() == prefix
 }
 
 fn marks(items: &[Item]) -> u64 {
@@ -345,14 +354,14 @@ impl Store {
                             };
                             (path, bytes.len() as u64, result)
                         }
-                        Job::Splice(path, keep, bytes, durability) => {
+                        Job::Splice(path, keep, bytes, durability, prefix) => {
                             // Already queued splices still depend on the failed write.
                             if failed.contains(&path) {
                                 land(&writer_disk, &path, None, jobs.as_slice(), &rx);
                                 continue;
                             }
                             let Some(known) = writer_disk.lock().unwrap_or_else(|e| e.into_inner()).get(&path).map(|d| d.stamp) else { continue };
-                            let result = if known.is_some() && known == Stamp::at(&path) {
+                            let result = if (known.is_some() && known == Stamp::at(&path)) || holds_prefix(&path, keep, prefix) {
                                 splice(&path, keep, bytes.as_slice(), durability).map_err(|e| e.to_string())
                             } else {
                                 Err("the file changed outside Leo".into())
@@ -606,11 +615,15 @@ impl Store {
 
     pub(crate) fn read_items_for_restart(&self, thread: &str) -> (Vec<Item>, bool) {
         let path = self.thread_path(thread);
+        let waiting_save = self.disk.lock().unwrap_or_else(|e| e.into_inner()).get(&path).is_some_and(|d| d.landing != Landing::Landed);
+        if waiting_save {
+            self.flush();
+        }
         let mut bytes = Vec::new();
         let mut known = Disk { count: 0, bytes: 0, hash: DefaultHasher::new(), marks: None, stamp: None, landing: Landing::Landed };
         let read = match fs::File::open(&path) {
             Ok(mut f) => {
-                known.stamp = f.metadata().ok().filter(|m| !m.permissions().readonly()).map(|m| Stamp::of(&m));
+                known.stamp = f.metadata().ok().filter(|_| fs::OpenOptions::new().write(true).open(&path).is_ok()).map(|m| Stamp::of(&m));
                 f.read_to_end(&mut bytes)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (vec![], false),
@@ -727,7 +740,7 @@ impl Store {
             })
             .map(|d| (d.count, d.bytes, d.stamp, d.hash.clone()));
         h = keep.as_ref().map_or_else(DefaultHasher::new, |(.., hash)| hash.clone());
-        let spliced = keep.is_some();
+        let (spliced, prefix) = (keep.is_some(), h.finish());
         let (from, offset, stamp) = keep.map(|(count, bytes, stamp, _)| (count, bytes, stamp)).unwrap_or_default();
         let mut bytes = offset;
         let mut out = Vec::new();
@@ -741,7 +754,7 @@ impl Store {
             }
         }
         disk.insert(path.clone(), Disk { count: done, bytes, hash: h, marks: Some(marks(&items[..done])), stamp, landing: Landing::Queued });
-        self.tx.send(if spliced { Job::Splice(path, offset, out, durability) } else { Job::Write(path, out, durability) });
+        self.tx.send(if spliced { Job::Splice(path, offset, out, durability, prefix) } else { Job::Write(path, out, durability) });
     }
 
     pub fn touch_attachments(&self, paths: &[String]) {
@@ -1495,7 +1508,7 @@ mod tests {
         let (a, b) = (PathBuf::from("a"), PathBuf::from("b"));
         let batch = vec![
             Job::Write(a.clone(), b"1".to_vec(), Durability::Full),
-            Job::Splice(a.clone(), 1, b"a".to_vec(), Durability::Ordered),
+            Job::Splice(a.clone(), 1, b"a".to_vec(), Durability::Ordered, 0),
             Job::Write(b.clone(), b"x".to_vec(), Durability::Full),
             Job::Write(a.clone(), b"2".to_vec(), Durability::Ordered),
         ];
@@ -1519,7 +1532,7 @@ mod tests {
         let a = PathBuf::from("a.json");
         let b = PathBuf::from("b.json");
         q.send(Job::Write(a.clone(), b"1".into(), Durability::Full));
-        q.send(Job::Splice(a.clone(), 1, b"2".into(), Durability::Full));
+        q.send(Job::Splice(a.clone(), 1, b"2".into(), Durability::Full, 0));
         q.send(Job::Write(a.clone(), b"3".into(), Durability::Full));
         q.send(Job::Write(b.clone(), b"x".into(), Durability::Full));
         q.send(Job::Remove(b.clone()));
@@ -1745,7 +1758,7 @@ mod tests {
         fs::create_dir(&path).unwrap();
         items[0].text = "changed".into();
         store.save_items("t", &items);
-        store.tx.send(Job::Splice(path.clone(), 0, b"bad tail\n".to_vec(), Durability::Full));
+        store.tx.send(Job::Splice(path.clone(), 0, b"bad tail\n".to_vec(), Durability::Full, 0));
         store.flush();
         assert_eq!(fs::read(&original).unwrap(), original_bytes);
         assert_eq!(store.read_logs(1).lines().filter(|line| line.contains("store_error")).count(), 1);
@@ -1850,7 +1863,7 @@ mod tests {
         items.push(Item::new(Kind::User, "new"));
         store.save_items("t", &items);
         let jobs = store.tx.recv_batch().unwrap();
-        let [Job::Splice(at, keep, bytes, Durability::Full)] = &jobs[..] else { panic!("the whole chat was queued") };
+        let [Job::Splice(at, keep, bytes, Durability::Full, _)] = &jobs[..] else { panic!("the whole chat was queued") };
         assert_eq!((at, *keep), (&path, original.len() as u64));
         assert!(original.len() > 4_000_000 && bytes.len() < 300, "{} bytes", bytes.len());
     }
@@ -1983,19 +1996,160 @@ mod tests {
         store.save_items("t", &items);
         store.flush();
         std::thread::sleep(Duration::from_millis(20));
-        let mut changed = fs::read(&path).unwrap();
-        changed.extend(line(&Item::new(Kind::Notice, "from elsewhere")));
+        let changed = fs::read_to_string(&path).unwrap().replacen("one", "ONE", 1);
         fs::write(&path, &changed).unwrap();
         store.disk.lock().unwrap().get_mut(&path).unwrap().landing = Landing::Queued;
         items.push(Item::new(Kind::Assistant, "two"));
         store.save_items("t", &items);
         store.flush();
-        assert_eq!(fs::read(&path).unwrap(), changed);
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
         assert_eq!(store_errors(&store), 1);
         items.push(Item::new(Kind::User, "three"));
         store.save_items("t", &items);
         store.flush();
         assert_eq!(rows(&path), values(&items));
+    }
+
+    fn hold_writer(store: &Store) -> PathBuf {
+        let gate = store.dir.join("gate");
+        assert!(std::process::Command::new("/usr/bin/mkfifo").arg(&gate).status().unwrap().success());
+        store.tx.send(Job::Append(gate.clone(), vec![]));
+        gate
+    }
+
+    #[test]
+    fn a_waiting_save_lands_when_another_program_left_the_finished_lines_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let touches: [(&str, fn(&Path)); 2] = [
+            ("mode", |path| fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap()),
+            ("longer", |path| fs::OpenOptions::new().append(true).open(path).unwrap().write_all(b"{torn").unwrap()),
+        ];
+        let dir = TestDir::new();
+        let store = open(&dir);
+        for (id, touch) in touches {
+            let path = store.thread_path(id);
+            let mut items = vec![Item::new(Kind::User, "one")];
+            store.save_items(id, &items);
+            store.flush();
+            let gate = hold_writer(&store);
+            items.push(Item::new(Kind::Assistant, "two"));
+            store.save_items(id, &items);
+            std::thread::sleep(Duration::from_millis(20));
+            touch(&path);
+            assert!(fs::read(&gate).unwrap().is_empty());
+            store.flush();
+            fs::remove_file(&gate).unwrap();
+            assert_eq!(rows(&path), values(&items), "{id}");
+        }
+        assert_eq!(store_errors(&store), 0);
+    }
+
+    #[test]
+    fn saves_after_a_refused_one_still_land() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let path = store.thread_path("t");
+        let mut items = vec![Item::new(Kind::User, "one")];
+        store.save_items("t", &items);
+        store.flush();
+        let gate = hold_writer(&store);
+        items.push(Item::new(Kind::Assistant, "two"));
+        store.save_items("t", &items);
+        fs::write(&path, line(&Item::new(Kind::User, "written by another program"))).unwrap();
+        store.tx.send(Job::Flush(mpsc::channel().0));
+        items[0].text = "one, edited".into();
+        store.save_items("t", &items);
+        items.push(Item::new(Kind::User, "three"));
+        store.save_items("t", &items);
+        assert!(fs::read(&gate).unwrap().is_empty());
+        store.flush();
+        assert_eq!(rows(&path), values(&items));
+        assert_eq!(store_errors(&store), 1);
+    }
+
+    #[test]
+    fn a_chat_reopened_while_its_save_waits_comes_back_whole() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let mut items = vec![Item::new(Kind::User, "one")];
+        store.save_items("t", &items);
+        store.flush();
+        let gate = hold_writer(&store);
+        items.push(Item::new(Kind::Assistant, "two"));
+        store.save_items("t", &items);
+        store.forget("t");
+        let back = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(fs::read(&gate).unwrap().is_empty());
+            });
+            store.read_items("t")
+        });
+        assert_eq!(back, items);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_locked_or_read_only_chat_can_be_saved_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let flag = |flag: &str, path: &Path| std::process::Command::new("/usr/bin/chflags").arg(flag).arg(path).output().unwrap();
+        let dir = TestDir::new();
+        let first = open(&dir);
+        let path = first.thread_path("t");
+        first.save_items("t", &[Item::new(Kind::User, "one")]);
+        first.flush();
+        let before = fs::read(&path).unwrap();
+
+        flag("uchg", &path);
+        let store = Store::open(first.dir.clone());
+        let mut items = store.read_items("t");
+        items.push(Item::new(Kind::Assistant, "two"));
+        store.save_items("t", &items);
+        store.flush();
+        let locked = fs::read(&path).unwrap();
+        flag("nouchg", &path);
+        items.push(Item::new(Kind::User, "three"));
+        store.save_items("t", &items);
+        store.flush();
+        flag("nouchg", &path.with_extension("tmp"));
+        assert_eq!(locked, before);
+        assert_eq!(rows(&path), values(&items));
+        assert_eq!(store_errors(&store), 1);
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let store = Store::open(first.dir.clone());
+        let mut items = store.read_items("t");
+        items.push(Item::new(Kind::Assistant, "four"));
+        store.save_items("t", &items);
+        store.flush();
+        assert_eq!(rows(&path), values(&items));
+        assert_eq!(store_errors(&store), 1);
+    }
+
+    #[test]
+    fn a_crlf_chat_and_a_linked_chat_keep_every_line() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let chat = [Item::new(Kind::User, "one"), Item::new(Kind::Assistant, "two")];
+        let crlf = String::from_utf8(written_elsewhere(&chat)).unwrap().replace('\n', "\r\n");
+        let target = PathBuf::from(dir.file("elsewhere.jsonl", crlf.as_bytes()));
+        fs::write(store.thread_path("crlf"), &crlf).unwrap();
+        std::os::unix::fs::symlink(&target, store.thread_path("linked")).unwrap();
+        for id in ["crlf", "linked"] {
+            let path = store.thread_path(id);
+            let mut items = store.read_items(id);
+            assert_eq!(items, chat);
+            let mut expected = crlf.clone().into_bytes();
+            for text in ["three", "four"] {
+                items.push(Item::new(Kind::User, text));
+                expected.extend(line(items.last().unwrap()));
+                store.save_items(id, &items);
+                store.flush();
+                assert_eq!(fs::read(&path).unwrap(), expected, "{id}");
+            }
+        }
+        assert_eq!(fs::read_to_string(&target).unwrap(), crlf);
+        assert_eq!(store_errors(&store), 0);
     }
 
     #[test]
@@ -2046,7 +2200,7 @@ mod tests {
 
     #[test]
     fn a_change_to_any_saved_field_reaches_the_file() {
-        let changes: [fn(&mut [Item]); 13] = [
+        let changes: [fn(&mut [Item]); 14] = [
             |i| i[0].id = "other".into(),
             |i| i[0].text = "TEXT".into(),
             |i| i[0].detail = "detail".into(),
@@ -2057,6 +2211,7 @@ mod tests {
             |i| i[0].diff = "+a".into(),
             |i| i[0].dispatch = Some(Dispatch { provider: Provider::Codex, model: "m".into(), why: String::new() }),
             |i| i[0].pictures.push(Picture { path: "/b.png".into(), time: 1 }),
+            |i| i[0].peer = Some(Peer { thread: "x".into(), art: String::new(), who: "Fox".into(), what: PeerNote::Said("hi".into()) }),
             |i| i[0].kind = Kind::Thinking,
             |i| i[1].kind = Kind::Opinion { by: Provider::Codex, state: Reviewed::Found(2) },
             |i| i[2].kind = Kind::Check { state: Checked::Passed, ms: 9, then: Some(Provider::Claude) },
