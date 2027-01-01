@@ -79,7 +79,7 @@ pub(super) fn start_fix(ctx: &egui::Context, app: &mut App, pull: &PullInfo, onl
             let dir = thread_dir(&app.core.lock(), &t);
             app.core.fix_pull(&t.id, &dir, only, true);
         }
-        None => app.start_asking(ctx, entry(pull), issues::Ask { pull: only.clone(), request: String::new(), fixing: Some(Box::new(|_| {})) }),
+        None => app.start_asking(ctx, entry(pull), issues::Ask { pull: only.clone(), work: issues::Work::Fix(None) }),
     }
 }
 
@@ -428,17 +428,7 @@ fn people_list(ui: &mut Ui, pull: &PullInfo) -> Option<String> {
 }
 
 fn resolve_block(pull: &PullInfo, fixes: &Fixes) -> Option<&'static str> {
-    let base = &pull.pr.base;
-    let plain = !base.is_empty() && !base.starts_with('-') && base.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c));
-    if pull.pr.fork {
-        Some("This pull request comes from a fork, so resolve the conflicts yourself.")
-    } else if fixes.made.is_some() || fixes.busy || fixes.running {
-        fixes.held()
-    } else if !plain {
-        Some("The base branch has an unusual name, so resolve the conflicts yourself.")
-    } else {
-        None
-    }
+    crate::core::pulls::resolve_by_hand(&pull.pr).or_else(|| fixes.held())
 }
 
 impl App {
@@ -783,13 +773,13 @@ impl Detail {
             }
             Some(Do::Resolve) => match &fixes.thread {
                 Some(t) => {
-                    app.core.send(&t.id, &resolve_request(&pr.base));
+                    app.core.resolve_conflicts(&t.id, pr);
                     app.toast_as(Tone::Good, "Sent to this branch's thread");
                     if app.thread.as_ref() != Some(&t.id) {
                         app.open_thread(t.project.clone(), t.id.clone());
                     }
                 }
-                None => app.start_asking(ui.ctx(), entry(pull), issues::Ask { pull: pr.clone(), request: resolve_request(&pr.base), fixing: None }),
+                None => app.start_asking(ui.ctx(), entry(pull), issues::Ask { pull: pr.clone(), work: issues::Work::Resolve }),
             },
             Some(Do::Merge) => {
                 self.merge_error = None;

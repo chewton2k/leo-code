@@ -40,6 +40,7 @@ pub(super) struct Find {
 const FIND_EDIT: &str = "thread-find-edit";
 /// Temp data: (item id, frames spent scrolling) while a match is being scrolled to.
 const FIND_JUMP: &str = "thread-find-jump";
+const READING: &str = "thread-reading";
 const SCROLL_SHIFT: &str = "transcript-scroll-shift";
 /// Temp data: true from opening a thread until its first frame has settled.
 const SETTLING: &str = "transcript-settling";
@@ -590,7 +591,7 @@ impl App {
         }
         let viewport = scroll.inner_rect;
         if let Some(t) = thread.filter(|t| t.loaded && !self.in_side_chat) {
-            self.turn_map(ui, t, &scroll, viewport);
+            self.turn_map(ui, t, &scroll, written.min);
         }
         let stuck = scroll.content_size.y - viewport.height() - scroll.state.offset.y <= 0.5;
         if let Some(t) = thread {
@@ -1770,6 +1771,7 @@ impl App {
         let mut landed = false;
         let step = self.prompt_step.take();
         let mut prompt: Option<&str> = None;
+        let (mut asked, mut reading) = (0, 0);
         let mut msg_rects: Vec<egui::Rect> = Vec::new();
         // Hidden thinking is dropped first so it neither leaves a gap nor splits a run of tool calls.
         let docked = (!self.in_side_chat).then(|| composer::pending_approval(t).map(|i| i.id.as_str())).flatten();
@@ -1789,6 +1791,10 @@ impl App {
             let estimate = rows.estimate(&item.id);
             let top = ui.cursor().min.y + skipped;
             if item.kind == Kind::User && item.detail != crate::core::AUTO_DETAIL {
+                if top <= view.top() + view.height() / 3.0 {
+                    reading = asked;
+                }
+                asked += 1;
                 let (before, after) = match anchor {
                     Some(at) => (first < at, first > at),
                     None => (top < view.top() - 4.0, top > view.top() + PROMPT_SLACK),
@@ -2225,7 +2231,10 @@ impl App {
             }
         }
         rows.known = shown.len();
-        ui.data_mut(|d| d.insert_temp(cache_id, rows));
+        ui.data_mut(|d| {
+            d.insert_temp(cache_id, rows);
+            d.insert_temp(egui::Id::new((READING, &t.id)), reading);
+        });
         self.changed_card(ui, t);
         self.ran_card(ui, t);
         self.plan_offer_card(ui, t);
@@ -2436,13 +2445,14 @@ impl App {
         }
     }
 
-    fn turn_map(&self, ui: &mut Ui, t: &Thread, scroll: &egui::scroll_area::ScrollAreaOutput<()>, viewport: egui::Rect) {
+    fn turn_map(&self, ui: &mut Ui, t: &Thread, scroll: &egui::scroll_area::ScrollAreaOutput<()>, text_left: f32) {
+        let viewport = scroll.inner_rect;
         #[derive(Clone, Default)]
         struct TurnCache {
             len: usize,
             first: Option<String>,
             last: Option<String>,
-            entries: Vec<(String, usize, f32)>,
+            entries: Vec<(String, usize)>,
         }
         if viewport.height() < 80.0 || scroll.content_size.y <= viewport.height() + 40.0 {
             return;
@@ -2454,10 +2464,9 @@ impl App {
         let map = match cached {
             Some(c) if c.len == t.items.len() && c.first.as_deref() == first && c.last.as_deref() == last => c,
             _ => {
-                let total = t.items.len().max(1) as f32;
-                let entries: Vec<(String, usize, f32)> = t.items.iter().enumerate()
+                let entries = t.items.iter().enumerate()
                     .filter(|(_, i)| i.kind == Kind::User && i.detail != crate::core::AUTO_DETAIL)
-                    .map(|(idx, i)| (i.id.clone(), idx, idx as f32 / total))
+                    .map(|(idx, i)| (i.id.clone(), idx))
                     .collect();
                 let fresh = Arc::new(TurnCache {
                     len: t.items.len(),
@@ -2469,75 +2478,68 @@ impl App {
                 fresh
             }
         };
-        if map.entries.len() < 2 {
+        let (count, height) = (map.entries.len(), viewport.height() - 48.0);
+        if count < 2 || height < 40.0 {
             return;
         }
-        let rail_x = viewport.left() + 11.0;
-        let top = viewport.top() + 12.0;
-        let bottom = viewport.bottom() - 12.0;
-        let height = (bottom - top).max(0.0);
-        if height < 40.0 {
-            return;
-        }
-        let rail = egui::Rect::from_min_max(egui::pos2(rail_x - 2.0, top), egui::pos2(rail_x + 2.0, bottom));
-        let hit = egui::Rect::from_min_max(egui::pos2(rail_x - 6.0, top), egui::pos2(rail_x + 6.0, bottom));
+        let gap = (height / (count - 1) as f32).min(8.0);
+        let room = text_left - viewport.left();
+        let inset = (room - 28.0).clamp(3.0, 8.0);
+        let longest = (room - inset - 2.0).clamp(15.0, 24.0);
+        let (left, top) = (viewport.left() + inset, viewport.center().y - gap * (count - 1) as f32 / 2.0);
+        let hit = egui::Rect::from_min_max(egui::pos2(viewport.left(), top - 8.0), egui::pos2(left + longest, top + gap * (count - 1) as f32 + 8.0));
         let resp = ui.interact(hit, cache_id.with("rail"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Jump to turn"));
-        ui.painter().rect_filled(rail, 2, p().line);
-        let max_scroll = (scroll.content_size.y - viewport.height()).max(1.0);
-        let view_frac = (scroll.state.offset.y / max_scroll).clamp(0.0, 1.0);
-        let active = map.entries.partition_point(|(_, _, f)| *f <= view_frac).saturating_sub(1);
-        let hovered_idx = resp.hover_pos().map(|pos| {
-            let frac = ((pos.y - top) / height).clamp(0.0, 1.0);
-            let right = map.entries.partition_point(|(_, _, f)| *f < frac);
-            match (right.checked_sub(1), map.entries.get(right)) {
-                (Some(l), Some(r)) if (frac - map.entries[l].2).abs() <= (r.2 - frac).abs() => l,
-                (_, Some(_)) => right,
-                _ => map.entries.len() - 1,
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Jump to message"));
+        let at = |idx: usize| top + gap * idx as f32;
+        let hovered = resp.hover_pos().map(|pos| (((pos.y - top) / gap).round().max(0.0) as usize).min(count - 1));
+        let ctx = ui.ctx().clone();
+        let peak_id = cache_id.with("peak");
+        let near = motion_linear(&ctx, cache_id.with("near"), hovered.is_some(), FAST);
+        let peak = match hovered {
+            Some(idx) => {
+                if near == 0.0 {
+                    ctx.data_mut(|d| d.insert_temp(peak_id, at(idx)));
+                }
+                motion_to(&ctx, peak_id, at(idx), 24.0)
             }
-        });
-        let mut last_y = f32::NEG_INFINITY;
-        let mut hovered_tick = None;
-        for (idx, (_, _, frac)) in map.entries.iter().enumerate() {
-            let y = top + height * frac;
-            let important = idx == active || hovered_idx == Some(idx);
-            if !important && y - last_y < 5.0 {
+            None => ctx.data(|d| d.get_temp(peak_id)).unwrap_or(top),
+        };
+        let reading = if scroll.content_size.y - viewport.height() - scroll.state.offset.y <= 0.5 {
+            count - 1
+        } else {
+            ui.data(|d| d.get_temp::<usize>(egui::Id::new((READING, &t.id)))).unwrap_or(0)
+        };
+        let apart = (4.0 / gap).ceil() as usize;
+        let kept = [Some(reading), hovered];
+        for idx in 0..count {
+            let y = at(idx);
+            let crowded = kept.iter().flatten().any(|&kept| kept.abs_diff(idx) < apart);
+            if !kept.contains(&Some(idx)) && (idx % apart != 0 || crowded) {
                 continue;
             }
-            last_y = y;
-            let (w, color) = if idx == active {
-                (10.0, p().agent)
-            } else if hovered_idx == Some(idx) {
-                (10.0, p().muted)
-            } else {
-                (8.0, p().faint)
-            };
-            let tick = egui::Rect::from_center_size(egui::pos2(rail_x, y), egui::vec2(w, 3.0));
-            ui.painter().rect_filled(tick, 2, color);
-            if hovered_idx == Some(idx) {
-                hovered_tick = Some(tick);
-            }
+            let pull = near * (1.0 - (y - peak).abs() / 24.0).max(0.0).powi(2);
+            let color = if idx == reading { p().text } else { p().faint.lerp_to_gamma(p().text, pull) };
+            let dash = egui::Rect::from_min_size(egui::pos2(left, y - 1.0), egui::vec2(egui::lerp(longest / 3.0..=longest, pull), 2.0));
+            ui.painter().rect_filled(dash, 1, color);
         }
-        if let Some(idx) = hovered_idx {
-            let (ref id, item_idx, _) = map.entries[idx];
-            if let Some(item) = t.items.get(item_idx) {
-                let first_line = item.text.lines().next().unwrap_or("").trim();
-                let preview: String = first_line.chars().take(48).collect();
-                let label = format!("Turn {} of {} · {}", idx + 1, map.entries.len(), preview);
-                if let Some(tick) = hovered_tick {
-                    let mut tip = egui::Tooltip::for_enabled(&resp).gap(8.0);
-                    tip.popup = tip.popup.anchor(tick).align(egui::RectAlign::RIGHT);
-                    tip.show(|ui| ui.label(label));
-                }
-            }
-            if resp.clicked() {
-                let now = ui.input(|i| i.time);
-                ui.data_mut(|d| {
-                    d.insert_temp(egui::Id::new(FIND_JUMP), (id.clone(), 0u8));
-                    d.insert_temp(egui::Id::new(FIND_HIT), (id.clone(), now));
-                });
-                ui.ctx().request_repaint();
-            }
+        let Some((id, item)) = hovered.map(|idx| &map.entries[idx]) else { return };
+        if let Some(item) = t.items.get(*item) {
+            let anchor = egui::Rect::from_min_size(egui::pos2(left, peak - 1.0), egui::vec2(longest, 2.0));
+            let mut tip = egui::Tooltip::always_open(ctx.clone(), ui.layer_id(), resp.id, anchor).gap(8.0);
+            let width = (viewport.width() * 0.6).min(420.0);
+            tip.popup = tip.popup.align(egui::RectAlign::RIGHT).width(width);
+            tip.show(|ui| {
+                ui.set_max_width(width);
+                ui.add(egui::Label::new(RichText::new(message_line(item)).color(p().text)).truncate())
+            });
+        }
+        if resp.clicked() {
+            let now = ui.input(|i| i.time);
+            ui.data_mut(|d| {
+                d.insert_temp(egui::Id::new(FIND_JUMP), (id.clone(), 0u8));
+                d.insert_temp(egui::Id::new(FIND_HIT), (id.clone(), now));
+            });
+            ui.ctx().request_repaint();
         }
     }
 
@@ -3906,6 +3908,15 @@ fn markdown_table(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, row
             ui.ctx().request_repaint();
         }
     }
+}
+
+fn message_line(item: &Item) -> String {
+    let line = |text: &str| text.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_owned);
+    let found = crate::github::parts(&item.text).into_iter().find_map(|part| match part {
+        crate::github::Part::Data { title, .. } => Some(title.to_string()),
+        crate::github::Part::Text(text) => line(text),
+    });
+    found.map_or_else(|| "Picture".into(), |line| line.chars().take(200).collect())
 }
 
 /// Laid-out row heights for one thread at one column width; unmeasured rows are estimated by the mean.
@@ -5819,21 +5830,39 @@ mod tests {
             }
         });
         let first_id = app.core.lock().thread(&id).unwrap().items[0].id.clone();
+        let rail = egui::Id::new(("turn-map", &id)).with("rail");
         app.open_thread(project, id);
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 480.0));
         let mut run = |events| {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| app.main(ui, false));
-            })
+            });
+            let dashes: Vec<(f32, Color32)> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.height() == 2.0 && r.rect.left() == 11.0 => Some((r.rect.width(), r.fill)),
+                _ => None,
+            }).collect();
+            let words: Vec<String> = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect();
+            (dashes, words)
         };
         for _ in 0..3 {
             run(vec![]);
         }
-        let pos = egui::pos2(screen.left() + 11.0, 90.0);
-        let click = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let (dashes, words) = run(vec![]);
+        assert_eq!(dashes, [(5.0, p().faint), (5.0, p().faint), (5.0, p().faint), (5.0, p().text)]);
+        assert!(!words.iter().any(|w| w == "turn 0"), "{words:?}");
+
+        let hit = ctx.read_response(rail).unwrap().rect;
+        let pos = egui::pos2(hit.left() + 11.0, hit.top() + 8.0);
         run(vec![egui::Event::PointerMoved(pos)]);
+        let (dashes, words) = run(vec![]);
+        let widths: Vec<i32> = dashes.iter().map(|(w, _)| w.round() as i32).collect();
+        assert!(widths == [15, 9, 6, 5], "{widths:?}");
+        assert_eq!(words.iter().filter(|w| w.starts_with("turn ")).collect::<Vec<_>>(), ["turn 0"]);
+
+        let click = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         run(vec![click(true)]);
         run(vec![click(false)]);
         let jumped = ctx.data(|d| d.get_temp::<(String, u8)>(egui::Id::new(FIND_JUMP)));

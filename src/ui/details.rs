@@ -183,6 +183,12 @@ impl App {
         (self.side.git.place.unpushed, self.side.git_job) = (0, None);
     }
 
+    pub(super) fn side_committed(&mut self, rest: bool) {
+        let place = &mut self.side.git.place;
+        (place.dirty, place.unpushed, place.own) = (rest, place.unpushed + 1, place.own + 1);
+        self.side.git_job = None;
+    }
+
     pub(super) fn side_totals(&self) -> Option<(usize, usize)> {
         self.side.git.totals
     }
@@ -479,6 +485,9 @@ impl App {
             if self.shows(Part::Changes) || self.shows(Part::Branch) {
                 self.repo_rows(ui);
             }
+            if self.shows(Part::Changes) {
+                self.ship_row(ui);
+            }
             if self.shows(Part::Branch) {
                 self.thread_pr_rows(ui);
             }
@@ -524,6 +533,7 @@ impl App {
         if line(ui, "Browse code", icon::FILE_CODE, p().muted, |ui| name(ui, "Browse code")).clicked() {
             open_tab = Some(changes::RightTab::Code);
         }
+        self.ship_row(ui);
         if let Some(tab) = open_tab {
             self.editor.tab = tab;
             self.show_changes = true;
@@ -555,6 +565,7 @@ impl App {
             ui,
             |ui| {
                 let tag = |ui: &mut Ui, text: &str, color| ui.label(RichText::new(text).size(SMALL).color(color));
+                ui.add_space(8.0);
                 if fixing {
                     tag(ui, if committing && !busy { "Committing…" } else { "Fixing…" }, p().running);
                 } else if merging {
@@ -680,16 +691,23 @@ impl App {
         }
         if pr.conflicting {
             let who = t.provider.short_label();
-            if busy && self.side.resolving.as_ref() == Some(&t.id) {
+            let by_hand = crate::core::pulls::resolve_by_hand(pr);
+            if (busy || run.preparing) && self.side.resolving.as_ref() == Some(&t.id) {
                 ui.add(egui::Label::new(small(&format!("{who} is resolving the conflict with {}.", pr.base))).wrap());
             } else {
                 error_card(ui, &format!("This branch conflicts with {}, so it cannot merge yet.", pr.base), |ui| {
-                    let ask = ui.add_enabled(!busy, egui::Button::new(format!("Ask {who} to resolve")));
+                    if let Some(why) = by_hand {
+                        ui.add(egui::Label::new(small(why)).wrap());
+                        return;
+                    }
+                    let held = watch.made.is_some();
+                    let ask = ui
+                        .add_enabled(!busy && !fixing && !held, egui::Button::new(format!("Ask {who} to resolve")))
+                        .on_disabled_hover_text(if held { "Push the fix that is ready first" } else { "Waiting for the agent to finish" });
                     self.hot.insert("pr-resolve", ask.rect);
                     if ask.clicked() {
                         self.side.resolving = Some(t.id.clone());
-                        let base = crate::github::one_line(&pr.base, 80);
-                        self.core.send(&t.id, &format!("Merge {base} into this branch, resolve the conflicts, run the tests and push. Do not merge #{}.", pr.number));
+                        self.core.resolve_conflicts(&t.id, pr);
                     }
                 });
             }
