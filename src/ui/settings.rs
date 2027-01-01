@@ -2275,7 +2275,7 @@ impl App {
                             checks.review = usual;
                         }
                     });
-                    switch_setting(ui, false, "Fix problems by itself", "Sends failing tests and review comments back to the agent until they are fixed", &mut checks.fix, true);
+                    switch_setting(ui, false, "Fix problems by itself", "Sends failing tests and review comments back to the agent until they are fixed or a try gets nowhere", &mut checks.fix, true);
                 });
             }
             if (checks.on, checks.review, checks.fix) != (before.on, before.review, before.fix) {

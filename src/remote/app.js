@@ -7178,21 +7178,21 @@ function checkAction(item, action, label, cls) {
 }
 
 function checkLine(item, line, n) {
-  const row = el("div", "check-line");
-  const note = el("span", "check-note", line.note);
+  const row = el("div", "work-line");
+  const note = el("span", "work-note", line.note);
   const code = line.code ? el("code", "", line.code) : "";
-  const words = el("span", "check-words");
+  const words = el("span", "work-words");
   words.append(...(line.review ? [code, note] : [note, code]));
-  row.append(icon(CHECK_SMALL[line.mark] || CHECK_SMALL.quiet, "check-mark " + line.mark), el("span", "check-name", line.name), words);
+  row.append(icon(CHECK_SMALL[line.mark] || CHECK_SMALL.quiet, "work-mark " + line.mark), el("span", "work-name", line.name), words);
   if (line.review) {
-    if (item.canOpen && item.check.reviewItem) row.append(button("Open", "check-link", () => go(reviewHash(current, item.check.reviewItem))));
+    if (item.canOpen && item.check.reviewItem) row.append(button("Open", "work-link", () => go(reviewHash(current, item.check.reviewItem))));
     return [row];
   }
   if (!line.output) return [row];
   const key = `check:${item.id}:${n}`;
   const box = el("pre", "", line.output);
   const failing = line.mark === "bad";
-  const control = button("Output", "check-link", () => {
+  const control = button("Output", "work-link", () => {
     box.hidden = !box.hidden;
     control.setAttribute("aria-expanded", String(!box.hidden));
     (box.hidden ? foldedTools : unfolded).add(key);
@@ -7208,20 +7208,20 @@ function checkRow(item) {
   const row = item.check;
   const live = row.mark === "checking" || row.mark === "fixing";
   const opens = row.lines.length > 0;
-  const fold = el(opens ? "details" : "div", "check-row");
-  const head = el(opens ? "summary" : "div", "check-head");
-  const words = el("span", "check-words");
-  words.append(el("b", "", row.title), el("span", "check-note", row.note));
-  head.append(live ? el("span", "check-ring " + row.mark) : icon(CHECK_MARKS[row.mark] || CHECK_MARKS.quiet, "check-mark " + row.mark), words);
-  if (item.canSend && row.act) head.append(row.act === "cancel" ? checkAction(item.id, "cancel", "Cancel", "check-act") : checkAction(item.id, "fix", "Try again", "check-act"));
+  const fold = el(opens ? "details" : "div", "work-row");
+  const head = el(opens ? "summary" : "div", "work-head");
+  const words = el("span", "work-words");
+  words.append(el("b", "", row.title), el("span", "work-note", row.note));
+  head.append(live ? el("span", "work-ring " + row.mark) : icon(CHECK_MARKS[row.mark] || CHECK_MARKS.quiet, "work-mark " + row.mark), words);
+  if (item.canSend && row.act) head.append(row.act === "cancel" ? checkAction(item.id, "cancel", "Cancel", "work-act") : checkAction(item.id, "fix", "Try again", "work-act"));
   fold.append(head);
   if (!opens) return fold;
   head.append(icon("chevronDown", "tool-chevron"));
   const key = "check:" + item.id;
   const body = el("div", "tool-collapse");
-  const inner = el("div", "tool-collapse-inner check-lines");
+  const inner = el("div", "tool-collapse-inner work-lines");
   inner.append(...row.lines.flatMap((line, n) => checkLine(item, line, n)));
-  if (item.canSend && row.again) inner.append(checkAction(item.id, "again", "Run again", "check-link check-again"));
+  if (item.canSend && row.again) inner.append(checkAction(item.id, "again", "Run again", "work-link work-again"));
   body.append(inner);
   bindDisclosure(fold, head, key, body, unfolded.has(key));
   fold.append(body);

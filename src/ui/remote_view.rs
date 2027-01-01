@@ -496,7 +496,7 @@ fn parse_peer(v: &Value) -> Option<Peer> {
 }
 
 fn parse_check(v: &Value) -> Option<Row> {
-    let mut row = serde_json::from_value::<Row>(v.clone()).ok()?;
+    let mut row = serde_json::from_value::<Row>(v.clone()).ok().filter(|row| !row.title.is_empty())?;
     (row.title, row.note) = (clean_line(&row.title, 400), clean_line(&row.note, 400));
     (row.act, row.again) = (None, false);
     row.lines.truncate(8);

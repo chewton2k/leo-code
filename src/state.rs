@@ -248,6 +248,7 @@ pub struct Tries {
     pub sent: u32,
     pub tree: String,
     pub stopped: String,
+    pub raised: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Hash, Serialize, Deserialize)]

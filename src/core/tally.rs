@@ -2,7 +2,7 @@
 pub(super) struct Tally {
     pub passed: usize,
     pub failed: usize,
-    errors: usize,
+    pub errors: usize,
     pub name: String,
 }
 

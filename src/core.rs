@@ -3237,12 +3237,14 @@ impl Core {
     /// Ask a thread and its busy workers to stop; each is confirmed by its provider or timed out.
     pub fn stop(self: &Arc<Self>, thread: &str) {
         self.end_measuring(thread);
+        self.cancel_check(thread);
         self.stop_threads(thread, true, false, &|_| true);
     }
 
     /// Like `stop`, but leaves the thread's workers running.
     pub fn stop_only(self: &Arc<Self>, thread: &str) {
         self.end_measuring(thread);
+        self.cancel_check(thread);
         self.stop_threads(thread, false, false, &|_| true);
     }
 
@@ -6498,7 +6500,7 @@ pub(crate) mod tests {
             ("an unread fix", |core, _, _, path| core.update(|st| { st.unread_fixes.insert(path.to_string()); })),
             ("a pin", |core, _, id, _| core.edit(id, |t| t.pinned = true)),
             ("an undecided pair", |core, _, id, _| core.edit(id, |t| t.pair = Some("pair".into()))),
-            ("running checks", |core, _, id, _| { core.checking.lock().unwrap().insert(id.to_string(), super::checks::Live { item: String::new(), doing: String::new() }); }),
+            ("running checks", |core, _, id, _| { core.checking.lock().unwrap().insert(id.to_string(), super::checks::Live { run: 0, item: String::new(), doing: String::new() }); }),
             ("a schedule", |core, _, id, _| core.update(|st| {
                 let task = json!({"id": "s", "name": "s", "project": st.projects[0].id, "prompt": "go", "enabled": true, "cadence": Cadence::Hours(1), "provider": "codex", "model": "default", "target": id});
                 st.schedules.push(serde_json::from_value(task).unwrap());

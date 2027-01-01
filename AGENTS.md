@@ -31,7 +31,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/core/review.rs` | the read-only second review by the other provider: how it is run, and its findings |
 | `src/core/review_guide.txt` | what every reviewer checks and how it rates a finding; thread and pull request reviews share it |
 | `src/core/opinion.rs` | the plan card: when it shows, and the other provider checking a plan before building |
-| `src/core/checks.rs` | the one check after a turn that changed code: reading the tests the agent ran (or running the person's command), the other provider's review, sending problems back, and the single row that shows it all |
+| `src/core/checks.rs` | the one check after a turn that changed code: reading the tests the agent ran (or running the person's command), the other provider's review, sending problems back while each round leaves fewer review points, and the single row that shows it all |
 | `src/core/tally.rs` | how many tests passed and failed, read from a test run's output |
 | `src/core/plan.rs` | each day's share of a provider's weekly plan, estimated per thread |
 | `src/core/suggest.rs` | a likely next message after a reply: when one may be shown, asking for it, and what text is refused |

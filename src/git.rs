@@ -2644,6 +2644,9 @@ pub fn changed_since(cwd: &str, snap: &str) -> Result<Vec<FileChange>, String> {
     let mut files = parse_diff(&String::from_utf8_lossy(&patch));
     if cut {
         files.last_mut().into_iter().for_each(FileChange::by_blob);
+        let shown: HashSet<String> = files.iter().flat_map(|f| [Some(f.path.clone()), f.renamed_from.clone()]).flatten().collect();
+        let missing = tree_changes(&root, split_snap(snap).0, &now, false, deadline)?.into_iter().filter(|path| !shown.contains(path));
+        files.extend(missing.map(|path| FileChange { status: 'M', path, note: Some("not shown: the change is too big"), ..Default::default() }));
     }
     crate::viewed::stamp(&repo_identity(&root), &mut files);
     Ok(files)
@@ -4974,6 +4977,20 @@ mod tests {
         let view = thread_changes(cwd, &Default::default(), Some(&before), &["agent.txt".into(), "before.txt".into()]).unwrap();
         assert_eq!(view.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["agent.txt"]);
         assert!(view.committable.is_empty());
+    }
+
+    #[test]
+    fn a_change_too_big_to_show_still_names_every_file() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let d = dir.to_str().unwrap();
+        initial_commit(d);
+        let snap = snapshot(d, READ_TIMEOUT).unwrap();
+        std::fs::write(dir.join("a-lock.json"), "a line of a lock file\n".repeat(DIFF_CAP / 10)).unwrap();
+        std::fs::write(dir.join("z.rs"), "fn main() {}\n").unwrap();
+        let files = changed_since(d, &snap).unwrap();
+        assert_eq!(files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["a-lock.json", "z.rs"]);
+        assert!(files[1].note.is_some());
     }
 
     #[test]
