@@ -314,7 +314,7 @@ impl App {
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(egui::Label::new(RichText::new(label).color(p().text)).wrap());
                 if at == PICTURE {
-                    info(ui, "macOS asks for Screen Recording the first time, and again after each Leo update.");
+                    info(ui, "macOS asks for Screen Recording the first time.");
                 }
             });
         });
