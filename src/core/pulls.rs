@@ -956,7 +956,7 @@ mod tests {
             run(&repo, &["config", "user.email", "t@t"]);
             crate::git::pull_worktree_tests::local_github(&repo, &dir.0);
             let url = "https://github.com/orbit/web/pull/42";
-            let from = crate::state::BranchFrom { name: "fix".into(), pull: Some(42), fork: false, url: url.into() };
+            let from = crate::state::BranchFrom { name: "fix".into(), pull: Some(42), fork: false, url: url.into(), ticket: String::new() };
             let (folder, _) = crate::git::add_pull_worktree(&repo, "pr-42", &from).unwrap();
             run(&folder, &["submodule", "--quiet", "update", "--init"]);
             let head = run(&folder, &["rev-parse", "HEAD"]);

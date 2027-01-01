@@ -244,7 +244,7 @@ mod tests {
             ("sends again later", |t, on| t.resume_at = on.then_some(i64::MAX)),
             ("a message in line", |t, on| t.queue = if on { vec!["next".into()] } else { vec![] }),
             ("works until a time", |t, on| t.harness.until = on.then(|| crate::state::Until { at: i64::MAX, started: 0, mission: "x".into(), idle: 0 })),
-            ("on a fork", |t, on| t.harness.from = on.then(|| crate::state::BranchFrom { name: "leo/pr-7".into(), pull: Some(7), fork: true, url: "https://github.com/a/b/pull/7".into() })),
+            ("on a fork", |t, on| t.harness.from = on.then(|| crate::state::BranchFrom { name: "leo/pr-7".into(), pull: Some(7), fork: true, url: "https://github.com/a/b/pull/7".into(), ticket: String::new() })),
         ];
         for (why, change) in changes {
             core.edit(&id, |t| change(t, true));

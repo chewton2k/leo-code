@@ -3125,7 +3125,7 @@ mod tests {
         assert_eq!(found(&app), None);
 
         let folder = app.core.new_thread(&project, Provider::Codex, "default", None);
-        app.core.edit(&folder, |t| t.harness.from = Some(crate::state::BranchFrom { name: "topic".into(), pull: Some(42), fork: false, url: info.pr.url.clone() }));
+        app.core.edit(&folder, |t| t.harness.from = Some(crate::state::BranchFrom { name: "topic".into(), pull: Some(42), fork: false, url: info.pr.url.clone(), ticket: String::new() }));
         assert_eq!(found(&app), None);
         app.editor.branch_root = app.git_dir();
         app.editor.branch = Some("topic".into());
@@ -3398,7 +3398,7 @@ mod tests {
         let id = core.new_thread(&project, Provider::Codex, "default", None);
         core.edit(&id, |t| {
             (t.status, t.turn, t.harness.pull.number) = (Status::Running, 1, 42);
-            t.harness.from = Some(crate::state::BranchFrom { name: "sync".into(), pull: Some(42), fork: false, url: info.pr.url.clone() });
+            t.harness.from = Some(crate::state::BranchFrom { name: "sync".into(), pull: Some(42), fork: false, url: info.pr.url.clone(), ticket: String::new() });
             t.worktree_pending = true;
             t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: Some("abc".into()), checks: true, comments: vec![7, 8], ..Default::default() });
         });
@@ -3550,7 +3550,7 @@ mod tests {
             }
             real.click("Resolve conflicts");
             if let Some(issues) = &mut real.app.issues {
-                let from = crate::state::BranchFrom { name: "fix/uploads".into(), pull: Some(42), fork: false, url: real.info.pr.url.clone() };
+                let from = crate::state::BranchFrom { name: "fix/uploads".into(), pull: Some(42), fork: false, url: real.info.pr.url.clone(), ticket: String::new() };
                 issues.answer(&real.ctx, github::Picked { title: "Greet".into(), block: String::new(), from, here: false });
             }
             let t = real.until("resolved", 240, |t| t.turn == turn && t.status == crate::state::Status::Idle);

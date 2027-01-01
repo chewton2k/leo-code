@@ -411,7 +411,7 @@ impl App {
                 let home = self.lists.homes.iter().find(|(id, _)| *id == t.project);
                 home.zip(sidebar::row_pull(t, seen)).map(|((_, url), (number, _))| format!("{url}/pull/{number}"))
             } else {
-                t.harness.from.as_ref().filter(|from| from.pull.is_none()).map(|from| from.url.clone())
+                t.harness.from.as_ref().filter(|from| from.pull.is_none() && from.ticket.is_empty()).map(|from| from.url.clone())
             };
             if let Some(url) = url {
                 marks.insert(url.to_lowercase(), (face(t), t.provider, t.title.clone()));

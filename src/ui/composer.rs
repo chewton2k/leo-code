@@ -461,6 +461,10 @@ fn slash_source(provider: Provider, source: &str) -> &'static str {
 }
 
 pub(super) fn attachment_chip(ui: &mut Ui, glyph: &str, label: &str, tint: Color32, remove_label: &str) -> (egui::Response, bool) {
+    chip(ui, |ui| _ = ui.label(ico(glyph).size(12.5).color(tint)), label, tint, remove_label)
+}
+
+pub(super) fn chip(ui: &mut Ui, lead: impl FnOnce(&mut Ui), label: &str, tint: Color32, remove_label: &str) -> (egui::Response, bool) {
     let max_label = (ui.available_width() - 56.0).clamp(40.0, 220.0);
     let mut remove_clicked = false;
     let shown = Frame::new()
@@ -470,7 +474,7 @@ pub(super) fn attachment_chip(ui: &mut Ui, glyph: &str, label: &str, tint: Color
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(ico(glyph).size(12.5).color(tint));
+                lead(ui);
                 let shown = ui.scope(|ui| {
                     ui.set_max_width(max_label);
                     ui.add(egui::Label::new(RichText::new(label).font(medium(12.0)).color(if tint == p().link { p().link } else { p().muted })).truncate().selectable(false).sense(Sense::click()))
@@ -628,6 +632,7 @@ pub(super) fn skill_layout(text: &str, names: &HashSet<&str>, allow_leading: boo
                 let glyph = match kind {
                     "issue" => icon::CIRCLE,
                     "pull" => icon::GIT_PULL_REQUEST,
+                    "linear" | "jira" => icon::TICKET,
                     _ => icon::QUOTES,
                 };
                 job.append(glyph, 0.0, egui::TextFormat::simple(icon_font(14.0), p().link));

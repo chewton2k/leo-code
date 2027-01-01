@@ -632,6 +632,8 @@ pub struct BranchFrom {
     pub pull: Option<u64>,
     pub fork: bool,
     pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ticket: String,
 }
 
 /// A fix leo asked for: the turn it began with.
@@ -1458,6 +1460,8 @@ pub struct Settings {
     pub pr_template: bool,
     pub write_rules: String,
     pub agents_board: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trackers: Vec<crate::trackers::Tracker>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1600,6 +1604,7 @@ impl Default for Settings {
             pr_template: true,
             write_rules: String::new(),
             agents_board: false,
+            trackers: vec![],
             profiles: vec![],
         }
     }

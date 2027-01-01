@@ -5176,7 +5176,7 @@ pub(crate) mod tests {
         };
         let pending = new(&|t| {
             t.worktree_pending = true;
-            t.harness.from = Some(crate::state::BranchFrom { name: "fix".into(), pull: Some(43), fork: true, url: String::new() });
+            t.harness.from = Some(crate::state::BranchFrom { name: "fix".into(), pull: Some(43), fork: true, url: String::new(), ticket: String::new() });
         });
         assert_eq!([&own, &fork, &pending].map(|id| noted(id)), [true, false, false]);
     }

@@ -3089,7 +3089,7 @@ pub(crate) mod pull_worktree_tests {
         run(&seed, &["commit", "-q", "--allow-empty", "-m", "fix"]);
         run(&seed, &["push", "-q", &bare, "HEAD:fix/uploads", "HEAD:refs/pull/42/head"]);
         let fix = run(&seed, &["rev-parse", "HEAD"]);
-        let from = |name: &str, fork| BranchFrom { name: name.into(), pull: Some(42), fork, url: "https://github.com/orbit/web/pull/42".into() };
+        let from = |name: &str, fork| BranchFrom { name: name.into(), pull: Some(42), fork, url: "https://github.com/orbit/web/pull/42".into(), ticket: String::new() };
 
         let pr = Pr { base: "main".into(), url: from("", false).url, ..Default::default() };
         run(&seed, &["push", "-q", &bare, "HEAD~1:refs/heads/next"]);

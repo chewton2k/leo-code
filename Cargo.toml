@@ -32,6 +32,7 @@ objc2-web-kit = { version = "0.2.2", features = ["WKWebView", "WKWebViewConfigur
 objc2-foundation = { version = "0.2.2", features = ["NSString", "NSArray", "NSGeometry", "NSData", "NSDictionary", "NSURL", "NSURLRequest"] }
 objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSWorkspace", "NSResponder", "NSDockTile", "NSWindow", "NSView", "NSControl", "NSButton", "NSEvent", "NSMenu", "NSMenuItem", "NSPasteboard", "NSBitmapImageRep", "NSImageRep", "NSImage", "block2"] }
 block2 = "0.5.1"
+security-framework = "2.11.1"
 
 [profile.release]
 lto = "thin"

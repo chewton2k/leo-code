@@ -23,11 +23,13 @@ mod memory;
 mod remote;
 mod gate;
 mod graph;
+mod keychain;
 mod skills;
 mod state;
 mod store;
 mod terminal;
 mod theme;
+mod trackers;
 mod update;
 mod usage_log;
 
