@@ -2497,6 +2497,7 @@ impl App {
                 let (glyph, color) = match mend {
                     Some(Mend::In { .. }) => (icon::CHECK_CIRCLE, p().good),
                     _ if spent => (icon::CLOCK, p().warn),
+                    _ if notice.text.contains("closed during this turn") => (icon::CLOCK, p().muted),
                     _ => (icon::WARNING_CIRCLE, p().bad),
                 };
                 if mend.is_some_and(|m| !matches!(m, Mend::In { .. })) {
@@ -2707,7 +2708,9 @@ fn dismissed_failure(t: &Thread) -> egui::Id {
 
 fn failure_copy(text: &str) -> (&str, &str) {
     let low = text.to_ascii_lowercase();
-    if ["stream ended", "disconnect", "connection closed", "connection failed", "stopped during this turn", "exited unexpectedly"]
+    if let Some((_, next)) = text.split_once("closed during this turn. ") {
+        ("Leo closed while this was working", next)
+    } else if ["stream ended", "disconnect", "connection closed", "connection failed", "stopped during this turn", "exited unexpectedly"]
         .iter().any(|phrase| low.contains(phrase))
     {
         ("The reply was cut off", "the connection closed before it finished")
@@ -2720,6 +2723,10 @@ pub(super) fn shown_failure<'a>(ui: &Ui, t: &'a Thread) -> Option<&'a Item> {
     if t.status != Status::Failed || ui.data(|d| d.get_temp::<u64>(dismissed_failure(t))) == Some(t.turn) {
         return None;
     }
+    failure_notice(t)
+}
+
+pub(super) fn failure_notice(t: &Thread) -> Option<&Item> {
     t.items.iter().rev().find(|item| item.kind == Kind::Notice && !super::thread::model_switch_notice(&item.text) && !super::thread::resume_notice(item))
 }
 
@@ -2856,6 +2863,7 @@ mod tests {
         for error in ["Claude stopped during this turn. Send again to continue", "stream ended (connection failed)", "Antigravity exited unexpectedly"] {
             assert_eq!(failure_copy(error), ("The reply was cut off", "the connection closed before it finished"));
         }
+        assert_eq!(failure_copy("Leo closed during this turn. Send again to continue"), ("Leo closed while this was working", "Send again to continue"));
         assert_eq!(failure_copy("API Error: 500 broke"), ("The request failed", "API Error: 500 broke"));
     }
 

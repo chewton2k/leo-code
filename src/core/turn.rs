@@ -5,6 +5,9 @@ impl Core {
         if self.change_turns.lock().unwrap().get(thread).is_some_and(|w| w.turn == turn && w.ending) {
             return;
         }
+        if matches!(end, TurnEnd::Failed(_) | TurnEnd::SendFailed(_)) && self.closing.load(Ordering::Acquire) {
+            return;
+        }
         if matches!(end, TurnEnd::SendFailed(_)) && self.retried.lock().unwrap().get(thread).is_some_and(|r| r.turn == turn && r.waiting) {
             return;
         }

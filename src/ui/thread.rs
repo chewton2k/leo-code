@@ -1797,9 +1797,9 @@ impl App {
                 }
                 ui.label(RichText::new("Billed").color(p().text));
                 ui.add(egui::Label::new(tag(&format!(
-                    "{} input · {} cached{}\n{} output · {} turns including workers",
+                    "{} input · {} cached{}\n{} output · {} turn{} including workers",
                     compact(usage.input), compact(usage.cached),
-                    self.core.last_cache_pct(&t.id).map_or_else(String::new, |n| format!(" (last turn {n}%)")), compact(usage.output), usage.turns
+                    self.core.last_cache_pct(&t.id).map_or_else(String::new, |n| format!(" (last turn {n}%)")), compact(usage.output), usage.turns, if usage.turns == 1 { "" } else { "s" }
                 ))).wrap());
             });
     }
@@ -2228,7 +2228,7 @@ impl App {
                 Kind::Notice => {
                     let ink = arrive(ui, item, p().muted, old);
                     ui.horizontal_top(|ui| {
-                        if t.status == Status::Failed {
+                        if t.status == Status::Failed && composer::failure_notice(t).is_some_and(|last| last.id == item.id) {
                             ui.label(ico(icon::WARNING_CIRCLE).color(p().bad));
                         }
                         ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());

@@ -1800,7 +1800,7 @@ impl App {
                 let word = match t.status {
                     _ if !show_status => return None,
                     _ if t.archived => "Archived",
-                    Status::Cancelled => "Stopped",
+                    _ if t.status == Status::Cancelled || t.last_turn_stopped => "Stopped",
                     _ if t.turn == 0 => if t.imported.is_some() { "Imported" } else { "New" },
                     _ if t.harness.pull.merge && pull.is_some_and(|(_, merged)| !merged) => return Some(("Merging".into(), p().faint)),
                     _ => "Done",

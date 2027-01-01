@@ -93,8 +93,8 @@ impl App {
             Status::Failed => ("Failed".into(), p().bad),
             _ if t.snooze.is_some() => ("Snoozed".into(), p().faint),
             _ if t.settled => ("Settled".into(), p().faint),
-            Status::Cancelled => ("Stopped".into(), p().faint),
-            _ if t.turn == 0 => ("New".into(), p().faint),
+            _ if t.status == Status::Cancelled || t.last_turn_stopped => ("Stopped".into(), p().faint),
+            _ if t.turn == 0 => (if t.imported.is_some() { "Imported" } else { "New" }.into(), p().faint),
             _ => ("Done".into(), p().faint),
         };
         let turns = match t.usage.turns {

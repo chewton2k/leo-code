@@ -798,13 +798,14 @@ impl Core {
                 t.loaded = true;
                 let stopped = t.status == Status::Stopping;
                 t.status = Status::Failed;
-                t.items.push(Item::new(Kind::Notice, "leo closed during this turn. Send again to continue"));
-                if t.parent.is_none()
+                let resumes = t.parent.is_none()
                     && t.session.is_some()
                     && !stopped
                     && !waiting
-                    && last_request(&t.items).is_some_and(|i| i.text != CUT_OFF)
-                {
+                    && last_request(&t.items).is_some_and(|i| i.text != CUT_OFF);
+                let next = if resumes { "It continues by itself" } else { "Send again to continue" };
+                t.items.push(Item::new(Kind::Notice, format!("Leo closed during this turn. {next}")));
+                if resumes {
                     (t.resume_at, t.resume_text) = (Some(now), Some(CUT_OFF.into()));
                 }
                 store.save_items(&t.id, &t.items);
@@ -6801,10 +6802,32 @@ pub(crate) mod tests {
         let t = reopened(|_| {});
         assert_eq!((t.status, t.resume_text.as_deref()), (Status::Failed, Some(CUT_OFF)));
         assert!(t.resume_at.is_some_and(|at| at <= unix_now()));
-        assert!(reopened(|t| t.status = Status::Stopping).resume_at.is_none());
+        assert_eq!(t.items.last().unwrap().text, "Leo closed during this turn. It continues by itself");
+        let stopped = reopened(|t| t.status = Status::Stopping);
+        assert!(stopped.resume_at.is_none());
+        assert_eq!(stopped.items.last().unwrap().text, "Leo closed during this turn. Send again to continue");
         assert!(reopened(|t| t.items.push(Item::new(Kind::User, CUT_OFF))).resume_at.is_none());
         assert!(reopened(|t| t.session = None).resume_at.is_none());
         assert!(reopened(|t| t.parent = Some("p".into())).resume_at.is_none());
+    }
+
+    #[test]
+    fn an_agent_that_dies_because_leo_is_closing_is_not_a_provider_failure() {
+        for (closing, status) in [(true, Status::Running), (false, Status::Failed)] {
+            let dir = TestDir::new();
+            let (core, id) = thread(&dir);
+            core.edit(&id, |t| {
+                begin_turn(t, "first".into());
+            });
+            if closing {
+                core.shutdown();
+            }
+            core.end_turn(&id, 1, TurnEnd::Failed("API Error: 401 signed out".into()));
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!(t.status, status);
+            assert_eq!(t.items.iter().any(|i| i.kind == Kind::Notice), !closing);
+        }
     }
 
     #[test]
