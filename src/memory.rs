@@ -401,33 +401,15 @@ pub fn normalize_namespace(ns: Option<&str>) -> Result<&'static str, String> {
 
 /// Reject values carrying high-confidence secret patterns so credentials never persist in memory.
 pub fn looks_secret(text: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "-----BEGIN RSA PRIVATE KEY-----",
-        "-----BEGIN OPENSSH PRIVATE KEY-----",
-        "-----BEGIN EC PRIVATE KEY-----",
-        "-----BEGIN PRIVATE KEY-----",
-        "-----BEGIN PGP PRIVATE KEY-----",
-        "AKIA",
-        "ghp_",
-        "gho_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "AIza",
-        "sk-ant-",
-        "sk-proj-",
-    ];
-    if PREFIXES.iter().any(|p| text.contains(p)) {
+    if private_key_marker(text, "-----BEGIN ") || SECRET_STARTS.into_iter().any(|start| start != "sk-" && text.contains(start)) {
         return true;
     }
-    // Generic `sk-...` tokens (OpenAI/Anthropic-style, at least 24 chars after prefix).
-    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_')).any(|tok| {
-        tok.strip_prefix("sk-")
-            .is_some_and(|rest| rest.len() >= 24 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
-    })
+    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+        .any(|token| token.trim_start_matches('-').strip_prefix("sk-").is_some_and(|rest| rest.len() >= 24))
+}
+
+pub(crate) fn private_key_marker(text: &str, marker: &str) -> bool {
+    text.contains(marker) && (text.contains("PRIVATE KEY-----") || text.contains("PRIVATE KEY BLOCK-----"))
 }
 
 const SECRET_STARTS: [&str; 19] = [
@@ -1380,6 +1362,7 @@ mod tests {
         for start in SECRET_STARTS {
             let key = format!("{start}{tail}{tail}");
             let text = format!("é API_KEY={key}, then more");
+            assert!(looks_secret(&text) && looks_secret(&format!("-{key}")), "{start}");
             assert_eq!(find_secrets(&text).into_iter().map(|r| &text[r]).collect::<Vec<_>>(), [key.as_str()]);
             assert_eq!(hide_secrets(&text, "[key removed]", &|_| false), "é API_KEY=[key removed], then more");
         }

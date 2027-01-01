@@ -24,6 +24,7 @@ pub(super) struct Desk {
     owners: (Option<String>, Option<String>),
     due: Option<Instant>,
     told: bool,
+    long: bool,
 }
 
 fn hash_of(value: impl Hash) -> u64 {
@@ -269,6 +270,7 @@ impl App {
             });
         }
         let now = crate::core::unix_now();
+        let mut long = false;
         let mut out = Vec::new();
         let mut times = HashMap::new();
         for (key, (text, pastes)) in texts {
@@ -276,7 +278,11 @@ impl App {
             let mark = mark_of(text, pastes);
             let text = self.links.get(&key).map_or_else(|| text.to_owned(), |link| link.put_back(text));
             let pastes = used_chips(&text, pastes);
-            if text.trim().is_empty() && images.is_empty() || text.len() + pastes.values().map(String::len).sum::<usize>() > MAX_DRAFT_BYTES {
+            if text.trim().is_empty() && images.is_empty() {
+                continue;
+            }
+            if text.len() + pastes.values().map(String::len).sum::<usize>() > MAX_DRAFT_BYTES {
+                long = true;
                 continue;
             }
             let at = self.desk.times.get(&key).filter(|(seen, _)| *seen == mark).map_or(now, |(_, at)| *at);
@@ -287,6 +293,10 @@ impl App {
         out.sort_by_key(|draft| std::cmp::Reverse(draft.at));
         out.truncate(MAX_DRAFTS);
         self.core.store.save_message_drafts(out);
+        if long && !std::mem::replace(&mut self.desk.long, long) {
+            self.toast_as(Tone::Warn, "This draft is too long to keep after quitting");
+        }
+        self.desk.long = long;
     }
 }
 

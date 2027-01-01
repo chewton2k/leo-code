@@ -323,7 +323,7 @@ impl App {
                             self.toast_with_action("Removed", "Undo", ToastAction::PutLater(t.id.clone(), later));
                         }
                         if composer::queue_button(ui, egui::Button::new(ico(icon::PENCIL_SIMPLE).color(p().faint)), "Edit in the composer", None)
-                            && let Some(later) = self.core.take_later(&t.id, &later.id)
+                            && let Some((_, later)) = self.core.take_later(&t.id, &later.id)
                         {
                             self.back_to_draft(&t.id, &later.text, later.images);
                         }
@@ -488,7 +488,7 @@ mod tests {
         assert_eq!((waiting.text.as_str(), waiting.at, &waiting.images), ("run the tests", at, &vec![shot.to_string_lossy().into_owned()]));
         assert_eq!(d.app.core.lock().thread(&d.thread).unwrap().turn, 0, "nothing was sent");
         d.app.draft = "already here".into();
-        let taken = d.app.core.take_later(&d.thread, &waiting.id).unwrap();
+        let (_, taken) = d.app.core.take_later(&d.thread, &waiting.id).unwrap();
         d.app.back_to_draft(&d.thread.clone(), &taken.text, taken.images);
         assert_eq!(d.app.draft, "run the tests\nalready here");
         assert_eq!(composer::take_images(Some(&d.thread)), [shot]);

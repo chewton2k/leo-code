@@ -69,7 +69,7 @@ impl Uncommitted {
     pub(super) fn warning(&mut self, ctx: &egui::Context, project: &str) -> Option<String> {
         match self.poll(ctx, project)? {
             Ok(0) => None,
-            Ok(n) => Some(format!("{n} uncommitted file{} won't be in either copy. Both start from your last commit.", plural(*n))),
+            Ok(n) => Some(format!("{n} uncommitted file{} won't be in either copy.", plural(*n))),
             Err(error) => Some(format!("Try two can't run here: {error}")),
         }
     }

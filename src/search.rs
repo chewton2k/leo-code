@@ -33,20 +33,24 @@ struct Said {
 
 pub(crate) fn chats(core: &Core, query: &str, scope: &Scope) -> Vec<Hit> {
     let words = Words::new(query);
-    let mut threads: Vec<(i64, String)> = {
+    let mut threads: Vec<_> = {
         let st = core.lock();
-        st.threads.iter().filter(|t| (scope.allowed)(&st, t)).map(|t| (t.last_active, t.id.clone())).collect()
+        st.threads.iter().enumerate().filter(|(_, t)| (scope.allowed)(&st, t)).map(|(at, t)| (t.last_active, at, t.id.clone())).collect()
     };
-    threads.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    threads.sort_by_key(|(active, ..)| std::cmp::Reverse(*active));
     let mut hits = Vec::new();
-    for (_, thread) in threads {
+    for (_, at, thread) in threads {
         if hits.len() == MOST || (scope.stop)() {
             break;
         }
-        let open: Option<Vec<Said>> = core.lock().thread(&thread).filter(|t| t.loaded).map(|t| {
-            t.items.iter().filter(|i| matches!(i.kind, Kind::User | Kind::Assistant))
-                .map(|i| Said { id: i.id.clone(), text: i.text.clone(), detail: i.detail.clone() }).collect()
-        });
+        let open: Option<Vec<Said>> = {
+            let st = core.lock();
+            let Some(t) = st.threads.get(at).filter(|t| t.id == thread).or_else(|| st.thread(&thread)) else { continue };
+            t.loaded.then(|| {
+                t.items.iter().filter(|i| matches!(i.kind, Kind::User | Kind::Assistant))
+                    .map(|i| Said { id: i.id.clone(), text: i.text.clone(), detail: i.detail.clone() }).collect()
+            })
+        };
         let found = match open {
             Some(said) => said.iter().fold(None, |found, said| words.look(said, found, scope.mask)),
             None => words.scan(&core.store.thread_path(&thread), scope),
@@ -83,7 +87,7 @@ impl Words {
             if !kind.starts_with("\"User\"") && !kind.starts_with("\"Assistant\"") {
                 continue;
             }
-            if self.saved.as_ref().is_some_and(|saved| !text.to_ascii_lowercase().contains(saved.as_str())) {
+            if scope.mask.is_none() && self.saved.as_ref().is_some_and(|saved| !text.to_ascii_lowercase().contains(saved.as_str())) {
                 continue;
             }
             if let Ok(said) = serde_json::from_str::<Said>(text) {
@@ -203,6 +207,15 @@ mod tests {
         let hidden = Scope { allowed: |_, t| t.loaded, mask: Some(|text| text.replace("saved", "***")), stop: &|| false };
         assert_eq!(chats(&core, "économie", &hidden).len(), 1);
         assert!(chats(&core, "saved", &hidden).is_empty());
+    }
+
+    #[test]
+    fn closed_chats_match_only_the_masked_text() {
+        let (_dir, core, [id, _]) = start();
+        closed(&core, &id, 1, &[(Kind::Assistant, "private")]);
+        let scope = Scope { mask: Some(|_| "hidden".into()), ..ALL };
+        assert!(chats(&core, "private", &scope).is_empty());
+        assert_eq!(chats(&core, "hidden", &scope).len(), 1);
     }
 
     #[test]

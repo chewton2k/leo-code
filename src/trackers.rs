@@ -538,8 +538,10 @@ fn connect_at(roots: &Roots, core: &Core, source: Source, site: &str, email: &st
         core.store.save_meta(st);
         old
     });
-    for tracker in old {
-        let _ = keychain::forget(&tracker.secret);
+    if core.store.state_saved() {
+        for tracker in old {
+            let _ = keychain::forget(&tracker.secret);
+        }
     }
     Ok(())
 }

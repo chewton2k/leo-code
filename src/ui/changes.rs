@@ -2723,7 +2723,7 @@ impl App {
                     back = response.clicked();
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().item_spacing.x = if wide { 4.0 } else { 0.0 };
                     if !file.viewed.is_empty() {
                         let on = self.ticks().contains_key(&file.viewed);
                         let mark = viewed_box(ui, on, &file.path, "Viewed (V)");
@@ -2745,8 +2745,11 @@ impl App {
                         ui.add_space(4.0);
                     }
                     ui.label(line_counts(file.added, file.removed));
+                    ui.add_space(4.0);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&file.path).font(mono(12.0)).color(p().text)).truncate())
+                        let path = ui.painter().layout_no_wrap(file.path.clone(), mono(12.0), p().text);
+                        let name = if path.size().x > ui.available_width() { file.path.rsplit('/').next().unwrap_or(&file.path) } else { &file.path };
+                        ui.add(egui::Label::new(RichText::new(name).font(mono(12.0)).color(p().text)).truncate())
                             .on_hover_text(&file.path);
                     });
                 });

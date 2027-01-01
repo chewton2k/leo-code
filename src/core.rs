@@ -2787,8 +2787,8 @@ impl Core {
             self.notice(thread, format!("Could not copy local files into the worktree: {error}"));
         }
         if !command.is_empty() && wanted() {
+            let Ok(folder) = crate::git::in_worktree(repo, Path::new(path)).map(|f| f.to_string_lossy().into_owned()) else { return };
             self.notice(thread, format!("Setting up the worktree: {command}"));
-            let folder = crate::git::in_worktree(repo, Path::new(path)).map_or_else(|_| path.to_string(), |f| f.to_string_lossy().into_owned());
             let envs = [("LEO_PROJECT_ROOT", repo), ("LEO_WORKTREE_PATH", folder.as_str())];
             let mut group = None;
             let ran = run_shell(command, &folder, &envs, true, SETUP_TIMEOUT, |pid| {
@@ -6031,6 +6031,24 @@ pub(crate) mod tests {
         });
         core.clean_worktrees(now, false);
         assert!(!Path::new(&path).exists());
+    }
+
+    #[test]
+    fn setup_and_cleanup_refuse_a_project_link_outside_the_copy() {
+        let dir = TestDir::new();
+        let (core, lead, _, _) = isolated_worker(&dir);
+        let project = dir.0.join("repo/app");
+        std::fs::create_dir(&project).unwrap();
+        let repo = project.to_str().unwrap();
+        let (copy, _) = crate::git::add_worktree(repo, "owl", "leo/").unwrap();
+        std::os::unix::fs::symlink(&project, Path::new(&copy).join("app")).unwrap();
+        let log = dir.0.join("ran");
+        let command = format!("pwd >> '{}'", log.display());
+        core.run_setup(&lead, repo, &copy, &command, &|| true);
+        crate::git::allow_clean_up(repo, &copy);
+        assert!(crate::git::may_clean_up(repo, &copy));
+        assert!(matches!(core.run_cleanup(repo, &copy, &command), copies::Cleanup::Skipped));
+        assert!(!log.exists());
     }
 
     #[test]

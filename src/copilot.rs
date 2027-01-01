@@ -1,5 +1,5 @@
 use crate::core::{Core, TurnEnd, unix_now};
-use crate::state::{Item, Kind, Provider, QUESTION, Question, ShellCommand, State, Status, Step, StepStatus, Thread, thread_dir, truncate};
+use crate::state::{Item, Kind, Provider, QUESTION, Question, ShellCommand, State, Status, Step, StepStatus, Thread, WallPlan, thread_dir, truncate};
 use copilot_sdk::{self as sdk, Client, ClientMode, CreateSessionOptions, ResumeSessionOptions, SessionId, session::Session};
 use serde_json::{Value, json};
 use std::{
@@ -755,10 +755,11 @@ impl Host {
         let builtin = TOOLS.iter().chain(OPEN_TOOLS.iter().filter(|_| self.custom)).map(|tool| format!("builtin:{tool}"));
         let served = if self.servers().is_empty() { format!("mcp:{LEO_RUN}") } else { "mcp:*".into() };
         tools.available_tools = Some(builtin.chain([served]).collect());
-        let (walls, fixing) = {
+        let (plan, fixing) = {
             let st = self.core.lock();
-            st.thread(&self.id).map(|t| (st.walls(t, self.core.store.dir()), t.fixing())).unwrap_or_default()
+            st.thread(&self.id).map(|t| (st.wall_plan(t, self.core.store.dir()), t.fixing())).unzip()
         };
+        let (walls, fixing) = (plan.map(WallPlan::find).unwrap_or_default(), fixing.unwrap_or_default());
         permissions.sandbox = Some(sandbox(cwd, endpoint.dir(), &walls, &self.core.reach(&self.id), fixing, self.custom)?);
         let _ = self.walls.set(walls);
         hooks.handlers = Some(self.clone());
@@ -824,8 +825,11 @@ impl Host {
             return Ok(());
         }
         let walls = self.walls.get_or_init(|| {
-            let st = self.core.lock();
-            st.thread(&self.id).map(|t| st.walls(t, self.core.store.dir())).unwrap_or_default()
+            let plan = {
+                let st = self.core.lock();
+                st.thread(&self.id).map(|t| st.wall_plan(t, self.core.store.dir()))
+            };
+            plan.map(WallPlan::find).unwrap_or_default()
         });
         let (mut t, cwd) = {
             let st = self.core.lock();

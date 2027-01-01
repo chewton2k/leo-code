@@ -638,12 +638,13 @@ fn shell_for(confine: &Confine, private: Vec<PathBuf>, cwd: &str, temp: PathBuf)
 }
 
 fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>, String> {
-    let (thread, path, cwd, mut walls, project) = {
+    let (thread, path, cwd, plan, project) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(None) };
         let project = st.project(&t.project).map(|p| p.path.clone());
-        (t.summary(), st.settings.agy.path.clone(), thread_dir(&st, t), st.walls(t, core.store.dir()), project)
+        (t.summary(), st.settings.agy.path.clone(), thread_dir(&st, t), st.wall_plan(t, core.store.dir()), project)
     };
+    let mut walls = plan.find();
     let foreign = core.runs_foreign_code(id);
     let confined = thread.walled || thread.fixing() || foreign;
     let found = Path::new(&cwd).is_dir();

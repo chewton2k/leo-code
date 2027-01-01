@@ -6,20 +6,29 @@ pub(crate) const LEFT_BEHIND: &str = "in the old folder";
 const COUNTED: usize = 1000;
 
 pub(crate) fn count_files(dir: &Path) -> usize {
+    try_count_files(dir).unwrap_or_default()
+}
+
+pub(crate) fn try_count_files(dir: &Path) -> std::io::Result<usize> {
     let (mut found, mut dirs) = (0, vec![dir.to_path_buf()]);
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+    while let Some(path) = dirs.pop() {
+        let entries = match std::fs::read_dir(&path) {
+            Err(e) if path == dir && e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            result => result?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
                 dirs.push(entry.path());
             } else if entry.file_name() != ".DS_Store" {
                 found += 1;
             }
             if found >= COUNTED {
-                return found;
+                return Ok(found);
             }
         }
     }
-    found
+    Ok(found)
 }
 
 pub(crate) fn files_word(count: usize) -> String {
@@ -162,6 +171,7 @@ impl Core {
             let untouched = |old: &Thread| st.thread(&old.id).is_some_and(|t| {
                 let notice = usize::from(old.turn > 0 || !old.items.is_empty());
                 t.loaded && !t.busy() && t.project == moved.to && t.turn == old.turn && t.items.len() == old.items.len() + notice
+                    && t.later == old.later && (t.approvals == Some(false) || t.approvals == old.approvals.filter(|free| !free))
             });
             if !moved.before.iter().all(untouched) || !moved.before.iter().all(|old| old.project.is_empty() || st.project(&old.project).is_some_and(|p| !p.archived)) {
                 return Err("The thread has changed since it moved, so it stays".to_string());
@@ -254,6 +264,24 @@ mod tests {
             assert_eq!(t.items[0].snapshot.as_deref(), Some("abc@def"));
             assert_eq!(st.thread(&side).unwrap().project, from);
         }
+    }
+
+    #[test]
+    fn undo_keeps_new_schedules_and_approval_choices_in_their_project() {
+        let Two { core, from, to, _dir } = two();
+        let id = talked(&core, &from, Provider::Claude);
+        core.set_approvals(&id, Some(false));
+        let moved = core.move_thread(&id, &to).unwrap();
+        core.set_approvals(&id, None);
+        assert!(core.undo_move(&moved).is_err());
+        assert_eq!(core.lock().thread(&id).unwrap().approvals, None);
+        core.set_approvals(&id, Some(false));
+        core.send_later(&id, "update notes", vec![], unix_now() + 60, None).unwrap();
+        assert!(core.undo_move(&moved).is_err());
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!(t.project, to);
+        assert_eq!(t.later[0].text, "update notes");
     }
 
     #[test]
@@ -396,6 +424,7 @@ mod tests {
         let dir = TestDir::new();
         assert_eq!(count_files(&dir.0.join("gone")), 0);
         dir.file("one", b"");
+        assert!(try_count_files(&dir.0.join("one")).is_err());
         dir.file(".DS_Store", b"");
         assert_eq!((count_files(&dir.0), files_word(1), files_word(2), files_word(COUNTED)), (1, "1 file".into(), "2 files".into(), "1000+ files".into()));
     }

@@ -12867,6 +12867,13 @@ pickerEffort.addEventListener("change", () => {
     : prov.defaultModel || prov.models[0]?.id || "default";
   applyModelChoice(prov.id, model, pickerEffort.value);
 });
+function clearSentDraft(key, sent) {
+  if ((unsent.get(key) || "") !== sent) return false;
+  unsent.delete(key);
+  keptKeys.delete(key);
+  return draftKey() === key && message.value === sent;
+}
+
 composer.addEventListener("submit", async (event) => {
   event.preventDefault();
   const when = sendWhen;
@@ -12881,7 +12888,8 @@ composer.addEventListener("submit", async (event) => {
     if (altMode) note("");
     return;
   }
-  const text = message.value.trim();
+  const savedDraftText = message.value;
+  const text = savedDraftText.trim();
   const files = pendingFiles.get(key) || [];
   if (files.some((f) => f.uploading)) {
     if (altMode) note("");
@@ -12902,7 +12910,7 @@ composer.addEventListener("submit", async (event) => {
     } catch (error) {
       return error === 401 ? signedOut() : note("That did not go through. Try again.", "error");
     }
-    if (draftKey() !== key || message.value.trim() !== text) return;
+    if (draftKey() !== key || message.value !== savedDraftText) return;
     if (found.length) {
       if (altMode) note("");
       holdKeys({ key, found });
@@ -12930,12 +12938,11 @@ composer.addEventListener("submit", async (event) => {
     try {
       const made = await api(`${apiBaseForMac(macId)}/projects/${encodeURIComponent(projectId)}/threads`, body);
       draft = null;
-      unsent.delete(key);
-      keptKeys.delete(key);
-      folderChoices.delete(key);
+      const clear = clearSentDraft(key, savedDraftText);
+      if (!unsent.has(key)) folderChoices.delete(key);
       clearSentFiles(key, sentLocalIds);
       sending.delete("send" + key);
-      if (view.name === "new" && view.arg === projectId && activeMac() === macId) {
+      if (clear) {
         message.value = "";
         syncComposerLayout(false);
         replace(made.thread ? threadHash(made.thread, macId) : "", "forward");
@@ -12965,10 +12972,8 @@ composer.addEventListener("submit", async (event) => {
     });
     if (!kept) return;
     draft = null;
-    unsent.delete(key);
-    keptKeys.delete(key);
-    clearSentFiles(thread, sentLocalIds);
-    if (current === thread && message.value.trim() === text) {
+    clearSentFiles(key, sentLocalIds);
+    if (clearSentDraft(key, savedDraftText)) {
       message.value = "";
       updateComposerControls(true);
     }
@@ -12989,7 +12994,6 @@ composer.addEventListener("submit", async (event) => {
     note(msg, "good");
     noteClearTimer = setTimeout(() => note(""), 2200);
   }
-  const savedDraftText = message.value;
   const outItem = {
     id: reqId,
     at: performance.now(),
@@ -13003,10 +13007,8 @@ composer.addEventListener("submit", async (event) => {
   pendingOutbound.set(thread, list);
 
   draft = null;
-  unsent.delete(key);
-  keptKeys.delete(key);
-  clearSentFiles(thread, sentLocalIds);
-  if (current === thread) {
+  clearSentFiles(key, sentLocalIds);
+  if (clearSentDraft(key, savedDraftText)) {
     message.value = "";
     pinnedToBottom = true;
     setJumpVisible(false);
@@ -13033,7 +13035,7 @@ composer.addEventListener("submit", async (event) => {
   else pendingOutbound.delete(thread);
   if (!unsent.get(key)) {
     unsent.set(key, savedDraftText);
-    if (current === thread && !message.value) {
+    if (draftKey() === key && !message.value) {
       message.value = savedDraftText;
       updateComposerControls(true);
     }

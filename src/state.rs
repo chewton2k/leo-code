@@ -95,6 +95,57 @@ pub fn model_label(st: &State, id: &str) -> String {
         .unwrap_or_else(|| if id == "default" { "Default".into() } else { id.to_string() })
 }
 
+pub struct WallPlan {
+    closed: bool,
+    walled: bool,
+    data: std::path::PathBuf,
+    dir: String,
+    project: Option<std::path::PathBuf>,
+    others: Vec<std::path::PathBuf>,
+}
+
+impl WallPlan {
+    pub fn find(self) -> Vec<std::path::PathBuf> {
+        if !self.closed {
+            return vec![];
+        }
+        let real = |path: std::path::PathBuf| path.canonicalize().unwrap_or(path);
+        let data = self.data.as_path();
+        let own = real(self.dir.clone().into());
+        let user = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        if !self.walled {
+            let copied = self.project.as_ref().map(|p| crate::git::copied_files(&p.to_string_lossy(), &self.dir)).unwrap_or_default();
+            return private_paths(data, &own, copied);
+        }
+        let mut keep = vec![own.clone()];
+        if let Some(project) = self.project {
+            keep.push(real(project));
+            keep.extend(git_common_dir(&own).map(real));
+        }
+        let projects: Vec<_> = self.others.into_iter().map(real).collect();
+        let homes: Vec<_> = ["captains", CHATS].iter().filter_map(|kind| std::fs::read_dir(data.with_extension(kind)).ok()).flatten().flatten().map(|e| real(e.path())).collect();
+        let history = user.iter().flat_map(|home| {
+            [".codex/sessions", ".codex/archived_sessions", ".codex/history.jsonl", ".claude/history.jsonl", ".gemini", ".copilot/session-state"].map(|name| home.join(name))
+        });
+        let transcripts = user.iter().flat_map(|home| {
+            let others: Vec<String> = projects.iter().chain(&homes).filter(|p| !keep.contains(p)).map(|p| transcript_slug(p)).collect();
+            let mine: Vec<String> = keep.iter().map(|p| transcript_slug(p)).collect();
+            std::fs::read_dir(home.join(".claude/projects")).into_iter().flatten().flatten().filter(move |entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let of = |slugs: &[String]| slugs.iter().any(|s| name == *s || name.strip_prefix(s.as_str()).is_some_and(|rest| rest.starts_with('-')));
+                of(&others) && !mine.contains(&name)
+            }).map(|entry| entry.path())
+        });
+        let mut walls = vec![];
+        for wall in projects.iter().chain(&homes).cloned().chain([data.to_path_buf(), data.with_extension(CHATS)]).chain(history).chain(transcripts).map(real) {
+            carve(wall, &keep, &mut walls);
+        }
+        walls.sort();
+        walls.dedup();
+        walls
+    }
+}
+
 impl State {
     pub fn efforts(&self, provider: Provider, model: &str) -> Vec<String> {
         match provider {
@@ -2205,42 +2256,20 @@ impl State {
     }
 
     pub fn walls(&self, t: &Thread, data: &std::path::Path) -> Vec<std::path::PathBuf> {
-        if !t.walled && !t.fixing() {
-            return vec![];
+        self.wall_plan(t, data).find()
+    }
+
+    pub fn wall_plan(&self, t: &Thread, data: &std::path::Path) -> WallPlan {
+        let closed = t.walled || t.fixing();
+        let path = |p: &Project| std::path::PathBuf::from(&p.path);
+        WallPlan {
+            closed,
+            walled: t.walled,
+            data: data.to_path_buf(),
+            dir: if closed { thread_dir(self, t) } else { String::new() },
+            project: self.project(&t.project).filter(|_| closed).map(path),
+            others: self.projects.iter().filter(|p| t.walled && p.id != t.project && p.parent.as_deref() != Some(t.project.as_str())).map(path).collect(),
         }
-        let real = |path: std::path::PathBuf| path.canonicalize().unwrap_or(path);
-        let own = real(thread_dir(self, t).into());
-        let user = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        if !t.walled {
-            let copied = self.project(&t.project).map(|p| crate::git::copied_files(&p.path, &thread_dir(self, t))).unwrap_or_default();
-            return private_paths(data, &own, copied);
-        }
-        let mut keep = vec![own.clone()];
-        if let Some(p) = self.project(&t.project) {
-            keep.push(real(p.path.clone().into()));
-            keep.extend(git_common_dir(&own).map(real));
-        }
-        let projects: Vec<_> = self.projects.iter().filter(|p| p.id != t.project && p.parent.as_deref() != Some(t.project.as_str())).map(|p| real(p.path.clone().into())).collect();
-        let homes: Vec<_> = ["captains", CHATS].iter().filter_map(|kind| std::fs::read_dir(data.with_extension(kind)).ok()).flatten().flatten().map(|e| real(e.path())).collect();
-        let history = user.iter().flat_map(|home| {
-            [".codex/sessions", ".codex/archived_sessions", ".codex/history.jsonl", ".claude/history.jsonl", ".gemini", ".copilot/session-state"].map(|name| home.join(name))
-        });
-        let transcripts = user.iter().flat_map(|home| {
-            let others: Vec<String> = projects.iter().chain(&homes).filter(|p| !keep.contains(p)).map(|p| transcript_slug(p)).collect();
-            let mine: Vec<String> = keep.iter().map(|p| transcript_slug(p)).collect();
-            std::fs::read_dir(home.join(".claude/projects")).into_iter().flatten().flatten().filter(move |entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let of = |slugs: &[String]| slugs.iter().any(|s| name == *s || name.strip_prefix(s.as_str()).is_some_and(|rest| rest.starts_with('-')));
-                of(&others) && !mine.contains(&name)
-            }).map(|entry| entry.path())
-        });
-        let mut walls = vec![];
-        for wall in projects.iter().chain(&homes).cloned().chain([data.to_path_buf(), data.with_extension(CHATS)]).chain(history).chain(transcripts).map(real) {
-            carve(wall, &keep, &mut walls);
-        }
-        walls.sort();
-        walls.dedup();
-        walls
     }
     pub fn children(&self, id: &str) -> impl Iterator<Item = &Thread> {
         self.threads.iter().filter(move |t| t.parent.as_deref() == Some(id))

@@ -39,7 +39,7 @@ pub(super) enum ToastAction {
     Restart(PathBuf), Unarchive(String),
     Unsettle(Vec<String>),
     Unsnooze(String, bool),
-    PutLater(String, crate::state::Later),
+    PutLater(String, (String, crate::state::Later)),
     Refile(crate::core::folders::Refile),
     UndoMove(Box<crate::core::moves::Moved>),
     OpenProject(String),

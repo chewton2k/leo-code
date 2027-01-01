@@ -151,7 +151,7 @@ fn dismiss_guarded_modal(ctx: &egui::Context, id: egui::Id) -> bool {
 
 /// Confirm, run the git-backed check off the UI thread, and offer "Delete anyway" if it refuses.
 /// None while open, Some(true) once done, Some(false) when cancelled.
-fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, verb: &str, run: Run) -> Option<bool> {
+fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, verb: &str, enabled: bool, run: Run) -> Option<bool> {
     let key = id.with("phase");
     let mut phase = ctx.data(|data| data.get_temp::<Phase>(key)).unwrap_or(Phase::Ask);
     let landed = match &phase {
@@ -169,7 +169,9 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, ver
         let shown = id.with("shown");
         let frame = ctx.cumulative_frame_nr();
         let was_open = ctx.data(|data| data.get_temp::<u64>(shown)).is_some_and(|last| last + 1 == frame);
-        ctx.data_mut(|data| data.insert_temp(shown, frame));
+        if enabled {
+            ctx.data_mut(|data| data.insert_temp(shown, frame));
+        }
         if !was_open && let Some(focused) = ctx.memory(|m| m.focused()) {
             ctx.memory_mut(|m| m.surrender_focus(focused));
         }
@@ -191,7 +193,7 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, ver
                 return (false, false);
             }
             let asking = matches!(phase, Phase::Ask);
-            let enter = asking && was_open && ctx.memory(|m| m.focused()).is_none() && ctx.input_mut(|i| {
+            let enter = enabled && asking && was_open && ctx.memory(|m| m.focused()).is_none() && ctx.input_mut(|i| {
                 let fresh = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, .. }));
                 fresh && i.consume_key(egui::Modifiers::NONE, Key::Enter)
             });
@@ -199,7 +201,7 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, ver
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let (label, key) = if asking { (verb, "↵") } else { ("Delete anyway", "") };
-                let go = dialog_button(ui, label, key, true).clicked() || enter;
+                let go = ui.add_enabled_ui(enabled, |ui| dialog_button(ui, label, key, true)).inner.clicked() || enter;
                 let cancel = dialog_button(ui, "Cancel", "esc", false).clicked();
                 (cancel, go)
             })
@@ -267,7 +269,7 @@ impl App {
         };
         let title = format!("Remove “{name}” from Leo?");
         let body = format!("{history} are removed from Leo.{inside} The folder on disk stays.");
-        if let Some(done) = guarded_modal(ctx, id, &title, &body, "Remove", run) {
+        if let Some(done) = guarded_modal(ctx, id, &title, &body, "Remove", true, run) {
             ctx.data_mut(|data| data.remove::<String>(id));
             if done {
                 self.forget(Some(&project));
@@ -1111,14 +1113,9 @@ impl App {
                 let outside = t.project.is_empty() && t.captain.is_none();
                 if outside && self.left_files.as_ref().is_none_or(|(of, ..)| *of != id) {
                     let home = self.core.store.chat_home(&id);
-                    self.left_files = Some((id.clone(), spawn_job(ui.ctx(), move || crate::core::moves::count_files(&home)), 0));
+                    self.left_files = Some((id.clone(), spawn_job(ui.ctx(), move || crate::core::moves::try_count_files(&home).map_err(|_| ()))));
                 }
-                if let Some((_, job, files)) = &mut self.left_files
-                    && let Some(found) = details::take(job)
-                {
-                    *files = found;
-                }
-                let files = self.left_files.as_ref().map_or(0, |(.., files)| *files);
+                let files = self.left_files.as_ref().filter(|(of, _)| *of == id).and_then(|(_, job)| *job.lock().unwrap_or_else(|e| e.into_inner()));
                 let body = {
                     let st = self.core.lock();
                     let family = st.family_ids(&id);
@@ -1135,9 +1132,11 @@ impl App {
                     };
                     let kept = if outside {
                         match files {
-                            0 => "This can't be undone.".to_string(),
-                            1 => "Its 1 file is deleted too.".into(),
-                            n => format!("Its {} are deleted too.", crate::core::moves::files_word(n)),
+                            None => "Counting its files…".into(),
+                            Some(Err(())) => "Couldn't count its files. Cancel and try again.".into(),
+                            Some(Ok(0)) => "This can't be undone.".to_string(),
+                            Some(Ok(1)) => "Its 1 file is deleted too.".into(),
+                            Some(Ok(n)) => format!("Its {} are deleted too.", crate::core::moves::files_word(n)),
                         }
                     } else if has_worktree { "The project folder and merged commits stay.".into() } else { "The files it changed stay.".into() };
                     format!("{removed} {kept}")
@@ -1145,7 +1144,9 @@ impl App {
                 let (core, tid) = (self.core.clone(), id.clone());
                 let run: Run = Arc::new(move |anyway| if anyway { core.delete_anyway(&tid); Ok(()) } else { core.delete(&tid) });
                 let title = format!("Delete “{}”?", t.title);
-                if let Some(done) = guarded_modal(ui.ctx(), delete_id, &title, &body, "Delete", run) {
+                let ready = !outside || matches!(files, Some(Ok(_)));
+                if let Some(done) = guarded_modal(ui.ctx(), delete_id, &title, &body, "Delete", ready, run) {
+                    self.left_files = None;
                     ui.data_mut(|data| data.remove::<String>(delete_id));
                     if done {
                         self.forget(None);
@@ -2852,6 +2853,28 @@ mod tests {
 
 
     #[test]
+    fn deleting_a_chat_waits_for_its_file_count() {
+        let mut stage = Stage::new();
+        let id = stage.core.new_chat(Provider::Claude, "default");
+        let delete = egui::Id::new(DELETE);
+        let count = Job::default();
+        stage.app.left_files = Some((id.clone(), count.clone()));
+        stage.ctx.data_mut(|d| d.insert_temp(delete, id.clone()));
+        let enter = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        for (result, words) in [(None, "Counting"), (Some(Err(())), "Couldn't count")] {
+            *count.lock().unwrap() = result;
+            assert!(stage.rest().iter().any(|(text, _)| text.contains(words)));
+            stage.frame(Default::default(), vec![enter(true)]);
+            assert!(matches!(stage.ctx.data(|d| d.get_temp::<Phase>(delete.with("phase"))), Some(Phase::Ask)));
+            stage.frame(Default::default(), vec![enter(false)]);
+        }
+        *count.lock().unwrap() = Some(Ok(2));
+        assert!(stage.rest().iter().any(|(text, _)| text.contains("2 files are deleted too")));
+        assert!(dismiss_guarded_modal(&stage.ctx, delete));
+        assert!(stage.core.lock().thread(&id).is_some());
+    }
+
+    #[test]
     fn enter_confirms_a_delete_only_after_the_dialog_is_up_and_never_forces_it() {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
@@ -2864,7 +2887,7 @@ mod tests {
         let enter = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
         let frame = |events: Vec<egui::Event>| {
             let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                guarded_modal(ui.ctx(), egui::Id::new("confirm"), "Delete?", "Body", "Delete", run.clone());
+                guarded_modal(ui.ctx(), egui::Id::new("confirm"), "Delete?", "Body", "Delete", true, run.clone());
             });
         };
         frame(vec![enter(true)]);

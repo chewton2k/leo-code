@@ -6,12 +6,13 @@ const CANDIDATES: usize = 64;
 
 impl Core {
     pub(crate) fn note_pictures(&self, id: &str, turn: u64, call: &str, output: &str, made: Option<&Path>) {
-        let (item, failed, cwd, walls) = {
+        let (item, failed, cwd, plan) = {
             let st = self.lock();
             let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return };
             let Some(item) = t.items.iter().rev().find(|i| i.id == call && i.kind == Kind::Tool && i.done && i.pictures.is_empty()) else { return };
-            (item.clone(), item.failed(t.provider), thread_dir(&st, t), st.walls(t, self.store.dir()))
+            (item.clone(), item.failed(t.provider), thread_dir(&st, t), st.wall_plan(t, self.store.dir()))
         };
+        let walls = std::cell::LazyCell::new(move || plan.find());
         let screenshots = self.store.dir().join("screenshots");
         let (tool, argument) = item.text.split_once(' ').unwrap_or((item.text.as_str(), ""));
         let found = if matches!(tool, "Read" | "NotebookRead" | "View" | "Create") {

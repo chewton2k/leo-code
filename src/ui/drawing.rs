@@ -48,7 +48,7 @@ type Outcome = Result<(ColorImage, Vec2), &'static str>;
 
 enum State {
     Idle,
-    Working(Job<Outcome>, Instant),
+    Working(std::thread::JoinHandle<Outcome>, Instant),
     Ready(Drawn),
     No(&'static str),
 }
@@ -85,34 +85,17 @@ fn look(ctx: &egui::Context, subject: Subject, source: &str) -> Look {
     let drawings = ctx.data_mut(|data| data.get_temp_mut_or_default::<Drawings>(Id::new("drawings")).clone());
     let mut all = drawings.lock().unwrap_or_else(|e| e.into_inner());
     let frame = ctx.cumulative_frame_nr();
-    let busy = all.values().filter(|entry| matches!(&entry.state, State::Working(_, since) if since.elapsed() < PATIENCE)).count();
+    let busy = all.values().filter(|entry| matches!(entry.state, State::Working(..))).count();
+    let stuck = all.values().filter(|entry| matches!(&entry.state, State::Working(_, since) if since.elapsed() >= PATIENCE)).count();
     let entry = all.entry((subject, source.to_owned(), is_light())).or_insert(Entry { state: State::Idle, size: None, seen: frame });
     entry.seen = frame;
-    let next = match &entry.state {
-        State::Idle if busy < AT_ONCE => Some(State::Working(start(ctx, subject, source.to_owned(), Inks::new(is_light())), Instant::now())),
-        State::Idle => {
-            ctx.request_repaint_after(Duration::from_millis(200));
-            None
-        }
-        State::Working(job, since) => match job.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            Some(Ok((image, size))) => {
-                let image = Arc::new(image);
-                let texture = ctx.load_texture("drawing", image.clone(), TextureOptions::LINEAR);
-                Some(State::Ready(Drawn { image, texture, size }))
-            }
-            Some(Err(note)) => Some(State::No(note)),
-            None if since.elapsed() > PATIENCE => Some(State::No(FAILED)),
-            None => {
-                ctx.request_repaint_after(PATIENCE);
-                None
-            }
-        },
-        State::Ready(_) | State::No(_) => None,
-    };
-    if let Some(state) = next {
-        entry.state = state;
+    if matches!(entry.state, State::Idle) && busy < AT_ONCE {
+        entry.state = start(subject, source.to_owned(), Inks::new(is_light()));
+        ctx.request_repaint();
     }
     let look = match &entry.state {
+        State::Working(_, since) if since.elapsed() >= PATIENCE => Look::No(FAILED),
+        State::Idle if stuck >= AT_ONCE => Look::No(FAILED),
         State::Idle | State::Working(..) => Look::Wait(entry.size),
         State::Ready(drawn) => {
             entry.size = Some(drawn.size);
@@ -143,18 +126,38 @@ fn evict<K: std::hash::Hash + Eq>(all: &mut HashMap<K, Entry>, frame: u64, cap: 
     }
 }
 
-fn start(ctx: &egui::Context, subject: Subject, source: String, inks: Inks) -> Job<Outcome> {
-    let slot: Job<Outcome> = Job::default();
-    let (worker, ctx) = (slot.clone(), ctx.clone());
+pub(super) fn collect(ctx: &egui::Context) {
+    let Some(drawings) = ctx.data(|data| data.get_temp::<Drawings>(Id::new("drawings"))) else { return };
+    let mut all = drawings.lock().unwrap_or_else(|e| e.into_inner());
+    for entry in all.values_mut() {
+        let State::Working(job, since) = &entry.state else { continue };
+        if !job.is_finished() {
+            ctx.request_repaint_after(if since.elapsed() < PATIENCE { Duration::from_millis(50) } else { Duration::from_secs(1) });
+            continue;
+        }
+        let State::Working(job, _) = std::mem::replace(&mut entry.state, State::Idle) else { unreachable!() };
+        entry.state = match job.join().unwrap_or(Err(FAILED)) {
+            Ok((image, size)) => {
+                let image = Arc::new(image);
+                let texture = ctx.load_texture("drawing", image.clone(), TextureOptions::LINEAR);
+                State::Ready(Drawn { image, texture, size })
+            }
+            Err(note) => State::No(note),
+        };
+    }
+    evict(&mut all, ctx.cumulative_frame_nr(), KEPT_BYTES);
+}
+
+fn start(subject: Subject, source: String, inks: Inks) -> State {
+    let since = Instant::now();
     let spawned = std::thread::Builder::new().name("drawing".into()).stack_size(STACK).spawn(move || {
         let outcome = std::panic::catch_unwind(|| draw(subject, &source, &inks)).unwrap_or(Err(FAILED));
-        *worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
-        ctx.request_repaint();
+        if since.elapsed() >= PATIENCE { Err(FAILED) } else { outcome }
     });
-    if spawned.is_err() {
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(FAILED));
+    match spawned {
+        Ok(job) => State::Working(job, since),
+        Err(_) => State::No(FAILED),
     }
-    slot
 }
 
 fn draw(subject: Subject, source: &str, inks: &Inks) -> Outcome {
@@ -542,6 +545,38 @@ mod tests {
         "gitGraph\n  commit\n  branch fix\n  commit\n  checkout main\n  merge fix\n",
         "mindmap\n  root((Leo))\n    Chats\n    Checks\n",
     ];
+
+    #[test]
+    fn timed_out_drawings_keep_their_slots_and_offscreen_results_are_counted() {
+        let ctx = egui::Context::default();
+        let drawings = Drawings::default();
+        ctx.data_mut(|data| data.insert_temp(Id::new("drawings"), drawings.clone()));
+        let key = |name: &str| (Subject::Diagram, name.to_owned(), is_light());
+        let (release, wait) = std::sync::mpsc::channel();
+        let slow = std::thread::spawn(move || {
+            let _ = wait.recv();
+            Err(FAILED)
+        });
+        let image = std::thread::spawn(|| Ok((ColorImage::from_rgba_unmultiplied([1, 1], &[0; 4]), Vec2::splat(1.0))));
+        let entry = |state| Entry { state, size: None, seen: 0 };
+        drawings.lock().unwrap().insert(key("slow"), entry(State::Working(slow, Instant::now() - PATIENCE)));
+        drawings.lock().unwrap().insert(key("away"), entry(State::Working(image, Instant::now())));
+        assert!(matches!(look(&ctx, Subject::Diagram, "slow"), Look::No(FAILED)));
+        assert!(matches!(look(&ctx, Subject::Diagram, "next"), Look::Wait(None)));
+        assert!(matches!(drawings.lock().unwrap()[&key("next")].state, State::Idle));
+        release.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            collect(&ctx);
+            let all = drawings.lock().unwrap();
+            if !all.values().any(|entry| matches!(entry.state, State::Working(..))) {
+                assert_eq!(all[&key("away")].bytes(), 4);
+                break;
+            }
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+    }
 
     #[test]
     fn every_kind_of_diagram_is_drawn_in_the_colors_of_the_app() {

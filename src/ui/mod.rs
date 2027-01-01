@@ -258,7 +258,7 @@ pub struct App {
     active_at: Instant,
     agents_busy: bool,
     listed: Option<Arc<sidebar::SidebarList>>,
-    left_files: Option<(String, Job<usize>, usize)>,
+    left_files: Option<(String, Job<Result<usize, ()>>)>,
     changes_job: Option<(String, Job<Result<crate::git::ChangeView, String>>)>,
     git_job: Option<GitJob>,
     review: diff::Review,
@@ -1723,6 +1723,7 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        drawing::collect(ctx);
         if let Some(driver) = self.driver.as_mut().filter(|d| !d.done) {
             driver.watch(frame.info().cpu_usage.unwrap_or_default());
         }
@@ -2366,7 +2367,7 @@ impl App {
         };
         let (notify_enabled, keep_awake) = (settings.notify, settings.keep_awake);
         for (id, (_, title, status, stopped, _, tell)) in &names {
-            if *status != Status::Idle {
+            if !matches!(status, Status::Idle | Status::Failed) {
                 continue;
             }
             if *stopped || self.seen_stopping.contains(id) {
@@ -2374,7 +2375,8 @@ impl App {
                     self.toast(format!("Stopped “{title}”"));
                 }
             } else if *tell && !going.contains(id) && !self.showing(id) {
-                self.toast_with_action(format!("“{title}” finished"), "Open", ToastAction::OpenThread(id.clone())).tone = if *status == Status::Failed { Tone::Bad } else { Tone::Good };
+                let (ended, tone) = if *status == Status::Failed { ("stopped with an error", Tone::Bad) } else { ("finished", Tone::Good) };
+                self.toast_with_action(format!("“{title}” {ended}"), "Open", ToastAction::OpenThread(id.clone())).tone = tone;
             }
         }
         if focused && !self.first_frame {
@@ -2802,6 +2804,14 @@ mod tests {
             t.items.push(Item::new(Kind::Notice, "Stopped"));
         });
         assert_eq!(told(&mut app), ["Stopped “Lead”"]);
+
+        app.core.edit(&lead, |t| (t.status, t.last_turn_stopped) = (Status::Running, false));
+        told(&mut app);
+        app.core.edit(&lead, |t| {
+            t.status = Status::Failed;
+            t.items.push(Item::new(Kind::Notice, "The connection closed"));
+        });
+        assert_eq!(told(&mut app), ["“Lead” stopped with an error"]);
 
         app.core.edit(&workers[0], |t| (t.title, t.status) = ("Tests".into(), Status::WaitingApproval));
         app.watch_agents(true);

@@ -6,9 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -17,6 +19,7 @@ const VERSION: &str = "2025-06-18";
 const WEB_LIMIT: Duration = Duration::from_secs(12);
 const COMMAND_LIMIT: Duration = Duration::from_secs(60);
 const CAP: usize = 8 << 20;
+const SETTINGS_CAP: usize = 16 << 20;
 const PAGES: u64 = 20;
 const SHELL: &str = "/bin/sh";
 
@@ -183,12 +186,20 @@ impl Draft {
     }
 }
 
+fn goes_to(url: &str, command: &str) -> String {
+    let place = url.strip_prefix("https://").map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default());
+    place.map_or_else(|| format!("{url} {command}"), str::to_ascii_lowercase)
+}
+
 pub fn save(core: &Core, draft: &Draft, old: Option<&Tool>, anyway: bool, stop: &AtomicBool) -> Result<Tool, Fault> {
     let (at, secret_name) = (draft.at.trim().to_string(), draft.secret_name.trim().to_string());
     let (url, command) = if draft.runs { (String::new(), at) } else { (at, String::new()) };
     let secret = match draft.secret.trim() {
         _ if secret_name.is_empty() => None,
         "" => {
+            if old.is_some_and(|tool| goes_to(&tool.url, &tool.command) != goes_to(&url, &command)) {
+                return Err(hard("Add the secret again for the new place"));
+            }
             let kept = old.map_or(Ok(None), |tool| keychain::read(&tool.id)).map_err(|why| hard(&why))?;
             Some(kept.ok_or_else(|| hard("Add the secret"))?)
         }
@@ -211,7 +222,7 @@ pub fn save(core: &Core, draft: &Draft, old: Option<&Tool>, anyway: bool, stop: 
     Ok(tool)
 }
 
-pub fn put(core: &Core, tool: Tool, old: Option<&str>) {
+pub fn put(core: &Arc<Core>, tool: Tool, old: Option<&str>) {
     let gone = core.update(|st| {
         let tools = &mut st.settings.tools;
         let gone = match tools.iter_mut().find(|t| Some(t.id.as_str()) == old) {
@@ -225,7 +236,12 @@ pub fn put(core: &Core, tool: Tool, old: Option<&str>) {
         gone
     });
     if let Some(gone) = gone.filter(|t| !t.secret_name.is_empty()) {
-        std::thread::spawn(move || keychain::forget(&gone.id));
+        let core = core.clone();
+        std::thread::spawn(move || {
+            if core.store.state_saved() {
+                let _ = keychain::forget(&gone.id);
+            }
+        });
     }
 }
 
@@ -358,7 +374,14 @@ fn folder(variable: &str, usual: &str) -> PathBuf {
 }
 
 fn parsed(path: &Path) -> Value {
-    std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path);
+    let mut bytes = vec![];
+    file.ok()
+        .filter(|file| file.metadata().is_ok_and(|found| found.is_file()))
+        .and_then(|file| file.take(SETTINGS_CAP as u64 + 1).read_to_end(&mut bytes).ok())
+        .filter(|size| *size <= SETTINGS_CAP)
+        .and_then(|_| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
 fn servers(config: &Value) -> Vec<String> {
@@ -498,7 +521,11 @@ mod tests {
         let saved = std::fs::read_to_string(dir.0.join("state.json")).unwrap();
         assert!(saved.contains("My Docs") && !saved.contains("hush"), "{saved}");
 
-        let kept = save(&core, &Draft { secret: String::new(), ..web.clone() }, Some(&tools[0]), true, &stop).unwrap();
+        for at in ["https://example.org/mcp", "https://example.com:444/mcp", "https://example.com@evil.dev/mcp"] {
+            let moved = Draft { secret: String::new(), at: at.into(), ..web.clone() };
+            assert!(!save(&core, &moved, Some(&tools[0]), true, &stop).unwrap_err().soft, "{at}");
+        }
+        let kept = save(&core, &Draft { secret: String::new(), at: "https://EXAMPLE.com/mcp/v2".into(), ..web.clone() }, Some(&tools[0]), true, &stop).unwrap();
         assert_eq!(keychain::read(&kept.id).unwrap().as_deref(), Some("hush-1"));
         put(&core, kept.clone(), Some(&tools[0].id));
         assert_eq!(core.lock().settings.tools[0], kept);
@@ -592,6 +619,21 @@ mod tests {
         assert!(count_command(&core, &run("bad"), &stop).unwrap_err().soft);
         stop.store(true, Ordering::SeqCst);
         assert!(count_command(&core, &run("good"), &stop).is_err());
+    }
+
+    #[test]
+    fn tool_settings_are_read_through_links_but_not_from_pipes_or_huge_files() {
+        let dir = TestDir::new();
+        let config = br#"{"mcpServers":{"docs":{}}}"#;
+        let path = dir.0.join(".mcp.json");
+        std::os::unix::fs::symlink(dir.file("settings", config), &path).unwrap();
+        assert_eq!(servers(&parsed(&path)), ["docs"]);
+        let pipe = dir.0.join("pipe");
+        assert!(Command::new("/usr/bin/mkfifo").arg(&pipe).status().unwrap().success());
+        assert!(servers(&parsed(&pipe)).is_empty());
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&vec![b' '; SETTINGS_CAP]).unwrap();
+        assert!(servers(&parsed(&path)).is_empty());
     }
 
     #[test]

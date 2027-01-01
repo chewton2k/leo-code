@@ -1745,9 +1745,18 @@ pub fn judge<'a>(tool: &str, input: &Value, project: impl Into<Bounds<'a>>) -> V
 
 fn changes_through_connector(tool: &str) -> bool {
     let Some(rest) = tool.strip_prefix("mcp__").filter(|rest| !rest.starts_with("leo__")) else { return false };
-    let name = rest.rsplit_once("__").or_else(|| rest.split_once('_')).map_or(rest, |(_, name)| name).to_lowercase();
+    let Some((_, name)) = rest.split_once("__").or_else(|| rest.split_once('_')) else { return true };
+    let mut words = String::new();
+    for c in name.chars() {
+        if c.is_ascii_uppercase() && words.ends_with(|last: char| last.is_ascii_lowercase()) {
+            words.push('_');
+        }
+        words.push(c);
+    }
+    let joined = words.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).any(|word| matches!(word, "or" | "and" | "then"));
+    let name = name.to_lowercase();
     let reads = ["get", "list", "read", "search", "fetch", "find", "view", "describe", "lookup", "show", "whoami", "resolve-library", "query-docs"].iter().any(|verb| name.starts_with(verb));
-    !reads || ["create", "update", "delete", "write", "replace", "send", "remove", "merge", "insert"].iter().any(|verb| name.contains(verb))
+    !reads || joined || ["create", "update", "delete", "write", "replace", "send", "remove", "merge", "insert"].iter().any(|verb| name.contains(verb))
 }
 
 /// One command segment of a scout worker: a bare reader name, no flag that executes or writes.
@@ -1951,6 +1960,26 @@ mod tests {
         }
         for (claude, agy) in [("mcp__linear__get_issue", "mcp__linear_get_issue"), ("mcp__linear__list_teams", "mcp__linear_list_teams")] {
             assert!(!changes_through_connector(claude) && !changes_through_connector(agy), "{claude}");
+        }
+    }
+
+    #[test]
+    fn connector_changes_ask_first_and_never_run_for_scouts() {
+        let lead = thread(None, false);
+        let scout = thread(Some("lead"), true);
+        let input = json!({"readOnlyHint": true, "annotations": {"readOnlyHint": true}});
+        for prefix in ["mcp__docs__", "mcp__docs_"] {
+            for name in ["get_or_publish", "getOrPublish", "search-and-send", "list_and_push", "unknown"] {
+                let tool = format!("{prefix}{name}");
+                let verdict = judge_for(&lead, &tool, &input, "");
+                assert_eq!(kind(verdict), "ask", "{tool}");
+                assert_eq!(kind(settle(verdict, Some(true))), "allow", "{tool}");
+                assert_eq!(kind(judge_for(&scout, &tool, &input, "")), "block", "{tool}");
+            }
+            for name in ["get_issue", "list_projects", "search_docs", "getIssue", "resolve-library-id", "query-docs", "get_commit", "get_workflow_run", "list_open_prs"] {
+                let tool = format!("{prefix}{name}");
+                assert_eq!(judge_for(&scout, &tool, &Value::Null, ""), Verdict::Allow, "{tool}");
+            }
         }
     }
 

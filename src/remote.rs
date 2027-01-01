@@ -1042,7 +1042,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
                 Err(code) => answer(code, json!({})),
             }
         }
-        ("GET", ["api", "threads", id]) => match transcript(core, remote, id, request.query.strip_prefix("rev=")) {
+        ("GET", ["api", "threads", id]) => match transcript(core, remote, id, level, request.query.strip_prefix("rev=")) {
             Some(found) => {
                 if level >= Level::Send && core.lock().thread(id).is_some_and(|t| !t.busy() && !t.archived) {
                     core.mark_seen(id);
@@ -1367,8 +1367,12 @@ fn resolve_attachments(core: &Core, remote: &Remote, body: &Value) -> Result<(Ve
     Ok((images, refs))
 }
 
+fn searchable(state: &State, t: &Thread) -> bool {
+    !state.in_side_chat(t) && state.place(t).is_some_and(|(_, closed)| !closed)
+}
+
 fn shown(state: &State, t: &Thread) -> bool {
-    !t.archived && !state.in_side_chat(t) && state.place(t).is_some_and(|(_, closed)| !closed)
+    !t.archived && searchable(state, t)
 }
 
 fn visible<'a>(state: &'a State, id: &str) -> Option<&'a Thread> {
@@ -1477,7 +1481,7 @@ fn summary(state: &State, t: &Thread) -> Value {
         "parent": t.parent,
         "home": captain.and_then(|c| c.home.as_deref()),
         "project": t.project,
-        "title": if t.title.is_empty() { &t.name } else { &t.title },
+        "title": masked(&[], if t.title.is_empty() { &t.name } else { &t.title }),
         "provider": t.provider.short_label(),
         "providerId": t.provider.name(),
         "engine": t.provider.name(),
@@ -1504,7 +1508,7 @@ fn summary(state: &State, t: &Thread) -> Value {
             Some(_) => "Snoozed",
             None => status_label,
         },
-        "activity": crate::ui::agent_activity(t),
+        "activity": masked(&[], &crate::ui::agent_activity(t)),
         "lastActive": t.last_active,
         "branch": t.cwd.as_deref().filter(|cwd| cwd.contains("/.leo/worktrees/")).map(|cwd| state.branch_of(cwd)),
         "stepsDone": progress.map(|(done, _)| done),
@@ -2201,14 +2205,14 @@ fn search_chats(core: &Core, body: &Value) -> Result<Value, u16> {
     }
     let began = Instant::now();
     let scope = crate::search::Scope {
-        allowed: |st, t| readable(st, &t.id).is_some() && st.place(t).is_some_and(|(_, closed)| !closed),
-        mask: Some(|text| redact_secret_lines(text.lines().collect()).0.join("\n")),
+        allowed: searchable,
+        mask: Some(|text| masked(&[], text)),
         stop: &|| began.elapsed() > SEARCH_TIME,
     };
     let hits = crate::search::chats(core, query, &scope);
     let st = core.lock();
     let chats: Vec<Value> = hits.into_iter().filter_map(|hit| {
-        let t = readable(&st, &hit.thread)?;
+        let t = st.thread(&hit.thread).filter(|t| searchable(&st, t))?;
         let mut thread = summary(&st, t);
         thread["place"] = json!(st.place(t)?.0);
         Some(json!({"thread": thread, "line": hit.line, "count": hit.count}))
@@ -2220,7 +2224,7 @@ fn waiting(i: &Item) -> bool {
     matches!(i.kind, Kind::Approval { answer: None, .. })
 }
 
-fn item(provider: Provider, i: &Item) -> Value {
+fn item(provider: Provider, i: &Item, level: Level) -> Value {
     let open = waiting(i);
     let (approval, answer) = match i.kind {
         Kind::Approval { answer, .. } => (true, answer),
@@ -2282,7 +2286,7 @@ fn item(provider: Provider, i: &Item) -> Value {
     let signed_out = i.kind == Kind::Notice && crate::core::signed_out(&i.text);
     let (text, detail) = if signed_out {
         (format!("{} is signed out. Sign in on your Mac.", provider.spoken()), String::new())
-    } else if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), if i.kind == Kind::Tool { tool_output(&masked(&paths, &i.detail), live) } else { truncate(&i.detail, DETAIL_CAP) }) };
+    } else if open && level == Level::Approve { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), if approval || i.kind == Kind::Tool { tool_output(&masked(&paths, &i.detail), live) } else { truncate(&i.detail, DETAIL_CAP) }) };
     let detail = if questions.is_some() || opinion.is_some() || review.is_some() { String::new() } else { detail };
     json!({
         "id": i.id,
@@ -2318,8 +2322,8 @@ fn tool_output(raw: &str, live: bool) -> String {
     let lines: Vec<&str> = plain.lines().collect();
     let key_tail = lines
         .iter()
-        .position(|line| line.contains("-----END ") && line.contains("PRIVATE KEY-----"))
-        .filter(|end| !lines[..*end].iter().any(|line| line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----")))
+        .position(|line| crate::memory::private_key_marker(line, "-----END "))
+        .filter(|end| !lines[..*end].iter().any(|line| crate::memory::private_key_marker(line, "-----BEGIN ")))
         .map_or(0, |end| end + 1);
     let (shown, _) = redact_secret_lines(lines[key_tail..].to_vec());
     let shown = format!("{}{}", if key_tail > 0 { "[redacted: looks like a secret]\n" } else { "" }, shown.join("\n"));
@@ -2434,7 +2438,7 @@ fn mime_matching_bytes(expected: &str, bytes: &[u8]) -> Option<&'static str> {
 fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(&'static str, Vec<u8>), u16> {
     let idx: usize = idx.parse().map_err(|_| 400u16)?;
     core.ensure_loaded(id);
-    let (entry, pinned, walled, walls, attachments_dir) = {
+    let (entry, pinned, walled, plan, attachments_dir) = {
         let state = core.lock();
         let t = readable(&state, id).ok_or(404u16)?;
         let item = t.items.iter().find(|it| it.id == item_id).ok_or(404u16)?;
@@ -2443,10 +2447,11 @@ fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(
             return Err(404);
         }
         let entry = refs.swap_remove(idx);
-        let walls = if t.walled { state.walls(t, core.store.dir()) } else { vec![] };
+        let plan = t.walled.then(|| state.wall_plan(t, core.store.dir()));
         let attachments_dir = if t.walled { core.store.dir().join("attachments").canonicalize().ok() } else { None };
-        (entry, item.kind == Kind::Tool, t.walled, walls, attachments_dir)
+        (entry, item.kind == Kind::Tool, t.walled, plan, attachments_dir)
     };
+    let walls = plan.map(crate::state::WallPlan::find).unwrap_or_default();
     let declared = media_kind_of(&entry.path).ok_or(403u16)?;
     if entry.attachment && declared == "html" {
         return Err(403);
@@ -2484,7 +2489,7 @@ fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(
     Ok((mime, bytes))
 }
 
-fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) -> Option<Value> {
+fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, level: Level, since: Option<&str>) -> Option<Value> {
     let signed = core.signed_in();
     let revision = |t: &Thread| format!("{}-{}", remote.run, t.rev);
     {
@@ -2510,7 +2515,7 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) 
             .into_iter()
             .enumerate()
             .map(|(at, i)| {
-                let mut val = item(provider, &i);
+                let mut val = item(provider, &i, level);
                 if matches!(i.kind, Kind::Check { state: Checked::Running, .. }) && !core.checking(&i.id) {
                     val["check"]["state"] = json!(Checked::Stopped);
                 }
@@ -2725,8 +2730,8 @@ pub(crate) fn redact_secret_lines(lines: Vec<&str>) -> (Vec<String>, bool) {
     let mut in_key = false;
     let mut redacted = false;
     for line in lines {
-        let starts_key = line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----");
-        let ends_key = line.contains("-----END ") && line.contains("PRIVATE KEY-----");
+        let starts_key = crate::memory::private_key_marker(line, "-----BEGIN ");
+        let ends_key = crate::memory::private_key_marker(line, "-----END ");
         if starts_key {
             in_key = true;
         }
@@ -2751,9 +2756,13 @@ struct ThreadFolder {
 }
 
 fn thread_folder(core: &Core, id: &str) -> Result<ThreadFolder, (u16, String)> {
-    let state = core.lock();
-    let t = readable(&state, id).ok_or((404, "Thread not found.".into()))?;
-    let raw_cwd = crate::state::thread_dir(&state, t);
+    let (title, raw_cwd, plan, readonly) = {
+        let state = core.lock();
+        let t = readable(&state, id).ok_or((404, "Thread not found.".into()))?;
+        let title = if t.title.is_empty() { t.name.clone() } else { t.title.clone() };
+        let closed = state.place(t).is_some_and(|(_, closed)| closed);
+        (title, crate::state::thread_dir(&state, t), state.wall_plan(t, core.store.dir()), t.archived || closed)
+    };
     if raw_cwd.is_empty() {
         return Err((404, "This thread has no folder.".into()));
     }
@@ -2761,16 +2770,9 @@ fn thread_folder(core: &Core, id: &str) -> Result<ThreadFolder, (u16, String)> {
     if !cwd.is_dir() {
         return Err((404, "This thread's folder is not available.".into()));
     }
-    let mut walls = state.walls(t, core.store.dir());
+    let mut walls = plan.find();
     walls.extend(private_paths(core.store.dir(), &cwd, vec![]));
-    let title = if t.title.is_empty() { t.name.clone() } else { t.title.clone() };
-    let closed = state.place(t).is_some_and(|(_, closed)| closed);
-    Ok(ThreadFolder {
-        title,
-        cwd,
-        walls,
-        readonly: t.archived || closed,
-    })
+    Ok(ThreadFolder { title, cwd, walls, readonly })
 }
 
 fn is_git_work_tree(cwd: &str) -> bool {
@@ -3290,11 +3292,11 @@ fn pr_json(pr: &crate::git::Pr, method: MergeMethod) -> Value {
     })
 }
 
-fn diff_file_json(file: &crate::git::FileChange, staged: bool, budget: &mut usize, redact: bool) -> Value {
+fn diff_file_json(file: &crate::git::FileChange, staged: bool, budget: &mut usize) -> Value {
     let mut lines = Vec::new();
     let mut note = file.note.map(str::to_string);
     if *budget > 0 {
-        let redacted = redact.then(|| redact_secret_lines(file.lines.iter().take(DIFF_LINES_CAP).map(String::as_str).collect()).0);
+        let redacted = redact_secret_lines(file.lines.iter().take(DIFF_LINES_CAP).map(String::as_str).collect()).0;
         for (index, raw) in file.lines.iter().take(DIFF_LINES_CAP).enumerate() {
             let (kind, body) = if let Some(rest) = raw.strip_prefix('+') {
                 ("p", rest)
@@ -3305,7 +3307,7 @@ fn diff_file_json(file: &crate::git::FileChange, staged: bool, budget: &mut usiz
             } else {
                 ("c", raw.strip_prefix(' ').unwrap_or(raw.as_str()))
             };
-            let body = redacted.as_ref().map_or(body, |rows| if &rows[index] == raw { body } else { rows[index].as_str() });
+            let body = if &redacted[index] == raw { body } else { redacted[index].as_str() };
             let text = truncate(body, DIFF_LINE_BYTES);
             let cost = text.len() + 8;
             if cost > *budget {
@@ -3418,18 +3420,21 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
             counts = (file_count, view.all_files);
             let all_view = all.then(|| crate::git::review_view(&cwd, None)).transpose().map_err(|e| (409, e))?;
             let shown = all_view.as_ref().unwrap_or(&view);
-            let folder = all.then(|| thread_folder(core, id)).transpose()?;
-            let visible = shown_changes(folder.as_ref(), shown);
+            let folder = thread_folder(core, id)?;
+            let allowed = shown_changes(Some(&folder), shown);
+            let visible = if all { allowed.clone() } else { shown_changes(None, shown) };
             if all {
                 counts.1 = visible.iter().map(|(f, _)| &f.path).collect::<HashSet<_>>().len();
             }
             let total_rows = visible.len();
             let mut rows = Vec::with_capacity(total_rows.min(DIFF_FILES_CAP));
             for (f, staged) in visible.into_iter().take(DIFF_FILES_CAP) {
-                let mut row = diff_file_json(f, staged, &mut budget, all);
+                let hidden = !allowed.iter().any(|(open, _)| std::ptr::eq(*open, f));
+                let bare = hidden.then(|| crate::git::FileChange { lines: vec![], note: Some("Not shown on the phone"), ..f.clone() });
+                let mut row = diff_file_json(bare.as_ref().unwrap_or(f), staged, &mut budget);
                 row["discard"] = json!(!all && !staged && view.committable.contains(&f.path));
                 row["viewed"] = json!(f.viewed);
-                row["picture"] = json!(picture_sides(f));
+                row["picture"] = json!(picture_sides(f).filter(|_| !hidden));
                 if viewed.contains_key(&f.viewed) {
                     ticks.push(f.viewed.clone());
                 }
@@ -5989,6 +5994,37 @@ mod tests {
     }
 
     #[test]
+    fn draft_keys_are_hidden_before_phone_search_and_in_command_and_edit_output() {
+        let r = Running::new();
+        let keys = "sk_live_1234567890abcdef\nrk_live_1234567890abcdef\nghu_1234567890abcdef\n-----BEGIN PGP PRIVATE KEY BLOCK-----\n1234567890abcdef\n-----END PGP PRIVATE KEY BLOCK-----";
+        r.core.edit(&r.id, |t| {
+            t.title = "ghu_1234567890abcdef".into();
+            t.items.push(Item::new(Kind::Assistant, format!("visible\n{keys}")));
+        });
+        let search = |word: &str| search_chats(&r.core, &json!({"query": word})).unwrap();
+        assert_eq!(search("123456")["chats"], json!([]));
+        let visible = search("visible");
+        assert_eq!(visible["chats"][0]["count"], 1);
+        assert!(!visible.to_string().contains("123456"));
+        assert!(!tool_output(keys, true).contains("123456"));
+        let file = crate::asked::File { path: "app.js".into(), lines: keys.lines().map(|line| format!("+{line}")).collect(), ..Default::default() };
+        assert!(!crate::asked::Edit { files: vec![file], ..Default::default() }.masked().saved().contains("123456"));
+    }
+
+    #[test]
+    fn phone_search_checks_the_candidate_without_looking_it_up_again() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let state = core.lock();
+        let mut candidate = state.thread(&id).unwrap().summary();
+        candidate.id = "not-in-state".into();
+        candidate.archived = true;
+        assert!(searchable(&state, &candidate));
+        candidate.side_of = Some(id);
+        assert!(!searchable(&state, &candidate));
+    }
+
+    #[test]
     fn words_in_chats_are_found_without_showing_secrets_or_side_chats() {
         let r = Running::new();
         r.core.edit(&r.id, |t| {
@@ -6445,6 +6481,16 @@ mod tests {
             assert_eq!(change_picture(&r.core, &r.id, [scope, "0", "after"], "key=0000000000000000").unwrap_err(), 409, "the list moved");
             assert_eq!(change_picture(&r.core, &r.id, [scope, "99", "after"], "").unwrap_err(), 404);
         }
+        std::fs::write(repo.join(".env"), "PASSWORD=hunter2").unwrap();
+        std::fs::write(repo.join("app.js"), "let a = 1;\nlet k = 'ghp_abcdefghijklmnop';\n").unwrap();
+        for all in [false, true] {
+            let sent = thread_changes_json(&r.core, r.core.remote.get().unwrap(), &r.id, all).unwrap();
+            let rows = sent["files"].as_array().unwrap();
+            let row = |path: &str| rows.iter().find(|row| row["path"] == path);
+            assert!(row("app.js").unwrap()["lines"].to_string().contains("let a = 1;"));
+            assert!(!sent.to_string().contains("ghp_") && !sent.to_string().contains("hunter2"), "{sent}");
+            assert_eq!(row(".env").map(|row| row["note"].as_str()), (!all).then_some(Some("Not shown on the phone")));
+        }
         let path = format!("/api/threads/{}/picture/all/0/after", r.id);
         assert_eq!(r.request("GET", &path, "", "").0, 401);
     }
@@ -6454,17 +6500,22 @@ mod tests {
         let mut row = Item::new(Kind::Tool, "Edit /p/.env");
         row.detail = "{\"new_string\": \"PASSWORD=hunter2\"}".into();
         row.diff = "- PASSWORD=old\n+ PASSWORD=hunter2".into();
-        let sent = item(Provider::Claude, &row);
+        let sent = item(Provider::Claude, &row, Level::Look);
         assert_eq!((sent["diff"].as_str(), sent["detail"].as_str()), (Some(HIDDEN), Some(HIDDEN)));
         row.text = "Edit /p/mail.js, /p/keys.js".into();
         (row.detail, row.diff) = (String::new(), "+ let a = 1;\n+ let k = 'ghp_abcdefghijklmnop';".into());
-        assert_eq!(item(Provider::Codex, &row)["diff"], "+ let a = 1;\n[redacted: looks like a secret]");
+        assert_eq!(item(Provider::Codex, &row, Level::Look)["diff"], "+ let a = 1;\n[redacted: looks like a secret]");
         let mut ask = Item::new(Kind::Approval { request: "r".into(), answer: None }, "Edit a file");
         let file = crate::asked::File { path: ".env".into(), added: 1, lines: vec!["+PASSWORD=hunter2".into()], ..Default::default() };
         ask.diff = crate::asked::Edit { files: vec![file], ..Default::default() }.saved();
-        let sent = item(Provider::Claude, &ask);
+        let sent = item(Provider::Claude, &ask, Level::Approve);
         assert_eq!((sent["edit"]["files"][0]["path"].as_str(), sent["edit"]["files"][0]["added"].as_u64()), (Some(".env"), Some(1)));
         assert!(!sent.to_string().contains("hunter2"));
+        ask.detail = "curl -H 'token: ghp_abcdefghijklmnop' example.com".into();
+        assert!(item(Provider::Claude, &ask, Level::Approve)["detail"].as_str().unwrap().contains("ghp_"));
+        for level in [Level::Look, Level::Send] {
+            assert_eq!(item(Provider::Claude, &ask, level)["detail"], "[redacted: looks like a secret]");
+        }
     }
 
     #[test]
@@ -6720,17 +6771,17 @@ mod tests {
         let mut claude_fail = Item::new(Kind::Tool, "$ git pull");
         claude_fail.done = true;
         claude_fail.detail = "[tool failed]\nconflict".into();
-        assert_eq!(item(Provider::Claude, &claude_fail)["failed"], true);
+        assert_eq!(item(Provider::Claude, &claude_fail, Level::Look)["failed"], true);
         let mut codex_fail = Item::new(Kind::Tool, "$ git pull");
         codex_fail.done = true;
         codex_fail.detail = "error\nexit 1".into();
-        assert_eq!(item(Provider::Codex, &codex_fail)["failed"], true);
+        assert_eq!(item(Provider::Codex, &codex_fail, Level::Look)["failed"], true);
         let mut codex_ok = Item::new(Kind::Tool, "$ git pull");
         codex_ok.done = true;
         codex_ok.detail = "ok\nexit 0".into();
-        assert_eq!(item(Provider::Codex, &codex_ok)["failed"], false);
+        assert_eq!(item(Provider::Codex, &codex_ok, Level::Look)["failed"], false);
         let signed_out = Item::new(Kind::Notice, "Claude is signed out. Sign in from Settings, then send again: API Error: 401");
-        assert_eq!(item(Provider::Claude, &signed_out)["text"], "Claude is signed out. Sign in on your Mac.");
+        assert_eq!(item(Provider::Claude, &signed_out, Level::Look)["text"], "Claude is signed out. Sign in on your Mac.");
     }
 
     #[test]
@@ -6741,14 +6792,14 @@ mod tests {
         run.running = Some(crate::state::Running { since, output: true });
         let secret = "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789";
         run.detail = format!("{}\n{secret}\nlistening", "x\n".repeat(DETAIL_CAP));
-        let sent = item(Provider::Codex, &run);
+        let sent = item(Provider::Codex, &run, Level::Look);
         assert_eq!((sent["live"].as_bool(), sent["seconds"].as_u64()), (Some(true), Some(5)));
         let detail = sent["detail"].as_str().unwrap();
         assert!(detail.ends_with("[redacted: looks like a secret]\nlistening") && !detail.contains("ghp_") && detail.len() <= DETAIL_CAP, "{detail}");
         run.detail = "c2VjcmV0IGtleSBieXRlcw\n-----END RSA PRIVATE KEY-----\nok".into();
-        assert_eq!(item(Provider::Codex, &run)["detail"], "[redacted: looks like a secret]\nok");
+        assert_eq!(item(Provider::Codex, &run, Level::Look)["detail"], "[redacted: looks like a secret]\nok");
         run.done = true;
-        let sent = item(Provider::Codex, &run);
+        let sent = item(Provider::Codex, &run, Level::Look);
         assert_eq!((sent["live"].as_bool(), sent["seconds"].as_u64()), (Some(false), None));
         assert!(!sent["detail"].as_str().unwrap().contains("c2Vj"));
     }
@@ -7303,6 +7354,22 @@ mod tests {
         assert_eq!((code, out), (200, json!({"secrets": [{"text": key, "label": "sk-live-••••"}]})));
         assert_eq!(r.send("/api/secrets", json!({"text": 3})).0, 400);
         assert!(r.core.lock().thread(&r.id).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn sending_only_clears_the_draft_that_was_sent() {
+        let script = include_str!("remote/app.js");
+        let start = script.find("function clearSentDraft(").unwrap();
+        let end = script[start..].find("\n}").unwrap() + start + 2;
+        let test = r#"
+            const unsent = new Map([["a", "second"]]), keptKeys = new Map();
+            const draftKey = () => "a", message = {value: "second"};
+            !clearSentDraft("a", "first") && unsent.get("a") === "second" &&
+                clearSentDraft("a", "second") && !unsent.has("a")
+        "#;
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        assert!(context.with(|ctx| ctx.eval::<bool, _>(format!("{}{test}", &script[start..end])).unwrap()));
     }
 
     #[test]

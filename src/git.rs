@@ -84,7 +84,7 @@ pub(crate) fn version_bytes(root: &str, path: &str, id: &str, disk: bool, most: 
     disk.then(|| disk_bytes(&Path::new(root).join(path), most)).flatten().or_else(|| blob_bytes(root, id, most))
 }
 
-fn disk_bytes(path: &Path, most: u64) -> Option<FileBytes> {
+pub(crate) fn disk_bytes(path: &Path, most: u64) -> Option<FileBytes> {
     let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
     let meta = file.metadata().ok().filter(|meta| meta.is_file())?;
     let size = meta.len();
@@ -1848,10 +1848,12 @@ const COPIED: &str = "leo-copied";
 /// Where the project folder sits inside one of its worktrees: a project can be a subfolder of its repository.
 pub(crate) fn in_worktree(repo: &str, worktree: &Path) -> Result<PathBuf, String> {
     let prefix = git(repo, &["rev-parse", "--show-prefix"])?;
-    Ok(match prefix.trim_end_matches(['\n', '/']) {
-        "" => worktree.to_path_buf(),
-        sub => worktree.join(sub),
-    })
+    let root = worktree.canonicalize().map_err(|e| format!("worktree path: {e}"))?;
+    let folder = root.join(prefix.trim_end_matches(['\n', '/'])).canonicalize().map_err(|e| format!("project folder: {e}"))?;
+    if !folder.starts_with(&root) || !folder.is_dir() || folder.to_str().is_none() {
+        return Err("The project folder must be inside the worktree".into());
+    }
+    Ok(folder)
 }
 
 /// Size and modification time, so a copy leo made can be told from one edited since.
@@ -2023,13 +2025,34 @@ pub(crate) fn remove_finished_worktree(repo: &str, path: &str, head: &str, merge
         return Err("Worktree changed during cleanup".into());
     }
     git(repo, &["worktree", "remove", "--", path])?;
-    if git(repo, &["rev-parse", "--verify", &format!("refs/heads/{branch}")]).is_ok_and(|oid| oid.trim_end() == head) {
-        let kept_by = |base: &str| git_timed(repo, &["merge-base", "--is-ancestor", head, base], READ_TIMEOUT).is_ok();
-        if kept_by("HEAD") || origin_main(repo).is_some_and(|main| kept_by(&main)) {
-            let _ = git(repo, &["branch", "-D", "--", &branch]);
-        }
+    let kept_by = |base: &str| git_timed(repo, &["merge-base", "--is-ancestor", head, base], READ_TIMEOUT).is_ok();
+    if kept_by("HEAD") || origin_main(repo).is_some_and(|main| kept_by(&main)) {
+        delete_finished_branch(repo, &branch, head);
     }
     Ok(())
+}
+
+fn delete_finished_branch(repo: &str, branch: &str, head: &str) {
+    let Ok(common) = git(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) else { return };
+    let common = Path::new(common.trim_end_matches('\n'));
+    let busy = |dir: &Path| ["rebase-merge", "rebase-apply", "BISECT_LOG"].iter().any(|name| !matches!(dir.join(name).try_exists(), Ok(false)));
+    if busy(common) {
+        return;
+    }
+    match std::fs::read_dir(common.join("worktrees")) {
+        Ok(mut dirs) => {
+            if !dirs.all(|dir| dir.is_ok_and(|dir| !busy(&dir.path()))) {
+                return;
+            }
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return,
+        _ => {}
+    }
+    let reference = format!("refs/heads/{branch}");
+    let usage = git(repo, &["for-each-ref", "--format=%(worktreepath)%(symref)", &reference]);
+    if usage.as_deref() == Ok("\n") && git(repo, &["update-ref", "--no-deref", "-d", &reference, head]).is_ok() {
+        let _ = git(repo, &["config", "--local", "--remove-section", &format!("branch.{branch}")]);
+    }
 }
 
 pub(crate) fn restore_worktree(repo: &str, path: &str, head: &str, branch: &str) -> Result<(), String> {
@@ -4513,6 +4536,28 @@ mod tests {
         assert_eq!(bring(root, &tree, "t"), Ok(Brought::Conflicts(vec!["a.txt".into()])));
         assert_eq!(merge_into_worktree(root, &tree, "t"), Err(BEHIND.into()));
         assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), text("agent", "both"));
+    }
+
+    #[test]
+    fn branch_cleanup_keeps_a_new_tip_and_a_branch_in_use() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let root = dir.to_str().unwrap();
+        initial_commit(root);
+        let (tree, branch) = add_worktree(root, "fox", "leo/").unwrap();
+        let old = head_commit(&tree).unwrap();
+        delete_finished_branch(root, &branch, &old);
+        assert!(has_branch(root, &branch));
+        initial_commit(&tree);
+        let new = head_commit(&tree).unwrap();
+        remove_worktree(root, &tree).unwrap();
+        git(root, &["config", "branch.leo/fox.remote", "origin"]).unwrap();
+        delete_finished_branch(root, &branch, &old);
+        assert_eq!(git(root, &["rev-parse", &branch]).unwrap().trim(), new);
+        assert!(git(root, &["config", "branch.leo/fox.remote"]).is_ok());
+        delete_finished_branch(root, &branch, &new);
+        assert!(!has_branch(root, &branch));
+        assert!(git(root, &["config", "branch.leo/fox.remote"]).is_err());
     }
 
     #[test]

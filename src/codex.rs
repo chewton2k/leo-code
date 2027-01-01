@@ -429,7 +429,8 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
     if !core.lock().thread(id).is_some_and(|t| t.active_turn(number)) {
         return Ok(None);
     }
-    let walls = core.lock().walls(&t, core.store.dir());
+    let plan = core.lock().wall_plan(&t, core.store.dir());
+    let walls = plan.find();
     let reach = core.reach(id);
     let tools = crate::tools::given(core, id);
     let opened = (walls.clone(), reach.clone(), t.fixing(), tools.clone());

@@ -90,19 +90,19 @@ impl Core {
         })
     }
 
-    pub(crate) fn take_later(&self, thread: &str, id: &str) -> Option<Later> {
+    pub(crate) fn take_later(&self, thread: &str, id: &str) -> Option<(String, Later)> {
         self.update(|st| {
             let t = st.thread_mut_if(thread, |t| t.later.iter().any(|l| l.id == id))?;
             let at = t.later.iter().position(|l| l.id == id)?;
-            let later = t.later.remove(at);
+            let later = (t.project.clone(), t.later.remove(at));
             self.store.save_meta(st);
             Some(later)
         })
     }
 
-    pub(crate) fn put_later(&self, thread: &str, later: Later) {
+    pub(crate) fn put_later(&self, thread: &str, (project, later): (String, Later)) {
         self.update(|st| {
-            if let Some(t) = st.thread_mut_if(thread, |t| !t.later.iter().any(|l| l.id == later.id)) {
+            if let Some(t) = st.thread_mut_if(thread, |t| t.project == project && !t.later.iter().any(|l| l.id == later.id)) {
                 t.add_later(later);
                 self.store.save_meta(st);
             }
@@ -152,8 +152,8 @@ impl Core {
         self.update(|st| {
             let t = st.thread(thread).filter(|t| t.loaded).ok_or(None)?;
             let at = t.later.iter().position(|l| l.id == id).ok_or(None)?;
-            let later = t.later[at].clone();
-            if due.is_some_and(|now| !st.ready_to_send(t, &later, now)) {
+            let later = &t.later[at];
+            if due.is_some_and(|now| !st.ready_to_send(t, later, now)) {
                 return Err(None);
             }
             if !st.settings.prefs(t.provider).enabled {
@@ -161,18 +161,26 @@ impl Core {
             }
             let late = due.filter(|now| now - later.at > LATE).map(|now| format!("Was due {}", snooze::short_label(now, later.at)));
             let t = st.thread_mut(thread).ok_or(None)?;
-            t.later.remove(at);
+            let mut later = t.later.remove(at);
+            let flags = (t.asked_at, t.kept, t.settled, t.harness.pokes);
+            (t.asked_at, t.kept, t.harness.pokes) = (unix_now(), false, 0);
+            let busy = t.busy();
+            if busy {
+                let slot = t.queue.len();
+                t.queue_insert(slot, std::mem::take(&mut later.text), std::mem::take(&mut later.images));
+                self.store.save_meta(st);
+                if !self.store.state_saved() {
+                    let t = st.thread_mut(thread).ok_or(None)?;
+                    (later.text, later.images) = t.queue_take(slot);
+                    (t.asked_at, t.kept, t.settled, t.harness.pokes) = flags;
+                    t.later.insert(at, later);
+                    return Err(Some(UNSAVED.into()));
+                }
+            }
+            let t = st.thread_mut(thread).ok_or(None)?;
             t.items.retain(|i| i.id != later.id);
-            (t.asked_at, t.kept) = (unix_now(), false);
-            t.harness.pokes = 0;
             self.cancel_measure(t);
-            let start = if t.busy() {
-                t.queue_insert(t.queue.len(), later.text, later.images);
-                None
-            } else {
-                let start = self.start_asked(st, thread, later.text, later.images).ok_or(None)?;
-                Some(start)
-            };
+            let start = if busy { None } else { Some(self.start_asked(st, thread, later.text, later.images).ok_or(None)?) };
             let t = st.thread_mut(thread).ok_or(None)?;
             if start.is_some()
                 && let Some(sent) = t.items.iter_mut().rev().find(|i| i.kind == Kind::User)
@@ -184,7 +192,9 @@ impl Core {
                 t.items.push(Item::new(Kind::Notice, format!("{late}{waits}")));
             }
             self.save_thread(t);
-            self.store.save_meta(st);
+            if start.is_some() {
+                self.store.save_meta(st);
+            }
             Ok(start)
         })
     }
@@ -235,21 +245,60 @@ mod tests {
     }
 
     #[test]
-    fn a_crash_before_the_state_is_saved_still_sends_it_only_once() {
+    fn a_failed_save_cannot_launch_a_waiting_message_even_after_queue_promotion() {
+        for busy in [false, true] {
+            let dir = TestDir::new();
+            let (core, id) = thread(&dir);
+            if busy {
+                core.prepare_send(&id, "first", vec![]).unwrap();
+            }
+            let at = wait(&core, &id, "run the tests", 60);
+            core.store.flush();
+            let stage = dir.0.join("state.tmp");
+            std::fs::create_dir(&stage).unwrap();
+            core.send_due(at);
+            if busy {
+                assert!(core.finish_turn(&id, 1, TurnEnd::Completed(None)).is_none());
+                assert_eq!(left(&core, &id), 1);
+            } else {
+                assert_eq!(core.lock().thread(&id).unwrap().status, Status::Failed);
+                assert!(core.turn_started_at(&id, 1).is_none());
+            }
+            assert!(!core.store.state_saved());
+            assert_eq!(core.store.load().thread(&id).unwrap().later.len(), 1);
+            drop(core);
+            std::fs::remove_dir(stage).unwrap();
+
+            let core = dir.core();
+            let start = claim(&core, at).pop().unwrap();
+            assert!(core.turn_started_at(&id, start.1).is_some());
+            assert!(core.store.state_saved());
+            assert!(core.store.load().thread(&id).unwrap().later.is_empty());
+            assert!(claim(&core, at).is_empty());
+            assert_eq!(said(&core, &id, "run the tests"), 1);
+        }
+    }
+
+    #[test]
+    fn a_busy_thread_hands_off_to_the_durable_queue_before_promotion() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
-        let at = wait(&core, &id, "run the tests", 60);
-        core.store.flush();
-        let before = std::fs::read(dir.0.join("state.json")).unwrap();
-        assert_eq!(claim(&core, at).len(), 1);
+        let first = core.prepare_send(&id, "first", vec![]).unwrap();
+        let at = wait(&core, &id, "next", 60);
+        core.send_due(at);
+        let disk = core.store.load();
+        let saved = disk.thread(&id).unwrap();
+        assert!(saved.later.is_empty());
+        assert_eq!(saved.queue, ["next"]);
+        let next = core.finish_turn(&id, first.1, TurnEnd::Completed(None)).unwrap();
+        assert_eq!(next.2, "next");
+        assert!(core.turn_started_at(&id, next.1).is_some());
+        assert!(core.finish_turn(&id, next.1, TurnEnd::Completed(None)).is_none());
         core.store.flush();
         drop(core);
-        std::fs::write(dir.0.join("state.json"), before).unwrap();
         let core = dir.core();
-        core.ensure_loaded(&id);
-        assert_eq!((said(&core, &id, "run the tests"), left(&core, &id)), (1, 1), "the message was written but never launched");
-        assert_eq!(claim(&core, at).len(), 1);
-        assert_eq!((said(&core, &id, "run the tests"), left(&core, &id)), (1, 0));
+        assert!(claim(&core, at).is_empty());
+        assert!(core.lock().thread(&id).unwrap().queue.is_empty());
     }
 
     #[test]
@@ -335,7 +384,7 @@ mod tests {
         wait(&core, &id, "then this", 120);
         let waiting = core.lock().thread(&id).unwrap().later[0].id.clone();
         let taken = core.take_later(&id, &waiting).unwrap();
-        assert_eq!((taken.text.as_str(), &taken.images), ("look", &vec![shot]));
+        assert_eq!((taken.1.text.as_str(), &taken.1.images), ("look", &vec![shot]));
         assert!(core.take_later(&id, &waiting).is_none());
         core.put_later(&id, taken.clone());
         core.put_later(&id, taken);
@@ -344,6 +393,19 @@ mod tests {
         assert_eq!(core.store.load().thread(&id).unwrap().later, core.lock().thread(&id).unwrap().later);
         core.update(|st| st.thread_mut(&id).unwrap().later.clear());
         assert!(serde_json::to_value(core.lock().thread(&id).unwrap()).unwrap().get("later").is_none());
+    }
+
+    #[test]
+    fn undo_cannot_send_a_removed_message_in_another_project() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let to = core.open_project(&dir.0.to_string_lossy());
+        wait(&core, &id, "change the config", 60);
+        let waiting = core.lock().thread(&id).unwrap().later[0].id.clone();
+        let taken = core.take_later(&id, &waiting).unwrap();
+        core.move_thread(&id, &to).unwrap();
+        core.put_later(&id, taken);
+        assert_eq!(left(&core, &id), 0);
     }
 
     #[test]
