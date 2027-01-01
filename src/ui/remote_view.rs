@@ -1993,7 +1993,7 @@ impl App {
             ui.ctx().request_discard("remote footer height changed");
         }
         let salt = ("remote-transcript", mac_id, thread_id);
-        thread::transcript_area(ui, salt, |ui| {
+        thread::transcript_area(ui, salt, true, |ui| {
             column_beside(ui, covered, |ui| {
                 ui.add_space(24.0);
                 match &transcript {

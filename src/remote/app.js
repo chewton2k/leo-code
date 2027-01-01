@@ -9169,7 +9169,7 @@ function showChanges(data) {
             ? `${failed} of ${total} checks failed`
             : pending
               ? `${passed} of ${total} checks passing`
-              : `All ${total} checks passed`;
+              : allPassed(total);
           const [icName, icCls] = checkVisual(failed ? "failed" : pending ? "pending" : "passed");
           const ckRow = button("", "row");
           ckRow.setAttribute("aria-expanded", String(changesChecksOpen));
@@ -9379,9 +9379,13 @@ function openCreatePrSheet(data) {
   sheetToken = openActionSheet("New pull request", nodes);
 }
 
+function allPassed(total) {
+  return total === 1 ? "1 check passed" : `All ${total} checks passed`;
+}
+
 function openMergeSheet(pr, data) {
   const total = pr.checks.length;
-  const checkNote = total ? `All ${total} checks passed.` : "No checks reported.";
+  const checkNote = total ? `${allPassed(total)}.` : "No checks reported.";
   const target = pr.base ? `${pr.title || "This pull request"} goes into ${pr.base}.` : `${pr.title || "This pull request"} goes into its base branch.`;
   const ask = el("p", "sheet-ask", `${target} ${checkNote}`);
   const syncWarn = localSyncWarning(data);

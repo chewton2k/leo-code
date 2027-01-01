@@ -56,6 +56,7 @@ pub(super) const PROMPT_SLACK: f32 = 24.0;
 pub(super) fn transcript_area(
     ui: &mut Ui,
     salt: impl egui::AsIdSalt,
+    from_end: bool,
     draw: impl FnOnce(&mut Ui),
 ) -> (egui::scroll_area::ScrollAreaOutput<()>, bool) {
     use egui::emath::GuiRounding as _;
@@ -63,7 +64,7 @@ pub(super) fn transcript_area(
     let height = ui.data(|d| d.get_temp::<f32>(size_id));
     let bounds = ui.available_rect_before_wrap();
     let wheel = ui.input(|i| i.smooth_scroll_delta().y);
-    let area = egui::ScrollArea::vertical().id_salt(salt).min_scrolled_height(0.0).auto_shrink(false).stick_to_bottom(true);
+    let area = egui::ScrollArea::vertical().id_salt(salt).min_scrolled_height(0.0).auto_shrink(false).stick_to_bottom(from_end);
     let scroll = area.show_viewport(ui, |ui, view| {
         let rect = ui.available_rect_before_wrap();
         // egui applies the wheel after layout. Draw at that offset now without changing the measured height.
@@ -547,7 +548,8 @@ impl App {
             self.home_repo().into_iter().chain(self.repo_urls()).collect()
         };
         let mut clicked_link = None;
-        let (scroll, resized) = transcript_area(ui, ("transcript", thread_id), |ui| {
+        let started = thread.is_some_and(|t| !t.loaded || !t.items.is_empty() || t.busy());
+        let (scroll, resized) = transcript_area(ui, ("transcript", thread_id, started), started, |ui| {
             column_beside(ui, covered, |ui| {
                 ui.add_space(24.0);
                 let cmd_start = ui.ctx().output(|o| o.commands.len());
@@ -593,7 +595,7 @@ impl App {
         if let Some(t) = thread.filter(|t| t.loaded && !self.in_side_chat) {
             self.turn_map(ui, t, &scroll, written.min);
         }
-        let stuck = scroll.content_size.y - viewport.height() - scroll.state.offset.y <= 0.5;
+        let stuck = !started || scroll.content_size.y - viewport.height() - scroll.state.offset.y <= 0.5;
         if let Some(t) = thread {
             ui.data_mut(|d| d.insert_temp(egui::Id::new((SCROLL_STUCK, &t.id)), stuck));
         }
@@ -613,7 +615,7 @@ impl App {
                 ui.data_mut(|d| d.remove::<bool>(egui::Id::new(SETTLING)));
             }
         }
-        if thread.is_some() && viewport.height() >= 36.0 && scroll.content_size.y - viewport.height() - scroll.state.offset.y > 2.0 {
+        if started && viewport.height() >= 36.0 && scroll.content_size.y - viewport.height() - scroll.state.offset.y > 2.0 {
             let size = egui::vec2(viewport.width().min(126.0), 26.0);
             let (min, max) = column_span(viewport.x_range(), covered);
             let rect = egui::Rect::from_center_size(egui::pos2((min + max) / 2.0, viewport.bottom() - 22.0), size);
@@ -5637,6 +5639,63 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!((&*hits[0].a.0, &*hits[0].b.0), ("busy", "recent"));
         assert_eq!(hits[0].paths, ["a.rs"]);
+    }
+
+    #[test]
+    fn a_new_thread_page_opens_at_its_top_in_a_short_window() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let core = Core::new(store, || {});
+        core.update(|st| st.settings.claude.enabled = false);
+        let project = core.open_project(&dir.0.to_string_lossy());
+        let mut app = App::new(core, lock, Default::default());
+        app.project = Some(project);
+        let blank = app.core.new_thread(app.project.as_ref().unwrap(), Provider::Claude, "default", None);
+        for (thread, height) in [(None, 450.0), (Some(blank), 330.0)] {
+            app.thread = thread;
+            app.sync_draft();
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut out = Default::default();
+            for _ in 0..6 {
+                app.focused = app.thread.as_ref().and_then(|id| app.core.lock().thread(id).cloned()).map(|t| (t.turn, t));
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, height))), ..Default::default() };
+                out = ctx.run_ui(input, |ui| app.main(ui, false));
+                out.textures_delta.clear();
+            }
+            let shows = |text: &str| out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text().starts_with(text) && s.clip_rect.contains_rect(t.visual_bounding_rect())));
+            assert!(height < 400.0 || shows("What should we build"));
+            assert!(!shows("Jump to latest"));
+        }
+    }
+
+    #[test]
+    fn a_long_link_after_other_text_keeps_its_start_on_screen() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let link = "https://example.com/a/very/long/address/that/does/not/break/anywhere/in/the/middle/of/it?query=value";
+        for text in [format!("Use `find_order` and check {link} first."), format!("Use `find_order` {link}"), format!("**Look** {link} and {link}")] {
+            let mut cache = egui_commonmark::CommonMarkCache::default();
+            let mut out = Default::default();
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 600.0))), ..Default::default() };
+                out = ctx.run_ui(input, |ui| {
+                    Frame::new().inner_margin(20).show(ui, |ui| {
+                        ui.set_width(380.0);
+                        markdown(ui, &mut cache, "long", &text, p().text, false);
+                    });
+                });
+                out.textures_delta.clear();
+            }
+            let glyphs: Vec<f32> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t),
+                _ => None,
+            }).flat_map(|t| t.galley.rows.iter().flat_map(|row| row.glyphs.iter().map(|g| t.pos.x + row.pos.x + g.pos.x)).collect::<Vec<_>>()).collect();
+            assert!(!glyphs.is_empty());
+            assert!(glyphs.iter().all(|x| (19.5..=400.5).contains(x)), "{text}: {:?}", glyphs.iter().copied().fold(f32::INFINITY, f32::min));
+        }
     }
 
     #[test]

@@ -327,9 +327,9 @@ impl App {
         }
         let (open, closed): (Vec<_>, Vec<_>) = pulls.iter().partition(|(_, pull)| pull.pr.state == "OPEN");
         for (title, rows, none) in [("Open", open, "No open pull requests."), ("Recently closed", closed.into_iter().take(8).collect(), "None recently.")] {
-            activity::heading(ui, title);
+            activity::row_heading(ui, title);
             if rows.is_empty() {
-                ui.label(RichText::new(none).color(p().muted));
+                activity::row_note(ui, RichText::new(none));
             }
             for (id, pull) in rows {
                 let repo = repos.iter().find(|p| p.id == *id);

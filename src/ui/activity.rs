@@ -57,6 +57,15 @@ pub(super) fn heading(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).font(medium(12.0)).color(p().muted)).truncate());
 }
 
+pub(super) fn row_heading(ui: &mut Ui, text: &str) {
+    ui.add_space(8.0);
+    row_note(ui, RichText::new(text).font(medium(12.0)));
+}
+
+pub(super) fn row_note(ui: &mut Ui, text: RichText) {
+    Frame::new().inner_margin(Margin::symmetric(8, 0)).show(ui, |ui| ui.add(egui::Label::new(text.color(p().muted)).truncate()));
+}
+
 pub(super) fn empty(ui: &mut Ui, title: &str, body: &str) {
     ui.add_space(16.0);
     empty_state(ui, icon::TRAY, title, body, None);
@@ -143,6 +152,7 @@ impl App {
                             }
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add_space(8.0);
                             let title = RichText::new(format!("Under {}", lead.title)).font(medium(12.0)).color(p().muted);
                             if ui.add(egui::Button::new(title).frame(false).truncate()).on_hover_text("Open the lead thread").clicked() {
                                 open = Some((lead.project.clone(), lead.id.clone()));
@@ -172,9 +182,9 @@ impl App {
             }
             for t in family.iter().filter(|t| !t.helpers.is_empty()) {
                 if family.len() > 1 {
-                    heading(ui, &format!("Sub-agents of {}", t.title));
+                    row_heading(ui, &format!("Sub-agents of {}", t.title));
                 } else {
-                    heading(ui, "Sub-agents");
+                    row_heading(ui, "Sub-agents");
                 }
                 let rows = ordered(&t.helpers);
                 let running = |group: &&[(&Helper, bool)]| group.iter().any(|(h, _)| h.status == HelperStatus::Running);
@@ -234,7 +244,7 @@ impl App {
         }).inner;
         let indented = |ui: &mut Ui, content: &mut dyn FnMut(&mut Ui)| {
             ui.horizontal(|ui| {
-                ui.add_space(36.0);
+                ui.add_space(44.0);
                 ui.vertical(|ui| content(ui));
             });
         };

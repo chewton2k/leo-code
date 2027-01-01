@@ -94,6 +94,8 @@ impl App {
         self.overview_heading(ui);
         let mut covered = egui::Rect::from_min_max(top, egui::pos2(ui.max_rect().right(), ui.cursor().top()));
         // Sections glide within one thread; opening another puts them straight in their places.
+        let (now, moved_at) = (ui.input(|i| i.time), egui::Id::new("panel-section-moved"));
+        let gliding = self.side.order.is_some() || ui.data(|d| d.get_temp::<f64>(moved_at)).is_some_and(|at| now - at < f64::from(ui.style().animation_time) + 0.1);
         let thread = self.focused.as_ref().map(|(_, t)| t.id.clone());
         let task = self.task_steps();
         let several = self.picks_repo();
@@ -111,8 +113,10 @@ impl App {
             let mut grip = egui::Rect::NOTHING;
             let slot = ui.cursor().top() - origin;
             let held = pointer.filter(|_| lifted).map(|at| at.y - origin - ui.data(|d| d.get_temp::<f32>(grab_id)).unwrap_or_default());
-            let glide = if held.is_some() { 0.0 } else { ui.style().animation_time };
-            let shown = ui.ctx().animate_value_with_time(id.with(("top", &thread)), held.unwrap_or(slot), glide);
+            let glide = if held.is_some() || !gliding { 0.0 } else { ui.style().animation_time };
+            let target = held.unwrap_or(slot);
+            let eased = ui.ctx().animate_value_with_time(id.with(("top", &thread)), target, glide);
+            let shown = if glide > 0.0 { eased } else { target };
             let layer = if lifted { egui::LayerId::new(egui::Order::Tooltip, id.with("layer")) } else { ui.layer_id() };
             let offset = egui::emath::TSTransform::from_translation(egui::vec2(0.0, shown - slot));
             let card = Frame::new().stroke(Stroke::new(1.0, Color32::TRANSPARENT)).corner_radius(14).inner_margin(Margin::symmetric(6, 4));
@@ -220,6 +224,9 @@ impl App {
             released = true;
             ui.ctx().request_repaint();
         }
+        if dragged.is_some() || released {
+            ui.data_mut(|d| d.insert_temp(moved_at, now));
+        }
         if released {
             self.side.order = None;
             let keys: Vec<String> = order.iter().map(|section| section.key().to_string()).collect();
@@ -248,28 +255,65 @@ mod tests {
         let mut app = App::new(Core::new(store, || {}), lock, Default::default());
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
-        let mut time = 0.0;
-        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
-            time += 0.05;
+        let time = std::cell::Cell::new(0.0);
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            time.set(time.get() + 0.05);
             let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 900.0)));
-            let input = egui::RawInput { screen_rect: screen, time: Some(time), events, ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| app.panel_sections(ui, false));
+            let input = egui::RawInput { screen_rect: screen, time: Some(time.get()), events, ..Default::default() };
+            let out = ctx.run_ui(input, |ui| app.panel_sections(ui, false));
+            out.shapes.iter().find_map(|s| text_top(&s.shape, "Reading machine load…")).unwrap()
         };
         frame(&mut app, vec![]);
         frame(&mut app, vec![]);
-        let grip = ctx.read_response(egui::Id::new(("panel-section", "workspace"))).unwrap().rect.center();
+        let grip = ctx.read_response(egui::Id::new(("panel-section", "resources"))).unwrap().rect.center();
         let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         frame(&mut app, vec![egui::Event::PointerMoved(grip), button(grip, true)]);
-        let far = grip + egui::vec2(0.0, 700.0);
+        let far = grip + egui::vec2(0.0, -200.0);
         for step in 1..=10 {
             frame(&mut app, vec![egui::Event::PointerMoved(grip.lerp(far, step as f32 / 10.0))]);
         }
-        assert_eq!(app.side.order.as_ref().map(|order| &order[3..]), Some(&[Workspace, Task][..]));
+        assert_eq!(app.side.order.as_ref().map(|order| &order[..2]), Some(&[Resources, Workspace][..]));
         assert!(app.core.lock().settings.panel_order.is_empty());
+        time.set(time.get() + 2.0);
         frame(&mut app, vec![button(far, false)]);
-        frame(&mut app, vec![]);
+        let gliding = frame(&mut app, vec![]);
+        let landed = (0..10).map(|_| frame(&mut app, vec![])).last().unwrap();
+        assert!((gliding - landed).abs() > 20.0, "{gliding} {landed}");
         assert!(app.side.order.is_none());
-        assert_eq!(app.core.lock().settings.panel_order[3..], ["workspace", "task"]);
+        assert_eq!(app.core.lock().settings.panel_order[..2], ["resources", "workspace"]);
+    }
+
+    fn text_top(shape: &egui::Shape, words: &str) -> Option<f32> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == words => Some(t.pos.y),
+            egui::Shape::Vec(all) => all.iter().find_map(|s| text_top(s, words)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_section_that_appears_pushes_the_next_one_down_at_once() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut time = 0.0;
+        let mut load_top = |app: &mut App| {
+            time += 0.016;
+            let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 900.0)));
+            let input = egui::RawInput { screen_rect: screen, time: Some(time), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| app.panel_sections(ui, false));
+            out.shapes.iter().find_map(|s| text_top(&s.shape, "Reading machine load…")).unwrap()
+        };
+        load_top(&mut app);
+        let before = load_top(&mut app);
+        app.side.dir = Some(dir.0.to_string_lossy().into_owned());
+        let first = load_top(&mut app);
+        let settled = (0..40).map(|_| load_top(&mut app)).last().unwrap();
+        assert!(settled > before + 20.0, "{before} {settled}");
+        assert_eq!(first, settled);
     }
 
     #[test]

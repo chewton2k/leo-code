@@ -1000,7 +1000,7 @@ pub(super) fn info(ui: &mut Ui, note: &str) {
 pub(super) fn switch_row(ui: &mut Ui, label: &str, note: &str, on: &mut bool) -> egui::Response {
     let row = ui.horizontal(|ui| {
         let width = (ui.available_width() - 48.0).max(0.0);
-        ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+        ui.allocate_ui_with_layout(egui::vec2(width, ui.spacing().interact_size.y), Layout::left_to_right(Align::Center), |ui| {
             ui.set_width(width);
             label_with_note(ui, label, note);
         });
@@ -1414,8 +1414,7 @@ impl egui::Widget for PressButton {
             (false, false) => egui::TextStyle::Button.resolve(ui.style()),
         };
         let enabled = ui.is_enabled();
-        let ink = if enabled { self.ink } else { self.ink.gamma_multiply(0.5) };
-        let fill = if enabled { self.fill } else { self.fill.gamma_multiply(0.5) };
+        let (ink, fill) = if enabled { (self.ink, self.fill) } else { (p().muted, p().tint) };
         let lead = if self.logo.is_some() { 20.0 } else { 0.0 };
         let max_text_w = if self.wrap {
             (ui.max_rect().width() - pad.x * 2.0 - lead).max(16.0)
@@ -1436,10 +1435,8 @@ impl egui::Widget for PressButton {
         if resp.has_focus() {
             ui.painter().rect_stroke(rect, 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
         }
-        let text_pos = egui::pos2(
-            painted.center().x - (galley.size().x - lead) / 2.0,
-            painted.center().y - galley.mesh_bounds.center().y,
-        );
+        let middle = if self.glyph { galley.mesh_bounds.center().y } else { galley.size().y / 2.0 };
+        let text_pos = egui::pos2(painted.center().x - (galley.size().x - lead) / 2.0, painted.center().y - middle);
         if let Some(provider) = self.logo {
             let at = egui::pos2(text_pos.x - 13.0, painted.center().y);
             let logo = crate::theme::provider_logo(provider, 14.0);
@@ -1497,7 +1494,7 @@ pub(super) fn icon_pill_button(ui: &mut Ui, glyph: &str, label: &str, accessible
     let content_w = icon_galley.size().x + gap + text_galley.size().x;
     let start_x = painted.center().x - content_w * 0.5;
     let icon_pos = egui::pos2(start_x, painted.center().y - icon_galley.mesh_bounds.center().y);
-    let text_pos = egui::pos2(start_x + icon_galley.size().x + gap, painted.center().y - text_galley.mesh_bounds.center().y);
+    let text_pos = egui::pos2(start_x + icon_galley.size().x + gap, painted.center().y - text_galley.size().y / 2.0);
     ui.painter().galley(icon_pos, icon_galley, p().muted);
     ui.painter().galley(text_pos, text_galley, p().text);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)

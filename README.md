@@ -4,7 +4,9 @@
 
 **A native Mac app for running Claude Code, Codex, Antigravity and GitHub Copilot agents side by side.** Give one agent a task, let it hand parts to others, and see everything they do before it reaches your branch.
 
-![Leo Code running a Claude Code task in a sample project: typing the request, watching the commands and edit, reading the answer, reviewing the diff and opening the CPU graph](assets/leo-demo.gif)
+![Leo Code in a sample project: typing a task, Claude editing the code, the tests passing, reading the diff, then committing, pushing and opening a pull request from one button](assets/leo-demo.gif)
+
+<sub>A real run on a sample project, with the waiting sped up.</sub>
 
 ## Why Leo
 
@@ -15,10 +17,57 @@
 
 ## How a task goes
 
-1. Open a project and describe the task, or start from a GitHub issue. Pick a model or leave it on Auto.
-2. The agent works in your folder or in a separate copy. It can hand parts to other agents, and each one shows up with its own pixel animal.
-3. The Overview beside the thread follows the steps: build, check, review, fix, merge. Your check command runs after a turn, and a second model can review the changes.
-4. Read the diff, comment on lines, commit and open the pull request. Leo watches its checks and can fix a failed one for you to push.
+Click a step to see it.
+
+<details>
+<summary><b>1. Ask for a change</b>, or start from a GitHub issue</summary>
+<br>
+
+Open a project and describe the task. Pick a model or leave it on Auto. The agent works in your folder or in a separate copy, and it can hand parts to other agents. When it finishes, Leo runs your project’s check command, if it has one, and shows the result under the answer.
+
+<img src="assets/flow-check.webp" width="900" alt="A finished task: the request, the commands Claude ran, its answer, Checks passed, and 2 files changed. The Overview card beside it has a Commit, push and PR button">
+
+</details>
+
+<details>
+<summary><b>2. Read what changed</b></summary>
+<br>
+
+Open the diff for this thread. You can comment on a line, stage or discard one part of a file, or undo the whole turn.
+
+<img src="assets/flow-diff.webp" width="900" alt="The Changes view: two changed files on the left, one line of forecast.py replaced on the right, with Stage and Discard buttons">
+
+</details>
+
+<details>
+<summary><b>3. Commit, push and open the pull request</b> with one button</summary>
+<br>
+
+Leo writes the commit message, pushes the branch and opens the pull request, which then stays beside the thread with its checks. To stop earlier, choose Commit or Commit & push from the button's menu.
+
+<img src="assets/flow-pr.webp" width="900" alt="The new pull request open beside the thread, with its tests passed, a description and a Merge button">
+
+</details>
+
+<details>
+<summary><b>4. Review a pull request</b>, yours or someone else's</summary>
+<br>
+
+Press Review and an agent reads the change for bugs, security holes and broken callers. It rates each finding critical, high, medium or low. Only you see the review unless you post it.
+
+<img src="assets/flow-review.webp" width="900" alt="A review that found 2 critical and 2 high problems, each with its file, an explanation and a suggested change, and a Fix all 4 button">
+
+</details>
+
+<details>
+<summary><b>5. Fix what it found</b></summary>
+<br>
+
+Fix one finding or all of them. Leo commits the fix on your Mac, and nothing reaches GitHub until you press Push. Failed checks can be fixed the same way.
+
+<img src="assets/flow-fix.webp" width="900" alt="The same pull request with 1 fix ready, and Merge and Push buttons">
+
+</details>
 
 ## What you get
 

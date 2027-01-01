@@ -246,7 +246,7 @@ impl App {
             });
 
         let scroll_salt = ("side-transcript", side_id.as_deref().unwrap_or(source_id.as_str()));
-        let (scroll, _) = super::thread::transcript_area(ui, scroll_salt, |ui| {
+        let (scroll, _) = super::thread::transcript_area(ui, scroll_salt, true, |ui| {
             Frame::new().inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 match side_thread {
@@ -410,7 +410,7 @@ impl App {
 
                 let has_images = composer::has_images(Some(&owner));
                 let has_draft = !self.side_draft.trim().is_empty() || has_images;
-                let narrow = ui.available_width() < 260.0;
+                let narrow = ui.available_width() < 250.0;
                 if narrow {
                     ui.horizontal(|ui| {
                         ui.add_enabled_ui(!busy, |ui| self.pick_for(ui, &mut choice, true));
