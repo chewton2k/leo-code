@@ -595,7 +595,7 @@ impl App {
         if let Some(t) = thread.filter(|t| t.loaded && !self.in_side_chat) {
             self.turn_map(ui, t, &scroll, written.min);
         }
-        let stuck = scroll.content_size.y - viewport.height() - scroll.state.offset.y <= 0.5;
+        let stuck = !started || scroll.content_size.y - viewport.height() - scroll.state.offset.y <= 0.5;
         if let Some(t) = thread {
             ui.data_mut(|d| d.insert_temp(egui::Id::new((SCROLL_STUCK, &t.id)), stuck));
         }
@@ -615,7 +615,7 @@ impl App {
                 ui.data_mut(|d| d.remove::<bool>(egui::Id::new(SETTLING)));
             }
         }
-        if thread.is_some() && viewport.height() >= 36.0 && scroll.content_size.y - viewport.height() - scroll.state.offset.y > 2.0 {
+        if started && viewport.height() >= 36.0 && scroll.content_size.y - viewport.height() - scroll.state.offset.y > 2.0 {
             let size = egui::vec2(viewport.width().min(126.0), 26.0);
             let (min, max) = column_span(viewport.x_range(), covered);
             let rect = egui::Rect::from_center_size(egui::pos2((min + max) / 2.0, viewport.bottom() - 22.0), size);
@@ -5651,17 +5651,24 @@ mod tests {
         let project = core.open_project(&dir.0.to_string_lossy());
         let mut app = App::new(core, lock, Default::default());
         app.project = Some(project);
-        app.thread = None;
-        let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
-        let mut out = Default::default();
-        for _ in 0..6 {
-            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 450.0))), ..Default::default() };
-            out = ctx.run_ui(input, |ui| app.main(ui, false));
-            out.textures_delta.clear();
+        let blank = app.core.new_thread(app.project.as_ref().unwrap(), Provider::Claude, "default", None);
+        for (thread, height) in [(None, 450.0), (Some(blank), 330.0)] {
+            app.thread = thread;
+            app.sync_draft();
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut out = Default::default();
+            for _ in 0..6 {
+                app.focused = app.thread.as_ref().and_then(|id| app.core.lock().thread(id).cloned()).map(|t| (t.turn, t));
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, height))), ..Default::default() };
+                out = ctx.run_ui(input, |ui| app.main(ui, false));
+                out.textures_delta.clear();
+            }
+            let shows = |text: &str| out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text().starts_with(text) && s.clip_rect.contains_rect(t.visual_bounding_rect())));
+            assert!(height < 400.0 || shows("What should we build"));
+            assert!(!shows("Jump to latest"));
         }
-        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
-            if t.galley.text().starts_with("What should we build") && s.clip_rect.contains_rect(t.visual_bounding_rect()))));
     }
 
     #[test]

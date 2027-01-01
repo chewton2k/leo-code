@@ -63,7 +63,7 @@ Press Review and an agent reads the change for bugs, security holes and broken c
 <summary><b>5. Fix what it found</b></summary>
 <br>
 
-Fix one finding or all of them. Leo commits the fix on your Mac, and nothing reaches GitHub until you press Push. It can also fix failed checks and merge conflicts this way.
+Fix one finding or all of them. Leo commits the fix on your Mac, and nothing reaches GitHub until you press Push. Failed checks can be fixed the same way.
 
 <img src="assets/flow-fix.webp" width="900" alt="The same pull request with 1 fix ready, and Merge and Push buttons">
 
