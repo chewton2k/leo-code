@@ -631,6 +631,7 @@ impl Core {
                     t.model = model;
                     t.effort = Some(effort);
                     t.options.clear();
+                    t.harness.routed = None;
                     t.session = None;
                     let start = begin_turn_with(t, task, images);
                     self.log_turn_start(t, false);

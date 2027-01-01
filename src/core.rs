@@ -6836,10 +6836,12 @@ pub(crate) mod tests {
             t.provider = Provider::Claude;
             t.model = "claude-opus-5-5".into();
             t.options = Picks::from([(crate::options::SPEED.into(), crate::options::FAST.into())]);
+            t.harness.routed = Some("claude-opus-5-5".into());
             begin_turn(t, "ship it".into());
         });
         assert_eq!(core.finish_turn(&lead, 1, TurnEnd::Failed("Usage limit reached".into())).unwrap().0, Provider::Agy);
         assert!(core.lock().thread(&lead).unwrap().options.is_empty(), "Fast was chosen for Claude only");
+        assert_eq!(core.lock().thread(&lead).unwrap().harness.routed, None);
         assert_eq!(core.lock().thread(&lead).unwrap().provider, Provider::Agy);
         assert_eq!(core.finish_turn(&lead, 2, TurnEnd::Failed("Usage limit reached".into())).unwrap().0, Provider::Codex);
         assert_eq!(core.lock().thread(&lead).unwrap().provider, Provider::Codex);

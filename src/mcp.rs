@@ -541,7 +541,7 @@ fn project_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
     let row = |st: &State, t: &Thread| {
         let repo = st.project(&t.project).map(|p| p.name.clone());
         let touched: Vec<_> = t.touched_paths.iter().take(TOUCHED_CAP).collect();
-        json!({"id": t.id, "title": t.title, "repo": repo, "status": state(t), "branch": st.own_worktree(t).map(|cwd| st.branch_of(cwd)), "touched": touched})
+        json!({"id": t.id, "title": crate::memory::hide_secrets(&t.title, "[hidden]", &|_| false), "repo": repo, "status": state(t), "branch": st.own_worktree(t).map(|cwd| st.branch_of(cwd)), "touched": touched})
     };
     match v["op"].as_str().unwrap_or_default() {
         "repos" => {
@@ -2592,12 +2592,12 @@ mod tests {
         let (other, scout) = (new(), new());
         core.edit(&scout, |t| t.scout = true);
         core.edit(&other, |t| {
-            (t.title, t.final_text) = ("Cart".into(), Some("Done, key ghp_abcdefghijklmnop".into()));
+            (t.title, t.final_text) = ("Cart ghp_abcdefghijklmnop".into(), Some("Done, key ghp_abcdefghijklmnop".into()));
             t.touched_paths = vec!["src/cart.rs".into()];
         });
-        let script = format!("const [t, ...rest] = leo.project.threads(); return [rest.length, t.id === '{other}', t.touched[0], leo.project.read(t.id).answer, leo.project.send(t.id, 'Use total_for()')].join('|')");
+        let script = format!("const [t, ...rest] = leo.project.threads(); return [rest.length, t.id === '{other}', t.title, t.touched[0], leo.project.read(t.id).answer, leo.project.send(t.id, 'Use total_for()')].join('|')");
         let out = run(&core, &own, &script).unwrap();
-        assert!(out.starts_with("0|true|src/cart.rs|[redacted: looks like a secret]|kept"), "{out}");
+        assert!(out.starts_with("0|true|Cart [hidden]|src/cart.rs|[redacted: looks like a secret]|kept"), "{out}");
         assert!(core.lock().thread(&other).unwrap().items.last().unwrap().text.ends_with("> Use total_for()"));
         assert!(run(&core, &scout, "return leo.project.threads()").unwrap_err().contains("apart"));
         assert!(run(&core, &own, &format!("return leo.project.read('{scout}')")).is_err());

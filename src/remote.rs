@@ -1915,7 +1915,12 @@ fn plan_offer_json(state: &State, signed: [bool; Provider::ALL.len()], t: &Threa
     })
 }
 
-fn opened(core: &Arc<Core>, remote: &Remote, state: &State, signed: [bool; Provider::ALL.len()], t: &Thread) -> Value {
+fn words(level: Level, text: &str) -> String {
+    let text = crate::github::shown(text);
+    if level == Level::Look { masked(&[], &text) } else { text.to_string() }
+}
+
+fn opened(core: &Arc<Core>, remote: &Remote, state: &State, signed: [bool; Provider::ALL.len()], t: &Thread, level: Level) -> Value {
     let workers = state.descendants(&t.id).iter().filter(|w| state.thread(w).is_some_and(Thread::busy)).count();
     let cwd = crate::state::thread_dir(state, t);
     let home = std::env::var("HOME").unwrap_or_default();
@@ -1932,12 +1937,12 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, signed: [bool; Provi
     let mut out = summary(state, t);
     out["busy"] = json!(t.busy() || t.harness.measuring);
     out["workers"] = json!(workers);
-    out["queue"] = json!(t.queue);
+    out["queue"] = t.queue.iter().map(|text| words(level, text)).collect();
     if !t.later.is_empty() {
         let now = crate::core::unix_now();
         out["later"] = t.later.iter().map(|later| {
             let (when, held) = crate::ui::later_when(state, t, later, now);
-            json!({"id": later.id, "text": crate::github::shown(&later.text), "when": when, "held": held})
+            json!({"id": later.id, "text": words(level, &later.text), "when": when, "held": held})
         }).collect();
     }
     if state.sends_later(t) && state.settings.prefs(t.provider).enabled {
@@ -2391,7 +2396,7 @@ fn item(provider: Provider, i: &Item, level: Level) -> Value {
     } else if approval || matches!(i.kind, Kind::Tool | Kind::Check { .. }) {
         (truncate(&masked(&[], &crate::github::shown(&i.text)), TEXT_CAP), tool_output(&masked(&paths, &i.detail), live))
     } else {
-        (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP))
+        (truncate(&words(level, &i.text), TEXT_CAP), truncate(&if level == Level::Look { masked(&[], &i.detail) } else { i.detail.clone() }, DETAIL_CAP))
     };
     let detail = if questions.is_some() || opinion.is_some() || review.is_some() { String::new() } else { detail };
     json!({
@@ -2611,7 +2616,7 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, level: Level, since: 
         let t = readable(&state, id)?;
         if since == Some(revision(t).as_str()) {
             return Some(json!({
-                "thread": opened(core, remote, &state, signed, t),
+                "thread": opened(core, remote, &state, signed, t, level),
                 "rev": since,
                 "items": null,
                 "background": phone_sky(&state.settings.background),
@@ -2648,7 +2653,7 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, level: Level, since: 
             })
             .collect();
         (
-            opened(core, remote, &state, signed, t),
+            opened(core, remote, &state, signed, t, level),
             phone_sky(&state.settings.background),
             revision(t),
             rendered,
@@ -6764,6 +6769,9 @@ mod tests {
         for level in [Level::Look, Level::Send] {
             assert_eq!(item(Provider::Claude, &ask, level)["detail"], HIDDEN);
         }
+        let told = Item::new(Kind::User, "Use this key:\nghp_abcdefghijklmnop");
+        assert_eq!(item(Provider::Claude, &told, Level::Look)["text"], "Use this key:\n[redacted: looks like a secret]");
+        assert_eq!(item(Provider::Claude, &told, Level::Send)["text"], "Use this key:\nghp_abcdefghijklmnop");
     }
 
     #[test]
@@ -9540,7 +9548,10 @@ mod tests {
             const kept = defaultChoiceFor("p").provider === "codex";
             codex.models = [{ id: "gpt" }];
             const gone = defaultChoiceFor("p").provider === "claude";
-            kept && gone && optionsInView({ provider: "claude", model: "opus" }).map((o) => o.id).join() === "speed"
+            claude.models = [{ id: "sonnet" }];
+            claude.defaultModel = "opus";
+            const listed = defaultChoiceFor("p").model === "sonnet";
+            kept && gone && listed && optionsInView({ provider: "claude", model: "opus" }).map((o) => o.id).join() === "speed"
         "#;
         assert!(page_says(format!("{page}{}{}{check}", page_part("function defaultChoiceFor("), page_part("function optionsInView("))));
     }

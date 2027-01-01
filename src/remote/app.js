@@ -1826,9 +1826,9 @@ function defaultChoiceFor(projectId) {
   if (offered && (saved.model === "auto" || !offered.models.length || offered.models.some((m) => m.id === saved.model))) return saved;
   const prov = cat.providers.find((p) => p.id === cat.defaultProvider) || cat.providers[0];
   if (!prov) return { provider: "", model: "", effort: "" };
-  const model = prov.models.some((m) => m.id === cat.defaultModel)
-    ? cat.defaultModel
-    : prov.defaultModel || prov.models[0]?.id || "default";
+  const offers = (id) => prov.models.some((m) => m.id === id);
+  const fallback = prov.defaultModel === "auto" || offers(prov.defaultModel) ? prov.defaultModel : prov.models[0]?.id || prov.defaultModel || "default";
+  const model = offers(cat.defaultModel) ? cat.defaultModel : fallback;
   const own = forModel(prov, model);
   const effort = own.efforts.some((e) => e.id === cat.defaultEffort)
     ? cat.defaultEffort

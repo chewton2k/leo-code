@@ -32,6 +32,8 @@ struct ActiveTurn {
     asked: HashMap<String, crate::asked::Edit>,
 }
 
+const TOOL_NOTICE: Duration = Duration::from_millis(500);
+
 const TIMED_OUT: &str = "Codex timed out answering ";
 
 type Opened = (Vec<std::path::PathBuf>, crate::state::Reach, bool, Vec<crate::tools::Tool>);
@@ -47,6 +49,7 @@ pub struct Server {
     /// codex threads loaded in this server process (resumed or started), with the walls, reach, fix and tools each was opened for
     loaded: Mutex<HashMap<String, Opened>>,
     restored_usage: Mutex<HashMap<String, [u64; 3]>>,
+    tool_starts: Mutex<HashMap<String, HashMap<String, bool>>>,
     shell_hook: OnceLock<Value>,
     models: OnceLock<HashMap<&'static str, String>>,
     pub(crate) pid: u32,
@@ -173,6 +176,7 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         closed: AtomicBool::new(false),
         loaded: Mutex::new(HashMap::new()),
         restored_usage: Default::default(),
+        tool_starts: Default::default(),
         shell_hook: OnceLock::new(),
         models: OnceLock::new(),
         pid,
@@ -470,12 +474,14 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
     let walls = plan.find();
     let reach = core.reach(id);
     let tools = crate::tools::given(core, id);
+    let names: Vec<String> = tools.iter().map(|tool| crate::tools::slug(&tool.name)).collect();
     let opened = (walls.clone(), reach.clone(), t.fixing(), tools.clone());
     let live = t.session.as_ref().and_then(|sid| srv.loaded.lock().unwrap().get(sid).map(|seen| (sid.clone(), *seen == opened)));
     let borrowed = t.on_borrowed_session();
     if let Some((sid, true)) = &live
         && !borrowed
     {
+        await_tools(core, &srv, id, number, sid, &names, Duration::ZERO);
         core.checkpoint(id);
         return Ok(Some((srv, t, sid.clone(), None)));
     }
@@ -535,6 +541,7 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
         None => start(core, &srv, params)?,
     };
     srv.loaded.lock().unwrap().insert(codex_id.clone(), opened);
+    let opened_at = std::time::Instant::now();
     if !core.edit_turn(id, number, |t| {
         if t.session.as_deref() != Some(codex_id.as_str()) {
             t.usage.seen = srv.restored_usage.lock().unwrap().remove(&codex_id).unwrap_or_default();
@@ -547,8 +554,24 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
     if t.fixing() && t.session.is_some() && srv.request("thread/memoryMode/set", json!({"threadId": codex_id, "mode": "disabled"}), Duration::from_secs(10)).is_err() {
         core.notice(id, "Codex could not keep this fix out of its memories. Turn Codex memories off if you use them.");
     }
+    await_tools(core, &srv, id, number, &codex_id, &names, TOOL_NOTICE.saturating_sub(opened_at.elapsed()));
     core.checkpoint(id);
     Ok(Some((srv, t, codex_id, fresh)))
+}
+
+fn await_tools(core: &Core, srv: &Server, id: &str, number: u64, session: &str, names: &[String], notice: Duration) {
+    let began = std::time::Instant::now();
+    while began.elapsed() < crate::tools::COMMAND_LIMIT && !srv.closed.load(Ordering::Relaxed) {
+        let waiting = {
+            let starts = srv.tool_starts.lock().unwrap();
+            let of = starts.get(session);
+            names.iter().any(|name| of.and_then(|of| of.get(name)).map_or(began.elapsed() < notice, |settled| !settled))
+        };
+        if !waiting || !core.lock().thread(id).is_some_and(|t| t.active_turn(number) && t.status != Status::Stopping) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Compact the thread's context and end the turn once Codex reports it done.
@@ -948,6 +971,14 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
         && let Some(sid) = v["params"]["threadId"].as_str()
     {
         srv.loaded.lock().unwrap().remove(sid);
+        srv.tool_starts.lock().unwrap().remove(sid);
+    }
+    if v["method"] == "mcpServer/startupStatus/updated" {
+        if let (Some(sid), Some(name)) = (v["params"]["threadId"].as_str(), v["params"]["name"].as_str()) {
+            let settled = v["params"]["status"] != "starting";
+            srv.tool_starts.lock().unwrap().entry(sid.into()).or_default().insert(name.into(), settled);
+        }
+        return;
     }
     // Response to one of our requests.
     if v.get("method").is_none() {
@@ -1981,6 +2012,7 @@ mod tests {
             closed: AtomicBool::new(false),
             loaded: Mutex::new(HashMap::new()),
             restored_usage: Default::default(),
+        tool_starts: Default::default(),
             shell_hook: OnceLock::new(),
             models: OnceLock::new(),
             pid: 0,
@@ -1993,6 +2025,36 @@ mod tests {
 
     fn active(srv: &Server, session: &str, id: &str, number: u64, request: u64) {
         srv.turns.lock().unwrap().insert(session.into(), ActiveTurn { leo_id: id.into(), number, request, ..ActiveTurn::default() });
+    }
+
+    #[test]
+    fn a_first_message_waits_for_the_tools_codex_is_starting() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, _reader) = fake_server();
+        core.edit(&id, |t| (t.turn, t.status) = (1, Status::Running));
+        let told = |status: &str| dispatch(&core, &srv, &json!({"method": "mcpServer/startupStatus/updated", "params": {"threadId": "s", "name": "pantry", "status": status}}));
+        let names = ["pantry".to_string()];
+        let waited = |notice: u64| {
+            let began = std::time::Instant::now();
+            await_tools(&core, &srv, &id, 1, "s", &names, Duration::from_millis(notice));
+            began.elapsed()
+        };
+        assert!(waited(200) >= Duration::from_millis(200), "the notice may still be on its way");
+        told("starting");
+        std::thread::scope(|scope| {
+            let wait = scope.spawn(|| waited(0));
+            std::thread::sleep(Duration::from_millis(300));
+            told("ready");
+            assert!(wait.join().unwrap() >= Duration::from_millis(300));
+        });
+        assert!(waited(5_000) < Duration::from_secs(1));
+        told("starting");
+        told("failed");
+        assert!(waited(5_000) < Duration::from_secs(1));
+        told("starting");
+        core.edit(&id, |t| t.status = Status::Stopping);
+        assert!(waited(5_000) < Duration::from_secs(1), "a stop ends the wait");
     }
 
     #[test]

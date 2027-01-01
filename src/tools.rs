@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 const PROTO: &str = if cfg!(test) { "=http" } else { "=https" };
 const VERSION: &str = "2025-06-18";
 const WEB_LIMIT: Duration = Duration::from_secs(12);
-const COMMAND_LIMIT: Duration = Duration::from_secs(60);
+pub(crate) const COMMAND_LIMIT: Duration = Duration::from_secs(60);
 const CALL_LIMIT: u64 = 600;
 const CAP: usize = 8 << 20;
 const SETTINGS_CAP: usize = 16 << 20;
