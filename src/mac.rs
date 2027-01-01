@@ -159,8 +159,20 @@ mod imp {
         }
     }
 
+    unsafe extern "C" {
+        static _dispatch_main_q: u8;
+        fn dispatch_async_f(queue: *const u8, context: *mut std::ffi::c_void, work: extern "C" fn(*mut std::ffi::c_void));
+    }
+
+    extern "C" fn come_forward_on_main(_: *mut std::ffi::c_void) {
+        come_forward();
+    }
+
     pub fn come_forward() {
-        let Some(mtm) = MainThreadMarker::new() else { return };
+        let Some(mtm) = MainThreadMarker::new() else {
+            unsafe { dispatch_async_f(&raw const _dispatch_main_q, std::ptr::null_mut(), come_forward_on_main) };
+            return;
+        };
         let app = NSApplication::sharedApplication(mtm);
         unsafe { app.unhide(None) };
         #[allow(deprecated)]
@@ -169,6 +181,115 @@ mod imp {
             unsafe { window.deminiaturize(None) };
             window.makeKeyAndOrderFront(None);
         }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct HotKeyId {
+        app: u32,
+        at: u32,
+    }
+
+    #[repr(C)]
+    struct EventKind {
+        class: u32,
+        kind: u32,
+    }
+
+    type HotKeyHandler = extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void) -> i32;
+
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        fn GetApplicationEventTarget() -> *mut std::ffi::c_void;
+        fn InstallEventHandler(target: *mut std::ffi::c_void, handler: HotKeyHandler, count: usize, kinds: *const EventKind, data: *mut std::ffi::c_void, out: *mut *mut std::ffi::c_void) -> i32;
+        fn GetEventParameter(event: *mut std::ffi::c_void, name: u32, wanted: u32, actual: *mut u32, size: usize, read: *mut usize, out: *mut std::ffi::c_void) -> i32;
+        fn RegisterEventHotKey(code: u32, modifiers: u32, id: HotKeyId, target: *mut std::ffi::c_void, options: u32, out: *mut *mut std::ffi::c_void) -> i32;
+        fn UnregisterEventHotKey(key: *mut std::ffi::c_void) -> i32;
+        fn CopySymbolicHotKeys(out: *mut *mut objc2::runtime::AnyObject) -> i32;
+    }
+
+    const LEO: u32 = u32::from_be_bytes(*b"LeoC");
+    const HOT_KEY_PRESSED: EventKind = EventKind { class: u32::from_be_bytes(*b"keyb"), kind: 5 };
+    const NOT_HANDLED: i32 = -9874;
+    const EXCLUSIVE: u32 = 1;
+    const FN_KEY: u32 = 1 << 17;
+    const FIRST_FN_CODE: u32 = 96;
+
+    type OnHotKey = Box<dyn Fn(u32) + Send + Sync>;
+
+    static ON_HOT_KEY: std::sync::OnceLock<OnHotKey> = std::sync::OnceLock::new();
+    static HOT_KEYS: [std::sync::atomic::AtomicPtr<std::ffi::c_void>; 1] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; 1];
+
+    pub fn watch_hot_keys(on: impl Fn(u32) + Send + Sync + 'static) {
+        if MainThreadMarker::new().is_none() || ON_HOT_KEY.set(Box::new(on)).is_err() {
+            return;
+        }
+        unsafe { InstallEventHandler(GetApplicationEventTarget(), hot_key_pressed, 1, &HOT_KEY_PRESSED, std::ptr::null_mut(), std::ptr::null_mut()) };
+    }
+
+    extern "C" fn hot_key_pressed(_: *mut std::ffi::c_void, event: *mut std::ffi::c_void, _: *mut std::ffi::c_void) -> i32 {
+        let mut key = HotKeyId { app: 0, at: 0 };
+        let (name, kind) = (u32::from_be_bytes(*b"----"), u32::from_be_bytes(*b"hkid"));
+        let read = unsafe {
+            GetEventParameter(event, name, kind, std::ptr::null_mut(), std::mem::size_of::<HotKeyId>(), std::ptr::null_mut(), (&raw mut key).cast())
+        };
+        let Some(on) = ON_HOT_KEY.get().filter(|_| read == 0 && key.app == LEO) else { return NOT_HANDLED };
+        on(key.at);
+        0
+    }
+
+    pub fn hold_hot_key(at: usize, keys: Option<(u32, u32)>) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if MainThreadMarker::new().is_none() {
+            return keys.is_none();
+        }
+        let old = HOT_KEYS[at].swap(std::ptr::null_mut(), SeqCst);
+        if !old.is_null() {
+            unsafe { UnregisterEventHotKey(old) };
+        }
+        let Some((code, modifiers)) = keys else { return true };
+        if mac_uses(code, modifiers) {
+            return false;
+        }
+        let mut key = std::ptr::null_mut();
+        let id = HotKeyId { app: LEO, at: at as u32 };
+        unsafe {
+            let target = GetApplicationEventTarget();
+            if RegisterEventHotKey(code, modifiers, id, target, EXCLUSIVE, &mut key) != 0 {
+                return false;
+            }
+            UnregisterEventHotKey(key);
+            key = std::ptr::null_mut();
+            if RegisterEventHotKey(code, modifiers, id, target, 0, &mut key) != 0 {
+                return false;
+            }
+        }
+        HOT_KEYS[at].store(key, SeqCst);
+        true
+    }
+
+    fn mac_uses(code: u32, modifiers: u32) -> bool {
+        let mut list = std::ptr::null_mut();
+        if unsafe { CopySymbolicHotKeys(&mut list) } != 0 {
+            return false;
+        }
+        let wanted = modifiers | if code >= FIRST_FN_CODE { FN_KEY } else { 0 };
+        unsafe { owned_entries(list) }.iter().any(|entry| {
+            number(entry, "kHISymbolicHotKeyEnabled") != 0.0
+                && number(entry, "kHISymbolicHotKeyCode") == f64::from(code)
+                && number(entry, "kHISymbolicHotKeyModifiers") == f64::from(wanted)
+        })
+    }
+
+    unsafe fn owned_entries(list: *mut objc2::runtime::AnyObject) -> Vec<objc2::rc::Retained<objc2::runtime::AnyObject>> {
+        let Some(list) = (unsafe { objc2::rc::Retained::from_raw(list) }) else { return vec![] };
+        let count: usize = unsafe { objc2::msg_send![&*list, count] };
+        (0..count).map(|at| unsafe { objc2::msg_send_id![&*list, objectAtIndex: at] }).collect()
+    }
+
+    fn number(entry: &objc2::runtime::AnyObject, name: &str) -> f64 {
+        let value: Option<objc2::rc::Retained<objc2::runtime::AnyObject>> = unsafe { objc2::msg_send_id![entry, objectForKey: &*NSString::from_str(name)] };
+        value.map_or(0.0, |value| unsafe { objc2::msg_send![&*value, doubleValue] })
     }
 
     /// Cmd+V that egui cannot see: a file copied in Finder or an image on the pasteboard. `on`
@@ -765,6 +886,10 @@ mod imp {
     pub fn clear_native_quit_shortcut() {}
     pub fn watch_quit(_: impl Fn() -> bool + Send + Sync + 'static) {}
     pub fn come_forward() {}
+    pub fn watch_hot_keys(_: impl Fn(u32) + Send + Sync + 'static) {}
+    pub fn hold_hot_key(_: usize, keys: Option<(u32, u32)>) -> bool {
+        keys.is_none()
+    }
     pub fn watch_paste(_: impl Fn(super::Pasted) -> bool + 'static) {}
     pub fn choose_file(_: &[&str], _: impl Fn(std::path::PathBuf) + 'static) {}
     pub fn watch_clicks(_: impl Fn() + 'static) {}

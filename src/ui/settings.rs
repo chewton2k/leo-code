@@ -10,7 +10,7 @@ const SETTINGS_TABS: [(&str, &str, &str, &str); 9] = [
     (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue sending send enter queue steer separate copy worktree folder latest main pull request merge squash rebase template commit message writing rules tickets linear jira tracker api key token"),
     (icon::PLUG, "Providers", "tab-providers", "claude codex antigravity sign in out cli path model effort priority limit auto-switch overload backup model wait"),
     (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound volume alert file phone quiet finished approval fails awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs tools mcp server web address secret copies"),
-    (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys"),
+    (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys every app anywhere message"),
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
     (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky bamboo mountain lake planet lighthouse deep sea none strength subtle bright accent color blue green violet amber rose compact sidebar settle finished threads rows comfortable tools activity folded open hidden chats last message end where code terminal text size plan usage clock time 12 24 hour reduce motion zoom scale transcript font size chat width reading swipe back trackpad"),
     (icon::FOLDERS, "Projects", "tab-projects", "folder repository setup command add clone remove project model effort approvals permissions worktree local branch prefix override clean-up"),
@@ -203,7 +203,7 @@ fn stacked(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
 
 pub(super) static DEFAULTS: std::sync::LazyLock<crate::state::Settings> = std::sync::LazyLock::new(Default::default);
 
-fn reset_arrow(ui: &mut Ui, label: &str, changed: bool) -> bool {
+pub(super) fn reset_arrow(ui: &mut Ui, label: &str, changed: bool) -> bool {
     let shown = motion_t(ui.ctx(), ui.id().with(("reset", label)), changed, BASE);
     if shown == 0.0 {
         return false;
@@ -2387,7 +2387,7 @@ impl App {
         ui.label(note);
         let send_on_enter = self.core.lock().settings.send_on_enter;
         let groups = shortcut_rows(&self.keys, send_on_enter, &needle);
-        if groups.iter().all(Vec::is_empty) {
+        if groups.iter().all(Vec::is_empty) && self.anywhere.matches(&needle).is_empty() {
             ui.add_space(20.0);
             ui.label(RichText::new("No matching shortcuts").color(p().faint));
         }
@@ -2432,6 +2432,7 @@ impl App {
                             }
                             if target.clicked() {
                                 self.recording = (!waiting).then_some(action);
+                                self.anywhere.stop_recording();
                                 self.rebind_refused = None;
                             }
                             if self.keys.changed(action) {
@@ -2448,6 +2449,7 @@ impl App {
                 }
             });
         }
+        self.anywhere_rows(ui, &needle);
     }
 
     fn settings_nav(&mut self, ui: &mut Ui) {
