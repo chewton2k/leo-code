@@ -3802,7 +3802,7 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
             MarkdownBlock::Text(text) => {
                 egui::ScrollArea::horizontal().id_salt(("markdown", index)).min_scrolled_width(0.0).show(ui, |ui| {
                     ui.set_max_width(width);
-                    let viewer = egui_commonmark::CommonMarkViewer::new();
+                    let viewer = egui_commonmark::CommonMarkViewer::new().link_icon(link_icon);
                     let Some(clicked) = tick.as_deref_mut() else {
                         viewer.show(ui, cache, &github_links(text));
                         return;
@@ -3879,7 +3879,7 @@ fn markdown_table(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, row
             cell_ui.set_clip_rect(egui::Rect::from_min_max(egui::pos2(left, clip.top()), egui::pos2(right, clip.bottom())).intersect(clip));
             cell_ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             if !cell.is_empty() {
-                egui_commonmark::CommonMarkViewer::new().show(&mut cell_ui, cache, &format!("&#8203;{}", github_links(cell)));
+                egui_commonmark::CommonMarkViewer::new().link_icon(link_icon).show(&mut cell_ui, cache, &format!("&#8203;{}", github_links(cell)));
             }
             height = height.max(cell_ui.min_rect().height());
         }
@@ -4373,6 +4373,7 @@ pub(super) fn markdown_ticking(ui: &mut Ui, cache: &mut egui_commonmark::CommonM
     pad_code(ui, chips);
 }
 
+const CLAUDE_MARK: &str = "\u{f8a0}";
 const CHIP_MARK: Color32 = Color32::from_black_alpha(1);
 
 fn pad_code(ui: &Ui, slot: egui::layers::ShapeIdx) {
@@ -4386,7 +4387,8 @@ fn code_chips(clipped: &egui::epaint::ClippedShape) -> Vec<egui::Shape> {
     let egui::Shape::Text(text) = &clipped.shape else { return Vec::new() };
     if text.fallback_color == p().link {
         return text.galley.rows.iter().filter_map(|row| {
-            let area = row.glyphs.iter().fold(egui::Rect::NOTHING, |area, glyph| area.union(glyph.logical_rect()));
+            let words = row.glyphs.iter().skip_while(|glyph| glyph.chr == ' ' || ('\u{e000}'..='\u{f8ff}').contains(&glyph.chr));
+            let area = words.fold(egui::Rect::NOTHING, |area, glyph| area.union(glyph.logical_rect()));
             let area = area.translate(text.pos.to_vec2() + row.pos.to_vec2()).intersect(clipped.clip_rect);
             area.is_positive().then(|| egui::Shape::hline(area.x_range(), area.bottom() - 1.5, Stroke::new(1.0, p().faint)))
         }).collect();
@@ -4405,12 +4407,43 @@ fn code_chips(clipped: &egui::epaint::ClippedShape) -> Vec<egui::Shape> {
     chips
 }
 
+fn link_icon(url: &str) -> Option<RichText> {
+    let (glyph, color) = match link_site(url)? {
+        Site::GitHub => (icon::GITHUB_LOGO, p().text),
+        Site::Claude => (CLAUDE_MARK, provider_color(Provider::Claude)),
+        Site::Web => (icon::GLOBE, p().muted),
+    };
+    Some(RichText::new(glyph).family(egui::FontFamily::Name("icons".into())).color(color))
+}
+
+#[derive(Debug, PartialEq)]
+enum Site {
+    GitHub,
+    Claude,
+    Web,
+}
+
+fn link_site(url: &str) -> Option<Site> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+    Some(match host.as_str() {
+        "github.com" => Site::GitHub,
+        "claude.ai" | "claude.com" => Site::Claude,
+        _ if !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') => Site::Web,
+        _ if host.ends_with(".github.com") => Site::GitHub,
+        _ if host.ends_with(".claude.com") => Site::Claude,
+        _ => Site::Web,
+    })
+}
+
 fn github_links(text: &str) -> std::borrow::Cow<'_, str> {
     const HOST: &str = "https://github.com/";
     if !text.contains(HOST) {
         return text.into();
     }
-    let logo = icon::GITHUB_LOGO;
     let mut out = String::with_capacity(text.len() + 64);
     for (index, part) in text.split('`').enumerate() {
         if index > 0 {
@@ -4438,19 +4471,14 @@ fn github_links(text: &str) -> std::borrow::Cow<'_, str> {
                 out.push_str(url);
                 continue;
             };
-            if out.ends_with("](") {
-                if let Some(label) = out.rfind('[') {
-                    out.insert_str(label + 1, &format!("{logo} "));
-                }
-                out.push_str(url);
-            } else if out.ends_with('[') {
+            if out.ends_with("](") || out.ends_with('[') {
                 out.push_str(url);
             } else {
                 if out.ends_with('<') && rest.starts_with('>') {
                     out.pop();
                     rest = &rest[1..];
                 }
-                out.push_str(&format!("[{logo} {owner}/{repo}#{number}]({url})"));
+                out.push_str(&format!("[{owner}/{repo}#{number}]({url})"));
             }
         }
         out.push_str(rest);
@@ -4594,13 +4622,63 @@ mod tests {
     }
 
     #[test]
-    fn github_pull_links_get_the_logo_and_code_is_left_alone() {
-        let logo = icon::GITHUB_LOGO;
+    fn only_a_sites_exact_host_gets_its_mark() {
+        for url in ["https://github.com/o/r", "HTTPS://GitHub.com", "http://docs.github.com/en?x=1"] {
+            assert_eq!(link_site(url), Some(Site::GitHub), "{url}");
+        }
+        for url in ["https://claude.ai/public/artifacts/1", "https://claude.com", "https://docs.claude.com/#a"] {
+            assert_eq!(link_site(url), Some(Site::Claude), "{url}");
+        }
+        for url in [
+            "https://github.com.evil.io/o/r",
+            "https://github.com@evil.io",
+            "https://evil.io\\@github.com",
+            "https://evil.io\\.github.com",
+            "https://evil.io%2f.github.com",
+            "https://evilgithub.com",
+            "https://someone.github.io",
+            "https://x.claude.ai",
+            "http://localhost:3000",
+        ] {
+            assert_eq!(link_site(url), Some(Site::Web), "{url}");
+        }
+        for url in ["src/main.rs", "mailto:a@github.com", "#part", "file://github.com/a", ""] {
+            assert_eq!(link_site(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn replies_mark_links_but_not_code_or_pictures() {
+        let shown = |text: &str| {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut cache = egui_commonmark::CommonMarkCache::default();
+            let mut found = String::new();
+            for _ in 0..2 {
+                let output = ctx.run_ui(Default::default(), |ui| markdown(ui, &mut cache, "reply", text, p().text, false));
+                found.clear();
+                let mut shapes: Vec<&egui::Shape> = output.shapes.iter().map(|s| &s.shape).collect();
+                while let Some(shape) = shapes.pop() {
+                    match shape {
+                        egui::Shape::Vec(more) => shapes.extend(more),
+                        egui::Shape::Text(text) => found.push_str(text.galley.text()),
+                        _ => {}
+                    }
+                }
+            }
+            [CLAUDE_MARK, icon::GITHUB_LOGO, icon::GLOBE].map(|mark| found.matches(mark).count())
+        };
+        assert_eq!(shown("[a](https://claude.ai/x) [b](https://github.com/o/r) [c][1]\n\n[1]: https://example.com"), [1, 1, 1]);
+        assert_eq!(shown("`[a](https://claude.ai/x)` [b](src/a.rs)\n\n```\n[c](https://github.com/o)\n```"), [0, 0, 0]);
+    }
+
+    #[test]
+    fn github_pull_links_get_short_names_and_code_is_left_alone() {
         let url = "https://github.com/o/r/pull/19";
-        assert_eq!(github_links(&format!("See {url}.")), format!("See [{logo} o/r#19]({url})."));
-        assert_eq!(github_links(&format!("<{url}>")), format!("[{logo} o/r#19]({url})"));
-        assert_eq!(github_links(&format!("[the fix]({url})")), format!("[{logo} the fix]({url})"));
-        assert_eq!(github_links(&format!("[{url}]({url})")), format!("[{logo} {url}]({url})"));
+        assert_eq!(github_links(&format!("See {url}.")), format!("See [o/r#19]({url})."));
+        assert_eq!(github_links(&format!("<{url}>")), format!("[o/r#19]({url})"));
+        assert_eq!(github_links(&format!("[the fix]({url})")), format!("[the fix]({url})"));
+        assert_eq!(github_links(&format!("[{url}]({url})")), format!("[{url}]({url})"));
         for same in [
             "`https://github.com/o/r/pull/19`",
             "https://github.com/o/r/tree/main",

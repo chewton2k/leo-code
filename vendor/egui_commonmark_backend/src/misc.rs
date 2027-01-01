@@ -33,6 +33,7 @@ pub struct CommonMarkOptions<'f> {
     pub mutable: bool,
     pub math_fn: Option<&'f crate::RenderMathFn>,
     pub html_fn: Option<&'f crate::RenderHtmlFn>,
+    pub link_icon: Option<fn(&str) -> Option<RichText>>,
     /// Whether to enable scrolling to headings by their ID.
     /// To give a heading an ID, use the syntax `# Heading {#myheadingid}`. Then links to `#myheadingid` e.g. `[click me!](#myheadingid)` will scroll to that heading.
     pub enable_scroll_to_heading: bool,
@@ -79,6 +80,7 @@ impl Default for CommonMarkOptions<'_> {
             mutable: false,
             math_fn: None,
             html_fn: None,
+            link_icon: None,
             enable_scroll_to_heading: false,
         }
     }
@@ -218,6 +220,18 @@ impl Link {
         let Self { destination, text } = self;
 
         let mut layout_job = LayoutJob::default();
+        if !text.is_empty()
+            && let Some(icon) = options.link_icon.and_then(|icon| icon(&destination))
+        {
+            for (part, align) in [(icon, egui::Align::Center), (RichText::new(" "), egui::Align::LEFT)] {
+                part.append_to(
+                    &mut layout_job,
+                    ui.style(),
+                    egui::FontSelection::Default,
+                    align,
+                );
+            }
+        }
         for t in text {
             t.append_to(
                 &mut layout_job,
