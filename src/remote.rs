@@ -74,6 +74,7 @@ const HISTORY_CAP: usize = 100;
 const NAME_CAP: usize = 100;
 const RESTART_AFTER: Duration = Duration::from_secs(30);
 const SKY_SIZE: [usize; 2] = [224, 384];
+const SKY_PREVIEW: [usize; 2] = [352, 220];
 const TEXT_EXTS: &[&str] = &[
     "txt", "md", "markdown", "json", "csv", "tsv", "log", "yaml", "yml", "toml", "xml",
     "rs", "js", "ts", "jsx", "tsx", "py", "go", "sh", "css", "html", "sql", "diff", "patch",
@@ -100,7 +101,7 @@ struct UploadedFile {
 }
 
 type Icons = HashMap<String, (Instant, Option<Arc<Vec<u8>>>)>;
-type Skies = HashMap<(&'static str, bool), Arc<Vec<u8>>>;
+type Skies = HashMap<(&'static str, bool, bool), Arc<Vec<u8>>>;
 type Totals = HashMap<String, (Instant, bool, Option<(usize, usize)>)>;
 
 #[cfg(test)]
@@ -1189,32 +1190,29 @@ fn project_icon_png(core: &Core, remote: &Remote, project_id: &str) -> Result<Ve
 }
 
 pub(crate) fn phone_sky(saved: &str) -> &'static str {
-    match crate::ui::sky_scene(saved) {
-        scene @ ("constellation" | "galaxy" | "moonrise" | "bamboo" | "none") => scene,
-        _ => "constellation",
-    }
+    crate::ui::sky_scene(saved)
 }
 
 fn sky_png(remote: &Remote, scene: &str, query: &str) -> Result<Vec<u8>, u16> {
-    let scene = match scene {
-        "constellation" => "constellation",
-        "galaxy" => "galaxy",
-        "moonrise" => "moonrise",
-        "bamboo" => "bamboo",
-        _ => return Err(404),
-    };
+    let known = crate::ui::sky_scene(scene);
+    if known != scene || known == "none" {
+        return Err(404);
+    }
+    let scene = known;
+    let small = query.split('&').any(|part| part == "size=small");
+    let size = if small { SKY_PREVIEW } else { SKY_SIZE };
     let light = query.split('&').any(|part| part == "tone=light");
-    if let Some(cached) = remote.skies.lock().unwrap().get(&(scene, light)) {
+    if let Some(cached) = remote.skies.lock().unwrap().get(&(scene, light, small)) {
         return Ok((**cached).clone());
     }
-    let pixels = crate::ui::sky_render(scene, SKY_SIZE);
+    let pixels = crate::ui::sky_render(scene, size);
     let tint = crate::theme::palette(light).sky;
     let mut raw = Vec::with_capacity(pixels.pixels.len() * 4);
     for color in &pixels.pixels {
         raw.extend_from_slice(&[tint.r(), tint.g(), tint.b(), color.a()]);
     }
-    let png = Arc::new(encode_rgba_png(&raw, SKY_SIZE[0] as u32, SKY_SIZE[1] as u32).ok_or(500u16)?);
-    remote.skies.lock().unwrap().insert((scene, light), png.clone());
+    let png = Arc::new(encode_rgba_png(&raw, size[0] as u32, size[1] as u32).ok_or(500u16)?);
+    remote.skies.lock().unwrap().insert((scene, light, small), png.clone());
     Ok((*png).clone())
 }
 
@@ -6247,7 +6245,12 @@ mod tests {
         assert_eq!(r.read()["background"], "galaxy");
         r.core.update(|st| st.settings.background = "none".into());
         assert_eq!(r.read()["background"], "none");
-        for (saved, scene) in [("bamboo", "bamboo"), ("temple", "constellation")] {
+        for scene in ["peaks", "planet", "lighthouse", "reef"] {
+            assert_eq!(r.request("GET", &format!("/api/sky/{scene}?tone=dark"), &r.token, "").0, 200);
+            assert_eq!(r.request("GET", &format!("/api/sky/{scene}?tone=dark&size=small"), &r.token, "").0, 200);
+        }
+        assert_eq!(r.request("GET", "/api/sky/none", &r.token, "").0, 404);
+        for (saved, scene) in [("bamboo", "bamboo"), ("reef", "reef"), ("temple", "constellation")] {
             r.core.update(|st| st.settings.background = saved.into());
             assert_eq!(r.get("/api/threads").1["background"], scene);
             assert_eq!(r.read()["background"], scene);

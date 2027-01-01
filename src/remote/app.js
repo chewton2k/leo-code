@@ -173,6 +173,10 @@ const THEME_PRESETS = [
   ["bamboo", "Bamboo", "bamboo", "green"],
   ["moonrise", "Moonrise", "moonrise", "blue"],
   ["galaxy", "Galaxy", "galaxy", "violet"],
+  ["peaks", "Mountain lake", "peaks", "default"],
+  ["planet", "Ringed planet", "planet", "violet"],
+  ["lighthouse", "Lighthouse", "lighthouse", "amber"],
+  ["reef", "Deep sea", "reef", "blue"],
   ["plain", "Plain", "none", "default"],
 ];
 const STRENGTHS = [["subtle", "Subtle"], ["normal", "Normal"], ["bright", "Bright"]];
@@ -4228,165 +4232,17 @@ function showUsage(data) {
   }
 }
 
-const SKY_SCALE = 1.5;
-const SKY_BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
-
-function skyHash(x, y) {
-  let n = Math.imul(x | 0, 374761393) ^ Math.imul(y | 0, 668265263);
-  n = Math.imul(n ^ (n >>> 13), 1274126177);
-  return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
-}
-
-function skyNoise(x, y) {
-  const i = Math.floor(x), j = Math.floor(y), f = x - i, g = y - j;
-  const u = f * f * (3 - 2 * f), v = g * g * (3 - 2 * g);
-  return skyHash(i, j) * (1 - u) * (1 - v)
-    + skyHash(i + 1, j) * u * (1 - v)
-    + skyHash(i, j + 1) * (1 - u) * v
-    + skyHash(i + 1, j + 1) * u * v;
-}
-
-function skyFbm(x, y) {
-  return skyNoise(x, y) * 0.55 + skyNoise(x * 2.1, y * 2.1) * 0.3 + skyNoise(x * 4.3, y * 4.3) * 0.15;
-}
-
-function skyClamp(v) {
-  return Math.max(0, Math.min(1, v));
-}
-
-function skyCanvasOf(W, H) {
-  const a = new Float32Array(W * H);
-  const set = (x, y, v) => {
-    x = Math.round(x);
-    y = Math.round(y);
-    if (x >= 0 && y >= 0 && x < W && y < H) a[y * W + x] = Math.max(a[y * W + x], skyClamp(v));
-  };
-  const c = {
-    W, H, a, set,
-    dot: (x, y, v) => set(x * SKY_SCALE, y * SKY_SCALE, v),
-    star(x, y, s) {
-      x = Math.round(x * SKY_SCALE);
-      y = Math.round(y * SKY_SCALE);
-      s = Math.round(s * SKY_SCALE);
-      for (const [i, j] of [[0, 0], [1, 0], [0, 1], [1, 1]]) set(x + i, y + j, 1);
-      for (let k = 1; k <= s; k++) {
-        for (const [i, j] of [[k, 0], [-k, 0], [0, k], [0, -k]]) set(x + i, y + j, 1 - k / (s + 1));
-      }
-    },
-    stars(w, h, seed, keep) {
-      for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-          if (skyHash(x + seed, y + seed * 3) > 0.995 && keep(x, y)) c.dot(x, y, 0.18 + 0.55 * skyHash(y, x) * (y / h));
-        }
-      }
-    },
-    dither(value) {
-      for (let y = 0; y < H; y++) {
-        for (let x = 0; x < W; x++) {
-          const v = value(x / SKY_SCALE, y / SKY_SCALE);
-          if (v > (SKY_BAYER[(y & 3) * 4 + (x & 3)] + 0.5) / 16) set(x, y, v > 0.8 ? 0.88 : v > 0.45 ? 0.6 : 0.4);
-        }
-      }
-    },
-  };
-  return c;
-}
-
-const SKY_SCENES = {
-  constellation(c, w, h) {
-    const P = [[0.8, 0.88, 4], [0.77, 0.62, 2], [0.67, 0.46, 3], [0.72, 0.22, 2], [0.87, 0.06, 1], [0.96, 0.18, 2], [0.34, 0.4, 3], [0.34, 0.7, 2], [0.02, 0.68, 3]];
-    const L = [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [2, 6], [6, 8], [8, 7], [7, 0], [6, 7]];
-    const left = w * 0.05, bw = Math.min(w * 0.52, 156), top = h * 0.57, bh = h * 0.27;
-    const at = (i) => [left + P[i][0] * bw, top + P[i][1] * bh];
-    c.dither((x, y) => skyClamp((skyFbm(x / 17, y / 17) - 0.34) * 1.5) * Math.exp(-(((y - (h * 0.8 - (x - w * 0.4) * 0.28)) / (h * 0.11)) ** 2)) * 0.75);
-    c.stars(w, h, 7, () => true);
-    for (const [a, b] of L) {
-      const [x1, y1] = at(a), [x2, y2] = at(b), n = Math.hypot(x2 - x1, y2 - y1);
-      for (let k = 4; k < n - 3; k += 2.5) c.dot(x1 + (x2 - x1) * k / n, y1 + (y2 - y1) * k / n, 0.6);
-    }
-    P.forEach((s, i) => c.star(...at(i), s[2]));
-  },
-  galaxy(c, w, h) {
-    const cx = w * 0.37, cy = h * 0.72, R = Math.min(w * 0.21, 64), s = Math.sin(-0.32), o = Math.cos(-0.32);
-    c.dither((x, y) => {
-      const dx = x - cx, dy = y - cy, u = dx * o - dy * s, v = (dx * s + dy * o) * 2.1;
-      const r = Math.hypot(u, v);
-      const arm = Math.pow(skyClamp(0.5 + 0.5 * Math.cos(2 * Math.atan2(v, u) - 7.5 * Math.log(r + 7))), 3.5);
-      return skyClamp(Math.exp(-r / R) * (0.07 + 1.5 * arm * skyClamp(r / 9)) * (0.45 + 1.1 * skyFbm(x / 4, y / 4)) + 0.95 * Math.exp(-r * r / 34));
+async function loadSkyPreview(img, scene) {
+  try {
+    const response = await authed(`/api/sky/${scene}?size=small&tone=${isDark() ? "dark" : "light"}`, {
+      signal: AbortSignal.timeout(10000),
     });
-    c.stars(w, h, 4, () => true);
-    c.star(w * 0.09, h * 0.62, 2);
-    c.star(w * 0.62, h * 0.84, 1);
-  },
-  moonrise(c, w, h) {
-    const cx = w * 0.36, cy = h * 0.66, R = Math.min(w * 0.1, 28), hz = h * 0.755;
-    c.dither((x, y) => {
-      if (y < hz) {
-        const d = Math.hypot(x - cx, y - cy);
-        if (d < R) {
-          const lit = skyClamp(1.05 - Math.hypot(x - cx + R * 0.35, y - cy + R * 0.35) / (R * 2.6));
-          return skyClamp(lit - 0.5 * skyClamp((skyFbm(x / 4.5, y / 4.5) - 0.56) * 3));
-        }
-        return 0.42 * Math.exp(-(d - R) / 9);
-      }
-      if (y - hz < 1) return 0.5;
-      const depth = (y - hz) / (h - hz);
-      const near = skyClamp(1 - Math.abs(x - cx) / (R * (0.7 + depth * 1.9)));
-      const wave = skyNoise(x / (4 + depth * 9), y / 1.3);
-      return skyClamp((wave - 0.46) * 3) * near * (1 - depth * 0.45) + skyClamp((skyNoise(x / 11, y / 1.6) - 0.62) * 1.4) * 0.3;
-    });
-    c.stars(w, hz - 4, 2, (x, y) => Math.hypot(x - cx, y - cy) > R + 6);
-  },
-  bamboo(c, w, h) {
-    c.dither((x, y) => skyClamp((skyFbm(x / 22, y / 9) - 0.3) * 1.3) * skyClamp((y - h * 0.78) / (h * 0.22)) * 0.5);
-    const stalks = [[0.035, 3.6, 0.5, 0], [0.09, 1.8, 0.26, 0.03], [0.15, 2.8, 0.4, -0.02], [0.23, 1.2, 0.18, 0.015], [0.77, 1.2, 0.18, -0.015], [0.84, 3.2, 0.46, 0.025], [0.9, 1.8, 0.26, -0.025], [0.965, 4, 0.54, 0]];
-    const blade = (x, y, dx, dy, len, ink) => {
-      const m = Math.hypot(dx, dy);
-      for (let t = 0; t < len; t += 0.45) {
-        const f = t / len, half = Math.pow(Math.sin(Math.PI * Math.min(1, f * 0.92 + 0.05)), 1.4) * 1.05;
-        const px = x + dx / m * t, py = y + dy / m * t + f * f * len * 0.22;
-        for (let d = -half; d <= half; d += 0.5) c.dot(px - dy / m * d, py + dx / m * d, ink * (d < 0 ? 1.15 : 0.8));
-      }
-    };
-    stalks.forEach(([px, wide, ink, lean], n) => {
-      const base = w * px, joint = 19 + skyHash(n, 3) * 9, top = h * (0.01 + skyHash(n, 7) * 0.14);
-      const at = (y) => base + lean * (h - y);
-      for (let y = top; y < h; y += 1 / SKY_SCALE) {
-        const gap = ((h - y) + skyHash(n, 1) * joint) % joint;
-        if (gap < 0.9) continue;
-        const node = gap < 1.9, half = wide / 2 + (node ? 0.5 : 0);
-        for (let d = -half; d <= half; d += 1 / SKY_SCALE) c.dot(at(y) + d, y, node ? ink + 0.22 : ink * (d < -half * 0.3 ? 1.15 : d > half * 0.4 ? 0.6 : 0.9));
-      }
-      for (let y = top + joint * 0.3, k = 0; y < h * 0.55; y += joint * 0.85, k++) {
-        const side = (k + n) % 2 ? 1 : -1, sx = at(y), reach = 5 + skyHash(n, k) * 5;
-        const tx = sx + side * reach, ty = y - reach * 0.45;
-        for (let t = 0; t <= 1; t += 0.06) c.dot(sx + (tx - sx) * t, y + (ty - y) * t, ink * 0.9);
-        [[1, 0.15], [0.85, 0.75], [0.35, 1], [1, -0.3]].slice(0, 3 + (skyHash(k, n) > 0.5 ? 1 : 0)).forEach(([dx, dy], i) => {
-          blade(tx, ty, side * dx, dy, 8 + skyHash(n + i, k) * 7, ink * 1.05);
-        });
-      }
-    });
-    c.stars(w, h * 0.9, 11, (x) => x > w * 0.3 && x < w * 0.7);
-  },
-};
-
-function drawSkyThumb(canvas, scene, w, h, strength) {
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext("2d");
-  if (!ctx || !SKY_SCENES[scene]) return;
-  const c = skyCanvasOf(w, h);
-  SKY_SCENES[scene](c, w / SKY_SCALE, h / SKY_SCALE);
-  const img = ctx.createImageData(w, h);
-  const ink = isDark() ? [176, 192, 228] : [79, 63, 27];
-  for (let i = 0; i < c.a.length; i++) {
-    const o = i * 4;
-    img.data[o] = ink[0];
-    img.data[o + 1] = ink[1];
-    img.data[o + 2] = ink[2];
-    img.data[o + 3] = Math.round(c.a[i] * 255 * strength);
-  }
-  ctx.putImageData(img, 0, 0);
+    if (response.status === 401) return signedOut();
+    if (!response.ok) return;
+    const url = URL.createObjectURL(await response.blob());
+    img.onload = img.onerror = () => URL.revokeObjectURL(url);
+    img.src = url;
+  } catch {}
 }
 
 function sIcon(name, cls) {
@@ -4539,7 +4395,7 @@ function settingsScreens() {
       title: "Display",
       summary: THEMES.find(([k]) => k === mine.theme)?.[1] || "Auto",
       editable: true,
-      searchTerms: "Color scheme Auto Light Dark Themes Night sky Bamboo Moonrise Galaxy Plain Accent color Background strength Text size Code size Wrap long lines Tool activity Times 12-hour 24-hour Reduce motion Match my Mac",
+      searchTerms: "Color scheme Auto Light Dark Themes Night sky Bamboo Moonrise Galaxy Mountain lake Ringed planet Lighthouse Deep sea Plain Accent color Background strength Text size Code size Wrap long lines Tool activity Times 12-hour 24-hour Reduce motion Match my Mac",
       custom: true,
     },
     {
@@ -4879,9 +4735,10 @@ function renderAppearanceScreen() {
     if (scene === "none") {
       card.append(el("span", "s-plain"));
     } else {
-      const canvas = el("canvas");
-      drawSkyThumb(canvas, scene, 176, 110, 0.95);
-      card.append(canvas);
+      const preview = el("img");
+      preview.alt = "";
+      loadSkyPreview(preview, scene);
+      card.append(preview);
     }
     const cap = el("span", "s-cap");
     const chip = el("i", "s-chip");

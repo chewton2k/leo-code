@@ -5274,7 +5274,7 @@ main.sub {
   padding: 7px 7px 13px;
 }
 
-.s-scene canvas,
+.s-scene img,
 .s-scene .s-plain {
   display: block;
   width: 100%;
