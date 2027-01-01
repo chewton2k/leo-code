@@ -218,7 +218,7 @@ mod imp {
     type OnHotKey = Box<dyn Fn(u32) + Send + Sync>;
 
     static ON_HOT_KEY: std::sync::OnceLock<OnHotKey> = std::sync::OnceLock::new();
-    static HOT_KEYS: [std::sync::atomic::AtomicPtr<std::ffi::c_void>; 1] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; 1];
+    static HOT_KEYS: [std::sync::atomic::AtomicPtr<std::ffi::c_void>; 2] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; 2];
 
     pub fn watch_hot_keys(on: impl Fn(u32) + Send + Sync + 'static) {
         if MainThreadMarker::new().is_none() || ON_HOT_KEY.set(Box::new(on)).is_err() {
@@ -287,9 +287,42 @@ mod imp {
         (0..count).map(|at| unsafe { objc2::msg_send_id![&*list, objectAtIndex: at] }).collect()
     }
 
+    fn value(entry: &objc2::runtime::AnyObject, name: &str) -> Option<objc2::rc::Retained<objc2::runtime::AnyObject>> {
+        unsafe { objc2::msg_send_id![entry, objectForKey: &*NSString::from_str(name)] }
+    }
+
     fn number(entry: &objc2::runtime::AnyObject, name: &str) -> f64 {
-        let value: Option<objc2::rc::Retained<objc2::runtime::AnyObject>> = unsafe { objc2::msg_send_id![entry, objectForKey: &*NSString::from_str(name)] };
-        value.map_or(0.0, |value| unsafe { objc2::msg_send![&*value, doubleValue] })
+        value(entry, name).map_or(0.0, |value| unsafe { objc2::msg_send![&*value, doubleValue] })
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGWindowListCopyWindowInfo(options: u32, relative_to: u32) -> *mut objc2::runtime::AnyObject;
+    }
+
+    const ON_SCREEN_WITHOUT_DESKTOP: u32 = 1 | 16;
+
+    pub fn front_window() -> Result<u32, &'static str> {
+        const NONE: &str = "No window in front";
+        let workspace = unsafe { objc2_app_kit::NSWorkspace::sharedWorkspace() };
+        let front: Option<objc2::rc::Retained<objc2::runtime::AnyObject>> = unsafe { objc2::msg_send_id![&*workspace, frontmostApplication] };
+        let front = front.ok_or(NONE)?;
+        let pid: i32 = unsafe { objc2::msg_send![&*front, processIdentifier] };
+        if pid as u32 == std::process::id() {
+            return Err("Open the app you want a picture of first");
+        }
+        let windows = unsafe { owned_entries(CGWindowListCopyWindowInfo(ON_SCREEN_WITHOUT_DESKTOP, 0)) };
+        let windows = windows.iter().map(|entry| {
+            let side = |name| value(entry, "kCGWindowBounds").map_or(0.0, |bounds| number(&bounds, name));
+            super::OnScreen {
+                id: number(entry, "kCGWindowNumber") as u32,
+                pid: number(entry, "kCGWindowOwnerPID") as i32,
+                layer: number(entry, "kCGWindowLayer") as i32,
+                alpha: number(entry, "kCGWindowAlpha"),
+                size: (side("Width"), side("Height")),
+            }
+        });
+        super::front_of(windows, pid).ok_or(NONE)
     }
 
     /// Cmd+V that egui cannot see: a file copied in Finder or an image on the pasteboard. `on`
@@ -890,6 +923,9 @@ mod imp {
     pub fn hold_hot_key(_: usize, keys: Option<(u32, u32)>) -> bool {
         keys.is_none()
     }
+    pub fn front_window() -> Result<u32, &'static str> {
+        Err("No window in front")
+    }
     pub fn watch_paste(_: impl Fn(super::Pasted) -> bool + 'static) {}
     pub fn choose_file(_: &[&str], _: impl Fn(std::path::PathBuf) + 'static) {}
     pub fn watch_clicks(_: impl Fn() + 'static) {}
@@ -927,6 +963,21 @@ fn direct_text(text: &str, replaces: usize) -> Option<String> {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct OnScreen {
+    id: u32,
+    pid: i32,
+    layer: i32,
+    alpha: f64,
+    size: (f64, f64),
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn front_of(windows: impl IntoIterator<Item = OnScreen>, app: i32) -> Option<u32> {
+    let real = |w: &OnScreen| w.pid == app && w.layer == 0 && w.alpha > 0.0 && w.size.0 >= 100.0 && w.size.1 >= 120.0;
+    windows.into_iter().find(real).map(|w| w.id)
+}
+
 pub type Shot = std::rc::Rc<std::cell::RefCell<Option<Option<Vec<u8>>>>>;
 
 pub const TEST_ALERT: &str = "test-alert";
@@ -949,6 +1000,24 @@ mod tests {
         for scheme in ["mailto", "tel", "vscode", "x-apple.systempreferences", "javascript", ""] {
             assert!(!super::stays_in_the_page(scheme), "{scheme}");
         }
+    }
+
+    #[test]
+    fn the_picture_is_of_the_front_apps_first_real_window() {
+        let windows = || {
+            [
+                (1, 7, 25, 1.0, (400.0, 300.0)),
+                (2, 50, 0, 1.0, (1200.0, 800.0)),
+                (3, 7, 0, 0.0, (1200.0, 800.0)),
+                (4, 7, 0, 1.0, (1440.0, 52.0)),
+                (5, 7, 0, 1.0, (1440.0, 848.0)),
+                (6, 7, 0, 1.0, (900.0, 600.0)),
+            ]
+            .map(|(id, pid, layer, alpha, size)| super::OnScreen { id, pid, layer, alpha, size })
+        };
+        assert_eq!(super::front_of(windows(), 7), Some(5));
+        assert_eq!(super::front_of(windows(), 50), Some(2));
+        assert_eq!(super::front_of(windows(), 9), None);
     }
 
     #[test]

@@ -1970,6 +1970,7 @@ impl eframe::App for App {
         self.draw_toasts(&ctx);
         self.leave_dialog(&ctx);
         linger(&ctx, egui::Id::new(LEAVE_DIALOG));
+        self.recording_dialog(&ctx);
         self.media_viewer_ui(&ctx);
         drawing::big(&ctx);
         self.preview.settle(&ctx);

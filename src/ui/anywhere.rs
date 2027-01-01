@@ -1,25 +1,52 @@
 use super::*;
 use eframe::egui::KeyboardShortcut;
 
-const OWN: [(&str, &str); 1] = [("MessageAnywhere", "New message from anywhere")];
+const OWN: [(&str, &str); 2] = [("MessageAnywhere", "New message from anywhere"), ("PictureAnywhere", "Picture of a window")];
+const PICTURE: usize = 1;
 const TAKEN: &str = "Another app uses this shortcut";
 
 static ARRIVED: Mutex<Vec<Arrived>> = Mutex::new(Vec::new());
 
 enum Arrived {
     Message,
+    Picture(PathBuf),
+    NoPicture(&'static str),
+    NotAllowed,
 }
 
-fn arrive(what: Arrived) {
+fn arrive(ctx: &egui::Context, what: Arrived) {
     ARRIVED.lock().unwrap_or_else(|e| e.into_inner()).push(what);
+    crate::mac::come_forward();
+    ctx.request_repaint();
+}
+
+fn picture_of(window: u32) -> Arrived {
+    if !crate::computer::may_record() {
+        return Arrived::NotAllowed;
+    }
+    let Some(bytes) = crate::computer::window_picture(window) else { return Arrived::NoPicture("Couldn't take a picture of that window") };
+    match crate::store::Store::save_attachment(&crate::store::Store::default_dir(), &bytes) {
+        Ok(path) => Arrived::Picture(path),
+        Err(err) => {
+            eprintln!("leo: could not save the picture of a window: {err}");
+            Arrived::NoPicture("Couldn't save the picture")
+        }
+    }
 }
 
 pub(super) fn watch(ctx: &egui::Context) {
     let ctx = ctx.clone();
-    crate::mac::watch_hot_keys(move |_| {
-        arrive(Arrived::Message);
-        crate::mac::come_forward();
-        ctx.request_repaint();
+    crate::mac::watch_hot_keys(move |at| {
+        if at as usize != PICTURE {
+            return arrive(&ctx, Arrived::Message);
+        }
+        match crate::mac::front_window() {
+            Ok(window) => {
+                let ctx = ctx.clone();
+                std::thread::spawn(move || arrive(&ctx, picture_of(window)));
+            }
+            Err(why) => arrive(&ctx, Arrived::NoPicture(why)),
+        }
     });
 }
 
@@ -58,6 +85,7 @@ pub(super) struct Anywhere {
     set: [Option<Hot>; OWN.len()],
     held: [Option<Hot>; OWN.len()],
     taken: [bool; OWN.len()],
+    not_allowed: bool,
 }
 
 impl Anywhere {
@@ -107,11 +135,70 @@ impl App {
     }
 
     fn arrived(&mut self, what: Arrived) {
+        match what {
+            Arrived::NoPicture(why) => return self.toast(why),
+            Arrived::NotAllowed => return self.anywhere.not_allowed = true,
+            Arrived::Message | Arrived::Picture(_) => {}
+        }
         self.show_shortcuts = false;
         self.close_palette();
         match what {
-            Arrived::Message => self.new_thread_on_show(),
+            Arrived::Picture(path) => self.add_picture(path),
+            _ => self.new_thread_on_show(),
         }
+    }
+
+    fn add_picture(&mut self, path: PathBuf) {
+        self.clear_remote();
+        (self.show_settings, self.show_agents, self.editor.expanded) = (false, false, false);
+        (self.compare, self.captain_form, self.review_page) = (None, None, None);
+        if self.draft_key().is_none() {
+            self.ask_without_project();
+        }
+        let opening = self.opening.as_mut().and_then(|opening| {
+            opening.focus = true;
+            opening.to.thread.clone()
+        });
+        if let Some(owner) = opening.or_else(|| self.draft_key().map(str::to_owned)) {
+            composer::add_image(&owner, path);
+        }
+        self.focus_composer = true;
+        if self.question_waits() {
+            self.toast_as(Tone::Good, "Picture added to your message");
+        }
+    }
+
+    pub(super) fn recording_dialog(&mut self, ctx: &egui::Context) {
+        let id = egui::Id::new("allow-screen-recording");
+        if self.anywhere.not_allowed {
+            let modal = dialog(ctx, id).show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 64.0).clamp(220.0, 412.0));
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+                ui.add(egui::Label::new(RichText::new("Allow Leo Code in Screen Recording, then reopen Leo.").font(medium(16.0)).color(p().text)).wrap());
+                let note = "macOS asks again after each Leo update. If Leo Code is already on in the list, turn it off and on.";
+                ui.add(egui::Label::new(RichText::new(note).color(p().muted)).wrap());
+                ui.add_space(15.0);
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
+                    let open = ui.add(primary_button("Open System Settings").min_size(egui::vec2(0.0, 32.0)));
+                    let later = ui.add(secondary_button("Not now").min_size(egui::vec2(0.0, 32.0)));
+                    if !open.has_focus() && !later.has_focus() {
+                        open.request_focus();
+                    }
+                    self.hot.insert("recording-open", open.rect);
+                    self.hot.insert("recording-later", later.rect);
+                    (open.clicked(), later.clicked())
+                })
+                .inner
+            });
+            let (open, later) = modal.inner;
+            if open {
+                std::thread::spawn(|| {
+                    let _ = std::process::Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture").status();
+                });
+            }
+            self.anywhere.not_allowed = !open && !later && !modal.should_close();
+        }
+        linger(ctx, id);
     }
 
     pub(super) fn record_anywhere(&mut self, ctx: &egui::Context) -> bool {
@@ -226,6 +313,9 @@ impl App {
             });
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(egui::Label::new(RichText::new(label).color(p().text)).wrap());
+                if at == PICTURE {
+                    info(ui, "macOS asks for Screen Recording the first time, and again after each Leo update.");
+                }
             });
         });
     }
@@ -312,5 +402,37 @@ mod tests {
         assert!(!app.show_settings && !app.show_shortcuts && app.focus_composer && app.composing);
         assert_eq!((app.thread.as_ref(), app.project.as_ref()), (None, Some(&project)));
         assert_eq!(app.draft, "not sent yet");
+    }
+
+    #[test]
+    fn a_picture_joins_the_draft_on_screen_and_closes_what_covers_it() {
+        let (mut app, dir) = app();
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let thread = app.core.new_thread(&project, Provider::Claude, "default", None);
+        app.open_thread(project, thread.clone());
+        app.sync_draft();
+        app.draft = "look at this".into();
+        (app.show_settings, app.show_shortcuts, app.focus_composer) = (true, true, false);
+        app.arrived(Arrived::Picture("one.png".into()));
+        app.arrived(Arrived::Picture("two.png".into()));
+        app.sync_draft();
+        assert!(!app.show_settings && !app.show_shortcuts && app.focus_composer);
+        assert_eq!((app.thread.as_deref(), app.draft.as_str()), (Some(thread.as_str()), "look at this"));
+        assert_eq!(composer::take_images(Some(&thread)), [PathBuf::from("one.png"), PathBuf::from("two.png")]);
+        app.show_settings = true;
+        app.arrived(Arrived::NoPicture("No window in front"));
+        app.arrived(Arrived::NotAllowed);
+        assert!(app.show_settings && app.anywhere.not_allowed);
+        assert!(composer::take_images(Some(&thread)).is_empty(), "no empty picture is added");
+    }
+
+    #[test]
+    fn each_shortcut_refuses_the_keys_of_the_other() {
+        let (mut app, _dir) = app();
+        app.set_anywhere(0, keys::chord(M::CTRL | M::ALT, Key::N), None, |_| true);
+        app.set_anywhere(PICTURE, keys::chord(M::CTRL | M::ALT, Key::N), None, |_| true);
+        assert_eq!(app.anywhere.refused, Some((PICTURE, "Leo already uses this shortcut")));
+        app.set_anywhere(PICTURE, keys::chord(M::CTRL | M::ALT, Key::P), None, |_| true);
+        assert_eq!(app.core.lock().settings.shortcuts["PictureAnywhere"], "ctrl+alt+P 35");
     }
 }
