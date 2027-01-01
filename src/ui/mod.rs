@@ -419,6 +419,7 @@ impl App {
             core,
             _lock: lock,
             draft_owner: thread.clone().or_else(|| project.clone()),
+            bar_follows: (project.clone(), thread.clone()),
             project,
             thread,
             composing: false,
@@ -505,7 +506,6 @@ impl App {
             compare: None,
             captain_form: None,
             bar: None,
-            bar_follows: Default::default(),
             review_page: None,
             keeping: None,
             uncommitted: Default::default(),
@@ -720,16 +720,23 @@ impl App {
         }
     }
 
+    fn new_thread_on_show(&mut self) {
+        {
+            let st = self.core.lock();
+            let main = self.project.as_deref().map(|id| st.main_project(id));
+            if self.bar.is_some() && self.bar.as_deref() != main && self.bar.as_deref() != self.project.as_deref() {
+                self.project.clone_from(&self.bar);
+                self.drawer_shells.discard_shown();
+            }
+        }
+        self.new_thread();
+    }
+
     fn new_thread(&mut self) {
         self.clear_remote();
         self.editor.expanded = false;
         self.shells.wants_focus = false;
         let st = self.core.lock();
-        let main = self.project.as_deref().map(|id| st.project(id).and_then(|p| p.parent.as_deref()).unwrap_or(id));
-        if self.bar.is_some() && self.bar.as_deref() != main && self.bar.as_deref() != self.project.as_deref() {
-            self.project.clone_from(&self.bar);
-            self.drawer_shells.discard_shown();
-        }
         if self.project.as_ref().is_some_and(|id| st.project(id).is_none_or(|p| p.archived)) {
             self.project = st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone());
             self.drawer_shells.discard_shown();
@@ -1149,7 +1156,7 @@ impl App {
             )
         });
         if n {
-            self.new_thread();
+            self.new_thread_on_show();
         }
         if o {
             self.open_project();

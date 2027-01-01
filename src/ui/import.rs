@@ -87,8 +87,8 @@ struct Listing {
 }
 
 /// Leo's own data and the walled captain homes, which no imported thread may work in.
-fn private(data: &Path) -> [PathBuf; 2] {
-    [data.with_extension("captains"), data.to_path_buf()]
+fn private(data: &Path) -> [PathBuf; 3] {
+    [data.with_extension("captains"), data.with_extension(crate::state::COMBINED), data.to_path_buf()]
 }
 
 fn foot(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
@@ -510,12 +510,17 @@ impl App {
         if name.is_empty() {
             return Err("Give the project a name".into());
         }
+        let projects = self.core.lock().projects.clone();
+        let paths: Vec<String> = projects.iter().map(|p| p.path.clone()).collect();
         for repo in repos {
-            let st = self.core.lock();
             let real = std::fs::canonicalize(repo).map_err(|_| format!("{} is no longer there", short_name(repo)))?;
-            let held = same_project(&real, &st.projects.iter().filter(|p| p.parent.is_some() && !p.archived).map(|p| p.path.clone()).collect::<Vec<_>>());
-            let main = held.and_then(|path| st.projects.iter().find(|p| p.path == path)?.parent.clone())
-                .or_else(|| st.projects.iter().find(|p| p.holds_repos && !p.archived && real.starts_with(&p.path)).map(|p| p.id.clone()));
+            let held = same_project(&real, &paths).and_then(|path| projects.iter().find(|p| p.path == path));
+            if held.is_some_and(|p| p.holds_repos) {
+                return Err(format!("{} already holds several repos. Choose the repos inside it.", short_name(repo)));
+            }
+            let st = self.core.lock();
+            let main = held.filter(|p| !p.archived || !st.may_leave(p)).and_then(|p| p.parent.clone())
+                .or_else(|| projects.iter().find(|p| p.holds_repos && !p.archived && real.starts_with(&p.path)).map(|p| p.id.clone()));
             if let Some(main) = main.and_then(|id| st.project(&id)) {
                 return Err(format!("{} is already in {}. Take it out of that project first.", short_name(repo), main.name));
             }

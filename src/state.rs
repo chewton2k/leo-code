@@ -342,7 +342,15 @@ pub const COMBINED: &str = "project-groups";
 
 impl Project {
     pub fn combined(&self) -> bool {
-        self.holds_repos && std::path::Path::new(&self.path).parent().is_some_and(|dir| dir.ends_with(COMBINED))
+        self.holds_repos && std::path::Path::new(&self.path).parent().and_then(|dir| dir.extension()).is_some_and(|kind| kind == COMBINED)
+    }
+
+    pub fn leave(&mut self, main: &Project) {
+        self.parent = None;
+        self.overrides = self.overrides.or(&main.overrides);
+        if std::mem::take(&mut self.closed_with_main) {
+            self.archived = false;
+        }
     }
 }
 
@@ -412,6 +420,15 @@ impl Overrides {
 
     pub fn is_empty(&self) -> bool {
         self.count() == 0
+    }
+
+    fn or(&self, main: &Overrides) -> Overrides {
+        Overrides {
+            model: self.model.clone().or_else(|| main.model.clone()),
+            autonomous: self.autonomous.or(main.autonomous),
+            worktree: self.worktree.or(main.worktree),
+            branch_prefix: self.branch_prefix.clone().or_else(|| main.branch_prefix.clone()),
+        }
     }
 }
 
@@ -1697,7 +1714,11 @@ impl State {
     }
 
     pub fn autonomous(&self, t: &Thread) -> bool {
-        !t.walled && self.project(&t.project).is_some() && self.over(&t.project, |o| o.autonomous).unwrap_or(self.settings.autonomous)
+        !t.walled && self.project(&t.project).is_some() && !self.asks_first(&t.project)
+    }
+
+    pub fn asks_first(&self, project: &str) -> bool {
+        !self.over(project, |o| o.autonomous).unwrap_or(self.settings.autonomous)
     }
 
     pub fn runs_free(&self, thread: &str) -> Option<bool> {
@@ -1788,6 +1809,16 @@ impl State {
             None => p.name.clone(),
         }
     }
+    pub fn memory_project<'a>(&'a self, t: &'a Thread) -> &'a str {
+        if !t.walled {
+            return self.main_project(&t.project);
+        }
+        let leads = std::iter::successors(Some(t), |t| self.thread(t.parent.as_deref()?).filter(|lead| lead.walled && !lead.project.is_empty()));
+        leads.last().map_or(t.project.as_str(), |lead| lead.project.as_str())
+    }
+    fn closed_to(&self, t: &Thread, repo: &Project) -> bool {
+        repo.id != t.project && self.autonomous(t) && self.asks_first(&repo.id)
+    }
     pub fn reach(&self, t: &Thread) -> Reach {
         let main = self.main_project(&t.project);
         if t.fixing() || t.project.is_empty() || t.walled && main != t.project {
@@ -1796,7 +1827,7 @@ impl State {
         let others = || self.repos(main).filter(|p| p.id != t.project);
         let real = |p: &Project| std::path::Path::new(&p.path).canonicalize().ok();
         Reach {
-            open: others().filter(|p| !p.archived && !t.walled && !t.scout).filter_map(real).collect(),
+            open: others().filter(|p| !p.archived && !t.walled && !t.scout && !self.closed_to(t, p)).filter_map(real).collect(),
             kept: others().filter_map(real).collect(),
         }
     }
@@ -1806,7 +1837,14 @@ impl State {
         }
         let main = self.project(self.main_project(&t.project))?;
         let repos: Vec<String> = self.repos(&main.id).filter(|p| !p.archived)
-            .map(|p| format!("- {}: {}{}", p.name, p.path, if p.id == t.project { " (this thread's own)" } else { "" })).collect();
+            .map(|p| {
+                let about = match () {
+                    () if p.id == t.project => " (this thread's own)",
+                    () if !t.scout && self.closed_to(t, p) => " (asks the person first, so this thread cannot change it: give work there to a worker)",
+                    () => "",
+                };
+                format!("- {}: {}{about}", p.name, p.path)
+            }).collect();
         if repos.is_empty() || t.walled && main.id != t.project {
             return None;
         }
@@ -1816,9 +1854,9 @@ impl State {
         } else if t.walled {
             "\nEach has its own history, branches and pull requests, so run git inside the one you mean. Give each repository's changes to a worker with leo.delegate({ task, repo: \"name\", isolate: true }) in leo_run, so they land on their own branch."
         } else if t.is_worker() {
-            "\nYou may read and change any of them, but stay with the ones your task names. Each has its own history, so run git inside the one you mean."
+            "\nYou may read and change any of them not marked otherwise, but stay with the ones your task names. Each has its own history, so run git inside the one you mean."
         } else {
-            "\nYou may read and change all of them without asking. Each has its own history, branches and pull requests: run git inside the one you mean, read its AGENTS.md or CLAUDE.md before changing it, and commit there separately. Edits outside your own repository land in its main checkout. For larger work in another one, use leo.delegate({ task, repo: \"name\", isolate: true }) in leo_run, which gives a worker its own branch there. leo.project.threads() lists what the other threads in this project are doing and leo.project.read(id) shows one; look before changing files another thread is working on. Project memory is shared by all of them."
+            "\nYou may read and change all of them not marked otherwise without asking. Each has its own history, branches and pull requests: run git inside the one you mean, read its AGENTS.md or CLAUDE.md before changing it, and commit there separately. Edits outside your own repository land in its main checkout. For larger work in another one, use leo.delegate({ task, repo: \"name\", isolate: true }) in leo_run, which gives a worker its own branch there. leo.project.threads() lists what the other threads in this project are doing and leo.project.read(id) shows one; look before changing files another thread is working on. Project memory is shared by all of them."
         });
         Some(note)
     }

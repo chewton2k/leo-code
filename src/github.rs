@@ -917,6 +917,18 @@ const PULL_ROW: &str = "isDraft additions deletions baseRefName headRefOid revie
 const PULL_STANDING: &str = "mergeable mergeStateStatus commits(last:1){nodes{commit{statusCheckRollup{state}}}}";
 const ISSUE_ROW: &str = "comments{totalCount} assignees(first:10){nodes{login}}";
 
+static NOT_MOVED: std::sync::Mutex<std::collections::BTreeMap<String, std::time::Instant>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(600);
+const MOVES_AT_ONCE: usize = 8;
+
+fn now_at(url: &str) -> Option<String> {
+    let found = renamed(url);
+    if found.is_none() {
+        NOT_MOVED.lock().unwrap().insert(url.to_string(), std::time::Instant::now());
+    }
+    found
+}
+
 pub fn browse(pull: bool, shelf: Shelf, repos: &[String]) -> Result<Found, String> {
     let mut hosts = std::collections::BTreeMap::<&str, Vec<String>>::new();
     for (host, owner, name) in repos.iter().filter_map(|url| repo_of(url)) {
@@ -926,8 +938,11 @@ pub fn browse(pull: bool, shelf: Shelf, repos: &[String]) -> Result<Found, Strin
     for (host, names) in hosts {
         let first = browse_host(host, pull, shelf, &names);
         let lost = first.as_ref().map_or(&[][..], |found| &found.lost);
+        let wanted: Vec<_> = lost.iter().map(|name| (name, format!("https://{host}/{name}")))
+            .filter(|(_, url)| NOT_MOVED.lock().unwrap().get(url).is_none_or(|at| at.elapsed() >= ASK_AGAIN))
+            .take(MOVES_AT_ONCE).collect();
         let moved: Vec<_> = std::thread::scope(|s| {
-            let asked: Vec<_> = lost.iter().map(|name| s.spawn(move || Some((name, renamed(&format!("https://{host}/{name}"))?)))).collect();
+            let asked: Vec<_> = wanted.into_iter().map(|(name, url)| s.spawn(move || Some((name, now_at(&url)?)))).collect();
             asked.into_iter().filter_map(|job| job.join().ok().flatten()).collect()
         });
         let mut now = names.clone();
@@ -1110,14 +1125,13 @@ pub struct Picked {
     pub block: String,
     pub from: crate::state::BranchFrom,
     pub here: bool,
-    pub asked: Vec<String>,
 }
 
 pub fn pick(cwd: &str, entry: &Entry) -> Result<Picked, String> {
     let (kind, fields) = if entry.pull { ("pr", "number,title,body,comments,state,headRefName,isCrossRepository") } else { ("issue", "number,title,body,comments,state") };
     let json = read(cwd, &[kind, "view", &entry.url, "--json", fields]).map_err(plainly)?;
     let mut found = picked(&json, entry)?;
-    found.here = entry.pull && crate::git::current_branch(cwd).as_ref() == Some(&found.from.name);
+    found.here = entry.pull && !found.from.fork && crate::git::current_branch(cwd).as_ref() == Some(&found.from.name);
     Ok(found)
 }
 
@@ -1138,7 +1152,7 @@ fn picked(json: &str, entry: &Entry) -> Result<Picked, String> {
     } else {
         crate::state::BranchFrom { name: slug(entry.number, &title), pull: None, fork: false, url: entry.url.clone() }
     };
-    Ok(Picked { title, block: block(if entry.pull { "pull" } else { "issue" }, &label, &body, BODY_CAP), from, here: false, asked: vec![] })
+    Ok(Picked { title, block: block(if entry.pull { "pull" } else { "issue" }, &label, &body, BODY_CAP), from, here: false })
 }
 
 /// `57-login-loops`: the number and the title's first two words.

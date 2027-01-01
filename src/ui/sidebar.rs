@@ -494,6 +494,8 @@ impl App {
                 self.toast_with_action(format!("Settled {} {threads}", ids.len()), "Undo", ToastAction::Unsettle(ids));
             }
         }
+        let listed = self.sidebar_list();
+        self.follow_project(&listed);
         let open = !self.sidebar_hidden;
         let frame = Frame::new().fill(p().ground).inner_margin(Margin { left: 8, right: 8, top: 0, bottom: 12 });
         ResizePanel::Sidebar
@@ -516,8 +518,6 @@ impl App {
                 blot(&mut head_ui, 18.0, ink);
                 head_ui.label(RichText::new("Leo Code").font(medium(15.0)).color(p().text));
                 let short = ui.max_rect().height() < SHORT_WINDOW;
-                let listed = self.sidebar_list();
-                self.follow_project(&listed);
                 let whole = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), (ui.available_height() - 52.0).max(0.0)));
                 let bar = whole.with_max_x(whole.left() + BAR_CELL);
                 self.project_bar(&mut ui.new_child(egui::UiBuilder::new().id_salt("project-bar").max_rect(bar)), &listed);
@@ -738,7 +738,7 @@ impl App {
         })
         .clicked()
         {
-            self.new_thread();
+            self.new_thread_on_show();
         }
         let setting_up = self.cloning.as_ref().map(|cloning| cloning.summary());
         if row(ui, "Open project", false, 0.0, |ui| {
@@ -1267,7 +1267,6 @@ impl App {
         let (show_status, show_plan, show_branch) = self.row_fields;
         let card = !settled && !self.compact_sidebar;
         let running = show_status && matches!(t.status, Status::Running | Status::Stopping) && !t.archived;
-        let branch = (running && card || show_branch).then(|| worktree_branch(&self.core.lock(), t)).flatten();
         let height = if settled { SETTLED_HEIGHT } else { self.thread_row_height() };
         let slot = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), height));
         if settled {
@@ -1292,6 +1291,7 @@ impl App {
             ui.skip_ahead_auto_ids(1);
             return;
         }
+        let branch = (running && card || show_branch).then(|| worktree_branch(&self.core.lock(), t)).flatten();
         let selected = self.picked_thread().is_some_and(|open| {
             std::iter::successors(list.get(open), |x| list.get(x.parent.as_deref()?)).any(|x| x.id == t.id)
         });
@@ -2151,6 +2151,8 @@ mod tests {
         app.show_project(Some(solo.clone()));
         assert_eq!(follow(&mut app, &web, Some(&ask)), Some(solo.clone()), "looking at another project is not undone");
         app.new_thread();
+        assert_eq!(app.project.as_deref(), Some(web.as_str()), "work started from a repo's own page stays in that repo");
+        app.new_thread_on_show();
         assert_eq!(app.project.as_deref(), Some(solo.as_str()), "a new thread starts in the project on show");
         core.update(|st| st.projects.iter_mut().find(|p| p.id == solo).unwrap().archived = true);
         assert_eq!(follow(&mut app, &web, None), None, "a removed project shows every project again");

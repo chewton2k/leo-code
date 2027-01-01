@@ -3166,7 +3166,7 @@ impl Core {
             (b.clone(), format!("{} and {}", b.name, a.name))
         };
         let main = if target.holds_repos { target.id.clone() } else { uuid::Uuid::new_v4().to_string() };
-        let folder = self.store.dir().join(crate::state::COMBINED).join(&main);
+        let folder = self.store.dir().with_extension(crate::state::COMBINED).join(&main);
         if !target.holds_repos {
             std::fs::create_dir_all(&folder).map_err(|e| format!("Could not make the project: {e}"))?;
         }
@@ -3181,14 +3181,21 @@ impl Core {
                 st.projects.insert(at, Project { id: main.clone(), name, path: folder.to_string_lossy().into_owned(), holds_repos: true, ..Project::default() });
                 joining.insert(0, with.to_string());
             }
+            let asked: Vec<String> = joining.iter().filter(|id| st.asks_first(id)).cloned().collect();
             for p in st.projects.iter_mut().filter(|p| joining.contains(&p.id)) {
                 p.parent = Some(main.clone());
+            }
+            let loosened: Vec<String> = asked.into_iter().filter(|id| !st.asks_first(id)).collect();
+            for p in st.projects.iter_mut().filter(|p| loosened.contains(&p.id)) {
+                p.overrides.autonomous = Some(false);
             }
             self.store.save_meta(st);
             st.projects.iter().filter(|p| joining.contains(&p.id)).map(|p| (p.id.clone(), p.name.clone())).collect()
         });
         if joined.is_empty() {
-            let _ = std::fs::remove_dir(&folder);
+            if !target.holds_repos {
+                let _ = std::fs::remove_dir(&folder);
+            }
             return Err("These projects changed. Try again.".into());
         }
         for (id, name) in &joined {
@@ -3203,29 +3210,32 @@ impl Core {
             st.project(repo).filter(|p| st.may_leave(p)).and_then(|p| p.parent.clone())
         };
         let Some(main) = main else { return };
-        self.memory.copy_notes(&self.store, &main, repo);
-        let emptied = self.update(|st| {
-            let others: Vec<String> = st.repos(&main).filter(|p| p.id != repo).map(|p| p.id.clone()).collect();
-            let used = st.threads.iter().any(|t| t.project == main) || st.schedules.iter().any(|s| s.project == main);
-            let ends = st.project(&main).is_some_and(Project::combined) && others.len() < 2 && !used;
-            for p in st.projects.iter_mut().filter(|p| p.id == repo || ends && others.contains(&p.id)) {
-                (p.parent, p.closed_with_main) = (None, false);
-            }
-            let gone = ends.then(|| {
-                let at = st.projects.iter().position(|p| p.id == main);
-                at.map(|at| (st.projects.remove(at), others))
-            }).flatten();
+        self.memory.copy_into(&self.store, &main, repo);
+        self.update(|st| {
+            let Some(group) = st.project(&main).cloned() else { return };
+            st.projects.iter_mut().filter(|p| p.id == repo).for_each(|p| p.leave(&group));
             self.store.save_meta(st);
-            gone
         });
-        if let Some((group, others)) = emptied {
-            for other in &others {
-                self.memory.copy_notes(&self.store, &main, other);
-            }
-            self.memory.forget(&self.store, &main);
-            self.forget_pr_findings(&main);
-            let _ = std::fs::remove_dir(&group.path);
+        self.end_group(&main);
+    }
+
+    fn end_group(&self, main: &str) {
+        let ended = self.update(|st| {
+            let others: Vec<String> = st.repos(main).map(|p| p.id.clone()).collect();
+            let used = st.threads.iter().any(|t| t.project == main) || st.schedules.iter().any(|s| s.project == main);
+            let at = st.projects.iter().position(|p| p.id == main && p.combined()).filter(|_| others.len() < 2 && !used)?;
+            let group = st.projects.remove(at);
+            st.projects.iter_mut().filter(|p| others.contains(&p.id)).for_each(|p| p.leave(&group));
+            self.store.save_meta(st);
+            Some((group, others))
+        });
+        let Some((group, others)) = ended else { return };
+        for other in &others {
+            self.memory.copy_into(&self.store, main, other);
         }
+        self.memory.forget(&self.store, main);
+        self.forget_pr_findings(main);
+        let _ = std::fs::remove_dir(&group.path);
     }
 
     pub fn set_project_setup(&self, project: &str, command: &str) {
@@ -3293,6 +3303,11 @@ impl Core {
             self.delete_inner(&id, force);
         }
         let gone = self.with_repos(project);
+        let (folder, main) = {
+            let st = self.lock();
+            let p = st.project(project);
+            (p.filter(|p| p.combined()).map(|p| p.path.clone()), p.and_then(|p| p.parent.clone()))
+        };
         self.update(|st| {
             st.schedules.retain(|s| !gone.contains(&s.project));
             st.threads.retain(|t| !gone.contains(&t.project));
@@ -3307,6 +3322,12 @@ impl Core {
         for id in &gone {
             self.memory.forget(&self.store, id);
             self.forget_pr_findings(id);
+        }
+        if let Some(folder) = folder {
+            let _ = std::fs::remove_dir(folder);
+        }
+        if let Some(main) = main {
+            self.end_group(&main);
         }
     }
 
@@ -4138,7 +4159,7 @@ fn replied(t: &Thread) -> bool {
 fn project_place(st: &State, thread: &str) -> (String, Option<String>) {
     let Some(t) = st.thread(thread) else { return Default::default() };
     let note = st.project_note(t).filter(|_| !from_fork(st, thread));
-    (st.main_project(&t.project).to_string(), note)
+    (st.memory_project(t).to_string(), note)
 }
 
 fn leads<'a>(st: &'a State, thread: &str) -> impl Iterator<Item = &'a Thread> {
@@ -4837,6 +4858,7 @@ pub(crate) mod tests {
     impl Drop for TestDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(self.0.with_extension("captains"));
+            let _ = std::fs::remove_dir_all(self.0.with_extension(crate::state::COMBINED));
             // The store's writer thread may still be finishing a save, which makes one removal fail on a new file.
             for _ in 0..50 {
                 if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
@@ -4951,8 +4973,10 @@ pub(crate) mod tests {
         assert_eq!(names(&main), ["api"], "a project with its own threads stays");
         core.delete(&whole).unwrap();
         core.combine_projects(&web, &main).unwrap();
+        core.set_project_archived(&main, true);
         core.leave_project(&web);
         let st = core.lock();
+        assert!(st.projects.iter().all(|p| !p.archived), "nothing stays closed with a project that is gone");
         assert!(st.project(&main).is_none() && st.projects.iter().all(|p| p.parent.is_none()));
         assert_eq!((st.projects.len(), st.thread(&own).map(|t| t.project.clone())), (3, Some(api.clone())));
         drop(st);
@@ -4960,6 +4984,60 @@ pub(crate) mod tests {
         for id in [&api, &web, &cli] {
             assert_eq!(core.memory.list(&core.store, id, Some("decisions"), "", 10).unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn a_repo_that_asks_first_keeps_asking_in_a_project_and_out_of_it() {
+        let dir = TestDir::new();
+        let core = dir.core();
+        let [free, asks, third] = ["free", "asks", "third"].map(|name| {
+            let at = dir.0.join(name);
+            std::fs::create_dir_all(&at).unwrap();
+            core.open_project(&at.to_string_lossy())
+        });
+        core.update(|st| st.settings.autonomous = false);
+        let own = |autonomous| Overrides { autonomous: Some(autonomous), ..Default::default() };
+        core.set_project_overrides(&free, own(true));
+        let main = core.combine_projects(&asks, &free).unwrap();
+        let [one, two] = [&free, &asks].map(|p| core.new_thread(p, Provider::Claude, "default", None));
+        assert!(core.reach(&one).open.is_empty(), "a thread nobody watches is not let into a repo that asks");
+        assert_eq!(core.reach(&two).open.len(), 1);
+        {
+            let st = core.lock();
+            let note = st.project_note(st.thread(&one).unwrap()).unwrap();
+            assert_eq!(note.matches("asks the person first").count(), 1, "{note}");
+        }
+        core.set_project_overrides(&main, own(true));
+        core.combine_projects(&third, &main).unwrap();
+        assert!(core.lock().asks_first(&third), "joining does not loosen a repo");
+        core.set_project_overrides(&main, own(false));
+        core.set_project_overrides(&asks, Default::default());
+        core.update(|st| st.settings.autonomous = true);
+        core.leave_project(&asks);
+        assert!(core.lock().asks_first(&asks), "nor does leaving");
+        let folder = core.lock().project(&main).unwrap().path.clone();
+        core.delete(&one).unwrap();
+        core.remove_project(&third).unwrap();
+        assert!(core.lock().project(&main).is_none() && !std::path::Path::new(&folder).exists());
+    }
+
+    #[test]
+    fn a_walled_thread_keeps_to_its_own_repos_memory() {
+        let dir = TestDir::new();
+        let (core, main, [api, web]) = shop(&dir);
+        let lead = core.new_thread(&api, Provider::Claude, "default", None);
+        let worker = core.new_thread(&api, Provider::Claude, "default", Some(&lead));
+        let whole = core.new_thread(&main, Provider::Claude, "default", None);
+        let hand = core.new_thread(&web, Provider::Claude, "default", Some(&whole));
+        let place = |id: &str| {
+            let st = core.lock();
+            st.memory_project(st.thread(id).unwrap()).to_string()
+        };
+        assert!([&lead, &worker, &whole, &hand].iter().all(|id| place(id) == main));
+        for id in [&lead, &worker, &whole, &hand] {
+            core.edit(id, |t| t.walled = true);
+        }
+        assert_eq!([place(&lead), place(&worker), place(&whole), place(&hand)], [api.clone(), api, main.clone(), main]);
     }
 
     #[test]

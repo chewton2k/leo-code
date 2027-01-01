@@ -18,24 +18,33 @@ enum Line {
 }
 
 fn shape(text: &str) -> Option<Shape> {
-    if text.contains("```") || text.lines().any(|l| l.trim_start().starts_with('|')) {
+    if text.contains("```") || text.contains("~~~") || text.lines().any(|l| l.trim_start().starts_with('|')) {
         return None;
     }
     let mut out = Shape { parts: vec![(String::new(), vec![])], ..Default::default() };
     let (mut before, mut after, mut joins) = (None, None, false);
+    let bullet = |line: &str| ["- ", "* ", "• "].iter().find_map(|mark| line.strip_prefix(mark).map(|rest| rest.trim().to_string()));
+    let step = |line: &str| {
+        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+        let rest = line[digits..].strip_prefix(['.', ')']).filter(|rest| digits > 0 && rest.starts_with(' '))?;
+        Some((line[..digits].to_string(), rest.trim().to_string()))
+    };
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() {
             joins = false;
             continue;
         }
-        let title = line.trim_start_matches('#');
+        let title = Some(line.trim_start_matches('#')).filter(|rest| rest.len() < line.len() && rest.starts_with(' '));
         if out.headline.is_empty() {
-            out.headline = title.trim().trim_matches('*').to_string();
+            if bullet(line).is_some() || step(line).is_some() {
+                return None;
+            }
+            out.headline = title.unwrap_or(line).trim().trim_matches('*').to_string();
             joins = true;
             continue;
         }
-        if title.len() < line.len() && title.starts_with(' ') {
+        if let Some(title) = title {
             out.parts.push((title.trim().trim_matches('*').trim_end_matches(':').to_string(), vec![]));
             joins = false;
             continue;
@@ -54,12 +63,11 @@ fn shape(text: &str) -> Option<Shape> {
             continue;
         }
         let lines = &mut out.parts.last_mut()?.1;
-        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
-        if let Some(rest) = ["- ", "* ", "• "].iter().find_map(|mark| line.strip_prefix(mark)) {
+        if let Some(rest) = bullet(line) {
             let depth = (raw.len() - raw.trim_start().len()).div_ceil(3).min(2);
-            lines.push(Line::Bullet(depth, rest.trim().into()));
-        } else if let Some(rest) = line[digits..].strip_prefix(['.', ')']).filter(|rest| digits > 0 && rest.starts_with(' ')) {
-            lines.push(Line::Step(line[..digits].into(), rest.trim().into()));
+            lines.push(Line::Bullet(depth, rest));
+        } else if let Some((n, rest)) = step(line) {
+            lines.push(Line::Step(n, rest));
         } else if !joins {
             lines.push(Line::Text(line.into()));
         } else if let Some(Line::Text(last) | Line::Bullet(_, last) | Line::Step(_, last)) = lines.last_mut() {
@@ -79,7 +87,7 @@ fn shape(text: &str) -> Option<Shape> {
         }
         _ => None,
     };
-    out.parts.retain(|(title, lines)| !lines.is_empty() && !(title.is_empty() && lines.is_empty()));
+    out.parts.retain(|(title, lines)| !title.is_empty() || !lines.is_empty());
     (!out.headline.is_empty() && out.headline.chars().count() <= HEADLINE).then_some(out)
 }
 
@@ -119,6 +127,10 @@ fn lead(text: &str) -> &str {
 
 fn file_step<'a>(text: &'a str, files: &[FileChange]) -> Option<(&'a str, &'a str, (usize, usize))> {
     let (path, rest) = text.trim_start_matches('*').strip_prefix('`')?.split_once('`')?;
+    let named = path.contains('/') || path.rsplit_once('.').is_some_and(|(_, kind)| !kind.is_empty() && kind.chars().all(char::is_alphanumeric));
+    if !named || path.contains(char::is_whitespace) || path.contains('(') {
+        return None;
+    }
     let counts = files.iter().find(|f| f.path == path).map_or((0, 0), |f| (f.added, f.removed));
     Some((path, rest.trim_start_matches(['*', ':', '.', ' ', '-', '–', '—']), counts))
 }
@@ -158,7 +170,7 @@ pub(super) fn show(ui: &mut Ui, id: egui::Id, text: &str, files: &[FileChange]) 
         }
         for (n, (title, lines)) in parts.enumerate() {
             ui.add_space(12.0);
-            if ["terms", "words", "glossary"].contains(&title.to_lowercase().as_str()) {
+            if !lines.is_empty() && ["terms", "words", "glossary"].contains(&title.to_lowercase().as_str()) {
                 terms(ui, id.with(("terms", n)), lines, files);
                 continue;
             }
@@ -248,7 +260,13 @@ mod tests {
         let files = [FileChange { path: "a/page.js".into(), added: 5, removed: 3, ..Default::default() }];
         let Line::Step(n, step) = &got.parts[2].1[0] else { panic!("{:?}", got.parts[2]) };
         assert_eq!((n.as_str(), file_step(step, &files)), ("1", Some(("a/page.js", "Reads the address.", (5, 3)))));
-        assert_eq!(file_step("Then the rest", &files), None);
+        for step in ["Then the rest", "`open`: Reads it", "`git push`: Sends it"] {
+            assert_eq!(file_step(step, &files), None, "{step}");
+        }
+        assert_eq!(shape("#398 is fixed.\n\n## Risks").unwrap(), Shape { headline: "#398 is fixed.".into(), parts: vec![("Risks".into(), vec![])], ..Default::default() });
+        for other in ["- One\n- Two", "1. One\n2. Two", "Use this:\n~~~\nlet a;\n~~~"] {
+            assert_eq!(shape(other), None, "{other}");
+        }
 
         assert_eq!(shape("Use this:\n```\nlet a;\n```"), None);
         assert_eq!(shape(&"long ".repeat(60)), None);

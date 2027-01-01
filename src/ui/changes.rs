@@ -1584,11 +1584,11 @@ impl App {
         self.project.as_ref().and_then(|id| st.project(id)).map(|p| p.path.clone())
     }
 
-    /// The repository the Git views show: the picked one in a project that holds several, else the working folder.
     pub(super) fn folder_on(&self, branch: &str) -> Option<String> {
         self.editor.branch_root.clone().filter(|_| self.editor.branch.as_deref() == Some(branch))
     }
 
+    /// The repository the Git views show: the picked one in a project that holds several, else the working folder.
     pub(super) fn git_dir(&self) -> Option<String> {
         let own = self.work_dir()?;
         Some(self.picked_repo(&self.core.lock()).map_or(own, |repo| repo.path.clone()))

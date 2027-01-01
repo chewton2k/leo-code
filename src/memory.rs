@@ -1203,10 +1203,10 @@ impl Memory {
         self.clear(store, from);
     }
 
-    pub fn copy_notes(&self, store: &Store, from: &str, into: &str) {
-        let entries = self.with_project(store, from, |mem| mem.entries.clone());
-        if !entries.is_empty() {
-            self.merge(store, ProjectMemory { entries, ..Default::default() }, "shared", into);
+    pub fn copy_into(&self, store: &Store, from: &str, into: &str) {
+        let (entries, trajectories) = self.with_project(store, from, |mem| (mem.entries.clone(), mem.trajectories.clone()));
+        if !entries.is_empty() || !trajectories.is_empty() {
+            self.merge(store, ProjectMemory { entries, trajectories, ..Default::default() }, "shared", into);
         }
     }
 
@@ -1228,7 +1228,11 @@ impl Memory {
                     e.key = key.chars().take(MAX_KEY_LEN - tail.chars().count()).chain(tail.chars()).collect();
                 }
             }
-            mem.trajectories.extend(old.trajectories);
+            for t in old.trajectories {
+                if !mem.trajectories.contains(&t) {
+                    mem.trajectories.push(t);
+                }
+            }
             mem.trajectories.sort_by_key(|t| t.ts);
             let spare = mem.trajectories.len().saturating_sub(MAX_TRAJECTORIES);
             mem.trajectories.drain(..spare);

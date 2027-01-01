@@ -241,7 +241,8 @@ fn choice_setting<T: PartialEq + Clone>(ui: &mut Ui, first: bool, label: &str, n
 
 fn zoom_slider(ui: &mut Ui, zoom: &mut f32) {
     let id = ui.id().with("zoom-slider");
-    let held: Option<f32> = ui.data(|d| d.get_temp(id));
+    let pass = ui.ctx().cumulative_pass_nr();
+    let held = ui.data(|d| d.get_temp::<(f32, u64)>(id)).filter(|(_, at)| at + 1 >= pass).map(|(percent, _)| percent);
     let mut percent = held.unwrap_or(*zoom * 100.0).round().clamp(80.0, 150.0);
     ui.spacing_mut().item_spacing.x = 10.0;
     let resp = ui
@@ -264,9 +265,9 @@ fn zoom_slider(ui: &mut Ui, zoom: &mut f32) {
     let shown = if held.is_some() || resp.changed() { percent } else { *zoom * 100.0 };
     ui.add_sized([44.0, 20.0], egui::Label::new(RichText::new(format!("{shown:.0}%")).color(p().muted)));
     if resp.dragged() {
-        ui.data_mut(|d| d.insert_temp(id, percent));
+        ui.data_mut(|d| d.insert_temp(id, (percent, pass)));
     } else {
-        ui.data_mut(|d| d.remove::<f32>(id));
+        ui.data_mut(|d| d.remove::<(f32, u64)>(id));
         if held.is_some() || resp.changed() {
             *zoom = percent / 100.0;
         }
@@ -2075,7 +2076,7 @@ impl App {
                             }
                             if self.keys.changed(action) {
                                 ui.add_space(8.0);
-                                if reset_arrow(ui, &label, true) {
+                                if reset_arrow(ui, label, true) {
                                     self.rebind(action, Keys::default_chord(action));
                                 }
                             }

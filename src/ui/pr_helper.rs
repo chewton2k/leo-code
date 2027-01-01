@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::pr_helper::{self as helper, Action, Answer, Delta, Preview, Session, Severity, Target};
+use crate::core::pr_helper::{self as helper, Action, Answer, Delta, Preview, Session, Target};
 use crate::core::{Finding, ReviewFile};
 use crate::git::{CheckState, FileChange, Pr};
 use crate::github::{self, CheckLog, PullInfo};
@@ -354,8 +354,6 @@ impl Refs {
 fn compose_frame() -> Frame {
     Frame::new().stroke(Stroke::new(1.0, p().line)).fill(p().raised).corner_radius(12).inner_margin(Margin::symmetric(10, 8))
 }
-
-const FIX_REQUEST: &str = "Fix what this review found on this branch, run the checks that cover the files you touched, then commit. Do not push: I will review it first.";
 
 fn resolve_request(base: &str) -> String {
     format!("This branch conflicts with `{base}`. Fetch `origin/{base}`, merge it into this branch and resolve the conflicts, keeping what both sides meant to do. Run the checks that cover the files you touched, then commit the merge. Do not push: I will review it first.")
@@ -1257,7 +1255,7 @@ impl Detail {
             let response = ui.add_enabled(why.is_none(), outline(icon::WARNING, "Resolve conflicts", p().warn));
             let response = response.on_hover_text(match &thread {
                 Some(_) => "This branch's agent merges the base branch and fixes the conflicts. You review before pushing.",
-                None => "Opens a thread on this branch with the request written for you. You review before pushing.",
+                None => "Starts an agent on this branch that merges the base branch and fixes the conflicts. You review before pushing.",
             });
             let response = match why {
                 Some(why) => response.on_disabled_hover_text(why),
@@ -1272,7 +1270,7 @@ impl Detail {
                             app.open_thread(t.project, t.id);
                         }
                     }
-                    None => app.start_asking(ui.ctx(), entry(pull), issues::Ask { url: pull.pr.url.clone(), request: resolve_request(base), quote: None }),
+                    None => app.start_asking(ui.ctx(), entry(pull), issues::Ask { pull: pull.pr.clone(), request: resolve_request(base), fixing: None }),
                 }
             }
         }
@@ -1700,7 +1698,7 @@ impl Detail {
                 if answer.action == Action::Review {
                     focus |= self.review_answer(ui, ReviewCall { app, target, pull, session, state, index, busy, start });
                 } else {
-                    focus |= self.answer(ui, app, target, pull, state, index, answer);
+                    focus |= self.answer(ui, app, target, pull, state, index);
                 }
             });
             ui.add_space(14.0);
@@ -2195,7 +2193,7 @@ impl Detail {
         let (fix_enabled, fix_tip) = match &fix_target {
             _ if call.pull.pr.state != "OPEN" => (false, "This pull request is no longer open."),
             None if call.pull.pr.fork => (false, "This pull request comes from a fork. Start a thread from it to fix this."),
-            None => (true, "Opens a thread on this branch with this quoted, ready to send."),
+            None => (true, "Starts an agent on this branch. leo commits the fix and you push it"),
             Some(t) if !crate::core::pulls::may_watch(t) => (false, "leo does not run fixes in this kind of thread."),
             Some(t) if !call.app.core.lock().settings.prefs(t.provider).enabled => (false, "This provider is turned off in Settings."),
             Some(t) if !t.queue.is_empty() || t.resume_at.is_some() || call.app.core.lock().working(&t.id) => (false, "Waiting for the agent to finish"),
@@ -2283,30 +2281,41 @@ impl Detail {
                         _ => items.iter().filter(|i| i.fix == review::FixState::Open).map(|i| i.id).collect(),
                     };
                     let extra_of = |id: usize| extra.and_then(|e| e.issues.get(id));
-                    let found: Vec<(usize, &helper::Issue)> = wanted.into_iter().filter_map(|id| Some((id, answer.issues.get(id)?))).collect();
-                    let Some(&(first, issue)) = found.first().filter(|_| fix_enabled) else { continue };
-                    let text = found.iter().map(|&(id, issue)| helper::pr_fix_text(issue, extra_of(id))).collect::<Vec<_>>().join("\n\n");
-                    if let Some(t) = &fix_target {
-                        let (session, core, thread_id, ctx) = (call.session.clone(), call.app.core.clone(), t.id.clone(), ui.ctx().clone());
-                        let folder = thread_dir(&core.lock(), t);
-                        let ids: Vec<usize> = found.iter().map(|f| f.0).collect();
-                        call.app.core.fix_pull_finding(&t.id, &folder, &call.pull.pr, &text, move || {
-                            let turn = core.lock().thread(&thread_id).and_then(|t| t.harness.pull.fixing.as_ref().map(|f| f.turn));
-                            if let Some(turn) = turn {
-                                let mut session = session.lock().unwrap();
-                                for id in ids {
-                                    session.record_sent_fix(index, id, thread_id.clone(), turn);
-                                }
+                    if !fix_enabled {
+                        continue;
+                    }
+                    let (mut text, mut ids) = (String::new(), vec![]);
+                    for id in wanted {
+                        let Some(issue) = answer.issues.get(id) else { continue };
+                        let one = helper::pr_fix_text(issue, extra_of(id));
+                        if !ids.is_empty() && text.len() + one.len() + 2 > github::FINDINGS_CAP {
+                            break;
+                        }
+                        if !ids.is_empty() {
+                            text.push_str("\n\n");
+                        }
+                        text.push_str(&one);
+                        ids.push(id);
+                    }
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    let (session, core, ctx) = (call.session.clone(), call.app.core.clone(), ui.ctx().clone());
+                    let started = move |thread: String| {
+                        let turn = core.lock().thread(&thread).and_then(|t| t.harness.pull.fixing.as_ref().map(|f| f.turn));
+                        if let Some(turn) = turn {
+                            let mut session = session.lock().unwrap();
+                            for id in ids {
+                                session.record_sent_fix(index, id, thread.clone(), turn);
                             }
-                            ctx.request_repaint();
-                        });
+                        }
+                        ctx.request_repaint();
+                    };
+                    if let Some(t) = &fix_target {
+                        let (folder, thread) = (thread_dir(&call.app.core.lock(), t), t.id.clone());
+                        call.app.core.fix_pull_finding(&t.id, &folder, &call.pull.pr, &text, move || started(thread));
                     } else {
-                        let block = github::block("finding", &format!("Review findings on #{}", call.pull.pr.number), &text, github::FINDINGS_CAP);
-                        let named = match found.len() {
-                            1 => extra_of(first).map(|e| e.title.as_str()).filter(|t| !t.is_empty()).unwrap_or(&issue.comment).to_owned(),
-                            n => format!("{n} findings"),
-                        };
-                        let ask = issues::Ask { url: call.pull.pr.url.clone(), request: FIX_REQUEST.into(), quote: Some((named, block)) };
+                        let ask = issues::Ask { pull: call.pull.pr.clone(), request: text, fixing: Some(Box::new(started)) };
                         call.app.start_asking(ui.ctx(), entry(call.pull), ask);
                     }
                 }
@@ -2338,7 +2347,8 @@ impl Detail {
         focus
     }
 
-    fn answer(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, state: &Session, index: usize, answer: &Answer) -> bool {
+    fn answer(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, state: &Session, index: usize) -> bool {
+        let answer = &state.answers[index];
         let stale = answer.head != pull.pr.head;
         if stale {
             ui.colored_label(p().warn, "This PR has new commits since this answer.");
@@ -2564,6 +2574,7 @@ fn confirm(ctx: &egui::Context, preview: &mut Preview, answer: &Answer, cleaned:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::pr_helper::Severity;
 
     fn pull() -> PullInfo {
         PullInfo {

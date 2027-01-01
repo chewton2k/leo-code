@@ -336,6 +336,7 @@ pub(super) fn branch_thread(app: &App, pull: &PullInfo) -> Option<Thread> {
         let ours = |t: &&Thread| {
             t.project == project && !t.archived && crate::core::pulls::may_watch(t)
                 && (st.works_on(t, &pr.branch)
+                    || t.worktree_pending && t.harness.from.as_ref().is_some_and(|from| from.url == pr.url)
                     || folder.is_some() && !t.worktree_pending && thread_dir(&st, t) == *folder.as_deref().unwrap_or_default()
                         && t.harness.from.as_ref().is_some_and(|from| from.url == pr.url))
         };

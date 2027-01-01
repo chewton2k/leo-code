@@ -100,13 +100,13 @@ impl App {
     }
 
     pub(super) fn repo_urls(&self) -> Vec<String> {
-        self.project_repos().iter().filter_map(|p| self.repos.states.get(&p.id)?.url.clone()).collect()
+        self.project_repos().iter().filter_map(|p| self.repos.states.get(&p.id)?.url.clone()).map(crate::github::known).collect()
     }
 
     pub(super) fn repo_of(&self, url: &str) -> Option<Project> {
         let url = url.to_lowercase();
         self.project_repos().into_iter().find(|p| {
-            let home = self.repos.states.get(&p.id).and_then(|s| s.url.as_ref());
+            let home = self.repos.states.get(&p.id).and_then(|s| s.url.clone()).map(crate::github::known);
             home.is_some_and(|home| url.strip_prefix(&home.to_lowercase()).is_some_and(|rest| rest.starts_with('/')))
         })
     }
@@ -399,6 +399,9 @@ mod tests {
         assert_eq!(of("https://github.com/O/shop-web/pull/3").as_ref(), Some(&repos[1]));
         assert_eq!(of("https://github.com/o/shop/pull/3").as_ref(), Some(&repos[0]));
         assert_eq!(of("https://github.com/o/other/pull/3"), None);
+        crate::github::moved("https://github.com/o/shop-web", "o/storefront").unwrap();
+        assert_eq!(of("https://github.com/o/storefront/pull/3").as_ref(), Some(&repos[1]), "renamed on GitHub");
+        assert!(app.repo_urls().contains(&"https://github.com/o/storefront".to_string()));
     }
 
     #[test]

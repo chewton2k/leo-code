@@ -11,7 +11,7 @@ pub(super) struct ReviewPage {
     pub(super) thread: String,
     pub(super) item: String,
     open_files: HashMap<String, bool>,
-    sent: HashSet<FindingKey>,
+    sent: HashMap<FindingKey, u64>,
     scroll_to: Option<(String, LineAt)>,
 }
 
@@ -21,7 +21,7 @@ impl ReviewPage {
             thread,
             item,
             open_files: HashMap::new(),
-            sent: HashSet::new(),
+            sent: HashMap::new(),
             scroll_to: None,
         }
     }
@@ -455,11 +455,11 @@ pub(super) fn file_diff_card(ui: &mut Ui, id: egui::Id, file: &ReviewFile, comme
         if can_open && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             state.open = !open;
         }
-        if openness >= 1.0 || !can_open {
-            if let Some(at) = state.scroll_to.take() {
-                let y = row_of(nums, at).map_or(rect.top(), |row| ui.cursor().top() + 6.0 + row as f32 * row_size(ui).0);
-                ui.scroll_to_rect(egui::Rect::from_min_size(pos2(rect.left(), y), vec2(1.0, 20.0)), Some(Align::Center));
-            }
+        if (openness >= 1.0 || !can_open)
+            && let Some(at) = state.scroll_to.take()
+        {
+            let y = row_of(nums, at).map_or(rect.top(), |row| ui.cursor().top() + 6.0 + row as f32 * row_size(ui).0);
+            ui.scroll_to_rect(egui::Rect::from_min_size(pos2(rect.left(), y), vec2(1.0, 20.0)), Some(Align::Center));
         }
         disclosure_body(ui, id, open, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -513,10 +513,11 @@ impl App {
                 let Kind::Review { by, state } = item.kind else { return None };
                 let title = if t.title.is_empty() { "Thread".to_string() } else { t.title.clone() };
                 let idle = !t.busy() && !self.in_side_chat;
-                Some((title, t.provider, idle, by, state, item.detail.clone(), item.review()))
+                let missed = (t.last_turn_stopped || matches!(t.status, Status::Failed | Status::Cancelled)).then_some(t.turn);
+                Some((title, t.provider, (idle, missed), by, state, item.detail.clone(), item.review()))
             })
         };
-        let Some((thread_title, thread_provider, idle, by, state, detail, data)) = snapshot else {
+        let Some((thread_title, thread_provider, (idle, missed), by, state, detail, data)) = snapshot else {
             self.review_page = None;
             return;
         };
@@ -565,7 +566,7 @@ impl App {
                 status: None,
                 fix_enabled: idle,
                 fix_tip: if idle { "Send this to the agent" } else { "Wait for the agent to finish" },
-                fix: if sent.contains(&finding_key(finding)) { FixState::Sent } else { FixState::Open },
+                fix: if sent.get(&finding_key(finding)).is_some_and(|turn| Some(*turn) != missed) { FixState::Sent } else { FixState::Open },
             })
             .collect();
 
@@ -620,11 +621,12 @@ impl App {
                         .map(|i| i.finding)
                         .collect();
                     if idle && !wanted.is_empty() {
-                        if let Some(page) = self.review_page.as_mut() {
-                            page.sent.extend(wanted.iter().map(|f| finding_key(f)));
-                        }
                         let message = wanted.iter().map(|f| f.fix_message()).collect::<Vec<_>>().join("\n\n");
                         self.core.send(&thread_id, &message);
+                        let turn = self.core.lock().thread(&thread_id).map_or(0, |t| t.turn);
+                        if let Some(page) = self.review_page.as_mut() {
+                            page.sent.extend(wanted.iter().map(|f| (finding_key(f), turn)));
+                        }
                         self.toast_as(Tone::Good, format!("Sent to {}", thread_provider.short_label()));
                     }
                 }

@@ -2659,7 +2659,7 @@ function safeHref(raw) {
 
 const INLINE_RE = /(`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*\n]+\*\*|(?<!\*)\*[^*\n*]+\*(?!\*)|(?<![\w_])_[^_\n_]+_(?![\w_]))/g;
 
-function inline(node, text) {
+function inline(node, text, plain) {
   let at = 0;
   for (const match of text.matchAll(INLINE_RE)) {
     if (match.index > at) node.append(text.slice(at, match.index));
@@ -2669,7 +2669,7 @@ function inline(node, text) {
     } else if (token[0] === "[") {
       const cut = token.indexOf("](");
       const label = token.slice(1, cut);
-      const href = safeHref(token.slice(cut + 2, -1));
+      const href = !plain && safeHref(token.slice(cut + 2, -1));
       if (href) {
         const a = el("a");
         a.href = href;
@@ -2682,11 +2682,11 @@ function inline(node, text) {
       }
     } else if (token.startsWith("**")) {
       const strong = el("strong");
-      inline(strong, token.slice(2, -2));
+      inline(strong, token.slice(2, -2), plain);
       node.append(strong);
     } else {
       const em = el("em");
-      inline(em, token.slice(1, -1));
+      inline(em, token.slice(1, -1), plain);
       node.append(em);
     }
     at = match.index + token.length;
@@ -2702,17 +2702,17 @@ function splitTableRow(line) {
   return trimmed.split("|").map((cell) => cell.trim());
 }
 
-function renderTable(lines) {
+function renderTable(lines, plain) {
   const wrap = el("div", "table-wrap");
   const table = el("table");
   const thead = el("thead");
   const headRow = el("tr");
-  for (const cell of splitTableRow(lines[0])) headRow.append(inline(el("th"), cell));
+  for (const cell of splitTableRow(lines[0])) headRow.append(inline(el("th"), cell, plain));
   thead.append(headRow);
   const tbody = el("tbody");
   for (const line of lines.slice(2)) {
     const tr = el("tr");
-    for (const cell of splitTableRow(line)) tr.append(inline(el("td"), cell));
+    for (const cell of splitTableRow(line)) tr.append(inline(el("td"), cell, plain));
     tbody.append(tr);
   }
   table.append(thead, tbody);
@@ -2988,12 +2988,13 @@ function markdown(text, mediaOpts) {
   const root = el("div", "assistant");
   const lines = text.split("\n");
   const fileEntries = mediaOpts?.entries || [];
+  const plain = Boolean(mediaOpts?.plainLinks);
   let fileIdx = 0;
   let list = null;
   let paragraph = [];
   let fence = null;
   const flush = () => {
-    if (paragraph.length) root.append(inline(el("p"), paragraph.join("\n")));
+    if (paragraph.length) root.append(inline(el("p"), paragraph.join("\n"), plain));
     paragraph = [];
     list = null;
   };
@@ -3029,7 +3030,7 @@ function markdown(text, mediaOpts) {
         tableLines.push(lines[j]);
         j += 1;
       }
-      root.append(renderTable(tableLines));
+      root.append(renderTable(tableLines, plain));
       i = j - 1;
       continue;
     }
@@ -3037,7 +3038,7 @@ function markdown(text, mediaOpts) {
     const entry = line.match(/^\s*(?:([-*])|\d+[.)])\s+(.*)/);
     if (heading) {
       flush();
-      root.append(inline(el("h3"), heading[1]));
+      root.append(inline(el("h3"), heading[1], plain));
     } else if (entry) {
       const tag = entry[1] ? "ul" : "ol";
       if (!list || list.localName !== tag) {
@@ -3045,7 +3046,7 @@ function markdown(text, mediaOpts) {
         list = el(tag);
         root.append(list);
       }
-      list.append(inline(el("li"), entry[2]));
+      list.append(inline(el("li"), entry[2], plain));
     } else if (!line.trim()) {
       flush();
     } else {
@@ -10956,7 +10957,7 @@ function showPrDetail(data) {
       if (ans.skipped > 0) card.append(el("p", "meta", `Findings left out: ${ans.skipped}`));
       if (ans.question) card.append(el("p", "pr-question-text", ans.question));
       const shaped = ans.action === "explain" || ans.action === "ask";
-      card.append(shaped ? markdown((ans.text || "").replaceAll("](", "] (")) : el("p", "pr-plain-text", ans.text || ""));
+      card.append(shaped ? markdown(ans.text || "", { plainLinks: true }) : el("p", "pr-plain-text", ans.text || ""));
       const foot = el("div", "pr-answer-foot");
       if (ans.action === "describe") {
         foot.append(button("Copy", "pr-pill-btn", () => {

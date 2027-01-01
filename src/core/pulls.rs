@@ -355,6 +355,17 @@ impl Core {
         });
     }
 
+    pub fn fix_in_new_copy(self: &Arc<Self>, thread: &str, pr: &Pr, finding: &str) {
+        self.edit(thread, |t| {
+            t.harness.pull = PullWatch {
+                number: pr.number,
+                fixing: Some(Fixing { turn: t.turn + 1, from: (!pr.fork).then(|| pr.head.clone()), merge: false }),
+                ..Default::default()
+            };
+        });
+        self.send(thread, &crate::github::finding_request(pr.number, finding));
+    }
+
     fn fix(self: &Arc<Self>, thread: &str, dir: &str, pr: &Pr, logs: bool, auto: bool) -> bool {
         if self.run_pull(thread, |run| run.merging || std::mem::replace(&mut run.preparing, true)) {
             if !auto {

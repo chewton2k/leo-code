@@ -4062,7 +4062,7 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                 "stale": answer.head != pull.pr.head,
                 "cut": answer.cut,
                 "question": answer.question,
-                "text": answer.text,
+                "text": crate::github::clean_text(&answer.text, 32_000),
                 "skipped": answer.skipped,
                 "postedUrl": s.posted.get(&index),
                 "issues": issues,
