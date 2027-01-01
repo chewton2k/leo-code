@@ -1299,7 +1299,7 @@ fn permission(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, cal
     let verdict = judged(&who, name, &shared, &fields, &cwd, crate::gate::Bounds::new(&cwd, &core.reach(id).open).closed(core.runs_foreign_code(id)), free);
     let command = fields["command"].as_str().filter(|cmd| !cmd.trim().is_empty());
     let unsandboxed = fields["dangerouslyDisableSandbox"] == true;
-    let known = command.map(|cmd| ShellCommand { provider: Provider::Agy, command: cmd.into(), cwd, outside_sandbox: unsandboxed });
+    let known = command.map(|cmd| ShellCommand { provider: Provider::Agy, command: cmd.into(), cwd: cwd.clone(), outside_sandbox: unsandboxed });
     let pending = Pending {
         id: request.clone(),
         tool: tool.to_string(),
@@ -1327,6 +1327,7 @@ fn permission(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, cal
         Some(cmd) => format!("{NEEDS_APPROVAL}{why}\n{}{}", truncate(cmd, 8192), if unsandboxed { "\n(outside the sandbox)" } else { "" }),
         None => pending.title.clone(),
     };
+    item.diff = crate::asked::Edit::of_tool(&shared, &fields, &cwd, why).map_or_else(String::new, |edit| edit.saved());
     present(core, id, p, turn, pending, item, known);
 }
 

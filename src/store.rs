@@ -263,6 +263,7 @@ impl Store {
         let _ = fs::create_dir_all(dir.join("logs"));
         let _ = fs::create_dir_all(dir.join("memory"));
         let _ = fs::create_dir_all(dir.join("pr-findings"));
+        let _ = fs::create_dir_all(dir.join("viewed"));
         prune_logs(&dir);
         prune_state_backups(&dir);
         let tx = WriteQueue::new();
@@ -549,6 +550,7 @@ impl Store {
                     if let Kind::Approval { answer: answer @ None, .. } = &mut item.kind {
                         waiting = true;
                         *answer = Some(false);
+                        item.diff.clear();
                     }
                     Some(item)
                 }
@@ -798,6 +800,22 @@ impl Store {
 
     pub(crate) fn remove_pr_findings(&self, project: &str) {
         if let Some(path) = self.project_json_path("pr-findings", project) {
+            self.tx.send(Job::Remove(path));
+        }
+    }
+
+    pub(crate) fn read_viewed(&self, project: &str) -> Option<Vec<u8>> {
+        fs::read(self.project_json_path("viewed", project)?).ok()
+    }
+
+    pub(crate) fn save_viewed(&self, project: &str, bytes: Vec<u8>) {
+        if let Some(path) = self.project_json_path("viewed", project) {
+            self.tx.send(Job::Write(path, bytes, Durability::Full));
+        }
+    }
+
+    pub(crate) fn remove_viewed(&self, project: &str) {
+        if let Some(path) = self.project_json_path("viewed", project) {
             self.tx.send(Job::Remove(path));
         }
     }

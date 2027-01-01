@@ -334,6 +334,7 @@ let changesFixing = false;
 let changesFixingThread = "";
 let changesErrorShown = false;
 const changesOpenFiles = new Map();
+const changesSpacing = new Set();
 const changesOpenLogs = new Set();
 const changesCheckLogs = new Map();
 let filesData = null;
@@ -683,6 +684,7 @@ function applyLook() {
   if (accent && accent !== "default") root.dataset.accent = accent;
   else delete root.dataset.accent;
   root.dataset.codeWrap = codeWrap ? "on" : "off";
+  root.dataset.diff = macLook.diffBlue ? "blue" : "green";
   root.style.setProperty("--text-size", `${Math.min(22, Math.max(13, textSize))}px`);
   const cs = CODE_SIZES.find(([k]) => k === codeSize)?.[2] || 13;
   root.style.setProperty("--code-size", `${cs}px`);
@@ -699,6 +701,7 @@ function followMac(data) {
     strength: data.backgroundStrength || macLook.strength || "normal",
     accent: data.accent || macLook.accent || "default",
     motion: data.theme ? Boolean(data.reduceMotion) : Boolean(macLook.motion),
+    diffBlue: data.theme ? Boolean(data.diffBlue) : Boolean(macLook.diffBlue),
     steerMidTurn: typeof data.steerMidTurn === "boolean" ? data.steerMidTurn : Boolean(macLook.steerMidTurn),
   };
   if (JSON.stringify(next) === JSON.stringify(macLook)) return;
@@ -2904,7 +2907,7 @@ function loadMedia(threadId, itemId, entry) {
     const why = `Stays on ${macShortName(macInfo(activeMac())?.name) || "the other Mac"}`;
     return { error: true, ready: true, why, promise: Promise.resolve() };
   }
-  const key = `${threadId}:${itemId}:${entry.index}`;
+  const key = entry.from || `${threadId}:${itemId}:${entry.index}`;
   const cached = mediaCache.get(key);
   if (cached) return cached;
   if (mediaCache.size >= MEDIA_CACHE_CAP) {
@@ -2914,7 +2917,7 @@ function loadMedia(threadId, itemId, entry) {
     mediaCache.delete(oldestKey);
   }
   const slot = { key, kind: entry.kind, url: "", html: "", error: false, ready: false, promise: null };
-  slot.promise = authed(`/api/threads/${encodeURIComponent(threadId)}/media/${encodeURIComponent(itemId)}/${entry.index}`, {})
+  slot.promise = authed(entry.from || `/api/threads/${encodeURIComponent(threadId)}/media/${encodeURIComponent(itemId)}/${entry.index}`, {})
     .then(async (res) => {
       if (res.status === 401) {
         signedOut();
@@ -2936,6 +2939,106 @@ function loadMedia(threadId, itemId, entry) {
     });
   mediaCache.set(key, slot);
   return slot;
+}
+
+function sameButSpacing(lines, olds, news) {
+  const bare = (at) => {
+    const text = lines[at][1];
+    return text.startsWith("[redacted") || text.includes("\n") ? null : text.replace(/[ \t]/g, "");
+  };
+  const left = olds.map(bare);
+  const right = news.map(bare);
+  const equal = (a, b) => left[a] !== null && left[a] === right[b];
+  const found = [];
+  if (left.length * right.length > 40000) {
+    for (let at = 0; at < Math.min(left.length, right.length); at += 1) if (equal(at, at)) found.push([at, at]);
+    return found;
+  }
+  const best = Array.from({ length: left.length + 1 }, () => new Array(right.length + 1).fill(0));
+  for (let a = left.length - 1; a >= 0; a -= 1) {
+    for (let b = right.length - 1; b >= 0; b -= 1) {
+      best[a][b] = equal(a, b) ? best[a + 1][b + 1] + 1 : Math.max(best[a + 1][b], best[a][b + 1]);
+    }
+  }
+  for (let a = 0, b = 0; a < left.length && b < right.length;) {
+    if (equal(a, b)) found.push([a++, b++]);
+    else if (best[a + 1][b] >= best[a][b + 1]) a += 1;
+    else b += 1;
+  }
+  return found;
+}
+
+function withoutSpacing(lines) {
+  const out = [];
+  let hidden = 0;
+  let hunk = { at: 0, joined: 0, changed: 0 };
+  const close = () => {
+    if (hunk.joined > 0 && hunk.joined * 2 === hunk.changed) out.splice(hunk.at, out.length - hunk.at, ["fold", ""]);
+  };
+  for (let at = 0; at < lines.length;) {
+    const kind = lines[at][0];
+    if (kind === "h") {
+      close();
+      hunk = { at: out.length, joined: 0, changed: 0 };
+    }
+    if (kind !== "m" && kind !== "p") {
+      out.push(lines[at]);
+      at += 1;
+      continue;
+    }
+    const olds = [];
+    const news = [];
+    while (lines[at]?.[0] === "m") olds.push(at++);
+    while (lines[at]?.[0] === "p") news.push(at++);
+    let a = 0;
+    let b = 0;
+    const upTo = (nextOld, nextNew) => {
+      while (a < nextOld) out.push(lines[olds[a++]]);
+      while (b < nextNew) out.push(lines[news[b++]]);
+    };
+    for (const [old, fresh] of sameButSpacing(lines, olds, news)) {
+      upTo(old, fresh);
+      out.push(["c", lines[news[fresh]][1]]);
+      a += 1;
+      b += 1;
+      hidden += 1;
+      hunk.joined += 1;
+    }
+    upTo(olds.length, news.length);
+    hunk.changed += olds.length + news.length;
+  }
+  close();
+  return { lines: out, hidden };
+}
+
+function changePictures(data, index, file) {
+  const wrap = el("div", "change-pictures");
+  const thread = current;
+  const load = () => {
+    if (wrap.childElementCount) return;
+    for (const [at, side] of ["before", "after"].entries()) {
+      if (!file.picture[at]) continue;
+      const name = at ? "After" : "Before";
+      const box = el("figure", "change-picture");
+      const spot = el("div", "media-placeholder is-loading");
+      box.append(el("figcaption", "", name), spot);
+      wrap.append(box);
+      const from = `/api/threads/${thread}/picture/${data.scope}/${index}/${side}?key=${file.viewed}`;
+      const slot = loadMedia(thread, "", { kind: "image", from });
+      slot.promise.then(() => {
+        if (!slot.url) {
+          spot.classList.remove("is-loading");
+          spot.textContent = slot.why || "Can't show this picture";
+          return;
+        }
+        const img = el("img");
+        img.alt = `${name}, ${file.path}`;
+        img.src = slot.url;
+        spot.replaceWith(img);
+      });
+    }
+  };
+  return { wrap, load };
 }
 
 function mediaZoomLabel() {
@@ -3362,6 +3465,46 @@ async function reply(item, body, control, thread = current, macId = activeMac())
   for (const other of controls) other.disabled = true;
   const applied = await act(thread, "approvals/" + encodeURIComponent(item.id), body, item.id, { 409: "That was already answered or has expired." }, macId);
   if (!applied) for (const other of controls) other.disabled = false;
+}
+
+function viewedTicks(data) {
+  return Array.isArray(data.ticks) ? data.ticks : [];
+}
+
+function viewedCount(data, keys) {
+  const all = keys.filter(Boolean);
+  if (all.length === 0) return null;
+  const seen = all.filter((key) => viewedTicks(data).includes(key)).length;
+  return el("span", "viewed-count", seen === all.length ? "All viewed" : `${seen} of ${all.length} viewed`);
+}
+
+function viewedRow(row, data, key, path, redraw) {
+  if (!key) return row;
+  const on = viewedTicks(data).includes(key);
+  const thread = current;
+  const box = button("", "viewed-box", async () => {
+    const before = viewedTicks(data);
+    data.ticks = on ? before.filter((one) => one !== key) : [...before, key];
+    redraw(!on);
+    try {
+      await apiAction(`/api/threads/${thread}/viewed`, { key, on: !on });
+    } catch (error) {
+      data.ticks = before;
+      if (error?.status === 401) return signedOut();
+      if (current === thread) redraw(on);
+      note("Could not save the tick.", "error");
+    }
+  });
+  box.setAttribute("role", "checkbox");
+  box.setAttribute("aria-checked", String(on));
+  box.setAttribute("aria-label", `Viewed ${path}`);
+  box.disabled = !may("send");
+  const mark = el("span", "viewed-mark");
+  if (on) mark.append(icon("check", "viewed-check"));
+  box.append(mark);
+  const line = el("div", "viewed-row" + (on ? " is-viewed" : ""));
+  line.append(row, box);
+  return line;
 }
 
 function sectionLabel(text, opts) {
@@ -6176,6 +6319,32 @@ function splitApprovalDetail(detail) {
   return { reason: "", command: raw };
 }
 
+function diffLines(lines, className = "") {
+  const box = el("pre", `tinted ${className}`.trim());
+  for (const line of lines) {
+    const sign = line[0];
+    box.append(el("span", sign === "+" ? "is-add" : sign === "-" ? "is-del" : "", line || " "));
+  }
+  return box;
+}
+
+function askedEdit(card, edit) {
+  const reason = el("p", "approval-reason", edit.reason);
+  if (edit.folder) reason.append(" ", el("span", "approval-folder", `Also allows more edits in ${edit.folder}`));
+  card.append(reason);
+  for (const file of edit.files) {
+    const head = el("div", "asked-file");
+    const counts = el("span", "diff-counts");
+    if (file.added) counts.append(el("span", "add", `+${file.added.toLocaleString("en-US")}`));
+    if (file.removed) counts.append(el("span", "del", `−${file.removed.toLocaleString("en-US")}`));
+    head.append(el("span", "asked-path", file.path), counts);
+    card.append(head);
+    if (file.note) card.append(el("p", "approval-reason", file.note));
+    if (file.lines.length) card.append(diffLines(file.lines));
+  }
+  if (edit.more) card.append(el("p", "approval-folder", `${edit.more.toLocaleString("en-US")} more line${edit.more === 1 ? "" : "s"} not shown`));
+}
+
 function approval(item, thread = current, macId = activeMac(), compact = false) {
   const card = el("section", item.waiting ? "card approval open" : "card approval");
   if (compact) card.classList.add("inline-approval");
@@ -6199,12 +6368,13 @@ function approval(item, thread = current, macId = activeMac(), compact = false) 
     head.append(icoWrap, el("span", "", approvalTitle(item.text, who)));
     card.append(head);
   }
-  if (item.detail) {
+  if (item.edit) {
+    askedEdit(card, item.edit);
+  } else if (item.detail) {
     const { reason, command } = splitApprovalDetail(item.detail);
     if (reason) card.append(el("p", "approval-reason", reason));
     if (command) card.append(el("pre", "", command));
   }
-  if (item.diff) card.append(el("pre", "", item.diff));
   if (item.locked) {
     const where = isRemoteMac(macId) ? macInfo(macId)?.name || "that Mac" : "your Mac";
     card.append(el("p", "meta", `Answer this on ${where}`));
@@ -6466,7 +6636,7 @@ function toolFold(item, insideGroup) {
     head.append(el("span", "tool-label", firstLine), icon("chevronDown", "tool-chevron"));
     const body = el("div", "tool-collapse");
     const inner = el("div", "tool-collapse-inner");
-    inner.append(el("pre", "", item.diff || item.detail));
+    inner.append(item.diff ? diffLines(item.diff.split("\n")) : el("pre", "", item.detail));
     body.append(inner);
     const startOpen = unfolded.has(item.id) || (look().tools === "open" && !foldedTools.has(item.id));
     bindDisclosure(fold, head, item.id, body, startOpen);
@@ -9071,8 +9241,9 @@ function filesHash(thread, dir) {
   return dir ? base + "&dir=" + encodeURIComponent(dir) : base;
 }
 
-function fileHash(thread, path) {
-  return "file=" + encodeURIComponent(decodeURIComponent(thread)) + "&path=" + encodeURIComponent(path);
+function fileHash(thread, path, line) {
+  const base = "file=" + encodeURIComponent(decodeURIComponent(thread)) + "&path=" + encodeURIComponent(path);
+  return line ? base + "&line=" + line : base;
 }
 
 function syncFileBar(data) {
@@ -9104,7 +9275,7 @@ function renderFilesList(entries, query, more, depth = 0) {
   if (!entries.length) {
     frag.append(
       stateCard(
-        query ? "No matching files" : "No files here",
+        query ? "No matches" : "No files here",
         query ? "Try a different search. Ignored and secret files are hidden." : "Ignored and secret files are hidden.",
         stateIcon("file"),
       ),
@@ -9158,6 +9329,49 @@ function renderFilesList(entries, query, more, depth = 0) {
   return frag;
 }
 
+function withWord(text, word) {
+  const code = el("span", "found-text");
+  const lower = text.toLowerCase();
+  const at = lower.length === text.length ? lower.indexOf(word.toLowerCase()) : -1;
+  if (at < 0) {
+    code.textContent = text;
+    return code;
+  }
+  code.append(text.slice(0, at), el("mark", "", text.slice(at, at + word.length)), text.slice(at + word.length));
+  return code;
+}
+
+function foundLines(lines, query, more) {
+  const block = el("div", "found-lines");
+  block.append(sectionLabel("In files"));
+  const card = el("div", "files-list");
+  let shownPath = "";
+  for (const hit of lines) {
+    if (hit.path !== shownPath) {
+      shownPath = hit.path;
+      const head = el("div", "found-file");
+      head.append(icon("file", "glyph"), el("span", "name", hit.name));
+      if (hit.dir) head.append(el("span", "meta meta-clip", hit.dir));
+      card.append(head);
+    }
+    const row = button("", "found-line", () => go(fileHash(current, hit.path, hit.line)));
+    row.setAttribute("aria-label", `${hit.path}, line ${hit.line}: ${hit.text}`);
+    row.append(el("span", "file-ln", String(hit.line)), withWord(hit.text, query));
+    card.append(row);
+  }
+  block.append(card);
+  if (more) block.append(el("p", "files-footnote", "More matches. Type more to narrow."));
+  return block;
+}
+
+function filesNodes(data) {
+  const entries = Array.isArray(data.entries) ? data.entries : [];
+  const lines = Array.isArray(data.lines) ? data.lines : [];
+  const nodes = entries.length || !lines.length ? [renderFilesList(entries, data.query || "", Boolean(data.more))] : [];
+  if (lines.length) nodes.push(foundLines(lines, data.query || "", Boolean(data.linesMore)));
+  return nodes;
+}
+
 function filesLoading(searching) {
   const rows = loadingRows(searching ? "file-search" : "file");
   if (!searching) {
@@ -9200,7 +9414,7 @@ async function fetchFilesResults(q) {
     if (seq !== filesReqSeq || view.name !== "files" || current !== thread || filesDir !== dir) return;
     filesData = data;
     if (filesResultsEl) {
-      filesResultsEl.replaceChildren(renderFilesList(Array.isArray(data.entries) ? data.entries : [], data.query || "", Boolean(data.more)));
+      filesResultsEl.replaceChildren(...filesNodes(data));
     }
   } catch (error) {
     if (seq !== filesReqSeq || view.name !== "files" || current !== thread || filesDir !== dir) return;
@@ -9221,10 +9435,10 @@ function showFiles(data) {
     const input = document.createElement("input");
     input.type = "search";
     input.className = "files-search";
-    input.placeholder = "Search files";
+    input.placeholder = "Find files or words…";
     input.autocomplete = "off";
     input.autocapitalize = "none";
-    input.setAttribute("aria-label", "Search files");
+    input.setAttribute("aria-label", "Find files or words");
     input.value = filesQuery;
     input.hidden = !filesQuery;
     filesSearchBtn.setAttribute("aria-expanded", String(!input.hidden));
@@ -9240,8 +9454,7 @@ function showFiles(data) {
   }
   filesSearchBtn.hidden = false;
   headerActions.hidden = false;
-  const entries = Array.isArray(data.entries) ? data.entries : [];
-  filesResultsEl.replaceChildren(renderFilesList(entries, data.query || "", Boolean(data.more)));
+  filesResultsEl.replaceChildren(...filesNodes(data));
 }
 
 function showFile(data) {
@@ -9251,8 +9464,8 @@ function showFile(data) {
   if (data.dir) subParts.push(data.dir);
   subParts.push("read only");
   subtitle(subParts.join(" · "));
-  const drawKey = "file:" + JSON.stringify([current, data.path, data.size, data.binary, data.cut, data.redacted, data.readonly]);
-  draw(data, () => {
+  const drawKey = "file:" + JSON.stringify([current, data.path, data.size, data.binary, data.cut, data.redacted, data.readonly, view.line]);
+  const drawn = draw(data, () => {
     const nodes = [];
     if (data.binary) {
       nodes.push(stateCard("Binary file", "This file cannot be shown as text on your phone.", stateIcon("file")));
@@ -9273,13 +9486,14 @@ function showFile(data) {
     viewer.setAttribute("role", "region");
     viewer.setAttribute("aria-label", data.name || "File contents");
     for (let i = 0; i < lines.length; i += 1) {
-      const row = el("div", "file-line");
+      const row = el("div", i + 1 === view.line ? "file-line is-found" : "file-line");
       row.append(el("span", "file-ln", String(i + 1)), el("span", "file-code", lines[i]));
       viewer.append(row);
     }
     nodes.push(viewer);
     return nodes;
   }, drawKey);
+  if (drawn) content.querySelector(".file-line.is-found")?.scrollIntoView({ block: "center" });
   syncFileBar(data);
 }
 
@@ -9356,7 +9570,7 @@ function showChanges(data) {
   const done = committed && committed.thread === current ? committed : null;
   const canDiscard = may("approve") && !data.gitBlocked;
   const scope = data.scope || "thread";
-  const drawKey = "changes:" + JSON.stringify([current, data, done, canDiscard]);
+  const drawKey = "changes:" + JSON.stringify([current, data, done, canDiscard, recall("leo-spacing").hide, [...changesSpacing]]);
   draw(data, () => {
     const browse = el("section", "block");
     const all = el("div", "group");
@@ -9496,11 +9710,25 @@ function showChanges(data) {
 
     if (files.length > 0) {
       const fileSection = el("section", "block");
-      fileSection.append(sectionLabel("Files", { count: files.length + filesMore }));
+      const quiet = Boolean(recall("leo-spacing").hide);
+      const calm = files.map((file) => withoutSpacing(Array.isArray(file.lines) ? file.lines : []));
+      const side = el("span", "files-tools");
+      if (quiet || calm.some((one) => one.hidden > 0)) {
+        const toggle = button(quiet ? "Show spacing" : "Hide spacing", "files-spacing", () => {
+          store("leo-spacing", { hide: !quiet });
+          changesSpacing.clear();
+          showChanges(data);
+        });
+        toggle.setAttribute("aria-label", quiet ? "Show spacing changes" : "Hide spacing changes");
+        side.append(toggle);
+      }
+      const seen = viewedCount(data, files.map((f) => f.viewed));
+      if (seen) side.append(seen);
+      fileSection.append(sectionLabel("Files", { count: files.length + filesMore, right: side.childElementCount ? side : null }));
       const card = el("div", "group");
       for (const [index, file] of files.entries()) {
         const fileKey = (file.staged ? "s:" : "u:") + file.path;
-        const isOpen = changesOpenFiles.get(fileKey) ?? index === 0;
+        const isOpen = changesOpenFiles.get(fileKey) ?? (index === 0 && !viewedTicks(data).includes(file.viewed));
         const row = button("", "row");
         row.setAttribute("aria-expanded", String(isOpen));
         const [, name] = splitFilePath(file.path);
@@ -9515,15 +9743,27 @@ function showChanges(data) {
 
         const diff = el("div", "diff-view");
         if (Array.isArray(file.lines) && file.lines.length > 0) {
-          for (const [kind, text] of file.lines) {
+          const real = !quiet || changesSpacing.has(fileKey);
+          if (!real && /(^|\/)makefile$|\.(py|ya?ml|mk)$/i.test(file.path)) diff.append(el("div", "diff-note is-warn", "Spacing matters in this file"));
+          for (const [kind, text] of real ? file.lines : calm[index].lines) {
+            if (kind === "fold") {
+              diff.append(button("Only spacing changed \u00b7 Show", "diff-fold", () => {
+                changesSpacing.add(fileKey);
+                showChanges(data);
+              }));
+              continue;
+            }
             const cls = kind === "p" ? "diff-line is-add" : kind === "m" ? "diff-line is-del" : kind === "h" ? "diff-line is-hunk" : "diff-line";
             diff.append(el("div", cls, text || " "));
           }
         }
-        if (file.note) diff.append(el("div", "diff-note", file.note));
-        if (!file.lines?.length && !file.note) diff.append(el("div", "diff-note", "No textual diff."));
+        const pictures = file.picture && file.viewed ? changePictures(data, index, file) : null;
+        if (isOpen) pictures?.load();
+        if (file.note && !(pictures && file.note === "Binary file changed")) diff.append(el("div", "diff-note", file.note));
+        if (!file.lines?.length && !file.note && !pictures) diff.append(el("div", "diff-note", "No textual diff."));
         const body = el("div", "change-file-body");
-        body.append(diff);
+        if (diff.childElementCount) body.append(diff);
+        if (pictures) body.append(pictures.wrap);
         const actions = el("div", "actions change-file-actions");
         if (may("send") && !data.readonly) actions.append(button("Comment", "", () => {
           const existing = (unsent.get(current) || "").trimEnd();
@@ -9536,10 +9776,14 @@ function showChanges(data) {
         const fold = makeFold(isOpen, body);
         row.addEventListener("click", () => {
           const next = row.getAttribute("aria-expanded") !== "true";
+          if (next) pictures?.load();
           changesOpenFiles.set(fileKey, next);
           toggleFold(row, fold, turn, next);
         });
-        card.append(row, fold);
+        card.append(viewedRow(row, data, file.viewed, file.path, (viewed) => {
+          changesOpenFiles.set(fileKey, !viewed);
+          if (view.name === "changes" && changesData === data) showChanges(data);
+        }), fold);
       }
       if (filesMore > 0) {
         card.append(el("div", "diff-note files-more", `Showing first ${files.length} files (${filesMore} more not shown).`));
@@ -10155,6 +10399,7 @@ function effectiveReviewFiles(rev) {
     removed: Number(f.removed) || 0,
     lines: Array.isArray(f.lines) ? f.lines : [],
     nums: Array.isArray(f.nums) ? f.nums : [],
+    viewed: String(f.viewed || ""),
   })) : [];
   const comments = Array.isArray(rev?.comments) ? rev.comments : [];
   for (const c of comments) {
@@ -10595,7 +10840,7 @@ function reviewFlatFile(file, comments, opts) {
     counts.append(el("span", "add", `+${file.added}`), el("span", "del", `\u2212${file.removed}`));
     head.append(counts);
   }
-  wrap.append(head);
+  wrap.append(opts.tick ? opts.tick(head) : head);
   if (open) {
     const body = el("div", "rv-flat-code");
     reviewDiffRows(body, file, comments.filter((c) => opts.notesOpen || c.severity !== "low"), opts.isSent, (c) => {
@@ -10738,13 +10983,20 @@ function showReview(data) {
       if (reviewNotesOpen) page.append(...notes.map(finding));
     }
     if (!isFailed && files.length > 0) {
-      page.append(el("div", "rv-flat-label", "Files"));
+      const label = el("div", "rv-flat-label", "Files");
+      const count = viewedCount(data, files.map((f) => f.viewed));
+      if (count) label.append(count);
+      page.append(label);
       for (const f of files) {
         page.append(reviewFlatFile(f, comments.filter((c) => c.path === f.path), {
           notesOpen: reviewNotesOpen,
           open: reviewOpenFiles.get(f.path),
           isRunning,
           isSent,
+          tick: (row) => viewedRow(row, data, f.viewed, f.path, (viewed) => {
+            reviewOpenFiles.set(f.path, !viewed);
+            if (view.name === "review" && reviewData === data) redraw();
+          }),
           onToggle: (next) => {
             reviewOpenFiles.set(f.path, next);
             redraw();
@@ -11787,7 +12039,7 @@ function parse(hash) {
   if (hash.get("run")) return { name: "run", arg: encodeURIComponent(hash.get("run")), mac: "" };
   if (hash.get("terminal")) return { name: "terminal", arg: encodeURIComponent(hash.get("terminal")), mac: "" };
   if (hash.get("files")) return { name: "files", arg: encodeURIComponent(hash.get("files")), dir: hash.get("dir") || "", mac: "" };
-  if (hash.get("file")) return { name: "file", arg: encodeURIComponent(hash.get("file")), path: hash.get("path") || "", mac: "" };
+  if (hash.get("file")) return { name: "file", arg: encodeURIComponent(hash.get("file")), path: hash.get("path") || "", line: Number(hash.get("line")) || 0, mac: "" };
   if (hash.get("pulls")) return { name: "pulls", arg: encodeURIComponent(hash.get("pulls")), mac: "" };
   if (hash.get("pr")) return { name: "pr", arg: encodeURIComponent(hash.get("pr")), number: Number(hash.get("n")) || 0, mac: "" };
   if (hash.get("review")) return { name: "review", arg: encodeURIComponent(hash.get("review")), item: hash.get("i") || "", mac: "" };
@@ -11896,6 +12148,7 @@ function route() {
     changesFixingThread = "";
     changesErrorShown = false;
     changesOpenFiles.clear();
+    changesSpacing.clear();
     changesOpenLogs.clear();
     changesCheckLogs.clear();
     prDraft = { title: "", body: "" };
@@ -12062,7 +12315,7 @@ function route() {
       content.replaceChildren(...(preview ? [preview] : []));
     }
     if (prevView.name !== view.name || prevView.arg !== view.arg) {
-      if (!chatView) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
+      if (!chatView && !view.line) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
     }
   } else if (pairing) {
     byId("title").textContent = "Leo Code";

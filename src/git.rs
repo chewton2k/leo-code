@@ -1,18 +1,22 @@
 use crate::state::MergeMethod;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const DIFF_CAP: usize = 1 << 20;
-const READ_CAP: usize = 16 << 20;
+pub(crate) const READ_CAP: usize = 16 << 20;
 const PREVIEW_CAP: u64 = 64 * 1024;
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
-const CUT_NOTE: &str = "Diff too large to show in full. Whole-file actions include the changes not shown";
+pub(crate) const BINARY_NOTE: &str = "Binary file changed";
+pub(crate) const CUT_NOTE: &str = "Diff too large to show in full. Whole-file actions include the changes not shown";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileChange {
@@ -30,6 +34,173 @@ pub struct FileChange {
     pub hunks: Vec<Vec<u8>>,
     pub note: Option<&'static str>,
     pub header: Vec<String>,
+    pub digest: u64,
+    pub blob: String,
+    pub viewed: String,
+}
+
+impl FileChange {
+    pub fn by_blob(&mut self) {
+        let mut mark = DefaultHasher::new();
+        self.blob_key().hash(&mut mark);
+        self.digest = if self.blob.is_empty() { 0 } else { mark.finish() };
+    }
+
+    pub fn blob_key(&self) -> String {
+        let short = |id: &str| id.chars().take(7).collect::<String>();
+        match self.blob.split_once("..") {
+            Some((before, after)) => format!("{}..{}", short(before), short(after)),
+            None => self.blob.clone(),
+        }
+    }
+}
+
+pub(crate) fn versions(blob: &str) -> Option<[Option<&str>; 2]> {
+    let (before, after) = blob.split_once("..")?;
+    let id = |id: &str| (4..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit());
+    (id(before) && id(after)).then(|| [before, after].map(|id| Some(id).filter(|id| id.bytes().any(|b| b != b'0'))))
+}
+
+pub(crate) struct FileBytes {
+    pub size: u64,
+    pub bytes: Vec<u8>,
+}
+
+const PEEK: u64 = 256 * 1024;
+
+fn blob_bytes(cwd: &str, id: &str, most: u64) -> Option<FileBytes> {
+    let run = |args: &[&str], cap| {
+        let mut command = Command::new("git");
+        command.args(["--no-optional-locks", "-c", NO_HOOKS, "cat-file"]).args(args).env("GIT_TERMINAL_PROMPT", "0").env("GIT_NO_LAZY_FETCH", "1");
+        timed(command, cwd, "git cat-file", READ_TIMEOUT, Some(cap)).ok()
+    };
+    versions(&format!("{id}..{id}"))?;
+    let size: u64 = String::from_utf8(run(&["-s", id], 64)?).ok()?.trim().parse().ok()?;
+    let bytes = run(&["blob", id], if size > most { PEEK } else { size + 1 } as usize)?;
+    Some(FileBytes { size, bytes })
+}
+
+pub(crate) fn version_bytes(root: &str, path: &str, id: &str, disk: bool, most: u64) -> Option<FileBytes> {
+    disk.then(|| disk_bytes(&Path::new(root).join(path), most)).flatten().or_else(|| blob_bytes(root, id, most))
+}
+
+fn disk_bytes(path: &Path, most: u64) -> Option<FileBytes> {
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+    let meta = file.metadata().ok().filter(|meta| meta.is_file())?;
+    let size = meta.len();
+    let mut bytes = Vec::new();
+    file.take(if size > most { PEEK } else { most }).read_to_end(&mut bytes).ok()?;
+    Some(FileBytes { size, bytes })
+}
+
+fn line_mark(mark: &mut DefaultHasher, sign: u8, rest: &str) {
+    mark.write_u8(sign);
+    rest.hash(mark);
+}
+
+fn added_digest(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut mark = DefaultHasher::new();
+    line_mark(&mut mark, b'@', "");
+    for line in text.split_terminator('\n') {
+        line_mark(&mut mark, b'+', line);
+    }
+    if !text.ends_with('\n') {
+        line_mark(&mut mark, b'\\', "");
+    }
+    mark.finish()
+}
+
+static DISK_MARKS: Mutex<BTreeMap<String, (u64, String)>> = Mutex::new(BTreeMap::new());
+
+fn disk_mark(root: &str, file: &FileChange) -> String {
+    format!("{root}/{}/{}", file.path, file.seen)
+}
+
+fn remember_mark(root: &str, file: &FileChange) {
+    const MOST: usize = 4096;
+    let mut marks = DISK_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    if marks.len() >= MOST {
+        marks.clear();
+    }
+    marks.insert(disk_mark(root, file), (file.digest, file.blob.clone()));
+}
+
+fn mark_disk(root: &str, files: &mut [FileChange]) {
+    const AT_ONCE: usize = 500;
+    let mut ask = vec![];
+    for (at, f) in files.iter_mut().enumerate().filter(|(_, f)| f.digest == 0 && f.blob.is_empty() && !f.seen.is_empty()) {
+        if f.status == 'D' {
+            f.blob = "deleted".into();
+            continue;
+        }
+        if let Some((digest, blob)) = DISK_MARKS.lock().unwrap_or_else(|e| e.into_inner()).get(&disk_mark(root, f)).cloned() {
+            (f.digest, f.blob) = (digest, blob);
+            continue;
+        }
+        let path = Path::new(root).join(&f.path);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.is_symlink() {
+            f.digest = std::fs::read_link(&path).map_or(0, |to| added_digest(&to.to_string_lossy()));
+        } else if !meta.is_file() {
+            continue;
+        } else if meta.len() > READ_CAP as u64 {
+            f.blob = f.seen.clone();
+        } else if f.untracked && f.note.is_none() && meta.len() > 0 {
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            f.digest = added_digest(&String::from_utf8_lossy(&bytes));
+        } else if ask.len() < AT_ONCE {
+            ask.push(at);
+            continue;
+        } else {
+            continue;
+        }
+        remember_mark(root, f);
+    }
+    if ask.is_empty() {
+        return;
+    }
+    let mut args = vec!["hash-object", "--no-filters", "--"];
+    args.extend(ask.iter().map(|&at| files[at].path.as_str()));
+    let Ok(ids) = git_timed(root, &args, READ_TIMEOUT) else { return };
+    let ids: Vec<&str> = ids.lines().collect();
+    if ids.len() != ask.len() {
+        return;
+    }
+    for (at, id) in ask.into_iter().zip(ids) {
+        files[at].blob = blob_mark(&files[at], id);
+        remember_mark(root, &files[at]);
+    }
+}
+
+fn mark_index(root: &str, files: &mut [FileChange]) {
+    const AT_ONCE: usize = 500;
+    let missing = |f: &FileChange| f.digest == 0 && f.blob.is_empty();
+    for f in files.iter_mut().filter(|f| f.status == 'D' && missing(f)) {
+        f.blob = "deleted".into();
+    }
+    let paths: Vec<String> = files.iter().filter(|f| missing(f)).take(AT_ONCE).map(|f| f.path.clone()).collect();
+    if paths.is_empty() {
+        return;
+    }
+    let mut args = vec!["ls-files", "-s", "-z", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let Ok(found) = git_timed(root, &args, READ_TIMEOUT) else { return };
+    let ids: HashMap<&str, &str> = found.split_terminator('\0').filter_map(|entry| {
+        let (about, path) = entry.split_once('\t')?;
+        Some((path, about.split(' ').nth(1)?))
+    }).collect();
+    for f in files.iter_mut().filter(|f| missing(f)) {
+        if let Some(id) = ids.get(f.path.as_str()) {
+            f.blob = blob_mark(f, id);
+        }
+    }
+}
+
+fn blob_mark(file: &FileChange, after: &str) -> String {
+    format!("{}..{after}", if matches!(file.status, 'A' | '?') { "0000000" } else { "" })
 }
 
 #[derive(Default)]
@@ -266,6 +437,7 @@ pub fn changes(cwd: &str) -> Result<Vec<FileChange>, String> {
             f.lines = d.lines;
             f.nums = d.nums;
             f.header = d.header;
+            (f.digest, f.blob) = (d.digest, d.blob);
         } else if f.status == 'A' || f.status == '?' {
             preview_new(cwd, f);
         }
@@ -276,18 +448,21 @@ pub fn changes(cwd: &str) -> Result<Vec<FileChange>, String> {
 fn preview_new(cwd: &str, f: &mut FileChange) {
     f.status = 'A';
     let path = Path::new(cwd).join(&f.path);
-    if let Some(bytes) = preview_prefix(&path) {
+    if let Some((bytes, whole)) = preview_prefix(&path) {
         let text = std::str::from_utf8(&bytes).unwrap_or_default();
         f.lines = text.lines().take(400).map(|l| format!("+{l}")).collect();
         f.nums = (1..=f.lines.len()).map(|n| (0, n)).collect();
         // shortcut: count lines in the preview prefix, count the whole file if exact totals are needed.
         f.added = text.lines().count();
+        if whole {
+            f.digest = added_digest(&String::from_utf8_lossy(&bytes));
+        }
     } else if path.is_file() && !path.is_symlink() {
-        f.note = Some("Binary file changed");
+        f.note = Some(BINARY_NOTE);
     }
 }
 
-fn preview_prefix(path: &Path) -> Option<Vec<u8>> {
+fn preview_prefix(path: &Path) -> Option<(Vec<u8>, bool)> {
     let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() {
@@ -303,7 +478,7 @@ fn preview_prefix(path: &Path) -> Option<Vec<u8>> {
             bytes.truncate(e.valid_up_to());
         }
     }
-    (!bytes.contains(&0)).then_some(bytes)
+    (!bytes.contains(&0)).then_some((bytes, meta.len() <= PREVIEW_CAP))
 }
 
 pub fn parse_porcelain(s: &str) -> Vec<FileChange> {
@@ -359,15 +534,19 @@ fn patch_path(path: &str, prefix: &str) -> Option<String> {
 
 pub fn parse_diff(s: &str) -> Vec<FileChange> {
     let mut out: Vec<FileChange> = vec![];
+    let mut marks: Vec<DefaultHasher> = vec![];
     let (mut old, mut new, mut in_hunk) = (0, 0, false);
-    for line in s.lines() {
+    for raw in s.split_inclusive('\n') {
+        let whole = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = if whole.len() < raw.len() { whole.strip_suffix('\r').unwrap_or(whole) } else { raw };
         if let Some(rest) = line.strip_prefix("diff --git ") {
             let path = rest.rsplit(" b/").next().unwrap_or(rest).to_string();
             out.push(FileChange { status: 'M', path, ..Default::default() });
+            marks.push(DefaultHasher::new());
             in_hunk = false;
             continue;
         }
-        let Some(f) = out.last_mut() else { continue };
+        let (Some(f), Some(mark)) = (out.last_mut(), marks.last_mut()) else { continue };
         // Inside a hunk "--- x" is a removed line, so only skip file headers before the first hunk.
         if !in_hunk
             && let Some((path, prefix)) =
@@ -379,8 +558,23 @@ pub fn parse_diff(s: &str) -> Vec<FileChange> {
             continue;
         }
         if !in_hunk && ["new file mode ", "deleted file mode ", "old mode ", "new mode ", "rename from ", "copy from ", "Binary files ", "GIT binary patch"].iter().any(|s| line.starts_with(s)) {
+            if ["old mode ", "new mode ", "rename from ", "copy from "].iter().any(|s| line.starts_with(s)) {
+                line_mark(mark, b'!', line);
+            }
             f.header.push(line.to_string());
             continue;
+        }
+        if !in_hunk && let Some((before, after)) = line.strip_prefix("index ").and_then(|ids| ids.split(' ').next()?.split_once("..")) {
+            f.blob = format!("{before}..{after}");
+            continue;
+        }
+        if in_hunk || line.starts_with("@@") {
+            match whole.as_bytes().first() {
+                Some(b'@') => line_mark(mark, b'@', ""),
+                Some(b'\\') => line_mark(mark, b'\\', ""),
+                Some(&sign @ (b'+' | b'-' | b' ')) => line_mark(mark, sign, &whole[1..]),
+                _ => {}
+            }
         }
         if line.starts_with("@@") {
             let n = |sign: char| -> Option<usize> {
@@ -406,6 +600,10 @@ pub fn parse_diff(s: &str) -> Vec<FileChange> {
             old += 1;
             new += 1;
         }
+    }
+    let nothing = DefaultHasher::new().finish();
+    for (f, mark) in out.iter_mut().zip(marks) {
+        f.digest = Some(mark.finish()).filter(|&found| found != nothing).unwrap_or(0);
     }
     out
 }
@@ -549,7 +747,7 @@ fn fill(files: &mut [FileChange], patch: &[u8], cut: bool) {
         let gitlink = header.iter().any(|h| h.lines().any(|l| l.ends_with(" 160000")));
         let whole_file_only = parts.len() > 1 || f.renamed_from.is_some() || gitlink || marked("old mode ") || f.note.is_some();
         if marked("Binary files ") {
-            f.note = Some("Binary file changed");
+            f.note = Some(BINARY_NOTE);
         }
         if last.as_ref() == Some(&f.path) {
             f.note = Some(CUT_NOTE);
@@ -560,11 +758,16 @@ fn fill(files: &mut [FileChange], patch: &[u8], cut: bool) {
             let Some(parsed) = parse_diff(&String::from_utf8_lossy(&text)).pop() else { continue };
             f.added += parsed.added;
             f.removed += parsed.removed;
+            f.digest = if f.digest == 0 { parsed.digest } else { f.digest.rotate_left(5) ^ parsed.digest };
+            f.blob.push_str(&parsed.blob);
             f.lines.extend(parsed.lines);
             f.nums.extend(parsed.nums);
             f.hunks.extend(section.hunks.iter().map(|hunk| {
                 if !whole_file_only && whole_hunk(hunk) { hunk.clone() } else { Vec::new() }
             }));
+        }
+        if last.as_ref() == Some(&f.path) {
+            f.by_blob();
         }
     }
 }
@@ -639,9 +842,11 @@ fn split_index(root: &str) -> Result<(Vec<FileChange>, Vec<FileChange>), String>
             f.note = Some("Commit the changes inside the submodule first");
         }
     }
+    mark_disk(root, &mut unstaged);
     if !staged.is_empty() {
         let (patch, cut) = diff_bytes(root, &["--cached"], &[], READ_TIMEOUT)?;
         fill(&mut staged, &patch, cut);
+        mark_index(root, &mut staged);
     }
     Ok((staged, unstaged))
 }
@@ -663,7 +868,11 @@ pub fn seen(root: &str, path: &str, renamed_from: Option<&str>) -> String {
 
 pub fn review_view(cwd: &str, thread: Option<ChangeView>) -> Result<ChangeView, String> {
     let root = git_timed(cwd, &["rev-parse", "--show-toplevel"], READ_TIMEOUT)?.trim_end_matches('\n').to_owned();
-    let (staged, unstaged) = split_index(&root)?;
+    let (mut staged, mut unstaged) = split_index(&root)?;
+    let repo = repo_identity(&root);
+    for files in [&mut staged, &mut unstaged] {
+        crate::viewed::stamp(&repo, files);
+    }
     let index = if staged.is_empty() { String::new() } else { staged_mark(&root)? };
     let all_files = staged.iter().chain(&unstaged).map(|f| &f.path).collect::<HashSet<_>>().len();
     let Some(thread) = thread else {
@@ -673,6 +882,7 @@ pub fn review_view(cwd: &str, thread: Option<ChangeView>) -> Result<ChangeView, 
     let in_index: HashSet<_> = staged.iter().flat_map(|f| std::iter::once(&f.path).chain(&f.renamed_from)).collect();
     let mut live: HashMap<_, _> = unstaged.into_iter().map(|f| (f.path.clone(), f)).collect();
     let files = thread.files.into_iter().filter_map(|mut saved| {
+        crate::viewed::stamp(&repo, std::slice::from_mut(&mut saved));
         let current = thread.committable.contains(&saved.path);
         match live.remove(&saved.path) {
             Some(now) if current => Some(now),
@@ -1160,6 +1370,11 @@ pub fn repo_url(cwd: &str) -> Option<String> {
         let url = rest.split(' ').next()?;
         canonical_repo_url(url)
     })
+}
+
+pub fn repo_identity(cwd: &str) -> String {
+    let local = || git_timed(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"], READ_TIMEOUT).ok();
+    repo_url(cwd).map(|url| url.to_lowercase()).or_else(local).unwrap_or_else(|| cwd.to_owned())
 }
 
 pub fn repos_in(folder: &str) -> Vec<String> {
@@ -2178,7 +2393,7 @@ fn lines_since(cwd: &str, base: &str) -> Result<RepoState, String> {
     }
     let new = git_timed(cwd, &["ls-files", "--others", "--exclude-standard", "-z"], READ_TIMEOUT)?;
     for path in new.split('\0').filter(|p| !p.is_empty()) {
-        let bytes = preview_prefix(&Path::new(cwd).join(path)).unwrap_or_default();
+        let (bytes, _) = preview_prefix(&Path::new(cwd).join(path)).unwrap_or_default();
         state.added += String::from_utf8_lossy(&bytes).lines().count();
         state.changed_at = state.changed_at.max(changed_at(path));
         state.files.push((path.into(), 'A'));
@@ -2265,8 +2480,13 @@ fn split_snap(snap: &str) -> (&str, Option<i64>) {
 pub fn changed_since(cwd: &str, snap: &str) -> Result<Vec<FileChange>, String> {
     let deadline = Instant::now() + ACTION_TIMEOUT;
     let (root, _index, now) = current(cwd, snap, deadline)?;
-    let (patch, _) = diff_bytes(&root, &[split_snap(snap).0, &now], &[], left(deadline))?;
-    Ok(parse_diff(&String::from_utf8_lossy(&patch)))
+    let (patch, cut) = diff_bytes(&root, &[split_snap(snap).0, &now], &[], left(deadline))?;
+    let mut files = parse_diff(&String::from_utf8_lossy(&patch));
+    if cut {
+        files.last_mut().into_iter().for_each(FileChange::by_blob);
+    }
+    crate::viewed::stamp(&repo_identity(&root), &mut files);
+    Ok(files)
 }
 
 pub fn edited_paths(cwd: &str, before: &str, after: &str, limit: Duration) -> Result<Vec<String>, String> {
@@ -2325,13 +2545,21 @@ pub fn thread_changes(
         let names = git_timed(cwd, &args, left(deadline))?;
         let mut args = vec!["diff", "--no-renames", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", before, after, "--"];
         args.extend(paths);
-        let mut diffs: HashMap<_, _> = parse_diff(&git_timed(cwd, &args, left(deadline))?).into_iter().map(|f| (f.path.clone(), f)).collect();
+        let text = git_timed(cwd, &args, left(deadline))?;
+        let mut parsed = parse_diff(&text);
+        if text.len() > DIFF_CAP / 2 {
+            parsed.last_mut().into_iter().for_each(FileChange::by_blob);
+        }
+        let mut diffs: HashMap<_, _> = parsed.into_iter().map(|f| (f.path.clone(), f)).collect();
         let mut entries = names.split_terminator('\0');
         let mut check = Vec::new();
         while let (Some(status), Some(path)) = (entries.next(), entries.next()) {
             let status = status.chars().next().unwrap_or('M');
             let mut file = diffs.remove(path).unwrap_or_else(|| FileChange { status, path: path.to_string(), ..Default::default() });
             file.status = status;
+            if file.digest == 0 && file.blob.is_empty() {
+                file.blob = after.to_owned();
+            }
             files.push(file);
             if pending.contains(path) {
                 if live.as_deref() == Some(after) || (status == 'D'
@@ -2564,6 +2792,108 @@ fn git_answer(root: &str, args: &[&str], limit: Duration) -> Result<(bool, Strin
         Some(code @ (0 | 1)) => Ok((code == 0, String::from_utf8_lossy(&stdout).into_owned())),
         _ => Err(String::from_utf8_lossy(&stderr).trim().to_string()),
     }
+}
+
+const GREP_FILE: usize = 20;
+const GREP_ALL: usize = 500;
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Hit {
+    pub(crate) path: String,
+    pub(crate) line: usize,
+    pub(crate) text: String,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Found {
+    pub(crate) hits: Vec<Hit>,
+    pub(crate) more: bool,
+}
+
+impl Found {
+    fn add(&mut self, hit: Hit) {
+        let in_file = self.hits.iter().rev().take_while(|had| had.path == hit.path).count();
+        if in_file == GREP_FILE || self.hits.len() == GREP_ALL {
+            self.more = true;
+        } else {
+            self.hits.push(hit);
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.more && self.hits.len() == GREP_ALL
+    }
+}
+
+pub(crate) fn grep(root: &str, words: &str, limit: Duration, stop: &AtomicBool) -> Found {
+    let mut command = Command::new("git");
+    command
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", NO_HOOKS, "-c", "grep.fallbackToNoIndex=false", "grep", "-n", "-I", "-z"])
+        .args(["--fixed-strings", "--ignore-case", "--untracked", "--no-recurse-submodules", "--no-textconv", "--no-color", "--no-column", "--no-full-name"])
+        .args(["--no-heading", "--no-break", "-e", words])
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("PATH", crate::env::login_path());
+    match crate::env::run_until(&mut command, limit, READ_CAP, stop) {
+        Ok((None, bytes)) => Found { more: true, ..grep_hits(&bytes) },
+        Ok((Some(status), bytes)) if matches!(status.code(), Some(0 | 1)) => grep_hits(&bytes),
+        _ => grep_files(root, words, limit, stop),
+    }
+}
+
+fn grep_hits(mut rest: &[u8]) -> Found {
+    let mut found = Found::default();
+    while let Some((hit, after)) = grep_hit(rest)
+        && !found.full()
+    {
+        found.add(hit);
+        rest = after;
+    }
+    found
+}
+
+fn grep_hit(bytes: &[u8]) -> Option<(Hit, &[u8])> {
+    let name = bytes.iter().position(|&b| b == 0)?;
+    let numbered = &bytes[name + 1..];
+    let digits = numbered.iter().take_while(|b| b.is_ascii_digit()).count();
+    let line = std::str::from_utf8(&numbered[..digits]).ok()?.parse().ok()?;
+    let text = numbered.get(digits + 1..)?;
+    let end = text.iter().position(|&b| b == b'\n')?;
+    let lossy = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    Some((Hit { path: lossy(&bytes[..name]), line, text: lossy(&text[..end]) }, &text[end + 1..]))
+}
+
+fn grep_files(root: &str, words: &str, limit: Duration, stop: &AtomicBool) -> Found {
+    let (mut found, words, end) = (Found::default(), words.to_lowercase(), Instant::now() + limit);
+    let Ok(base) = Path::new(root).canonicalize() else { return found };
+    for path in crate::graph::list(&base).0 {
+        if stop.load(Ordering::Relaxed) || Instant::now() >= end {
+            found.more = true;
+            break;
+        }
+        let Some(text) = crate::graph::read_inside(&base, &path, READ_CAP as u64).filter(|text| !text.contains('\0')) else { continue };
+        for (at, line) in text.lines().enumerate().filter(|(_, line)| line.to_lowercase().contains(&words)) {
+            found.add(Hit { path: path.clone(), line: at + 1, text: line.to_owned() });
+        }
+        if found.full() {
+            break;
+        }
+    }
+    found
+}
+
+pub(crate) fn around(text: &str, words: &str) -> (String, Option<std::ops::Range<usize>>) {
+    let text = text.trim();
+    let (lower, words) = (text.to_lowercase(), words.to_lowercase());
+    let word = lower.find(&words).filter(|_| lower.len() == text.len()).map(|at| at..at + words.len()).filter(|word| text.get(word.clone()).is_some());
+    let before = word.as_ref().map_or(0, |word| text[..word.start].chars().count());
+    let skip = if before > 30 { before - 18 } else { 0 };
+    let cut = text.char_indices().nth(skip).map_or(0, |(at, _)| at);
+    let mut out = String::from(if skip > 0 { "…" } else { "" });
+    let lead = out.len();
+    out.extend(text[cut..].chars().take(200));
+    let word = word.map(|word| word.start - cut + lead..(word.end - cut + lead).min(out.len()));
+    (out, word)
 }
 
 struct Merge {
@@ -3234,6 +3564,71 @@ mod tests {
         path
     }
 
+    fn places(found: &Found) -> Vec<(&str, usize, &str)> {
+        found.hits.iter().map(|hit| (hit.path.as_str(), hit.line, hit.text.as_str())).collect()
+    }
+
+    #[test]
+    fn words_are_found_as_plain_text_and_ignored_files_are_skipped() {
+        let dir = TestDir::new();
+        let path = repo(&dir);
+        let cwd = path.to_str().unwrap();
+        for (key, value) in [("grep.column", "true"), ("grep.lineNumber", "false"), ("grep.fullName", "true"), ("grep.patternType", "perl"), ("color.ui", "always"), ("grep.heading", "true")] {
+            git(cwd, &["config", "--local", key, value]).unwrap();
+        }
+        std::fs::create_dir(path.join("sub dir")).unwrap();
+        std::fs::write(path.join(".gitignore"), "hidden.txt\n").unwrap();
+        std::fs::write(path.join("a.txt"), "one\nrun --HELP now\n\"$(x) `id` a.c\nabc\n").unwrap();
+        std::fs::write(path.join("sub dir/b:1.txt"), "x --help").unwrap();
+        std::fs::write(path.join("hidden.txt"), "--help\n").unwrap();
+        std::fs::write(path.join("data.bin"), b"--help\0\n").unwrap();
+        git(cwd, &["add", "a.txt"]).unwrap();
+        let look = |root: &str, words: &str| grep(root, words, READ_TIMEOUT, &AtomicBool::new(false));
+
+        let found = look(cwd, "--help");
+        assert_eq!((places(&found), found.more), (vec![("a.txt", 2, "run --HELP now"), ("sub dir/b:1.txt", 1, "x --help")], false));
+        assert_eq!(places(&look(cwd, "\"$(x) `id`")), [("a.txt", 3, "\"$(x) `id` a.c")]);
+        assert_eq!(places(&look(cwd, "a.c")), [("a.txt", 3, "\"$(x) `id` a.c")], "a dot is a dot");
+        assert_eq!(places(&look(path.join("sub dir").to_str().unwrap(), "--help")), [("b:1.txt", 1, "x --help")]);
+        assert_eq!(look(cwd, "--no-index"), Found::default());
+    }
+
+    #[test]
+    fn a_folder_without_git_is_searched_too() {
+        let dir = TestDir::new();
+        let root = dir.0.join("plain");
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::write(root.join("a.md"), "first\nRun --Help\n").unwrap();
+        std::fs::write(root.join("node_modules/b.js"), "--help\n").unwrap();
+        std::fs::write(dir.0.join("outside.md"), "--help\n").unwrap();
+        std::os::unix::fs::symlink(dir.0.join("outside.md"), root.join("link.md")).unwrap();
+        let found = grep_files(root.to_str().unwrap(), "--help", READ_TIMEOUT, &AtomicBool::new(false));
+        assert_eq!((places(&found), found.more), (vec![("a.md", 2, "Run --Help")], false));
+        let stopped = grep_files(root.to_str().unwrap(), "--help", READ_TIMEOUT, &AtomicBool::new(true));
+        assert_eq!(stopped, Found { hits: vec![], more: true });
+    }
+
+    #[test]
+    fn a_search_stops_at_its_limits_and_says_there_is_more() {
+        let lines = |file: usize, count: usize| (1..=count).map(|n| format!("f{file}\0{n}\0word\n")).collect::<String>();
+        let found = grep_hits(format!("{}{}", lines(1, 21), lines(2, 3)).as_bytes());
+        assert_eq!((found.hits.len(), found.more, found.hits[20].path.as_str()), (23, true, "f2"));
+        let exact = grep_hits((0..25).map(|file| lines(file, 20)).collect::<String>().as_bytes());
+        assert_eq!((exact.hits.len(), exact.more), (500, false));
+        let over = grep_hits((0..26).map(|file| lines(file, 20)).collect::<String>().as_bytes());
+        assert_eq!((over.hits.len(), over.more), (500, true));
+        assert_eq!(places(&grep_hits(b"old\x0012:text\ncut\x003\x00half")), [("old", 12, "text")]);
+    }
+
+    #[test]
+    fn a_long_line_is_cut_around_the_word() {
+        assert_eq!(around("\t let Word = 1;", "word"), ("let Word = 1;".into(), Some(4..8)));
+        let (text, word) = around(&format!("{}é needle {}", "a".repeat(90), "b".repeat(900)), "NEEDLE");
+        assert_eq!((text.chars().count(), &text[word.unwrap()]), (201, "needle"));
+        assert!(text.starts_with("…a"));
+        assert_eq!(around("İ word", "word"), ("İ word".into(), None));
+    }
+
     #[cfg(unix)]
     #[test]
     fn linked_instruction_folders_and_devices_outside_the_repository_are_not_read() {
@@ -3441,7 +3836,7 @@ mod tests {
         let first = view();
         let listed = |files: &[FileChange]| files.iter().map(|f| (f.status, f.path.clone(), f.hunks.len(), f.note)).collect::<Vec<_>>();
         assert_eq!(listed(&first.staged), [('R', "new name.txt".into(), 0, None)]);
-        assert_eq!(listed(&first.files), [('M', "b.bin".into(), 0, Some("Binary file changed")), ('A', "new file.sh".into(), 0, None)]);
+        assert_eq!(listed(&first.files), [('M', "b.bin".into(), 0, Some(BINARY_NOTE)), ('A', "new file.sh".into(), 0, None)]);
 
         let undo = review(&whole_file(&first, "new file.sh", false), Move::Discard).unwrap().unwrap();
         assert!(!dir.join("new file.sh").exists());
@@ -3487,6 +3882,108 @@ mod tests {
         let view = review_view(&cwd, None).unwrap();
         let offered: Vec<_> = view.files.iter().map(|f| (f.path.as_str(), f.hunks.iter().filter(|h| !h.is_empty()).count(), f.note)).collect();
         assert_eq!(offered, [("a.txt", 1, None), ("big.txt", 0, Some(CUT_NOTE)), ("z.txt", 0, Some(CUT_NOTE))]);
+    }
+
+    #[test]
+    fn a_viewed_key_follows_the_change_from_new_to_staged_to_committed() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("a.txt", b"one\ntwo\n")]);
+        let long = "line\n".repeat(900);
+        let picture = b"\x89PNG\0\x01".as_slice();
+        for (name, bytes) in [("a.txt", b"one\nTWO\n".as_slice()), ("crlf.txt", b"a\r\nb"), ("empty.txt", b""), ("long.txt", long.as_bytes()), ("pic.png", picture)] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let keys = |files: &[FileChange]| files.iter().map(|f| (f.path.clone(), f.viewed.clone())).collect::<BTreeMap<_, _>>();
+        let new = keys(&review_view(&cwd, None).unwrap().files);
+        assert_eq!(new.len(), 5);
+        assert!(new.values().all(|key| key.len() == 16), "{new:?}");
+        git(&cwd, &["add", "-A"]).unwrap();
+        let view = review_view(&cwd, None).unwrap();
+        assert_eq!(keys(&view.staged), new);
+        git(&cwd, &["commit", "-qm", "all"]).unwrap();
+        let mut pull = parse_diff(&git(&cwd, &["diff", "HEAD~1", "HEAD", "-U3", "--src-prefix=a/", "--dst-prefix=b/"]).unwrap());
+        crate::viewed::stamp(&repo_identity(&cwd), &mut pull);
+        assert_eq!(keys(&pull), new);
+    }
+
+    #[test]
+    fn a_viewed_key_changes_with_any_byte_and_not_with_line_numbers() {
+        let key = |diff: &str| {
+            let mut files = parse_diff(diff);
+            crate::viewed::stamp("repo", &mut files);
+            files.remove(0).viewed
+        };
+        let diff = |at: usize, line: &str, end: &str| format!("diff --git a/x b/x\nindex 1111111..2222222 100644\n--- a/x\n+++ b/x\n@@ -{at},2 +{at},2 @@ fn a()\n ctx\n-old\n+{line}\n{end}");
+        let first = key(&diff(4, "new", ""));
+        assert_eq!(first, key(&diff(90, "new", "")));
+        for other in [diff(4, "  new", ""), diff(4, "new ", ""), diff(4, "new\r", ""), diff(4, "new", "\\ No newline at end of file\n")] {
+            assert_ne!(first, key(&other), "{other}");
+        }
+        let binary = |id: &str| key(&format!("diff --git a/p.png b/p.png\nindex 1111111..{id} 100644\nBinary files a/p.png and b/p.png differ\n"));
+        assert_ne!(binary("2222222"), binary("3333333"));
+        assert_eq!(key("diff --git a/p.png b/p.png\nBinary files a/p.png and b/p.png differ\n"), "", "an unknown change cannot be ticked");
+    }
+
+    #[test]
+    fn both_versions_of_a_picture_are_read_from_where_they_live() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("a.png", b"\x89PNG\0one\nend"), ("gone.png", b"\x89PNG\0gone")]);
+        let read = |f: &FileChange, disk| {
+            versions(&f.blob).unwrap().map(|id| id.map(|id| version_bytes(&cwd, &f.path, id, disk, 1 << 20).unwrap().bytes))
+        };
+        std::fs::write(dir.join("a.png"), b"\x89PNG\0staged").unwrap();
+        git(&cwd, &["add", "-A"]).unwrap();
+        std::fs::write(dir.join("a.png"), b"\x89PNG\0disk").unwrap();
+        std::fs::write(dir.join("new.png"), b"\x89PNG\0new").unwrap();
+        std::fs::remove_file(dir.join("gone.png")).unwrap();
+        let view = review_view(&cwd, None).unwrap();
+        let some = |bytes: &[u8]| Some(bytes.to_vec());
+        assert_eq!(read(&view.staged[0], false), [some(b"\x89PNG\0one\nend"), some(b"\x89PNG\0staged")]);
+        let paths: Vec<_> = view.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a.png", "gone.png", "new.png"]);
+        assert_eq!(read(&view.files[0], true), [some(b"\x89PNG\0staged"), some(b"\x89PNG\0disk")]);
+        assert_eq!(read(&view.files[1], true), [some(b"\x89PNG\0gone"), None]);
+        assert_eq!(read(&view.files[2], true), [None, some(b"\x89PNG\0new")]);
+
+        let id = versions(&view.staged[0].blob).unwrap()[0].unwrap();
+        let large = version_bytes(&cwd, "a.png", id, false, 4).unwrap();
+        assert_eq!(large.size, 12, "a version over the limit still tells its size");
+        assert!(version_bytes(&cwd, "a.png", "1234567", false, 1 << 20).is_none());
+        assert!(version_bytes(&cwd, "a.png", "--textconv", false, 1 << 20).is_none());
+        std::fs::remove_file(dir.join("new.png")).unwrap();
+        std::os::unix::fs::symlink(dir.join("a.png"), dir.join("new.png")).unwrap();
+        assert!(version_bytes(&cwd, "new.png", "1234567", true, 1 << 20).is_none(), "a link is not followed");
+    }
+
+    #[test]
+    fn a_change_past_the_size_cap_still_gets_a_new_viewed_key() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("big.txt", b"b\n"), ("z.txt", b"z\n")]);
+        let big = "x\n".repeat(700_000);
+        let write = |end: &str| {
+            std::fs::write(dir.join("big.txt"), format!("{big}{end}\n")).unwrap();
+            std::fs::write(dir.join("z.txt"), format!("{end}\n")).unwrap();
+        };
+        let keys = |staged: bool| {
+            let view = review_view(&cwd, None).unwrap();
+            let files = if staged { view.staged } else { view.files };
+            files.into_iter().map(|f| f.viewed).collect::<Vec<_>>()
+        };
+        for staged in [false, true] {
+            let shown = |end: &str| {
+                write(end);
+                if staged {
+                    git(&cwd, &["add", "-A"]).unwrap();
+                }
+                keys(staged)
+            };
+            let (before, after) = (shown("first"), shown("other"));
+            assert!(before.len() == 2 && before.iter().all(|key| !key.is_empty()), "{before:?}");
+            assert!(before[0] != after[0] && before[1] != after[1]);
+        }
     }
 
     #[test]

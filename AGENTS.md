@@ -20,6 +20,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/remote/devices.rs` | paired devices, their keys and levels, and the level each phone route needs |
 | `src/remote/push.rs` | which thread changes alert the phone, push subscriptions and keys |
 | `tailnet/` | Go helper that joins the tailnet with `tsnet`, relays phone connections to the app and sends web push |
+| `src/asked.rs` | the change shown inside an edit approval: each provider's lines, the reason, the 64 KB cut, and the masked copy a phone gets |
 | `src/state.rs` | `State`, `Thread`, `Item`, `Kind` — the UI/core contract |
 | `src/core.rs` | `Core`: state mutex + condvar, send/stop/cancel/answer, process spawn and sweep |
 | `src/core/turn.rs` | how a turn ends: stop and failure outcomes, queued messages, retries, switching provider, waking a waiting lead |
@@ -47,6 +48,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/mcp.rs` | loopback MCP endpoint with one Code Mode tool `leo_run` (QuickJS sandbox), tier routing, delegation limits |
 | `src/memory.rs` | bounded per-project memory, per-lead swarm blackboard, each captain's note log and summary tree, secret filter, outcome-based routing trajectories |
 | `src/gate.rs` | the gate on every agent action: Block (agent told why), Ask (person decides) or Allow |
+| `src/viewed.rs` | the files a person ticked as viewed: a key made from a file's diff, and the saved ticks |
 | `src/git_log.rs` | the Git history tab's data: commits, refs, each commit's state, and the lane layout |
 | `src/graph.rs` | built-in repository index, symbol queries, relevance ranking, repo maps |
 | `src/machine.rs` | this computer's name, CPU, memory and disk |
@@ -83,6 +85,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/picker.rs` | model, effort and approvals picker, favorite models |
 | `src/ui/media.rs` | pictures and HTML mockups shown inside replies |
 | `src/ui/drawing.rs` | Mermaid diagrams and formulas in replies, drawn off the UI thread in theme colors, and the big view |
+| `src/ui/pictures.rs` | a changed picture before and after: reading both versions, sliding between them or showing both |
 | `src/ui/preview.rs` | the Preview tab: a local server or HTML file in a native web view (`src/mac.rs`); pointing at its elements (`src/ui/point.js`) |
 | `src/ui/compare.rs` | "Try two": the pair's comparison page and keeping one attempt |
 | `src/ui/import.rs` | ⌘O picker: new project, local folder, clone and its progress, and making one project from chosen repos |
@@ -97,6 +100,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/task.rs` | the Overview card's steps for the task in hand: build, check, review, fix, merge |
 | `src/ui/repos.rs` | a project that holds several repos: the picked repo behind the Git views, its rows and picker, pull requests from all of them |
 | `src/ui/setup.rs` | a project's setup check: agent instructions, check command, review, Git remote |
+| `src/ui/lines.rs` | which lines an open diff draws: spacing changes hidden, more lines opened around a change; never what Git stages or discards |
 | `src/ui/diff.rs` | diffs in the side panel: unified and split rows, line comments, hunk stage/unstage/discard and undo |
 | `src/ui/review.rs` | a thread's review page: verdict, diffs with comments, fix, ask and dismiss |
 | `src/ui/details.rs` | the Overview card: folder, editor, scripts, branch, PR checks and merge, agents, context, machine load |

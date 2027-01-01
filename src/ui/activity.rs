@@ -250,10 +250,15 @@ impl App {
         };
         match t.status {
             Status::WaitingApproval => {
-                if let Some((id, text, detail)) = self.pending_approval(ui.ctx(), &t.id) {
+                if let Some((id, text, detail, edit)) = self.pending_approval(ui.ctx(), &t.id) {
                     indented(ui, &mut |ui| {
+                        let text = edit.as_ref().map_or_else(|| text.clone(), |edit| format!("{}?", edit.title()));
                         ui.add(egui::Label::new(RichText::new(&text).size(12.5).color(p().text)).wrap());
-                        let (reason, detail) = split_reason(&detail);
+                        let (reason, detail) = if edit.is_some() { (None, "") } else { split_reason(&detail) };
+                        if let Some(edit) = &edit {
+                            super::thread::edit_reason(ui, edit);
+                            egui::ScrollArea::vertical().id_salt(("agents-edit", &id)).max_height(212.0).min_scrolled_height(0.0).show(ui, |ui| super::thread::edit_lines(ui, &id, edit));
+                        }
                         if let Some(reason) = reason {
                             ui.add(egui::Label::new(RichText::new(reason).size(12.0).color(p().muted)).wrap());
                         }

@@ -1130,6 +1130,11 @@ impl GitHistory {
                     if let Some(old) = &file.renamed_from {
                         quiet(ui, &format!("Renamed from {old}"));
                     }
+                    let pair = self.dir.as_ref().and_then(|dir| pictures::pair(dir, &file.path, &file.blob, false)).filter(|_| file.lines.is_empty());
+                    if let Some(pair) = pair {
+                        pictures::show(ui, &pair, height);
+                        return;
+                    }
                     match file.note.filter(|_| file.lines.is_empty()) {
                         Some(note) => quiet(ui, note),
                         None => diff::file_diff(ui, file, egui::Id::new(("git-history-notes", &hash)), false),

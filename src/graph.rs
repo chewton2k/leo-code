@@ -438,7 +438,7 @@ fn capped(mut cmd: Command, wait: Duration) -> Option<Vec<u8>> {
     crate::env::run_capped(&mut cmd, wait, usize::MAX).ok().filter(|r| r.0.success()).map(|r| r.1)
 }
 
-fn list(base: &Path) -> (Vec<String>, bool) {
+pub(crate) fn list(base: &Path) -> (Vec<String>, bool) {
     let mut git = Command::new("git");
     git.arg("--no-optional-locks").arg("-C").arg(base).args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
     let mut v: Vec<String> = match capped(git, GIT_WAIT) {

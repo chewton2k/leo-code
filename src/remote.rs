@@ -22,7 +22,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,7 @@ const FILES_LIST_CAP: usize = 300;
 const FILES_SCAN_CAP: usize = 20_000;
 const FILE_READ_BYTES: usize = 128 * 1024;
 const FILE_READ_LINES: usize = 2_000;
+const FOUND_READ_BYTES: u64 = 1 << 20;
 const FILE_QUERY_CAP: usize = 120;
 const FILE_NAME_CAP: usize = 80;
 const DRAIN_CAP: usize = 256 * 1024;
@@ -1083,6 +1084,10 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             Err(code) => answer(code, json!({})),
         },
         ("GET", ["api", "threads", id, "media", item_id, idx]) => match serve_media(core, id, item_id, idx) {
+            Ok((kind, bytes)) => (200, kind, bytes),
+            Err(code) => answer(code, json!({})),
+        },
+        ("GET", ["api", "threads", id, "picture", scope, idx, side]) => match change_picture(core, id, [*scope, *idx, *side], &request.query) {
             Ok((kind, bytes)) => (200, kind, bytes),
             Err(code) => answer(code, json!({})),
         },
@@ -2136,6 +2141,7 @@ fn listing(state: &State, level: Level) -> Value {
         "accent": crate::theme::accent_id(&state.settings.accent),
         "theme": state.settings.theme,
         "reduceMotion": state.settings.reduce_motion,
+        "diffBlue": state.settings.diff_blue,
         "keepWorking": keep_working_json(state),
         "steerMidTurn": state.settings.steer_mid_turn,
     })
@@ -2260,18 +2266,21 @@ fn item(provider: Provider, i: &Item) -> Value {
         }
         _ => None,
     };
+    let edit = crate::asked::Edit::on(i).map(crate::asked::Edit::masked);
+    let paths = tool_paths(i);
     let live = !i.done && i.is_command() && i.running.is_some_and(|running| running.output);
     let signed_out = i.kind == Kind::Notice && crate::core::signed_out(&i.text);
     let (text, detail) = if signed_out {
         (format!("{} is signed out. Sign in on your Mac.", provider.spoken()), String::new())
-    } else if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), if i.kind == Kind::Tool { tool_output(&i.detail, live) } else { truncate(&i.detail, DETAIL_CAP) }) };
+    } else if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), if i.kind == Kind::Tool { tool_output(&masked(&paths, &i.detail), live) } else { truncate(&i.detail, DETAIL_CAP) }) };
     let detail = if questions.is_some() || opinion.is_some() || review.is_some() { String::new() } else { detail };
     json!({
         "id": i.id,
         "kind": i.role(),
         "text": text,
         "detail": detail,
-        "diff": truncate(&i.diff, DETAIL_CAP),
+        "diff": if approval { String::new() } else { truncate(&masked(&paths, &i.diff), DETAIL_CAP) },
+        "edit": edit,
         "dispatch": i.dispatch,
         "done": i.done,
         "seconds": i.running.filter(|_| !i.done && i.is_command()).map(|running| running.since.elapsed().as_secs()),
@@ -2679,7 +2688,29 @@ fn in_walls(real: &Path, walls: &[PathBuf]) -> bool {
     walls.iter().any(|w| real.starts_with(w))
 }
 
-fn redact_secret_lines(lines: Vec<&str>) -> (Vec<String>, bool) {
+pub(crate) const HIDDEN: &str = "Values hidden. Open on your Mac to see them.";
+
+pub(crate) fn is_secret_path(path: &str) -> bool {
+    is_secret_rel_path(Path::new(path))
+}
+
+pub(crate) fn masked(paths: &[&str], text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    if paths.iter().any(|path| is_secret_path(path)) {
+        return HIDDEN.into();
+    }
+    redact_secret_lines(text.split('\n').collect()).0.join("\n")
+}
+
+fn tool_paths(item: &Item) -> Vec<&str> {
+    let (verb, rest) = item.text.split_once(' ').unwrap_or_default();
+    let on_file = item.kind == Kind::Tool && matches!(verb, "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "NotebookRead");
+    if on_file { rest.split(", ").collect() } else { vec![] }
+}
+
+pub(crate) fn redact_secret_lines(lines: Vec<&str>) -> (Vec<String>, bool) {
     let mut out = Vec::with_capacity(lines.len());
     let mut in_key = false;
     let mut redacted = false;
@@ -3017,6 +3048,32 @@ fn list_files_walk(folder: &ThreadFolder, dir_rel: &Path, query: &str) -> Result
     Ok((entries, more))
 }
 
+fn found_lines(folder: &ThreadFolder, words: &str) -> (Vec<Value>, bool) {
+    if words.chars().count() < 3 {
+        return (vec![], false);
+    }
+    let found = crate::git::grep(&folder.cwd.to_string_lossy(), words, Duration::from_secs(5), &AtomicBool::new(false));
+    let needle = words.to_lowercase();
+    let (mut shown, mut lines) = (String::new(), Vec::new());
+    let mut out = Vec::new();
+    for hit in found.hits {
+        if shown != hit.path {
+            let text = safe_canonical_child(folder, Path::new(&hit.path)).and_then(|_| crate::graph::read_inside(&folder.cwd, &hit.path, FOUND_READ_BYTES));
+            lines = text.map_or(vec![], |text| redact_secret_lines(text.split('\n').collect()).0);
+            shown.clone_from(&hit.path);
+        }
+        let Some(line) = hit.line.checked_sub(1).and_then(|at| lines.get(at)).filter(|line| line.to_lowercase().contains(&needle)) else { continue };
+        out.push(json!({
+            "path": hit.path,
+            "name": file_name_str(&hit.path),
+            "dir": parent_dir_str(&hit.path),
+            "line": hit.line,
+            "text": crate::git::around(line, words).0,
+        }));
+    }
+    (out, found.more)
+}
+
 fn thread_files_json(core: &Core, id: &str, query: &str) -> Result<Value, (u16, String)> {
     let folder = thread_folder(core, id)?;
     let dir_rel = clean_rel_path(&query_param(query, "dir").unwrap_or_default())?;
@@ -3046,6 +3103,7 @@ fn thread_files_json(core: &Core, id: &str, query: &str) -> Result<Value, (u16, 
     } else {
         list_files_walk(&folder, &dir_rel, &search)?
     };
+    let (lines, lines_more) = found_lines(&folder, &search);
     Ok(json!({
         "title": folder.title,
         "dir": dir_s,
@@ -3053,6 +3111,8 @@ fn thread_files_json(core: &Core, id: &str, query: &str) -> Result<Value, (u16, 
         "hasRepo": is_git,
         "entries": entries,
         "more": more,
+        "lines": lines,
+        "linesMore": lines_more,
     }))
 }
 
@@ -3281,7 +3341,7 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
         }
     }
     core.ensure_loaded(id);
-    let (title, walled, cwd, trees, base, paths, provider_label, busy, fixing, archived, closed) = {
+    let (title, walled, cwd, trees, base, paths, provider_label, busy, fixing, archived, closed, project) = {
         let state = core.lock();
         let t = readable(&state, id).ok_or((404, "Thread not found.".into()))?;
         let base = t.items.iter().find_map(|i| i.snapshot.clone());
@@ -3299,8 +3359,11 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
             turn_is_pr_fix(t),
             t.archived,
             closed,
+            t.project.clone(),
         )
     };
+    let viewed = core.load_viewed(&project);
+    let mut ticks = vec![];
     if !has_git(&cwd) {
         return Ok(json!({
             "title": title,
@@ -3346,25 +3409,7 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
             let all_view = all.then(|| crate::git::review_view(&cwd, None)).transpose().map_err(|e| (409, e))?;
             let shown = all_view.as_ref().unwrap_or(&view);
             let folder = all.then(|| thread_folder(core, id)).transpose()?;
-            let root = Path::new(&shown.root);
-            let root = folder.as_ref().and_then(|_| root.canonicalize().ok()).unwrap_or_else(|| root.to_path_buf());
-            let visible: Vec<_> = shown
-                .staged
-                .iter()
-                .map(|f| (f, true))
-                .chain(shown.files.iter().map(|f| (f, false)))
-                .filter(|(f, _)| folder.as_ref().is_none_or(|folder| {
-                    let visible_path = |path: &str| clean_rel_path(path).is_ok_and(|rel| {
-                        let target = root.join(&rel);
-                        !is_secret_rel_path(&rel) && target.starts_with(&folder.cwd) && !in_walls(&target, &folder.walls)
-                            && target.canonicalize().map_or_else(
-                                |error| error.kind() == std::io::ErrorKind::NotFound && !target.is_symlink(),
-                                |real| real.strip_prefix(&folder.cwd).is_ok_and(|path| !is_secret_rel_path(path)) && !in_walls(&real, &folder.walls),
-                            )
-                    });
-                    visible_path(&f.path) && f.renamed_from.as_deref().is_none_or(visible_path)
-                }))
-                .collect();
+            let visible = shown_changes(folder.as_ref(), shown);
             if all {
                 counts.1 = visible.iter().map(|(f, _)| &f.path).collect::<HashSet<_>>().len();
             }
@@ -3373,6 +3418,11 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
             for (f, staged) in visible.into_iter().take(DIFF_FILES_CAP) {
                 let mut row = diff_file_json(f, staged, &mut budget, all);
                 row["discard"] = json!(!all && !staged && view.committable.contains(&f.path));
+                row["viewed"] = json!(f.viewed);
+                row["picture"] = json!(picture_sides(f));
+                if viewed.contains_key(&f.viewed) {
+                    ticks.push(f.viewed.clone());
+                }
                 rows.push(row);
             }
             let more = total_rows.saturating_sub(rows.len());
@@ -3409,6 +3459,7 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
         "scope": if all { "all" } else { "thread" },
         "files": files,
         "filesMore": files_more,
+        "ticks": ticks,
         "pr": pr,
         "prError": pr_error,
         "diffError": diff_error,
@@ -3418,6 +3469,65 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
         "gitBlocked": git_blocked,
         "undo": undo,
     }))
+}
+
+fn shown_changes<'a>(folder: Option<&ThreadFolder>, view: &'a crate::git::ChangeView) -> Vec<(&'a crate::git::FileChange, bool)> {
+    let root = Path::new(&view.root);
+    let root = folder.and_then(|_| root.canonicalize().ok()).unwrap_or_else(|| root.to_path_buf());
+    let rows = view.staged.iter().map(|f| (f, true)).chain(view.files.iter().map(|f| (f, false)));
+    rows.filter(|(f, _)| folder.is_none_or(|folder| {
+        let visible_path = |path: &str| clean_rel_path(path).is_ok_and(|rel| {
+            let target = root.join(&rel);
+            !is_secret_rel_path(&rel) && target.starts_with(&folder.cwd) && !in_walls(&target, &folder.walls)
+                && target.canonicalize().map_or_else(
+                    |error| error.kind() == std::io::ErrorKind::NotFound && !target.is_symlink(),
+                    |real| real.strip_prefix(&folder.cwd).is_ok_and(|path| !is_secret_rel_path(path)) && !in_walls(&real, &folder.walls),
+                )
+        });
+        visible_path(&f.path) && f.renamed_from.as_deref().is_none_or(visible_path)
+    }))
+    .collect()
+}
+
+fn picture_sides(f: &crate::git::FileChange) -> Option<[bool; 2]> {
+    let kind = media_kind_of(Path::new(&f.path)).filter(|kind| f.lines.is_empty() && matches!(*kind, "png" | "jpeg"));
+    kind.and(crate::git::versions(&f.blob)).map(|sides| sides.map(|id| id.is_some()))
+}
+
+fn change_picture(core: &Arc<Core>, id: &str, [scope, idx, side]: [&str; 3], query: &str) -> Result<(&'static str, Vec<u8>), u16> {
+    let idx: usize = idx.parse().map_err(|_| 400u16)?;
+    let side = ["before", "after"].iter().position(|name| *name == side).ok_or(400u16)?;
+    let folder = thread_folder(core, id).map_err(|(code, _)| code)?;
+    core.ensure_loaded(id);
+    let (cwd, trees, base, paths) = {
+        let state = core.lock();
+        let t = readable(&state, id).ok_or(404u16)?;
+        (crate::state::thread_dir(&state, t), t.change_trees.clone(), t.items.iter().find_map(|i| i.snapshot.clone()), t.touched_paths.clone())
+    };
+    let view = match scope {
+        "all" => crate::git::review_view(&cwd, None),
+        "thread" => thread_view(&cwd, &trees, base.as_deref(), &paths),
+        _ => return Err(400),
+    }
+    .map_err(|_| 409u16)?;
+    let allowed = shown_changes(Some(&folder), &view);
+    let listed = if scope == "all" { allowed.clone() } else { shown_changes(None, &view) };
+    let &(file, staged) = listed.get(idx).ok_or(404u16)?;
+    if file.viewed.is_empty() || query.strip_prefix("key=") != Some(file.viewed.as_str()) {
+        return Err(409);
+    }
+    if !allowed.iter().any(|(f, _)| std::ptr::eq(*f, file)) {
+        return Err(403);
+    }
+    picture_sides(file).ok_or(404u16)?;
+    let blob = crate::git::versions(&file.blob).and_then(|sides| sides[side]).ok_or(404u16)?;
+    let found = crate::git::version_bytes(&view.root, &file.path, blob, side == 1 && file.live && !staged, MEDIA_IMAGE_CAP).ok_or(404u16)?;
+    if found.size > MEDIA_IMAGE_CAP {
+        return Err(413);
+    }
+    let kind = media_kind_of(Path::new(&file.path)).ok_or(403u16)?;
+    let mime = mime_matching_bytes(kind, &found.bytes).ok_or(415u16)?;
+    Ok((mime, found.bytes))
 }
 
 type Trees = std::collections::BTreeMap<String, (String, String)>;
@@ -4693,6 +4803,8 @@ fn pr_post(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &st
 
 fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> {
     core.ensure_loaded(id);
+    let project = readable(&core.lock(), id).ok_or(404u16)?.project.clone();
+    let viewed = core.load_viewed(&project);
     let (mut out, is_running_state) = {
         let state = core.lock();
         let t = readable(&state, id).ok_or(404u16)?;
@@ -4701,6 +4813,7 @@ fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> 
             return Err(404);
         };
         let data = item.review();
+        let ticks: Vec<&String> = data.files.iter().map(|f| &f.viewed).filter(|key| viewed.contains_key(*key)).collect();
         let mut asked: Vec<&str> = t.items.iter().skip_while(|i| i.id != item_id).filter(|i| i.kind == Kind::User).map(|i| i.text.as_str()).collect();
         if t.did_not_finish() && !t.busy() {
             asked.pop();
@@ -4727,6 +4840,7 @@ fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> 
             "running": false,
             "detail": detail,
             "data": data,
+            "ticks": ticks,
             "sent": sent,
         });
         (out, rev_state == Reviewed::Running)
@@ -5019,6 +5133,12 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                 _ => return Err(400),
             }
             "review"
+        }
+        ["viewed"] => {
+            let (key, on) = body["key"].as_str().zip(body["on"].as_bool()).ok_or(400u16)?;
+            let project = visible(&core.lock(), id).ok_or(404u16)?.project.clone();
+            core.set_viewed(&project, key, on);
+            return Ok(());
         }
         ["approvals", item] => {
             decide(core, id, item, body)?;
@@ -5648,6 +5768,7 @@ mod tests {
                 ("POST", at("folder"), json!({"folder": "gone"}), Send, 409),
                 ("POST", at("archive"), Value::Null, Send, 202),
                 ("POST", at("unarchive"), Value::Null, Send, 202),
+                ("POST", at("viewed"), json!({"key": "00000000000000aa", "on": true}), Send, 202),
                 ("POST", at("pr/fix"), json!({}), Send, 409),
                 ("POST", format!("/api/projects/{project}/threads"), json!({"provider": "codex", "text": "go"}), Send, 200),
                 ("PATCH", "/api/settings".into(), json!({"field": "notify", "value": false}), Approve, 200),
@@ -6210,6 +6331,59 @@ mod tests {
                 assert!(t.cwd.is_none());
             }
         }
+    }
+
+    #[test]
+    fn a_phone_gets_changed_pictures_by_row_and_never_by_path() {
+        let r = Running::new();
+        let repo = r._dir.0.join("pictures");
+        init_git_repo(&repo);
+        let png = |end: &str| [b"\x89PNG\r\n\x1a\n\0".as_slice(), end.as_bytes()].concat();
+        for (name, bytes) in [("shot.png", png("new")), ("fake.png", b"\0text".to_vec())] {
+            std::fs::write(repo.join(name), bytes).unwrap();
+        }
+        std::fs::create_dir_all(repo.join(".ssh")).unwrap();
+        std::fs::write(repo.join(".ssh/id.png"), png("key")).unwrap();
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().into_owned()));
+        let view = crate::git::review_view(repo.to_str().unwrap(), None).unwrap();
+        for scope in ["thread", "all"] {
+            let folder = thread_folder(&r.core, &r.id).unwrap();
+            let rows = shown_changes((scope == "all").then_some(&folder), &view);
+            let ask = |name: &str, side: &str| {
+                let at = rows.iter().position(|(f, _)| f.path == name).unwrap();
+                change_picture(&r.core, &r.id, [scope, &at.to_string(), side], &format!("key={}", rows[at].0.viewed))
+            };
+            assert_eq!(ask("shot.png", "after").unwrap(), ("image/png", png("new")));
+            assert_eq!(ask("shot.png", "before").unwrap_err(), 404, "a new picture has no before");
+            assert_eq!(ask("fake.png", "after").unwrap_err(), 415);
+            assert_eq!(ask("shot.png", "../shot.png").unwrap_err(), 400);
+            match scope {
+                "all" => assert!(!rows.iter().any(|(f, _)| f.path.contains(".ssh"))),
+                _ => assert_eq!(ask(".ssh/id.png", "after").unwrap_err(), 403),
+            }
+            assert_eq!(change_picture(&r.core, &r.id, [scope, "0", "after"], "key=0000000000000000").unwrap_err(), 409, "the list moved");
+            assert_eq!(change_picture(&r.core, &r.id, [scope, "99", "after"], "").unwrap_err(), 404);
+        }
+        let path = format!("/api/threads/{}/picture/all/0/after", r.id);
+        assert_eq!(r.request("GET", &path, "", "").0, 401);
+    }
+
+    #[test]
+    fn edits_reach_a_phone_without_secrets() {
+        let mut row = Item::new(Kind::Tool, "Edit /p/.env");
+        row.detail = "{\"new_string\": \"PASSWORD=hunter2\"}".into();
+        row.diff = "- PASSWORD=old\n+ PASSWORD=hunter2".into();
+        let sent = item(Provider::Claude, &row);
+        assert_eq!((sent["diff"].as_str(), sent["detail"].as_str()), (Some(HIDDEN), Some(HIDDEN)));
+        row.text = "Edit /p/mail.js, /p/keys.js".into();
+        (row.detail, row.diff) = (String::new(), "+ let a = 1;\n+ let k = 'ghp_abcdefghijklmnop';".into());
+        assert_eq!(item(Provider::Codex, &row)["diff"], "+ let a = 1;\n[redacted: looks like a secret]");
+        let mut ask = Item::new(Kind::Approval { request: "r".into(), answer: None }, "Edit a file");
+        let file = crate::asked::File { path: ".env".into(), added: 1, lines: vec!["+PASSWORD=hunter2".into()], ..Default::default() };
+        ask.diff = crate::asked::Edit { files: vec![file], ..Default::default() }.saved();
+        let sent = item(Provider::Claude, &ask);
+        assert_eq!((sent["edit"]["files"][0]["path"].as_str(), sent["edit"]["files"][0]["added"].as_u64()), (Some(".env"), Some(1)));
+        assert!(!sent.to_string().contains("hunter2"));
     }
 
     #[test]
@@ -7195,6 +7369,18 @@ mod tests {
         assert_eq!(changes["pr"]["canMerge"], true);
         assert!(seen_cwds.lock().unwrap().iter().all(|cwd| cwd == &expected_cwd));
 
+        let key = changes["files"][0]["viewed"].as_str().unwrap().to_owned();
+        assert_eq!(changes["ticks"], json!([]));
+        assert_eq!(r.post("viewed", json!({"key": key})), 400);
+        assert_eq!(r.post("viewed", json!({"key": key, "on": true})), 202);
+        let path = format!("/api/threads/{}/changes", r.id);
+        assert_eq!(r.get(&path).1["ticks"], json!([key]));
+        std::fs::write(repo.join("app.txt"), "one\ntwo-changed\nthree \n").unwrap();
+        let later = r.get(&path).1;
+        assert_eq!(later["ticks"], json!([]), "a changed file is not viewed any more");
+        assert_eq!(r.post("viewed", json!({"key": key, "on": true})), 202);
+        assert_eq!(r.get(&path).1["ticks"], json!([]), "a tick from the older page marks nothing newer");
+
         let detail = r.read();
         assert_eq!(detail["thread"]["hasRepo"], true);
         assert_eq!(detail["thread"]["changes"]["added"], 2);
@@ -8115,6 +8301,7 @@ mod tests {
                 removed: 1,
                 lines: ["@@ -1,3 +1,3 @@", " let a = 1;", "-if !ok { return; }", "+if ok { return; }"].map(String::from).into(),
                 nums: vec![(0, 0), (1, 1), (2, 0), (0, 2)],
+                ..Default::default()
             }],
             comments: vec![crate::core::Finding {
                 path: "src/app.rs".into(),
@@ -8485,6 +8672,37 @@ mod tests {
         }
 
         assert_eq!(r.get(&format!("/api/threads/{}/file?path=src/ok.rs", r.id)).0, 200);
+    }
+
+    #[test]
+    fn words_in_files_reach_a_phone_without_secrets_ignored_files_or_walls() {
+        let r = Running::new();
+        let repo = r._dir.0.join("repo-words");
+        init_git_repo(&repo);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let key = format!("-----BEGIN RSA {}-----\nneedleinsidekey\n-----END RSA {}-----", "PRIVATE KEY", "PRIVATE KEY");
+        std::fs::write(repo.join("src/a.rs"), format!("one\n    let Needle = 2;\n{key}\nlet k = \"sk-needle{}\";\n", "a1B2c3D4".repeat(5))).unwrap();
+        std::fs::write(repo.join(".gitignore"), "ignored.txt\n").unwrap();
+        for hidden in ["ignored.txt", ".env", "server.key"] {
+            std::fs::write(repo.join(hidden), "needle\n").unwrap();
+        }
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().to_string()));
+        let lines = |q: &str| {
+            let (code, found) = r.get(&format!("/api/threads/{}/files?q={q}", r.id));
+            assert_eq!(code, 200);
+            found["lines"].as_array().unwrap().clone()
+        };
+        let found = lines("needle");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0]["path"].as_str(), found[0]["line"].as_u64(), found[0]["text"].as_str()), (Some("src/a.rs"), Some(2), Some("let Needle = 2;")));
+        assert!(lines("ne").is_empty());
+
+        let wall = repo.join("walled");
+        std::fs::create_dir_all(&wall).unwrap();
+        std::fs::write(wall.join("note.txt"), "needle\n").unwrap();
+        let folder = |walls| ThreadFolder { title: "t".into(), cwd: repo.canonicalize().unwrap(), walls, readonly: false };
+        assert_eq!(found_lines(&folder(vec![]), "needle").0.len(), 2);
+        assert_eq!(found_lines(&folder(vec![wall.canonicalize().unwrap()]), "needle").0.len(), 1);
     }
 
     #[test]
@@ -9393,6 +9611,7 @@ mod tests {
                         removed: 1,
                         lines: vec!["@@ -1,2 +1,3 @@".into(), " one".into(), "+two-changed".into(), "+three".into()],
                         nums: vec![(0, 0), (1, 1), (0, 2), (0, 3)],
+                        ..Default::default()
                     }],
                     issues: vec![
                         crate::core::pr_helper::IssueExtra {

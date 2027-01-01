@@ -8,11 +8,14 @@
 //!   wait idle|settled|approval|busy|stopping <seconds> | wait children <n> <seconds> | sleep <seconds> | shot <name>
 //!   type-multiline <text with \n as Enter> | expect-status <idle|running|waiting|stopping|failed|cancelled>
 //!   expect <shell command run in the project dir> | expect-threads <n> | expect-children <n> | note <text> | quit
+//!   press <label> | menu <label> (right click) | point <label> | drag <label> -> <label> (labels as screen readers hear them; `text #2` picks the second match)
+//!   see <text> <seconds> | gone <text> <seconds> | labels <name>
 //!   select <text in a thread title, case-insensitive; top-level threads first>
 
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +39,11 @@ pub enum Step {
     ExpectStatus(String),
     Note(String),
     Select(String),
+    Press(String, PointerButton),
+    Point(String),
+    Drag(String, String),
+    See(String, bool, f64),
+    Labels(String),
     Quit,
 }
 
@@ -85,6 +93,18 @@ pub fn parse(script: &str) -> Result<Vec<Step>, String> {
             },
             "note" => Step::Note(rest.into()),
             "select" if !rest.is_empty() => Step::Select(rest.into()),
+            "press" if !rest.is_empty() => Step::Press(rest.into(), PointerButton::Primary),
+            "menu" if !rest.is_empty() => Step::Press(rest.into(), PointerButton::Secondary),
+            "point" if !rest.is_empty() => Step::Point(rest.into()),
+            "drag" => {
+                let (from, to) = rest.split_once(" -> ").ok_or_else(bad)?;
+                Step::Drag(from.into(), to.into())
+            }
+            "see" | "gone" => {
+                let (text, secs) = rest.rsplit_once(' ').ok_or_else(bad)?;
+                Step::See(text.into(), cmd == "see", secs.parse().map_err(|_| bad())?)
+            }
+            "labels" => Step::Labels(rest.into()),
             "quit" => Step::Quit,
             _ => return Err(bad()),
         });
@@ -103,6 +123,7 @@ fn key(s: &str) -> Option<(Key, Modifiers)> {
             "cmd" => m |= Modifiers::COMMAND,
             "ctrl" => m |= Modifiers::CTRL,
             "shift" => m |= Modifiers::SHIFT,
+            "alt" => m |= Modifiers::ALT,
             _ => return None,
         }
     }
@@ -151,6 +172,8 @@ pub struct Driver {
     started: Instant,
     step_started: Instant,
     pending_release: Option<Pos2>,
+    queue: VecDeque<Event>,
+    labels: Arc<Mutex<Vec<(String, Rect)>>>,
     report: String,
     out_dir: String,
     failures: usize,
@@ -177,6 +200,8 @@ impl Driver {
             started: Instant::now(),
             step_started: Instant::now(),
             pending_release: None,
+            queue: Default::default(),
+            labels: Default::default(),
             report: String::from("| # | step | result | seconds |\n|---|---|---|---|\n"),
             out_dir,
             failures: 0,
@@ -184,6 +209,23 @@ impl Driver {
             shot_requested: false,
             done: false,
         })
+    }
+
+    fn read_labels(&self, ctx: &egui::Context) {
+        if ctx.plugin_opt::<Labels>().is_none() {
+            ctx.enable_accesskit();
+            ctx.add_plugin(Labels(self.labels.clone()));
+        }
+    }
+
+    fn spot(&self, want: &str) -> Option<Rect> {
+        let (want, nth) = match want.rsplit_once(" #") {
+            Some((text, n)) if n.parse::<usize>().is_ok() => (text, n.parse().unwrap_or(1)),
+            _ => (want, 1),
+        };
+        let all = self.labels.lock().unwrap_or_else(|e| e.into_inner());
+        let tests: [&dyn Fn(&str) -> bool; 3] = [&|l| l == want, &|l| l.starts_with(want), &|l| l.contains(want)];
+        tests.iter().find_map(|test| all.iter().filter(|(label, _)| test(label)).nth(nth.max(1) - 1)).map(|(_, rect)| *rect)
     }
 
     fn log(&mut self, step: &Step, result: &str) {
@@ -216,8 +258,14 @@ impl Driver {
         raw.events.clear();
         raw.modifiers = Modifiers::NONE;
         raw.focused = true;
+        self.read_labels(ctx);
         if let Some(pos) = self.pending_release.take() {
             raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+            return;
+        }
+        if let Some(event) = self.queue.pop_front() {
+            raw.events.push(event);
+            ctx.request_repaint();
             return;
         }
         let Some(step) = self.steps.get(self.next).cloned() else {
@@ -380,6 +428,56 @@ impl Driver {
                 let (status, ..) = host.observe();
                 self.log(&step, &if status == *want { format!("ok ({status})") } else { format!("FAIL status {status}, want {want}") });
             }
+            Step::Press(label, button) => match self.spot(label) {
+                Some(rect) => {
+                    let (pos, modifiers) = (rect.center(), Modifiers::NONE);
+                    raw.events.push(Event::PointerMoved(pos));
+                    for pressed in [true, false] {
+                        self.queue.push_back(Event::PointerButton { pos, button: *button, pressed, modifiers });
+                    }
+                    self.log(&step, "ok");
+                }
+                None if waited < 10.0 => {}
+                None => self.log(&step, "FAIL not on screen"),
+            },
+            Step::Point(label) => match self.spot(label) {
+                Some(rect) => {
+                    raw.events.push(Event::PointerMoved(rect.center()));
+                    self.log(&step, "ok");
+                }
+                None if waited < 10.0 => {}
+                None => self.log(&step, "FAIL not on screen"),
+            },
+            Step::Drag(from, to) => match (self.spot(from), self.spot(to)) {
+                (Some(from), Some(to)) => {
+                    let (from, to, modifiers) = (from.center(), to.center(), Modifiers::NONE);
+                    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+                    self.queue.extend([Event::PointerMoved(from), button(from, true)]);
+                    self.queue.extend((1..=20).map(|at| Event::PointerMoved(from.lerp(to, at as f32 / 20.0))));
+                    self.queue.extend([Event::PointerMoved(to), button(to, false)]);
+                    self.log(&step, "ok");
+                }
+                _ if waited < 10.0 => {}
+                _ => self.log(&step, "FAIL not on screen"),
+            },
+            Step::See(text, want, secs) => {
+                if self.spot(text).is_some() == *want {
+                    self.log(&step, "ok");
+                } else if waited > *secs {
+                    self.log(&step, if *want { "FAIL never shown" } else { "FAIL still shown" });
+                }
+            }
+            Step::Labels(name) => {
+                if waited < 0.6 {
+                    return;
+                }
+                let all = self.labels.lock().unwrap_or_else(|e| e.into_inner()).iter().fold(String::new(), |mut out, (label, r)| {
+                    let _ = writeln!(out, "{:.0},{:.0} {:.0}x{:.0}\t{}", r.min.x, r.min.y, r.width(), r.height(), label.replace('\n', "\\n"));
+                    out
+                });
+                let written = std::fs::write(format!("{}/{name}.txt", self.out_dir), all);
+                self.log(&step, if written.is_ok() { "ok" } else { "FAIL could not write" });
+            }
             Step::Note(_) => self.log(&step, "note"),
             Step::Select(text) => {
                 let ok = host.select_thread(text);
@@ -392,6 +490,28 @@ impl Driver {
                 ctx.request_repaint();
             }
         }
+    }
+}
+
+struct Labels(Arc<Mutex<Vec<(String, Rect)>>>);
+
+impl egui::Plugin for Labels {
+    fn debug_name(&self) -> &'static str {
+        "driver-labels"
+    }
+
+    fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
+        let Some(update) = &output.platform_output.accesskit_update else { return };
+        let screen = ctx.content_rect();
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                let (label, b) = (node.label().or_else(|| node.value())?, node.bounds()?);
+                let rect = Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
+                (!label.is_empty() && screen.contains(rect.center())).then(|| (label.to_string(), rect))
+            })
+            .collect();
     }
 }
 
@@ -410,6 +530,13 @@ mod tests {
         assert_eq!(s[2], Step::Type("hi\nthere".into()));
         assert_eq!(s[4], Step::Wait("children".into(), 1, 30.0));
         assert_eq!(s.last(), Some(&Step::Quit));
+        let s = parse("press Commit #2\nmenu leo-code\ndrag a b -> c d\nsee All checks passed 20\ngone Saving 5").unwrap();
+        assert_eq!(s[0], Step::Press("Commit #2".into(), PointerButton::Primary));
+        assert_eq!(s[1], Step::Press("leo-code".into(), PointerButton::Secondary));
+        assert_eq!(s[2], Step::Drag("a b".into(), "c d".into()));
+        assert_eq!(s[3], Step::See("All checks passed".into(), true, 20.0));
+        assert_eq!(s[4], Step::See("Saving".into(), false, 5.0));
+        assert!(parse("drag a b").is_err());
         assert!(parse("key cmd+q").is_err());
         assert!(parse("wait idle soon").is_err());
     }

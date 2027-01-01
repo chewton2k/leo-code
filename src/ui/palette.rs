@@ -240,6 +240,9 @@ fn file_entry(found: Entry) -> Entry {
 }
 
 fn short_ask(item: &Item) -> Option<String> {
+    if !item.diff.is_empty() {
+        return None;
+    }
     let ask = match (item.text.as_str(), item.detail.as_str()) {
         ("Run a command", command) if !command.is_empty() => format!("Run {command}"),
         (text, "") => text.to_string(),
@@ -294,6 +297,7 @@ enum Cmd {
     Changes,
     CodeEditor,
     CodeWorkspace,
+    FindInFiles,
     Terminal,
     Details,
     Waiting,
@@ -380,6 +384,7 @@ impl App {
             (Cmd::NewThread, icon::PLUS, "New thread", Some(Action::NewThread)),
             (Cmd::Search(Mode::Files), icon::FILE, "Add file to draft", Some(Action::Files)),
             (Cmd::Search(Mode::Symbols), icon::BRACKETS_CURLY, "Add symbol to draft", Some(Action::Symbols)),
+            (Cmd::FindInFiles, icon::FILE_MAGNIFYING_GLASS, "Find in files…", None),
             (Cmd::Agents, icon::USERS_THREE, "Agents overview", Some(Action::Agents)),
             (Cmd::Page(Overview::History), icon::CLOCK_COUNTER_CLOCKWISE, "Thread history", None),
             (Cmd::Page(Overview::Pulls), icon::GIT_PULL_REQUEST, "Pull requests", Some(Action::Pulls)),
@@ -399,7 +404,7 @@ impl App {
         let local_only = |cmd: &Cmd| {
             matches!(
                 cmd,
-                Cmd::Search(Mode::Files | Mode::Symbols) | Cmd::Changes | Cmd::CodeEditor | Cmd::CodeWorkspace | Cmd::Terminal
+                Cmd::Search(Mode::Files | Mode::Symbols) | Cmd::Changes | Cmd::CodeEditor | Cmd::CodeWorkspace | Cmd::FindInFiles | Cmd::Terminal
             )
         };
         let st = self.core.lock();
@@ -696,6 +701,13 @@ impl App {
                 self.show_changes = true;
                 self.editor.tab = changes::RightTab::Code;
                 self.editor.expanded = true;
+            }
+            Cmd::FindInFiles => {
+                if self.remote_open() {
+                    return;
+                }
+                self.set_panel(true);
+                self.editor.find_in_files(ctx);
             }
             Cmd::Details => {
                 self.toggle_details();

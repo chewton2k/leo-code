@@ -415,10 +415,11 @@ pub(super) enum ImagePreview {
     Ready(Option<egui::TextureHandle>),
 }
 
-const FILE_CAP: u64 = 50 * 1024 * 1024;
+pub(super) const FILE_CAP: u64 = 50 * 1024 * 1024;
+
+static DECODING: Mutex<()> = Mutex::new(());
 
 pub(super) fn decode_preview(path: &Path, max: u32) -> Option<egui::ColorImage> {
-    static DECODING: Mutex<()> = Mutex::new(());
     let _decoding = DECODING.lock().ok()?;
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
@@ -428,6 +429,15 @@ pub(super) fn decode_preview(path: &Path, max: u32) -> Option<egui::ColorImage> 
     if bytes.len() as u64 > FILE_CAP {
         return None;
     }
+    decode(bytes, max)
+}
+
+pub(super) fn decode_bytes(bytes: Vec<u8>, max: u32) -> Option<egui::ColorImage> {
+    let _decoding = DECODING.lock().ok()?;
+    decode(bytes, max)
+}
+
+fn decode(bytes: Vec<u8>, max: u32) -> Option<egui::ColorImage> {
     // shortcut: GIF and WebP use system Preview until inline decoding is needed.
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
@@ -3405,6 +3415,41 @@ mod tests {
         d.frame(vec![]);
         tap(&mut d, Key::Enter, egui::Modifiers::COMMAND);
         assert!(matches!(core.lock().thread(&id).unwrap().items.iter().find(|i| i.id == long_id).unwrap().kind, Kind::Approval { answer: None, .. }));
+    }
+
+    #[test]
+    fn an_edit_with_hidden_lines_is_never_allowed_from_the_keyboard() {
+        let mut d = Draft::new(&["zzprobe-alpha"]);
+        let id = d.threads[0].clone();
+        let core = d.app.core.clone();
+        let _provider = crate::claude::tests::asking_proc(&core, &id, &["r1", "r2"]);
+        let mut ask = |request: &str, more: usize| {
+            let mut item = Item::new(Kind::Approval { request: request.into(), answer: None }, "Edit a file");
+            let file = crate::asked::File { path: ".env".into(), added: 1 + more, lines: vec!["+MAIL=weekly".into()], ..Default::default() };
+            item.diff = crate::asked::Edit { files: vec![file], more, reason: "This file can hold secrets.".into(), ..Default::default() }.saved();
+            let key = item.id.clone();
+            core.edit(&id, |t| {
+                t.status = Status::WaitingApproval;
+                t.items.push(item);
+            });
+            d.frame(vec![]);
+            d.frame(vec![]);
+            d.press(Key::Enter, egui::Modifiers::COMMAND);
+            let answered = || {
+                let st = core.lock();
+                let item = st.thread(&id).unwrap().items.iter().find(|i| i.id == key).cloned().unwrap();
+                matches!(item.kind, Kind::Approval { answer: Some(true), .. }).then_some(item.diff)
+            };
+            let deadline = std::time::Instant::now() + Duration::from_millis(if more > 0 { 200 } else { 5000 });
+            while answered().is_none() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let result = answered();
+            core.edit(&id, |t| t.items.retain(|i| i.id != key));
+            result
+        };
+        assert_eq!(ask("r1", 2310), None);
+        assert_eq!(ask("r2", 0), Some(String::new()));
     }
 
     #[test]

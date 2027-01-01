@@ -761,7 +761,7 @@ impl Host {
         Ok(())
     }
 
-    async fn ask(&self, title: &str, detail: String, known: Option<ShellCommand>) -> Option<Answers> {
+    async fn ask(&self, title: &str, detail: String, diff: String, known: Option<ShellCommand>) -> Option<Answers> {
         if self.session.get().is_none() || !self.active() || !self.core.lock().may_ask(&self.id) {
             return None;
         }
@@ -774,7 +774,7 @@ impl Host {
                 return;
             }
             let mut i = Item::new(Kind::Approval { request, answer: None }, title);
-            i.detail = detail;
+            (i.detail, i.diff) = (detail, diff);
             if let Some(cmd) = known.filter(|_| t.can_remember_command()) {
                 t.context.pending_commands.insert(i.id.clone(), cmd);
             }
@@ -890,7 +890,8 @@ impl Host {
             _ if tool.starts_with("mcp__") => truncate(&format!("{tool}\n{input}"), 8192),
             _ => crate::claude::tool_summary(tool, &input),
         };
-        match self.ask(&crate::claude::approval_title(tool), detail, known).await {
+        let diff = crate::asked::Edit::of_tool(tool, &input, &cwd, why).map_or_else(String::new, |edit| edit.saved());
+        match self.ask(&crate::claude::approval_title(tool), detail, diff, known).await {
             Some(_) => Ok(()),
             None => Err("This needed the person's approval and did not get it. Do the task another way, or ask in your reply.".into()),
         }
@@ -962,7 +963,7 @@ impl UserInputHandler for Host {
         }
         let options = choices.unwrap_or_default().into_iter().map(|s| (s, String::new())).collect();
         let q = Question { id: "copilot".into(), question, options, multi: false };
-        let answer = self.ask(QUESTION, serde_json::to_string(&[&q]).ok()?, None).await?.into_iter().flatten().next()?;
+        let answer = self.ask(QUESTION, serde_json::to_string(&[&q]).ok()?, String::new(), None).await?.into_iter().flatten().next()?;
         let was_freeform = !q.options.iter().any(|(s, _)| s == &answer);
         (!was_freeform || allow_freeform != Some(false)).then_some(UserInputResponse { answer, was_freeform })
     }
@@ -1037,12 +1038,12 @@ impl Host {
         let mut questions = form(&schema);
         let Some(first) = questions.first_mut() else {
             source?;
-            return self.ask("Answer a tool", asked, None).await.map(|_| json!({}));
+            return self.ask("Answer a tool", asked, String::new(), None).await.map(|_| json!({}));
         };
         if !asked.trim().is_empty() && asked != first.question {
             first.question = format!("{asked}\n{}", first.question);
         }
-        let answers = self.ask(QUESTION, serde_json::to_string(&questions).ok()?, None).await?;
+        let answers = self.ask(QUESTION, serde_json::to_string(&questions).ok()?, String::new(), None).await?;
         filled(&schema, &questions, &answers, source.is_some())
     }
 }
@@ -1064,7 +1065,7 @@ impl ExitPlanModeHandler for Host {
             && self.core.lock().thread(&self.id).is_some_and(|t| !t.scout)
             && !plan.trim().is_empty()
             && data.actions.iter().any(|a| a == "interactive")
-            && self.ask("Leave plan mode?", plan, None).await.is_some();
+            && self.ask("Leave plan mode?", plan, String::new(), None).await.is_some();
         if approved {
             self.planning.store(false, Ordering::Release);
         }

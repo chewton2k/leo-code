@@ -28,6 +28,7 @@ struct ActiveTurn {
     early: Vec<Value>,
     /// fileChange item id -> the paths it edits, to judge its approval request by path.
     files: HashMap<String, Vec<String>>,
+    asked: HashMap<String, crate::asked::Edit>,
 }
 
 const TIMED_OUT: &str = "Codex timed out answering ";
@@ -947,7 +948,7 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
         if !(v["method"] == "error" && v["params"]["willRetry"] == true) {
             core.alive(&id, number);
         }
-        note_files(srv, &id, number, v);
+        note_files(core, srv, &id, number, v);
         for ev in events(v) {
             apply(core, srv, &id, number, ev);
         }
@@ -1027,7 +1028,7 @@ fn drain_held(core: &Arc<Core>, srv: &Arc<Server>, request: u64, remote: &str) {
                 reject_request(srv, &v);
                 continue;
             }
-            note_files(srv, &id, number, &v);
+            note_files(core, srv, &id, number, &v);
             for ev in events(&v) {
                 apply(core, srv, &id, number, ev);
             }
@@ -1041,13 +1042,30 @@ fn drain_held(core: &Arc<Core>, srv: &Arc<Server>, request: u64, remote: &str) {
 }
 
 /// Remember the paths a fileChange item edits, so its approval request can be judged by path.
-fn note_files(srv: &Server, id: &str, number: u64, v: &Value) {
+fn note_files(core: &Core, srv: &Server, id: &str, number: u64, v: &Value) {
     let item = &v["params"]["item"];
-    if v["method"] == "item/started"
-        && item["type"] == "fileChange"
-        && let Some(turn) = srv.turns.lock().unwrap().values_mut().find(|t| t.leo_id == id && t.number == number)
-    {
-        turn.files.insert(item["id"].as_str().unwrap_or_default().into(), changed_path_list(item));
+    let started = v["method"] == "item/started";
+    if item["type"] != "fileChange" || !started && v["method"] != "item/completed" {
+        return;
+    }
+    let key = item["id"].as_str().unwrap_or_default().to_string();
+    let edit = started.then(|| {
+        let folder = {
+            let st = core.lock();
+            st.thread(id).map(|t| thread_dir(&st, t)).unwrap_or_default()
+        };
+        crate::asked::Edit::of_changes(&item["changes"], &folder)
+    });
+    let mut turns = srv.turns.lock().unwrap();
+    let Some(turn) = turns.values_mut().find(|t| t.leo_id == id && t.number == number) else { return };
+    match edit {
+        Some(edit) => {
+            turn.files.insert(key.clone(), changed_path_list(item));
+            turn.asked.insert(key, edit);
+        }
+        None => {
+            turn.asked.remove(&key);
+        }
     }
 }
 
@@ -1190,7 +1208,7 @@ fn rate_window(window: &Value) -> Option<Limits> {
 #[derive(Debug, PartialEq)]
 pub enum ApprovalKind {
     Command { cwd: Option<String>, actions: Vec<String>, typed: bool, escalates: bool },
-    FileChange { item: String, root: bool },
+    FileChange { item: String, root: Option<String> },
 }
 
 #[derive(Debug, PartialEq)]
@@ -1406,7 +1424,7 @@ pub fn events(v: &Value) -> Vec<Ev> {
         }],
         "item/fileChange/requestApproval" => vec![Ev::Approval {
             request: v["id"].to_string(),
-            kind: ApprovalKind::FileChange { item: p["itemId"].as_str().unwrap_or_default().into(), root: !p["grantRoot"].is_null() },
+            kind: ApprovalKind::FileChange { item: p["itemId"].as_str().unwrap_or_default().into(), root: p["grantRoot"].as_str().map_or_else(|| (!p["grantRoot"].is_null()).then(String::new), |root| Some(root.into())) },
             detail: p["reason"].as_str().unwrap_or("").into(),
         }],
         "item/tool/requestUserInput" => {
@@ -1618,6 +1636,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
             let mut contained = Verdict::Allow;
             let mut asked = Vec::new();
             let mut shell = None;
+            let mut change = None;
             let shell_asked = matches!(kind, ApprovalKind::Command { .. });
             let (title, detail, verdict, auto_rule) = match kind {
                 ApprovalKind::Command { cwd, actions, typed, escalates } => {
@@ -1655,8 +1674,10 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     ("Run a command", detail, verdict, "gate allow")
                 }
                 ApprovalKind::FileChange { item, root } => {
+                    let edit = srv.turns.lock().unwrap().values().find(|t| t.leo_id == id && t.number == number).and_then(|t| t.asked.get(&item).cloned());
+                    change = Some((edit.unwrap_or_default(), detail.clone(), root.clone()));
                     let files = srv.turns.lock().unwrap().values().find(|t| t.leo_id == id && t.number == number).and_then(|t| t.files.get(&item).cloned());
-                    let verdict = file_verdict(files.as_deref(), root, bounds);
+                    let verdict = file_verdict(files.as_deref(), root.is_some(), bounds);
                     if let Some(t) = &fixing {
                         let edited = |path: &String| crate::gate::fix_guard(t, "Edit", &json!({"file_path": path}), &project);
                         contained = files.iter().flatten().map(edited).fold(contained, Verdict::max);
@@ -1691,6 +1712,8 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 answer(srv, &request, true);
                 return;
             }
+            let Verdict::Ask(why) = verdict else { return };
+            let diff = change.map_or_else(String::new, |(edit, said, folder)| edit.because(why, &said, folder.as_deref()).saved());
             let mut presented = false;
             core.edit_turn(id, number, |t| {
                 if t.status == Status::Stopping {
@@ -1700,7 +1723,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 if let Some(cmd) = shell.filter(|_| t.can_remember_command()) {
                     t.context.pending_commands.insert(i.id.clone(), cmd);
                 }
-                i.detail = detail;
+                (i.detail, i.diff) = (detail, diff);
                 i.approval_generation = Some(srv.generation);
                 t.items.push(i);
                 t.status = Status::WaitingApproval;
@@ -1784,6 +1807,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     && i.approval_generation == Some(srv.generation)
                 {
                     *answer = Some(false);
+                    i.diff.clear();
                 }
             }
             if !t.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. })) && t.status == Status::WaitingApproval {
@@ -2686,6 +2710,18 @@ mod tests {
         ask["params"]["reason"] = json!("Update both files");
         let (_, _, card) = run(Some(edit_started(&["/tmp/src/a.rs", "/tmp/src/b.rs"])), ask);
         assert_eq!(card.as_deref(), Some("/tmp/src/a.rs\n/tmp/src/b.rs\nUpdate both files"));
+
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.settings.autonomous = false);
+        let (srv, reader) = fake_server();
+        bound_turn(&core, &srv, &id);
+        let mut started = edit_started(&["/tmp/.git/config"]);
+        started["params"]["item"]["changes"][0]["diff"] = json!("@@ -1 +1 @@\n-old\n+new\n");
+        let _ = replies(&core, srv, reader, &[started, edit_ask("f1", json!("/tmp/wide"))]);
+        let st = core.lock();
+        let asked = st.thread(&id).unwrap().items.iter().find_map(crate::asked::Edit::on).unwrap();
+        assert_eq!((asked.folder.as_str(), asked.files[0].lines.join("\n").as_str()), ("/tmp/wide", "@@ -1 +1 @@\n-old\n+new"));
     }
 
     #[test]

@@ -54,11 +54,11 @@ type DiffJob = (String, Job<Result<ParsedDiff, String>>);
 type ParsedDiff = Arc<(Vec<FileChange>, bool)>;
 
 fn load_diff(cwd: &str, pull: &PullInfo, commit: Option<&str>) -> Result<ParsedDiff, String> {
-    Ok(parsed_diff(&github::pull_diff(cwd, &pull.pr, commit)?, pull, commit.is_none()))
+    Ok(parsed_diff(&github::pull_diff(cwd, &pull.pr, commit)?, pull, commit.is_none(), cwd))
 }
 
-fn parsed_diff(raw: &str, pull: &PullInfo, whole: bool) -> ParsedDiff {
-    let files = crate::git::parse_diff(raw);
+fn parsed_diff(raw: &str, pull: &PullInfo, whole: bool, cwd: &str) -> ParsedDiff {
+    let mut files = crate::git::parse_diff(raw);
     let missing = if !whole {
         files.is_empty()
     } else {
@@ -66,6 +66,10 @@ fn parsed_diff(raw: &str, pull: &PullInfo, whole: bool) -> ParsedDiff {
             || files.iter().map(|f| f.added as u64).sum::<u64>() < pull.added
             || files.iter().map(|f| f.removed as u64).sum::<u64>() < pull.removed
     };
+    if missing {
+        files.last_mut().into_iter().for_each(FileChange::by_blob);
+    }
+    crate::viewed::stamp(&crate::git::repo_identity(cwd), &mut files);
     Arc::new((files, missing))
 }
 
@@ -122,7 +126,7 @@ struct Detail {
     diff: Option<Result<ParsedDiff, String>>,
     merged_files: HashMap<usize, MergedFiles>,
     toggled_files: HashSet<String>,
-    viewed: HashSet<String>,
+    ticks: Arc<crate::viewed::Ticks>,
     commit: Option<CommitDiff>,
     sub: Option<Sub>,
     scrolled: bool,
@@ -249,8 +253,8 @@ fn meta(ui: &mut Ui, pull: &PullInfo) {
         person(ui, &pull.author, login_face(&pull.author).as_deref(), 18.0);
         ui.label(RichText::new(format!("#{}", pull.pr.number)).size(12.0).color(p().muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(format!("−{}", pull.removed)).font(mono(11.5)).color(p().bad));
-            ui.label(RichText::new(format!("+{}", pull.added)).font(mono(11.5)).color(p().good));
+            ui.label(RichText::new(format!("−{}", pull.removed)).font(mono(11.5)).color(p().removed()));
+            ui.label(RichText::new(format!("+{}", pull.added)).font(mono(11.5)).color(p().added()));
             chip(ui, color, state);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(egui::Label::new(RichText::new(&pull.author).size(12.0).color(p().muted)).truncate());
@@ -1145,7 +1149,8 @@ impl Detail {
                     }
                 }
                 ui.add_space(6.0);
-                self.detail_tabs(ui, &pull);
+                self.ticks = app.core.viewed(&target.project);
+                self.detail_tabs(ui);
                 ui.add_space(16.0);
                 match self.tab {
                     DetailTab::Summary => focus |= self.summary_tab(ui, app, &target, &pull, &session, &state, busy, &mut start),
@@ -1154,7 +1159,7 @@ impl Detail {
                 }
             });
             if self.tab == DetailTab::Code {
-                inset(ui, |ui| focus |= self.code_tab(ui, &target, &pull, &state));
+                inset(ui, |ui| focus |= self.code_tab(ui, app, &target, &pull, &state));
             }
             ui.add_space(8.0);
         });
@@ -1327,7 +1332,7 @@ impl Detail {
         }
     }
 
-    fn detail_tabs(&mut self, ui: &mut Ui, pull: &PullInfo) {
+    fn detail_tabs(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 4.0);
             let highlight = ui.painter().add(egui::Shape::Noop);
@@ -1353,8 +1358,8 @@ impl Detail {
             if self.tab == DetailTab::Code {
                 let files = self.shown_diff().map_or(0, |data| data.0.len());
                 if files > 0 {
-                    let seen = self.shown_diff().map_or(0, |data| data.0.iter().filter(|f| self.viewed.contains(&self.viewed_key(&pull.pr.head, &f.path))).count());
-                    ui.label(RichText::new(format!("{seen} of {files} viewed")).size(12.0).color(p().faint));
+                    let seen = self.shown_diff().map_or(0, |data| data.0.iter().filter(|f| self.ticks.contains_key(&f.viewed)).count());
+                    ui.label(viewed_count(seen, files));
                 }
             }
         });
@@ -1869,18 +1874,13 @@ impl Detail {
         diff.and_then(|d| d.as_ref().ok()).cloned()
     }
 
-    fn viewed_key(&self, head: &str, path: &str) -> String {
-        format!("{} {path}", self.commit.as_ref().map_or(head, |c| c.oid.as_str()))
-    }
-
-    fn ensure_diff(&mut self, ui: &Ui, target: &Target, pull: &Arc<PullInfo>) {
+    fn ensure_diff(&mut self, ui: &Ui, core: &Arc<Core>, target: &Target, pull: &Arc<PullInfo>) {
         if self.diff_head.as_deref() != Some(&pull.pr.head) {
             self.diff_head = Some(pull.pr.head.clone());
             self.diff = None;
             self.diff_job = None;
             self.merged_files.clear();
             self.toggled_files.clear();
-            self.viewed.clear();
             self.commit = None;
         }
         if let Some((head, result)) = self.diff_job.as_ref().and_then(|(h, j)| take(j).map(|r| (h.clone(), r))) {
@@ -1892,7 +1892,11 @@ impl Detail {
         }
         if self.diff.is_none() && self.diff_job.is_none() {
             let (cwd, pull, head) = (target.cwd.clone(), pull.clone(), pull.pr.head.clone());
-            self.diff_job = Some((head, spawn_job(ui.ctx(), move || load_diff(&cwd, &pull, None))));
+            let (core, project) = (core.clone(), target.project.clone());
+            self.diff_job = Some((head, spawn_job(ui.ctx(), move || {
+                core.load_viewed(&project);
+                load_diff(&cwd, &pull, None)
+            })));
         }
     }
 
@@ -1987,9 +1991,9 @@ impl Detail {
         }
     }
 
-    fn code_tab(&mut self, ui: &mut Ui, target: &Target, pull: &Arc<PullInfo>, state: &Session) -> bool {
+    fn code_tab(&mut self, ui: &mut Ui, app: &App, target: &Target, pull: &Arc<PullInfo>, state: &Session) -> bool {
         let mut focus = false;
-        self.ensure_diff(ui, target, pull);
+        self.ensure_diff(ui, &app.core, target, pull);
         self.commit_picker(ui, pull);
         if let Some(commit) = &mut self.commit {
             if let Some(result) = commit.job.as_ref().and_then(take) {
@@ -2054,21 +2058,22 @@ impl Detail {
         let store = egui::Id::new(("pr-diff", &pull.pr.url, shown));
         let whole = self.commit.is_none();
         let review = state.answers.iter().enumerate().rev().find(|(_, a)| whole && a.action == Action::Review && a.head == pull.pr.head);
+        let quiet = app.core.lock().settings.diff_spacing;
+        let mut mark_read = app.reading(ui) && diff::reading_key(ui, Key::V);
         for (idx, file) in files.iter().enumerate() {
-            let key = self.viewed_key(&pull.pr.head, &file.path);
-            let viewed = self.viewed.contains(&key);
+            let viewed = self.ticks.contains_key(&file.viewed);
             let open = (!viewed && (files.len() <= 8 || idx == 0)) ^ self.toggled_files.contains(&file.path);
             let display = github::one_line(&file.path, 200);
-            let mut seen = viewed;
+            let mut mark = None;
             let row_resp = row_of(ui, FILE_ROW_HEIGHT, &display, false, 0.0, |ui| {
                 ui.style_mut().interaction.selectable_labels = false;
                 ui.label(ico(if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }).color(p().faint));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let mark = ui.checkbox(&mut seen, "");
-                    mark.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, seen, format!("Viewed {display}")));
-                    mark.on_hover_text("Viewed");
-                    ui.label(RichText::new(format!("−{}", file.removed)).font(mono(11.5)).color(p().bad));
-                    ui.label(RichText::new(format!("+{}", file.added)).font(mono(11.5)).color(p().good));
+                    if !file.viewed.is_empty() {
+                        mark = Some(viewed_box(ui, viewed, &display, "Viewed"));
+                    }
+                    ui.label(RichText::new(format!("−{}", file.removed)).font(mono(11.5)).color(p().removed()));
+                    ui.label(RichText::new(format!("+{}", file.added)).font(mono(11.5)).color(p().added()));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(egui::Label::new(RichText::new(&display).font(mono(12.0)).color(if viewed { p().faint } else { p().text })).truncate());
                     });
@@ -2076,25 +2081,37 @@ impl Detail {
             })
             .on_hover_text(&display);
             ui.painter().hline(row_resp.rect.x_range(), row_resp.rect.bottom() + 1.0, Stroke::new(1.0, p().line));
-            if seen != viewed {
-                if seen {
-                    self.viewed.insert(key);
-                } else {
-                    self.viewed.remove(&key);
-                }
+            if mark.is_some_and(|mark| mark.clicked()) {
+                app.core.set_viewed(&target.project, &file.viewed, !viewed);
                 self.toggled_files.remove(&file.path);
             } else if row_resp.clicked() && !self.toggled_files.remove(&file.path) {
                 self.toggled_files.insert(file.path.clone());
             }
+            let slot = store.with((idx, "open-lines"));
             if !open {
+                lines::Reader::close(ui, slot);
                 continue;
             }
             ui.push_id(("pr-file", idx), |ui| {
                 if let Some(note) = file.note {
                     ui.add(egui::Label::new(tag(note)).wrap());
                 }
-                review::diff_rows(ui, store.with(idx), &file.lines, &file.nums, &HashMap::new());
+                let pair = pictures::pair(&target.cwd, &file.path, &file.blob, false).filter(|_| file.lines.is_empty());
+                let Some(pair) = pair else {
+                    let source = lines::Source::of(&target.cwd, file, false).filter(|_| !data.1);
+                    let reader = lines::Reader::open(ui, slot, file.into(), source, quiet);
+                    review::diff_rows(ui, store.with(idx), (&file.lines, &file.nums), Some(&reader), &HashMap::new());
+                    return;
+                };
+                if !pictures::show(ui, &pair, ui.ctx().content_rect().height() - review::PAGE_EDGES) && ui.add(secondary_button("Open on GitHub")).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(format!("{}/files", pull.pr.url)));
+                }
             });
+            if mark_read && !viewed && !file.viewed.is_empty() && review::being_read(ui, row_resp.rect.top()) {
+                mark_read = false;
+                app.core.set_viewed(&target.project, &file.viewed, true);
+                self.toggled_files.remove(&file.path);
+            }
             if let Some((answer_idx, answer)) = review {
                 let dismissed = state.dismissed.get(&answer_idx);
                 for (issue_idx, issue) in answer.issues.iter().enumerate().filter(|(n, i)| i.file == file.path && dismissed.is_none_or(|d| !d.contains(n))) {
@@ -2169,7 +2186,7 @@ impl Detail {
                 });
             return false;
         }
-        self.ensure_diff(ui, call.target, call.pull);
+        self.ensure_diff(ui, &call.app.core, call.target, call.pull);
         match &self.diff {
             Some(Err(error)) => diff_unavailable(ui, call.pull, Some(&format!("Could not read the GitHub diff. {error}"))),
             Some(Ok(data)) if data.1 => diff_unavailable(ui, call.pull, None),
@@ -2275,10 +2292,13 @@ impl Detail {
             review::summary_card(ui, &review::SummaryView { state: summary_state, running: false, verdict, detail: "", summary: summary_text, files: &files, comments: &summary_comments });
             review::findings_list(ui, ui.id().with(("pr-findings", &call.pull.pr.url, index)), &items, &mut actions);
             if !files.is_empty() {
+                let keys: Vec<_> = files.iter().map(|f| &f.viewed).filter(|key| !key.is_empty()).collect();
                 ui.add_space(14.0);
-                review::part_title(ui, "Files");
+                review::files_title(ui, keys.iter().filter(|key| self.ticks.contains_key(**key)).count(), keys.len());
                 ui.add_space(8.0);
             }
+            let quiet = call.app.core.lock().settings.diff_spacing;
+            let mut mark_read = call.app.reading(ui) && diff::reading_key(ui, Key::V);
             for (at, file) in files.iter().enumerate() {
                 let on_file: Vec<review::CommentItem<'_>> = items.iter().filter(|i| i.finding.path == file.path).cloned().collect();
                 let full = loaded.as_ref().and_then(|d| d.0.get(at)).filter(|f| f.path == file.path && !f.lines.is_empty());
@@ -2286,8 +2306,13 @@ impl Detail {
                 let open = self.open_files.get(&key).copied().unwrap_or(false);
                 let card_id = ui.make_persistent_id(("pr-review-file", &call.pull.pr.url, index, &file.path));
                 let here = self.review_scroll_to.take_if(|(at, path, _)| *at == index && *path == file.path).map(|(.., line)| line);
-                let mut card = review::FileCardState { open, scroll_to: here, full };
+                let viewed = (!file.viewed.is_empty()).then(|| self.ticks.contains_key(&file.viewed));
+                let mut card = review::FileCardState { open, scroll_to: here, full, cwd: &call.target.cwd, quiet, viewed, key: mark_read };
                 review::file_diff_card(ui, card_id, file, &on_file, &mut card);
+                mark_read = card.key;
+                if card.viewed != viewed {
+                    call.app.core.set_viewed(&call.target.project, &file.viewed, viewed == Some(false));
+                }
                 if let Some(line) = card.scroll_to {
                     self.review_scroll_to = Some((index, file.path.clone(), line));
                 }
@@ -2410,7 +2435,7 @@ impl Detail {
         let text = github::clean_text(&answer.text, 32_000);
         let shaped = matches!(answer.action, Action::Explain | Action::Ask(_)) && {
             if answer.action == Action::Explain && !stale {
-                self.ensure_diff(ui, target, pull);
+                self.ensure_diff(ui, &app.core, target, pull);
             }
             let diff = self.diff.as_ref().filter(|_| !stale).and_then(|d| d.as_ref().ok()).cloned();
             answer::show(ui, ui.id().with(("pull-answer", &pull.pr.url, index)), &text, diff.as_ref().map_or(&[], |d| &d.0))
@@ -2472,6 +2497,8 @@ fn merge_review_files(extra: Option<&helper::ReviewExtra>, issues: &[helper::Iss
             let mut file = stored.remove(&df.path).unwrap_or_else(|| ReviewFile { path: df.path.clone(), ..Default::default() });
             file.added = df.added;
             file.removed = df.removed;
+            file.viewed.clone_from(&df.viewed);
+            file.blob.clone_from(&df.blob);
             if !df.lines.is_empty() {
                 full_paths.insert(df.path.as_str());
             }
@@ -2792,6 +2819,7 @@ mod tests {
                         removed: 0,
                         lines: vec!["@@ -87,1 +87,1 @@".into(), "+start();".into()],
                         nums: vec![(0, 0), (0, 87)],
+                        ..Default::default()
                     }],
                     issues: vec![helper::IssueExtra {
                         title: "Empty selection runs".into(),
@@ -2872,6 +2900,9 @@ mod tests {
         }];
         let info = Arc::new(info);
         let diff_raw = "diff --git a/src/upload.rs b/src/upload.rs\n--- a/src/upload.rs\n+++ b/src/upload.rs\n@@ -1,3 +1,4 @@\n fn send() {\n-    post();\n+    retry();\n+    ok();\n }\n";
+        let mut parsed = crate::git::parse_diff(diff_raw);
+        crate::viewed::stamp("repo", &mut parsed);
+        let key = parsed[0].viewed.clone();
         let mut browser = Browser::default();
         browser.sync(project.clone(), None);
         let mut detail = Detail {
@@ -2880,7 +2911,7 @@ mod tests {
             pull: Some(info.clone()),
             checked: Some(Instant::now()),
             diff_head: Some(info.pr.head.clone()),
-            diff: Some(Ok(Arc::new((crate::git::parse_diff(diff_raw), false)))),
+            diff: Some(Ok(Arc::new((parsed, false)))),
             check_logs_head: Some(info.pr.head.clone()),
             check_logs: HashMap::from([("test\n".into(), Ok(CheckLog { log: "running 2 tests\nassertion failed: retries == 3".into(), seconds: Some(130), failed_steps: 1, ..Default::default() }))]),
             confirm_merge: Some((42, "abc".into())),
@@ -2929,12 +2960,12 @@ mod tests {
             assert!(code.contains("src/upload.rs") && code.contains("retry()") && code.contains("Check cancelled state.") && code.contains("0 of 1 viewed"), "{code}");
             detail = browser.detail.take().unwrap();
 
-            detail.viewed.insert(detail.viewed_key("abc", "src/upload.rs"));
+            core.set_viewed(&project, &key, true);
             browser.detail = Some(detail);
             let read = draw(&mut app, &mut browser, width);
-            assert!(read.contains("1 of 1 viewed") && !read.contains("retry()"), "{read}");
+            assert!(read.contains("All viewed") && !read.contains("retry()"), "{read}");
             detail = browser.detail.take().unwrap();
-            detail.viewed.clear();
+            core.set_viewed(&project, &key, false);
 
             detail.tab = DetailTab::Timeline;
             browser.detail = Some(detail);
@@ -3069,11 +3100,11 @@ mod tests {
         let mut info = pull();
         (info.files, info.added, info.removed) = (1, 50_000, 50_000);
         let parse = Instant::now();
-        let diff = parsed_diff(&raw, &info, true);
+        let diff = parsed_diff(&raw, &info, true, "/no/such/folder");
         let parse = parse.elapsed();
         assert!(!diff.1 && diff.0[0].lines.len() == 150_001);
         info.files = 2;
-        assert!(parsed_diff(&raw, &info, true).1, "a file GitHub left out is reported");
+        assert!(parsed_diff(&raw, &info, true, "/no/such/folder").1, "a file GitHub left out is reported");
         info.files = 1;
         let dir = crate::core::tests::TestDir::new();
         let (mut app, mut browser, ctx) = opened(&dir, info, DetailTab::Code, diff);
@@ -3282,8 +3313,7 @@ mod tests {
                 summary: "Updates retries".into(),
                 added: 1,
                 removed: 1,
-                lines: vec![],
-                nums: vec![],
+                ..Default::default()
             }],
             issues: vec![],
         };

@@ -1813,6 +1813,19 @@ impl App {
             choice_setting(ui, true, "Tool activity", "Commands and edits in a thread. Hidden shows only replies, approvals and problems.", &mut tools, &0, &[(0, "Folded"), (1, "Open"), (2, "Hidden")]);
             (next.tools_open, next.tools_hidden) = (tools == 1, tools == 2);
             choice_setting(ui, false, "Open chats at", "Where a finished thread opens. A running one opens at the end.", &mut next.open_at_last, &DEFAULTS.open_at_last, &[(false, "The end"), (true, "My last message")]);
+            let (changed, mut reset) = (next.diff_blue != DEFAULTS.diff_blue, false);
+            setting_choice(ui, false, |ui| reset = reset_label(ui, "Code change colors", "", changed), |ui| {
+                let (added, removed) = p().change_colors(next.diff_blue);
+                for (sample, color) in [("+4", added), ("−3", removed)] {
+                    Frame::new().fill(color.gamma_multiply(0.16)).corner_radius(5).inner_margin(Margin::symmetric(8, 2)).show(ui, |ui| {
+                        ui.label(RichText::new(sample).font(mono(12.5)).color(color));
+                    });
+                }
+                choice(ui, &mut next.diff_blue, &[(false, "Green and red"), (true, "Blue and orange")]);
+            });
+            if reset {
+                next.diff_blue = DEFAULTS.diff_blue;
+            }
             switch_setting(ui, false, "Sidebar usage button", "", &mut next.sidebar_usage, DEFAULTS.sidebar_usage);
             choice_setting(ui, false, "Times", "Schedules, history, and reset times", &mut next.clock_24h, &DEFAULTS.clock_24h, &[(false, "12-hour"), (true, "24-hour")]);
             switch_setting(ui, false, "Reduce motion", "Skip transitions and pulsing indicators", &mut next.reduce_motion, DEFAULTS.reduce_motion);

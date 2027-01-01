@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 const PICTURE_MAX: u32 = 1120;
 pub(crate) const PAGE_CAP: u64 = 5 * 1024 * 1024;
 const CARDS_PER_REPLY: usize = 8;
-const PREVIEW_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const PREVIEW_BYTES: usize = 64 * 1024 * 1024;
 const CARD_HEIGHT: f32 = 180.0;
 const THUMB: f32 = 56.0;
 const THUMB_GAP: f32 = 8.0;
@@ -14,8 +14,23 @@ const THUMB_PIXELS: u32 = 224;
 const THUMBS: usize = 6;
 const THUMBNAIL_WAIT: Duration = Duration::from_secs(15);
 
+#[derive(Clone)]
+pub(super) enum Source {
+    File(PathBuf),
+    Version(pictures::Version),
+}
+
+impl Source {
+    fn path(&self) -> &Path {
+        match self {
+            Source::File(path) => path,
+            Source::Version(version) => Path::new(&version.path),
+        }
+    }
+}
+
 pub(super) struct Viewer {
-    files: Vec<(String, PathBuf)>,
+    files: Vec<(String, Source)>,
     index: usize,
     preview: ImagePreview,
     times: Vec<u64>,
@@ -23,24 +38,32 @@ pub(super) struct Viewer {
 }
 
 impl Viewer {
-    fn new(ctx: &egui::Context, files: Vec<(String, PathBuf)>, times: Vec<u64>, index: usize) -> Self {
-        let path = files[index].1.clone();
-        let now = || path.metadata().and_then(|meta| meta.modified()).map_or(0, crate::core::pictures::millis);
+    fn new(ctx: &egui::Context, files: Vec<(String, Source)>, times: Vec<u64>, index: usize) -> Self {
+        let source = files[index].1.clone();
+        let now = || source.path().metadata().and_then(|meta| meta.modified()).map_or(0, crate::core::pictures::millis);
         let changed = times.get(index).is_some_and(|time| now() > *time);
-        Self { files, index, times, changed, preview: ImagePreview::Loading(spawn_job(ctx, move || picture(&path))) }
+        let load = move || match source {
+            Source::File(path) => picture(&path),
+            Source::Version(version) => version.picture(),
+        };
+        Self { files, index, times, changed, preview: ImagePreview::Loading(spawn_job(ctx, load)) }
     }
 }
 
 pub(super) struct Card {
     early: bool,
-    preview: Option<ImagePreview>,
+    pub(super) preview: Option<ImagePreview>,
     height: f32,
     width: f32,
-    seen: u64,
+    pub(super) seen: u64,
 }
 
 impl Card {
-    fn bytes(&self) -> usize {
+    pub(super) fn empty(seen: u64) -> Self {
+        Self { early: false, preview: None, height: CARD_HEIGHT, width: 0.0, seen }
+    }
+
+    pub(super) fn bytes(&self) -> usize {
         match &self.preview {
             Some(ImagePreview::Ready(Some(texture))) => texture.byte_size(),
             _ => 0,
@@ -48,14 +71,14 @@ impl Card {
     }
 }
 
-fn evict<K>(cards: &mut HashMap<K, Card>, frame: u64, cap: usize) {
-    let mut total: usize = cards.values().map(Card::bytes).sum();
+pub(super) fn evict(mut cards: Vec<&mut Card>, frame: u64, cap: usize) {
+    let mut total: usize = cards.iter().map(|card| card.bytes()).sum();
     if total <= cap {
         return;
     }
-    let mut unseen: Vec<&mut Card> = cards.values_mut().filter(|card| card.seen + 1 < frame && card.bytes() > 0).collect();
-    unseen.sort_by_key(|card| card.seen);
-    for card in unseen {
+    cards.retain(|card| card.seen + 1 < frame && card.bytes() > 0);
+    cards.sort_by_key(|card| card.seen);
+    for card in cards {
         if total <= cap {
             break;
         }
@@ -221,7 +244,9 @@ pub(super) fn open_file(path: PathBuf) {
 
 impl App {
     pub(super) fn media_viewer_ui(&mut self, ctx: &egui::Context) {
-        let Some(mut viewer) = self.media_viewer.take() else { return };
+        pictures::free_memory(ctx, self.shown_files.values_mut());
+        let asked = pictures::opened(ctx).map(|(files, index)| Viewer::new(ctx, files, vec![], index));
+        let Some(mut viewer) = asked.or_else(|| self.media_viewer.take()) else { return };
         if let ImagePreview::Loading(job) = &viewer.preview {
             let result = job.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(image) = result {
@@ -238,7 +263,8 @@ impl App {
             .show(ctx, |ui| {
                 let size = ctx.content_rect().size();
                 ui.set_width((size.x - 48.0).clamp(100.0, 1100.0));
-                let (name, path) = &viewer.files[viewer.index];
+                let (name, source) = &viewer.files[viewer.index];
+                let path = source.path();
                 let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
                 let count = format!("{} of {}{}", viewer.index + 1, viewer.files.len(), if viewer.changed { " · Changed since" } else { "" });
                 let detail = if name == file.as_ref() { count } else { format!("{file} · {count}") };
@@ -246,8 +272,8 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         close |= close_button(ui, "Close", false, 28.0).clicked();
                         let action = if is_page(path) == Some(true) { "Open in browser" } else { "Open in Preview" };
-                        if ui.add(secondary_button(action)).clicked() {
-                            open_file(path.clone());
+                        if matches!(source, Source::File(_)) && ui.add(secondary_button(action)).clicked() {
+                            open_file(path.to_owned());
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(egui::Label::new(RichText::new(name).font(medium(15.0)).color(p().text)).truncate());
@@ -302,6 +328,7 @@ impl App {
                 memory.surrender_focus(focused);
             }
         });
+        let files = files.into_iter().map(|(name, path)| (name, Source::File(path))).collect();
         self.media_viewer = Some(Viewer::new(ui.ctx(), files, times, index));
     }
 
@@ -397,7 +424,7 @@ impl App {
             self.open_viewer(ui, files.collect(), times, index);
         }
         if arrived {
-            evict(&mut self.shown_files, frame, PREVIEW_BYTES);
+            evict(self.shown_files.values_mut().collect(), frame, PREVIEW_BYTES);
         }
     }
 
@@ -419,16 +446,11 @@ impl App {
                 shown.preview = Some(load(ui.ctx()));
             }
         }
-        let mut arrived = false;
         if let Some(ImagePreview::Loading(job)) = &shown.preview {
             let loaded = job.lock().unwrap().take();
             if let Some(image) = loaded {
                 shown.preview = Some(ImagePreview::Ready(image.map(|image| ui.ctx().load_texture(name, image, egui::TextureOptions::LINEAR))));
-                arrived = true;
             }
-        }
-        if arrived {
-            evict(&mut self.shown_files, frame, PREVIEW_BYTES);
         }
         let Some(shown) = self.shown_files.get_mut(&(item.to_owned(), path.to_owned())) else { return };
         let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
@@ -501,9 +523,9 @@ mod tests {
         };
         let mut cards = HashMap::from([("old", card(1)), ("newer", card(5)), ("shown", card(20))]);
         let one = cards["old"].bytes();
-        evict(&mut cards, 20, 2 * one);
+        evict(cards.values_mut().collect(), 20, 2 * one);
         assert!(cards["old"].preview.is_none() && cards["newer"].preview.is_some() && cards["shown"].preview.is_some());
-        evict(&mut cards, 20, 0);
+        evict(cards.values_mut().collect(), 20, 0);
         assert!(cards["newer"].preview.is_none() && cards["shown"].preview.is_some(), "what is on screen stays");
         assert_eq!(cards["old"].height, 8.0);
     }

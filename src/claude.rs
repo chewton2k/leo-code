@@ -856,6 +856,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 }
                 let verdict = crate::gate::judge_for(&who, &name, &input, crate::gate::Bounds::new(&cwd, &proc.reach.open).closed(proc.foreign));
                 let free = core.runs_free(id);
+                let folder = cwd.clone();
                 let verdict = crate::gate::settle(verdict, free);
                 let left = input["command"].as_str().filter(|_| input["dangerouslyDisableSandbox"] == true && proc.foreign);
                 let verdict = verdict.max(left.map_or(crate::gate::Verdict::Allow, |cmd| crate::gate::foreign_guard(true, free, cmd, &cwd)));
@@ -885,6 +886,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     }
                     crate::gate::Verdict::Ask(why) => why,
                 };
+                let asked = crate::asked::Edit::of_tool(&name, &input, &folder, why).map_or_else(String::new, |edit| edit.saved());
                 core.edit_turn(id, turn, |t| {
                     if t.status == Status::Stopping {
                         return;
@@ -902,6 +904,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     } else {
                         tool_summary(&name, &input)
                     };
+                    i.diff = asked;
                     t.items.push(i);
                     t.status = Status::WaitingApproval;
                 });
@@ -1977,6 +1980,20 @@ pub(crate) mod tests {
             t.turn = 1;
         });
         (proc, reader)
+    }
+
+    #[test]
+    fn a_risky_edit_shows_its_lines_until_it_is_answered() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.settings.autonomous = false);
+        let (proc, _reader) = live_proc(&core, &id, true);
+        handle(&core, &id, &proc, &json!({"type": "control_request", "request_id": "first", "request": {
+            "subtype": "can_use_tool", "tool_name": "Edit", "input": {"file_path": ".env", "old_string": "A=1", "new_string": "A=2"}}}));
+        let item = core.lock().thread(&id).unwrap().items.last().unwrap().clone();
+        assert_eq!(crate::asked::Edit::on(&item).unwrap().files[0].lines, ["-A=1", "+A=2"]);
+        assert!(core.answer_approval(&id, &item.id, false, None));
+        assert!(core.lock().thread(&id).unwrap().items.iter().all(|i| i.diff.is_empty()));
     }
 
     #[test]

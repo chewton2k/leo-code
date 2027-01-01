@@ -19,11 +19,12 @@ pub(super) struct DiffNote {
     pub(super) text: String,
     pub(super) note: String,
     pub(super) by: Option<(Provider, String)>,
+    seen_in: String,
 }
 
 impl DiffNote {
     pub(super) fn from_review(f: crate::core::Finding, by: Provider, card: &str) -> Self {
-        DiffNote { path: f.path, line: f.line, new_side: f.new_side, text: f.text, note: f.note, by: Some((by, card.to_string())) }
+        DiffNote { path: f.path, line: f.line, new_side: f.new_side, text: f.text, note: f.note, by: Some((by, card.to_string())), seen_in: String::new() }
     }
 
     pub(super) fn dropped(store: egui::Id) -> egui::Id {
@@ -32,7 +33,7 @@ impl DiffNote {
 
     pub(super) fn still_in<'a>(&self, files: impl IntoIterator<Item = &'a FileChange>) -> bool {
         files.into_iter().filter(|f| f.path == self.path).any(|f| {
-            f.lines.iter().zip(&f.nums).any(|(l, &(old, new))| {
+            !self.seen_in.is_empty() && f.viewed == self.seen_in || f.lines.iter().zip(&f.nums).any(|(l, &(old, new))| {
                 self.line == if self.new_side { new } else { old } && l.get(1..).is_some_and(|t| t.trim() == self.text)
             })
         })
@@ -43,7 +44,7 @@ impl DiffNote {
 pub(super) struct DiffDraft {
     path: String,
     staged: bool,
-    idx: usize,
+    at: (usize, bool),
     note: String,
     fresh: bool,
 }
@@ -53,10 +54,16 @@ pub(super) struct Request {
     pub(super) action: Move,
     pub(super) target: Target,
     pub(super) thread: Option<String>,
+    pub(super) spacing: usize,
     pub(super) owner: egui::Id,
 }
 
 impl Request {
+    fn undone(&self) -> String {
+        let more = lines::includes(self.spacing);
+        if more.is_empty() { format!("Undid {}", self.what()) } else { format!("Undid {}. {more}", self.what()) }
+    }
+
     fn what(&self) -> String {
         let name = self.target.path.rsplit('/').next().unwrap_or(&self.target.path);
         if self.target.hunk.is_some() { format!("hunk in {name}") } else { name.to_string() }
@@ -111,6 +118,7 @@ pub(super) struct Hunks<'a> {
     pub(super) ready: bool,
     pub(super) navigate: bool,
     pub(super) review: &'a Review,
+    pub(super) reader: Option<&'a lines::Reader>,
     pub(super) asked: Option<Ask>,
     pub(super) hot: &'a mut HashMap<&'static str, egui::Rect>,
 }
@@ -184,7 +192,7 @@ impl App {
         match (work, result) {
             (Work::Review(request), Ok((discarded, tree))) => {
                 if let Some(discarded) = discarded {
-                    let text = format!("Undid {}", request.what());
+                    let text = request.undone();
                     self.toast_with_action(text, "Put back", toast::ToastAction::UndoDiscard(Box::new(Undo { request, discarded, tree })));
                 } else {
                     let done = if request.action == Move::Stage { "Staged" } else { "Unstaged" };
@@ -330,7 +338,8 @@ impl Notes {
     }
 
     fn add(&mut self, ui: &mut Ui, file: &FileChange, idx: usize, row: Rect, plus: Rect, cover: Color32) {
-        let (number, _) = Self::line(file, idx);
+        let at = Self::line(file, idx);
+        let number = at.0;
         if !self.commentable || number == 0 || !ui.is_rect_visible(row) {
             return;
         }
@@ -342,7 +351,7 @@ impl Notes {
         }
         hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Add comment on line {number}")));
         if hit.on_hover_text("Add comment").clicked() {
-            self.draft = Some(DiffDraft { path: file.path.clone(), staged: self.staged, idx, note: String::new(), fresh: true });
+            self.draft = Some(DiffDraft { path: file.path.clone(), staged: self.staged, at, note: String::new(), fresh: true });
         }
     }
 
@@ -381,7 +390,7 @@ impl Notes {
             }
         }
         let staged = self.staged;
-        let Some(d) = self.draft.as_mut().filter(|d| d.idx == idx && d.staged == staged && d.path == file.path) else { return };
+        let Some(d) = self.draft.as_mut().filter(|d| d.at == (number, new_side) && d.staged == staged && d.path == file.path) else { return };
         let mut done = None;
         Frame::new().fill(p().raised).corner_radius(8).outer_margin(Margin::symmetric(8, 2)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
             ui.set_width(width - 40.0);
@@ -401,7 +410,7 @@ impl Notes {
         if done.is_some() {
             let note = d.note.trim().to_string();
             if !note.is_empty() {
-                self.notes.push(DiffNote { path: file.path.clone(), line: number, new_side, text, note, by: None });
+                self.notes.push(DiffNote { path: file.path.clone(), line: number, new_side, text, note, by: None, seen_in: file.viewed.clone() });
             }
             self.draft = None;
         }
@@ -423,11 +432,17 @@ fn gutter(file: &FileChange) -> f32 {
     gutter_width(&file.nums)
 }
 
-fn unified(ui: &mut Ui, file: &FileChange, range: Range<usize>, gutter: f32, wrap: bool, notes: &mut Notes) {
+type Pairs<'a> = (&'a [(Option<usize>, Option<usize>)], &'a HashSet<usize>, &'a HashMap<usize, Range<usize>>);
+
+pub(super) fn as_context(line: &str) -> String {
+    format!(" {}", line.get(1..).unwrap_or(""))
+}
+
+fn unified(ui: &mut Ui, file: &FileChange, (pairs, joined, marks): Pairs<'_>, gutter: f32, wrap: bool, notes: &mut Notes) {
     let first_line = ui.fonts_mut(|f| f.row_height(&code_mono(12.0))) / 2.0 + 2.0;
-    let marks = highlights(&file.lines, &pairs(&file.lines, range.clone()));
-    for idx in range {
-        let line = &file.lines[idx];
+    for (idx, hidden) in lines::in_order(pairs, joined) {
+        let plain = hidden.map(|_| as_context(&file.lines[idx]));
+        let line = plain.as_ref().unwrap_or(&file.lines[idx]);
         let (fg, bg) = changes::diff_colors(line);
         let mark = marks.get(&idx).map(|m| m.start + 1..m.end + 1);
         let rect = Frame::new()
@@ -441,11 +456,15 @@ fn unified(ui: &mut Ui, file: &FileChange, range: Range<usize>, gutter: f32, wra
             .response
             .rect;
         let (old, new) = file.nums.get(idx).copied().unwrap_or((0, 0));
+        let old = hidden.and_then(|idx| file.nums.get(idx)).map_or(old, |nums| nums.0);
         let y = rect.top() + first_line;
         number(ui, rect.left() + 4.0 + gutter, y, old);
         number(ui, rect.left() + 4.0 + gutter * 2.0, y, new);
         let plus = Rect::from_min_size(rect.left_top() + vec2(2.0, 0.0), vec2(20.0, first_line * 2.0));
         notes.add(ui, file, idx, rect, plus, p().tint);
+        if let Some(idx) = hidden {
+            notes.show(ui, file, idx);
+        }
         notes.show(ui, file, idx);
     }
 }
@@ -459,12 +478,12 @@ fn hatch(ui: &Ui, rect: Rect) {
     }
 }
 
-fn split(ui: &mut Ui, file: &FileChange, range: Range<usize>, gutter: f32, wrap: bool, notes: &mut Notes, view: Rect) {
-    let pairs = pairs(&file.lines, range.clone());
-    let marks = highlights(&file.lines, &pairs);
+fn split(ui: &mut Ui, file: &FileChange, (pairs, joined, marks): Pairs<'_>, gutter: f32, wrap: bool, notes: &mut Notes, view: Rect) {
     let advance = ui.fonts_mut(|f| f.glyph_width(&code_mono(12.0), 'm'));
-    let longest = file.lines[range]
+    let longest = pairs
         .iter()
+        .flat_map(|&(old, new)| old.into_iter().chain(new))
+        .map(|idx| &file.lines[idx])
         .map(|l| l.chars().skip(1).map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>())
         .max()
         .unwrap_or(0);
@@ -473,10 +492,12 @@ fn split(ui: &mut Ui, file: &FileChange, range: Range<usize>, gutter: f32, wrap:
     let overflow = if wrap { 0.0 } else { (longest as f32 * advance + 8.0 - text_width).max(0.0) };
     let offset = (view.left() - ui.cursor().left()).max(0.0);
     let single = ui.fonts_mut(|f| f.row_height(&code_mono(12.0))) + 4.0;
-    for (old, new) in pairs {
+    for &(old, new) in pairs {
+        let same = new.is_some_and(|new| joined.contains(&new));
+        let colors = |idx: usize| changes::diff_colors(if same { " " } else { &file.lines[idx] });
         let lay = |ui: &Ui, idx: usize| {
             let line = &file.lines[idx];
-            let mut job = code(line.get(1..).unwrap_or(""), changes::diff_colors(line).0, marks.get(&idx).cloned());
+            let mut job = code(line.get(1..).unwrap_or(""), colors(idx).0, marks.get(&idx).cloned());
             if wrap {
                 job.wrap.max_width = text_width;
             }
@@ -493,7 +514,7 @@ fn split(ui: &mut Ui, file: &FileChange, range: Range<usize>, gutter: f32, wrap:
                 continue;
             };
             let line = &file.lines[idx];
-            let (fg, bg) = changes::diff_colors(line);
+            let (fg, bg) = colors(idx);
             ui.painter().rect_filled(column, 0, bg);
             let numbers = file.nums.get(idx).copied().unwrap_or((0, 0));
             number(ui, column.left() + gutter, column.top() + single / 2.0, if side == 0 { numbers.0 } else { numbers.1 });
@@ -503,7 +524,7 @@ fn split(ui: &mut Ui, file: &FileChange, range: Range<usize>, gutter: f32, wrap:
             let text = Rect::from_min_max(pos2(column.left() + gutter + 8.0, column.top()), pos2(column.right() - 6.0, column.bottom()));
             let galley = wrapped[side].clone().unwrap_or_else(|| lay(ui, idx));
             ui.painter().with_clip_rect(text.intersect(ui.clip_rect())).galley(pos2(text.left() - offset, column.top() + 2.0), galley, fg);
-            if side == 1 || line.starts_with('-') {
+            if side == 1 || line.starts_with('-') && !same {
                 let plus = Rect::from_min_size(column.left_top() + vec2(2.0, 0.0), vec2(20.0, single));
                 notes.add(ui, file, idx, column, plus, p().tint);
             }
@@ -526,7 +547,9 @@ fn small_button(text: &str, color: Color32) -> egui::Button<'static> {
         .min_size(vec2(0.0, 24.0))
 }
 
-fn hunk_actions(ui: &mut Ui, file: &FileChange, hunk: &[u8], index: usize, count: usize, hunks: &mut Hunks) {
+fn hunk_actions(ui: &mut Ui, file: &FileChange, hunk: &[u8], index: usize, count: usize, hidden: usize, hunks: &mut Hunks) {
+    let more = lines::includes(hidden);
+    let tip = |text: String| if more.is_empty() { text } else { format!("{text}. {more}") };
     Frame::new().inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
         ui.horizontal(|ui| {
             let (label, action, name) = if hunks.staged {
@@ -534,12 +557,12 @@ fn hunk_actions(ui: &mut Ui, file: &FileChange, hunk: &[u8], index: usize, count
             } else {
                 ("Stage", Move::Stage, "stage-hunk")
             };
-            let stage = ui.add_enabled(hunks.ready, small_button(label, p().good)).on_hover_text(format!("{label} hunk"));
+            let stage = ui.add_enabled(hunks.ready, small_button(label, p().good)).on_hover_text(tip(format!("{label} hunk")));
             hunks.mark(name, &stage);
             if stage.clicked() {
                 hunks.asked = Some(Ask::Run(action, Some(hunk.to_vec())));
             }
-            let discard = ui.add_enabled(hunks.ready, small_button("Discard", p().bad)).on_hover_text("Discard hunk");
+            let discard = ui.add_enabled(hunks.ready, small_button("Discard", p().bad)).on_hover_text(tip("Discard hunk".into()));
             hunks.mark("discard-hunk", &discard);
             if discard.clicked() {
                 hunks.asked = Some(Ask::Confirm(Some(hunk.to_vec())));
@@ -553,7 +576,8 @@ fn hunk_actions(ui: &mut Ui, file: &FileChange, hunk: &[u8], index: usize, count
     let id = ui.id().with(("confirm-hunk", index));
     let open = hunks.confirming(&file.path, Some(hunk));
     if open || CollapsingState::load(ui.ctx(), id).is_some() {
-        let question = format!("Discard hunk {index}? You can undo this for 10 seconds.");
+        let more = if more.is_empty() { more } else { format!("{more}. ") };
+        let question = format!("Discard hunk {index}? {more}You can undo this for 10 seconds.");
         confirm_strip(ui, id, open, &question, "Discard hunk", Some(hunk), hunks);
     }
 }
@@ -589,6 +613,11 @@ fn confirm_strip(ui: &mut Ui, id: egui::Id, open: bool, question: &str, action: 
                 });
             });
     });
+}
+
+pub(super) fn reading_key(ui: &Ui, key: Key) -> bool {
+    !ui.ctx().text_edit_focused() && !ui.ctx().any_popup_open() && ui.input(|i| i.modifiers.is_none())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key))
 }
 
 pub(super) fn file_actions(ui: &mut Ui, file: &FileChange, hunks: &mut Hunks) -> bool {
@@ -656,13 +685,46 @@ pub(super) fn file_diff(ui: &mut Ui, file: &FileChange, store: egui::Id, comment
     diff_body(ui, file, store, commentable, None);
 }
 
+fn plain_blocks(text: &[String]) -> Vec<lines::Block> {
+    let hunk = |(at, range)| lines::Block::Hunk(lines::Hunk { at, range, pairs: vec![], joined: HashSet::new() });
+    chunks(text).into_iter().enumerate().map(hunk).collect()
+}
+
+fn draw_lines(ui: &mut Ui, file: &FileChange, pairs: Pairs<'_>, gutter: f32, (side_by_side, wrap): (bool, bool), notes: &mut Notes, salt: egui::Id) {
+    let view = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 0.0));
+    egui::ScrollArea::horizontal().id_salt(salt).auto_shrink([false, true]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if side_by_side {
+            split(ui, file, pairs, gutter, wrap, notes, view);
+        } else {
+            unified(ui, file, pairs, gutter, wrap, notes);
+        }
+    });
+}
+
+fn fold_row(ui: &mut Ui) -> egui::Response {
+    Frame::new().inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let show = ui.add(small_button("Show", p().text));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(tag("Only spacing changed")).truncate());
+                });
+                show
+            }).inner
+        }).inner
+    }).inner
+}
+
 pub(super) fn diff_body(ui: &mut Ui, file: &FileChange, store: egui::Id, commentable: bool, mut hunks: Option<&mut Hunks>) {
     let staged = hunks.as_ref().is_some_and(|h| h.staged);
     let mut notes = Notes::load(ui, store, staged, commentable);
     let all = egui::Id::new(("diff-all", store, &file.path, staged));
+    let drawn = hunks.as_ref().and_then(|h| h.reader?.drawn.clone());
+    let view = drawn.as_ref().map_or(file, |drawn| &drawn.file);
     let limit = if ui.data(|d| d.get_temp::<bool>(all)).unwrap_or(false) { usize::MAX } else { LINE_LIMIT };
-    let shown = file.lines.len().min(limit);
-    let gutter = gutter(file);
+    let shown = view.lines.len().min(limit);
+    let gutter = gutter(view);
     diff_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -678,8 +740,26 @@ pub(super) fn diff_body(ui: &mut Ui, file: &FileChange, store: egui::Id, comment
         if let Some(note) = file.note {
             Frame::new().inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| ui.add(egui::Label::new(tag(note)).wrap()));
         }
-        let chunks = chunks(&file.lines);
-        let count = chunks.iter().take_while(|range| range.start < shown).filter(|range| file.lines[range.start].starts_with("@@")).count();
+        let plain;
+        let blocks = match &drawn {
+            Some(drawn) => &drawn.blocks,
+            None => {
+                plain = plain_blocks(&file.lines);
+                &plain
+            }
+        };
+        let starts = |block: &lines::Block| match block {
+            lines::Block::Hunk(hunk) => hunk.range.start,
+            lines::Block::Around(range) => range.start,
+            lines::Block::Fold { start, .. } => *start,
+            lines::Block::Gap { .. } => 0,
+        };
+        let headed = |block: &&lines::Block| match block {
+            lines::Block::Hunk(hunk) => view.lines[hunk.range.start].starts_with("@@"),
+            lines::Block::Fold { at, .. } => at.is_some(),
+            _ => false,
+        };
+        let count = blocks.iter().filter(|&block| starts(block) < shown).filter(headed).count();
         let active = all.with("active-hunk");
         let selected = ui.data(|d| d.get_temp::<usize>(active)).unwrap_or(1).clamp(1, count.max(1));
         let jump = if count > 1 && hunks.as_ref().is_some_and(|h| h.navigate)
@@ -701,17 +781,48 @@ pub(super) fn diff_body(ui: &mut Ui, file: &FileChange, store: egui::Id, comment
         if let Some(jump) = jump {
             ui.data_mut(|d| d.insert_temp(active, jump));
         }
-        let mut hunk_index = 0;
-        for (at, range) in chunks.into_iter().take_while(|range| range.start < shown).enumerate() {
-            let header = file.lines[range.start].starts_with("@@");
+        let none = HashSet::new();
+        for block in blocks.iter().filter(|&block| starts(block) < shown) {
+            let (at, range) = match block {
+                lines::Block::Hunk(hunk) => (hunk.at, hunk.range.clone()),
+                lines::Block::Around(range) => {
+                    let pairs: Vec<_> = (range.start..range.end.min(shown)).map(|idx| (Some(idx), Some(idx))).collect();
+                    draw_lines(ui, view, (&pairs, &none, &HashMap::new()), gutter, (wants_split && width >= SPLIT_MIN, wrap), &mut notes, all.with(("around", range.start)));
+                    continue;
+                }
+                &lines::Block::Gap { gap, left } => {
+                    if view.lines.len() <= shown && ui.push_id(("gap", gap), |ui| lines::gap_row(ui, left)).inner
+                        && let Some(reader) = hunks.as_ref().and_then(|h| h.reader)
+                    {
+                        reader.more(gap);
+                        ui.ctx().request_repaint();
+                    }
+                    continue;
+                }
+                &lines::Block::Fold { at, .. } => {
+                    let row = fold_row(ui);
+                    if at.is_some_and(|at| jump == Some(at + 1)) {
+                        row.scroll_to_me(Some(Align::TOP));
+                    }
+                    if row.clicked()
+                        && let Some(reader) = hunks.as_ref().and_then(|h| h.reader)
+                    {
+                        reader.show(at);
+                        ui.ctx().request_repaint();
+                    }
+                    continue;
+                }
+            };
+            let header = view.lines[range.start].starts_with("@@");
             let complete = range.end <= shown;
             let body = range.start + usize::from(header)..range.end.min(shown);
-            let hunk = if header {
-                hunk_index += 1;
-                file.hunks.get(hunk_index - 1).filter(|_| complete).map_or(&[][..], Vec::as_slice)
-            } else {
-                &[]
+            let hunk_index = if header { at + 1 } else { 0 };
+            let hunk = file.hunks.get(at).filter(|_| complete && header).map_or(&[][..], Vec::as_slice);
+            let kept = match (block, &drawn) {
+                (lines::Block::Hunk(hunk), Some(drawn)) if complete => Some((&hunk.pairs[..], &hunk.joined, &drawn.marks)),
+                _ => None,
             };
+            let hidden = kept.map_or(0, |(_, joined, _)| joined.len());
             let id = ui.id().with(("hunk", &file.path, staged, at));
             let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, true);
             state.set_open(!hunks.as_ref().is_some_and(|h| !hunk.is_empty() && h.review.leaving(&file.path, staged, hunk)));
@@ -720,7 +831,7 @@ pub(super) fn diff_body(ui: &mut Ui, file: &FileChange, store: egui::Id, comment
                 ui.set_opacity(openness);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if header {
-                    let text = &file.lines[range.start];
+                    let text = &view.lines[range.start];
                     let color = if count > 1 && hunk_index == selected { p().text } else { p().faint };
                     let label = Frame::new().inner_margin(HUNK_MARGIN).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(text).font(code_mono(11.5)).color(color))
@@ -733,27 +844,26 @@ pub(super) fn diff_body(ui: &mut Ui, file: &FileChange, store: egui::Id, comment
                         label.scroll_to_me(Some(Align::TOP));
                     }
                 }
-                let view = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 0.0));
-                egui::ScrollArea::horizontal().id_salt(id).auto_shrink([false, true]).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    if wants_split && width >= SPLIT_MIN {
-                        split(ui, file, body.clone(), gutter, wrap, &mut notes, view);
-                    } else {
-                        unified(ui, file, body.clone(), gutter, wrap, &mut notes);
-                    }
-                });
+                let side_by_side = wants_split && width >= SPLIT_MIN;
+                if let Some(kept) = kept {
+                    draw_lines(ui, view, kept, gutter, (side_by_side, wrap), &mut notes, id);
+                } else {
+                    let pairs = pairs(&view.lines, body.clone());
+                    let marks = highlights(&view.lines, &pairs);
+                    draw_lines(ui, view, (&pairs, &none, &marks), gutter, (side_by_side, wrap), &mut notes, id);
+                }
                 if let Some(hunks) = hunks.as_deref_mut().filter(|_| file.live && !hunk.is_empty()) {
-                    hunk_actions(ui, file, hunk, hunk_index, count, hunks);
+                    hunk_actions(ui, file, hunk, hunk_index, count, hidden, hunks);
                 }
 
             });
         }
-        let total = if file.status == 'A' { file.lines.len().max(file.added) } else { file.lines.len() };
+        let total = if file.status == 'A' { view.lines.len().max(file.added) } else { view.lines.len() };
         if total > shown {
             let more = total - shown;
             let label = format!("{more} more line{}", if more == 1 { "" } else { "s" });
             Frame::new().inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
-                if file.lines.len() > shown {
+                if view.lines.len() > shown {
                     if ui.add(small_button(&format!("Show {label}"), p().text)).clicked() {
                         ui.data_mut(|d| d.insert_temp(all, true));
                     }
@@ -801,7 +911,7 @@ mod tests {
                 let review = Review::default();
                 let mut hot = HashMap::new();
                 let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 600.0));
-                let mut hunks = Hunks { staged: false, split, wrap, navigate: false, ready: true, review: &review, asked: None, hot: &mut hot };
+                let mut hunks = Hunks { staged: false, split, wrap, navigate: false, ready: true, review: &review, reader: None, asked: None, hot: &mut hot };
                 let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     ui.push_id((split, wrap), |ui| diff_body(ui, &file, egui::Id::new("wrap-test"), false, Some(&mut hunks)));
                 });
@@ -844,7 +954,7 @@ mod tests {
         let mut frame = |events, focus_text| {
             let mut hot = HashMap::new();
             let review = Review::default();
-            let mut hunks = Hunks { staged: false, split: false, wrap: false, navigate: true, ready: true, review: &review, asked: None, hot: &mut hot };
+            let mut hunks = Hunks { staged: false, split: false, wrap: false, navigate: true, ready: true, review: &review, reader: None, asked: None, hot: &mut hot };
             let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 let edit = ui.add(egui::TextEdit::singleline(&mut text).id(input_id));
                 if focus_text {

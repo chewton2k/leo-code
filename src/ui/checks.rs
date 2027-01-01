@@ -417,8 +417,8 @@ impl App {
                 let files = if changed.files == 1 { "1 file changed".into() } else { format!("{} files changed", changed.files) };
                 ui.label(RichText::new(files).font(medium(13.5)).color(p().text));
                 if changed.added + changed.removed > 0 {
-                    ui.label(RichText::new(format!("+{}", changed.added)).font(mono(12.0)).color(p().good));
-                    ui.label(RichText::new(format!("−{}", changed.removed)).font(mono(12.0)).color(p().bad));
+                    ui.label(RichText::new(format!("+{}", changed.added)).font(mono(12.0)).color(p().added()));
+                    ui.label(RichText::new(format!("−{}", changed.removed)).font(mono(12.0)).color(p().removed()));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let review = ui.add(secondary_button("Review"));

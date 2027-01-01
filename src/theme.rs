@@ -206,6 +206,7 @@ static ACCENT: AtomicU8 = AtomicU8::new(0);
 static APPLIED_ACCENT: AtomicU8 = AtomicU8::new(0);
 static CODE_SIZE: AtomicU8 = AtomicU8::new(1);
 static CLOCK_24H: AtomicBool = AtomicBool::new(false);
+static DIFF_BLUE: AtomicBool = AtomicBool::new(false);
 
 pub const TRANSCRIPT_FONTS: [(&str, &str); 3] = [("inter", "SF Pro"), ("instrument", "Instrument"), ("newsreader", "Newsreader")];
 pub const DEFAULT_CHAT_WIDTH: f32 = 760.0;
@@ -256,6 +257,10 @@ pub fn set_clock_24h(on: bool) {
     CLOCK_24H.store(on, Ordering::Relaxed);
 }
 
+pub fn set_diff_blue(on: bool) {
+    DIFF_BLUE.store(on, Ordering::Relaxed);
+}
+
 pub fn clock_24h() -> bool {
     CLOCK_24H.load(Ordering::Relaxed)
 }
@@ -304,6 +309,22 @@ pub fn palette(light: bool) -> &'static Palette {
 }
 
 impl Palette {
+    pub fn change_colors(&self, blue: bool) -> (Color32, Color32) {
+        match (blue, self.dark) {
+            (false, _) => (self.good, self.bad),
+            (true, true) => (self.running, self.orange),
+            (true, false) => (Color32::from_rgb(0x05, 0x50, 0xae), Color32::from_rgb(0x95, 0x38, 0x00)),
+        }
+    }
+
+    pub fn added(&self) -> Color32 {
+        self.change_colors(DIFF_BLUE.load(Ordering::Relaxed)).0
+    }
+
+    pub fn removed(&self) -> Color32 {
+        self.change_colors(DIFF_BLUE.load(Ordering::Relaxed)).1
+    }
+
     /// The chosen option on a `tint` track: lighter than the track in both appearances.
     pub fn knob(&self) -> Color32 {
         Color32::WHITE
@@ -682,6 +703,18 @@ fn apply(ctx: &egui::Context, light: bool) {
 
 #[cfg(test)]
 mod tests {
+    fn contrast(a: super::Color32, b: super::Color32) -> f64 {
+        let lum = |c: super::Color32| {
+            let chan = |v: u8| {
+                let s = v as f64 / 255.0;
+                if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * chan(c.r()) + 0.7152 * chan(c.g()) + 0.0722 * chan(c.b())
+        };
+        let (la, lb) = (lum(a), lum(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
     #[test]
     fn line_metrics_changes_only_the_line_metrics() {
         let font = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").to_vec();
@@ -698,17 +731,7 @@ mod tests {
         assert_eq!(super::accent_id("neon"), "default");
         assert_eq!(super::code_size_id("large"), "large");
         assert_eq!(super::code_size_id("huge"), "medium");
-        let lum = |c: super::Color32| {
-            let chan = |v: u8| {
-                let s = v as f64 / 255.0;
-                if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * chan(c.r()) + 0.7152 * chan(c.g()) + 0.0722 * chan(c.b())
-        };
-        let ratio = |a: super::Color32, b: super::Color32| {
-            let (la, lb) = (lum(a), lum(b));
-            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-        };
+        let ratio = contrast;
         for (i, a) in super::ACCENTS.iter().enumerate() {
             assert!(ratio(a.color(false), a.on_color(false)) >= 4.5, "dark {}", a.id);
             assert!(ratio(a.color(true), a.on_color(true)) >= 4.5, "light {}", a.id);
@@ -721,6 +744,21 @@ mod tests {
             assert_eq!(super::LIGHTS[i].good, super::LIGHT.good);
             assert_eq!(super::LIGHTS[i].bad, super::LIGHT.bad);
             assert_eq!(super::LIGHTS[i].warn, super::LIGHT.warn);
+        }
+    }
+
+    #[test]
+    fn blue_and_orange_changes_read_on_their_washes_and_leave_statuses_alone() {
+        for palette in [&super::NIGHT, &super::LIGHT] {
+            assert_eq!(palette.change_colors(false), (palette.good, palette.bad));
+            let (added, removed) = palette.change_colors(true);
+            assert!(added.b() > added.r() && removed.r() > removed.b());
+            for color in [added, removed] {
+                for ground in [palette.page, palette.ground, palette.raised, palette.code_bg] {
+                    let wash = ground.lerp_to_gamma(color, 0.16);
+                    assert!(contrast(color, wash) >= 4.5 && contrast(palette.text, wash) >= 4.5, "{color:?} on {ground:?}");
+                }
+            }
         }
     }
 

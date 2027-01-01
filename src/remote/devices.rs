@@ -48,7 +48,7 @@ pub(super) fn needs(method: &str, parts: &[&str]) -> Level {
     match (method, parts) {
         ("GET", ["api", "threads" | "usage" | "push" | "settings" | "env" | "envs"]) => Look,
         ("GET", ["api", "envs", "peers"]) => Approve,
-        ("GET", ["api", "threads", _] | ["api", "threads", _, "changes" | "files" | "file" | "pulls"] | ["api", "threads", _, "pr", "check-log" | "detail"] | ["api", "threads", _, "review", _] | ["api", "threads", _, "media", _, _]) => Look,
+        ("GET", ["api", "threads", _] | ["api", "threads", _, "changes" | "files" | "file" | "pulls"] | ["api", "threads", _, "pr", "check-log" | "detail"] | ["api", "threads", _, "review", _] | ["api", "threads", _, "media", _, _] | ["api", "threads", _, "picture", _, _, _]) => Look,
         ("GET", ["api", "projects", _, "icon"] | ["api", "sky", _]) => Look,
         ("POST", ["api", "history" | "search"] | ["api", "push", "status" | "subscribe" | "unsubscribe"] | ["api", "preview", "stop"]) => Look,
         ("POST", ["api", "env", "unlink"] | ["api", "envs", "refresh"]) => Look,
@@ -57,7 +57,7 @@ pub(super) fn needs(method: &str, parts: &[&str]) -> Level {
         (m, ["api", "envs", _, rest @ ..]) => super::envs::forward_needs(m, rest).unwrap_or(Approve),
         ("PATCH", ["api", "push", "prefs"]) => Look,
         ("POST", ["api", "attachments" | "keep-working" | "secrets"] | ["api", "projects", _, "threads"]) => Send,
-        ("POST", ["api", "threads", _, "messages" | "stop" | "model" | "archive" | "unarchive" | "settle" | "unsettle" | "snooze" | "folder" | "plan"]) => Send,
+        ("POST", ["api", "threads", _, "messages" | "stop" | "model" | "archive" | "unarchive" | "settle" | "unsettle" | "snooze" | "folder" | "plan" | "viewed"]) => Send,
         ("POST", ["api", "threads", _, "jobs", _, "stop"]) => Send,
         ("POST", ["api", "threads", _, "rules"] | ["api", "threads", _, "rules", "undo"]) => Send,
         ("POST", ["api", "threads", _, "pr", "fix" | "ask" | "dismiss"]) => Send,

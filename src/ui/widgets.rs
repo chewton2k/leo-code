@@ -556,8 +556,8 @@ pub(super) fn dialog(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
 
 pub(super) fn line_counts(added: usize, removed: usize) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
-    job.append(&format!("+{added}"), 0.0, egui::TextFormat::simple(medium(12.5), p().good));
-    job.append(&format!("−{removed}"), 6.0, egui::TextFormat::simple(medium(12.5), p().bad));
+    job.append(&format!("+{added}"), 0.0, egui::TextFormat::simple(medium(12.5), p().added()));
+    job.append(&format!("−{removed}"), 6.0, egui::TextFormat::simple(medium(12.5), p().removed()));
     job
 }
 
@@ -767,6 +767,18 @@ fn row_content(ui: &mut Ui, rect: egui::Rect, indent: f32, content: impl FnOnce(
     let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
     row_ui.spacing_mut().item_spacing.x = 8.0;
     content(&mut row_ui);
+}
+
+pub(super) fn viewed_box(ui: &mut Ui, viewed: bool, name: &str, tip: &str) -> egui::Response {
+    let mut on = viewed;
+    let mark = ui.checkbox(&mut on, "");
+    mark.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, format!("Viewed {name}")));
+    mark.on_hover_text(tip)
+}
+
+pub(super) fn viewed_count(seen: usize, files: usize) -> RichText {
+    let text = if seen == files { "All viewed".into() } else { format!("{seen} of {files} viewed") };
+    RichText::new(text).size(12.0).color(p().faint)
 }
 
 /// An on/off switch: green when on, so it reads as state at a glance.

@@ -711,6 +711,7 @@ pub struct Core {
     reviews: Mutex<HashSet<String>>,
     checking: Mutex<HashMap<String, String>>,
     pr_helpers: Mutex<pr_helper::Sessions>,
+    pub(crate) viewed: crate::viewed::Viewed,
     signed_in: Mutex<[bool; Provider::ALL.len()]>,
     plan_ran: Mutex<HashSet<(Provider, String)>>,
     plan_fetching: Mutex<HashMap<Provider, bool>>,
@@ -859,6 +860,7 @@ impl Core {
             reviews: Mutex::default(),
             checking: Mutex::default(),
             pr_helpers: Mutex::default(),
+            viewed: Default::default(),
             signed_in: Mutex::new([false; Provider::ALL.len()]),
             plan_ran: Mutex::default(),
             plan_fetching: Mutex::default(),
@@ -3396,6 +3398,7 @@ impl Core {
         self.store.remove_icon(main);
         self.memory.forget(&self.store, main);
         self.forget_pr_findings(main);
+        self.viewed.forget(&self.store, main);
         let _ = std::fs::remove_dir(&group.path);
     }
 
@@ -3505,6 +3508,7 @@ impl Core {
             self.store.remove_icon(id);
             self.memory.forget(&self.store, id);
             self.forget_pr_findings(id);
+            self.viewed.forget(&self.store, id);
         }
         if let Some(folder) = folder {
             let _ = std::fs::remove_dir(folder);
@@ -3752,6 +3756,7 @@ impl Core {
                 {
                     let valid = provider != Provider::Codex || server.as_ref().is_some_and(|s| i.approval_generation == Some(s.generation));
                     *answer = Some(valid && allow);
+                    i.diff.clear();
                     logged = Some((if !valid { "expired" } else if allow { "user" } else { "deny" }, i.text.clone()));
                     if valid {
                         allowed = allow.then(|| i.detail.clone());
@@ -4925,6 +4930,7 @@ fn finish_thread(t: &mut Thread) {
         i.done = true;
         if let Kind::Approval { answer: answer @ None, .. } = &mut i.kind {
             *answer = Some(false);
+            i.diff.clear();
         }
     }
 }
