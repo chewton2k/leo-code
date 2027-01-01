@@ -842,9 +842,10 @@ impl App {
                     let now = ctx.input(|i| i.time);
                     let settled = now - palette.shifted > SETTLE;
                     let offering = items.get(sel).is_some_and(Entry::offers);
+                    let row_h = |i: usize| if matches!(items[i].cmd, Cmd::Chat(_)) { CHAT_H } else { ROW_H };
                     let total_h = display_rows.iter().fold(0.0_f32, |acc, r| match r {
                         DisplayRow::Heading(_) | DisplayRow::Searching => acc + HEADER_H,
-                        DisplayRow::Item(i) => acc + if matches!(items[*i].cmd, Cmd::Chat(_)) { CHAT_H } else { ROW_H } + if *i == sel && offering { ACTS_H + 1.0 } else { 0.0 },
+                        DisplayRow::Item(i) => acc + row_h(*i) + if *i == sel && offering { ACTS_H + 1.0 } else { 0.0 },
                     });
                     let height = (total_h + display_rows.len().saturating_sub(1) as f32 * 1.0).min((window - top - PALETTE_REST).clamp(80.0, 380.0));
                     let scroll = egui::ScrollArea::vertical().id_salt(heading).min_scrolled_height(height).max_height(height).auto_shrink([false, true]);
@@ -952,7 +953,13 @@ impl App {
                                         ui.painter().text(row.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, "Searching chats…", egui::FontId::proportional(13.0), p().muted);
                                     }
                                     DisplayRow::Item(i) => {
-                                        let before = ui.cursor().top();
+                                        let slot = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), row_h(i)));
+                                        if i != sel && !ui.is_rect_visible(slot) {
+                                            ui.allocate_space(slot.size());
+                                            ui.skip_ahead_auto_ids(1);
+                                            continue;
+                                        }
+                                        let before = slot.top();
                                         let whole = draw_entry(ui, i, sel, &mut hovered, &mut pick, &mut self.hot);
                                         if i == sel && offering && whole {
                                             let size = egui::vec2(ui.available_width(), ACTS_H);
@@ -1112,6 +1119,11 @@ mod tests {
 
     #[test]
     fn switcher_wraps_to_the_last_thread_and_scrolls_it_into_view() {
+        wraps_to_the_last(Group::Results);
+        wraps_to_the_last(Group::Threads);
+    }
+
+    fn wraps_to_the_last(group: Group) {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
         let lock = store.lock().unwrap();
@@ -1119,7 +1131,7 @@ mod tests {
         let mut palette = Palette::new(Mode::Threads);
         palette.results = Some((0..500).map(|i| Entry {
             cmd: Cmd::Thread("p".into(), i.to_string()),
-            group: Group::Results,
+            group,
             icon: EntryIcon::Glyph(icon::CHAT_CIRCLE),
             status: None,
             label: format!("Item {i}"),
@@ -1142,6 +1154,8 @@ mod tests {
         frame(0.2, None);
         for i in 3..10 { frame(i as f64 * 0.1, None); }
         let output = frame(1.0, None);
+        let rows = output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().starts_with("Item "))).count();
+        assert!((5..40).contains(&rows), "{rows}");
         assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Item 499" && s.clip_rect.contains(t.pos))));
         assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "500 of 500" && s.clip_rect.contains(t.pos))));
         frame(1.1, Some(Key::Enter));
