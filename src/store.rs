@@ -1188,6 +1188,8 @@ mod tests {
     use crate::core::tests::TestDir;
     use crate::state::*;
 
+    type Tamper = (&'static str, fn(&Path));
+
     fn open(dir: &TestDir) -> Store {
         Store::open(PathBuf::from(dir.file("scratch", b"")).with_file_name("data"))
     }
@@ -1998,7 +2000,7 @@ mod tests {
 
     #[test]
     fn a_file_changed_or_removed_behind_leo_is_written_whole() {
-        let tampers: [(&str, fn(&Path)); 5] = [
+        let tampers: [Tamper; 5] = [
             ("longer", |path| fs::OpenOptions::new().append(true).open(path).unwrap().write_all(b"{torn").unwrap()),
             ("shorter", |path| {
                 let file = fs::OpenOptions::new().write(true).open(path).unwrap();
@@ -2076,7 +2078,7 @@ mod tests {
     #[test]
     fn a_waiting_save_lands_when_another_program_left_the_finished_lines_alone() {
         use std::os::unix::fs::PermissionsExt;
-        let touches: [(&str, fn(&Path)); 2] = [
+        let touches: [Tamper; 2] = [
             ("mode", |path| fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap()),
             ("longer", |path| fs::OpenOptions::new().append(true).open(path).unwrap().write_all(b"{torn").unwrap()),
         ];
