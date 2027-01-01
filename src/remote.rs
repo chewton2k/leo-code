@@ -15,7 +15,7 @@ pub(crate) use envs::tests::{add_mac_for_test as envs_add_mac_for_test, set_stat
 pub use envs::{DesktopAction, DesktopActionKind, DesktopActionResult, LinkedMac, MacSnapshot, MacState, PairError, display_mac_name as envs_display_name};
 pub use push::AlertKind as RemoteAlertKind;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
@@ -1125,6 +1125,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
                     ["threads", id, "rules"] => save_rule_api(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "rules", "undo"] => undo_rule_api(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "jobs", worker, "stop"] => stop_job_api(core, id, worker, peer).map(|()| (202, json!({}))),
+                    ["secrets"] => secrets(&body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
                     ["keep-working"] => set_keep_working(core, &body, ip).map(|out| (200, out)).map_err(reply_err),
                     ["threads", id, action @ ..] => act(core, remote, id, action, &body, ip).map(|()| (202, json!({}))).map_err(|c| answer(c, json!({}))),
                     ["projects", id, "threads"] => begin(core, remote, id, &body, ip).map(|made| (200, made)).map_err(|c| answer(c, json!({}))),
@@ -2092,6 +2093,12 @@ fn listing(state: &State, level: Level) -> Value {
         "keepWorking": keep_working_json(state),
         "steerMidTurn": state.settings.steer_mid_turn,
     })
+}
+
+fn secrets(body: &Value) -> Result<Value, u16> {
+    let text = body["text"].as_str().ok_or(400u16)?;
+    let found: BTreeSet<&str> = crate::memory::find_secrets(text).into_iter().map(|range| &text[range]).collect();
+    Ok(json!({"secrets": found.into_iter().map(|key| json!({"text": key, "label": crate::memory::secret_label(key)})).collect::<Vec<_>>()}))
 }
 
 fn past(state: &State, body: &Value) -> Result<Value, u16> {
@@ -5493,6 +5500,7 @@ mod tests {
                 ("POST", at(&format!("approvals/{item}")), json!({"allow": false}), Approve, 202),
                 ("POST", "/api/attachments".into(), json!("a file"), Send, 200),
                 ("POST", "/api/keep-working".into(), json!({"mode": "off"}), Send, 200),
+                ("POST", "/api/secrets".into(), json!({"text": "hi"}), Send, 200),
                 ("POST", at("messages"), json!({"text": "hi"}), Send, 202),
                 ("POST", at("rules"), json!({}), Send, 400),
                 ("POST", at("rules/undo"), json!({}), Send, 400),
@@ -6763,6 +6771,16 @@ mod tests {
         assert_eq!(patch(&r, json!({"field": "autonomous", "value": false, "was": true})).0, 200);
         assert!(!r.core.lock().runs_free(&r.id).is_some());
         assert_eq!(r.core.lock().project(&project).unwrap().overrides.autonomous, None);
+    }
+
+    #[test]
+    fn a_phone_message_is_checked_for_keys() {
+        let r = Running::new();
+        let key = "sk_live_x7Qm2LpV9aTn4RkW8sYd";
+        let (code, out) = r.send("/api/secrets", json!({"text": format!("A={key} B={key} and 9f2c41d7be03a58c6614f0e2")}));
+        assert_eq!((code, out), (200, json!({"secrets": [{"text": key, "label": "sk-live-••••"}]})));
+        assert_eq!(r.send("/api/secrets", json!({"text": 3})).0, 400);
+        assert!(r.core.lock().thread(&r.id).unwrap().items.is_empty());
     }
 
     #[test]

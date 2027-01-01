@@ -73,6 +73,24 @@ pub(super) struct Link {
     failed: bool,
 }
 
+impl Link {
+    pub(super) fn put_back(&self, draft: &str) -> String {
+        let at = self.place(draft);
+        let split = draft.char_indices().nth(at).map_or(draft.len(), |(i, _)| i);
+        format!("{}{}{}", &draft[..split], self.spaced(draft, at), &draft[split..])
+    }
+
+    fn place(&self, draft: &str) -> usize {
+        let count = draft.chars().count();
+        if draft == self.after { self.at.min(count) } else { count }
+    }
+
+    fn spaced(&self, draft: &str, at: usize) -> String {
+        let gap = |c: Option<char>| if c.is_none_or(char::is_whitespace) { "" } else { " " };
+        format!("{}{}{}", gap(draft.chars().take(at).last()), self.raw, gap(draft.chars().nth(at)))
+    }
+}
+
 fn read_link(ctx: &egui::Context, dir: &str, entry: &Entry) -> Job<Result<(Picked, bool), String>> {
     if cfg!(test) {
         return Job::default();
@@ -295,10 +313,8 @@ impl App {
 
     fn drop_link(&mut self, ctx: &egui::Context, id: &str, edit_id: egui::Id) {
         let Some(link) = self.links.remove(id) else { return };
-        let count = self.draft.chars().count();
-        let at = if self.draft == link.after { link.at.min(count) } else { count };
-        let gap = |c: Option<char>| if c.is_none_or(char::is_whitespace) { "" } else { " " };
-        let text = format!("{}{}{}", gap(self.draft.chars().take(at).last()), link.raw, gap(self.draft.chars().nth(at)));
+        let at = link.place(&self.draft);
+        let text = link.spaced(&self.draft, at);
         ctx.data_mut(|d| d.insert_temp(edit_id.with("plain-link"), link.raw));
         self.splice(ctx, edit_id, at, at, &text);
     }
@@ -445,6 +461,7 @@ impl App {
             self.focus_composer = true;
         } else if self.drafts.get(&owner).is_some_and(|(draft, pastes)| text.ends_with(&composer::expand_pastes(draft.trim(), pastes))) {
             self.drafts.remove(&owner);
+            self.desk.forget(id);
         }
     }
 

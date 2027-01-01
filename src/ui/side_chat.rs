@@ -56,6 +56,9 @@ impl App {
 
     pub(super) fn side_chat_send(&mut self) {
         self.sync_side_draft();
+        if self.side_draft_held() {
+            return;
+        }
         if composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return;
         }
@@ -91,13 +94,22 @@ impl App {
         }
         let images = composer::take_images(Some(&owner));
         self.core.send_with(&side_id, &text, images);
+        self.desk.forget(&owner);
         self.side_draft.clear();
         self.side_pastes.clear();
         self.side_focus_composer = true;
     }
 
+    fn side_draft_held(&mut self) -> bool {
+        let Some(source) = &self.thread else { return false };
+        self.desk.holds(&side_draft_key(source), &self.side_draft, &self.side_pastes)
+    }
+
     pub(super) fn side_chat_steer(&mut self) {
         self.sync_side_draft();
+        if self.side_draft_held() {
+            return;
+        }
         let Some(source) = self.thread.clone() else { return };
         let owner = side_draft_key(&source);
         if composer::has_images(Some(&owner)) || composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
@@ -122,6 +134,7 @@ impl App {
         }
         match self.core.steer(&side_id, &text) {
             Ok(()) => {
+                self.desk.forget(&owner);
                 self.side_draft.clear();
                 self.side_pastes.clear();
                 self.side_focus_composer = true;
@@ -215,6 +228,7 @@ impl App {
             self.core.trash_side_chat(&source_id);
             let owner = side_draft_key(&source_id);
             composer::take_images(Some(&owner));
+            self.desk.forget(&owner);
             self.side_draft.clear();
             self.side_pastes.clear();
             self.side_focused = None;
@@ -369,6 +383,10 @@ impl App {
                 let cmd_enter_sends = focused
                     && ui.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::Enter)));
 
+                let secret = self.desk.secret_row(ui, &owner, edit_id, &mut self.side_draft, &mut self.side_pastes, self.escape_text_edit);
+                if !secret {
+                    self.desk.from_disk(ui, &owner, &self.side_draft, &self.side_pastes);
+                }
                 let files = composer::take_pasted(&owner);
                 if !files.is_empty() {
                     self.attach_to_side(ui.ctx(), &owner, &root, edit_id, files);
@@ -409,7 +427,8 @@ impl App {
                 });
 
                 let has_images = composer::has_images(Some(&owner));
-                let has_draft = !self.side_draft.trim().is_empty() || has_images;
+                let has_draft = !secret && (!self.side_draft.trim().is_empty() || has_images);
+                let why = if secret { super::drafts::CHOOSE_FIRST } else { "Write a message to send" };
                 let narrow = ui.available_width() < 250.0;
                 if narrow {
                     ui.horizontal(|ui| {
@@ -442,7 +461,8 @@ impl App {
                                 self.core.stop_only(&t.id);
                             }
                             let send = icon_button(ui, icon::ARROW_UP, "Queue", true, has_draft)
-                                .on_hover_text("Queue for after this turn");
+                                .on_hover_text("Queue for after this turn")
+                                .on_disabled_hover_text(why);
                             self.hot.insert("side-chat-send", send.rect);
                             if send.clicked() {
                                 self.side_chat_send();
@@ -450,7 +470,8 @@ impl App {
                         } else {
                             let blocked = t.is_some_and(|t| !t.loaded);
                             let send = icon_button(ui, icon::ARROW_UP, "Send", true, has_draft && !blocked)
-                                .on_hover_text("Send");
+                                .on_hover_text("Send")
+                                .on_disabled_hover_text(if blocked { "Loading this thread…" } else { why });
                             self.hot.insert("side-chat-send", send.rect);
                             if send.clicked() {
                                 self.side_chat_send();

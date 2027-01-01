@@ -15,7 +15,7 @@ static FILES: skills::Slots<String> = skills::Slots::new();
 /// Frame number + 1 of the last frame a popup was open, so `shortcuts` leaves Esc to it.
 static MENU_FRAME: AtomicU64 = AtomicU64::new(0);
 
-fn images() -> std::sync::MutexGuard<'static, HashMap<String, Vec<PathBuf>>> {
+pub(super) fn images() -> std::sync::MutexGuard<'static, HashMap<String, Vec<PathBuf>>> {
     IMAGES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -111,7 +111,7 @@ pub(super) fn remove_cite(draft: &mut String, pastes: &mut HashMap<String, Strin
     pastes.remove(chip);
 }
 
-fn chip_ranges(text: &str, pastes: &HashMap<String, String>) -> Vec<(usize, usize, usize, usize, String)> {
+pub(super) fn chip_ranges(text: &str, pastes: &HashMap<String, String>) -> Vec<(usize, usize, usize, usize, String)> {
     let mut out = Vec::new();
     let mut byte = 0;
     let mut ch = 0;
@@ -1369,7 +1369,12 @@ impl App {
                 if let Some(t) = t.filter(|_| ui.memory(|m| m.has_focus(edit_id))) {
                     self.prompt_history(ui, t, edit_id);
                 }
-                let linked = self.link_row(ui, t, edit_id);
+                let owner = self.draft_key().unwrap_or_default().to_owned();
+                let secret = self.desk.secret_row(ui, &owner, edit_id, &mut self.draft, &mut self.pastes, self.escape_text_edit);
+                let linked = !secret && self.link_row(ui, t, edit_id);
+                if !secret && !linked {
+                    self.desk.from_disk(ui, &owner, &self.draft, &self.pastes);
+                }
                 if let Some(owner) = self.draft_key().map(str::to_owned) {
                     self.draft_attachments(ui, &owner, edit_id);
                 } else {
@@ -1516,6 +1521,7 @@ impl App {
             });
         }
         let (mut back, mut skip) = (false, false);
+        let owner = format!("{}:{step}", item.id);
         let margin = Margin { left: 16, right: 16, top: 6, bottom: 12 };
         Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).shadow(lift()).corner_radius(14).inner_margin(margin).outer_margin(Margin { bottom: 16, ..Default::default() }).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1588,6 +1594,10 @@ impl App {
             }
             let (picked, typed) = &mut chosen[step];
             super::checks::hairline(ui);
+            if !self.desk.found(&owner, typed, &HashMap::new()).is_empty() {
+                ui.add_space(8.0);
+            }
+            let secret = self.desk.secret_row(ui, &owner, key.with(("typed", step)), typed, &mut HashMap::new(), self.escape_text_edit);
             let field = ui.horizontal(|ui| {
                 ui.set_min_height(44.0);
                 ui.spacing_mut().item_spacing.x = 12.0;
@@ -1600,7 +1610,7 @@ impl App {
                 picked.clear();
             }
             forward |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let ready = !picked.is_empty() || !typed.trim().is_empty();
+            let ready = !secret && (!picked.is_empty() || !typed.trim().is_empty());
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
@@ -1615,6 +1625,7 @@ impl App {
                 self.stop_prompt(lead, &stop, !stopping && stop_shortcut);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let send = ui.add_enabled(ready, primary_button(if last { "Send answer" } else { "Next" }));
+                    let send = if secret { send.on_disabled_hover_text(super::drafts::CHOOSE_FIRST) } else { send };
                     self.hot.insert("question-send", send.rect);
                     forward |= send.clicked();
                     skip = ui.add(egui::Button::new(RichText::new("Skip").color(p().muted)).frame_when_inactive(false)).on_hover_text("Tell the agent to decide").clicked();
@@ -1622,6 +1633,7 @@ impl App {
                 });
             });
         });
+        forward = forward && !self.desk.holds(&owner, &chosen[step].1, &HashMap::new());
         let answered = |(picked, typed): &Answer| !picked.is_empty() || !typed.trim().is_empty();
         if skip {
             self.core.answer(&t.id, &item.id, false);
@@ -1646,6 +1658,8 @@ impl App {
     fn footer_actions(&mut self, ui: &mut Ui, t: Option<&Thread>, stop_shortcut: bool, reserved: f32) {
         let has_images = has_images(self.draft_key());
         let has_draft = !self.draft.trim().is_empty() || has_images;
+        let held = !self.desk.found(self.draft_owner.as_deref().unwrap_or_default(), &self.draft, &self.pastes).is_empty();
+        let can_send = has_draft && !held;
         let (enter_sends, steer_mid_turn) = {
             let st = self.core.lock();
             (st.settings.send_on_enter, st.settings.steer_mid_turn)
@@ -1661,24 +1675,24 @@ impl App {
             let can_steer = !has_images && !command;
             let steer_first = steer_mid_turn && can_steer;
             if steer_first {
-                let now = icon_button(ui, icon::LIGHTNING, "Send now", true, has_draft)
+                let now = icon_button(ui, icon::LIGHTNING, "Send now", true, can_send)
                     .on_hover_text("Send now: delivered after the agent's current step")
-                    .on_disabled_hover_text("Write a message to send");
+                    .on_disabled_hover_text(if held { super::drafts::CHOOSE_FIRST } else { "Write a message to send" });
                 if now.clicked() {
                     self.steer();
                 }
-                if has_draft && icon_button(ui, icon::ARROW_UP, "Queue", false, true).on_hover_text("Queue for after this turn").clicked() {
+                if has_draft && icon_button(ui, icon::ARROW_UP, "Queue", false, can_send).on_hover_text("Queue for after this turn").clicked() {
                     self.send();
                 }
                 hint = Some((send_key, "to send now"));
             } else {
-                let queue = icon_button(ui, icon::ARROW_UP, "Queue", true, has_draft)
+                let queue = icon_button(ui, icon::ARROW_UP, "Queue", true, can_send)
                     .on_hover_text("Queue for after this turn")
-                    .on_disabled_hover_text("Write a message to queue");
+                    .on_disabled_hover_text(if held { super::drafts::CHOOSE_FIRST } else { "Write a message to queue" });
                 if queue.clicked() {
                     self.send();
                 }
-                if has_draft && can_steer && icon_button(ui, icon::LIGHTNING, "Send now", false, true).on_hover_text("Send now: delivered after the agent's current step").clicked() {
+                if has_draft && can_steer && icon_button(ui, icon::LIGHTNING, "Send now", false, can_send).on_hover_text("Send now: delivered after the agent's current step").clicked() {
                     self.steer();
                 }
                 hint = Some(if command { (send_key, "to run") } else { ("↵", "to queue") });
@@ -1690,8 +1704,8 @@ impl App {
             let pair = t.is_none() && self.second.is_some();
             let label = if pair { "Send to both" } else { "Send" };
             let blocked = pair && self.project_path().is_none_or(|path| self.uncommitted.blocked(&path));
-            let why = if blocked { "Try two isn't ready in this folder" } else { "Write a message to send" };
-            let send = icon_button(ui, icon::ARROW_UP, label, true, has_draft && !blocked)
+            let why = if held { super::drafts::CHOOSE_FIRST } else if blocked { "Try two isn't ready in this folder" } else { "Write a message to send" };
+            let send = icon_button(ui, icon::ARROW_UP, label, true, can_send && !blocked)
                 .on_hover_text(label)
                 .on_disabled_hover_text(why);
             if send.clicked() {
@@ -2626,6 +2640,50 @@ mod tests {
         fn queue(&self) -> Vec<String> {
             self.app.core.lock().thread(&self.threads[0]).unwrap().queue.clone()
         }
+    }
+
+    #[test]
+    fn a_secret_key_holds_the_message_until_remove_or_keep() {
+        let key = "ghp_x7Qm2LpV9aTn4RkW8sYd";
+        let mut d = Draft::new(&[]);
+        d.app.pastes.insert("[Pasted 50 lines]".into(), format!("TOKEN={key}"));
+        d.typed("run [Pasted 50 lines]");
+        d.key(Key::Enter);
+        assert!(d.queue().is_empty());
+        d.frame(vec![]);
+        d.key(Key::Enter);
+        assert_eq!(d.app.draft, "run [Pasted 50 lines #2]");
+        assert!(d.queue().is_empty() && d.focused());
+        d.press(Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(d.app.draft, "run [Pasted 50 lines]");
+        d.press(Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+        d.key(Key::Enter);
+        assert_eq!(d.queue(), ["run TOKEN=[key removed]"]);
+
+        d.typed(&format!("use {key}"));
+        d.key(Key::Enter);
+        d.frame(vec![]);
+        d.press(Key::Tab, egui::Modifiers::SHIFT);
+        d.key(Key::Space);
+        assert_eq!(d.app.draft, format!("use {key}"));
+        d.key(Key::Enter);
+        assert_eq!(d.queue()[1], format!("use {key}"));
+        d.typed(&format!("again {key}"));
+        d.key(Key::Enter);
+        assert_eq!(d.queue().len(), 2);
+    }
+
+    #[test]
+    fn escape_on_the_key_question_goes_back_to_the_message() {
+        let mut d = Draft::new(&[]);
+        d.typed("use ghp_x7Qm2LpV9aTn4RkW8sYd");
+        d.key(Key::Enter);
+        d.frame(vec![]);
+        assert!(!d.focused());
+        d.key(Key::Escape);
+        d.frame(vec![]);
+        assert!(d.focused());
+        assert_eq!(d.app.core.lock().thread(&d.threads[0]).unwrap().status, Status::Running);
     }
 
     #[test]
