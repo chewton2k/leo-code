@@ -2040,11 +2040,11 @@ impl App {
             if all_seen && busy_count == self.seen_busy.len() && self.watch_sig == Some(sig) {
                 let notify_enabled = st.settings.notify;
                 drop(st);
-                for text in self.core.take_usage_warnings() {
+                for (text, left) in self.core.take_usage_warnings() {
                     if notify_enabled && !focused {
                         notify(None, "Plan usage", &text);
                     }
-                    self.toast_usage(text);
+                    self.toast_usage(text, left);
                 }
                 self.show_settled_pulls();
                 for (thread, text) in self.core.take_steer_notices() {
@@ -2117,11 +2117,11 @@ impl App {
                 play_sound(&settings.sound_name);
             }
         }
-        for text in self.core.take_usage_warnings() {
+        for (text, left) in self.core.take_usage_warnings() {
             if notify_enabled && !focused {
                 notify(None, "Plan usage", &text);
             }
-            self.toast_usage(text);
+            self.toast_usage(text, left);
         }
         self.show_settled_pulls();
         for (thread, text) in self.core.take_steer_notices() {

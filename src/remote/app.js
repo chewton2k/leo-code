@@ -4083,6 +4083,10 @@ function syncUsagePace(node, text) {
   node.dataset.pace = text === "Ahead of pace" ? "ahead" : text === "Under pace" ? "under" : "even";
 }
 
+function limitFill(left) {
+  return usageCache?.showUsed ? 100 - left : left;
+}
+
 function usageResetCopy(win, now) {
   const rem = Math.max(0, Math.min(100, Number(win.remaining) || 0));
   const used = Math.max(0, Math.round(100 - rem));
@@ -4123,7 +4127,7 @@ function showUsage(data) {
   const hasAny = providers.some((p) => p.limits?.length);
   const now = typeof data?.now === "number" ? data.now : Math.floor(Date.now() / 1000);
   subtitle("");
-  const drawKey = "usage:" + JSON.stringify(
+  const drawKey = "usage:" + Boolean(data?.showUsed) + JSON.stringify(
     providers.map((p) => [
       p.id,
       (p.limits || []).map((w) => [w.window, w.label, w.remaining === null ? null : Math.round(Number(w.remaining) || 0), w.resetsAt, typeof w.paceLeft === "number", Boolean(usageResetCopy(w, now))]),
@@ -4162,16 +4166,16 @@ function showUsage(data) {
         const top = el("div", "usage-row");
         top.append(
           el("span", "usage-label", win.label || win.window || "Plan"),
-          el("span", low ? "usage-pct is-low" : "usage-pct", rem === null ? "Unknown" : `${Math.round(rem)}% left`),
+          el("span", low ? "usage-pct is-low" : "usage-pct", rem === null ? "Unknown" : `${limitFill(Math.round(rem))}% ${data.showUsed ? "used" : "left"}`),
         );
         const track = el("div", "usage-track");
         const fill = el("div", `usage-fill ${prov.id}`);
-        fill.style.width = `${rem ?? 0}%`;
+        fill.style.width = `${rem === null ? 0 : limitFill(rem)}%`;
         track.append(fill);
         let markEl = null;
         if (typeof win.paceLeft === "number") {
           markEl = el("span", "usage-pace-mark");
-          markEl.style.left = `${Math.max(0, Math.min(100, win.paceLeft))}%`;
+          markEl.style.left = `${limitFill(Math.max(0, Math.min(100, win.paceLeft)))}%`;
           track.append(markEl);
         }
         wrap.append(top, track);
@@ -4216,7 +4220,7 @@ function showUsage(data) {
           if (next && slot.textEl.textContent !== next) slot.textEl.textContent = next;
         }
         if (slot.markEl && typeof win.paceLeft === "number") {
-          const left = `${Math.max(0, Math.min(100, win.paceLeft))}%`;
+          const left = `${limitFill(Math.max(0, Math.min(100, win.paceLeft)))}%`;
           if (slot.markEl.style.left !== left) slot.markEl.style.left = left;
         }
         if (slot.paceEl) {

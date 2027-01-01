@@ -2907,6 +2907,7 @@ impl App {
                     choice_setting(ui, false, "New threads start in", "A separate copy keeps a thread's edits away from your folder. A project can have its own choice.", &mut next.separate_copy, &DEFAULTS.separate_copy, &[(false, "This folder"), (true, "Separate copy")]);
                     choice_setting(ui, false, "Reply style", "Applies to all agents", &mut next.terse_replies, &DEFAULTS.terse_replies, &[(true, "Short"), (false, "Standard")]);
                     switch_setting(ui, false, "Continue open plans", "Nudges an agent that stops early, up to 10 automatic turns per message", &mut next.auto_continue, DEFAULTS.auto_continue);
+                    choice_setting(ui, false, "Plan limits show", "Everywhere in Leo", &mut next.limits_used, &DEFAULTS.limits_used, &[(false, "What's left"), (true, "What's used")]);
                 });
                 section(ui, "Pull requests", |ui| {
                     choice_setting(ui, true, "Merge with", "Used wherever Leo merges a pull request", &mut next.merge_method, &DEFAULTS.merge_method, &crate::state::MergeMethod::ALL);
@@ -2920,6 +2921,7 @@ impl App {
                         separate_copy: next.separate_copy,
                         terse_replies: next.terse_replies,
                         auto_continue: next.auto_continue,
+                        limits_used: next.limits_used,
                         merge_method: next.merge_method,
                         pr_template: next.pr_template,
                         ..current

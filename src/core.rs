@@ -645,7 +645,7 @@ pub struct Core {
     /// Thread -> (turn, duplicate notes sent that turn, symbols already noted); see `take_dupe_note`. Locked innermost.
     dupe_notes: Mutex<HashMap<String, DupeState>>,
     /// Plan windows already warned about, and the warnings the UI has not shown yet. Not persisted.
-    usage_warned: Mutex<(HashSet<String>, Vec<String>)>,
+    usage_warned: Mutex<(HashSet<String>, Vec<(String, f64)>)>,
     /// Thread -> what leo is doing with its pull request right now. Not persisted; locked after `state`.
     pulls: Mutex<HashMap<String, pulls::PullRun>>,
     /// (thread, pull request) merged and settled that the UI has not shown yet.
@@ -818,19 +818,22 @@ impl Core {
 
     /// Queue one warning when a plan window first reaches `usage_warn` percent; `window` + `resets_at` name the window.
     pub fn usage_warn(&self, who: &str, window: &str, percent: f64, resets_at: Option<i64>) {
-        let at = self.lock().settings.usage_warn;
+        let (at, used) = {
+            let st = self.lock();
+            (st.settings.usage_warn, st.settings.limits_used)
+        };
         let mut warned = self.usage_warned.lock().unwrap_or_else(|e| e.into_inner());
         if at == 0 || percent < f64::from(at) || !warned.0.insert(format!("{who}:{window}:{}", resets_at.unwrap_or(0))) {
             return;
         }
         let resets = resets_at.map(|t| format!(" — resets {}", reset_label(t))).unwrap_or_default();
         let remaining = remaining_percent(percent);
-        warned.1.push(format!("{who} plan has {remaining:.0}% left{resets}"));
+        warned.1.push((format!("{who} plan {}{resets}", limit_says(remaining, used)), remaining));
         drop(warned);
         (self.repaint)();
     }
 
-    pub fn take_usage_warnings(&self) -> Vec<String> {
+    pub fn take_usage_warnings(&self) -> Vec<(String, f64)> {
         std::mem::take(&mut self.usage_warned.lock().unwrap_or_else(|e| e.into_inner()).1)
     }
 
@@ -3981,7 +3984,7 @@ fn auto_next(st: &State, t: &Thread) -> Option<AutoNext> {
         _ if skipped => format!("Auto no longer uses {name}"),
         Some((left, reset)) => {
             let until = reset.filter(|&at| at > unix_now()).map(|at| format!(" until {}", reset_label(at))).unwrap_or_default();
-            if left <= 0.0 { format!("{name} is at its limit{until}") } else { format!("{name} has {left:.0}% left{until}") }
+            if left <= 0.0 { format!("{name} is at its limit{until}") } else { format!("{name} {}{until}", limit_says(left, st.settings.limits_used)) }
         }
         None => return None,
     };
@@ -7199,12 +7202,16 @@ pub(crate) mod tests {
         let core = Core::new(Store::open(dir.0.clone()), || {});
         let warn = |pct: f64, reset: i64| {
             core.usage_warn("Codex", "primary", pct, Some(reset));
-            core.take_usage_warnings()
+            core.take_usage_warnings().into_iter().map(|(text, _)| text).collect::<Vec<_>>()
         };
         assert!(warn(80.0, 100).is_empty());
         assert_eq!(warn(92.0, 100), ["Codex plan has 8% left — resets ".to_string() + &reset_label(100)]);
         assert!(warn(95.0, 100).is_empty());
         assert_eq!(warn(91.0, 200).len(), 1);
+        core.update(|st| st.settings.limits_used = true);
+        assert_eq!(warn(92.4, 300), ["Codex plan is 92% used — resets ".to_string() + &reset_label(300)]);
+        core.usage_warn("Codex", "primary", 100.0, Some(400));
+        assert_eq!(core.take_usage_warnings()[0].1, 0.0, "the notice keeps the number its color comes from");
         core.update(|st| st.settings.usage_warn = 0);
         assert!(warn(99.0, 300).is_empty());
     }

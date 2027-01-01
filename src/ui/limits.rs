@@ -91,12 +91,12 @@ fn hatch(ui: &Ui, rect: egui::Rect, color: egui::Color32) {
     }
 }
 
-fn limit_card(ui: &mut Ui, provider: Provider, window: &str, left: f64, reset: Option<i64>, now: i64) {
+fn limit_card(ui: &mut Ui, provider: Provider, window: &str, left: f64, reset: Option<i64>, now: i64, used: bool) {
     let low = left <= LOW_PLAN_PERCENT;
     let pace = super::even_pace_left(window, reset, now);
     let words = pace.map(|pace| pace_copy(left, pace));
     let back = reset_copy(left, reset, now);
-    let mut said = format!("{} {}: {left:.0}% left", plan_name(provider), plan_label(window));
+    let mut said = format!("{} {}: {}", plan_name(provider), plan_label(window), limit_words(left, used));
     for more in [words.unwrap_or_default(), back.as_str()].into_iter().filter(|more| !more.is_empty()) {
         said.push_str(" · ");
         said.push_str(more);
@@ -108,8 +108,9 @@ fn limit_card(ui: &mut Ui, provider: Provider, window: &str, left: f64, reset: O
     paint.rect(rect, 12, p().raised.gamma_multiply(0.45), Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
     let inside = rect.shrink2(egui::vec2(18.0, 16.0));
     paint.text(inside.left_top(), egui::Align2::LEFT_TOP, plan_label(window), egui::FontId::proportional(13.0), p().muted);
-    let figure = paint.text(inside.left_top() + egui::vec2(0.0, 22.0), egui::Align2::LEFT_TOP, format!("{left:.0}%"), medium(31.0), if low { p().bad } else { p().text });
-    let unit = paint.text(egui::pos2(figure.right() + 6.0, figure.bottom() - 6.0), egui::Align2::LEFT_BOTTOM, "left", egui::FontId::proportional(12.5), p().faint);
+    let (figure, unit) = limit_figure(left, used);
+    let figure = paint.text(inside.left_top() + egui::vec2(0.0, 22.0), egui::Align2::LEFT_TOP, format!("{figure:.0}%"), medium(31.0), if low { p().bad } else { p().text });
+    let unit = paint.text(egui::pos2(figure.right() + 6.0, figure.bottom() - 6.0), egui::Align2::LEFT_BOTTOM, unit, egui::FontId::proportional(12.5), p().faint);
     if let Some(words) = words {
         let (glyph, color) = match words {
             "Ahead of pace" => (icon::TREND_UP, p().warn),
@@ -126,12 +127,13 @@ fn limit_card(ui: &mut Ui, provider: Provider, window: &str, left: f64, reset: O
     paint.rect_filled(bar, 7, p().tint.gamma_multiply(0.55));
     hatch(ui, bar.shrink(1.0), p().faint);
     let paint = ui.painter();
-    if left > 0.0 {
-        let fill = bar.with_max_x(bar.left() + bar.width() * (left.min(100.0) / 100.0) as f32);
+    let fill = limit_fill(left, used);
+    if fill > 0.0 {
+        let fill = bar.with_max_x(bar.left() + bar.width() * (fill.min(100.0) / 100.0) as f32);
         let color = if low { p().bad } else { provider_color(provider) };
         paint.rect_filled(fill, 7, color.lerp_to_gamma(p().page, 0.3));
     }
-    let marker = pace.map(|pace| bar.left() + bar.width() * (pace / 100.0) as f32);
+    let marker = pace.map(|pace| bar.left() + bar.width() * (limit_fill(pace, used) / 100.0) as f32);
     if let Some(x) = marker {
         paint.vline(x, bar.y_range().expand(3.0), Stroke::new(2.0, p().text));
     }
@@ -150,7 +152,7 @@ fn limit_card(ui: &mut Ui, provider: Provider, window: &str, left: f64, reset: O
     response.on_hover_text(said.replace(" · ", "\n"));
 }
 
-fn standing(limits: &[(Provider, Vec<Window>)], now: i64) -> (&'static str, egui::Color32, String) {
+fn standing(limits: &[(Provider, Vec<Window>)], now: i64, used: bool) -> (&'static str, egui::Color32, String) {
     let mut worst: Option<(bool, f64, String)> = None;
     let mut complete = !limits.is_empty();
     for (provider, rows) in limits {
@@ -164,7 +166,7 @@ fn standing(limits: &[(Provider, Vec<Window>)], now: i64) -> (&'static str, egui
             if !(low || ahead) || worst.as_ref().is_some_and(|(was_low, was, _)| (*was_low, -was) >= (low, -left)) {
                 continue;
             }
-            let mut said = format!("{} {} has {left:.0}% left", plan_name(*provider), plan_label(window).to_lowercase());
+            let mut said = format!("{} {} {}", plan_name(*provider), plan_label(window).to_lowercase(), limit_says(left, used));
             if let Some(wait) = reset.map(|at| at - now).filter(|wait| *wait > 0) {
                 said.push_str(&format!(", resets in {}", countdown(wait)));
             }
@@ -179,7 +181,7 @@ fn standing(limits: &[(Provider, Vec<Window>)], now: i64) -> (&'static str, egui
     }
 }
 
-fn provider_limits(ui: &mut Ui, provider: Provider, rows: &[Window], now: i64) {
+fn provider_limits(ui: &mut Ui, provider: Provider, rows: &[Window], now: i64, used: bool) {
     ui.horizontal(|ui| {
         ui.add(provider_logo(provider, 17.0));
         ui.label(RichText::new(plan_name(provider)).font(medium(15.0)).color(p().text));
@@ -191,9 +193,9 @@ fn provider_limits(ui: &mut Ui, provider: Provider, rows: &[Window], now: i64) {
     for (window, left, reset) in rows {
         let Some(left) = *left else { continue };
         if expired(*reset, now) {
-            ui.label(RichText::new(format!("{} · Stale · {left:.0}% left at last reading", plan_label(window))).size(12.0).color(p().muted));
+            ui.label(RichText::new(format!("{} · Stale · {} at last reading", plan_label(window), limit_words(left, used))).size(12.0).color(p().muted));
         } else {
-            limit_card(ui, provider, window, left, *reset, now);
+            limit_card(ui, provider, window, left, *reset, now, used);
         }
         ui.add_space(4.0);
     }
@@ -203,7 +205,10 @@ impl App {
     /// The one thing about plan use that stays in view.
     pub(super) fn usage_button(&mut self, ui: &mut Ui) {
         let signed_in = self.signed_in();
-        let limits = shown_limits(&self.core.lock(), signed_in);
+        let (limits, used) = {
+            let st = self.core.lock();
+            (shown_limits(&st, signed_in), st.settings.limits_used)
+        };
         let now = crate::core::unix_now();
         let mut low = false;
         let mut lines = vec![];
@@ -211,7 +216,7 @@ impl App {
             for (window, left, reset) in rows {
                 let stale = expired(*reset, now);
                 low |= !stale && left.is_some_and(|n| n <= LOW_PLAN_PERCENT);
-                let left = if stale { "stale".into() } else { left.map_or_else(|| "unknown".into(), |n| format!("{n:.0}% left")) };
+                let left = if stale { "stale".into() } else { left.map_or_else(|| "unknown".into(), |n| limit_words(n, used)) };
                 lines.push(format!("{} {}: {left}", plan_name(*provider), plan_label(window)));
             }
         }
@@ -344,14 +349,17 @@ impl App {
 
     fn usage_limits(&mut self, ui: &mut Ui) {
         let signed_in = self.signed_in();
-        let mut limits = shown_limits(&self.core.lock(), signed_in);
+        let (mut limits, used) = {
+            let st = self.core.lock();
+            (shown_limits(&st, signed_in), st.settings.limits_used)
+        };
         limits.retain(|(provider, _)| self.spend.only.is_none_or(|only| only == *provider));
         if limits.is_empty() {
             ui.add(egui::Label::new(RichText::new("Sign in to a provider in Settings to see its limits.").color(p().muted)).wrap());
         }
         let now = crate::core::unix_now();
         if limits.iter().any(|(_, rows)| rows.iter().any(|(_, left, _)| left.is_some())) {
-            let (glyph, color, said) = standing(&limits, now);
+            let (glyph, color, said) = standing(&limits, now, used);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 ui.label(RichText::new(glyph).font(icon_font(18.0)).color(color));
@@ -360,7 +368,7 @@ impl App {
             ui.add_space(22.0);
         }
         for (provider, rows) in limits {
-            provider_limits(ui, provider, &rows, now);
+            provider_limits(ui, provider, &rows, now, used);
             ui.add_space(22.0);
         }
         let available: Vec<_> = Provider::ALL.into_iter().zip(signed_in).filter_map(|(provider, signed)| signed.then_some(provider)).collect();
@@ -434,11 +442,11 @@ mod tests {
         };
         let mut limits = shown_limits(&st, [false, false, true, false]);
         assert_eq!(limits.len(), 1);
-        assert_eq!(standing(&limits, 20_000).2, "Some limits are unavailable or stale");
+        assert_eq!(standing(&limits, 20_000, false).2, "Some limits are unavailable or stale");
         st.agy_limits.push(("7d".into(), 1.0, Some(620_000)));
         limits = shown_limits(&st, [false, false, true, false]);
-        assert_eq!(standing(&limits, 20_000).2, "Every limit is on track");
-        assert_eq!(standing(&limits, 21_000).2, "Some limits are unavailable or stale");
+        assert_eq!(standing(&limits, 20_000, false).2, "Every limit is on track");
+        assert_eq!(standing(&limits, 21_000, false).2, "Some limits are unavailable or stale");
         assert_eq!(limits[0].1[0].1, Some(99.0));
         assert!(expired(limits[0].1[0].2, 21_000));
     }
@@ -495,8 +503,15 @@ mod tests {
         let shown = shown_limits(&State::default(), [false, false, true, false]);
         assert_eq!(shown.iter().map(|(provider, _)| *provider).collect::<Vec<_>>(), [Provider::Agy]);
         let limits = vec![(Provider::Codex, vec![("5h".to_string(), Some(6.0), Some(3600)), ("7d".to_string(), Some(90.0), None)])];
-        assert_eq!(standing(&limits, 0).2, "Codex session has 6% left, resets in 1h 0m");
-        assert_eq!(standing(&[], 0).2, "Some limits are unavailable or stale");
+        assert_eq!(standing(&limits, 0, false).2, "Codex session has 6% left, resets in 1h 0m");
+        let (_, ink, said) = standing(&limits, 0, true);
+        assert_eq!((ink, said.as_str()), (p().bad, "Codex session is 94% used, resets in 1h 0m"));
+        for left in [0.0, 0.4, 2.5, 37.5, 99.6, 100.0] {
+            let ((was, _), (used, _)) = (limit_figure(left, false), limit_figure(left, true));
+            assert_eq!(was + used, 100.0, "{left}");
+        }
+        assert_eq!([limit_fill(30.0, false), limit_fill(30.0, true)], [30.0, 70.0]);
+        assert_eq!(standing(&[], 0, false).2, "Some limits are unavailable or stale");
         assert_eq!(reset_copy(63.0, Some(5 * 86_400), 0), "+37% in 5d 0h");
         assert_eq!(reset_copy(100.0, Some(2 * 86_400), 0), "Resets in 2d 0h");
         assert_eq!(reset_copy(63.0, Some(10), 20), "");

@@ -96,10 +96,10 @@ impl App {
         self.push_toast(Toast { tone, provider: None, text: text.into(), action: None, born: Instant::now(), leaving: None });
     }
 
-    pub(super) fn toast_usage(&mut self, text: String) {
+    pub(super) fn toast_usage(&mut self, text: String, left: f64) {
         let lower = text.to_lowercase();
         let provider = Provider::ALL.into_iter().find(|p| lower.starts_with(p.name()));
-        let tone = if text.contains(" 0% left") { Tone::Bad } else { Tone::Warn };
+        let tone = if left.round() <= 0.0 { Tone::Bad } else { Tone::Warn };
         self.push_toast(Toast { tone, provider, text, action: None, born: Instant::now(), leaving: None });
     }
 

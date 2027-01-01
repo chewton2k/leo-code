@@ -1441,6 +1441,7 @@ pub struct Settings {
     pub profiles: Vec<Profile>,
     pub favorite_models: Vec<String>,
     pub hidden_models: Vec<(Provider, String)>,
+    pub limits_used: bool,
     pub shortcuts: std::collections::BTreeMap<String, String>,
     pub diff_split: bool,
     pub diff_wrap: bool,
@@ -1581,6 +1582,7 @@ impl Default for Settings {
             autonomous: true,
             favorite_models: Vec::new(),
             hidden_models: Vec::new(),
+            limits_used: false,
             shortcuts: Default::default(),
             diff_split: false,
             diff_wrap: false,
@@ -1701,6 +1703,24 @@ pub fn system_hints(terse: bool, worker: bool) -> Option<String> {
 
 pub fn remaining_percent(used: f64) -> f64 {
     100.0 - used.clamp(0.0, 100.0)
+}
+
+pub fn limit_figure(left: f64, used: bool) -> (f64, &'static str) {
+    let left = left.clamp(0.0, 100.0).round();
+    if used { (100.0 - left, "used") } else { (left, "left") }
+}
+
+pub fn limit_words(left: f64, used: bool) -> String {
+    let (figure, word) = limit_figure(left, used);
+    format!("{figure:.0}% {word}")
+}
+
+pub fn limit_says(left: f64, used: bool) -> String {
+    format!("{} {}", if used { "is" } else { "has" }, limit_words(left, used))
+}
+
+pub fn limit_fill(left: f64, used: bool) -> f64 {
+    if used { 100.0 - left } else { left }
 }
 
 /// Longest `final_text` kept in memory and in `state.json`.

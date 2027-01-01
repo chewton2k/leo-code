@@ -1712,6 +1712,7 @@ fn usage_json(state: &State, core: &Core) -> Value {
         "updatedAt": core.plan_updated(),
         "refreshing": refreshing,
         "failed": failed,
+        "showUsed": state.settings.limits_used,
         "providers": providers,
     })
 }
@@ -6327,6 +6328,9 @@ mod tests {
         assert_eq!(agy["limits"][1]["label"], "Weekly");
         assert_eq!(agy["limits"][1]["remaining"], 60.0);
         assert!(agy["limits"][1]["paceLeft"].as_f64().is_some());
+        assert_eq!(data["showUsed"], false);
+        r.core.update(|st| st.settings.limits_used = true);
+        assert_eq!(r.get("/api/usage").1["showUsed"], true);
     }
 
     #[test]

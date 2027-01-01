@@ -165,7 +165,11 @@ impl Core {
             } else {
                 running_out(&st, provider)
                     .filter(|_| !moves && !matches!(s.cadence, Cadence::Once { .. }))
-                    .map(|(left, _)| format!("Skipped a run: {} has {left:.0}% of its plan left.", provider.short_label()))
+                    .map(|(left, _)| {
+                        let (figure, _) = crate::state::limit_figure(left, st.settings.limits_used);
+                        let name = provider.short_label();
+                        if st.settings.limits_used { format!("Skipped a run: {name} has used {figure:.0}% of its plan.") } else { format!("Skipped a run: {name} has {figure:.0}% of its plan left.") }
+                    })
             }
         };
         let Some(why) = held else { return true };

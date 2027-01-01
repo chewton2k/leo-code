@@ -893,16 +893,19 @@ impl App {
     }
 
     pub(super) fn plan_meters(&self, ui: &mut Ui, provider: Provider) {
-        let limits = plan_limits(&self.core.lock(), provider);
+        let (limits, used) = {
+            let st = self.core.lock();
+            (plan_limits(&st, provider), st.settings.limits_used)
+        };
         let now = crate::core::unix_now();
         for (window, remaining, reset) in limits {
             let Some(remaining) = remaining else { continue };
             let resets = reset.map_or_else(String::new, |at| format!(" · resets {}", clock(at)));
             let name = if window.starts_with("Monthly ") { "Monthly" } else { plan_label(&window) };
-            let (bar, response) = meter(ui, name, &format!("{remaining:.0}% left{resets}"));
-            plan_bar(ui, bar, remaining);
+            let (bar, response) = meter(ui, name, &format!("{}{resets}", limit_words(remaining, used)));
+            plan_bar(ui, bar, remaining, used);
             if let Some(even) = super::thread::even_pace_left(&window, reset, now) {
-                let x = bar.left() + bar.width() * (even / 100.0) as f32;
+                let x = bar.left() + bar.width() * (limit_fill(even, used) / 100.0) as f32;
                 ui.painter().vline(x, bar.center().y - 5.0..=bar.center().y + 5.0, Stroke::new(1.0, p().text));
                 response.on_hover_text("The mark is where an even pace would be.");
             }

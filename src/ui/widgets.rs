@@ -1255,8 +1255,8 @@ pub(super) fn area_menu(ui: &mut Ui, id: egui::Id, area: egui::Rect, contents: i
 }
 pub(super) const LOW_PLAN_PERCENT: f64 = 10.0;
 
-pub(super) fn plan_bar(ui: &Ui, rect: egui::Rect, remaining: f64) {
-    meter(ui, rect, remaining, if remaining <= LOW_PLAN_PERCENT { p().bad } else { p().muted });
+pub(super) fn plan_bar(ui: &Ui, rect: egui::Rect, remaining: f64, used: bool) {
+    meter(ui, rect, limit_fill(remaining, used), if remaining <= LOW_PLAN_PERCENT { p().bad } else { p().muted });
 }
 
 fn meter(ui: &Ui, rect: egui::Rect, percent: f64, color: Color32) {
