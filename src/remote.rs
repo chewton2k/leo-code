@@ -2058,7 +2058,7 @@ fn listing(state: &State, level: Level) -> Value {
     let row = |t: &Thread| {
         let mut row = summary(state, t);
         row["muted"] = json!(state.muted(t));
-        row["stopped"] = json!(push::ended_by_person(t));
+        row["stopped"] = json!(crate::core::ended_by_person(t));
         row["held"] = json!(held.contains(t.id.as_str()));
         row["canRetry"] = json!(phone_retryable(t) && state.settings.prefs(t.provider).enabled);
         if level == Level::Approve && t.status == Status::WaitingApproval

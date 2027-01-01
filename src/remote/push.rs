@@ -1,5 +1,5 @@
 use super::{fingerprint, same};
-use crate::core::{MEASUREMENT_CANCELLED, still_working, unix_now};
+use crate::core::{end_worth_telling, still_working, unix_now, worth_telling};
 use crate::memory::looks_secret;
 use crate::state::*;
 use crate::store::Store;
@@ -166,14 +166,6 @@ struct AlertTracker {
     last: HashMap<String, Status>,
 }
 
-pub(super) fn ended_by_person(t: &Thread) -> bool {
-    t.last_turn_stopped || t.items.last().is_some_and(|i| i.kind == Kind::Notice && i.text == MEASUREMENT_CANCELLED)
-}
-
-fn eligible(state: &State, t: &Thread) -> bool {
-    !state.in_side_chat(t) && !state.muted(t) && !t.archived && state.place(t).is_some_and(|(_, closed)| !closed)
-}
-
 fn carries_credential(text: &str) -> bool {
     const MARKS: &[&str] = &[
         "authorization:", "authorization bearer", "bearer ", "cookie:", "api-key:", "password=", "passwd=", "pwd=", "secret=", "token=", "key=", "--password", "--token", "--secret", "--api-key",
@@ -249,14 +241,14 @@ impl AlertTracker {
                 continue;
             }
             let was = self.last.insert(t.id.clone(), status);
-            if !self.seeded || !eligible(state, t) {
+            if !self.seeded || !worth_telling(state, t) {
                 continue;
             }
-            let ran = matches!(was, Some(Status::Running | Status::WaitingApproval)) && !t.is_worker();
+            let ran = matches!(was, Some(Status::Running | Status::WaitingApproval)) && end_worth_telling(state, t);
             let kind = match status {
                 Status::WaitingApproval => AlertKind::Approval,
                 Status::Failed if ran => AlertKind::Failed,
-                Status::Idle if ran && !ended_by_person(t) => AlertKind::Finished,
+                Status::Idle if ran => AlertKind::Finished,
                 _ => continue,
             };
             alerts.push(make_alert(t, kind));

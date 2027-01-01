@@ -209,6 +209,7 @@ pub struct App {
     seen_turn: std::collections::HashMap<String, u64>,
     toasts: Vec<Toast>,
     seen_busy: std::collections::HashSet<String>,
+    seen_going: HashSet<String>,
     seen_stopping: HashSet<String>,
     seen_waiting: std::collections::HashSet<String>,
     watch_sig: Option<(u64, usize, bool, bool)>,
@@ -494,6 +495,7 @@ impl App {
             pinned_at: None,
             toasts: Vec::new(),
             seen_busy: Default::default(),
+            seen_going: Default::default(),
             seen_stopping: HashSet::new(),
             seen_waiting: Default::default(),
             watch_sig: None,
@@ -2020,7 +2022,7 @@ impl App {
     fn watch_agents(&mut self, focused: bool) -> usize {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let visible = self.thread_view_visible();
-        let (busy, waiting, stopping, names, settings, pending, sig) = {
+        let (busy, going, waiting, stopping, names, settings, pending, sig) = {
             let st = self.core.lock();
             let mut h = DefaultHasher::new();
             let mut busy_count = 0usize;
@@ -2035,7 +2037,7 @@ impl App {
                     rev_mix = rev_mix.wrapping_add(t.rev.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (t.status as u64));
                 }
             }
-            (st.settings.notify, st.settings.keep_awake, st.settings.remote, st.settings.stay_reachable, self.first_frame, self.thread.as_deref()).hash(&mut h);
+            (st.settings.notify, st.settings.keep_awake, st.settings.remote, st.settings.stay_reachable, self.first_frame, self.thread.as_deref(), self.core.revision()).hash(&mut h);
             let sig = (h.finish() ^ rev_mix, busy_count, focused, visible);
             if all_seen && busy_count == self.seen_busy.len() && self.watch_sig == Some(sig) {
                 let notify_enabled = st.settings.notify;
@@ -2056,11 +2058,13 @@ impl App {
             }
             let pending = pending_approvals(&st);
             let busy: std::collections::HashSet<String> = st.threads.iter().filter(|t| t.busy()).map(|t| t.id.clone()).collect();
+            let held = crate::core::still_working(&st);
+            let going: HashSet<String> = busy.iter().cloned().chain(held.into_iter().map(str::to_owned)).collect();
             let waiting: std::collections::HashSet<String> =
                 st.threads.iter().filter(|t| t.status == Status::WaitingApproval).map(|t| t.id.clone()).collect();
             let stopping: HashSet<String> = st.threads.iter().filter(|t| t.status == Status::Stopping).map(|t| t.id.clone()).collect();
             // Busy threads plus the few that just stopped; hashing every thread id each frame cost more than the rest.
-            let just_stopped = self.seen_busy.iter().filter(|id| !busy.contains(*id)).filter_map(|id| st.thread(id));
+            let just_stopped = self.seen_going.iter().filter(|id| !busy.contains(*id)).filter_map(|id| st.thread(id));
             let names: std::collections::HashMap<_, _> = st
                 .threads
                 .iter()
@@ -2068,20 +2072,22 @@ impl App {
                 .chain(just_stopped)
                 .map(|t| {
                     let stopped = t.items.last().is_some_and(|item| matches!(item.kind, Kind::Notice) && item.text == "Stopped");
-                    (t.id.clone(), (face(t).1, t.title.clone(), t.status, stopped, st.muted(t)))
+                    (t.id.clone(), (face(t).1, t.title.clone(), t.status, stopped, st.muted(t), crate::core::end_worth_telling(&st, t)))
                 })
                 .collect();
-            (busy, waiting, stopping, names, st.settings.clone(), pending, sig)
+            (busy, going, waiting, stopping, names, st.settings.clone(), pending, sig)
         };
         let (notify_enabled, keep_awake) = (settings.notify, settings.keep_awake);
         let side = self.side_chat_on_screen();
-        for (id, (_, title, status, stopped, _)) in &names {
-            if *status != Status::Idle || !self.seen_busy.contains(id) || busy.contains(id) {
+        for (id, (_, title, status, stopped, _, tell)) in &names {
+            if *status != Status::Idle {
                 continue;
             }
             if *stopped || self.seen_stopping.contains(id) {
-                self.toast(format!("Stopped “{title}”"));
-            } else if !self.on_screen(id, side.as_deref()) {
+                if self.seen_busy.contains(id) {
+                    self.toast(format!("Stopped “{title}”"));
+                }
+            } else if *tell && !going.contains(id) && !self.on_screen(id, side.as_deref()) {
                 self.toast_with_action(format!("“{title}” finished"), "Open", ToastAction::OpenThread(id.clone())).tone = if *status == Status::Failed { Tone::Bad } else { Tone::Good };
             }
         }
@@ -2097,8 +2103,8 @@ impl App {
         }
         if notify_enabled && !focused && !self.first_frame {
             let mut sound = false;
-            for id in self.seen_busy.difference(&busy) {
-                if let Some((name, title, status, _, false)) = names.get(id)
+            for id in self.seen_going.difference(&going).filter(|id| !self.seen_stopping.contains(*id)) {
+                if let Some((name, title, status, _, _, true)) = names.get(id)
                     && alerts_on(&settings, *status)
                 {
                     notify(Some(id), title, &format!("{name} {}", if *status == Status::Failed { "stopped with an error" } else { "finished" }));
@@ -2106,7 +2112,7 @@ impl App {
                 }
             }
             for id in waiting.difference(&self.seen_waiting) {
-                if let Some((name, title, _, _, false)) = names.get(id)
+                if let Some((name, title, _, _, false, _)) = names.get(id)
                     && alerts_on(&settings, Status::WaitingApproval)
                 {
                     notify(Some(id), title, &format!("{name} needs you"));
@@ -2143,6 +2149,7 @@ impl App {
             self.reachable = None;
         }
         self.seen_busy = busy;
+        self.seen_going = going;
         self.seen_stopping = stopping;
         self.seen_waiting = waiting;
         self.watch_sig = Some(sig);
@@ -2406,7 +2413,7 @@ mod tests {
         let current = app.core.new_thread(&project, Provider::Codex, "default", None);
         let other = app.core.new_thread(&project, Provider::Codex, "default", None);
         app.open_thread(project.clone(), current.clone());
-        app.seen_busy.extend([current, other.clone()]);
+        app.seen_going.extend([current, other.clone()]);
 
         app.watch_agents(false);
         assert_eq!(app.toasts.len(), 1);
@@ -2416,6 +2423,58 @@ mod tests {
         crate::theme::install(&ctx);
         let _ = ctx.run_ui(Default::default(), |_| app.draw_toasts(&ctx));
         assert!(app.toasts.is_empty());
+    }
+
+    fn watched_app(dir: &crate::core::tests::TestDir) -> (App, String) {
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.first_frame = false;
+        app.core.update(|st| st.settings.notify = false);
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        (app, project)
+    }
+
+    #[test]
+    fn a_task_tells_you_once_when_its_workers_and_measurement_are_done() {
+        let dir = crate::core::tests::TestDir::new();
+        let (mut app, project) = watched_app(&dir);
+        let lead = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let workers = [(); 2].map(|_| app.core.new_thread(&project, Provider::Codex, "default", Some(&lead)));
+        let side = app.core.open_side_chat(&lead).unwrap();
+        for id in [&lead, &workers[0], &workers[1], &side] {
+            app.core.edit(id, |t| t.status = Status::Running);
+        }
+        let told = |app: &mut App| {
+            app.watch_agents(false);
+            std::mem::take(&mut app.toasts).into_iter().map(|t| t.text).collect::<Vec<_>>()
+        };
+        assert!(told(&mut app).is_empty());
+        app.core.edit(&lead, |t| (t.title, t.status, t.harness.awaiting) = ("Lead".into(), Status::Idle, workers.to_vec()));
+        app.core.edit(&workers[0], |t| t.status = Status::Idle);
+        app.core.edit(&side, |t| t.status = Status::Idle);
+        assert!(told(&mut app).is_empty());
+        app.core.edit(&workers[1], |t| t.status = Status::Idle);
+        assert_eq!(told(&mut app), ["“Lead” finished"]);
+
+        app.core.edit(&lead, |t| t.status = Status::Running);
+        assert!(told(&mut app).is_empty());
+        app.core.edit(&lead, |t| (t.status, t.harness.measuring) = (Status::Idle, true));
+        assert!(told(&mut app).is_empty());
+        app.core.edit(&lead, |t| t.harness.measuring = false);
+        assert_eq!(told(&mut app), ["“Lead” finished"]);
+
+        app.core.edit(&lead, |t| t.status = Status::Running);
+        told(&mut app);
+        app.core.edit(&lead, |t| {
+            (t.status, t.last_turn_stopped) = (Status::Idle, true);
+            t.items.push(Item::new(Kind::Notice, "Stopped"));
+        });
+        assert_eq!(told(&mut app), ["Stopped “Lead”"]);
+
+        app.core.edit(&workers[0], |t| (t.title, t.status) = ("Tests".into(), Status::WaitingApproval));
+        app.watch_agents(true);
+        assert_eq!(app.toasts.last().unwrap().text, "“Tests” needs you");
     }
 
     #[test]
