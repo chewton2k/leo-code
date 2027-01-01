@@ -1462,6 +1462,8 @@ pub struct Settings {
     pub agents_board: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trackers: Vec<crate::trackers::Tracker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<crate::tools::Tool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1605,6 +1607,7 @@ impl Default for Settings {
             write_rules: String::new(),
             agents_board: false,
             trackers: vec![],
+            tools: vec![],
             profiles: vec![],
         }
     }

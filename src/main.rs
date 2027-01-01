@@ -29,6 +29,7 @@ mod state;
 mod store;
 mod terminal;
 mod theme;
+mod tools;
 mod trackers;
 mod update;
 mod usage_log;

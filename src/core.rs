@@ -4198,7 +4198,7 @@ fn project_place(st: &State, thread: &str) -> (String, Option<String>) {
     (st.memory_project(t).to_string(), note)
 }
 
-fn leads<'a>(st: &'a State, thread: &str) -> impl Iterator<Item = &'a Thread> {
+pub(crate) fn leads<'a>(st: &'a State, thread: &str) -> impl Iterator<Item = &'a Thread> {
     std::iter::successors(st.thread(thread), |t| st.thread(t.parent.as_deref().or(t.side_of.as_deref())?))
 }
 

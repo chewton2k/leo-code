@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 const SETTINGS_TABS: [(&str, &str, &str, &str); 9] = [
     (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue sending send enter queue steer separate copy worktree folder latest main pull request merge squash rebase template commit message writing rules tickets linear jira tracker api key token"),
     (icon::PLUG, "Providers", "tab-providers", "claude codex antigravity sign in out cli path model effort priority limit auto-switch overload backup model wait"),
-    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound finished approval fails awake idle usage cache context approvals permissions profiles storage build files finished copies memory computer routing advanced lead recent runs"),
+    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound finished approval fails awake idle usage cache context approvals permissions tools mcp server web address secret profiles storage build files finished copies memory computer routing advanced lead recent runs"),
     (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys"),
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
     (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky bamboo mountain lake planet lighthouse deep sea none strength subtle bright accent color blue green violet amber rose compact sidebar settle finished threads rows comfortable tools activity folded open hidden code terminal text size plan usage clock time 12 24 hour swipe back trackpad reduce motion zoom scale transcript font size chat width reading"),
@@ -3092,6 +3092,7 @@ impl App {
                     choice_setting(ui, true, "Command approvals", "Run freely still asks before a command that could lose work or reach your secrets.", &mut next.autonomous, &DEFAULTS.autonomous, &[(false, "Ask first"), (true, "Run freely")]);
                     switch_setting(ui, false, "Let agents use this Mac", "Screenshots, clicks, and typing via leo_run. Needs Screen Recording & Accessibility permissions.", &mut next.computer_use, DEFAULTS.computer_use);
                 });
+                self.tools_section(ui);
                 self.notification_settings(ui, &mut next);
                 section(ui, "Workers", |ui| {
                     switch_setting(ui, true, "Keep Mac awake", "Only while an agent works, so long runs aren't interrupted", &mut next.keep_awake, DEFAULTS.keep_awake);
@@ -3265,6 +3266,7 @@ impl App {
                 if advanced {
                     self.context_and_storage_section(ui, &mut next);
                 }
+                next.tools = self.core.lock().settings.tools.clone();
                 if next != self.core.lock().settings {
                     self.core.save_settings(next);
                 }

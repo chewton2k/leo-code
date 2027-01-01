@@ -6644,16 +6644,18 @@ mod tests {
             t.title = "shelved".into();
             t.archived = true;
         });
+        let tool = crate::tools::Tool { name: "Course data".into(), url: "https://secret-address.dev/mcp".into(), on: true, ..Default::default() };
+        r.core.update(|st| st.settings.tools.push(tool));
         let (code, body) = r.request("GET", "/api/settings", &r.token, "");
         assert_eq!(code, 200);
         let hash = fingerprint(&r.token);
-        for secret in [r.token.as_str(), hash.as_str(), "/secret/bin", "secret-setup", "secret instructions"] {
+        for secret in [r.token.as_str(), hash.as_str(), "/secret/bin", "secret-setup", "secret instructions", "secret-address"] {
             assert!(!body.contains(secret), "{secret}");
         }
         let read: Value = serde_json::from_str(&body).unwrap();
         assert_eq!((read["theme"].as_str(), read["reduceMotion"].as_bool(), read["steerMidTurn"].as_bool()), (Some("system"), Some(false), Some(false)));
         assert_eq!(settings_row(&read, "autonomous")["value"], true);
-        assert!(body.contains("shelved"));
+        assert!(body.contains("shelved") && body.contains("Course data"));
         r.core.update(|st| st.settings.remote = false);
         assert_eq!(r.request("PATCH", "/api/settings", &r.token, r#"{"field":"notify","value":false}"#).0, 403);
         assert!(r.core.lock().settings.notify);
@@ -6716,7 +6718,7 @@ mod tests {
         for locked in ["theme", "background", "reduce_motion", "remote", "computer_use", "max_procs", "profiles", "claude", "codex", "agy"] {
             assert!(refused.contains(&locked), "{locked}");
         }
-        refused.extend(["token", "projects", "setup", "walled", "claude.path", ""]);
+        refused.extend(["tools", "token", "projects", "setup", "walled", "claude.path", ""]);
         for field in refused {
             for value in [json!(true), json!(false), json!("x"), all[field].clone()] {
                 assert_eq!(patch(&r, json!({"field": field, "value": value})).0, 403, "{field}");

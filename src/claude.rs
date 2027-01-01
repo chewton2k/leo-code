@@ -23,6 +23,7 @@ pub struct Proc {
     fixing: bool,
     foreign: bool,
     backup: Option<(String, String)>,
+    tools: Vec<crate::tools::Tool>,
 }
 
 #[derive(Default)]
@@ -279,11 +280,12 @@ fn fix_denials(cwd: &str) -> Vec<std::path::PathBuf> {
 
 fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, String> {
     let reach = core.reach(id);
+    let tools = crate::tools::given(core, id);
     let (t, cwd, prefs, walls) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(None) };
         let walls = st.walls(t, core.store.dir());
-        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls && p.reach == reach && p.fixing == t.fixing() && p.backup == t.overload.backup) {
+        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls && p.reach == reach && p.fixing == t.fixing() && p.backup == t.overload.backup && p.tools == tools) {
             *p.turn.lock().unwrap() = ProcTurn { number: turn, ..ProcTurn::default() };
             return Ok(Some(p.clone()));
         }
@@ -298,7 +300,10 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
     core.edit(id, Thread::stop_helpers);
     // Every thread gets leo's tools: workers for leo.context, leads also to delegate.
     let cfg = match core.mcp.get() {
-        Some(m) => Some(m.claude_config_file(id)?),
+        Some(m) => {
+            let theirs = if tools.is_empty() { vec![] } else { crate::tools::claude_own(Some(std::path::Path::new(&cwd))) };
+            Some(m.claude_config_file(id, &crate::tools::ready(&tools, &theirs))?)
+        }
         _ => None,
     };
     let git = if t.fixing() { fix_denials(&cwd) } else { vec![] };
@@ -327,6 +332,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         foreign: fence.foreign,
         fixing: t.fixing(),
         backup,
+        tools,
     });
     let registered = {
         let st = core.lock();
@@ -1442,6 +1448,7 @@ pub(crate) mod tests {
             fixing: false,
             foreign: false,
             backup: None,
+            tools: vec![],
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
         core.edit(&id, |t| (t.provider, t.status, t.turn) = (Provider::Claude, Status::Running, 1));
@@ -1474,6 +1481,7 @@ pub(crate) mod tests {
             fixing: true,
             foreign: false,
             backup: None,
+            tools: vec![],
         });
         core.claude.lock().unwrap().insert(worker.clone(), proc);
         core.lift_workers(&id);
@@ -1496,6 +1504,7 @@ pub(crate) mod tests {
             fixing: false,
             foreign: false,
             backup: None,
+            tools: vec![],
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
         core.edit(&id, |t| {
@@ -1685,6 +1694,7 @@ pub(crate) mod tests {
             fixing: false,
             foreign: false,
             backup: None,
+            tools: vec![],
         };
         core.edit(&id, |t| {
             t.provider = Provider::Claude;
@@ -1888,6 +1898,7 @@ pub(crate) mod tests {
             fixing: false,
             foreign: false,
             backup: None,
+            tools: vec![],
         });
         core.claude.lock().unwrap().insert(id.into(), proc.clone());
         core.edit(id, |t| {

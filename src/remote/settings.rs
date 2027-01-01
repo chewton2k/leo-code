@@ -162,12 +162,13 @@ fn groups(state: &State, facts: &Facts) -> Value {
     } else {
         locked("Command approvals", "Ask first")
     };
-    let permissions = vec![
+    let mut permissions = vec![
         approvals,
         locked("Let agents use this Mac", on_off(settings.computer_use)),
         locked("Agents running at once", settings.max_procs.to_string()),
         locked("Worker profiles", format!("{} saved", settings.profiles.len())),
     ];
+    permissions.extend(settings.tools.iter().map(|tool| info(&tool.name, "Tool for every agent", on_off(tool.on))));
 
     let projects: Vec<Value> = state
         .projects

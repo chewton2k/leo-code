@@ -44,6 +44,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/memory.rs` | bounded per-project memory, per-lead swarm blackboard, each captain's note log and summary tree, secret filter, outcome-based routing trajectories |
 | `src/gate.rs` | the gate on every agent action: Block (agent told why), Ask (person decides) or Allow |
 | `src/git_log.rs` | the Git history tab's data: commits, refs, each commit's state, and the lane layout |
+| `src/tools.rs` | tools (MCP servers) added once for every agent: who gets them, each provider's shape, the trial call |
 | `src/keychain.rs` | the one place Leo keeps keys: the Mac's Keychain |
 | `src/trackers.rs` | reading Linear and Jira tickets, and connecting to them |
 | `src/graph.rs` | built-in repository index, symbol queries, relevance ranking, repo maps |
@@ -78,6 +79,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/compare.rs` | "Try two": the pair's comparison page and keeping one attempt |
 | `src/ui/import.rs` | ⌘O picker: new project, local folder, clone and its progress, and making one project from chosen repos |
 | `src/ui/issues.rs` | starting a thread from a GitHub issue or pull request, or a Linear or Jira ticket: the picker, the pick above the message, and a pasted link |
+| `src/ui/tools.rs` | the Tools section in Settings: the shared tools, their form, and what each agent already has |
 | `src/ui/tickets.rs` | the Tickets section in Settings: connecting Linear and Jira |
 | `src/ui/lists.rs` | the Pull requests and Issues pages: their shared list, search, filters, groups and 60-second refresh |
 | `src/ui/captains.rs` | captains: standing threads with a role; sidebar rows, the create form and the edit page |

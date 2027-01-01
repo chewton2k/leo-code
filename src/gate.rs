@@ -1945,6 +1945,16 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_shared_tool_that_changes_things_is_known_by_every_agents_name_for_it() {
+        for (claude, agy) in [("mcp__linear__create_issue", "mcp__linear_create_issue"), ("mcp__linear__delete_comment", "mcp__linear_delete_comment")] {
+            assert!(changes_through_connector(claude) && changes_through_connector(agy), "{claude}");
+        }
+        for (claude, agy) in [("mcp__linear__get_issue", "mcp__linear_get_issue"), ("mcp__linear__list_teams", "mcp__linear_list_teams")] {
+            assert!(!changes_through_connector(claude) && !changes_through_connector(agy), "{claude}");
+        }
+    }
+
+    #[test]
     fn a_fix_never_leaves_its_sandbox() {
         let dir = crate::core::tests::TestDir::new();
         std::fs::create_dir_all(&dir.0).unwrap();

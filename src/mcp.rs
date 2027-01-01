@@ -90,10 +90,14 @@ impl Endpoint {
     }
 
     /// Write this thread's Claude MCP config (leo) to a 0600 file and return its path.
-    pub fn claude_config_file(&self, thread: &str) -> Result<std::path::PathBuf, String> {
+    pub fn claude_config_file(&self, thread: &str, tools: &[crate::tools::Ready]) -> Result<std::path::PathBuf, String> {
         let leo = json!({"type": "http", "url": self.url(), "headers": self.fresh_headers(thread), "timeout": RUN_LIMIT.as_millis() as u64 + 300_000});
         let path = self.dir.join(format!("{thread}.json"));
-        write_private(&self.dir, &path, &claude_mcp_json(leo))?;
+        let mut config = claude_mcp_json(leo);
+        for tool in tools {
+            config["mcpServers"][&tool.name] = tool.claude();
+        }
+        write_private(&self.dir, &path, &config)?;
         Ok(path)
     }
 
@@ -3457,7 +3461,7 @@ mod tests {
         let (c, _dir) = core();
         let dir = TestDir::new();
         start(&c, dir.0.clone()).unwrap();
-        let text = || std::fs::read_to_string(c.mcp.get().unwrap().claude_config_file("w").unwrap()).unwrap();
+        let text = || std::fs::read_to_string(c.mcp.get().unwrap().claude_config_file("w", &[]).unwrap()).unwrap();
         let lead: Value = serde_json::from_str(&text()).unwrap();
         assert_eq!(lead["mcpServers"]["leo"]["timeout"], json!(1_800_000));
         let first = lead["mcpServers"]["leo"]["headers"]["Authorization"].as_str().unwrap().to_string();
@@ -4379,7 +4383,7 @@ mod tests {
         let (c, _dir) = core();
         let dir = TestDir::new();
         start(&c, dir.0.clone()).unwrap();
-        let path = c.mcp.get().unwrap().claude_config_file("t1").unwrap();
+        let path = c.mcp.get().unwrap().claude_config_file("t1", &[]).unwrap();
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777, 0o700);

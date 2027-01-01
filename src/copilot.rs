@@ -467,6 +467,12 @@ fn user_servers(found: &[sdk::rpc::DiscoveredMcpServer]) -> Vec<(String, sdk::Mc
         .collect()
 }
 
+fn shared_tools(host: &Host, found: &[sdk::rpc::DiscoveredMcpServer]) -> Vec<(String, sdk::McpServerConfig)> {
+    use sdk::session_events::McpServerSource as Source;
+    let theirs: Vec<String> = found.iter().filter(|s| matches!(s.source, Source::User | Source::Plugin)).map(|s| s.name.clone()).collect();
+    crate::tools::ready(&crate::tools::given(&host.core, &host.id), &theirs).iter().filter_map(crate::tools::Ready::copilot).collect()
+}
+
 async fn open(client: &Client, host: Option<Arc<Host>>, reader: Option<Arc<Reader>>, resume: Option<String>, cwd: &str, model: &str) -> Result<Session, String> {
     let custom = host.as_ref().is_some_and(|h| h.custom);
     let keep = host.as_ref().is_some_and(|h| h.keeps_servers());
@@ -475,7 +481,10 @@ async fn open(client: &Client, host: Option<Arc<Host>>, reader: Option<Arc<Reade
         request = request.include_configuration(true);
     }
     let found = client.rpc().mcp().discover_with_options(request).await.map_err(rpc("mcp.discover"))?;
-    let kept = if keep { user_servers(&found.servers) } else { vec![] };
+    let mut kept = if keep { user_servers(&found.servers) } else { vec![] };
+    if let Some(h) = &host {
+        kept.extend(shared_tools(h, &found.servers));
+    }
     let mut theirs: Vec<String> = vec!["github-mcp-server".into(), "github".into()];
     theirs.extend(found.servers.into_iter().map(|s| s.name).filter(|name| host.is_none() || name != "leo"));
     theirs.retain(|name| !kept.iter().any(|(k, _)| k == name));
@@ -2227,6 +2236,22 @@ pub(crate) mod tests {
         let kept = user_servers(&found);
         assert_eq!(kept.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["docs", "files"]);
         assert!(matches!(kept[0].1, sdk::McpServerConfig::Http(_)) && matches!(kept[1].1, sdk::McpServerConfig::Stdio(_)));
+    }
+
+    #[test]
+    fn a_tool_from_settings_joins_copilot_unless_copilot_has_its_own() {
+        let h = host();
+        let tool = |name: &str| crate::tools::Tool { id: name.into(), name: name.into(), command: "notes".into(), on: true, ..Default::default() };
+        h.core.update(|st| st.settings.tools = vec![tool("Linear"), tool("Notes")]);
+        let found: Vec<sdk::rpc::DiscoveredMcpServer> = serde_json::from_value(json!([
+            {"name":"linear","enabled":false,"source":"user"},
+            {"name":"notes","enabled":true,"source":"workspace"},
+        ]))
+        .unwrap();
+        let names = |h: &Host| shared_tools(h, &found).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert_eq!(names(&h), ["notes"]);
+        h.core.edit(&h.id, |t| t.walled = true);
+        assert!(names(&h).is_empty());
     }
 
     #[test]

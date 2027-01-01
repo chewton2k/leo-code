@@ -135,7 +135,7 @@ struct Door {
     scoped: bool,
 }
 
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t"))
 }
 
@@ -553,7 +553,7 @@ pub fn disconnect(core: &Core, tracker: &Tracker) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -561,15 +561,15 @@ mod tests {
 
     const KEY: &str = "lin_api_good";
 
-    struct Stand {
-        at: String,
-        seen: Arc<Mutex<Vec<String>>>,
+    pub(crate) struct Stand {
+        pub(crate) at: String,
+        pub(crate) seen: Arc<Mutex<Vec<String>>>,
         stop: Arc<AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
     impl Stand {
-        fn new(answer: impl Fn(&str) -> (u16, Value) + Send + 'static) -> Self {
+        pub(crate) fn new(answer: impl Fn(&str) -> (u16, Value) + Send + 'static) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let at = listener.local_addr().unwrap().to_string();
             let (seen, stop) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicBool::new(false)));
@@ -585,7 +585,7 @@ mod tests {
                     let (code, body) = answer(&request);
                     log.lock().unwrap().push(request);
                     let body = body.to_string();
-                    let _ = write!(stream, "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nLocation: http://127.0.0.1:1/\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = write!(stream, "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nMcp-Session-Id: one\r\nContent-Length: {}\r\nLocation: http://127.0.0.1:1/\r\nConnection: close\r\n\r\n{body}", body.len());
                 }
             });
             Self { at, seen, stop, thread: Some(thread) }

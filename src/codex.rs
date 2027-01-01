@@ -32,7 +32,7 @@ struct ActiveTurn {
 
 const TIMED_OUT: &str = "Codex timed out answering ";
 
-type Opened = (Vec<std::path::PathBuf>, crate::state::Reach, bool);
+type Opened = (Vec<std::path::PathBuf>, crate::state::Reach, bool, Vec<crate::tools::Tool>);
 
 /// One shared `codex app-server` hosts every Codex thread.
 pub struct Server {
@@ -42,7 +42,7 @@ pub struct Server {
     pending: Mutex<HashMap<u64, Reply>>,
     turns: Mutex<HashMap<String, ActiveTurn>>,
     closed: AtomicBool,
-    /// codex threads loaded in this server process (resumed or started), with the walls, reach and fix each was opened for
+    /// codex threads loaded in this server process (resumed or started), with the walls, reach, fix and tools each was opened for
     loaded: Mutex<HashMap<String, Opened>>,
     restored_usage: Mutex<HashMap<String, [u64; 3]>>,
     shell_hook: OnceLock<Value>,
@@ -430,7 +430,8 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
     }
     let walls = core.lock().walls(&t, core.store.dir());
     let reach = core.reach(id);
-    let opened = (walls.clone(), reach.clone(), t.fixing());
+    let tools = crate::tools::given(core, id);
+    let opened = (walls.clone(), reach.clone(), t.fixing(), tools.clone());
     let live = t.session.as_ref().and_then(|sid| srv.loaded.lock().unwrap().get(sid).map(|seen| (sid.clone(), *seen == opened)));
     let borrowed = t.on_borrowed_session();
     if let Some((sid, true)) = &live
@@ -442,6 +443,13 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
     let foreign = core.runs_foreign_code(id);
     let unused_servers = if keeps_out_servers(&t, foreign) { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
     let mut params = thread_params(&t, &cwd, core.mcp.get(), &unused_servers, &walls, &reach);
+    if !tools.is_empty()
+        && let Ok(theirs) = user_mcp_servers(&srv, &cwd)
+    {
+        for tool in crate::tools::ready(&tools, &theirs) {
+            params["config"]["mcp_servers"][&tool.name] = tool.codex();
+        }
+    }
     if foreign {
         params["config"]["features"]["multi_agent"] = json!(false);
         params["config"]["features"]["multi_agent_v2"] = json!(false);
@@ -1923,6 +1931,35 @@ mod tests {
         let mut written = String::new();
         reader.read_to_string(&mut written).unwrap();
         assert!(written.is_empty());
+    }
+
+    #[test]
+    fn a_tool_from_settings_joins_codex_unless_codex_has_its_own() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let tool = |name: &str| crate::tools::Tool { id: name.into(), name: name.into(), url: "https://example.com/mcp".into(), on: true, ..Default::default() };
+        core.update(|st| st.settings.tools = vec![tool("Linear"), tool("Notes")]);
+        let (srv, reader) = fake_server();
+        srv.models.get_or_init(HashMap::new);
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        core.edit(&id, |t| (t.turn, t.status) = (1, Status::Running));
+        let (weak, replies) = (Arc::downgrade(&srv), core.clone());
+        let server = std::thread::spawn(move || {
+            for line in BufReader::new(reader).lines() {
+                let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let start = request["method"] == "thread/start";
+                let result = if start { json!({"thread": {"id": "new"}}) } else { json!({"config": {"mcp_servers": {"linear": {}}}}) };
+                dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": result}));
+                if start {
+                    return request["params"]["config"]["mcp_servers"].clone();
+                }
+            }
+            Value::Null
+        });
+        assert_eq!(open(&core, &id, 1).unwrap().unwrap().2, "new");
+        let sent = server.join().unwrap();
+        assert!(sent["linear"].is_null() && sent["notes"]["url"] == "https://example.com/mcp", "{sent}");
+        core.codex.lock().unwrap().take();
     }
 
     #[test]

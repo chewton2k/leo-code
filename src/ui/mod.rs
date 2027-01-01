@@ -69,6 +69,7 @@ pub(crate) use thread::code_fence;
 pub(crate) use thread::{JOB_CARD, even_pace_left, job_fix_prompt, job_helpers, job_verdict};
 mod tickets;
 mod toast;
+mod tools;
 mod usage;
 mod widgets;
 
@@ -195,6 +196,7 @@ pub struct App {
     import: Option<import::Import>,
     issues: Option<issues::Issues>,
     tickets: tickets::Tickets,
+    tools: tools::Tools,
     /// Project -> the issue or pull request its next thread starts from.
     picked: HashMap<String, crate::github::Picked>,
     links: HashMap<String, issues::Link>,
@@ -482,6 +484,7 @@ impl App {
             import: None,
             issues: None,
             tickets: Default::default(),
+            tools: Default::default(),
             picked: HashMap::new(),
             links: HashMap::new(),
             cloning: None,
