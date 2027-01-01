@@ -197,7 +197,7 @@ impl Core {
                     let helping = st.descendants(&t.id).iter().any(|id| st.thread(id).is_some_and(Thread::busy));
                     let h = &t.harness;
                     let owed = st.settings.auto_continue && h.pokes < MAX_POKES && !t.archived && !(h.awaiting.is_empty() && h.jobs.is_empty());
-                    let settled = !t.busy() && !helping && !owed && t.resume_at.is_none() && !h.measuring && !checking.contains(&t.id);
+                    let settled = !t.busy() && !helping && !owed && t.resume_at.is_none() && !h.measuring && h.checking.is_none() && !checking.contains(&t.id);
                     (t.id.clone(), going, settled)
                 })
                 .collect();
@@ -673,7 +673,7 @@ mod tests {
     }
 
     fn settle(core: &Arc<Core>, id: &str, status: Status) {
-        core.edit(id, |t| (t.status, t.harness.checking) = (status, Some(Default::default())));
+        core.edit(id, |t| t.status = status);
         core.tend_runs(0);
     }
 
@@ -929,6 +929,10 @@ mod tests {
         settle(&core, &id, Status::Failed);
         assert_eq!(get(&core).failures, 0);
         core.edit(&worker, |t| t.status = Status::Idle);
+        core.edit(&id, |t| t.harness.checking = Some(Default::default()));
+        core.tend_runs(0);
+        assert_eq!(get(&core).failures, 0, "its work is still being checked");
+        core.edit(&id, |t| t.harness.checking = None);
         core.tend_runs(0);
         assert_eq!(get(&core).failures, 1);
     }

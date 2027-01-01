@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod checks;
+mod tally;
 pub(crate) mod folders;
 pub(crate) mod copies;
 pub(crate) mod opinion;
@@ -92,7 +93,7 @@ fn cache_share(prev: Option<u64>, input: u64, cached: u64) -> (Option<u64>, Opti
 pub(crate) const STEER_DETAIL: &str = "steer";
 /// Marks a user item leo wrote itself (a nudge, goal iteration or check), drawn as a muted row.
 pub(crate) const AUTO_DETAIL: &str = "auto";
-pub(crate) const CHECK_FIX: &str = "The check failed:";
+pub(crate) const CHECK_FIX: &str = "[leo] Found while checking your change.";
 const UNHEARD_DETAIL: &str = "unheard";
 pub(crate) const LOST_SESSION: &str = "so the next send starts fresh";
 /// Marks where a fix's guard ended: replies before it, back to the fix request, were written under strangers' text.
@@ -164,7 +165,7 @@ pub(crate) const MEASUREMENT_CANCELLED: &str = "Measurement cancelled";
 
 /// Idle threads whose task is still going: its goal is being measured, or its workers or jobs will wake it.
 pub(crate) fn still_working(st: &State) -> HashSet<&str> {
-    let mut held = st.threads.iter().filter(|t| t.status == Status::Idle && (t.harness.measuring || !t.harness.awaiting.is_empty() || !t.harness.jobs.is_empty())).peekable();
+    let mut held = st.threads.iter().filter(|t| t.status == Status::Idle && (t.harness.measuring || t.harness.checking.is_some() || !t.harness.awaiting.is_empty() || !t.harness.jobs.is_empty())).peekable();
     if held.peek().is_none() {
         return HashSet::new();
     }
@@ -173,6 +174,7 @@ pub(crate) fn still_working(st: &State) -> HashSet<&str> {
     let wakes = |t: &Thread| st.settings.auto_continue && t.harness.pokes < MAX_POKES && !asks(&t.items);
     held.filter(|t| {
         t.harness.measuring
+            || t.harness.checking.is_some()
             || !t.harness.awaiting.is_empty() && over.contains(t.id.as_str())
             || !t.harness.jobs.is_empty() && (t.harness.jobs.iter().any(|job| working.contains(job.as_str())) || wakes(t))
     })
@@ -743,7 +745,9 @@ pub struct Core {
     steer_notes: Mutex<Vec<(String, String)>>,
     suggestions: Mutex<suggest::Suggestions>,
     reviews: Mutex<HashSet<String>>,
-    checking: Mutex<HashMap<String, String>>,
+    checking: Mutex<HashMap<String, checks::Live>>,
+    testing: Mutex<usize>,
+    reading: Mutex<usize>,
     merges: Mutex<HashMap<String, copies::Merge>>,
     pr_helpers: Mutex<pr_helper::Sessions>,
     pub(crate) viewed: crate::viewed::Viewed,
@@ -895,6 +899,8 @@ impl Core {
             suggestions: Mutex::default(),
             reviews: Mutex::default(),
             checking: Mutex::default(),
+            testing: Mutex::default(),
+            reading: Mutex::default(),
             merges: Mutex::default(),
             pr_helpers: Mutex::default(),
             viewed: Default::default(),
@@ -6492,7 +6498,7 @@ pub(crate) mod tests {
             ("an unread fix", |core, _, _, path| core.update(|st| { st.unread_fixes.insert(path.to_string()); })),
             ("a pin", |core, _, id, _| core.edit(id, |t| t.pinned = true)),
             ("an undecided pair", |core, _, id, _| core.edit(id, |t| t.pair = Some("pair".into()))),
-            ("running checks", |core, _, id, _| { core.checking.lock().unwrap().insert(id.to_string(), String::new()); }),
+            ("running checks", |core, _, id, _| { core.checking.lock().unwrap().insert(id.to_string(), super::checks::Live { item: String::new(), doing: String::new() }); }),
             ("a schedule", |core, _, id, _| core.update(|st| {
                 let task = json!({"id": "s", "name": "s", "project": st.projects[0].id, "prompt": "go", "enabled": true, "cadence": Cadence::Hours(1), "provider": "codex", "model": "default", "target": id});
                 st.schedules.push(serde_json::from_value(task).unwrap());

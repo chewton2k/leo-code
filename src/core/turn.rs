@@ -393,9 +393,7 @@ impl Core {
             let mut codex_spent = false;
             let busy_workers: Vec<String> = st.children(thread).filter(|c| c.busy()).map(|c| c.id.clone()).collect();
             let (children_busy, auto_continue) = (!busy_workers.is_empty(), settings.auto_continue);
-            let low_plan = st.thread(thread).is_some_and(|t| {
-                !(t.provider == Provider::Copilot && crate::copilot::may_overspend(st)) && crate::ui::plan_limits(st, t.provider).iter().any(|(_, remaining, _)| remaining.is_some_and(|n| n <= 10.0))
-            });
+            let low_plan = st.thread(thread).is_some_and(|t| super::checks::plan_low(st, t));
             // Workers a self-started turn's lead was still waiting on that have finished since.
             let waited = st.thread(thread).map(|t| t.harness.awaiting.clone()).unwrap_or_default();
             let (main, note) = super::project_place(st, thread);
@@ -584,7 +582,7 @@ impl Core {
                             }
                         }
                         if start.is_none() && !asking && !asks(&t.items) && !children_busy && rebuilding == 0 && !compacted && !t.harness.measuring {
-                            (t.harness.checking, t.harness.once) = (checks, None);
+                            t.harness.checking = checks;
                         }
                         start
                     } else {

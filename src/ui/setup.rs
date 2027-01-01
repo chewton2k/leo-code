@@ -35,8 +35,7 @@ enum Tone {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Fix {
     Ask(&'static str),
-    CheckCommand,
-    Review,
+    Check,
 }
 
 struct Line {
@@ -91,11 +90,17 @@ fn lines(facts: &Facts, checks: &Checks, providers: usize, holds_repos: bool) ->
         (true, Some(false)) => line(Tone::Good, rules, "Claude reads CLAUDE.md and Codex reads AGENTS.md.", None),
         (true, _) => line(Tone::Good, rules, "Claude and Codex both read AGENTS.md.", None),
     }];
-    let check = "Check after each turn";
-    out.push(if checks.command.is_empty() {
-        line(Tone::Warn, check, "Not set. Agents’ work is not tested automatically.", Some(("Set up", Fix::CheckCommand)))
+    let check = "Check the work";
+    out.push(if checks.on {
+        let reader = match checks.review {
+            ReviewBy::Off => "",
+            ReviewBy::Auto if providers > 1 => " Another agent reads the change.",
+            ReviewBy::Auto => " One provider is enabled, so it reads its own change.",
+            _ => " Another agent reads the change.",
+        };
+        line(Tone::Good, check, &format!("Leo reads the tests an agent runs.{reader}"), None)
     } else {
-        line(Tone::Good, check, &format!("Runs {} when a turn changes files.", checks.command), None)
+        line(Tone::Note, check, "Off. Nobody tests or reads what agents change.", Some(("Turn on", Fix::Check)))
     });
     if facts.commands > 0 {
         let name = "Commands in your instructions";
@@ -104,13 +109,6 @@ fn lines(facts: &Facts, checks: &Checks, providers: usize, holds_repos: bool) ->
             missing => line(Tone::Warn, name, &format!("Not installed here: {}.", missing.join(", ")), Some(("Fix", Fix::Ask(WRONG_COMMANDS)))),
         });
     }
-    let review = "Second review";
-    out.push(match checks.review {
-        ReviewBy::Off => line(Tone::Note, review, "Off. Nobody reads the changes after a turn.", Some(("Turn on", Fix::Review))),
-        ReviewBy::Auto if providers > 1 => line(Tone::Good, review, "Another provider reviews what one writes.", None),
-        ReviewBy::Auto => line(Tone::Good, review, "One provider is enabled, so it reviews its own work.", None),
-        by => line(Tone::Good, review, &format!("{} reviews the changes.", by.label()), None),
-    });
     if holds_repos && facts.origin.is_none() {
         return out;
     }
@@ -205,11 +203,10 @@ impl App {
                 }
                 self.draft.push_str(request);
             }
-            Some(Fix::CheckCommand) => ui.memory_mut(|m| m.request_focus(egui::Id::new(("project-check", project)))),
-            Some(Fix::Review) => {
+            Some(Fix::Check) => {
                 let checks = self.core.lock().project(project).map(|p| p.checks.clone());
                 if let Some(checks) = checks {
-                    self.core.set_project_checks(project, Checks { review: ReviewBy::Auto, ..checks });
+                    self.core.set_project_checks(project, Checks { on: true, ..checks });
                 }
             }
             None => {}
@@ -258,21 +255,22 @@ mod tests {
         let dir = crate::core::tests::TestDir::new();
         let root = dir.0.to_string_lossy().into_owned();
         std::fs::create_dir_all(&dir.0).unwrap();
-        let tones = |facts: &Facts, command: &str| {
-            let checks = Checks { command: command.into(), review: ReviewBy::Off };
+        let tones = |facts: &Facts, on: bool| {
+            let checks = Checks { on, ..Default::default() };
             lines(facts, &checks, 2, false).iter().filter(|l| l.tone == Tone::Warn).map(|l| l.name).collect::<Vec<_>>()
         };
         let none = facts(&root);
         assert!(!none.agents && none.claude_shares.is_none() && none.commands == 0);
-        assert_eq!(tones(&none, ""), ["Instructions for agents", "Check after each turn"]);
+        assert_eq!(tones(&none, true), ["Instructions for agents"]);
+        assert!(lines(&none, &Checks { on: false, ..Default::default() }, 2, false).iter().any(|l| matches!(l.button, Some((_, Fix::Check)))));
         std::fs::write(dir.0.join("CLAUDE.md"), "Build: `cargo build`, `made up words`, `x`\n```\n`npm test`\n```\n").unwrap();
         let claude = facts(&root);
         assert_eq!((claude.claude_shares, claude.commands), (Some(false), 2));
-        assert_eq!(tones(&claude, "cargo test")[0], "Instructions for agents");
+        assert_eq!(tones(&claude, true)[0], "Instructions for agents");
         std::fs::write(dir.0.join("AGENTS.md"), "Rules\n").unwrap();
         std::fs::write(dir.0.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
         let shared = facts(&root);
         assert_eq!(shared.claude_shares, Some(true));
-        assert!(tones(&shared, "cargo test").is_empty());
+        assert!(tones(&shared, true).is_empty());
     }
 }

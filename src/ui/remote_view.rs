@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::checks::Row;
 use crate::remote::{DesktopAction, DesktopActionKind, DesktopActionResult, Level, MacSnapshot, MacState};
 use egui::AtomExt as _;
 use serde_json::Value;
@@ -169,6 +170,7 @@ pub(super) struct RemoteItem {
     pub(super) is_question: bool,
     pub(super) questions: Option<Vec<Question>>,
     pub(super) child_thread: Option<String>,
+    check: Option<Row>,
 }
 
 impl RemoteItem {
@@ -493,6 +495,21 @@ fn parse_peer(v: &Value) -> Option<Peer> {
     Some(peer)
 }
 
+fn parse_check(v: &Value) -> Option<Row> {
+    let mut row = serde_json::from_value::<Row>(v.clone()).ok()?;
+    (row.title, row.note) = (clean_line(&row.title, 400), clean_line(&row.note, 400));
+    (row.act, row.again) = (None, false);
+    row.lines.truncate(8);
+    for line in &mut row.lines {
+        for text in [&mut line.name, &mut line.code, &mut line.note, &mut line.side] {
+            *text = clean_line(text, 400);
+        }
+        line.output = clean_multiline(&line.output, MAX_DETAIL_CHARS);
+        line.review = false;
+    }
+    Some(row)
+}
+
 fn parse_item(v: &Value) -> Option<RemoteItem> {
     let id = clean_line(v["id"].as_str()?, 128);
     if id.is_empty() {
@@ -513,6 +530,7 @@ fn parse_item(v: &Value) -> Option<RemoteItem> {
     let child_thread = v["thread"].as_str().map(|s| clean_line(s, 128)).filter(|s| !s.is_empty());
     let dispatch = serde_json::from_value::<Dispatch>(v["dispatch"].clone()).ok();
     let review = parse_review(v);
+    let check = (v["kind"] == "check").then(|| parse_check(&v["check"])).flatten();
     let kind = match v["kind"].as_str() {
         Some("user") => Kind::User,
         Some("assistant") => Kind::Assistant,
@@ -532,9 +550,10 @@ fn parse_item(v: &Value) -> Option<RemoteItem> {
             Kind::Opinion { by, state }
         }
         Some("check") => Kind::Check {
-            state: serde_json::from_value(v["check"]["state"].clone()).unwrap_or(crate::state::Checked::Stopped),
-            ms: v["check"]["ms"].as_u64().unwrap_or(0),
+            state: crate::state::Checked::Stopped,
+            ms: 0,
             then: None,
+            tries: Default::default(),
         },
         _ => Kind::Notice,
     };
@@ -557,7 +576,7 @@ fn parse_item(v: &Value) -> Option<RemoteItem> {
         pictures: vec![],
         peer: parse_peer(&v["peer"]),
     };
-    Some(RemoteItem { item, failed, attachment_count, waiting, is_question, questions, child_thread })
+    Some(RemoteItem { item, failed, attachment_count, waiting, is_question, questions, child_thread, check })
 }
 
 pub(super) fn parse_transcript(fetched_at: i64, val: &Value) -> Option<RemoteTranscript> {
@@ -579,7 +598,7 @@ pub(super) fn parse_transcript(fetched_at: i64, val: &Value) -> Option<RemoteTra
         .filter(|s| !s.trim().is_empty())
         .collect();
     let all = val["items"].as_array().map_or(&[][..], Vec::as_slice);
-    let mut item_ids = HashSet::new();
+    let mut item_ids: HashSet<String> = all.iter().filter_map(|i| i["check"]["reviewItem"].as_str()).map(str::to_owned).collect();
     let items = all[all.len().saturating_sub(MAX_REMOTE_ITEMS)..]
         .iter()
         .filter_map(parse_item)
@@ -2966,13 +2985,9 @@ impl App {
                     let check = super::opinion::PlanCheck { by: *by, state: Some(*state), running, opinion: &opinion, reviewers: &[], act: false };
                     super::opinion::show(ui, ui.make_persistent_id(("remote-plan", &item.id)), check);
                 }
-                Kind::Check { state, .. } => {
-                    let running = *state == crate::state::Checked::Running;
-                    let (line, ..) = super::checks::check_state(item, running);
-                    let fold = format!("rcheck:{}", item.id);
-                    let open = [self.tool_open_default(&fold, false)];
-                    if super::checks::show(ui, ui.make_persistent_id(("remote-check", &item.id)), &[line], None, false, &[], &open).is_some() {
-                        self.toggle_tool_default(&fold, false, true);
+                Kind::Check { .. } => {
+                    if let Some(row) = &first.check {
+                        self.check_row(ui, "rcheck", &item.id, row);
                     }
                 }
                 Kind::Notice if item.peer.is_some() => {

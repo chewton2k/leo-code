@@ -2219,53 +2219,71 @@ impl App {
                 next.write_rules = Some(text).filter(|text| !text.is_empty());
             }
             let pending = egui::Id::new(CHECK_DRAFT);
-            let mut checks = project.checks.clone();
+            let before = &project.checks;
+            let mut checks = before.clone();
             checks.command = ui.data(|d| d.get_temp::<(String, String)>(pending)).map_or(checks.command, |(_, draft)| draft);
-            stacked(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(RichText::new("Check after each turn").color(p().text));
-                    info(ui, "Leo runs this when a turn changed files. It runs with your shell, without asking.");
-                    if reset_arrow(ui, "Check after each turn", !checks.command.is_empty()) {
-                        checks.command.clear();
-                        ui.data_mut(|d| d.insert_temp(pending, (project.id.clone(), String::new())));
-                        self.settle_setup(ui.ctx());
-                    }
+            let saved_command = checks.command.clone();
+            switch_setting(ui, false, "Check the work", "After an agent changes files, Leo reads its test results and another agent reviews the change", &mut checks.on, true);
+            if checks.on {
+                let fold = egui::Id::new(("project-check-details", &project.id));
+                let mut open = ui.data(|d| d.get_temp::<bool>(fold)).unwrap_or(false);
+                let (rect, head) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), Sense::click());
+                head.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, "Check details"));
+                self.hot.insert("project-check-details", rect);
+                let ink = if head.hovered() || head.has_focus() { p().text } else { p().muted };
+                if head.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    open = !open;
+                    ui.data_mut(|d| d.insert_temp(fold, open));
+                }
+                ui.painter().text(rect.left_center() - egui::vec2(0.0, 4.0), egui::Align2::LEFT_CENTER, "Details", egui::FontId::proportional(13.0), ink);
+                let caret = egui::Rect::from_center_size(rect.right_center() - egui::vec2(8.0, 4.0), egui::Vec2::splat(14.0));
+                disclosure_caret(ui, caret, disclosure_openness(ui.ctx(), fold, open), p().faint, 13.0);
+                disclosure_body(ui, fold, open, |ui| {
+                    stacked(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("Test command").color(p().text));
+                            info(ui, "Empty: the agent picks the tests for its change. Otherwise Leo runs this with your shell, without asking.");
+                            if reset_arrow(ui, "Test command", !checks.command.is_empty()) {
+                                checks.command.clear();
+                                ui.data_mut(|d| d.insert_temp(pending, (project.id.clone(), String::new())));
+                                self.settle_setup(ui.ctx());
+                            }
+                        });
+                        ui.add_space(5.0);
+                        let edit = egui::TextEdit::singleline(&mut checks.command).id(egui::Id::new(("project-check", &project.id))).font(mono(12.5)).hint_text("The agent decides");
+                        let response = ui.add(text_field(edit).desired_width(f32::INFINITY));
+                        self.hot.insert("project-check", response.rect);
+                        if response.changed() {
+                            ui.data_mut(|d| d.insert_temp(pending, (project.id.clone(), checks.command.clone())));
+                        }
+                        if response.lost_focus() {
+                            self.settle_setup(ui.ctx());
+                        }
+                    });
+                    stacked(ui, |ui| {
+                        let usual = crate::state::ReviewBy::default();
+                        let reset = ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("Reviewer").color(p().text));
+                            info(ui, "Another agent reads the change. It can only read.");
+                            reset_arrow(ui, "Reviewer", checks.review != usual)
+                        }).inner;
+                        ui.add_space(5.0);
+                        choice(ui, &mut checks.review, &crate::state::ReviewBy::ALL.map(|by| (by, by.label())));
+                        if reset {
+                            checks.review = usual;
+                        }
+                    });
+                    switch_setting(ui, false, "Fix problems by itself", "Sends failing tests and review comments back to the agent until they are fixed", &mut checks.fix, true);
                 });
-                ui.add_space(5.0);
-                let edit = egui::TextEdit::singleline(&mut checks.command).id(egui::Id::new(("project-check", &project.id))).font(mono(12.5)).hint_text("npm test");
-                let response = ui.add(text_field(edit).desired_width(f32::INFINITY));
-                self.hot.insert("project-check", response.rect);
-                if response.gained_focus() {
-                    response.scroll_to_me(None);
-                }
-                if response.changed() {
-                    ui.data_mut(|d| d.insert_temp(pending, (project.id.clone(), checks.command.clone())));
-                }
-                if response.lost_focus() {
-                    self.settle_setup(ui.ctx());
-                }
-            });
-            stacked(ui, |ui| {
-                let usual = crate::state::ReviewBy::default();
-                let reset = ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(RichText::new("Review after each turn").color(p().text));
-                    info(ui, "Another agent reads the changes once the check passes. It can only read.");
-                    reset_arrow(ui, "Review after each turn", checks.review != usual)
-                }).inner;
-                ui.add_space(5.0);
-                let picked = choice(ui, &mut checks.review, &crate::state::ReviewBy::ALL.map(|by| (by, by.label())));
-                if reset {
-                    checks.review = usual;
-                }
-                if picked || reset {
-                    ui.data_mut(|d| d.remove::<(String, String)>(pending));
-                    checks.command = checks.command.trim().to_string();
-                    self.core.set_project_checks(&project.id, checks.clone());
-                    ui.data_mut(|d| d.insert_temp(egui::Id::new(SAVED_AT), Instant::now()));
-                }
-            });
+            }
+            if (checks.on, checks.review, checks.fix) != (before.on, before.review, before.fix) {
+                ui.data_mut(|d| d.remove::<(String, String)>(pending));
+                checks.command = if checks.command.is_empty() { String::new() } else { saved_command.trim().to_string() };
+                self.core.set_project_checks(&project.id, checks);
+                ui.data_mut(|d| d.insert_temp(egui::Id::new(SAVED_AT), Instant::now()));
+            }
         });
 
         let count = next.count();
