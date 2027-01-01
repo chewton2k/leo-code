@@ -8,6 +8,7 @@ const POINT: &str = include_str!("point.js");
 const ANSWER_LIMIT: usize = 16 * 1024;
 const ASK_EVERY: Duration = Duration::from_millis(100);
 const LOAD_HIDDEN_FOR: Duration = Duration::from_secs(5);
+const SNAP_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -53,6 +54,14 @@ pub(super) fn target(input: &str, folder: Option<&Path>) -> Option<Target> {
 }
 
 #[derive(Default)]
+enum Snap {
+    #[default]
+    Idle,
+    Taking(crate::mac::Shot, Instant),
+    Saving(Job<Option<PathBuf>>),
+}
+
+#[derive(Default)]
 pub(super) struct Preview {
     address: String,
     target: Option<Target>,
@@ -64,6 +73,8 @@ pub(super) struct Preview {
     ready: bool,
     point: Pointing,
     pick_button: Option<egui::Rect>,
+    snap: Snap,
+    draw_button: Option<egui::Rect>,
     width: Option<f32>,
     page_zoom: f32,
 }
@@ -164,6 +175,7 @@ impl Preview {
 
     fn drop_view(&mut self) {
         self.view = None;
+        self.snap = Snap::Idle;
         self.point.on = false;
         self.point.painted = None;
         self.point.answers = Default::default();
@@ -278,7 +290,7 @@ impl Preview {
         let mut go = false;
         let mut reload = false;
         let mut outside = false;
-        self.pick_button = None;
+        (self.pick_button, self.draw_button) = (None, None);
         Frame::new().inner_margin(Margin { left: 16, right: 20, top: 0, bottom: 8 }).show(ui, |ui| {
             let button = |ui: &mut Ui, ready: bool, glyph, name: &str| {
                 let response = ui.add_enabled(ready, egui::Button::new(ico(glyph).color(p().muted)).frame(false)).on_hover_text(name);
@@ -313,6 +325,21 @@ impl Preview {
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let busy = !matches!(self.snap, Snap::Idle);
+                    let ink = if busy { Color32::TRANSPARENT } else { p().muted };
+                    let name = "Draw on the page";
+                    let draw = ui.add_enabled(self.view.is_some() && self.ready && !busy, egui::Button::new(ico(icon::PENCIL_SIMPLE).color(ink))).on_hover_text(name);
+                    draw.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, draw.enabled(), name));
+                    self.draw_button = Some(draw.rect);
+                    if busy {
+                        let mut over = ui.new_child(egui::UiBuilder::new().max_rect(draw.rect).layout(Layout::centered_and_justified(egui::Direction::TopDown)));
+                        blot(&mut over, 14.0, p().running);
+                    }
+                    if draw.clicked() && let Some(view) = &self.view {
+                        let shot = crate::mac::Shot::default();
+                        view.snapshot(shot.clone());
+                        self.snap = Snap::Taking(shot, Instant::now());
+                    }
                     let on = self.point.on;
                     let about = "Point at something to comment on it";
                     let ink = if on { p().text } else { p().muted };
@@ -399,7 +426,41 @@ impl App {
         if let Some(rect) = self.preview.pick_button {
             self.hot.insert("preview-point", rect);
         }
+        if let Some(rect) = self.preview.draw_button {
+            self.hot.insert("preview-draw", rect);
+        }
         self.point_at_preview(ui.ctx());
+        self.take_page_picture(ui.ctx());
+    }
+
+    fn take_page_picture(&mut self, ctx: &egui::Context) {
+        let mut failed = false;
+        match std::mem::take(&mut self.preview.snap) {
+            Snap::Idle => {}
+            Snap::Taking(shot, since) => {
+                let answer = shot.borrow_mut().take();
+                match answer {
+                    Some(Some(tiff)) => {
+                        let dir = self.core.store.dir().to_path_buf();
+                        let save = move || crate::store::Store::save_attachment(&dir, &crate::mac::png(&tiff)?).ok();
+                        self.preview.snap = Snap::Saving(spawn_job(ctx, save));
+                    }
+                    None if since.elapsed() < SNAP_WAIT => {
+                        self.preview.snap = Snap::Taking(shot, since);
+                        ctx.request_repaint_after(Duration::from_millis(50));
+                    }
+                    _ => failed = true,
+                }
+            }
+            Snap::Saving(job) => match details::take(&job) {
+                Some(Some(path)) => self.draw_page(ctx, path),
+                Some(None) => failed = true,
+                None => self.preview.snap = Snap::Saving(job),
+            },
+        }
+        if failed {
+            self.toast_as(Tone::Bad, "Couldn’t take a picture of the page");
+        }
     }
 
     fn point_at_preview(&mut self, ctx: &egui::Context) {
