@@ -2083,10 +2083,7 @@ impl App {
         Frame::new().inner_margin(Margin { left: 16, right: 20, top: 10, bottom: 10 }).show(ui, |ui| {
             let mut inline = false;
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
-                if self.editor.expanded && self.sidebar_hidden {
-                    ui.add_space((sidebar::toggle_x(ui) - ui.cursor().left()).max(0.0));
-                    self.sidebar_toggle(ui);
-                }
+                ui.add_space(sidebar::under_toggle(ui));
                 let covered = super::thread::under_toggles(ui);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if covered > 0.0 {

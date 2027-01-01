@@ -457,6 +457,7 @@ impl App {
                     action = Some(Action::Discard);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add_space(super::sidebar::under_toggle(ui));
                     ui.add(egui::Label::new(RichText::new(title).font(medium(14.0)).color(p().text)).truncate());
                     ui.add(egui::Label::new(RichText::new("two attempts").color(p().muted)).truncate());
                 });

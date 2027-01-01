@@ -504,15 +504,16 @@ fn plural(n: usize, one: &str) -> String {
 }
 
 const FIX: &str = "Fix the ";
+pub const FINDINGS_CAP: usize = 64_000;
 
 /// Whether `text` is a `fix_request` with text strangers wrote in it.
 pub fn is_fix(text: &str) -> bool {
     text.starts_with(FIX) && has_data(text)
 }
 
-/// One review finding to fix. It starts like `fix_request`, so sending it again keeps the guard.
+/// Review findings to fix. It starts like `fix_request`, so sending it again keeps the guard.
 pub fn finding_request(number: u64, finding: &str) -> String {
-    format!("{FIX}review finding below on #{number}.\n{}", block("finding", "Review finding", finding, 4000))
+    format!("{FIX}review findings below on #{number}.\n{}", block("finding", "Review findings", finding, FINDINGS_CAP))
 }
 
 /// What to fix. With `trusted_only`, only what people who can write to the repository said.

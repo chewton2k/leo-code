@@ -1782,6 +1782,7 @@ impl eframe::App for App {
         if !remote_on && !self.page_open() && self.project.is_some() {
             self.window_toggles(&ctx);
         }
+        self.sidebar_toggle(ui);
         self.selection_bar_ui(&ctx);
         self.shortcuts_overlay(&ctx);
         self.draw_toasts(&ctx);

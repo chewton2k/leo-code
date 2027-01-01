@@ -10955,7 +10955,8 @@ function showPrDetail(data) {
       if (ans.cut) card.append(el("p", "pr-warn-text", "Large diff cut short. Covers only the first part."));
       if (ans.skipped > 0) card.append(el("p", "meta", `Findings left out: ${ans.skipped}`));
       if (ans.question) card.append(el("p", "pr-question-text", ans.question));
-      card.append(el("p", "pr-plain-text", ans.text || ""));
+      const shaped = ans.action === "explain" || ans.action === "ask";
+      card.append(shaped ? markdown((ans.text || "").replaceAll("](", "] (")) : el("p", "pr-plain-text", ans.text || ""));
       const foot = el("div", "pr-answer-foot");
       if (ans.action === "describe") {
         foot.append(button("Copy", "pr-pill-btn", () => {

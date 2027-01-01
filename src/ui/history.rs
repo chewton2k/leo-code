@@ -294,10 +294,7 @@ impl App {
             ui.set_height(52.0);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if self.sidebar_hidden {
-                    ui.add_space((sidebar::toggle_x(ui) - ui.cursor().left()).max(0.0));
-                    self.sidebar_toggle(ui);
-                }
+                ui.add_space(sidebar::under_toggle(ui));
                 ui.label(RichText::new("History").font(medium(14.0)).color(p().text));
                 if !compact {
                     search_bar(ui, search_id, &mut query, "Search titles, requests and replies");

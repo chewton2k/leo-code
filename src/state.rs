@@ -628,6 +628,7 @@ pub struct PullWatch {
     pub fixing: Option<Fixing>,
     /// The pull request's commit leo last committed a fix on; automatic fixing waits there until it is pushed.
     pub committed: String,
+    pub fixed_turns: Vec<u64>,
 }
 
 impl PullWatch {

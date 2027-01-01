@@ -147,6 +147,10 @@ pub(super) fn toggle_x(ui: &Ui) -> f32 {
     if full || !cfg!(target_os = "macos") { 20.0 } else { 84.0 / ui.ctx().zoom_factor().min(1.0) }
 }
 
+pub(super) fn under_toggle(ui: &Ui) -> f32 {
+    (toggle_x(ui) + 34.0 - ui.cursor().left()).max(0.0)
+}
+
 impl App {
     pub(super) fn removal_modal(&mut self, ctx: &egui::Context) {
         let id = egui::Id::new(REMOVE);
@@ -340,7 +344,7 @@ pub(super) fn thread_card(ui: &mut Ui, face: &(String, String), provider: Provid
 pub(super) fn header_bar(ui: &mut Ui, row: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
     let fill = ui.painter().add(egui::Shape::Noop);
     let row = row(ui);
-    ui.painter().set(fill, egui::Shape::rect_filled(row.rect, 8, p().tint.gamma_multiply(0.6)));
+    ui.painter().set(fill, egui::Shape::rect_filled(row.rect, 8, p().wash));
     row
 }
 
@@ -348,7 +352,7 @@ fn bar_cell(ui: &mut Ui, name: &str, on: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(BAR_CELL), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name));
     let hover = motion_linear(ui.ctx(), resp.id.with("hov"), resp.hovered(), FAST);
-    ui.painter().rect_filled(rect, 9, if on { p().tint } else { p().wash.gamma_multiply(hover) });
+    ui.painter().rect_filled(rect, 9, if on { p().soft() } else { p().wash.gamma_multiply(hover) });
     if resp.has_focus() {
         ui.painter().rect_stroke(rect, 9, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
     }
@@ -403,15 +407,18 @@ impl App {
         }) || ctx.memory(|memory| memory.has_focus(egui::Id::new(FILTER_EDIT)))
     }
 
-    pub(super) fn sidebar_toggle(&mut self, ui: &mut Ui) {
-        let (rect, r) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
-        let color = if r.hovered() { p().text } else { p().muted };
-        ui.put(rect, egui::Label::new(ico(icon::SIDEBAR_SIMPLE).color(color)).selectable(false));
-        self.hot.insert("sidebar-toggle", rect);
-        let verb = if self.sidebar_hidden { "Show" } else { "Hide" };
-        if r.on_hover_text(format!("{verb} sidebar")).clicked() {
-            self.sidebar_hidden = !self.sidebar_hidden;
-        }
+    pub(super) fn sidebar_toggle(&mut self, root: &Ui) {
+        let at = egui::pos2(toggle_x(root), 14.0);
+        egui::Area::new(egui::Id::new("sidebar-toggle")).fixed_pos(at).show(root.ctx(), |ui| {
+            let (rect, r) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
+            let color = if r.hovered() { p().text } else { p().muted };
+            ui.put(rect, egui::Label::new(ico(icon::SIDEBAR_SIMPLE).color(color)).selectable(false));
+            self.hot.insert("sidebar-toggle", rect);
+            let verb = if self.sidebar_hidden { "Show" } else { "Hide" };
+            if r.on_hover_text(format!("{verb} sidebar")).clicked() {
+                self.sidebar_hidden = !self.sidebar_hidden;
+            }
+        });
     }
 
     fn sidebar_list(&mut self) -> Arc<SidebarList> {
@@ -496,18 +503,16 @@ impl App {
                 let working = self.core.lock().threads.iter().any(|t| t.busy());
                 let ink = if working { p().text.gamma_multiply(breathe(ui.ctx())) } else { p().text };
                 // The head shares the 52px top bar with the traffic lights, which leave in full screen.
-                let lead = toggle_x(ui) - 8.0;
+                let lead = toggle_x(ui) + 24.0;
                 let (head, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), Sense::click_and_drag());
                 window_drag(ui, &resp);
                 let sidebar_shown = ui.ctx().animate_bool_responsive(egui::Id::new("sidebar").with("animation"), !self.sidebar_hidden);
                 let head_fade = ((sidebar_shown - 0.3) / 0.7).clamp(0.0, 1.0);
                 let mut head_ui = ui.new_child(egui::UiBuilder::new().max_rect(head).layout(Layout::left_to_right(Align::Center)));
                 head_ui.multiply_opacity(head_fade);
+                head_ui.shrink_clip_rect(egui::Rect::everything_right_of(lead));
                 head_ui.add_space(lead);
                 head_ui.spacing_mut().item_spacing.x = 6.0;
-                // The toggle leads the row, right after the traffic lights, as in macOS sidebar apps.
-                self.sidebar_toggle(&mut head_ui);
-                head_ui.add_space(2.0);
                 blot(&mut head_ui, 18.0, ink);
                 head_ui.label(RichText::new("Leo Code").font(medium(15.0)).color(p().text));
                 let short = ui.max_rect().height() < SHORT_WINDOW;
@@ -1866,6 +1871,44 @@ mod tests {
         assert!(!labels().iter().any(|s| s == "Failed"));
         core.edit(&id, |t| t.status = Status::Running);
         assert!(!labels().iter().any(|s| s.starts_with("Working") || s.ends_with("checkout")));
+    }
+
+    #[test]
+    fn the_sidebar_button_stays_put_while_the_sidebar_slides() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.join("data"));
+        let lock = store.lock().unwrap();
+        let core = crate::core::Core::new(store, || {});
+        let mut app = App::new(core.clone(), lock, Default::default());
+        let path = dir.0.join("api");
+        std::fs::create_dir_all(&path).unwrap();
+        let project = core.open_project(&path.to_string_lossy());
+        let thread = core.new_thread(&project, Provider::Claude, "default", None);
+        app.open_thread(project, thread);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.04;
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 800.0)));
+            let _ = ctx.run_ui(egui::RawInput { screen_rect, time: Some(time), events, ..Default::default() }, |ui| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()));
+            app.hot["sidebar-toggle"]
+        };
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        let start = frame(&mut app, vec![]);
+        for hidden in [true, false] {
+            let pos = start.center();
+            frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(&mut app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+            }
+            assert_eq!(app.sidebar_hidden, hidden);
+            for _ in 0..12 {
+                assert_eq!(frame(&mut app, vec![]), start);
+            }
+        }
     }
 
     #[test]

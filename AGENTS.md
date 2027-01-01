@@ -56,7 +56,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/terminal.rs` | egui_term drawer, and the running shells a paired phone can read and type into |
 | `src/ui/mod.rs` | `App` state, shortcuts, frame loop, driver host, notifications |
 | `src/ui/keys.rs` | every keyboard shortcut, its default and the person's changes |
-| `src/ui/sidebar.rs` | project and thread list |
+| `src/ui/sidebar.rs` | the project bar, the project and thread list, and the fixed sidebar button |
 | `src/ui/carry.rs` | dragging projects and threads in the sidebar: reordering, combining projects and splitting them up |
 | `src/ui/nav.rs` | back and forward between pages: mouse side buttons and two-finger swipes |
 | `src/ui/limits.rs` | the sidebar's usage button and the Usage window: plan limits, weekly use, tokens |
@@ -74,7 +74,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/import.rs` | ⌘O picker: new project, local folder, clone and its progress |
 | `src/ui/issues.rs` | starting a thread from a GitHub issue or pull request: the picker and the pick above the message |
 | `src/ui/lists.rs` | the Pull requests and Issues pages: their shared list, search, filters, groups and 60-second refresh |
-| `src/ui/captains.rs` | captains: standing threads with a role; sidebar rows and the create form |
+| `src/ui/captains.rs` | captains: standing threads with a role; sidebar rows, the create form and the edit page |
 | `src/ui/sprites.rs` | pixel-art captain and crew characters |
 | `src/ui/animals.rs` | the pixel portrait for each thread's animal name |
 | `src/ui/usage.rs` | CPU, memory and disk gauges and their graph over time |
@@ -91,6 +91,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/shells.rs` | the side panel's terminals: tabs, splits, trash |
 | `src/ui/git_history.rs` | the side panel's Git history: commit graph, search, folding, commit details and diffs |
 | `src/ui/pr_helper.rs` | Pull request browser, answers, questions and GitHub preview dialog |
+| `src/ui/pr_helper/answer.rs` | splits an Explain or Ask answer into parts and draws them |
 | `src/ui/pr_helper/views.rs` | the failed check log, review comment and issue views inside the side panel |
 | `src/ui/activity.rs` | the side panel's Agents, Pull requests and Usage views |
 | `src/ui/settings.rs` | settings tabs, provider checks |

@@ -220,7 +220,11 @@ impl Core {
                 let mut merge = was_merging;
                 self.set_pull_watch(thread, pr.number, |w| {
                     merge |= std::mem::take(&mut w.merge);
+                    if w.committed != pr.head {
+                        w.fixed_turns.clear();
+                    }
                     w.committed = pr.head.clone();
+                    w.fixed_turns.push(turn);
                 });
                 committed_notice(&repo, dir, pr, &made, &files, merge)
             }
@@ -322,7 +326,7 @@ impl Core {
         std::thread::spawn(move || core.fix(&thread, &dir, &pr, logs, false));
     }
 
-    /// Ask the thread's agent to fix one review finding; `started` runs only if the turn began.
+    /// Ask the thread's agent to fix the review findings in `finding`; `started` runs only if the turn began.
     pub fn fix_pull_finding(self: &Arc<Self>, thread: &str, dir: &str, pr: &Pr, finding: &str, started: impl FnOnce() + Send + 'static) {
         let request = crate::github::finding_request(pr.number, finding);
         let (core, thread, dir, pr) = (self.clone(), thread.to_string(), dir.to_string(), pr.clone());
@@ -796,7 +800,13 @@ mod tests {
         assert_eq!(run(&rig.folder, &["rev-parse", "HEAD^"]), rig.pr.head);
         assert_eq!(run(&rig.folder, &["status", "--porcelain"]), "");
         assert_eq!(run(&rig.folder, &["ls-tree", "-r", "--name-only", "HEAD"]), ".gitmodules\nlib\nnew/b.rs");
-        let watch = rig.core.lock().thread(&rig.id).unwrap().harness.pull.clone();
+        let fixed = rig.core.lock().thread(&rig.id).unwrap().clone();
+        let mut session = crate::core::pr_helper::Session::default();
+        session.record_sent_fix(0, 3, rig.id.clone(), fixed.turn);
+        session.record_sent_fix(0, 4, rig.id.clone(), fixed.turn + 1);
+        assert!(session.fixed(0, 3, &fixed, &rig.pr.head), "the finding it was sent for reads as fixed");
+        assert!(!session.fixed(0, 4, &fixed, &rig.pr.head) && !session.fixed(0, 3, &fixed, "pushed"));
+        let watch = fixed.harness.pull;
         assert_eq!((watch.merge, watch.committed), (false, rig.pr.head.clone()));
         assert!(!rig.core.commit_fix(&rig.id, &rig.folder, &rig.pr), "it is committed once");
 

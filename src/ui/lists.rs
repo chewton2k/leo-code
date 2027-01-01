@@ -492,12 +492,8 @@ impl App {
     pub(super) fn list_page(&mut self, ui: &mut Ui, pull: bool) {
         self.refresh_list(ui.ctx(), pull, false);
         let full = ui.available_rect_before_wrap();
-        let toggle = egui::Rect::from_min_size(egui::pos2(full.left() + sidebar::toggle_x(ui) - 20.0, full.top() + 14.0), egui::vec2(24.0, 24.0));
-        let left = if self.sidebar_hidden { toggle.right() + 10.0 } else { full.left() + 20.0 };
+        let left = (full.left() + 20.0).max(ui.cursor().left() + sidebar::under_toggle(ui));
         put(ui, left, full.top() + 26.0, cut(ui, if pull { "Pull requests" } else { "Issues" }, medium(14.0), p().text, 200.0));
-        if self.sidebar_hidden {
-            self.sidebar_toggle(&mut ui.new_child(egui::UiBuilder::new().max_rect(toggle)));
-        }
         let mut body = full.with_min_y(full.top() + 52.0);
         if self.lists.opened.is_some() {
             let wide = body.width() >= SPLIT;

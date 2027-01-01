@@ -555,13 +555,13 @@ impl App {
             return;
         }
         let (mut save, mut cancel) = (false, false);
+        ui.add_space(44.0);
         let has_chief = self.has_chief();
         let editing = form.editing.is_some();
         let busy = form.editing.as_ref().is_some_and(|id| self.core.lock().thread(id).is_some_and(Thread::busy));
         if editing {
             egui::ScrollArea::vertical().id_salt("captain-form").auto_shrink(false).show(ui, |ui| {
                 column(ui, |ui| {
-                    ui.add_space(44.0);
                     let width = ui.available_width().min(540.0);
                     ui.vertical(|ui| {
                         ui.set_max_width(width);
@@ -628,7 +628,6 @@ impl App {
             let slide = if ui.style().animation_time == 0.0 { 0.0 } else { (1.0 - anim) * 14.0 * form.step_dir };
             egui::ScrollArea::vertical().id_salt(("captain-wizard", form.step)).auto_shrink(false).show(ui, |ui| {
                 column(ui, |ui| {
-                    ui.add_space(44.0);
                     let col_max = ui.available_width().min(540.0);
                     ui.vertical(|ui| {
                         ui.set_max_width(col_max);

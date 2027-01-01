@@ -2430,10 +2430,7 @@ impl App {
         Frame::new().inner_margin(Margin::symmetric(20, 0)).show(ui, |ui| {
             ui.set_height(52.0);
             ui.horizontal_centered(|ui| {
-                if self.sidebar_hidden {
-                    ui.add_space((sidebar::toggle_x(ui) - ui.cursor().left()).max(0.0));
-                    self.sidebar_toggle(ui);
-                }
+                ui.add_space(sidebar::under_toggle(ui));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if toggle_button(ui, icon::INFO, "Overview", "", self.remote_ui.overview_open).clicked() {
                         self.remote_ui.overview_open = !self.remote_ui.overview_open;
