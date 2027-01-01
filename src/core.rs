@@ -663,7 +663,7 @@ pub struct Core {
     pub remote: OnceLock<crate::remote::Remote>,
     pub terminals: Arc<crate::terminal::Shared>,
     focus: Mutex<Option<String>>,
-    used: Mutex<Option<Instant>>,
+    last_used: Mutex<Option<Instant>>,
     /// Thread -> the turn that is a manual compaction. Locked innermost, after `state`.
     compacting: Mutex<HashMap<String, u64>>,
     /// Worktrees whose setup is running; threads can share one.
@@ -827,7 +827,7 @@ impl Core {
             remote: OnceLock::new(),
             terminals: Arc::default(),
             focus: Mutex::new(None),
-            used: Mutex::default(),
+            last_used: Mutex::default(),
             compacting: Mutex::new(HashMap::new()),
             setting_up: Mutex::new(HashSet::new()),
             change_turns: Mutex::new(HashMap::new()),
@@ -1132,7 +1132,7 @@ impl Core {
     }
 
     pub fn note_use(&self, front: bool, acted: bool) {
-        let mut used = self.used.lock().unwrap();
+        let mut used = self.last_used.lock().unwrap();
         if !front {
             *used = None;
         } else if acted || used.is_none() {
@@ -1141,7 +1141,7 @@ impl Core {
     }
 
     pub fn in_use(&self) -> bool {
-        self.used.lock().unwrap().is_some_and(|at| at.elapsed() < IN_USE)
+        self.last_used.lock().unwrap().is_some_and(|at| at.elapsed() < IN_USE)
     }
 
     pub fn set_focus(&self, thread: Option<&str>) {
