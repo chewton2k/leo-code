@@ -646,6 +646,7 @@ function applyLook() {
   if (accent && accent !== "default") root.dataset.accent = accent;
   else delete root.dataset.accent;
   root.dataset.codeWrap = codeWrap ? "on" : "off";
+  root.dataset.diff = macLook.diffBlue ? "blue" : "green";
   root.style.setProperty("--text-size", `${Math.min(22, Math.max(13, textSize))}px`);
   const cs = CODE_SIZES.find(([k]) => k === codeSize)?.[2] || 13;
   root.style.setProperty("--code-size", `${cs}px`);
@@ -662,6 +663,7 @@ function followMac(data) {
     strength: data.backgroundStrength || macLook.strength || "normal",
     accent: data.accent || macLook.accent || "default",
     motion: data.theme ? Boolean(data.reduceMotion) : Boolean(macLook.motion),
+    diffBlue: data.theme ? Boolean(data.diffBlue) : Boolean(macLook.diffBlue),
     steerMidTurn: typeof data.steerMidTurn === "boolean" ? data.steerMidTurn : Boolean(macLook.steerMidTurn),
   };
   if (JSON.stringify(next) === JSON.stringify(macLook)) return;

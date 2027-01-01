@@ -162,8 +162,8 @@ pub(super) fn name(ui: &mut Ui, text: &str) {
 }
 
 pub(super) fn counts(ui: &mut Ui, added: usize, removed: usize) {
-    ui.label(RichText::new(format!("−{removed}")).font(mono(SMALL)).color(p().bad));
-    ui.label(RichText::new(format!("+{added}")).font(mono(SMALL)).color(p().good));
+    ui.label(RichText::new(format!("−{removed}")).font(mono(SMALL)).color(p().removed()));
+    ui.label(RichText::new(format!("+{added}")).font(mono(SMALL)).color(p().added()));
 }
 
 impl App {

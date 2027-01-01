@@ -2089,6 +2089,7 @@ fn listing(state: &State, level: Level) -> Value {
         "accent": crate::theme::accent_id(&state.settings.accent),
         "theme": state.settings.theme,
         "reduceMotion": state.settings.reduce_motion,
+        "diffBlue": state.settings.diff_blue,
         "keepWorking": keep_working_json(state),
         "steerMidTurn": state.settings.steer_mid_turn,
     })

@@ -249,8 +249,8 @@ fn meta(ui: &mut Ui, pull: &PullInfo) {
         person(ui, &pull.author, login_face(&pull.author).as_deref(), 18.0);
         ui.label(RichText::new(format!("#{}", pull.pr.number)).size(12.0).color(p().muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(format!("−{}", pull.removed)).font(mono(11.5)).color(p().bad));
-            ui.label(RichText::new(format!("+{}", pull.added)).font(mono(11.5)).color(p().good));
+            ui.label(RichText::new(format!("−{}", pull.removed)).font(mono(11.5)).color(p().removed()));
+            ui.label(RichText::new(format!("+{}", pull.added)).font(mono(11.5)).color(p().added()));
             chip(ui, color, state);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(egui::Label::new(RichText::new(&pull.author).size(12.0).color(p().muted)).truncate());
@@ -2067,8 +2067,8 @@ impl Detail {
                     let mark = ui.checkbox(&mut seen, "");
                     mark.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, seen, format!("Viewed {display}")));
                     mark.on_hover_text("Viewed");
-                    ui.label(RichText::new(format!("−{}", file.removed)).font(mono(11.5)).color(p().bad));
-                    ui.label(RichText::new(format!("+{}", file.added)).font(mono(11.5)).color(p().good));
+                    ui.label(RichText::new(format!("−{}", file.removed)).font(mono(11.5)).color(p().removed()));
+                    ui.label(RichText::new(format!("+{}", file.added)).font(mono(11.5)).color(p().added()));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(egui::Label::new(RichText::new(&display).font(mono(12.0)).color(if viewed { p().faint } else { p().text })).truncate());
                     });

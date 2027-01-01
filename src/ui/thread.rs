@@ -4273,7 +4273,7 @@ fn tool_result(provider: Provider, item: &Item) -> Option<(String, Option<Color3
             if add == 0 && del == 0 {
                 None
             } else if del == 0 {
-                Some((format!("+{add}"), Some(p().good), false))
+                Some((format!("+{add}"), Some(p().added()), false))
             } else {
                 Some((format!("+{add} −{del}"), Some(p().muted), false))
             }

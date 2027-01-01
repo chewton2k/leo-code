@@ -257,8 +257,8 @@ impl Detail {
                     .hunk
                     .lines()
                     .map(|line| match line.chars().next() {
-                        Some('+') => (line, p().text, Some(p().good.gamma_multiply(0.14))),
-                        Some('-') => (line, p().text, Some(p().bad.gamma_multiply(0.14))),
+                        Some('+') => (line, p().text, Some(p().added().gamma_multiply(0.14))),
+                        Some('-') => (line, p().text, Some(p().removed().gamma_multiply(0.14))),
                         Some('@') => (line, p().faint, None),
                         _ => (line, p().muted, None),
                     })

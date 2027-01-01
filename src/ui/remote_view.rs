@@ -2556,8 +2556,8 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui.label(RichText::new("Changes in this thread").font(medium(12.0)).color(p().faint));
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("+{added}")).font(mono(12.5)).color(p().good));
-                        ui.label(RichText::new(format!("−{removed}")).font(mono(12.5)).color(p().bad));
+                        ui.label(RichText::new(format!("+{added}")).font(mono(12.5)).color(p().added()));
+                        ui.label(RichText::new(format!("−{removed}")).font(mono(12.5)).color(p().removed()));
                     });
                 });
             }

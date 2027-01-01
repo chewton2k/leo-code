@@ -554,8 +554,8 @@ pub(super) fn dialog(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
 
 pub(super) fn line_counts(added: usize, removed: usize) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
-    job.append(&format!("+{added}"), 0.0, egui::TextFormat::simple(medium(12.5), p().good));
-    job.append(&format!("−{removed}"), 6.0, egui::TextFormat::simple(medium(12.5), p().bad));
+    job.append(&format!("+{added}"), 0.0, egui::TextFormat::simple(medium(12.5), p().added()));
+    job.append(&format!("−{removed}"), 6.0, egui::TextFormat::simple(medium(12.5), p().removed()));
     job
 }
 

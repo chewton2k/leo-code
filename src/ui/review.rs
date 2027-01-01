@@ -249,22 +249,22 @@ fn suggestion_box(ui: &mut Ui, id: egui::Id, before: &str, after: &str, actions:
                 ui.spacing_mut().interact_size.y = 0.0;
                 if !before.is_empty() {
                     for line in flush_left(before) {
-                        Frame::new().fill(p().bad.gamma_multiply(0.10)).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
+                        Frame::new().fill(p().removed().gamma_multiply(0.10)).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(RichText::new("−").font(code_mono(11.5)).color(p().bad));
+                                ui.label(RichText::new("−").font(code_mono(11.5)).color(p().removed()));
                                 ui.add(egui::Label::new(RichText::new(line).font(code_mono(11.5)).color(p().text)).extend());
                             });
                         });
                     }
                 }
                 for line in flush_left(after) {
-                    Frame::new().fill(p().good.gamma_multiply(0.10)).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
+                    Frame::new().fill(p().added().gamma_multiply(0.10)).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.label(RichText::new("+").font(code_mono(11.5)).color(p().good));
+                            ui.label(RichText::new("+").font(code_mono(11.5)).color(p().added()));
                             ui.add(egui::Label::new(RichText::new(line).font(code_mono(11.5)).color(p().text)).extend());
                         });
                     });

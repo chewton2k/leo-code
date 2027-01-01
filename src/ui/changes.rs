@@ -1377,8 +1377,8 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if expanded && !files.is_empty() {
-                                ui.label(RichText::new(format!("−{removed}")).font(mono(11.0)).color(p().bad));
-                                ui.label(RichText::new(format!("+{added}")).font(mono(11.0)).color(p().good));
+                                ui.label(RichText::new(format!("−{removed}")).font(mono(11.0)).color(p().removed()));
+                                ui.label(RichText::new(format!("+{added}")).font(mono(11.0)).color(p().added()));
                             }
                             if expanded && let Some(branch) = &branch {
                                 ui.label(RichText::new(branch).font(mono(11.0)).color(p().faint));
@@ -1431,7 +1431,7 @@ impl App {
                                 let at = egui::pos2(column.right(), top);
                                 ui.painter().text(at, egui::Align2::RIGHT_TOP, number, code_mono(12.5), p().faint);
                                 if expanded && changed_lines.contains(&number) {
-                                    ui.painter().vline(line_x, top..=top + placed.row.size.y, Stroke::new(3.0, p().good));
+                                    ui.painter().vline(line_x, top..=top + placed.row.size.y, Stroke::new(3.0, p().added()));
                                 }
                             }
                             starts_line = placed.ends_with_newline;
@@ -2522,10 +2522,10 @@ impl App {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             if f.removed > 0 {
-                                ui.label(tag(&format!("−{}", f.removed)).color(p().bad));
+                                ui.label(tag(&format!("−{}", f.removed)).color(p().removed()));
                             }
                             if f.added > 0 {
-                                ui.label(tag(&format!("+{}", f.added)).color(p().good));
+                                ui.label(tag(&format!("+{}", f.added)).color(p().added()));
                             }
                             if f.live {
                                 let shown = ui.rect_contains_pointer(ui.max_rect().expand2(egui::vec2(8.0, 0.0))) || ui.data(|d| d.get_temp::<bool>(focus)).unwrap_or(false);
@@ -3199,8 +3199,8 @@ pub(super) fn notes_id(project: &Option<String>, thread: &Option<String>) -> egu
 /// Text and background colours of a unified-diff line.
 pub(super) fn diff_colors(line: &str) -> (Color32, Color32) {
     match line.as_bytes().first() {
-        Some(b'+') => (p().text, p().good.gamma_multiply(0.16)),
-        Some(b'-') => (p().text, p().bad.gamma_multiply(0.16)),
+        Some(b'+') => (p().text, p().added().gamma_multiply(0.16)),
+        Some(b'-') => (p().text, p().removed().gamma_multiply(0.16)),
         Some(b'@') => (p().faint, Color32::TRANSPARENT),
         _ => (p().muted, Color32::TRANSPARENT),
     }

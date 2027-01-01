@@ -277,8 +277,8 @@ fn paint_row(ui: &mut Ui, row: &Listed, mark: Option<&Mark>, sort: Sort, now: i6
             ends[line] -= gap;
         };
         if row.pull {
-            before(0, cut(ui, &format!("−{}", row.removed), mono(12.0), p().bad, 90.0), 6.0);
-            before(0, cut(ui, &format!("+{}", row.added), mono(12.0), p().good, 90.0), 14.0);
+            before(0, cut(ui, &format!("−{}", row.removed), mono(12.0), p().removed(), 90.0), 6.0);
+            before(0, cut(ui, &format!("+{}", row.added), mono(12.0), p().added(), 90.0), 14.0);
         } else if row.comments > 0 {
             before(0, cut(ui, &row.comments.to_string(), medium(12.0), p().muted, 60.0), 4.0);
             before(0, cut(ui, icon::CHAT_CIRCLE, icon_font(14.0), p().faint, 20.0), 14.0);
