@@ -33,7 +33,7 @@ impl State {
 
     fn ready_to_send(&self, t: &Thread, later: &Later, now: i64) -> bool {
         let busy = || self.threads.iter().filter(|t| t.busy()).count();
-        later.at <= now && t.resume_at.is_none() && self.held(t, later, now).is_none() && (t.busy() || busy() < self.settings.max_procs)
+        later.at <= now && t.status != Status::Stopping && t.resume_at.is_none() && self.held(t, later, now).is_none() && (t.busy() || busy() < self.settings.max_procs)
     }
 
     pub(crate) fn waiting_messages(&self, now: i64) -> usize {
@@ -111,9 +111,12 @@ impl Core {
 
     pub(crate) fn send_waiting_now(self: &Arc<Self>, thread: &str, id: &str) -> Result<(), Option<String>> {
         self.ensure_loaded(thread);
-        if let Some(start) = self.claim_later(thread, id, None)? {
-            let (core, thread) = (self.clone(), thread.to_string());
-            std::thread::spawn(move || core.launch_later(&thread, start));
+        match self.claim_later(thread, id, None)? {
+            Some(start) => {
+                let (core, thread) = (self.clone(), thread.to_string());
+                std::thread::spawn(move || core.launch_later(&thread, start));
+            }
+            None => _ = self.unsnooze(thread),
         }
         Ok(())
     }
@@ -124,8 +127,10 @@ impl Core {
         }
         for (thread, id) in self.due_later(now) {
             self.ensure_loaded(&thread);
-            if let Ok(Some(start)) = self.claim_later(&thread, &id, Some(now)) {
-                self.launch_later(&thread, start);
+            match self.claim_later(&thread, &id, Some(now)) {
+                Ok(Some(start)) => self.launch_later(&thread, start),
+                Ok(None) => _ = self.unsnooze(&thread),
+                Err(_) => {}
             }
         }
     }
@@ -299,6 +304,34 @@ mod tests {
         let core = dir.core();
         assert!(claim(&core, at).is_empty());
         assert!(core.lock().thread(&id).unwrap().queue.is_empty());
+    }
+
+    #[test]
+    fn a_message_due_while_the_agent_is_stopping_waits_and_is_sent_after() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let first = core.prepare_send(&id, "first", vec![]).unwrap();
+        let at = wait(&core, &id, "next", 60);
+        core.edit(&id, |t| t.status = Status::Stopping);
+        core.send_due(at);
+        assert_eq!(left(&core, &id), 1, "a stop hands the queue back, so the message stays out of it");
+        assert!(core.finish_turn(&id, first.1, TurnEnd::Stopped(None)).is_none());
+        assert_eq!(claim(&core, at).len(), 1);
+        assert_eq!((said(&core, &id, "next"), left(&core, &id)), (1, 0));
+    }
+
+    #[test]
+    fn a_due_message_ends_the_snooze_even_when_it_joins_the_queue() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.prepare_send(&id, "first", vec![]).unwrap();
+        let at = wait(&core, &id, "next", 60);
+        assert!(core.snooze(&id, unix_now() + 3600));
+        core.send_due(at);
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!(t.queue, ["next"]);
+        assert!(t.snooze.is_none());
     }
 
     #[test]
