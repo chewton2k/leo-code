@@ -896,7 +896,9 @@ impl App {
                         name(ui, "Previous agents");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             caret(ui, show_previous);
-                            ui.label(small(&finished.len().to_string()));
+                            if !finished.is_empty() {
+                                ui.label(small(&finished.len().to_string()));
+                            }
                             if failed > 0 {
                                 ui.label(RichText::new(format!("{failed} failed")).size(SMALL).color(p().bad));
                             }

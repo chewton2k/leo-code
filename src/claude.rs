@@ -136,6 +136,8 @@ pub struct Fence {
     pub foreign: bool,
 }
 
+pub(crate) const TEMP_FOLDERS: [&str; 2] = ["/tmp", "/private/tmp"];
+
 pub(crate) const PACKAGE_CACHES: [&str; 23] = [
     "~/.cargo/registry", "~/.cargo/git", "~/.cargo/.package-cache", "~/.cargo/.package-cache-mutate", "~/.cargo/.global-cache", "~/.cargo/.global-cache-journal",
     "~/.npm/_cacache", "~/.npm/_logs", "~/.npm/_npx", "~/.cache/uv", "~/.cache/pip", "~/.cache/node-gyp", "~/.bun/install/cache", "~/go/pkg/mod", "~/.gradle/caches", "~/.m2/repository",
@@ -222,7 +224,7 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
         let temp = format!("tmp/claude-{}", unsafe { libc::getuid() });
         settings["sandbox"]["network"] = json!({"allowLocalBinding": true, "allowUnixSockets": [format!("/private/{temp}"), format!("/{temp}")]});
         settings["sandbox"]["enableWeakerNetworkIsolation"] = json!(true);
-        settings["sandbox"]["filesystem"]["allowWrite"] = json!(PACKAGE_CACHES);
+        settings["sandbox"]["filesystem"]["allowWrite"] = json!([&TEMP_FOLDERS[..], &PACKAGE_CACHES].concat());
     }
     if t.fixing() {
         // Strangers' text started this: no network and no way out of the sandbox, whatever the person's or the project's settings allow.
@@ -2183,7 +2185,8 @@ pub(crate) mod tests {
         assert_eq!((&sandbox(&t)["network"]["allowLocalBinding"], &sandbox(&t)["enableWeakerNetworkIsolation"]), (&json!(true), &json!(true)));
         let sockets = sandbox(&t)["network"]["allowUnixSockets"].clone();
         assert!(sockets.as_array().unwrap().iter().all(|path| path.as_str().unwrap().contains("tmp/claude-")), "{sockets}");
-        assert_eq!(sandbox(&t)["filesystem"]["allowWrite"], json!(PACKAGE_CACHES));
+        let writes = sandbox(&t)["filesystem"]["allowWrite"].as_array().unwrap().clone();
+        assert!(TEMP_FOLDERS.iter().chain(&PACKAGE_CACHES).all(|path| writes.contains(&json!(path))), "{writes:?}");
         t.harness.pull.fixing = Some(Default::default());
         for parent in [None, Some("lead".to_string())] {
             t.parent = parent;

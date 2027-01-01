@@ -1018,6 +1018,7 @@ impl App {
         let captain = self.focused_captain();
         let outside = self.no_project();
         let is_new_thread = self.thread.is_none();
+        let continues = self.thread.as_deref().is_some_and(|id| self.core.lock().thread(id).is_some_and(|t| t.inherited.is_some()));
         let uncommitted = if is_new_thread && !full_path.is_empty() {
             self.uncommitted.count(ui.ctx(), &full_path).filter(|&n| n > 0)
         } else {
@@ -1052,7 +1053,7 @@ impl App {
                 self.captain_starters(ui);
                 return;
             }
-            if self.focused.as_ref().is_some_and(|(_, t)| !is_new_thread && t.inherited.is_some()) {
+            if continues {
                 ui.label(RichText::new("What next?").font(medium(22.0)).color(p().text));
                 ui.add_space(4.0);
                 ui.label(RichText::new("The agent already knows the earlier chat this continues from.").color(p().muted));
@@ -6338,7 +6339,9 @@ mod tests {
         let mut app = App::new(core, lock, Default::default());
         app.project = Some(project);
         let blank = app.core.new_thread(app.project.as_ref().unwrap(), Provider::Claude, "default", None);
-        for (thread, height) in [(None, 450.0), (Some(blank), 330.0)] {
+        let forked = app.core.new_thread(app.project.as_ref().unwrap(), Provider::Claude, "default", None);
+        app.core.update(|st| st.thread_mut(&forked).unwrap().inherited = Some("Requests so far".into()));
+        for (thread, height, says) in [(None, 450.0, "What should we build"), (Some(blank), 330.0, ""), (Some(forked), 450.0, "What next?")] {
             app.thread = thread;
             app.sync_draft();
             let ctx = egui::Context::default();
@@ -6352,7 +6355,7 @@ mod tests {
             }
             let shows = |text: &str| out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
                 if t.galley.text().starts_with(text) && s.clip_rect.contains_rect(t.visual_bounding_rect())));
-            assert!(height < 400.0 || shows("What should we build"));
+            assert!(says.is_empty() || shows(says), "{says}");
             assert!(!shows("Jump to latest"));
         }
     }

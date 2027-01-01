@@ -309,7 +309,7 @@ declare function print(...values: unknown[]): void;"#;
 const CONTEXT_API: &str = r#"  /** Consider collapsing only once usage reaches 85%; originals stay retrievable with leo.context.get(tag). */
   context: {
     usage(): { tokens: number; window: number; percent: number };
-    events(from?: number | string, to?: number | string): { tag: string; kind: string; chars: number; preview: string }[]; // inclusive, up to 200 events
+    events(from?: number | string, to?: number | string): { tag: string; kind: string; chars: number; preview: string }[]; // inclusive, max 200; -9: last 9
     collapse(from: number | string, to: number | string, summary: string): string; // returns "from..to"; after this call returns, leo restarts the turn with your summary
     get(tag: string): string; // original event or inclusive range, up to 20,000 characters
   };
@@ -357,7 +357,7 @@ const COMPUTER_API: &str = r#"  /** Use this Mac (Settings > Agents > Let agents
    *  x, y are screen points from the top-left: screenshot pixels / scale. scroll is in lines, positive dy scrolls down. key takes "cmd+shift+t", "return", "escape", "tab", "up", "a". */
   computer: { screenshot(): { path: string; width: number; height: number; scale: number }; click(x: number, y: number, o?: { button?: "left" | "right"; double?: boolean }): void; move(x: number, y: number): void; scroll(dx: number, dy: number): void; type(text: string): void; key(combo: string): void };"#;
 
-const WORKER_RESULT_API: &str = r#"type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; reports?: string[]; diff_stat?: string; added_lines?: number; removed_lines?: number; added_symbols?: string[]; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated" | "learned"; tier_capped?: { asked: string; ran: string }; model_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
+const WORKER_RESULT_API: &str = r#"type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; needs?: string; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; reports?: string[]; diff_stat?: string; added_lines?: number; removed_lines?: number; added_symbols?: string[]; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated" | "learned"; tier_capped?: { asked: string; ran: string }; model_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
 // confidence and spike: the worker's `confidence: N` trail and whether it jumped without a check; a first value under 60 adds "verify" to suggestion.
 // plan (workers that keep a todo plan): steps done of total; a finished worker with open steps may have quit early.
 // dirty and ahead (isolated workers that finished): uncommitted changes in the worktree, and commits not yet in the project's HEAD.
@@ -372,7 +372,7 @@ leo.captains: {
   /** Give a captain (id, name, or "me" for yourself) a task. project is required when its project is null or it is you, and must be one the user named in their last message. State the objective, scope and acceptance check. At most 8 per user message. Publishing from these tasks asks the user. size picks the model for a project task, never above your own: small for lookups, test runs and small edits; medium for ordinary changes; large (your own model) for reviews, debugging and design. */
   send(id: string, task: string, project?: string, size?: "small" | "medium" | "large"): string;
   /** Block until that captain's task is idle, needs the user, or `seconds` pass. last is the task's report. */
-  wait(id: string, seconds?: number, project?: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
+  wait(id: string, seconds?: number, project?: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null; needs?: string };
   /** Stop a task you sent that is still running, when the user asks or it is no longer needed. */
   stop(id: string, project?: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
   /** Suggest a new captain. Only this call records the suggestion: writing it in your reply does nothing. Nothing is created until the user clicks it in their Captains list. */
@@ -385,7 +385,7 @@ leo.captains: {
   /** Run a task in a project. project must be one the user named in their last message; if several are open and they named none, ask. State the objective, scope and acceptance check. At most 8 per user message. Publishing from these tasks asks the user. size picks the model, never above your own: small for lookups, test runs and small edits; medium for ordinary changes; large (your own model) for reviews, debugging and design. */
   send(id: "me", task: string, project: string, size?: "small" | "medium" | "large"): string;
   /** Block until that task is idle, needs the user, or `seconds` pass. last is the task's report. */
-  wait(id: "me", seconds: number, project: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
+  wait(id: "me", seconds: number, project: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null; needs?: string };
   /** Stop a task you sent that is still running, when the user asks or it is no longer needed. */
   stop(id: "me", project: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
 };"#;
@@ -419,6 +419,7 @@ const LIST_REPORT: usize = 1500;
 const WAIT_REPORT: usize = 12_000;
 const ASKED: &str = "Asked ";
 const JOB_CARD: &str = "job · ";
+const NEEDS_CHARS: usize = 300;
 const PROPOSALS: usize = 4;
 const GROUP_THREADS: usize = 40;
 
@@ -474,6 +475,13 @@ fn jobs_of(st: &State, home: &str) -> Vec<Value> {
         .collect()
 }
 
+fn needs(t: &Thread) -> Option<String> {
+    let pending = t.items.iter().rev().filter(|_| t.status == Status::WaitingApproval && !t.fixing());
+    let asked = pending.into_iter().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. }))?;
+    let what: String = format!("{}: {}", asked.text, asked.detail).chars().take(NEEDS_CHARS).collect();
+    Some(format!("Only the user can answer this, in leo. Tell them, and end your turn if nothing else is left. {what}"))
+}
+
 fn captain_state(t: &Thread, most: usize) -> Value {
     let status = if t.status == Status::WaitingApproval {
         "needs_user"
@@ -490,7 +498,11 @@ fn captain_state(t: &Thread, most: usize) -> Value {
         Some((end, _)) => format!("{}\n… cut: {} more characters", &s[..end], s[end..].chars().count()),
         None => s.to_string(),
     });
-    json!({"status": status, "last": last})
+    let mut state = json!({"status": status, "last": last});
+    if let Some(needs) = needs(t) {
+        state["needs"] = needs.into();
+    }
+    state
 }
 
 fn one_line<'a>(v: &'a Value, key: &str, max: usize) -> Result<&'a str, String> {
@@ -1642,6 +1654,9 @@ fn result_of(st: &State, id: &str, cap: usize, json: bool) -> Value {
     }
     out["touched"] = json!(touched);
     out["overlaps"] = json!(overlaps(st, t));
+    if let Some(needs) = needs(t).filter(|_| !sealed) {
+        out["needs"] = needs.into();
+    }
     if let Some((done, total)) = t.harness.progress() {
         out["plan"] = json!({"done": done, "total": total});
     }
@@ -1925,8 +1940,12 @@ fn context_call(core: &Core, thread: &str, turn: Option<u64>, v: &Value) -> Resu
     match op {
         "usage" => Ok(json!({"tokens": t.context_tokens, "window": t.effective_context_window(), "percent": t.context_percent()})),
         "events" => {
-            let from = v.get("from").map(event_index).transpose()?.unwrap_or(t.context.start).max(t.context.start);
-            let to = v.get("to").map(event_index).transpose()?.unwrap_or(usize::MAX);
+            let index = |v: &Value| match v.as_i64() {
+                Some(back @ ..0) => Ok(t.items.len().saturating_sub(back.unsigned_abs() as usize)),
+                _ => event_index(v),
+            };
+            let from = v.get("from").map(index).transpose()?.unwrap_or(t.context.start).max(t.context.start);
+            let to = v.get("to").map(index).transpose()?.unwrap_or(usize::MAX);
             let hidden = under_fix(t);
             let rows: Vec<_> = t.items.iter().enumerate().skip(from).filter(|(i, _)| !hidden[*i]).take(200).take_while(|(i, _)| *i <= to)
                 .map(|(i, item)| json!({"tag": i.to_string(), "kind": item.role(), "chars": item.context_text().count(),
@@ -2881,6 +2900,8 @@ mod tests {
         assert_eq!(events[0]["chars"], 20_006);
         assert_eq!(events[0]["preview"].as_str().unwrap().chars().count(), 120);
         assert_eq!(run(&c, &worker, "return leo.context.events('3', 4).map(e => e.tag).join()").unwrap(), "3,4");
+        assert_eq!(run(&c, &worker, "return leo.context.events(-2).map(e => e.tag).join()").unwrap(), "205,206");
+        assert_eq!(run(&c, &worker, "return leo.context.events(-999).length").unwrap(), "200");
         assert_eq!(run(&c, &worker, "return leo.context.get('0')").unwrap(), "archived request");
         assert_eq!(run(&c, &worker, "return leo.context.get('1')").unwrap().chars().count(), 20_000);
         assert_eq!(run(&c, &worker, "return leo.context.get('2..3')").unwrap(), "reply\nreply");
@@ -4617,6 +4638,13 @@ mod tests {
         let started = Instant::now();
         let first = run(&c, &t, &format!("return leo.waitAll({ids}, 2).map(r => r.status).join(',')")).unwrap();
         assert_eq!(first, "waiting_approval,running");
+        let asks = |c: &Arc<Core>| run(c, &t, &format!("return leo.status('{child}').needs ?? 'nothing'")).unwrap();
+        assert!(asks(&c).contains("Only the user can answer this") && asks(&c).contains("Check this"));
+        c.edit(&child, |t| t.harness.pull.fixing = Some(Default::default()));
+        assert_eq!(asks(&c), "nothing");
+        c.edit(&child, |t| t.harness.pull.fixing = None);
+        assert_eq!(captain_state(c.lock().thread(&other).unwrap(), 9).get("needs"), None);
+        assert!(captain_state(c.lock().thread(&child).unwrap(), 9)["needs"].as_str().unwrap().contains("Check this"));
         assert!(started.elapsed() < Duration::from_secs(2));
         let (c2, id) = (c.clone(), child.clone());
         let finish = std::thread::spawn(move || {

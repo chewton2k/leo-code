@@ -705,6 +705,9 @@ fn sandbox(cwd: &str, tokens: &Path, walls: &[PathBuf], reach: &crate::state::Re
     }
     let mut hidden = vec![tokens.to_path_buf(), gate::resolve(tokens)];
     hidden.extend_from_slice(walls);
+    if open {
+        writable.extend(crate::claude::TEMP_FOLDERS.map(PathBuf::from));
+    }
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         hidden.extend(crate::state::SECRETS.map(|name| home.join(name)));
         kept.extend([if open { ".cargo/bin" } else { ".cargo" }, ".cargo/config.toml", ".cargo/env", ".rustup"].map(|name| home.join(name)));
