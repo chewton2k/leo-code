@@ -1333,11 +1333,11 @@ impl Detail {
                 }
             }
             ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                cancel = ui.button("Cancel").clicked();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !moved {
                     go = ui.add(primary_button("Confirm merge")).clicked();
                 }
+                cancel = ui.button("Cancel").clicked();
             });
         });
         if go {

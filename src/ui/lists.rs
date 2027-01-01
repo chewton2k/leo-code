@@ -630,6 +630,7 @@ impl App {
             }
             return;
         };
+        let narrowed = page.view != View::Open || page.repo.is_some() || !page.picked.is_empty() || !page.query.trim().is_empty();
         let (terms, sort) = (terms(&page.query), page.sort);
         let mut rows: Vec<&Listed> = found.rows.iter()
             .filter(|row| self.lists.homes.iter().any(|(_, home)| github::same_repo(home, &row.pr.url)))
@@ -701,7 +702,7 @@ impl App {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.add_space(PAD);
-                    ui.label(RichText::new(format!("No {what} under these filters.")).color(p().muted));
+                    ui.label(RichText::new(if narrowed { format!("No {what} under these filters.") } else { format!("No open {what}.") }).color(p().muted));
                 });
             }
             if unlisted > 0 {

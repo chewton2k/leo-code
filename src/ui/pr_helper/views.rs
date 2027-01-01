@@ -426,9 +426,11 @@ fn footer(ui: &mut Ui, quiet: impl FnOnce(&mut Ui), main: impl FnOnce(&mut Ui)) 
         main(ui);
         quiet(ui);
     } else {
-        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
-            quiet(ui);
-            ui.with_layout(Layout::right_to_left(Align::Center), main);
+        Frame::new().inner_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
+                quiet(ui);
+                ui.with_layout(Layout::right_to_left(Align::Center), main);
+            });
         });
     }
     ui.add_space(8.0);
