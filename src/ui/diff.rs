@@ -61,7 +61,8 @@ pub(super) struct Request {
 impl Request {
     fn undone(&self) -> String {
         let more = lines::includes(self.spacing);
-        if more.is_empty() { format!("Undid {}", self.what()) } else { format!("Undid {}. {more}", self.what()) }
+        let what = if self.target.hunk.is_some() { self.what() } else { format!("changes to {}", self.what()) };
+        if more.is_empty() { format!("Discarded {what}") } else { format!("Discarded {what}. {more}") }
     }
 
     fn what(&self) -> String {
@@ -193,7 +194,7 @@ impl App {
             (Work::Review(request), Ok((discarded, tree))) => {
                 if let Some(discarded) = discarded {
                     let text = request.undone();
-                    self.toast_with_action(text, "Put back", toast::ToastAction::UndoDiscard(Box::new(Undo { request, discarded, tree })));
+                    self.toast_with_action(text, "Undo", toast::ToastAction::UndoDiscard(Box::new(Undo { request, discarded, tree })));
                 } else {
                     let done = if request.action == Move::Stage { "Staged" } else { "Unstaged" };
                     self.toast_as(toast::Tone::Good, format!("{done} {}", request.what()));
