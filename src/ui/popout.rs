@@ -198,7 +198,7 @@ impl App {
         }
     }
 
-    fn draft_for(&self, id: &str) -> Option<(&String, &Pastes)> {
+    pub(super) fn draft_for(&self, id: &str) -> Option<(&String, &Pastes)> {
         if self.draft_owner.as_deref() == Some(id) {
             return Some((&self.draft, &self.pastes));
         }

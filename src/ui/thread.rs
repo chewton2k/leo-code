@@ -3687,7 +3687,7 @@ impl Overlap {
     }
 }
 
-fn overlaps(st: &State, lead: &str) -> Vec<Overlap> {
+pub(super) fn overlaps(st: &State, lead: &str) -> Vec<Overlap> {
     let recent = crate::core::unix_now() - 600;
     let kids: Vec<_> = st.children(lead)
         .filter(|c| !c.touched_paths.is_empty() && (c.busy() || c.last_active >= recent))
