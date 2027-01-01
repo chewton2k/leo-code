@@ -1312,6 +1312,8 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 evs
             }
             "webSearch" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("Search {}", item["query"].as_str().unwrap_or("")) }],
+            "imageView" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("View {}", item["path"].as_str().unwrap_or("")) }],
+            "imageGeneration" => vec![Ev::Started { id, kind: Kind::Tool, text: "Create picture".into() }],
             "collabAgentToolCall" | "subAgentActivity" => helpers(item),
             _ => vec![],
         },
@@ -1333,6 +1335,12 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 let code = item["exitCode"].as_i64().map(|c| format!("exit {c}")).unwrap_or_default();
                 let mark = if item["status"] == "declined" { "[tool failed]\n" } else { "" };
                 vec![Ev::Completed { id, text: None, detail: Some(format!("{mark}{}", format!("{out}\n{code}").trim())) }]
+            }
+            "imageView" => vec![Ev::Completed { id, text: None, detail: None }],
+            "imageGeneration" => {
+                let text = item["savedPath"].as_str().map(|path| format!("Create {path}"));
+                let failed = text.is_none() || item["status"] == "failed";
+                vec![Ev::Completed { id, text, detail: failed.then(|| "[tool failed]\nNo picture was saved".into()) }]
             }
             "reasoning" => {
                 let summary = item["summary"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n");
@@ -1539,17 +1547,22 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 t.items.push(i);
             }
         }),
-        Ev::Completed { id: item_id, text, detail } => core.edit_turn(id, number, |t| {
-            if let Some(i) = t.item_mut(&item_id) {
-                if let Some(x) = text {
-                    i.text = x;
+        Ev::Completed { id: item_id, text, detail } => {
+            let output = detail.clone().unwrap_or_default();
+            let edited = core.edit_turn(id, number, |t| {
+                if let Some(i) = t.item_mut(&item_id) {
+                    if let Some(x) = text {
+                        i.text = x;
+                    }
+                    if let Some(d) = detail {
+                        i.detail = truncate(&d, 8192);
+                    }
+                    i.done = true;
                 }
-                if let Some(d) = detail {
-                    i.detail = truncate(&d, 8192);
-                }
-                i.done = true;
-            }
-        }),
+            });
+            core.note_pictures(id, number, &item_id, &output, None);
+            edited
+        }
         Ev::Compacted => core.edit_turn(id, number, Thread::reset_context),
         Ev::Edited(paths) => {
             if !paths.is_empty() {
@@ -2874,6 +2887,17 @@ mod tests {
             assert!(shown.failed(Provider::Codex), "{detail}");
         }
         assert_eq!(change_diff("f3", &json!({"type": "fileChange", "changes": [{"path": "a.rs", "kind": {"type": "update"}}]})), None);
+    }
+
+    #[test]
+    fn a_picture_codex_looked_at_or_made_gets_a_row_that_names_it() {
+        let item = |method: &str, item: Value| events(&json!({"method": method, "params": {"item": item}}));
+        let seen = json!({"type": "imageView", "id": "v", "path": "/w/a.png"});
+        assert_eq!(item("item/started", seen.clone()), vec![Ev::Started { id: "v".into(), kind: Kind::Tool, text: "View /w/a.png".into() }]);
+        assert_eq!(item("item/completed", seen), vec![Ev::Completed { id: "v".into(), text: None, detail: None }]);
+        let made = json!({"type": "imageGeneration", "id": "g", "status": "completed", "result": "aGVsbG8=", "savedPath": "/w/b.png"});
+        assert_eq!(item("item/started", made.clone()), vec![Ev::Started { id: "g".into(), kind: Kind::Tool, text: "Create picture".into() }]);
+        assert_eq!(item("item/completed", made), vec![Ev::Completed { id: "g".into(), text: Some("Create /w/b.png".into()), detail: None }], "no picture bytes are kept");
     }
 
     #[test]

@@ -773,6 +773,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                         i.done = true;
                     }
                 });
+                core.note_pictures(id, turn, &tid, &output, None);
             }
             Ev::Permission { request, name, input } => {
                 let (cwd, who) = {

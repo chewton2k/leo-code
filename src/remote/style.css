@@ -2212,6 +2212,38 @@ pre code {
   text-overflow: ellipsis;
 }
 
+.tool-thumbs {
+  display: flex;
+  gap: 8px;
+  padding: 4px 0 6px 23px;
+  overflow-x: auto;
+}
+
+.tool-thumb {
+  flex: none;
+  min-width: 28px;
+  max-width: 112px;
+  height: 56px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--tint);
+}
+
+.tool-thumb:empty {
+  width: 56px;
+}
+
+.tool-thumb > img {
+  display: block;
+  height: 56px;
+  min-width: 28px;
+  max-width: 112px;
+  object-fit: cover;
+}
+
+.tool-stack > [data-open="true"] ~ .tool-thumbs.is-group,
 .tool-stack > [data-open="true"] ~ .tool-now,
 .tool-stack > [data-open="true"] ~ .tool-live {
   display: none;

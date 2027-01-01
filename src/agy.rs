@@ -1177,6 +1177,9 @@ fn tool(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, turn: u64, u: &Value) {
             i.detail = format!("[tool failed]\n{}", i.detail);
         }
     });
+    if done || failed {
+        core.note_pictures(id, turn, call, &result, Some(&p.artifacts));
+    }
     if unasked || tampered {
         let why = if unasked { "ran a tool without asking leo first" } else { "changed the file that makes it ask leo first" };
         kill_group(p.pid);
@@ -1522,12 +1525,19 @@ fn question(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, param
 }
 
 fn blocks(core: &Core, id: &str, turn: u64, text: &str, images: &[String]) -> Vec<Value> {
+    let hints = {
+        let st = core.lock();
+        let first = st.thread(id).filter(|t| t.session.as_deref().is_none_or(str::is_empty) && !text.starts_with('/'));
+        first.and_then(|t| crate::state::system_hints(st.settings.terse_replies, t.is_worker()))
+    };
     let (pictures, notices) = crate::claude::image_blocks(images, crate::claude::IMAGE_CAP);
     if !notices.is_empty() {
         core.edit_turn(id, turn, |t| t.items.extend(notices.into_iter().map(|n| Item::new(Kind::Notice, n))));
     }
     let pictures = pictures.iter().map(|b| json!({"type": "image", "mimeType": b["source"]["media_type"], "data": b["source"]["data"]}));
-    (!text.is_empty()).then(|| text_block(text)).into_iter().chain(pictures).collect()
+    let blocks: Vec<Value> = (!text.is_empty()).then(|| text_block(text)).into_iter().chain(pictures).collect();
+    let hints = hints.filter(|_| !blocks.is_empty()).map(|hints| text_block(&hints));
+    blocks.into_iter().chain(hints).collect()
 }
 
 pub(crate) fn background(core: &Core, id: &str) -> Vec<crate::claude::BgTask> {
@@ -1850,6 +1860,7 @@ next
         let t = rig.thread();
         assert_eq!((t.usage.input, t.usage.cached, t.usage.output, t.final_text.as_deref()), (1510, 720, 43, Some("four")));
         assert_eq!(rig.log().matches("\"method\":\"initialize\"").count(), 1, "the process is reused");
+        assert_eq!(rig.log().matches("draws pictures and HTML mockups").count(), 1, "the first message alone says what the app can show");
     }
 
     #[test]
@@ -1863,6 +1874,7 @@ next
         rig.core.send_with(&rig.id, "look", vec![shot]);
         rig.until("ended", |t| !t.busy());
         let log = rig.log();
+        assert!(!log.contains("draws pictures and HTML mockups"), "a resumed conversation has heard it");
         for sent in [
             r#""sessionId":"saved-1""#, r#""modeId":"auto""#, r#""configId":"model","value":"gemini-carbon""#,
             r#""configId":"thinking_level","value":"high""#, r#"{"type":"image","mimeType":"image/png","data":"cG5n"}"#,

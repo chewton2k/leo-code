@@ -213,6 +213,15 @@ pub struct Item {
     pub dispatch: Option<Dispatch>,
     #[serde(skip)]
     pub(crate) running: Option<Running>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Picture>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Picture {
+    pub path: String,
+    #[serde(default)]
+    pub time: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -332,6 +341,7 @@ impl Item {
             diff: String::new(),
             dispatch: None,
             running: None,
+            pictures: vec![],
         }
     }
 

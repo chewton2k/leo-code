@@ -1404,6 +1404,9 @@ impl Host {
             if !self.core.edit_turn(&self.id, self.turn, |t| result = event(&self.core.store, t, self.servers(), &e.event_type, d)) {
                 return Err("Copilot turn expired".into());
             }
+            if e.event_type == "tool.execution_complete" && let Some(call) = field(d, "toolCallId") {
+                self.core.note_pictures(&self.id, self.turn, call, d["result"]["content"].as_str().unwrap_or_default(), None);
+            }
             if let Err(why) = &result
                 && e.event_type == "session.error"
             {

@@ -2012,6 +2012,7 @@ impl App {
                     if run.len() < 3 {
                         for (k, item) in run.iter().enumerate() {
                             self.tool_row(ui, t.provider, item, first + k < known, None, live);
+                            self.picture_strip(ui, run, Some(&item.id));
                         }
                     } else {
                         let key = format!("tools:{}", item.id);
@@ -2056,10 +2057,12 @@ impl App {
                                 ui.spacing_mut().item_spacing.y = 5.0;
                                 for (k, item) in run.iter().enumerate() {
                                     self.tool_row(ui, t.provider, item, first + k < known, Some(verb_width), live);
+                                    self.picture_strip(ui, run, Some(&item.id));
                                 }
                             });
                         });
                         if !open && openness <= 0.0 {
+                            self.picture_strip(ui, run, None);
                             for item in run.iter().filter(|i| live.is_some() && i.slow_secs().is_some()) {
                                 self.tool_row(ui, t.provider, item, true, None, live);
                             }

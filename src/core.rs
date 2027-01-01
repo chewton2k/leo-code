@@ -14,6 +14,7 @@ pub(crate) mod opinion;
 pub(crate) mod moves;
 mod plan;
 mod provider;
+pub(crate) mod pictures;
 pub(crate) mod pulls;
 pub(crate) mod pr_helper;
 mod review;

@@ -519,6 +519,7 @@ fn parse_item(v: &Value) -> Option<RemoteItem> {
         running: v["seconds"].as_u64().and_then(|secs| {
             Some(crate::state::Running { since: Instant::now().checked_sub(Duration::from_secs(secs))?, output: v["live"] == true })
         }),
+        pictures: vec![],
     };
     Some(RemoteItem { item, failed, attachment_count, waiting, is_question, questions, child_thread })
 }

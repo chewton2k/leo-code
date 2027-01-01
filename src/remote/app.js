@@ -6139,9 +6139,61 @@ function liveStack(...children) {
   return stack;
 }
 
+const thumbWatcher = new IntersectionObserver((seen) => {
+  for (const { target, isIntersecting } of seen) {
+    if (!isIntersecting) continue;
+    thumbWatcher.unobserve(target);
+    target.load();
+  }
+}, { rootMargin: "200px" });
+
+function thumbNode(threadId, itemId, entry) {
+  const thumb = el("button", "tool-thumb");
+  thumb.type = "button";
+  thumb.disabled = true;
+  thumb.setAttribute("aria-label", `Open ${entry.name}`);
+  thumb.load = () => {
+    const slot = loadMedia(threadId, itemId, entry);
+    const gone = () => {
+      const strip = thumb.parentElement;
+      thumb.remove();
+      if (strip && !strip.children.length) strip.remove();
+    };
+    slot.promise.then(() => {
+      if (slot.error) return gone();
+      const img = el("img");
+      img.alt = "";
+      img.onload = () => { thumb.disabled = false; };
+      img.onerror = gone;
+      img.src = slot.url;
+      thumb.append(img);
+      thumb.addEventListener("click", () => openMediaViewer(slot, entry.name));
+    });
+  };
+  thumbWatcher.observe(thumb);
+  return thumb;
+}
+
+function thumbStrip(run) {
+  if (isRemoteMac(activeMac())) return [];
+  const seen = new Set();
+  const strip = el("div", "tool-thumbs");
+  for (const item of run) {
+    for (const entry of item.media || []) {
+      if (seen.has(entry.same)) continue;
+      seen.add(entry.same);
+      strip.append(thumbNode(current, item.id, entry));
+    }
+  }
+  return strip.children.length ? [strip] : [];
+}
+
 function toolNode(item, insideGroup) {
   const node = toolFold(item, insideGroup);
-  if (!item.since || item.done) return node;
+  if (!item.since || item.done) {
+    const strip = thumbStrip([item]);
+    return strip.length ? liveStack(node, ...strip) : node;
+  }
   if (node.tagName === "DETAILS") node.querySelector("summary .tool-chevron").before(liveTime(item));
   else {
     node.classList.add("has-time");
@@ -6189,10 +6241,12 @@ function toolGroup(run) {
   bindDisclosure(fold, head, groupKey, body, startOpen);
   fold.append(head, body);
   const now = run.findLast((item) => item.since && !item.done);
-  if (!now) return fold;
+  const strip = thumbStrip(run);
+  strip[0]?.classList.add("is-group");
+  if (!now) return strip.length ? liveStack(fold, ...strip) : fold;
   const row = el("div", "tool-line tool-now");
   row.append(el("span", "tool-label", (now.text || "").split("\n")[0]), liveTime(now));
-  return liveStack(fold, row, ...liveLines(now));
+  return liveStack(fold, ...strip, row, ...liveLines(now));
 }
 
 const CHECK_STATES = {

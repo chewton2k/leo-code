@@ -2288,7 +2288,21 @@ fn media_refs(state: &State, t: &Thread, i: &Item) -> Vec<MediaRef> {
             out.push(MediaRef { path, name: label, is_html, attachment: false });
         }
     }
+    if i.kind == Kind::Tool {
+        for picture in &i.pictures {
+            let path = PathBuf::from(&picture.path);
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image").to_string();
+            out.push(MediaRef { path, name, is_html: false, attachment: false });
+        }
+    }
     out
+}
+
+fn path_mark(path: &Path) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    format!("{:x}", hasher.finish())
 }
 
 fn media_json(refs: &[MediaRef]) -> Vec<Value> {
@@ -2300,6 +2314,7 @@ fn media_json(refs: &[MediaRef]) -> Vec<Value> {
                 "kind": if entry.is_html { "html" } else { "image" },
                 "name": entry.name,
                 "attachment": entry.attachment,
+                "same": path_mark(&entry.path),
             })
         })
         .collect()
@@ -2319,7 +2334,7 @@ fn mime_matching_bytes(expected: &str, bytes: &[u8]) -> Option<&'static str> {
 fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(&'static str, Vec<u8>), u16> {
     let idx: usize = idx.parse().map_err(|_| 400u16)?;
     core.ensure_loaded(id);
-    let (entry, walled, walls, attachments_dir) = {
+    let (entry, pinned, walled, walls, attachments_dir) = {
         let state = core.lock();
         let t = readable(&state, id).ok_or(404u16)?;
         let item = t.items.iter().find(|it| it.id == item_id).ok_or(404u16)?;
@@ -2330,7 +2345,7 @@ fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(
         let entry = refs.swap_remove(idx);
         let walls = if t.walled { state.walls(t, core.store.dir()) } else { vec![] };
         let attachments_dir = if t.walled { core.store.dir().join("attachments").canonicalize().ok() } else { None };
-        (entry, t.walled, walls, attachments_dir)
+        (entry, item.kind == Kind::Tool, t.walled, walls, attachments_dir)
     };
     let declared = media_kind_of(&entry.path).ok_or(403u16)?;
     if entry.attachment && declared == "html" {
@@ -2338,7 +2353,7 @@ fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(
     }
     let real = entry.path.canonicalize().map_err(|_| 404u16)?;
     let meta = std::fs::metadata(&real).map_err(|_| 404u16)?;
-    if !meta.is_file() {
+    if !meta.is_file() || pinned && real != entry.path {
         return Err(403);
     }
     let actual = media_kind_of(&real).ok_or(403u16)?;
@@ -2572,7 +2587,7 @@ pub(crate) fn is_secret_name(name: &str) -> bool {
     EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) || crate::memory::looks_secret(name)
 }
 
-fn is_secret_rel_path(rel: &Path) -> bool {
+pub(crate) fn is_secret_rel_path(rel: &Path) -> bool {
     rel.components().any(|part| match part {
         Component::Normal(name) => name.to_str().is_none_or(is_secret_name),
         _ => false,
@@ -6446,15 +6461,26 @@ mod tests {
         );
         let assistant_id = assistant_item.id.clone();
         assistant_item.done = true;
+        let mut tool_item = Item::new(Kind::Tool, "Read shot.png");
+        let kept = |path: &Path| crate::state::Picture { path: path.to_string_lossy().into_owned(), time: 1 };
+        tool_item.pictures = vec![kept(&shot.canonicalize().unwrap()), kept(&link_to_html), kept(&dir.join("gone.png"))];
+        let tool_id = tool_item.id.clone();
 
         r.core.edit(&r.id, |t| {
             t.items.push(user_item);
             t.items.push(assistant_item);
+            t.items.push(tool_item);
         });
 
         let (code, tx) = r.get(&format!("/api/threads/{}", r.id));
         assert_eq!(code, 200);
         let items = tx["items"].as_array().unwrap();
+        let row = items.iter().find(|i| i["id"] == tool_id).unwrap();
+        assert_eq!((row["media"].as_array().unwrap().len(), &row["media"][0]["name"]), (3, &json!("shot.png")));
+        assert!(!row["media"].to_string().contains(&*dir.to_string_lossy()), "the phone never sees a path");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{tool_id}/0", r.id), &look).0, 200);
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{tool_id}/1", r.id), &look).0, 403, "a path that became a link");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{tool_id}/2", r.id), &look).0, 404);
         let u = items.iter().find(|i| i["id"] == user_id).unwrap();
         assert_eq!(u["media"].as_array().unwrap().len(), 1);
         assert_eq!(u["media"][0]["attachment"], true);
