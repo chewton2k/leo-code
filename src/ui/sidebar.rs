@@ -1998,6 +1998,9 @@ impl App {
                 ui.data_mut(|data| data.insert_temp(rename_id, (t.id.clone(), title)));
             }
         }
+        if self.beside_on_screen() == Some(t.id.as_str()) {
+            ui.painter().rect_stroke(resp.rect, 8, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
+        }
         let mut rename =
             resp.double_clicked() && resp.interact_pointer_pos().is_some_and(|pos| title_rect.is_some_and(|rect| rect.contains(pos)));
         resp.context_menu(|ui| {
@@ -2034,6 +2037,14 @@ impl App {
             let (bell_icon, mute_label) = if t.muted { (icon::BELL, "Unmute notifications") } else { (icon::BELL_SLASH, "Mute notifications") };
             if menu_item(ui, bell_icon, mute_label, "", p().text).clicked() {
                 self.core.set_thread(&t.id, |t| t.muted = !t.muted);
+                ui.close();
+            }
+            if beside::can_open(t) && menu_item(ui, icon::SQUARE_SPLIT_HORIZONTAL, "Open beside", "", p().text).clicked() {
+                self.open_beside(&t.id);
+                ui.close();
+            }
+            if popout::can_pop(t) && menu_item(ui, icon::PICTURE_IN_PICTURE, "Pop out", "", p().text).clicked() {
+                self.pop_out(ui.ctx(), &t.id);
                 ui.close();
             }
             self.folder_menu(ui, t, list);

@@ -86,7 +86,7 @@ impl Nav {
 
 impl App {
     fn place(&self) -> Place {
-        let panel = (self.show_changes && self.editor.expanded).then_some(self.editor.tab);
+        let panel = (self.show_changes && self.editor.expanded && self.editor.tab != changes::RightTab::Beside).then_some(self.editor.tab);
         let review = self.review_page.as_ref().map(|r| (r.thread.clone(), r.item.clone()));
         Place {
             project: self.project.clone(),

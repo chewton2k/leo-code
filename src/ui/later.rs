@@ -206,12 +206,12 @@ impl App {
     }
 
     pub(super) fn send_menu(&mut self, ui: &mut Ui, t: Option<&Thread>, send: &egui::Response, can_send: bool) -> bool {
-        let asked = std::mem::take(&mut self.snoozing.open_send);
+        let asked = self.in_beside == self.beside_active() && std::mem::take(&mut self.snoozing.open_send);
         self.pick_send_time(ui);
         if !can_send || t.is_some_and(|t| !self.core.lock().sends_later(t)) {
             return false;
         }
-        let (ctx, id) = (ui.ctx().clone(), egui::Id::new("send-later"));
+        let (ctx, id) = (ui.ctx().clone(), egui::Id::new(if self.in_beside { "send-later-beside" } else { "send-later" }));
         let held_id = id.with("held");
         let (now, pressed, down, since) = ui.input(|i| (i.time, i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.press_start_time()));
         let mut held = !pressed && ui.data(|d| d.get_temp::<bool>(held_id)).unwrap_or(false);
@@ -295,7 +295,13 @@ impl App {
     }
 
     fn pick_send_time(&mut self, ui: &Ui) {
-        let Some((owner, mut pick)) = self.snoozing.send.take().filter(|(owner, _)| owner.as_deref() == self.draft_key()) else { return };
+        let Some((owner, mut pick)) = self.snoozing.send.take() else { return };
+        if owner.as_deref() != self.draft_key() {
+            if self.in_beside || owner.as_deref() == self.beside_on_screen() {
+                self.snoozing.send = Some((owner, pick));
+            }
+            return;
+        }
         match pick.show(ui) {
             None => self.snoozing.send = Some((owner, pick)),
             Some(Some(at)) => self.send_at(Some((at, None))),

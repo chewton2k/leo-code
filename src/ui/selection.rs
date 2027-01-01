@@ -226,7 +226,7 @@ impl App {
 
     pub(super) fn selection_bar_ui(&mut self, ctx: &egui::Context) {
         if let Some((probe, text)) = take_captured(ctx)
-            && self.thread.as_deref() == Some(probe.thread.as_str())
+            && self.chat_open(&probe.thread)
         {
             self.selection_bar = Some(SelectionBar::new(probe, text));
         }
@@ -234,11 +234,12 @@ impl App {
             self.selection_bar = None;
             return;
         }
-        let Some(bar) = self.selection_bar.as_mut() else { return };
-        if self.thread.as_deref() != Some(bar.thread.as_str()) {
+        if self.selection_bar.as_ref().is_some_and(|bar| !self.chat_open(&bar.thread)) {
             self.selection_bar = None;
             return;
         }
+        let Some(bar) = self.selection_bar.as_mut() else { return };
+        let on_left = self.thread.as_deref() == Some(bar.thread.as_str());
         let (pressed, released, pointer_pos) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.interact_pos()));
         if pressed {
             let inside = pointer_pos.is_some_and(|pos| bar.rect.is_some_and(|r| r.contains(pos)));
@@ -253,7 +254,7 @@ impl App {
             self.selection_bar = None;
             return;
         }
-        let can_side_chat = self.core.lock().thread(&bar.thread).is_some_and(|t| !t.project.is_empty());
+        let can_side_chat = on_left && self.core.lock().thread(&bar.thread).is_some_and(|t| !t.project.is_empty());
         let viewport = ctx.content_rect();
         let text = bar.text.clone();
         let mut action = None;
@@ -302,7 +303,8 @@ impl App {
             self.selection_bar = None;
             clear_selection(ctx);
             match action {
-                SelectionAction::Cite(text) => self.quote(ctx, &text),
+                SelectionAction::Cite(text) if on_left => self.quote(ctx, &text),
+                SelectionAction::Cite(text) => self.with_beside(|app| app.quote(ctx, &text)),
                 SelectionAction::SideChat(text) => self.ask_in_side_chat(ctx, &text),
             }
         }

@@ -1,9 +1,64 @@
 #[cfg(target_os = "macos")]
 mod imp {
     use objc2::{ClassType, DeclaredClass};
-    use objc2_app_kit::NSApplication;
+    use objc2::rc::{Retained, Weak};
+    use objc2_app_kit::{NSApplication, NSWindow};
     use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
     use objc2_web_kit::WKNavigationDelegate;
+
+    thread_local! {
+        static MAIN: std::cell::OnceCell<Weak<NSWindow>> = const { std::cell::OnceCell::new() };
+    }
+
+    fn leos_windows() -> Vec<Retained<NSWindow>> {
+        let (Some(mtm), Some(winits)) = (MainThreadMarker::new(), objc2::runtime::AnyClass::get("WinitWindow")) else { return vec![] };
+        let windows = NSApplication::sharedApplication(mtm).windows();
+        windows.iter_retained().filter(|window| window.isKindOfClass(winits)).collect()
+    }
+
+    fn main_window() -> Option<Retained<NSWindow>> {
+        MAIN.with(|main| {
+            if let Some(known) = main.get() {
+                return known.load();
+            }
+            let first = leos_windows().into_iter().next()?;
+            let _ = main.set(Weak::from_retained(&first));
+            Some(first)
+        })
+    }
+
+    pub fn screens() -> Vec<[f64; 4]> {
+        let Some(mtm) = MainThreadMarker::new() else { return vec![] };
+        let all = objc2_app_kit::NSScreen::screens(mtm);
+        let Some(top) = all.iter().next().map(|first| first.frame().size.height) else { return vec![] };
+        let home = main_window().and_then(|window| window.screen()).map(|screen| screen.visibleFrame());
+        let mut areas: Vec<NSRect> = all.iter().map(|screen| screen.visibleFrame()).collect();
+        areas.sort_by_key(|area| Some(*area) != home);
+        areas.iter().map(|area| [area.origin.x, top - area.origin.y - area.size.height, area.size.width, area.size.height]).collect()
+    }
+
+    pub fn keep_windows_apart() {
+        if let Some(mtm) = MainThreadMarker::new() {
+            NSWindow::setAllowsAutomaticWindowTabbing(false, mtm);
+        }
+    }
+
+    pub fn dress_popout(pinned: bool) {
+        use objc2_app_kit::{NSWindowButton, NSWindowCollectionBehavior as B};
+        let Some(main) = main_window() else { return };
+        let Some(window) = leos_windows().into_iter().find(|window| *window != main) else { return };
+        for button in [NSWindowButton::NSWindowMiniaturizeButton, NSWindowButton::NSWindowZoomButton] {
+            if let Some(button) = window.standardWindowButton(button) {
+                button.setHidden(true);
+            }
+        }
+        let wanted = if pinned { B::CanJoinAllSpaces | B::FullScreenAuxiliary } else { B::Default };
+        unsafe {
+            if window.collectionBehavior() != wanted {
+                window.setCollectionBehavior(wanted);
+            }
+        }
+    }
 
     pub fn process_info(pid: u32) -> Option<libc::proc_taskallinfo> {
         let mut info = std::mem::MaybeUninit::<libc::proc_taskallinfo>::zeroed();
@@ -104,6 +159,12 @@ mod imp {
         }
     }
 
+    pub fn minimize() {
+        if let Some(window) = main_window() {
+            window.miniaturize(None);
+        }
+    }
+
     pub fn clear_native_quit_shortcut() {
         let Some(mtm) = MainThreadMarker::new() else { return };
         // Leave the native Quit action in the menu and let egui handle its keyboard shortcut.
@@ -121,8 +182,9 @@ mod imp {
     static ASK_TO_QUIT: std::sync::OnceLock<AskToQuit> = std::sync::OnceLock::new();
 
     pub fn watch_quit(ask: impl Fn() -> bool + Send + Sync + 'static) {
-        use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+        use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
         type ShouldTerminate = extern "C" fn(&AnyObject, Sel, *mut AnyObject) -> usize;
+        type Reopened = extern "C" fn(&AnyObject, Sel, *mut AnyObject, Bool) -> Bool;
         let Some(mtm) = MainThreadMarker::new() else { return };
         if ASK_TO_QUIT.set(Box::new(ask)).is_err() {
             return;
@@ -134,6 +196,8 @@ mod imp {
             let imp = std::mem::transmute::<ShouldTerminate, Imp>(should_terminate);
             let class = std::ptr::from_ref(class).cast_mut().cast();
             objc2::ffi::class_addMethod(class, objc2::sel!(applicationShouldTerminate:).as_ptr(), Some(imp), c"Q@:@".as_ptr());
+            let imp = std::mem::transmute::<Reopened, Imp>(reopened);
+            objc2::ffi::class_addMethod(class, objc2::sel!(applicationShouldHandleReopen:hasVisibleWindows:).as_ptr(), Some(imp), c"B@:@B".as_ptr());
             app.setDelegate(None);
             app.setDelegate(Some(&delegate));
         }
@@ -142,6 +206,12 @@ mod imp {
     extern "C" fn should_terminate(_: &objc2::runtime::AnyObject, _: objc2::runtime::Sel, _: *mut objc2::runtime::AnyObject) -> usize {
         let stays = !mac_is_closing() && ASK_TO_QUIT.get().is_some_and(|ask| ask());
         usize::from(!stays)
+    }
+
+    extern "C" fn reopened(_: &objc2::runtime::AnyObject, _: objc2::runtime::Sel, _: *mut objc2::runtime::AnyObject, _: objc2::runtime::Bool) -> objc2::runtime::Bool {
+        let Some(window) = main_window().filter(|window| window.isMiniaturized()) else { return objc2::runtime::Bool::YES };
+        unsafe { window.deminiaturize(None) };
+        objc2::runtime::Bool::NO
     }
 
     fn mac_is_closing() -> bool {
@@ -177,7 +247,7 @@ mod imp {
         unsafe { app.unhide(None) };
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
-        if let Some(window) = unsafe { app.windows().firstObject() } {
+        if let Some(window) = main_window() {
             unsafe { window.deminiaturize(None) };
             window.makeKeyAndOrderFront(None);
         }
@@ -349,6 +419,10 @@ mod imp {
                     {
                         return event.as_ptr();
                     }
+                    let typed_in = MainThreadMarker::new().and_then(|mtm| key_event.window(mtm));
+                    if typed_in.is_some_and(|window| main_window().is_some_and(|main| main != window)) {
+                        return event.as_ptr();
+                    }
                     let board = NSPasteboard::generalPasteboard();
                     // shortcut: only the first of several copied files, until someone needs more.
                     if let Some(url) = board.stringForType(NSPasteboardTypeFileURL) {
@@ -508,9 +582,7 @@ mod imp {
     /// traffic_light_position): grow the title bar container, then place the three buttons.
     pub fn place_traffic_lights(x: f64, y: f64) {
         use objc2_app_kit::NSWindowButton;
-        let Some(mtm) = MainThreadMarker::new() else { return };
-        let app = NSApplication::sharedApplication(mtm);
-        let Some(win) = (unsafe { app.windows().firstObject() }) else { return };
+        let Some(win) = main_window() else { return };
         let buttons = [NSWindowButton::NSWindowCloseButton, NSWindowButton::NSWindowMiniaturizeButton, NSWindowButton::NSWindowZoomButton]
             .map(|b| win.standardWindowButton(b));
         let [Some(close), Some(mini), Some(zoom)] = buttons else { return };
@@ -543,8 +615,7 @@ mod imp {
     /// because AppKit stops drawing a window nobody can see.
     pub fn show_for_tests() {
         use objc2_app_kit::NSWindowCollectionBehavior as B;
-        let Some(mtm) = MainThreadMarker::new() else { return };
-        let Some(win) = (unsafe { NSApplication::sharedApplication(mtm).windows().firstObject() }) else { return };
+        let Some(win) = main_window() else { return };
         unsafe {
             win.setCollectionBehavior(B::CanJoinAllSpaces | B::FullScreenAuxiliary);
             // NSFloatingWindowLevel: stays above other apps' windows, so it keeps painting.
@@ -555,13 +626,12 @@ mod imp {
 
     /// CoreGraphics id of leo's window, for `screencapture -l` in tests.
     pub fn window_number() -> Option<isize> {
-        let mtm = MainThreadMarker::new()?;
-        let win = unsafe { NSApplication::sharedApplication(mtm).windows().firstObject() }?;
+        let win = main_window()?;
         Some(unsafe { win.windowNumber() })
     }
 
     pub fn mouse_in_window() -> Option<(f32, f32)> {
-        let win = unsafe { NSApplication::sharedApplication(MainThreadMarker::new()?).windows().firstObject() }?;
+        let win = main_window()?;
         let (at, content) = (unsafe { win.mouseLocationOutsideOfEventStream() }, win.contentView()?.frame());
         Some(((at.x - content.origin.x) as f32, (content.origin.y + content.size.height - at.y) as f32))
     }
@@ -630,7 +700,7 @@ mod imp {
         fn attach() -> Option<Self> {
             use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
             let mtm = MainThreadMarker::new()?;
-            let window = unsafe { NSApplication::sharedApplication(mtm).windows().firstObject() }?;
+            let window = main_window()?;
             let content = window.contentView()?;
             let guard = mtm.alloc::<PreviewGuard>().set_ivars(());
             let guard: objc2::rc::Retained<PreviewGuard> = unsafe { objc2::msg_send_id![super(guard), init] };
@@ -904,6 +974,12 @@ mod imp {
     }
     pub fn learn_spelling(_: &str) {}
     pub fn hide_app() {}
+    pub fn screens() -> Vec<[f64; 4]> {
+        vec![]
+    }
+    pub fn minimize() {}
+    pub fn keep_windows_apart() {}
+    pub fn dress_popout(_: bool) {}
     pub fn app_icon(_path: &str) -> Option<Vec<u8>> {
         None
     }

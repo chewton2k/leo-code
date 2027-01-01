@@ -40,15 +40,15 @@ pub(super) struct Find {
 
 const FIND_EDIT: &str = "thread-find-edit";
 /// Temp data: (item id, frames spent scrolling) while a match is being scrolled to.
-const FIND_JUMP: &str = "thread-find-jump";
+pub(super) const FIND_JUMP: &str = "thread-find-jump";
 const READING: &str = "thread-reading";
-const SCROLL_SHIFT: &str = "transcript-scroll-shift";
+pub(super) const SCROLL_SHIFT: &str = "transcript-scroll-shift";
 /// Temp data: true from opening a thread until its first frame has settled.
 const SETTLING: &str = "transcript-settling";
 const OPEN_AT_LAST: &str = "transcript-open-at-last";
-const SCROLL_STUCK: &str = "transcript-stuck-to-end";
+pub(super) const SCROLL_STUCK: &str = "transcript-stuck-to-end";
 /// Temp data: (item id, time) of the match to flash.
-const FIND_HIT: &str = "thread-find-hit";
+pub(super) const FIND_HIT: &str = "thread-find-hit";
 pub(super) const FIND_FLASH: f64 = 1.5;
 const HIGHLIGHT_CAP: usize = 20_000;
 #[cfg(test)]
@@ -1180,7 +1180,7 @@ impl App {
         });
     }
 
-    fn rule_offer_card(&mut self, ui: &mut Ui, thread: Option<&Thread>) {
+    pub(super) fn rule_offer_card(&mut self, ui: &mut Ui, thread: Option<&Thread>) {
         let Some(t) = thread else { return };
         if t.is_worker() || t.walled || t.fixing() || t.project.is_empty() {
             return;
@@ -1747,6 +1747,10 @@ impl App {
                     ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
                         egui::containers::menu::menu_style(ui.style_mut());
                         menu_rows(ui);
+                        if popout::can_pop(t) && menu_item(ui, icon::PICTURE_IN_PICTURE, "Pop out", "", p().text).clicked() {
+                            self.pop_out(ui.ctx(), &t.id);
+                            ui.close();
+                        }
                         let place = self.snoozing.open_row;
                         self.snooze_menu(ui, t, place);
                     });
@@ -3113,110 +3117,19 @@ impl App {
             self.question_card(ui, item, answer);
             return false;
         }
-        let waiting = answer.is_none();
-        let frame = approval_frame(waiting);
-        let edit = asked_edit(ui.ctx(), item);
-        let max_height = (ui.available_height() * 0.28).clamp(52.0, if edit.is_some() { 212.0 } else { 166.0 });
-        let mut whole = true;
-        frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
-            let (reason, command) = if edit.is_some() { (None, "") } else { split_reason(&item.detail) };
-            let asks = edit.as_ref().map_or_else(|| item.text.clone(), |edit| edit.title());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(ico(if waiting { icon::WARNING } else { icon::SHIELD_CHECK }).color(if waiting { p().warn } else { p().muted }));
-                let who = if t.is_worker() { format!("{} ({})", face(t).1, t.provider.short_label()) } else { t.provider.short_label().to_string() };
-                let title = match (waiting, asks.as_str()) {
-                    (true, "Run a command") => format!("{who} wants to run a command"),
-                    (true, text) if t.is_worker() => format!("{who}: {text}"),
-                    (true, text) if !text.ends_with('?') => format!("{text}?"),
-                    _ => item.text.clone(),
-                };
-                ui.add(egui::Label::new(RichText::new(title).font(medium(14.0)).color(p().text)).wrap());
-            });
-            if let Some(edit) = &edit {
-                edit_reason(ui, edit);
-            }
-            let body = |ui: &mut Ui| {
-                if let Some(edit) = &edit {
-                    edit_lines(ui, &item.id, edit);
-                }
-                if let Some(reason) = reason {
-                    ui.add(egui::Label::new(RichText::new(reason).size(12.5).color(p().muted)).wrap());
-                }
-                if !command.is_empty() {
-                    let fill = if waiting { p().code_bg } else { p().page };
-                    Frame::new().fill(fill).corner_radius(8).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(RichText::new(command).font(code_mono(13.0)).color(p().text)).wrap());
-                    });
-                }
-            };
-            if waiting {
-                let shown = egui::ScrollArea::vertical().id_salt(&item.id).max_height(max_height).min_scrolled_height(0.0).show(ui, body);
-                whole = shown.state.offset.y + shown.inner_rect.height() >= shown.content_size.y - 1.0;
-                if let Some(edit) = &edit {
-                    let read = egui::Id::new(("asked-read", &item.id));
-                    if whole {
-                        ui.data_mut(|d| d.insert_temp(read, true));
-                    }
-                    whole = ui.data(|d| d.get_temp::<bool>(read)).unwrap_or(false);
-                    if !whole {
-                        ui.label(tag("Scroll to read it all"));
-                    }
-                    whole &= edit.more == 0;
-                } else if !whole {
-                    ui.label(tag("Scroll to read it all"));
-                }
-            } else {
-                body(ui);
-            }
-            match answer {
-                None => {
-                    let keys = !self.in_side_chat
-                        && !self.links.contains_key(&t.id)
-                        && self.draft.is_empty()
-                        && !composer::has_images(self.draft_key())
-                        && !composer::menu_open(ui.ctx())
-                        && !egui::Popup::is_any_open(ui.ctx());
-                    let remember = (t.can_remember_command() && t.context.pending_commands.contains_key(&item.id)).then(|| self.core.clone());
-                    let narrow = ui.available_width() < 340.0;
-                    let always = |ui: &mut Ui| {
-                        let Some(core) = &remember else { return };
-                        let button = egui::Button::new(RichText::new("Always allow here").size(13.0).color(p().muted)).frame_when_inactive(false);
-                        if ui.add(button).on_hover_text("Allow this exact command in this thread, in the same folder and sandbox, until Leo quits").clicked() {
-                            let (core, thread, id) = (core.clone(), t.id.clone(), item.id.clone());
-                            std::thread::spawn(move || core.allow_here(&thread, &id));
-                        }
-                    };
-                    ui.horizontal(|ui| {
-                        if !narrow {
-                            always(ui);
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let allow = ui.add(primary_button(if keys && whole { "Allow   ⌘↵" } else { "Allow" }));
-                            self.hot.entry("allow").or_insert(allow.rect);
-                            if allow.clicked() {
-                                self.core.answer(&t.id, &item.id, true);
-                            }
-                            if ui.add(secondary_button(if keys { "Deny   esc" } else { "Deny" })).clicked() {
-                                self.core.answer(&t.id, &item.id, false);
-                            }
-                        });
-                    });
-                    if narrow {
-                        always(ui);
-                    }
-                }
-                Some(a) => {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(ico(if a { icon::CHECK } else { icon::X }).color(p().muted));
-                        ui.label(RichText::new(if a { "Allowed" } else { "Denied" }).color(p().muted));
-                    });
-                }
-            }
-        });
+        let keys = answer.is_none()
+            && !self.in_side_chat
+            && self.in_beside == self.beside_active()
+            && !self.links.contains_key(&t.id)
+            && self.draft.is_empty()
+            && !composer::has_images(self.draft_key())
+            && !composer::menu_open(ui.ctx())
+            && !egui::Popup::is_any_open(ui.ctx());
+        let room = ui.available_height() * 0.28;
+        let (whole, allow) = approval_card(ui, &self.core, t, item, answer, keys, room);
+        if let Some(allow) = allow {
+            self.hot.entry("allow").or_insert(allow);
+        }
         whole
     }
 
@@ -4515,6 +4428,109 @@ pub(super) fn asked_edit(ctx: &egui::Context, item: &Item) -> Option<Arc<crate::
     }, |(_, edit)| edit)
 }
 
+pub(super) fn approval_card(ui: &mut Ui, core: &Arc<Core>, t: &Thread, item: &Item, answer: Option<bool>, keys: bool, room: f32) -> (bool, Option<egui::Rect>) {
+    let waiting = answer.is_none();
+    let frame = approval_frame(waiting);
+    let edit = asked_edit(ui.ctx(), item);
+    let max_height = room.clamp(52.0, if edit.is_some() { 212.0 } else { 166.0 });
+    let mut shown_allow = None;
+    let mut whole = true;
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 8.0;
+        let (reason, command) = if edit.is_some() { (None, "") } else { split_reason(&item.detail) };
+        let asks = edit.as_ref().map_or_else(|| item.text.clone(), |edit| edit.title());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(ico(if waiting { icon::WARNING } else { icon::SHIELD_CHECK }).color(if waiting { p().warn } else { p().muted }));
+            let who = if t.is_worker() { format!("{} ({})", face(t).1, t.provider.short_label()) } else { t.provider.short_label().to_string() };
+            let title = match (waiting, asks.as_str()) {
+                (true, "Run a command") => format!("{who} wants to run a command"),
+                (true, text) if t.is_worker() => format!("{who}: {text}"),
+                (true, text) if !text.ends_with('?') => format!("{text}?"),
+                _ => item.text.clone(),
+            };
+            ui.add(egui::Label::new(RichText::new(title).font(medium(14.0)).color(p().text)).wrap());
+        });
+        if let Some(edit) = &edit {
+            edit_reason(ui, edit);
+        }
+        let body = |ui: &mut Ui| {
+            if let Some(edit) = &edit {
+                edit_lines(ui, &item.id, edit);
+            }
+            if let Some(reason) = reason {
+                ui.add(egui::Label::new(RichText::new(reason).size(12.5).color(p().muted)).wrap());
+            }
+            if !command.is_empty() {
+                let fill = if waiting { p().code_bg } else { p().page };
+                Frame::new().fill(fill).corner_radius(8).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(command).font(code_mono(13.0)).color(p().text)).wrap());
+                });
+            }
+        };
+        if waiting {
+            let shown = egui::ScrollArea::vertical().id_salt(&item.id).max_height(max_height).min_scrolled_height(0.0).show(ui, body);
+            whole = shown.state.offset.y + shown.inner_rect.height() >= shown.content_size.y - 1.0;
+            if let Some(edit) = &edit {
+                let read = egui::Id::new(("asked-read", &item.id));
+                if whole {
+                    ui.data_mut(|d| d.insert_temp(read, true));
+                }
+                whole = ui.data(|d| d.get_temp::<bool>(read)).unwrap_or(false);
+                if !whole {
+                    ui.label(tag("Scroll to read it all"));
+                }
+                whole &= edit.more == 0;
+            } else if !whole {
+                ui.label(tag("Scroll to read it all"));
+            }
+        } else {
+            body(ui);
+        }
+        match answer {
+            None => {
+                let remember = (t.can_remember_command() && t.context.pending_commands.contains_key(&item.id)).then(|| core.clone());
+                let narrow = ui.available_width() < 340.0;
+                let always = |ui: &mut Ui| {
+                    let Some(core) = &remember else { return };
+                    let button = egui::Button::new(RichText::new("Always allow here").size(13.0).color(p().muted)).frame_when_inactive(false);
+                    if ui.add(button).on_hover_text("Allow this exact command in this thread, in the same folder and sandbox, until Leo quits").clicked() {
+                        let (core, thread, id) = (core.clone(), t.id.clone(), item.id.clone());
+                        std::thread::spawn(move || core.allow_here(&thread, &id));
+                    }
+                };
+                ui.horizontal(|ui| {
+                    if !narrow {
+                        always(ui);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let allow = ui.add(primary_button(if keys && whole { "Allow   ⌘↵" } else { "Allow" }));
+                        shown_allow = Some(allow.rect);
+                        if allow.clicked() {
+                            core.answer(&t.id, &item.id, true);
+                        }
+                        if ui.add(secondary_button(if keys { "Deny   esc" } else { "Deny" })).clicked() {
+                            core.answer(&t.id, &item.id, false);
+                        }
+                    });
+                });
+                if narrow {
+                    always(ui);
+                }
+            }
+            Some(a) => {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(ico(if a { icon::CHECK } else { icon::X }).color(p().muted));
+                    ui.label(RichText::new(if a { "Allowed" } else { "Denied" }).color(p().muted));
+                });
+            }
+        }
+    });
+    (whole, shown_allow)
+}
+
 pub(super) fn edit_reason(ui: &mut Ui, edit: &crate::asked::Edit) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -4600,7 +4616,7 @@ pub(super) fn split_reason(detail: &str) -> (Option<&str>, &str) {
     }
 }
 
-fn working_step(summary: &str) -> String {
+pub(super) fn working_step(summary: &str) -> String {
     let (tool, argument) = summary.split_once(' ').unwrap_or((summary, ""));
     let verb = match tool {
         "Read" | "NotebookRead" => "Reading",

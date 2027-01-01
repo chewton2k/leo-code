@@ -218,6 +218,7 @@ impl App {
             (&self.draft_owner, mark_of(&self.draft, &self.pastes), self.drafts.len()),
             (&self.side_draft_owner, mark_of(&self.side_draft, &self.side_pastes), self.side_drafts.len()),
             (composer::images().iter().fold(0u64, |sum, pictures| sum ^ hash_of(pictures)), self.links.len()),
+            self.other_drafts().map(|draft| draft.map(|(text, pastes)| mark_of(text, pastes))),
         ))
     }
 

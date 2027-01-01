@@ -1706,6 +1706,8 @@ pub struct Settings {
     pub sidebar_width: Option<f32>,
     pub changes_width: Option<f32>,
     pub terminal_height: Option<f32>,
+    pub popout_pos: Option<(f32, f32)>,
+    pub popout_pinned: bool,
     pub auto_clear_build_files: bool,
     /// Ask agents of both providers for short replies.
     pub terse_replies: bool,
@@ -1876,6 +1878,8 @@ impl Default for Settings {
             sidebar_width: None,
             changes_width: None,
             terminal_height: None,
+            popout_pos: None,
+            popout_pinned: true,
             auto_clear_build_files: true,
             terse_replies: true,
             auto_continue: true,

@@ -39,6 +39,19 @@ pub(super) fn paste_chip(text: &str, taken: &HashMap<String, String>) -> String 
         .unwrap_or_default()
 }
 
+pub(super) fn fold_pastes(ui: &Ui, pastes: &mut HashMap<String, String>) {
+    ui.input_mut(|i| {
+        for event in &mut i.events {
+            if let egui::Event::Paste(text) = event
+                && (text.chars().count() > 2000 || text.lines().count() > 40)
+            {
+                let chip = paste_chip(text, pastes);
+                pastes.insert(chip.clone(), std::mem::replace(text, chip));
+            }
+        }
+    });
+}
+
 pub(super) fn cite_chip(text: &str, taken: &HashMap<String, String>) -> String {
     let first = unmarked(text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default());
     let multi = text.lines().filter(|line| !line.trim().is_empty()).count() > 1;
@@ -1341,7 +1354,7 @@ impl App {
 
     pub(super) fn approval_shortcut(&self, ui: &Ui) -> bool {
         let ctx = ui.ctx();
-        let Some((key, modifiers)) = approval_key(ui) else { return false };
+        let Some((key, modifiers)) = approval_key(ui).filter(|_| self.in_beside == self.beside_active()) else { return false };
         let Some(thread) = self.thread.as_deref() else { return false };
         let edit = draft_id().with(thread);
         if !self.draft.is_empty() || has_images(self.draft_key()) || self.links.contains_key(thread) || PASTING.load(Relaxed) > 0
@@ -1361,10 +1374,10 @@ impl App {
         let ctx = ui.ctx();
         self.page_open() || self.show_settings || self.issues.is_some() || self.import.is_some()
             || self.usage_window.is_some() || self.selection_bar.is_some() || self.review.confirm.is_some()
-            || self.terminal_focused() || self.opening.is_some() || self.editor.expanded && self.show_changes
+            || self.terminal_focused() || self.opening.is_some() || !self.in_beside && self.editor.expanded && self.show_changes
             || self.escape_text_edit.is_some_and(|id| id != edit) || ctx.memory(|m| m.focused().is_some_and(|id| id != edit))
             || egui::Popup::is_any_open(ctx) || menu_open(ctx) || self.sidebar_wants_escape(ctx)
-            || ctx.memory(|m| m.top_modal_layer().is_some()) || self.show_changes && ctx.viewport_rect().width() < changes::OVERLAY_BELOW
+            || ctx.memory(|m| m.top_modal_layer().is_some()) || !self.in_beside && self.show_changes && ctx.viewport_rect().width() < changes::OVERLAY_BELOW
             || ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new("lineage-open-id")).and_then(|id| d.get_temp::<bool>(id)).unwrap_or(false))
             || ui.input(|i| !i.raw.dropped_files.is_empty() || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::Text(_))))
     }
@@ -1499,16 +1512,7 @@ impl App {
                 });
                 let names = skills.iter().flat_map(|list| list.iter()).map(|skill| skill.name.as_str()).collect();
                 if !terminal_focused && ui.memory(|m| m.focused().is_none_or(|f| f == edit_id)) {
-                    ui.input_mut(|i| {
-                        for event in &mut i.events {
-                            if let egui::Event::Paste(text) = event
-                                && (text.chars().count() > 2000 || text.lines().count() > 40)
-                            {
-                                let chip = paste_chip(text, &self.pastes);
-                                self.pastes.insert(chip.clone(), std::mem::replace(text, chip));
-                            }
-                        }
-                    });
+                    fold_pastes(ui, &mut self.pastes);
                 }
                 handle_chip_keys(ui, edit_id, &mut self.draft, &mut self.pastes, composing);
                 let (pastes, spell) = (&self.pastes, &self.spell);
@@ -1522,7 +1526,7 @@ impl App {
                 let outside = self.no_project();
                 let edit = egui::TextEdit::multiline(&mut self.draft)
                     .id(edit_id)
-                    .hint_text(RichText::new(if suggestion.is_some() { "" } else if linked { "Or say what you want done" } else if outside { "Ask anything" } else { "Describe the task, / for skills, @ for files" }).font(writing(14.0)).color(p().faint))
+                    .hint_text(RichText::new(if suggestion.is_some() { "" } else if linked { "Or say what you want done" } else if self.in_beside { "Message this thread" } else if outside { "Ask anything" } else { "Describe the task, / for skills, @ for files" }).font(writing(14.0)).color(p().faint))
                     .font(writing(14.0))
                     .layouter(&mut layouter)
                     .desired_rows(2)

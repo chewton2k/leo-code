@@ -75,6 +75,8 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/anywhere.rs` | shortcuts that work in every app: choosing and holding them, and what each one does |
 | `src/ui/sidebar.rs` | the project bar, the project and thread list, and the fixed sidebar button |
 | `src/ui/peek.rs` | the card beside a thread in the sidebar while the pointer rests on it: what it did, its branch, model and pull requests |
+| `src/ui/popout.rs` | the small window for one thread that stays on top: its state beside the main window, its message box, and sending as another thread |
+| `src/ui/beside.rs` | Open beside: a second chat in the side panel, which of the two chats has the keyboard, and swapping them |
 | `src/ui/carry.rs` | dragging projects and threads in the sidebar: reordering, combining projects and splitting them up |
 | `src/ui/later.rs` | the menu of times, the "Pick a time" card, snoozing from them, and the Send later menu and waiting rows |
 | `src/ui/nav.rs` | back and forward between pages: mouse side buttons and two-finger swipes |
