@@ -1943,6 +1943,9 @@ impl App {
 
     pub(super) fn pick_effort(&mut self, t: Option<&Thread>, next: Choice, choice: &mut Choice) {
         if let Some(t) = t {
+            if self.effort_pick.as_ref().is_some_and(|(thread, ..)| *thread != t.id) {
+                self.settle_effort();
+            }
             self.effort_pick = Some((t.id.clone(), next.clone(), Instant::now()));
         }
         *choice = next;
