@@ -71,6 +71,7 @@ const HELPER: &str = "leo-tailnet";
 const PREFACE_CAP: usize = 128;
 const FOLDER_CAP: usize = 500;
 const HISTORY_CAP: usize = 100;
+const SEARCH_TIME: Duration = Duration::from_secs(5);
 const NAME_CAP: usize = 100;
 const RESTART_AFTER: Duration = Duration::from_secs(30);
 const SKY_SIZE: [usize; 2] = [224, 384];
@@ -1133,6 +1134,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
                     ["favorites"] => set_favorite(core, &body, ip).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
                     ["folders"] => folders(&remote.home, &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
                     ["history"] => past(&core.lock(), &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
+                    ["search"] => search_chats(core, &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
                     ["push", "status"] => remote.push.status(&body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
                     ["preview", "stop"] => {
                         remote.preview.leave(&fingerprint(&request.token));
@@ -2120,6 +2122,28 @@ fn past(state: &State, body: &Value) -> Result<Value, u16> {
         "more": kept.next().is_some(),
         "counts": {"all": found.len(), "settled": found.iter().filter(|(t, ..)| t.settled).count(), "archived": archived},
     }))
+}
+
+fn search_chats(core: &Core, body: &Value) -> Result<Value, u16> {
+    let query = body["query"].as_str().filter(|query| query.len() <= 400).ok_or(400u16)?;
+    if query.trim().chars().count() < crate::search::LEAST {
+        return Ok(json!({"chats": []}));
+    }
+    let began = Instant::now();
+    let scope = crate::search::Scope {
+        allowed: |st, t| readable(st, &t.id).is_some() && st.place(t).is_some_and(|(_, closed)| !closed),
+        mask: Some(|text| redact_secret_lines(text.lines().collect()).0.join("\n")),
+        stop: &|| began.elapsed() > SEARCH_TIME,
+    };
+    let hits = crate::search::chats(core, query, &scope);
+    let st = core.lock();
+    let chats: Vec<Value> = hits.into_iter().filter_map(|hit| {
+        let t = readable(&st, &hit.thread)?;
+        let mut thread = summary(&st, t);
+        thread["place"] = json!(st.place(t)?.0);
+        Some(json!({"thread": thread, "line": hit.line, "count": hit.count}))
+    }).collect();
+    Ok(json!({"chats": chats}))
 }
 
 fn waiting(i: &Item) -> bool {
@@ -5517,6 +5541,7 @@ mod tests {
                 ("GET", format!("/api/projects/{project}/icon"), Value::Null, Look, 404),
                 ("GET", "/api/sky/galaxy".into(), Value::Null, Look, 200),
                 ("POST", "/api/history".into(), json!({}), Look, 200),
+                ("POST", "/api/search".into(), json!({"query": "line"}), Look, 200),
                 ("POST", "/api/push/status".into(), json!({"endpoint": endpoint}), Look, 200),
                 ("POST", "/api/push/subscribe".into(), json!({"endpoint": endpoint, "keys": {"p256dh": "a", "auth": "b"}}), Look, 200),
                 ("PATCH", "/api/push/prefs".into(), json!({"endpoint": endpoint, "prefs": {"failed": false}}), Look, 200),
@@ -5706,6 +5731,31 @@ mod tests {
         assert_eq!((code, read["thread"]["archived"].as_bool()), (200, Some(true)));
         assert_eq!(r.post("messages", json!({"text": "hi"})), 404);
         assert_eq!(r.get("/api/threads").1["threads"], json!([]));
+    }
+
+    #[test]
+    fn words_in_chats_are_found_without_showing_secrets_or_side_chats() {
+        let r = Running::new();
+        r.core.edit(&r.id, |t| {
+            t.items = vec![Item::new(Kind::User, "the dropped line"), Item::new(Kind::Assistant, "Found it.\nghp_hunter2dropped99")];
+        });
+        let found = |query: &str| {
+            let (code, found) = r.send("/api/search", json!({"query": query}));
+            assert_eq!(code, 200);
+            found["chats"].as_array().unwrap().clone()
+        };
+        let chats = found("DROPPED");
+        assert_eq!(chats.len(), 1);
+        assert_eq!((&chats[0]["thread"]["id"], &chats[0]["count"]), (&json!(r.id), &json!(1)));
+        assert_eq!(chats[0]["line"], json!(["the ", "dropped", " line"]));
+        assert!(found("hunter2").is_empty());
+        assert!(found("dr").is_empty());
+        r.core.set_archived(&r.id, true);
+        assert_eq!(found("dropped")[0]["thread"]["archived"], json!(true));
+        r.core.edit(&r.id, |t| t.side_of = Some("other".into()));
+        assert!(found("dropped").is_empty());
+        assert_eq!(r.send("/api/search", json!({"query": 1})).0, 400);
+        assert_eq!(r.request("POST", "/api/search", "wrong", "{}").0, 401);
     }
 
     #[test]

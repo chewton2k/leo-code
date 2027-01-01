@@ -3968,6 +3968,7 @@ let historyQuery = "";
 let historyShelf = "all";
 let historyPage = null;
 let historyTyping = 0;
+let chatHits = { query: "", chats: null };
 
 function historyParts() {
   if (historyPage) return historyPage;
@@ -3977,7 +3978,7 @@ function historyParts() {
   glass.append(shape("circle", { cx: 11, cy: 11, r: 7 }), shape("path", { d: "M20 20l-3.5-3.5" }));
   const input = el("input", "search-box");
   input.type = "search";
-  input.placeholder = "Search title, request or reply";
+  input.placeholder = "Search titles and chats";
   input.autocomplete = "off";
   input.setAttribute("autocapitalize", "none");
   input.setAttribute("aria-label", "Search history");
@@ -4041,7 +4042,51 @@ function historyRow(t) {
   return row;
 }
 
+function searchChats() {
+  const query = historyQuery.trim();
+  if (query === chatHits.query) return;
+  chatHits = { query, chats: [...query].length < 3 ? [] : null };
+  if (chatHits.chats) return;
+  const found = (chats) => {
+    if (chatHits.query !== query) return;
+    chatHits.chats = chats;
+    const data = viewCache.get("history");
+    if (view.name === "history" && data) showHistory(data);
+  };
+  apiAction("/api/search", { query }, 30000).then((data) => found(data.chats || []), () => found([]));
+}
+
+function chatNodes() {
+  if (!chatHits.query) return [];
+  const chats = (chatHits.chats || []).filter(({ thread }) => historyShelf === "all" || thread[historyShelf]);
+  if (chatHits.chats && !chats.length) return [];
+  const section = el("section", "block");
+  section.append(sectionLabel("In chats", chats.length ? { count: chats.length } : {}));
+  if (!chatHits.chats) {
+    section.append(el("p", "hint", "Searching chats…"));
+    return [section];
+  }
+  const card = el("div", "group");
+  card.append(...chats.map(({ thread, line, count }) => {
+    const row = agentRow(thread, 0, thread.captain?.name || thread.title, [thread.place], thread.status, { group: thread.group });
+    row.querySelector(".dot")?.remove();
+    const said = el("span", "meta meta-clip");
+    said.append(line[0], el("b", "", line[1]), line[2]);
+    row.querySelector(".label .meta")?.remove();
+    row.querySelector(".label").append(said);
+    const side = el("span", "row-trailing is-stacked");
+    const notes = [thread.archived && "Archived", count > 1 && `${count} matches`].filter(Boolean).join(" · ");
+    side.append(el("span", "row-status", ago(thread.lastActive)), el("span", "row-outcome", notes));
+    row.lastChild.replaceWith(side);
+    return row;
+  }));
+  section.append(card);
+  return [section];
+}
+
 function historyNodes({ threads, more }) {
+  const chats = chatNodes();
+  if (!threads.length && chats.length) return chats;
   if (!threads.length) {
     const query = historyQuery.trim();
     const [title, body] = query
@@ -4073,11 +4118,12 @@ function historyNodes({ threads, more }) {
     return section;
   });
   if (more) blocks.push(el("p", "hint", `Showing the newest ${threads.length}. Search to find older ones.`));
-  return blocks;
+  return [...blocks, ...chats];
 }
 
 function showHistory(data) {
   viewCache.set("history", data);
+  searchChats();
   rememberThreads(data.threads);
   const { root, input, shelves, list } = historyParts();
   if (content.firstElementChild !== root) {
@@ -4090,7 +4136,7 @@ function showHistory(data) {
     node.textContent = `${name} ${data.counts[node.dataset.value]}`;
   }
   const minute = Math.floor(Date.now() / 60000);
-  const key = JSON.stringify([data, historyQuery.trim(), historyShelf, minute]);
+  const key = JSON.stringify([data, historyQuery.trim(), historyShelf, minute, chatHits]);
   if (key === shown) return;
   shown = key;
   list.replaceChildren(...historyNodes(data));

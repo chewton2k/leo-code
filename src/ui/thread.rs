@@ -35,6 +35,7 @@ pub(super) struct Find {
     pub(super) at: usize,
     pub(super) focused: bool,
     current: Option<(String, usize)>,
+    wanted: Option<String>,
 }
 
 const FIND_EDIT: &str = "thread-find-edit";
@@ -236,7 +237,15 @@ impl Find {
                 let hits = find_matches(shown.iter().map(|i| i.text.as_str()), &self.query);
                 let (enter, up, down) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
                 let mut step = None;
+                let settling = ui.data(|d| d.get_temp(egui::Id::new(SETTLING)).unwrap_or(false));
                 if edit.changed() {
+                    self.wanted = None;
+                } else if self.wanted.is_some() && !shown.is_empty() {
+                    ui.ctx().request_repaint();
+                }
+                if let Some(id) = self.wanted.take_if(|_| !shown.is_empty() && !settling) {
+                    step = hits.iter().rposition(|&(hit, _)| shown[hit].id == id);
+                } else if edit.changed() {
                     step = Some(0);
                 } else if edit.lost_focus() && enter {
                     edit.request_focus();
@@ -464,6 +473,9 @@ impl App {
                 d.insert_temp(egui::Id::new(SETTLING), true);
             });
             self.core.set_focus(self.thread.as_deref());
+        }
+        if let Some((_, query, item)) = self.find_next.take_if(|next| self.thread.as_ref() == Some(&next.0)) {
+            self.find = Some(Find { query, wanted: Some(item), ..Default::default() });
         }
         self.transcript_loads.retain(|_, slot| slot.lock().unwrap().is_none());
         if let Some(id) = self.thread.clone() {
@@ -5574,6 +5586,44 @@ mod tests {
         }
         step(&mut app, Some(true), 1, 2.0);
         assert_eq!(step(&mut app, Some(true), 1, 0.0).0.as_ref(), Some(&asks[1]), "a second press before the scroll settles still advances");
+    }
+
+    #[test]
+    fn a_chat_found_by_its_words_opens_on_that_message() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        app.core.edit(&id, |t| {
+            for n in 0..30 {
+                t.items.push(Item::new(Kind::Assistant, if n == 4 || n == 9 { "a zebra".to_string() } else { "words\n\n".repeat(20) }));
+            }
+        });
+        let wanted = app.core.lock().thread(&id).unwrap().items[9].id.clone();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let frames = |app: &mut App, from: u32| {
+            for n in from..from + 60 {
+                let input = egui::RawInput { time: Some(f64::from(n) / 60.0), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0))), ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| app.main(ui, false));
+                });
+            }
+        };
+        let landed = |app: &App| {
+            let find = app.find.as_ref().unwrap();
+            (find.query.clone(), find.at, find.wanted.clone(), ctx.data(|d| d.get_temp::<(String, f64)>(egui::Id::new(FIND_HIT))).map(|(id, _)| id))
+        };
+        app.open_thread(project, id.clone());
+        app.find_next = Some((id.clone(), "zebra".into(), wanted.clone()));
+        frames(&mut app, 0);
+        assert_eq!(landed(&app), ("zebra".into(), 1, None, Some(wanted)));
+        app.find_next = Some((id, "zebra".into(), "rewound".into()));
+        frames(&mut app, 60);
+        assert_eq!(landed(&app).1, 0);
+        assert!(landed(&app).2.is_none());
     }
 
     #[test]

@@ -274,6 +274,7 @@ pub struct App {
     child_lines: HashMap<String, thread::ChildLine>,
     /// ⇧⌘F: the open find-in-thread bar.
     find: Option<thread::Find>,
+    find_next: Option<(String, String, String)>,
     prompt_step: Option<bool>,
     /// Active or recently finished workers of the focused lead that edited the same files.
     overlaps: Vec<thread::Overlap>,
@@ -555,6 +556,7 @@ impl App {
             transcript_loads: HashMap::new(),
             child_lines: HashMap::new(),
             find: None,
+            find_next: None,
             prompt_step: None,
             overlaps: Vec::new(),
             shot_image: None,
@@ -618,6 +620,7 @@ impl App {
     }
 
     fn open_thread(&mut self, project: String, thread: String) {
+        self.find_next = None;
         self.clear_remote();
         self.editor.expanded = false;
         self.shells.wants_focus = false;

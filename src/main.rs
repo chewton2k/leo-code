@@ -23,6 +23,7 @@ mod memory;
 mod remote;
 mod gate;
 mod graph;
+mod search;
 mod skills;
 mod state;
 mod store;

@@ -733,7 +733,7 @@ impl Store {
         safe.then(|| self.dir.join(folder).join(format!("{project}.json")))
     }
 
-    fn thread_path(&self, id: &str) -> PathBuf {
+    pub(crate) fn thread_path(&self, id: &str) -> PathBuf {
         self.dir.join("threads").join(format!("{id}.jsonl"))
     }
 }
