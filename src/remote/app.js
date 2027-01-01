@@ -4545,7 +4545,6 @@ function renderKeepWorkingSheet(active, running) {
     makeChoice("review", "Until review passes", "Stops when a read-only reviewer passes the changes"),
   );
 
-  const footer = el("p", "setting-footer", "They also stop when a plan has 10% left.");
   const actions = el("div", "sheet-actions");
   let sheetToken = 0;
   const busy = actionInFlight.has("keep");
@@ -4561,7 +4560,7 @@ function renderKeepWorkingSheet(active, running) {
   });
   primary.disabled = busy;
   actions.append(secondary, primary);
-  sheetToken = openActionSheet("Keep working", [ask, choices, footer, actions]);
+  sheetToken = openActionSheet("Keep working", [ask, choices, actions]);
 }
 
 async function submitKeepWorking(body, successText, sheetToken) {

@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 
 const CHECK_LIMIT: Duration = Duration::from_secs(30 * 60);
 const COMMENTS_SENT: usize = 20;
-const LOW_PLAN: &str = "the plan has 10% or less left";
 const NO_PROGRESS: &str = "but the review still asks for more";
 const NO_TESTS: &str = "no tests ran";
 
@@ -28,11 +27,6 @@ pub(crate) fn plan(st: &State, t: &Thread) -> Option<Checks> {
     }
     let main = st.project(st.main_project(&t.project)).is_none_or(|p| p.checks.on);
     Some(st.project(&t.project)?.checks.clone()).filter(|c| c.on && main)
-}
-
-pub(super) fn plan_low(st: &State, t: &Thread) -> bool {
-    !(t.provider == Provider::Copilot && crate::copilot::may_overspend(st))
-        && crate::ui::plan_limits(st, t.provider).iter().any(|(_, remaining, _)| remaining.is_some_and(|n| n <= 10.0))
 }
 
 fn reviewer(st: &State, by: ReviewBy, author: &Thread) -> Option<Provider> {
@@ -329,7 +323,6 @@ struct Job {
     opened_at: usize,
     waived: (bool, bool),
     by: Option<Provider>,
-    low: bool,
     fixes: bool,
 }
 
@@ -451,7 +444,6 @@ impl Core {
             opened_at: turn_opening(&t.items).unwrap_or_default(),
             waived: waived(&t.items),
             by: reviewer(&st, plan.review, t),
-            low: plan_low(&st, t),
             fixes: plan.fix && st.settings.auto_continue,
             dir,
             last,
@@ -565,11 +557,10 @@ impl Core {
         let moves_on = read.is_none_or(|r| review_moves_on(&mut tries, points(&r.review())));
         tries.stopped = match found.things {
             0 => "",
-            _ if job.low => LOW_PLAN,
             _ if !moves_on => NO_PROGRESS,
             _ => "",
         }.into();
-        let send = found.things > 0 && job.fixes && !job.low && moves_on;
+        let send = found.things > 0 && job.fixes && moves_on;
         tries.sent += u32::from(send);
         self.set_check(thread, &item, |kind, _| {
             if let Kind::Check { tries: kept, .. } = kind {
