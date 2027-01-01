@@ -1350,8 +1350,7 @@ impl Thread {
 
     pub fn closes(&self) -> Option<String> {
         let from = self.harness.from.as_ref().filter(|from| from.pull.is_none() && from.ticket.is_empty())?;
-        let ((_, owner, name), number) = (crate::github::repo_of(&from.url)?, from.url.rsplit('/').next()?.parse::<u64>().ok()?);
-        Some(format!("Fixes {owner}/{name}#{number}"))
+        crate::draft::fixes(&from.url).map(|_| from.url.clone())
     }
 
     pub fn on_fork(&self) -> bool {
@@ -2694,7 +2693,7 @@ mod tests {
             core.edit(&id, |t| t.harness.from = Some(BranchFrom { name: "x".into(), pull, fork: false, url: url.into(), ticket: ticket.into() }));
             core.lock().thread(&id).unwrap().closes()
         };
-        assert_eq!(closes("https://github.com/a/b/issues/31", None, "").as_deref(), Some("Fixes a/b#31"));
+        assert_eq!(closes("https://github.com/a/b/issues/31", None, "").as_deref(), Some("https://github.com/a/b/issues/31"));
         assert_eq!(closes("https://github.com/a/b/pull/31", Some(31), ""), None);
         assert_eq!(closes("https://linear.app/a/issue/ENG-31", None, "ENG-31"), None);
     }

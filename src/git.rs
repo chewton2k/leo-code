@@ -1441,14 +1441,6 @@ fn canonical_repo_url(raw: &str) -> Option<String> {
     Some(format!("https://{host}/{owner}/{name}"))
 }
 
-pub fn ships_to(cwd: &str, closes: &str) -> bool {
-    let Some((repo, _)) = closes.strip_prefix("Fixes ").and_then(|rest| rest.split_once('#')) else { return false };
-    let remotes = git_timed(cwd, &["remote", "-v"], READ_TIMEOUT).unwrap_or_default();
-    remotes.lines().filter_map(|l| canonical_repo_url(l.split_once('\t')?.1.split(' ').next()?)).any(|url| {
-        url.splitn(4, '/').nth(3).is_some_and(|path| path.eq_ignore_ascii_case(repo))
-    })
-}
-
 pub fn repo_url(cwd: &str) -> Option<String> {
     if let Ok(origin) = git_timed(cwd, &["remote", "get-url", "origin"], READ_TIMEOUT)
         && let Some(url) = canonical_repo_url(&origin)

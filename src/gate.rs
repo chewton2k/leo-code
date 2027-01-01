@@ -1643,7 +1643,8 @@ fn saves_git_program(args: &[&str]) -> bool {
     let Some((&"config", args)) = args.split_first() else { return false };
     let Some(at) = args.iter().position(|a| git_program_key(a)) else { return false };
     let reads = |a: &&str| a.starts_with("--get") || a.starts_with("--unset") || matches!(*a, "--list" | "-l");
-    if matches!(args[0], "get" | "unset" | "list") || args[..at].iter().any(reads) {
+    let commented = args[..at].iter().any(|a| a.len() > 2 && "--comment".starts_with(a));
+    if !commented && (matches!(args[0], "get" | "unset" | "list") || args[..at].iter().any(reads)) {
         return false;
     }
     let ends = |a: &&&str| a.starts_with('#') || a.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(['<', '>']);
@@ -1673,6 +1674,7 @@ fn git_args_risky(args: &[&str]) -> bool {
     });
     match *sub {
         "rebase" => has("--exec") || rest.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('x')),
+        "config" if has("--comment") => true,
         "config" => {
             let mut flags = rest.iter().take_while(|a| a.starts_with('-'));
             let reads = flags.any(|a| a.starts_with("--get") || matches!(*a, "--list" | "-l")) || matches!(rest.first(), Some(&("get" | "list")));
@@ -2503,11 +2505,13 @@ date; whoami; pwd; df -h ."##;
             "ls && git -c a=b status", "bash -c \"git -c a=b status\"", "echo $(git -c a=b status)", "GIT_SSH_COMMAND=x git fetch",
             "git fetch --upload-pack=x origin", "git fetch --upload-pa=x origin", "git push --exec=x origin", "git clone -c core.fsmonitor=x a b", "git clone -qc core.fsmonitor=x a b", "git clone -u x a b",
             "git config edit", "git config -e", "git config core.editor x --list", "git config core.editor x --get", "git clone --templ=x a b", "git clone ext::x b", "git init --template=x a", "git grep -Ovim x", "git grep -nO x", "git grep --open-files-in-pager=sh x", "git config core.editor x", "git config user.name x --global", "git archive --remote=. --exec=x HEAD",
-            "git init --t=x a", "git grep -e -- -O./evil", "git grep -n x -- -O", "git ls-remote --exec=./evil .", "git ls-remote --u=./evil .", "git push --e=./evil . main", "git push --r=./evil . main", "git clone --u=./evil . x", "git fetch --u=./evil .", "git rebase --exe=./evil --root", "git rebase -qx ./evil --root",
+            "git config --comment --get core.sshCommand ./evil", "git config --com -l core.sshCommand ./evil", "git init --t=x a", "git grep -e -- -O./evil", "git grep -n x -- -O", "git ls-remote --exec=./evil .", "git ls-remote --u=./evil .", "git push --e=./evil . main", "git push --r=./evil . main", "git clone --u=./evil . x", "git fetch --u=./evil .", "git rebase --exe=./evil --root", "git rebase -qx ./evil --root",
         ] {
             let v = sandbox_escape(risky, p, p);
             assert_eq!((v, kind(autonomous(v, false))), (reason, "block"), "{risky}");
         }
+        assert!(saves_git_program(&["config", "--comment", "--get", "core.sshCommand", "./evil"]));
+        assert!(!saves_git_program(&["config", "--get", "core.sshCommand", "./evil"]));
         for plain in ["git status", "git -C sub log -1", "git commit -m x", "git rebase main", "git config --get user.name", "git push -u origin x", "git config user.name", "git config --list", "git config get user.name", "git bisect start",
             "git clone --depth 1 https://example.com/a.git b", "git submodule update --init --recursive", "git config user.name Sam", "git gc", "git check-ignore target", "git init a", "git init -b main", "git grep -n x", "git grep -e Or --or -e x", "git rebase -i main", "git ls-remote --heads origin"] {
             assert_ne!(sandbox_escape(plain, p, p), reason, "{plain}");

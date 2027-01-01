@@ -21,6 +21,7 @@ pub struct Proc {
     background: Mutex<BackgroundTasks>,
     walls: Vec<std::path::PathBuf>,
     reach: crate::state::Reach,
+    temp_closed: bool,
     fixing: bool,
     foreign: bool,
     backup: Option<(String, String)>,
@@ -320,14 +321,14 @@ fn wants_suggestions(core: &Core, id: &str) -> bool {
 }
 
 fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, String> {
-    let reach = core.reach(id);
+    let (reach, temp_closed) = (core.reach(id), core.temp_closed());
     let suggests = wants_suggestions(core, id);
     let tools = crate::tools::given(core, id);
     let (t, cwd, prefs, walls) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(None) };
         let walls = st.walls(t, core.store.dir());
-        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls && p.reach == reach && p.fixing == t.fixing() && p.backup == t.overload.backup && (p.tools == tools && p.suggests == suggests || p.has_background() && p.tools.iter().all(|tool| tools.contains(tool)))) {
+        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls && p.reach == reach && p.temp_closed == temp_closed && p.fixing == t.fixing() && p.backup == t.overload.backup && (p.tools == tools && p.suggests == suggests || p.has_background() && p.tools.iter().all(|tool| tools.contains(tool)))) {
             *p.turn.lock().unwrap() = ProcTurn { number: turn, ..ProcTurn::default() };
             return Ok(Some(p.clone()));
         }
@@ -349,7 +350,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         _ => None,
     };
     let git = if t.fixing() { fix_denials(&cwd) } else { vec![] };
-    let fence = Fence { walls: walls.clone(), reach: reach.clone(), git, foreign: core.runs_foreign_code(id), temp_closed: core.temp_closed() };
+    let fence = Fence { walls: walls.clone(), reach: reach.clone(), git, foreign: core.runs_foreign_code(id), temp_closed };
     let mut a = args(&t, &prefs, cfg.as_deref(), core.mcp.get().map(|m| m.dir()), &fence, crate::env::resolve("rtk", "").is_some());
     if suggests {
         a.push("--prompt-suggestions=true".into());
@@ -374,6 +375,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         background: Mutex::default(),
         walls,
         reach,
+        temp_closed,
         foreign: fence.foreign,
         fixing: t.fixing(),
         backup,
@@ -1513,7 +1515,7 @@ pub(crate) mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, answered: true, ..ProcTurn::default() }),
             background: Mutex::default(),
-            walls: vec![], reach: Default::default(),
+            walls: vec![], reach: Default::default(), temp_closed: false,
             fixing: false,
             foreign: false,
             backup: None,
@@ -1542,7 +1544,7 @@ pub(crate) mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
             background: Mutex::default(),
-            walls: vec![], reach: Default::default(),
+            walls: vec![], reach: Default::default(), temp_closed: false,
             fixing: false,
             foreign: false,
             backup: None,
@@ -1576,7 +1578,7 @@ pub(crate) mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn::default()),
             background: Mutex::default(),
-            walls: vec![], reach: Default::default(),
+            walls: vec![], reach: Default::default(), temp_closed: false,
             fixing: true,
             foreign: false,
             backup: None,
@@ -1600,7 +1602,7 @@ pub(crate) mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready: true, interrupt: Some("stop".into()), ..ProcTurn::default() }),
             background: Mutex::default(),
-            walls: vec![], reach: Default::default(),
+            walls: vec![], reach: Default::default(), temp_closed: false,
             fixing: false,
             foreign: false,
             backup: None,
@@ -1806,7 +1808,7 @@ pub(crate) mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
             background: Mutex::default(),
-            walls: vec![], reach: Default::default(),
+            walls: vec![], reach: Default::default(), temp_closed: false,
             fixing: false,
             foreign: false,
             backup: None,
@@ -2040,7 +2042,7 @@ pub(crate) mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready, ..ProcTurn::default() }),
             background: Mutex::default(),
-            walls: vec![], reach: Default::default(),
+            walls: vec![], reach: Default::default(), temp_closed: false,
             fixing: false,
             foreign: false,
             backup: None,
