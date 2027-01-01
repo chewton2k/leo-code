@@ -4177,7 +4177,7 @@ fn pr_fix_eligibility(core: &Core, id: &str, cwd: &str, pull: &crate::github::Pu
         if t.walled {
             Err((403, "Pull request actions are not allowed on walled threads from your phone."))
         } else if !crate::core::pulls::may_watch(t) {
-            Err((403, "leo does not run fixes in this kind of thread."))
+            Err((403, "Leo does not run fixes in this kind of thread."))
         } else if !st.settings.prefs(t.provider).enabled {
             Err((409, "This provider is turned off in Settings."))
         } else if st.working(&t.id) || !t.queue.is_empty() || t.resume_at.is_some() {
@@ -4198,7 +4198,7 @@ fn pr_fix_eligibility(core: &Core, id: &str, cwd: &str, pull: &crate::github::Pu
     let tip = if pull.pr.fork {
         "Send this finding to the branch's thread. This PR is from a fork, so you review, commit and push the fix"
     } else {
-        "Send this finding to the branch's thread. leo commits the fix and you push it"
+        "Send this finding to the branch's thread. Leo commits the fix and you push it"
     };
     Ok(tip)
 }
@@ -4715,7 +4715,7 @@ fn pr_fix_finding(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, tok
             return Err(err(403, "Pull request actions are not allowed on walled threads from your phone."));
         }
         if !crate::core::pulls::may_watch(t) {
-            return Err(err(403, "leo does not run fixes in this kind of thread."));
+            return Err(err(403, "Leo does not run fixes in this kind of thread."));
         }
         let cwd = crate::state::thread_dir(&st, t);
         if !has_git(&cwd) {

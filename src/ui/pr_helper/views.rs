@@ -369,8 +369,8 @@ pub(super) fn fix_button(ui: &mut Ui, app: &mut App, pull: &PullInfo, only: &Pr)
     let held = fixes.held();
     let tip = held.unwrap_or(match (&fixes.thread, pull.pr.fork) {
         (_, true) => "An agent fixes this. The pull request is from a fork, so you review, commit and push the fix",
-        (Some(_), _) => "This branch's agent fixes it and leo commits the fix. You push it",
-        (None, _) => "Starts an agent on this branch to fix it. leo commits the fix and you push it",
+        (Some(_), _) => "This branch's agent fixes it and Leo commits the fix. You push it",
+        (None, _) => "Starts an agent on this branch to fix it. Leo commits the fix and you push it",
     });
     let (ink, fill) = if held.is_none() { (p().on_accent, p().accent) } else { (p().muted, p().tint) };
     let button = egui::Button::new((ico(icon::ROBOT).size(14.0).color(ink), RichText::new("Fix with an agent").size(12.5).color(ink)))

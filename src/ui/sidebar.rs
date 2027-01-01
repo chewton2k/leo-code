@@ -265,8 +265,8 @@ impl App {
             1 => "Its thread, schedules, and saved memory".into(),
             n => format!("Its {n} threads, schedules, and saved memory"),
         };
-        let title = format!("Remove “{name}” from leo?");
-        let body = format!("{history} are removed from leo.{inside} The folder on disk stays.");
+        let title = format!("Remove “{name}” from Leo?");
+        let body = format!("{history} are removed from Leo.{inside} The folder on disk stays.");
         if let Some(done) = guarded_modal(ctx, id, &title, &body, "Remove", run) {
             ctx.data_mut(|data| data.remove::<String>(id));
             if done {
@@ -691,11 +691,14 @@ impl App {
                 let short = ui.max_rect().height() < SHORT_WINDOW;
                 let whole = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), (ui.available_height() - 52.0).max(0.0)));
                 let bar = whole.with_max_x(whole.left() + BAR_CELL);
-                self.project_bar(&mut ui.new_child(egui::UiBuilder::new().id_salt("project-bar").max_rect(bar)), &listed);
+                let renamed = self.project_bar(&mut ui.new_child(egui::UiBuilder::new().id_salt("project-bar").max_rect(bar)), &listed);
                 ui.painter().vline(bar.right() + 5.0, whole.y_range(), Stroke::new(1.0, p().line));
                 ui.advance_cursor_after_rect(whole);
                 let panel = &mut ui.new_child(egui::UiBuilder::new().id_salt("project-panel").max_rect(whole.with_min_x(whole.left() + BAR)));
                 self.project_panel(panel, &listed, short);
+                if let Some(id) = renamed {
+                    self.rename_project_row(ui.ctx(), &id);
+                }
                 ui.add_space(4.0);
                 let (divider, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
                 ui.painter().hline(divider.x_range(), divider.center().y, Stroke::new(1.0, p().line));
@@ -855,7 +858,8 @@ impl App {
         })
     }
 
-    fn project_bar(&mut self, ui: &mut Ui, list: &SidebarList) {
+    fn project_bar(&mut self, ui: &mut Ui, list: &SidebarList) -> Option<String> {
+        let mut renamed = None;
         ui.spacing_mut().item_spacing.y = 4.0;
         let news = self.news(list);
         let of = |id: &str| news.get(id).copied().unwrap_or_default();
@@ -893,7 +897,7 @@ impl App {
                     self.show_project(Some(proj.id.clone()));
                 }
                 if rename {
-                    self.rename_project_row(ui.ctx(), &proj.id);
+                    renamed = Some(proj.id.clone());
                 }
             }
             self.drop_held(ui, &slots, list, &mut HashSet::new(), true);
@@ -904,6 +908,7 @@ impl App {
         if add.on_hover_text("Open project").clicked() {
             self.open_project();
         }
+        renamed
     }
 
     fn sidebar_menu(&mut self, ui: &mut Ui) {
@@ -1629,7 +1634,7 @@ impl App {
             }
             ui.close();
         }
-        if menu_item(ui, icon::TRASH, "Remove from leo…", "", p().danger).clicked() {
+        if menu_item(ui, icon::TRASH, "Remove from Leo…", "", p().danger).clicked() {
             ui.data_mut(|data| data.insert_temp(egui::Id::new(REMOVE), proj.id.clone()));
             ui.close();
         }

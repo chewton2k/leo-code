@@ -2273,7 +2273,7 @@ fn notify(thread: Option<&str>, title: &str, body: &str) {
         return;
     }
     let esc = |t: &str| t.replace('\\', "").replace('"', "'");
-    let script = format!("display notification \"{}\" with title \"leo\" subtitle \"{}\"", esc(body), esc(title));
+    let script = format!("display notification \"{}\" with title \"Leo\" subtitle \"{}\"", esc(body), esc(title));
     std::thread::spawn(move || {
         let _ = crate::env::run_capped(std::process::Command::new("osascript").args(["-e", &script]), Duration::from_secs(10), 0);
     });

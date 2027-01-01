@@ -1910,7 +1910,7 @@ impl App {
                 Kind::User if item.detail == crate::core::AUTO_DETAIL => {
                     let ink = arrive(ui, item, p().muted, old);
                     let line = item.text.strip_prefix("[leo] ").unwrap_or(&item.text).lines().next().unwrap_or_default();
-                    ui.add(egui::Label::new(RichText::new(format!("leo: {line}")).color(ink)).truncate());
+                    ui.add(egui::Label::new(RichText::new(format!("Leo: {line}")).color(ink)).truncate());
                 }
                 Kind::User => {
                     let width = prompt_width(ui);

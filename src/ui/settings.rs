@@ -2848,7 +2848,7 @@ impl App {
             });
         });
         if copy {
-            let mut text = format!("leo {}\nmacOS {}\n", env!("CARGO_PKG_VERSION"), MACOS.get().map_or("unknown", |v| v.as_str()));
+            let mut text = format!("Leo {}\nmacOS {}\n", env!("CARGO_PKG_VERSION"), MACOS.get().map_or("unknown", |v| v.as_str()));
             for (label, value) in &rows {
                 text += &format!("{label}: {value}\n");
             }
@@ -3181,7 +3181,7 @@ impl App {
                                     choice_setting(ui, false, "Provider", "", provider, &None, &[(None, "Any"), (Some(Provider::Claude), "Claude"), (Some(Provider::Codex), "Codex"), (Some(Provider::Agy), "AGY"), (Some(Provider::Copilot), "Copilot")]);
                                     let mut text = model.clone().unwrap_or_default();
                                     let (changed, mut reset) = (!text.is_empty(), false);
-                                    setting(ui, false, |ui| reset = reset_label(ui, "Model", "Blank: leo picks by tier", changed), |ui| {
+                                    setting(ui, false, |ui| reset = reset_label(ui, "Model", "Blank: Leo picks by tier", changed), |ui| {
                                         ui.add(text_field(egui::TextEdit::singleline(&mut text)).hint_text("Default").desired_width(ui.available_width().clamp(80.0, 180.0)));
                                     });
                                     *model = Some(text.trim().to_string()).filter(|m| !m.is_empty() && !reset);

@@ -2265,13 +2265,13 @@ impl Detail {
         let (fix_enabled, fix_tip) = match &fix_target {
             _ if call.pull.pr.state != "OPEN" => (false, "This pull request is no longer open."),
             None if call.pull.pr.fork => (false, "This pull request comes from a fork. Start a thread from it to fix this."),
-            None => (true, "Starts an agent on this branch. leo commits the fix and you push it"),
-            Some(t) if !crate::core::pulls::may_watch(t) => (false, "leo does not run fixes in this kind of thread."),
+            None => (true, "Starts an agent on this branch. Leo commits the fix and you push it"),
+            Some(t) if !crate::core::pulls::may_watch(t) => (false, "Leo does not run fixes in this kind of thread."),
             Some(t) if !call.app.core.lock().settings.prefs(t.provider).enabled => (false, "This provider is turned off in Settings."),
             Some(t) if !t.queue.is_empty() || t.resume_at.is_some() || call.app.core.lock().working(&t.id) => (false, "Waiting for the agent to finish"),
             Some(t) if t.uncommitted() => (false, "Commit or discard changes before fixing."),
             Some(_) if call.pull.pr.fork => (true, "Sends this to the branch's thread. This PR is from a fork, so you review, commit and push the fix"),
-            Some(_) => (true, "Sends this to the branch's thread. leo commits the fix and you push it"),
+            Some(_) => (true, "Sends this to the branch's thread. Leo commits the fix and you push it"),
         };
 
         let mut focus = false;

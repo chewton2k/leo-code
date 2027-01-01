@@ -606,7 +606,7 @@ impl App {
                     let tip = if pr.fork {
                         "Send the failing logs and open comments to this thread. This PR is from a fork, so you review, commit and push the fix"
                     } else {
-                        "Send the failing logs and open comments to this thread. leo commits the fix and you push it"
+                        "Send the failing logs and open comments to this thread. Leo commits the fix and you push it"
                     };
                     let button = ui.add_enabled(!busy, button).on_hover_text(tip).on_disabled_hover_text("Waiting for the agent to finish");
                     self.hot.insert("pr-fix", button.rect);
@@ -785,7 +785,7 @@ impl App {
         }
         if watch.merge && pr.checks.is_empty() {
             ui.add_space(4.0);
-            ui.add(egui::Label::new(small("It has no checks yet, so leo will not merge it on its own.")).wrap());
+            ui.add(egui::Label::new(small("It has no checks yet, so Leo will not merge it on its own.")).wrap());
         }
         if asking && merge && !watch.merge {
             let method = self.core.lock().settings.merge_method;

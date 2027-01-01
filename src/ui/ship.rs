@@ -55,9 +55,9 @@ impl Way {
         } else if let Some(pr) = open {
             Some(format!("Pull request #{} is open", pr.number))
         } else if !place.github {
-            Some("leo can't reach this folder's repository on GitHub".into())
+            Some("Leo can't reach this folder's repository on GitHub".into())
         } else if place.base.is_none() {
-            Some("leo can't tell which branch is the main one. In a terminal, run git remote set-head origin -a.".into())
+            Some("Leo can't tell which branch is the main one. In a terminal, run git remote set-head origin -a.".into())
         } else {
             (place.base.as_deref() == Some(&place.branch)).then(|| format!("A pull request needs its own branch. This folder is on {}.", place.branch))
         }
