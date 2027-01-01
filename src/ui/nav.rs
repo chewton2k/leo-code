@@ -122,7 +122,12 @@ impl App {
         }
         loop {
             let from = if back { &mut self.nav.past } else { &mut self.nav.ahead };
-            let Some(place) = from.pop() else { return };
+            let Some(mut place) = from.pop() else { return };
+            if let Some(id) = &place.thread
+                && let Some(project) = self.core.lock().thread(id).map(|t| t.project.clone())
+            {
+                place.project = Some(project);
+            }
             if !self.still_there(&place) || self.nav.here.as_ref() == Some(&place) {
                 continue;
             }
@@ -262,6 +267,29 @@ mod tests {
         app.navigate(&ctx, egui::Rect::ZERO);
         app.go_back(true);
         assert_eq!(app.thread.as_ref(), Some(&global));
+    }
+
+    #[test]
+    fn back_finds_a_moved_thread_in_its_new_project() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.join("data"));
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let [campus, notes] = ["campus", "notes"].map(|name| {
+            let path = dir.0.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            app.core.open_project(&path.to_string_lossy())
+        });
+        let moved = app.core.new_thread(&campus, Provider::Claude, "default", None);
+        let other = app.core.new_thread(&campus, Provider::Claude, "default", None);
+        let ctx = egui::Context::default();
+        for id in [&moved, &other] {
+            app.open_thread(campus.clone(), id.clone());
+            app.navigate(&ctx, egui::Rect::ZERO);
+        }
+        assert!(app.core.move_thread(&moved, &notes).is_ok());
+        app.go_back(true);
+        assert_eq!((app.thread, app.project), (Some(moved), Some(notes)));
     }
 
     #[test]
