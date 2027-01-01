@@ -1,7 +1,10 @@
 use super::*;
 use egui::{AtomExt as _, Button, Label, Modifiers};
 
-const WIDTH: f32 = 400.0;
+const WIDTH: f32 = 616.0;
+const LEVELS: f32 = 156.0;
+const BESIDE: f32 = 470.0;
+const GUTTER: f32 = 24.0;
 const HEIGHT: f32 = 264.0;
 const RAIL: f32 = 36.0;
 const KEYS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
@@ -136,6 +139,8 @@ impl App {
         menu_rows(ui);
         let width = (ui.ctx().content_rect().width() - 48.0).clamp(240.0, WIDTH);
         ui.set_width(width);
+        let beside = width >= BESIDE && self.levels_for(&models, &settings, &view).is_some();
+        let side = if beside { LEVELS + GUTTER } else { 0.0 };
         ui.horizontal_top(|ui| {
             ui.set_height(HEIGHT);
             ui.vertical(|ui| {
@@ -144,13 +149,20 @@ impl App {
             });
             ui.separator();
             ui.vertical(|ui| {
-                ui.set_width(width - RAIL - 24.0);
+                ui.set_width(width - RAIL - GUTTER - side);
                 self.picker_list(ui, &models, &hidden, &settings, &mut view);
             });
+            if beside {
+                ui.separator();
+                ui.vertical(|ui| {
+                    ui.set_width(LEVELS);
+                    if let Some(provider) = self.levels_for(&models, &settings, &view) {
+                        self.picker_levels(ui, &models, &settings, provider);
+                    }
+                });
+            }
         });
-        if let Some(provider) = self.efforts_for(&view)
-            && !self.core.lock().efforts(provider, &self.effort_model(&models, &settings, provider)).is_empty()
-        {
+        if let Some(provider) = self.levels_for(&models, &settings, &view).filter(|_| !beside) {
             ui.separator();
             ui.add_space(2.0);
             ui.horizontal(|ui| self.picker_efforts(ui, &models, &settings, provider));
@@ -185,6 +197,10 @@ impl App {
             }
         }
         ui.data_mut(|d| d.insert_temp(id, view));
+    }
+
+    fn levels_for(&self, models: &[Model], settings: &crate::state::Settings, view: &View) -> Option<Provider> {
+        self.efforts_for(view).filter(|&provider| !self.core.lock().efforts(provider, &self.effort_model(models, settings, provider)).is_empty())
     }
 
     fn efforts_for(&self, view: &View) -> Option<Provider> {
@@ -373,36 +389,78 @@ impl App {
         }
     }
 
-    fn picker_efforts(&mut self, ui: &mut Ui, models: &[Model], settings: &crate::state::Settings, provider: Provider) {
-        let model = self.effort_model(models, settings, provider);
+    fn level_list(&self, settings: &crate::state::Settings, provider: Provider, model: &str) -> (Vec<String>, String) {
         let own = &settings.prefs(provider).effort;
         let own = if own.is_empty() && provider == settings.provider() { &settings.effort } else { own };
-        let (efforts, default) = {
-            let st = self.core.lock();
-            let default = if provider == Provider::Copilot { st.fit_effort(provider, &model, own) } else { own.clone() };
-            (st.efforts(provider, &model), default)
-        };
-        let labels: Vec<String> = efforts.iter().map(|effort| effort_label(effort)).collect();
-        let options: Vec<(&str, &str)> = efforts.iter().map(String::as_str).zip(labels.iter().map(String::as_str)).collect();
-        let mut chosen = efforts.iter().map(String::as_str).find(|&effort| self.model != AUTO && self.effort == effort).unwrap_or("");
+        let st = self.core.lock();
+        let default = if provider == Provider::Copilot { st.fit_effort(provider, model, own) } else { own.clone() };
+        (st.efforts(provider, model), default)
+    }
+
+    fn levels_heading(ui: &mut Ui, default: &str) {
         ui.add_space(8.0);
         let heading = ui.add(text("Reasoning", p().muted));
         if !default.is_empty() {
-            heading.on_hover_text(format!("Default: {}", effort_label(&default)));
+            heading.on_hover_text(format!("Default: {}", effort_label(default)));
         }
+    }
+
+    fn picker_levels(&mut self, ui: &mut Ui, models: &[Model], settings: &crate::state::Settings, provider: Provider) {
+        let model = self.effort_model(models, settings, provider);
+        let (efforts, default) = self.level_list(settings, provider, &model);
+        ui.horizontal(|ui| Self::levels_heading(ui, &default));
+        ui.separator();
+        let mut chosen = None;
+        egui::ScrollArea::vertical().id_salt("picker-levels").auto_shrink(false).max_height(ui.available_height()).show(ui, |ui| {
+            let area = ui.scope(|ui| {
+                for effort in &efforts {
+                    let on = self.model != AUTO && self.effort == *effort;
+                    let label = effort_label(effort);
+                    let row = row_of(ui, 32.0, &label, on, 0.0, |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if on {
+                                ui.add(Label::new(ico(icon::CHECK).color(p().muted)).selectable(false));
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(text(&label, p().text).truncate());
+                            });
+                        });
+                    });
+                    if row.clicked() && !on {
+                        chosen = Some(effort.clone());
+                    }
+                }
+            });
+            self.hot.insert("picker-efforts", area.response.rect);
+        });
+        if let Some(effort) = chosen {
+            self.pick_level(ui, models, provider, &model, effort);
+        }
+    }
+
+    fn picker_efforts(&mut self, ui: &mut Ui, models: &[Model], settings: &crate::state::Settings, provider: Provider) {
+        let model = self.effort_model(models, settings, provider);
+        let (efforts, default) = self.level_list(settings, provider, &model);
+        let labels: Vec<String> = efforts.iter().map(|effort| effort_label(effort)).collect();
+        let options: Vec<(&str, &str)> = efforts.iter().map(String::as_str).zip(labels.iter().map(String::as_str)).collect();
+        let mut chosen = efforts.iter().map(String::as_str).find(|&effort| self.model != AUTO && self.effort == effort).unwrap_or("");
+        Self::levels_heading(ui, &default);
         let changed = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let area = ui.scope(|ui| segmented(ui, &mut chosen, &options, Some("Reasoning")));
             self.hot.insert("picker-efforts", area.response.rect);
             area.inner
         }).inner;
-        if !changed {
-            return;
+        if changed {
+            self.pick_level(ui, models, provider, &model, chosen.to_string());
         }
+    }
+
+    fn pick_level(&mut self, ui: &Ui, models: &[Model], provider: Provider, model: &str, effort: String) {
         if self.model == AUTO {
             let Some(model) = models.iter().find(|m| m.0 == provider && m.1 == model) else { return };
             self.pick_model(model);
         }
-        self.effort = chosen.to_string();
+        self.effort = effort;
         ui.close();
     }
 
@@ -499,8 +557,12 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) {
+            self.frame_at(1300.0, events);
+        }
+
+        fn frame_at(&mut self, width: f32, events: Vec<egui::Event>) {
             self.time += 0.05;
-            let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1300.0, 900.0)));
+            let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0)));
             let input = egui::RawInput { screen_rect: screen, time: Some(self.time), predicted_dt: 0.05, events, focused: true, ..Default::default() };
             self.app.hot.remove("picker-efforts");
             let app = &mut self.app;
@@ -537,6 +599,22 @@ mod tests {
         picker.click("picker-auto");
         assert_eq!(picker.app.model, AUTO);
         assert!(!egui::Popup::is_any_open(&picker.ctx), "the picker closes");
+    }
+
+    #[test]
+    fn the_levels_stand_beside_the_models_and_go_under_them_in_a_narrow_window() {
+        let mut picker = Picker::new();
+        picker.settle();
+        picker.click("model-chip");
+        let (models, levels) = (picker.app.hot["picker-model"], picker.app.hot["picker-efforts"]);
+        assert!(levels.left() > models.right() && levels.top() < models.bottom(), "{levels:?} {models:?}");
+        assert!(picker.app.hot["picker-approvals"].top() > levels.bottom());
+        for _ in 0..8 {
+            picker.frame_at(430.0, vec![]);
+        }
+        if let Some(levels) = picker.app.hot.get("picker-efforts") {
+            assert!(levels.top() > picker.app.hot["picker-model"].bottom() && levels.right() <= 430.0, "{levels:?}");
+        }
     }
 
     #[test]
