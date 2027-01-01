@@ -23,6 +23,7 @@ enum Durability {
 enum Job {
     Write(PathBuf, Vec<u8>, Durability),
     Append(PathBuf, Vec<u8>),
+    Drafts(Vec<MessageDraft>),
     /// Cut the file to the given length, then append: keeps the finished prefix, replaces the in-flight tail.
     Splice(PathBuf, u64, Vec<u8>, Durability),
     Remove(PathBuf),
@@ -57,6 +58,9 @@ impl WriteQueue {
             }
             Job::Prune => {
                 q.retain(|j| !matches!(j, Job::Prune));
+            }
+            Job::Drafts(_) => {
+                q.retain(|j| !matches!(j, Job::Drafts(_)));
             }
             _ => {}
         }
@@ -127,7 +131,7 @@ fn splice(path: &Path, keep: u64, mut tail: impl Read, durability: Durability) -
     })
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
@@ -205,6 +209,33 @@ pub(crate) struct EditorDraft {
     pub buffer: String,
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MessageDraft {
+    pub key: String,
+    pub text: String,
+    #[serde(default)]
+    pub pastes: HashMap<String, String>,
+    #[serde(default)]
+    pub images: Vec<PathBuf>,
+    #[serde(default)]
+    pub at: i64,
+}
+
+const MESSAGE_DRAFTS: &str = "message-drafts.json";
+
+fn write_message_drafts(root: &Path, drafts: Vec<MessageDraft>) -> Result<(), String> {
+    let path = root.join(MESSAGE_DRAFTS);
+    if drafts.is_empty() {
+        return remove_if_exists(&path).map_err(|e| e.to_string());
+    }
+    let safe: Vec<MessageDraft> = drafts.into_iter().map(|draft| {
+        let (text, pastes) = crate::memory::strip_secrets(&draft.text, &draft.pastes, "[key not saved]", |_| false);
+        MessageDraft { text, pastes, ..draft }
+    }).collect();
+    let bytes = serde_json::to_vec(&safe).map_err(|e| e.to_string())?;
+    atomic_replace(&path, &bytes, Durability::Full).map_err(|e| e.to_string())
+}
+
 /// Callers serialize under the state lock (fast); one writer thread does the fsync'd writes in
 /// order, so a slow disk never stalls the UI, which takes the same lock every frame.
 pub struct Store {
@@ -215,6 +246,8 @@ pub struct Store {
     damaged_blocked: Mutex<HashSet<PathBuf>>,
     meta_blocked: AtomicBool,
     editor_drafts_blocked: AtomicBool,
+    message_drafts_blocked: AtomicBool,
+    message_drafts_failed: Arc<AtomicBool>,
 }
 
 impl Drop for Store {
@@ -230,6 +263,7 @@ impl Store {
         let _ = fs::create_dir_all(dir.join("logs"));
         let _ = fs::create_dir_all(dir.join("memory"));
         let _ = fs::create_dir_all(dir.join("pr-findings"));
+        let _ = fs::create_dir_all(dir.join("viewed"));
         prune_logs(&dir);
         prune_state_backups(&dir);
         let tx = WriteQueue::new();
@@ -237,6 +271,8 @@ impl Store {
         let root = dir.clone();
         let disk = Arc::new(Mutex::new(HashMap::new()));
         let writer_disk = Arc::clone(&disk);
+        let message_drafts_failed = Arc::new(AtomicBool::new(false));
+        let drafts_failed = Arc::clone(&message_drafts_failed);
         std::thread::spawn(move || {
             let mut failed = HashSet::new();
             while let Some(batch) = rx.recv_batch() {
@@ -268,6 +304,13 @@ impl Store {
                             failed.remove(&path);
                             continue;
                         }
+                        Job::Drafts(drafts) => {
+                            if let Err(error) = write_message_drafts(&root, drafts) {
+                                drafts_failed.store(true, Ordering::Relaxed);
+                                append(&log_path(&root, now_ms()), &log_line(now_ms(), "store_error", "", json!({"file": MESSAGE_DRAFTS, "error": error})));
+                            }
+                            continue;
+                        }
                         Job::SweepAttachments(referenced) => {
                             if let Err(error) = sweep_attachments(&root, referenced, SystemTime::now() - Duration::from_secs(86_400)) {
                                 append(&log_path(&root, now_ms()), &log_line(now_ms(), "attachment_cleanup", "", json!({"error": error.to_string()})));
@@ -297,7 +340,7 @@ impl Store {
         });
         Store {
             dir, tx, disk, damaged_blocked: Mutex::default(), meta_blocked: AtomicBool::new(false),
-            editor_drafts_blocked: AtomicBool::new(false),
+            editor_drafts_blocked: AtomicBool::new(false), message_drafts_blocked: AtomicBool::new(false), message_drafts_failed,
         }
     }
 
@@ -384,6 +427,20 @@ impl Store {
         &self.dir
     }
 
+    pub fn icon_path(&self, project: &str) -> PathBuf {
+        self.dir.join("icons").join(format!("{project}.png"))
+    }
+
+    pub fn save_icon(&self, project: &str, png: &[u8]) -> Result<(), String> {
+        let path = self.icon_path(project);
+        fs::create_dir_all(self.dir.join("icons")).map_err(|e| e.to_string())?;
+        atomic_write(&path, png)
+    }
+
+    pub fn remove_icon(&self, project: &str) {
+        let _ = remove_if_exists(&self.icon_path(project));
+    }
+
     pub fn captain_home(&self, thread: &str) -> PathBuf {
         let home = self.dir.with_extension("captains").join(thread);
         let _ = fs::create_dir_all(&home);
@@ -392,6 +449,10 @@ impl Store {
 
     pub fn remove_captain_home(&self, thread: &str) {
         let _ = fs::remove_dir_all(self.dir.with_extension("captains").join(thread));
+    }
+
+    pub fn chat_home(&self, thread: &str) -> PathBuf {
+        self.dir.with_extension(crate::state::CHATS).join(thread)
     }
 
     pub fn default_dir() -> PathBuf {
@@ -404,6 +465,17 @@ impl Store {
         } else {
             PathBuf::from(home).join(".local/share/leo-code")
         }
+    }
+
+    pub fn save_sound(&self, ext: &str, bytes: &[u8]) -> Result<(), String> {
+        let dir = self.dir.join("sounds");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("alert.{ext}"));
+        atomic_write(&path, bytes)?;
+        for old in fs::read_dir(&dir).into_iter().flatten().flatten().filter(|old| old.path() != path) {
+            let _ = fs::remove_file(old.path());
+        }
+        Ok(())
     }
 
     pub fn save_attachment(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
@@ -444,16 +516,16 @@ impl Store {
         let notice = match fs::rename(&path, &kept) {
             Ok(()) => {
                 eprintln!("leo: {} was {problem} ({error}) and was set aside as {}", path.display(), kept.display());
-                format!("Your saved state was {problem} and was set aside as {}.", kept.display())
+                format!("Your saved state was {problem}. The old file is kept in Leo's data folder.")
             }
             Err(e) => {
                 self.meta_blocked.store(true, Ordering::Relaxed);
                 eprintln!("leo: {} was {problem} ({error}) and could not be moved: {e}", path.display());
-                format!("Your saved state was {problem} and could not be moved. Saving state is disabled for this session.")
+                format!("Your saved state was {problem} and could not be moved. Saving state is disabled until you restart Leo.")
             }
         };
         let backup = backup();
-        let recovery = if backup.is_some() { "leo restored the last good copy." } else { "leo started fresh." };
+        let recovery = if backup.is_some() { "Leo restored the last good copy." } else { "Leo started fresh." };
         let mut st = backup.unwrap_or_default();
         distrust_restored(&mut st);
         st.notice = Some(format!("{notice} {recovery}"));
@@ -482,6 +554,7 @@ impl Store {
                     if let Kind::Approval { answer: answer @ None, .. } = &mut item.kind {
                         waiting = true;
                         *answer = Some(false);
+                        item.diff.clear();
                     }
                     Some(item)
                 }
@@ -643,11 +716,45 @@ impl Store {
         atomic_write(&path, &serde_json::to_vec(drafts).map_err(|e| e.to_string())?)
     }
 
+    pub(crate) fn load_message_drafts(&self) -> Vec<MessageDraft> {
+        let path = self.dir.join(MESSAGE_DRAFTS);
+        let error = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(drafts) => return drafts,
+                Err(error) => error.to_string(),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return vec![],
+            Err(e) => e.to_string(),
+        };
+        let kept = path.with_extension(format!("damaged-{}.json", uuid::Uuid::new_v4()));
+        if fs::rename(&path, &kept).is_err() {
+            self.message_drafts_blocked.store(true, Ordering::Relaxed);
+        }
+        self.log("store_error", "", json!({"file": MESSAGE_DRAFTS, "error": error}));
+        vec![]
+    }
+
+    pub(crate) fn save_message_drafts(&self, drafts: Vec<MessageDraft>) {
+        if self.message_drafts_blocked.load(Ordering::Relaxed) {
+            self.message_drafts_failed.store(true, Ordering::Relaxed);
+        } else {
+            self.tx.send(Job::Drafts(drafts));
+        }
+    }
+
+    pub(crate) fn message_drafts_failed(&self) -> bool {
+        self.message_drafts_failed.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn sweep_attachments(&self, st: &State) {
         let mut queued: HashSet<std::ffi::OsString> = st.threads.iter().flat_map(|t| t.queue_images.iter().flatten())
             .filter_map(|path| Path::new(path).file_name().map(ToOwned::to_owned)).collect();
         for msg in st.threads.iter().flat_map(|t| &t.queue) {
             queued.extend(attachment_names(msg));
+        }
+        for later in st.threads.iter().flat_map(|t| &t.later) {
+            queued.extend(later.images.iter().filter_map(|path| Path::new(path).file_name().map(ToOwned::to_owned)));
+            queued.extend(attachment_names(&later.text));
         }
         self.tx.send(Job::SweepAttachments(queued));
     }
@@ -705,6 +812,26 @@ impl Store {
         }
     }
 
+    pub(crate) fn save_pr_answers(&self, bytes: Vec<u8>) {
+        self.tx.send(Job::Write(self.dir.join("pr-answers.json"), bytes, Durability::Full));
+    }
+
+    pub(crate) fn read_viewed(&self, project: &str) -> Option<Vec<u8>> {
+        fs::read(self.project_json_path("viewed", project)?).ok()
+    }
+
+    pub(crate) fn save_viewed(&self, project: &str, bytes: Vec<u8>) {
+        if let Some(path) = self.project_json_path("viewed", project) {
+            self.tx.send(Job::Write(path, bytes, Durability::Full));
+        }
+    }
+
+    pub(crate) fn remove_viewed(&self, project: &str) {
+        if let Some(path) = self.project_json_path("viewed", project) {
+            self.tx.send(Job::Remove(path));
+        }
+    }
+
     pub(crate) fn copilot_usage_path(&self) -> PathBuf {
         self.dir.join("copilot-usage.jsonl")
     }
@@ -733,7 +860,7 @@ impl Store {
         safe.then(|| self.dir.join(folder).join(format!("{project}.json")))
     }
 
-    fn thread_path(&self, id: &str) -> PathBuf {
+    pub(crate) fn thread_path(&self, id: &str) -> PathBuf {
         self.dir.join("threads").join(format!("{id}.jsonl"))
     }
 }
@@ -792,7 +919,11 @@ fn sweep_attachments(root: &Path, mut referenced: HashSet<std::ffi::OsString>, c
     if !fs::symlink_metadata(&attachments).is_ok_and(|m| m.is_dir()) {
         return Ok(());
     }
-    let mut unreadable = String::new();
+    let mut unreadable = match fs::read(root.join(MESSAGE_DRAFTS)) {
+        Ok(drafts) => String::from_utf8_lossy(&drafts).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
     for entry in fs::read_dir(root.join("threads"))? {
         let entry = entry?;
         let path = entry.path();
@@ -1039,9 +1170,11 @@ mod tests {
         let torn_ref = attachment();
         let unused = attachment();
         let recent = attachment();
+        let waiting = attachment();
+        let waiting_text_ref = Store::save_attachment_as(&store.dir, b"waiting note", "txt").unwrap();
         let sent_text_ref = Store::save_attachment_as(&store.dir, b"sent note", "md").unwrap();
         let queued_text_ref = Store::save_attachment_as(&store.dir, b"queued note", "txt").unwrap();
-        for path in [&referenced, &damaged_ref, &torn_ref, &queued, &unused, &sent_text_ref, &queued_text_ref] {
+        for path in [&referenced, &damaged_ref, &torn_ref, &queued, &unused, &sent_text_ref, &queued_text_ref, &waiting, &waiting_text_ref] {
             fs::File::options().write(true).open(path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(90_000)).unwrap();
         }
         let mut st = State::default();
@@ -1051,6 +1184,11 @@ mod tests {
             "queue": [format!("see @\"/Users/me/Application Support/leo-code/attachments/{}\"", queued_text_ref.file_name().unwrap().to_string_lossy())]
         })).unwrap());
         st.threads[0].queue_images = vec![vec![queued.to_string_lossy().into_owned()]];
+        st.threads[0].later = vec![crate::state::Later {
+            text: format!("read @\"{}\"", waiting_text_ref.display()),
+            images: vec![waiting.to_string_lossy().into_owned()],
+            ..Default::default()
+        }];
         let mut item = Item::new(Kind::User, "image");
         item.attachments.push(referenced.to_string_lossy().into_owned());
         let text_item = Item::new(Kind::User, format!("check @\"{}\".", sent_text_ref.display()));
@@ -1067,9 +1205,51 @@ mod tests {
         store.sweep_attachments(&st);
         store.flush();
         assert!(!unused.exists());
-        for path in [referenced, damaged_ref, torn_ref, queued, recent, sent_text_ref, queued_text_ref] {
+        for path in [referenced, damaged_ref, torn_ref, queued, recent, sent_text_ref, queued_text_ref, waiting, waiting_text_ref] {
             assert!(path.exists());
         }
+    }
+
+    #[test]
+    fn message_drafts_come_back_without_keys_and_keep_their_pictures() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        let picture = Store::save_attachment(&store.dir, b"picture").unwrap();
+        fs::File::options().write(true).open(&picture).unwrap().set_modified(SystemTime::now() - Duration::from_secs(90_000)).unwrap();
+        let key = "ghp_x7Qm2LpV9aTn4RkW8sYd";
+        let draft = MessageDraft {
+            key: "t".into(),
+            text: format!("use {key} and [Pasted 50 lines]"),
+            pastes: HashMap::from([("[Pasted 50 lines]".to_string(), format!("TOKEN={key}"))]),
+            images: vec![picture.clone()],
+            at: 7,
+        };
+        store.save_message_drafts(vec![draft]);
+        store.sweep_attachments(&State::default());
+        store.flush();
+        assert!(picture.exists());
+        for entry in fs::read_dir(&store.dir).unwrap().flatten().filter(|e| e.path().is_file()) {
+            assert!(!String::from_utf8_lossy(&fs::read(entry.path()).unwrap()).contains(key), "{:?}", entry.path());
+        }
+        let back = store.load_message_drafts();
+        assert_eq!((back[0].text.as_str(), back[0].at), ("use [key not saved] and [Pasted 50 lines #2]", 7));
+        assert_eq!(back[0].pastes["[Pasted 50 lines #2]"], "TOKEN=[key not saved]");
+        assert_eq!(back[0].images, [picture]);
+        store.save_message_drafts(vec![]);
+        store.flush();
+        assert!(!store.dir.join(MESSAGE_DRAFTS).exists());
+        assert!(!store.message_drafts_failed());
+    }
+
+    #[test]
+    fn damaged_message_drafts_are_set_aside() {
+        let dir = TestDir::new();
+        let store = open(&dir);
+        fs::write(store.dir.join(MESSAGE_DRAFTS), b"[{").unwrap();
+        assert!(store.load_message_drafts().is_empty());
+        assert!(!store.dir.join(MESSAGE_DRAFTS).exists());
+        let kept = fs::read_dir(&store.dir).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("message-drafts.damaged-")).unwrap();
+        assert_eq!(fs::read(kept.path()).unwrap(), b"[{");
     }
 
     #[test]
@@ -1089,7 +1269,7 @@ mod tests {
         let dir = TestDir::new();
         let store = open(&dir);
         let mut st = State::default();
-        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false });
+        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), cleanup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default(), stack: None });
         let schedule = serde_json::json!({"id": "s", "name": "n", "project": "p", "prompt": "go", "enabled": true, "cadence": {"Hours": 1}, "provider": "claude", "model": "m"});
         st.schedules.push(serde_json::from_value(schedule).unwrap());
         store.save_meta(&st);
@@ -1110,7 +1290,7 @@ mod tests {
         let dir = TestDir::new();
         let store = open(&dir);
         let mut saved = State::default();
-        saved.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false });
+        saved.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), cleanup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default(), stack: None });
         store.save_meta(&saved);
         store.flush();
         let primary = store.dir.join("state.json");
@@ -1308,7 +1488,7 @@ mod tests {
         let dir = TestDir::new();
         let store = open(&dir);
         let mut st = State::default();
-        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false });
+        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), cleanup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default(), stack: None });
         st.threads.push(Thread {
             served_models: vec![],
             copilot_account: None,
@@ -1321,21 +1501,26 @@ mod tests {
             provider: Provider::Codex,
             model: "default".into(),
             effort: None,
+            options: Default::default(),
             auto: false,
             tier: None,
             status: Status::Idle,
             session: Some("s1".into()),
             imported: None,
+            left: None,
             depth: 0,
             final_text: None,
             last_turn_stopped: false,
+            read_turn: 0,
+            read_to: None,
             turn_ms: 0,
             usage: Default::default(),
             turn: 0,
             archived: false,
+            later: vec![],
             queue: vec![],
             queue_images: vec![],
-            settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
+            settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
             muted: false,
             unread: false,
             last_active: 0,
@@ -1349,6 +1534,8 @@ mod tests {
             walled: false,
             captain: None,
             ask_push: false,
+            approvals: None,
+            sessions: vec![],
             routed_note: None,
             tried_providers: Vec::new(),
             overload: Default::default(),

@@ -5,6 +5,8 @@ use crate::state::Checked;
 const UNCOMMITTED_REFRESH: Duration = Duration::from_secs(5);
 const CHANGES_REFRESH: Duration = Duration::from_secs(2);
 const IDLE_CHANGES_REFRESH: Duration = Duration::from_secs(10);
+const SIDE_BY_SIDE: f32 = 620.0;
+const COLUMN_GAP: f32 = 32.0;
 
 type Loaded = HashMap<String, Result<Vec<FileChange>, String>>;
 
@@ -69,7 +71,7 @@ impl Uncommitted {
     pub(super) fn warning(&mut self, ctx: &egui::Context, project: &str) -> Option<String> {
         match self.poll(ctx, project)? {
             Ok(0) => None,
-            Ok(n) => Some(format!("{n} uncommitted file{} won't be in either copy. Both start from your last commit.", plural(*n))),
+            Ok(n) => Some(format!("{n} uncommitted file{} won't be in either copy.", plural(*n))),
             Err(error) => Some(format!("Try two can't run here: {error}")),
         }
     }
@@ -139,17 +141,19 @@ fn status(t: &Thread) -> (&'static str, Color32) {
     }
 }
 
+fn opening(text: &str, cap: usize) -> String {
+    let Some((end, _)) = text.char_indices().nth(cap) else { return text.to_string() };
+    match text[..end].trim_end().rfind('\n') {
+        Some(line) => format!("{}\n\n…", text[..line].trim_end()),
+        None => format!("{}…", &text[..end]),
+    }
+}
+
 fn attempts(st: &State, pair: &str) -> Vec<Attempt> {
     st.threads.iter().filter(|t| !t.archived && t.pair.as_deref() == Some(pair)).map(|t| {
         let (status, color) = status(t);
         let say = match &t.final_text {
-            Some(text) if !t.busy() => {
-                let mut start: String = text.chars().take(400).collect();
-                if start.len() < text.len() {
-                    start.push('…');
-                }
-                start
-            }
+            Some(text) if !t.busy() => opening(text, 600),
             _ => agents::activity(t),
         };
         let dirs = t.cwd.clone().filter(|_| !t.worktree_pending).and_then(|cwd| Some((st.project(&t.project)?.path.clone(), cwd)));
@@ -159,8 +163,8 @@ fn attempts(st: &State, pair: &str) -> Vec<Attempt> {
             title: t.title.clone(),
             turn: t.turn,
             provider: t.provider,
-            model: match &t.effort {
-                Some(effort) => format!("{} · {}", model_label(st, &t.model), effort_label(effort)),
+            model: match st.level_word(t) {
+                Some(level) => format!("{} · {level}", model_label(st, &t.model)),
                 None => model_label(st, &t.model),
             },
             busy: t.busy(),
@@ -195,7 +199,7 @@ fn totals(files: &[FileChange]) -> (usize, usize) {
     (files.iter().map(|f| f.added).sum(), files.iter().map(|f| f.removed).sum())
 }
 
-fn attempt_column(ui: &mut Ui, a: &Attempt, changes: Option<&Result<Vec<FileChange>, String>>, picked: Option<&String>, keeping: bool, action: &mut Option<Action>) {
+fn attempt_column(ui: &mut Ui, md: &mut egui_commonmark::CommonMarkCache, a: &Attempt, changes: Option<&Result<Vec<FileChange>, String>>, picked: Option<&String>, keeping: bool, action: &mut Option<Action>) {
     ui.set_width(ui.available_width());
     ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
     ui.horizontal(|ui| {
@@ -211,10 +215,10 @@ fn attempt_column(ui: &mut Ui, a: &Attempt, changes: Option<&Result<Vec<FileChan
     });
     let files = changes.and_then(|c| c.as_ref().ok()).map_or(&[][..], Vec::as_slice);
     if let Some(Err(error)) = changes {
-        ui.add(egui::Label::new(RichText::new(error).size(12.0).color(p().bad)).wrap());
+        ui.with_layout(Layout::top_down(Align::Min), |ui| ui.add(egui::Label::new(RichText::new(error).size(12.0).color(p().bad)).wrap()));
     }
     if !a.say.is_empty() {
-        ui.add(egui::Label::new(RichText::new(&a.say).size(13.0).color(p().muted)).wrap());
+        ui.with_layout(Layout::top_down(Align::Min), |ui| super::pr_helper::rich(ui, md, &format!("attempt-{}", a.id), &a.say));
     }
     let shown = picked.and_then(|path| files.iter().find(|f| f.path == *path)).or_else(|| files.first());
     if !files.is_empty() {
@@ -229,7 +233,8 @@ fn attempt_column(ui: &mut Ui, a: &Attempt, changes: Option<&Result<Vec<FileChan
                         ui.label(line_counts(file.added, file.removed));
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             let ink = if picked { p().text } else { p().muted };
-                            ui.add(egui::Label::new(RichText::new(&file.path).font(mono(12.0)).color(ink)).truncate().selectable(false));
+                            ui.style_mut().interaction.selectable_labels = false;
+                            path_label(ui, &file.path, mono(12.0), ink);
                         });
                     });
                 });
@@ -267,23 +272,24 @@ fn attempt_column(ui: &mut Ui, a: &Attempt, changes: Option<&Result<Vec<FileChan
     });
 }
 
-fn what_differs(ui: &mut Ui, attempts: &[Attempt], changes: &Loaded) {
+fn what_differs(ui: &mut Ui, width: f32, attempts: &[Attempt], changes: &Loaded) {
     let [first, second] = attempts else { return };
     let files = |a: &Attempt| changes.get(&a.id).and_then(|c| c.as_ref().ok());
     let (Some(left), Some(right)) = (files(first), files(second)) else { return };
-    let width = ui.available_width();
-    let value = (width / 3.0).min(240.0);
+    let beside = width >= SIDE_BY_SIDE;
+    let value = if beside { (width - COLUMN_GAP) / 4.0 } else { width / 3.0 };
+    let (first_value, side) = if beside { (value, Layout::right_to_left(Align::Center)) } else { (width - 2.0 * value, Layout::left_to_right(Align::Center)) };
     let row = |ui: &mut Ui, name: &str, cells: [egui::WidgetText; 2]| {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 38.0), Sense::hover());
         ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p().line));
-        let cell = |ui: &mut Ui, from: f32, wide: f32, text: egui::WidgetText| {
+        let cell = |ui: &mut Ui, from: f32, wide: f32, layout: Layout, text: egui::WidgetText| {
             let area = egui::Rect::from_min_size(egui::pos2(from, rect.top()), egui::vec2(wide, rect.height()));
-            ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::left_to_right(Align::Center))).add(egui::Label::new(text).truncate());
+            ui.new_child(egui::UiBuilder::new().max_rect(area).layout(layout)).add(egui::Label::new(text).truncate());
         };
-        cell(ui, rect.left(), width - 2.0 * value, RichText::new(name).color(p().muted).into());
+        cell(ui, rect.left(), first_value, Layout::left_to_right(Align::Center), RichText::new(name).color(p().muted).into());
         let [a, b] = cells;
-        cell(ui, rect.right() - 2.0 * value, value, a);
-        cell(ui, rect.right() - value, value, b);
+        cell(ui, rect.left() + first_value, value, side, a);
+        cell(ui, rect.right() - value, value, side, b);
     };
     ui.spacing_mut().item_spacing.y = 0.0;
     ui.label(RichText::new("What differs").font(medium(13.0)).color(p().text));
@@ -331,17 +337,23 @@ impl App {
     pub(super) fn send_both(&mut self, project: &str, second: (Provider, String, String), text: &str, images: Vec<PathBuf>) {
         let picked = self.picked.remove(project);
         self.copy_picks.remove(project);
+        let approvals = self.approval_picks.remove(project);
         let text = picked.as_ref().map_or_else(|| text.to_string(), |p| format!("{}\n\n{text}", p.block));
         let first = (self.provider, self.model.as_str(), self.effort.as_str());
         let ids = self.core.new_pair(project, [first, (second.0, second.1.as_str(), second.2.as_str())]);
+        let picks = self.second_options(&second.1);
+        self.core.edit(&ids[1], |t| t.options = picks);
         let pair = self.core.lock().thread(&ids[0]).and_then(|t| t.pair.clone());
         for id in &ids {
             if let Some(picked) = &picked {
                 self.core.edit(id, |t| t.title = picked.title.clone());
             }
+            if approvals.is_some() {
+                self.core.set_approvals(id, approvals);
+            }
             self.core.send_with(id, &text, images.clone());
         }
-        self.second = None;
+        (self.second, self.second_picks) = (None, None);
         self.clear_draft();
         if let Some(pair) = pair {
             self.open_compare(project.to_string(), pair);
@@ -467,12 +479,13 @@ impl App {
         ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0, p().line));
         egui::ScrollArea::vertical().id_salt(("compare", &compare.pair)).auto_shrink(false).show(ui, |ui| {
             Frame::new().inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
-                let column = |ui: &mut Ui, a: &Attempt, action: &mut Option<Action>| {
-                    ui.push_id(&a.id, |ui| attempt_column(ui, a, compare.changes.get(&a.id), compare.selected.get(&a.id), keeping, action));
+                let mut column = |ui: &mut Ui, a: &Attempt, action: &mut Option<Action>| {
+                    ui.push_id(&a.id, |ui| attempt_column(ui, &mut self.side_md, a, compare.changes.get(&a.id), compare.selected.get(&a.id), keeping, action));
                 };
-                if ui.available_width() >= 620.0 {
+                let width = ui.available_width();
+                if width >= SIDE_BY_SIDE {
                     ui.scope(|ui| {
-                        ui.spacing_mut().item_spacing.x = 32.0;
+                        ui.spacing_mut().item_spacing.x = COLUMN_GAP;
                         ui.columns(2, |columns| {
                             for (ui, a) in columns.iter_mut().zip(&attempts) {
                                 column(ui, a, &mut action);
@@ -488,7 +501,7 @@ impl App {
                     }
                 }
                 ui.add_space(24.0);
-                what_differs(ui, &attempts, &compare.changes);
+                what_differs(ui, width, &attempts, &compare.changes);
             });
         });
         if let Some(winner) = compare.asking.clone()
@@ -578,6 +591,48 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_answer_is_cut_between_lines() {
+        assert_eq!(opening("short", 10), "short");
+        assert_eq!(opening("one\n\n[two](/a/long/path)", 12), "one\n\n…");
+        assert_eq!(opening("naïve words", 4), "naïv…");
+    }
+
+    #[test]
+    fn what_differs_lines_up_with_the_attempts_above_it() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let ids = app.core.new_pair(&project, [(Provider::Claude, "default", "high"), (Provider::Codex, "default", "low")]);
+        let pair = app.core.lock().thread(&ids[0]).unwrap().pair.clone().unwrap();
+        app.open_compare(project, pair);
+        let files = |count: usize| (0..count).map(|n| FileChange { path: format!("{n}.rs"), added: 1, ..Default::default() }).collect::<Vec<_>>();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut drawn = |width: f32| {
+            let compare = app.compare.as_mut().unwrap();
+            (compare.loading, compare.loaded_at) = (None, Some(Instant::now()));
+            compare.changes = ids.iter().cloned().zip([Ok(files(2)), Ok(files(3))]).collect();
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1200.0))), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| app.compare_page(ui));
+            let texts: Vec<_> = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))) } else { None }).collect();
+            move |word: &str| texts.iter().filter(|(text, _)| text == word).map(|(_, rect)| *rect).collect::<Vec<_>>()
+        };
+        for width in [700.0, 1000.0, 1600.0] {
+            let find = drawn(width);
+            let (heads, values) = (find("Done"), [find("2")[0], find("3")[0]]);
+            assert_eq!(heads.len(), 2);
+            for (head, value) in heads.iter().zip(values) {
+                assert!((head.right() - value.right()).abs() < 1.5, "{width}: {head:?} {value:?}");
+            }
+            assert!(find("Files touched")[0].right() < values[0].left());
+        }
+        let find = drawn(500.0);
+        assert!(find("Files touched")[0].right() < find("2")[0].left() && find("2")[0].right() < find("3")[0].left());
+    }
 
     #[test]
     fn a_pair_has_one_page_until_one_of_its_threads_is_opened() {

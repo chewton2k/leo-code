@@ -204,8 +204,9 @@ fn portrait_tile(ui: &mut Ui, (art, who): &(String, String), provider: Provider,
     if elevated {
         ui.painter().add(lift().as_shape(tile, corner));
     }
-    ui.painter().rect_filled(tile, corner, if elevated { p().raised } else { p().tint });
-    ui.painter().rect_stroke(tile, corner, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
+    if elevated {
+        ui.painter().rect(tile, corner, p().raised, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
+    }
     let portrait = sprites::has(art);
     if portrait {
         let art_rect = egui::Rect::from_center_size(tile.center(), egui::Vec2::splat(sprite_size));
@@ -256,6 +257,8 @@ fn past_threads(st: &State, query: &str) -> Vec<Past> {
                 detail.push_str(" · Archived");
             } else if t.settled {
                 detail.push_str(" · Settled");
+            } else if let Some(snooze) = t.snooze {
+                detail.push_str(&format!(" · Snoozed until {}", crate::core::snooze::long_label(crate::core::unix_now(), snooze.until)));
             }
             let (group, status_label) = agent_classify(st, t);
             let model_label = if t.model.is_empty() || t.model == "default" { String::new() } else { model_label(st, &t.model) };
@@ -263,7 +266,7 @@ fn past_threads(st: &State, query: &str) -> Vec<Past> {
                 id: t.id.clone(),
                 project: t.project.clone(),
                 project_name: place.to_string(),
-                project_data: st.project(&t.project).cloned(),
+                project_data: st.project(&t.project).cloned().or_else(|| (t.project.is_empty() && t.captain.is_none()).then(Project::none)),
                 closed,
                 title: t.title.clone(),
                 detail,
@@ -507,7 +510,7 @@ impl App {
             let st = self.core.lock();
             let thread = st.thread(&past.id);
             let asked = thread.and_then(|t| t.items.iter().find(|i| i.kind == Kind::User)).map(|i| crate::github::shown(&i.text).chars().take(ASKED_CAP).collect::<String>());
-            (asked, thread.and_then(|t| t.final_text.clone()))
+            (asked, thread.and_then(|t| t.final_text.clone().or_else(|| t.items.iter().rev().find(|i| i.kind == Kind::Assistant).map(|i| i.text.clone()))))
         };
         let when = age(now, past.last_active);
         let exact_time = full_timestamp(past.last_active);
@@ -685,7 +688,7 @@ mod tests {
             serde_json::from_value::<Thread>(value).unwrap()
         };
         let st = State {
-            projects: vec![Project { id: "p".into(), name: "leo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false }],
+            projects: vec![Project { id: "p".into(), name: "leo".into(), path: "/tmp".into(), archived: false, setup: String::new(), cleanup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default(), stack: None }],
             threads: vec![
                 thread("old", "Idle", 10, serde_json::json!({ "final_text": "\n  Fixed the Login bug\nmore" })),
                 thread("shelved", "Idle", 30, serde_json::json!({ "archived": true })),

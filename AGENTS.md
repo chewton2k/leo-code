@@ -20,18 +20,28 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/remote/devices.rs` | paired devices, their keys and levels, and the level each phone route needs |
 | `src/remote/push.rs` | which thread changes alert the phone, push subscriptions and keys |
 | `tailnet/` | Go helper that joins the tailnet with `tsnet`, relays phone connections to the app and sends web push |
+| `src/asked.rs` | the change shown inside an edit approval: each provider's lines, the reason, the 64 KB cut, and the masked copy a phone gets |
+| `src/options.rs` | what each model offers (thinking levels, speed, Ultracode, cyber access, context window), and what a thread picked |
 | `src/state.rs` | `State`, `Thread`, `Item`, `Kind` — the UI/core contract |
 | `src/core.rs` | `Core`: state mutex + condvar, send/stop/cancel/answer, process spawn and sweep |
 | `src/core/turn.rs` | how a turn ends: stop and failure outcomes, queued messages, retries, switching provider, waking a waiting lead |
+| `src/core/peers.rs` | threads of one project hearing about each other: who may, which changed files they share, the one note per pair and file, and messages between their agents with their limits |
+| `src/core/pictures.rs` | which pictures a tool row shows: the ones its agent read or made, checked against walls and secret places |
 | `src/core/pr_helper.rs` | Read-only pull request answers, findings and posting a confirmed preview |
 | `src/core/review.rs` | the read-only second review by the other provider: how it is run, and its findings |
 | `src/core/review_guide.txt` | what every reviewer checks and how it rates a finding; thread and pull request reviews share it |
 | `src/core/opinion.rs` | the plan card: when it shows, and the other provider checking a plan before building |
 | `src/core/checks.rs` | the project's check command after a turn and the review that follows it |
 | `src/core/plan.rs` | each day's share of a provider's weekly plan, estimated per thread |
+| `src/core/suggest.rs` | a likely next message after a reply: when one may be shown, asking for it, and what text is refused |
+| `src/core/folders.rs` | folders inside a project, which are only a label on its threads: making, renaming, ordering, filing and undo |
+| `src/core/snooze.rs` | snoozed threads: what puts one away, what brings it back, and the times offered |
+| `src/core/later.rs` | messages that wait for a time: what holds one back, sending it once, and when a plan limit resets |
+| `src/core/copies.rs` | where a new separate copy starts, and removing a thread's separate copy: what counts as finished, the project's clean-up command, and how it is reported |
 | `src/core/schedule.rs` | scheduled runs: when each is next due, firing it once, and its thread |
 | `src/core/pulls.rs` | watches a thread's pull request: fetching the base branch and asking for conflict resolution, fixing failed checks up to a cap, committing each fix, pushing it when the person clicks Push, merging when ready; whether a folder's Git hooks may run (`ship_hooks`) |
 | `src/core/moves.rs` | moving a thread to another project, what keeps it where it is, and undoing the move |
+| `src/core/programs.rs` | the agents' own programs: how each was installed, its newest version, updating it, and holding new turns meanwhile |
 | `src/core/provider.rs` | what differs by provider: send, steer, answer, interrupt, ending processes, reset times, the model a task moves to |
 | `src/confine.rs` | the macOS sandbox around a provider that cannot keep itself inside its folder |
 | `src/compact.rs` | built-in Bash output compaction and the hidden hook modes that run it |
@@ -42,7 +52,11 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/mcp.rs` | loopback MCP endpoint with one Code Mode tool `leo_run` (QuickJS sandbox), tier routing, delegation limits |
 | `src/memory.rs` | bounded per-project memory, per-lead swarm blackboard, each captain's note log and summary tree, secret filter, outcome-based routing trajectories |
 | `src/gate.rs` | the gate on every agent action: Block (agent told why), Ask (person decides) or Allow |
+| `src/viewed.rs` | the files a person ticked as viewed: a key made from a file's diff, and the saved ticks |
 | `src/git_log.rs` | the Git history tab's data: commits, refs, each commit's state, and the lane layout |
+| `src/tools.rs` | tools (MCP servers) added once for every agent: who gets them, each provider's shape, the trial call |
+| `src/keychain.rs` | the one place Leo keeps keys: the Mac's Keychain |
+| `src/trackers.rs` | reading Linear and Jira tickets, and connecting to them |
 | `src/graph.rs` | built-in repository index, symbol queries, relevance ranking, repo maps |
 | `src/machine.rs` | this computer's name, CPU, memory and disk |
 | `src/env.rs` | login-shell PATH and executable resolution |
@@ -52,29 +66,47 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/e2e.rs` | ignored real-provider integration tests and routing evals |
 | `src/store.rs` | `state.json` + `threads/<id>.jsonl`, atomic writes |
 | `src/chats.rs` | reads Claude Code, Codex, Antigravity and Copilot terminal chats from disk, read-only, for import |
+| `src/search.rs` | finds words inside chats for ⌘K and the phone: reads open threads from memory and the rest from their files, never writes |
 | `src/skills.rs` | `/` menu entries: Claude, Codex, Copilot and Antigravity skills, commands and enabled plugins, cached off the UI thread |
 | `src/git.rs` | changes panel data, staging and discarding hunks, commit, PR via `gh` |
 | `src/github.rs` | what leo reads from GitHub through `gh`: check logs, review comments, issues; marks and caps text strangers wrote |
 | `src/terminal.rs` | egui_term drawer, and the running shells a paired phone can read and type into |
 | `src/ui/mod.rs` | `App` state, shortcuts, frame loop, driver host, notifications |
 | `src/ui/keys.rs` | every keyboard shortcut, its default and the person's changes |
+| `src/ui/anywhere.rs` | shortcuts that work in every app: choosing and holding them, and what each one does |
 | `src/ui/sidebar.rs` | the project bar, the project and thread list, and the fixed sidebar button |
+| `src/ui/peek.rs` | the card beside a thread in the sidebar while the pointer rests on it: what it did, its branch, model and pull requests |
+| `src/ui/peers.rs` | the small line in a chat about another thread: its change or message, what it opens to, and Open thread |
+| `src/ui/popout.rs` | the small window for one thread that stays on top: its state beside the main window, its message box, and sending as another thread |
+| `src/ui/beside.rs` | Open beside: a second chat in the side panel, which of the two chats has the keyboard, and swapping them |
 | `src/ui/carry.rs` | dragging projects and threads in the sidebar: reordering, combining projects and splitting them up |
+| `src/ui/later.rs` | the menu of times, the "Pick a time" card, snoozing from them, and the Send later menu and waiting rows |
 | `src/ui/nav.rs` | back and forward between pages: mouse side buttons and two-finger swipes |
 | `src/ui/limits.rs` | the sidebar's usage button and the Usage window: plan limits, weekly use, tokens |
 | `src/ui/spend.rs` | the Usage window's Cost and Tokens pages |
 | `src/usage_log.rs` | token counts and API-price estimates read from Claude, Codex and Antigravity logs on this Mac |
 | `src/ui/schedules.rs` | the Scheduled tasks tab in Settings, its form and missed-run banners |
 | `src/ui/history.rs` | settled and archived threads, searchable |
-| `src/ui/avatar.rs` | a project's own icon from its folder, or a lettered tile |
+| `src/ui/avatar.rs` | a project's own icon from its folder, a lettered tile, or a stack of blocks for a project that holds several repos |
 | `src/ui/thread.rs` | header, transcript, approvals, child cards |
+| `src/ui/visit.rs` | where a thread opens, and the line above what came while you were away |
 | `src/ui/composer.rs` | composer |
+| `src/ui/drafts.rs` | message drafts kept after quitting, and the question before a secret key is sent |
+| `src/ui/suggest.rs` | the gray suggested message in an empty message box: showing, taking and hiding it |
+| `src/ui/spelling.rs` | red underlines under typos in the message boxes and the menu that fixes them |
 | `src/ui/picker.rs` | model, effort and approvals picker, favorite models |
 | `src/ui/media.rs` | pictures and HTML mockups shown inside replies |
+| `src/ui/chart.rs` | charts in replies: reading a ```chart block's lines and drawing bars, a split total or lines |
+| `src/ui/drawing.rs` | Mermaid diagrams (with `vendor/pele` in QuickJS, for the phone too) and formulas in replies, drawn off the UI thread in theme colors, and the big view |
+| `src/ui/diagram.js` | runs pele on one diagram and turns its CSS into plain SVG attributes |
+| `src/ui/draw.rs` | drawing on a picture: the editor, its marks and undo, and the new picture with the marks burned in |
+| `src/ui/pictures.rs` | a changed picture before and after: reading both versions, sliding between them or showing both |
 | `src/ui/preview.rs` | the Preview tab: a local server or HTML file in a native web view (`src/mac.rs`); pointing at its elements (`src/ui/point.js`) |
 | `src/ui/compare.rs` | "Try two": the pair's comparison page and keeping one attempt |
 | `src/ui/import.rs` | ⌘O picker: new project, local folder, clone and its progress, and making one project from chosen repos |
-| `src/ui/issues.rs` | starting a thread from a GitHub issue or pull request: the picker, the pick above the message, and a pasted link |
+| `src/ui/issues.rs` | starting a thread from a GitHub issue or pull request, or a Linear or Jira ticket: the picker, the pick above the message, and a pasted link |
+| `src/ui/tools.rs` | the Tools section in Settings: the shared tools, their form, and what each agent already has |
+| `src/ui/tickets.rs` | the Tickets section in Settings: connecting Linear and Jira |
 | `src/ui/lists.rs` | the Pull requests and Issues pages: their shared list, search, filters, groups and 60-second refresh |
 | `src/ui/captains.rs` | captains: standing threads with a role; sidebar rows, the create form and the edit page |
 | `src/ui/sprites.rs` | pixel-art captain and crew characters |
@@ -85,6 +117,7 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/task.rs` | the Overview card's steps for the task in hand: build, check, review, fix, merge |
 | `src/ui/repos.rs` | a project that holds several repos: the picked repo behind the Git views, its rows and picker, pull requests from all of them |
 | `src/ui/setup.rs` | a project's setup check: agent instructions, check command, review, Git remote |
+| `src/ui/lines.rs` | which lines an open diff draws: spacing changes hidden, more lines opened around a change; never what Git stages or discards |
 | `src/ui/diff.rs` | diffs in the side panel: unified and split rows, line comments, hunk stage/unstage/discard and undo |
 | `src/ui/review.rs` | a thread's review page: verdict, diffs with comments, fix, ask and dismiss |
 | `src/ui/details.rs` | the Overview card: folder, editor, scripts, branch, PR checks and merge, agents, context, machine load |
@@ -101,10 +134,12 @@ Native desktop app (Rust, eframe/egui 0.35, wgpu) that runs and orchestrates Cla
 | `src/ui/settings.rs` | settings tabs, provider checks |
 | `src/ui/environments.rs` | the Environments tab in Settings: phone access, paired devices, pairing and removal |
 | `src/ui/widgets.rs` | shared widgets: blot, row, keycap, switch, choice, column |
+| `src/ui/updates.rs` | the Update button and its list: agents one at a time, then leo |
 | `src/ui/toast.rs` | toasts |
 | `src/ui/palette.rs` | ⌘K command palette: commands, threads, files, pull requests and issues |
 | `src/theme.rs` | the only place colors, fonts and widget styles are defined |
-| `vendor/egui_commonmark*/` | upstream 0.24.0, patched for chat Markdown: bold weights, letter tracking, bullet size and block spacing |
+| `vendor/egui_commonmark*/` | upstream 0.24.0, patched for chat Markdown: bold weights, letter tracking, bullet size, block spacing and a line break kept where the text has one |
+| `vendor/pele/` | upstream pele 1.13.0 browser build (MIT), which lays out Mermaid diagrams |
 | `tests/fixtures/` | captured provider streams the parsers are tested against |
 
 ## Rules

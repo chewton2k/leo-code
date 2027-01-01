@@ -2,6 +2,43 @@ use super::*;
 
 const FOREIGN: &str = "It works on a pull request from a fork, so it stays in this project";
 
+pub(crate) const LEFT_BEHIND: &str = "in the old folder";
+const COUNTED: usize = 1000;
+
+pub(crate) fn count_files(dir: &Path) -> usize {
+    try_count_files(dir).unwrap_or_default()
+}
+
+pub(crate) fn try_count_files(dir: &Path) -> std::io::Result<usize> {
+    let (mut found, mut dirs) = (0, vec![dir.to_path_buf()]);
+    while let Some(path) = dirs.pop() {
+        let entries = match std::fs::read_dir(&path) {
+            Err(e) if path == dir && e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            result => result?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                dirs.push(entry.path());
+            } else if entry.file_name() != ".DS_Store" {
+                found += 1;
+            }
+            if found >= COUNTED {
+                return Ok(found);
+            }
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) fn files_word(count: usize) -> String {
+    match count {
+        1 => "1 file".into(),
+        COUNTED.. => format!("{COUNTED}+ files"),
+        n => format!("{n} files"),
+    }
+}
+
 pub struct Moved {
     to: String,
     before: Vec<Thread>,
@@ -13,7 +50,7 @@ fn family<'a>(st: &'a State, thread: &str) -> Vec<&'a Thread> {
 
 impl State {
     pub fn movable(&self, t: &Thread) -> bool {
-        !t.project.is_empty() && !t.archived && !t.is_worker() && !t.is_side_chat() && t.captain.is_none() && t.pair.is_none() && !t.walled && !t.fixing() && !t.worktree_pending
+        !t.archived && !t.is_worker() && !t.is_side_chat() && t.captain.is_none() && t.pair.is_none() && !t.walled && !t.fixing() && !t.worktree_pending
     }
 
     pub fn takes_threads(&self, t: &Thread, project: &str) -> bool {
@@ -31,10 +68,6 @@ impl Moved {
 }
 
 impl Core {
-    pub fn move_block(&self, thread: &str, project: &str) -> Option<String> {
-        self.can_move(&self.lock(), thread, project).err()
-    }
-
     fn can_move(&self, st: &State, thread: &str, project: &str) -> Result<(String, String), String> {
         let t = st.thread(thread).ok_or("The thread is gone")?;
         if !st.movable(t) || !st.takes_threads(t, project) {
@@ -54,7 +87,7 @@ impl Core {
             Some("It made a fix that is not on GitHub yet. Push that first.")
         } else if has(|t| t.harness.pull.fix || t.harness.pull.merge) {
             Some("It is watching a pull request. Turn that off first.")
-        } else if has(|t| t.resume_at.is_some() || t.resume_text.is_some() || !t.queue.is_empty()) {
+        } else if has(|t| t.resume_at.is_some() || t.resume_text.is_some() || !t.queue.is_empty() || !t.later.is_empty()) {
             Some("It has a message that is still to be sent. Send or remove it first.")
         } else if has(|t| t.harness.goal.is_some() || t.harness.until.is_some()) {
             Some("It is set to keep working. Turn that off first.")
@@ -68,7 +101,7 @@ impl Core {
         if let Some(why) = stays {
             return Err(why.into());
         }
-        let name = |id: &str| st.project(id).map(|p| p.name.clone()).ok_or("The project is gone");
+        let name = |id: &str| if id.is_empty() { Ok(NO_PROJECT.to_string()) } else { st.project(id).map(|p| p.name.clone()).ok_or("The project is gone") };
         Ok((name(&t.project)?, name(project)?))
     }
 
@@ -86,6 +119,8 @@ impl Core {
             std::iter::once(thread.to_string()).chain(st.side_chats(thread).map(|t| t.id.clone())).collect()
         };
         ids.iter().for_each(|id| self.ensure_loaded(id));
+        let home = self.lock().thread(thread).filter(|t| t.project.is_empty()).and_then(|t| t.cwd.clone());
+        let left = home.map(|home| (count_files(Path::new(&home)), home));
         self.update(|st| {
             let (from, to) = self.can_move(st, thread, project)?;
             if !ids.iter().all(|id| st.thread(id).is_some_and(|t| t.loaded)) {
@@ -99,20 +134,30 @@ impl Core {
                 before.push(t.clone());
                 let started = t.turn > 0 || !t.items.is_empty();
                 if started || t.inherited.is_some() {
-                    let note = format!("This conversation began in another project, {from}, and continues in {to}. The files it edited are in {from}, not in this folder.");
+                    let note = match &left {
+                        Some((_, home)) => format!("This conversation began without a project, in {home}, and continues in {to}. The files it made are in {home}, not in this folder."),
+                        None => format!("This conversation began in another project, {from}, and continues in {to}. The files it edited are in {from}, not in this folder."),
+                    };
                     t.inherited = Some(t.inherited.take().map_or(note.clone(), |old| format!("{note}\n{old}")));
                 }
                 let (provider, model, effort) = (t.provider, t.model.clone(), t.effort.clone());
                 move_to(t, provider, &model, effort.as_deref(), None);
+                t.left = None;
                 t.project = project.to_string();
+                t.approvals = t.approvals.filter(|free| !free);
                 t.name = fresh.unwrap_or_else(|| t.name.clone());
                 (t.cwd, t.worktree_base, t.imported, t.recall) = (None, None, None, None);
-                (t.harness, t.merged, t.settled, t.settled_pull, t.place) = (Harness::default(), false, false, 0, 0);
+                (t.harness, t.merged, t.settled, t.settled_pull, t.place, t.folder) = (Harness::default(), false, false, 0, 0, None);
                 t.touched_paths.clear();
                 t.change_trees.clear();
                 t.items.iter_mut().for_each(|i| i.snapshot = None);
                 if started {
-                    t.items.push(Item::new(Kind::Notice, format!("Moved to {to}. {} continues here with a summary.", provider.spoken())));
+                    let mut notice = Item::new(Kind::Notice, format!("Moved to {to}. {} continues here with a summary.", provider.spoken()));
+                    if let Some((count, home)) = left.as_ref().filter(|(count, _)| *count > 0) {
+                        notice.text.push_str(&format!(" {} {} {LEFT_BEHIND}", files_word(*count), if *count == 1 { "stays" } else { "stay" }));
+                        notice.detail.clone_from(home);
+                    }
+                    t.items.push(notice);
                 }
                 self.settle_move(t);
             }
@@ -127,14 +172,16 @@ impl Core {
             let untouched = |old: &Thread| st.thread(&old.id).is_some_and(|t| {
                 let notice = usize::from(old.turn > 0 || !old.items.is_empty());
                 t.loaded && !t.busy() && t.project == moved.to && t.turn == old.turn && t.items.len() == old.items.len() + notice
+                    && t.later == old.later && (t.approvals == Some(false) || t.approvals == old.approvals.filter(|free| !free))
             });
-            if !moved.before.iter().all(untouched) || !moved.before.iter().all(|old| st.project(&old.project).is_some_and(|p| !p.archived)) {
+            if !moved.before.iter().all(untouched) || !moved.before.iter().all(|old| old.project.is_empty() || st.project(&old.project).is_some_and(|p| !p.archived)) {
                 return Err("The thread has changed since it moved, so it stays".to_string());
             }
             for old in &moved.before {
                 let Some(t) = st.thread_mut(&old.id) else { continue };
                 let rev = t.rev;
-                *t = Thread { rev, touched: t.touched, title: t.title.clone(), pinned: t.pinned, ..old.clone() };
+                let approvals = if t.approvals == Some(false) { t.approvals } else { old.approvals };
+                *t = Thread { rev, touched: t.touched, title: t.title.clone(), pinned: t.pinned, approvals, ..old.clone() };
                 self.settle_move(t);
             }
             self.store.save_meta(st);
@@ -221,6 +268,24 @@ mod tests {
     }
 
     #[test]
+    fn undo_keeps_new_schedules_and_approval_choices_in_their_project() {
+        let Two { core, from, to, _dir } = two();
+        let id = talked(&core, &from, Provider::Claude);
+        core.set_approvals(&id, Some(false));
+        let moved = core.move_thread(&id, &to).unwrap();
+        core.set_approvals(&id, None);
+        assert!(core.undo_move(&moved).is_err());
+        assert_eq!(core.lock().thread(&id).unwrap().approvals, None);
+        core.set_approvals(&id, Some(false));
+        core.send_later(&id, "update notes", vec![], unix_now() + 60, None).unwrap();
+        assert!(core.undo_move(&moved).is_err());
+        let st = core.lock();
+        let t = st.thread(&id).unwrap();
+        assert_eq!(t.project, to);
+        assert_eq!(t.later[0].text, "update notes");
+    }
+
+    #[test]
     fn threads_that_must_stay_are_refused_and_left_alone() {
         let Two { core, from, to, _dir } = two();
         let id = talked(&core, &from, Provider::Claude);
@@ -230,7 +295,7 @@ mod tests {
             assert_eq!(core.lock().thread(&id).unwrap().project, from, "{why}");
         };
         type Change = fn(&mut Thread, bool);
-        let changes: [(&str, Change); 14] = [
+        let changes: [(&str, Change); 15] = [
             ("working", |t, on| t.status = if on { Status::Running } else { Status::Idle }),
             ("asking", |t, on| t.status = if on { Status::WaitingApproval } else { Status::Idle }),
             ("walled", |t, on| t.walled = on),
@@ -243,8 +308,9 @@ mod tests {
             ("merging when ready", |t, on| t.harness.pull.merge = on),
             ("sends again later", |t, on| t.resume_at = on.then_some(i64::MAX)),
             ("a message in line", |t, on| t.queue = if on { vec!["next".into()] } else { vec![] }),
+            ("a message for later", |t, on| t.later = if on { vec![Default::default()] } else { vec![] }),
             ("works until a time", |t, on| t.harness.until = on.then(|| crate::state::Until { at: i64::MAX, started: 0, mission: "x".into(), idle: 0 })),
-            ("on a fork", |t, on| t.harness.from = on.then(|| crate::state::BranchFrom { name: "leo/pr-7".into(), pull: Some(7), fork: true, url: "https://github.com/a/b/pull/7".into() })),
+            ("on a fork", |t, on| t.harness.from = on.then(|| crate::state::BranchFrom { name: "leo/pr-7".into(), pull: Some(7), fork: true, url: "https://github.com/a/b/pull/7".into(), ticket: String::new() })),
         ];
         for (why, change) in changes {
             core.edit(&id, |t| change(t, true));
@@ -255,11 +321,113 @@ mod tests {
         stay(&core, "its agent works");
         core.edit(&worker, |t| t.status = Status::Idle);
         assert!(core.move_thread(&worker, &to).is_err() && core.move_thread(&id, &from).is_err() && core.move_thread(&id, "gone").is_err());
+        core.edit(&id, |t| t.approvals = Some(true));
         let moved = core.move_thread(&id, &to).unwrap();
+        let approvals = || core.lock().thread(&id).unwrap().approvals;
+        assert_eq!(approvals(), None, "running freely was meant for the old project");
+        core.undo_move(&moved).unwrap();
+        assert_eq!(approvals(), Some(true));
+        let moved = core.move_thread(&id, &to).unwrap();
+        core.edit(&id, |t| t.approvals = Some(false));
+        core.undo_move(&moved).unwrap();
+        assert_eq!(approvals(), Some(false), "undo never loosens what was tightened since");
+        let moved = core.move_thread(&id, &to).unwrap();
+        assert_eq!(approvals(), Some(false));
         assert_eq!(core.lock().thread(&worker).unwrap().project, from, "finished agents stay with their files");
         core.edit(&id, |t| t.turn += 1);
         assert!(core.undo_move(&moved).is_err());
         assert_eq!(core.lock().thread(&id).unwrap().project, to, "undo never throws away a newer message");
+    }
+
+    #[test]
+    fn a_thread_without_a_project_works_in_its_own_folder_and_always_asks() {
+        let Two { core, from, _dir, .. } = two();
+        let id = core.new_chat(Provider::Claude, "default");
+        let home = core.store.chat_home(&id);
+        assert!(home.is_dir() && home.starts_with(_dir.0.with_extension(crate::state::CHATS)) && !home.starts_with(core.store.dir()));
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!(thread_dir(&st, t), home.to_string_lossy());
+            assert_eq!(st.place(t), Some((NO_PROJECT, false)));
+            assert!(!st.autonomous(t) && !t.walled && st.movable(t) && st.snoozable(t));
+        }
+        assert!(!core.set_approvals(&id, Some(true)), "it can never run freely");
+        assert!(core.set_approvals(&id, Some(false)));
+        std::fs::remove_dir(&home).unwrap();
+        core.keep_home(&id).unwrap();
+        assert!(home.is_dir(), "a missing folder is made again before a turn");
+
+        let captain = core.new_thread("", Provider::Claude, "default", None);
+        let post = _dir.0.with_extension("captains").join(&captain);
+        std::fs::create_dir_all(&post).unwrap();
+        core.edit(&captain, |t| (t.walled, t.cwd) = (true, Some(post.to_string_lossy().into_owned())));
+        let job = core.new_thread(&from, Provider::Claude, "default", None);
+        core.edit(&job, |t| t.walled = true);
+        let st = core.lock();
+        let real = home.canonicalize().unwrap();
+        for walled in [&captain, &job] {
+            let walls = st.walls(st.thread(walled).unwrap(), core.store.dir());
+            assert!(walls.iter().any(|wall| real.starts_with(wall)), "{walls:?}");
+        }
+    }
+
+    #[test]
+    fn moving_into_a_project_says_which_files_stay_and_undo_brings_the_folder_back() {
+        let Two { core, to, _dir, .. } = two();
+        let id = core.new_chat(Provider::Codex, "default");
+        let home = core.store.chat_home(&id);
+        std::fs::create_dir(home.join("notes")).unwrap();
+        std::fs::write(home.join("answer.md"), "a").unwrap();
+        std::fs::write(home.join("notes/more.md"), "b").unwrap();
+        core.edit(&id, |t| {
+            t.turn = 1;
+            t.items.push(Item::new(Kind::User, "What is a monad"));
+        });
+        let moved = core.move_thread(&id, &to).unwrap();
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!((t.project.as_str(), t.cwd.as_ref()), (to.as_str(), None));
+            let notice = t.items.last().unwrap();
+            assert_eq!(notice.text, format!("Moved to notes. Codex continues here with a summary. 2 files stay {LEFT_BEHIND}"));
+            assert_eq!(notice.detail, home.to_string_lossy());
+        }
+        core.undo_move(&moved).unwrap();
+        {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!((t.project.as_str(), t.cwd.as_deref(), t.items.len()), ("", home.to_str(), 1));
+        }
+        core.move_thread(&id, &to).unwrap();
+        core.delete(&id).unwrap();
+        assert!(home.join("answer.md").is_file(), "files left behind outlive the moved thread");
+    }
+
+    #[test]
+    fn deleting_a_thread_without_a_project_deletes_its_folder() {
+        let Two { core, _dir, .. } = two();
+        let [id, other] = [(); 2].map(|_| core.new_chat(Provider::Claude, "default"));
+        let [home, kept] = [&id, &other].map(|id| core.store.chat_home(id));
+        std::fs::write(home.join("answer.md"), "a").unwrap();
+        core.delete(&id).unwrap();
+        for _ in 0..200 {
+            if !home.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!home.exists() && kept.is_dir());
+    }
+
+    #[test]
+    fn files_are_counted_up_to_a_limit() {
+        let dir = TestDir::new();
+        assert_eq!(count_files(&dir.0.join("gone")), 0);
+        dir.file("one", b"");
+        assert!(try_count_files(&dir.0.join("one")).is_err());
+        dir.file(".DS_Store", b"");
+        assert_eq!((count_files(&dir.0), files_word(1), files_word(2), files_word(COUNTED)), (1, "1 file".into(), "2 files".into(), "1000+ files".into()));
     }
 
     #[test]

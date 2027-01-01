@@ -74,15 +74,14 @@ fn committed_notice(repo: &str, dir: &str, pr: &Pr, made: &str, files: &[String]
         named.push_str(&format!(" and {} more", files.len() - 5));
     }
     let mut said = format!(
-        "Committed the fix for #{} as {} on {} in {dir}. It changes {}. leo has not pushed it. Review it in Git history before you run anything in this folder, then ",
+        "Committed the fix for #{} as {}. It changes {}. Nothing is pushed yet. Look it over in Git history before you run anything in this folder, then ",
         pr.number,
         made.get(..7).unwrap_or(made),
-        pr.branch,
         crate::github::one_line(&named, 300),
     );
-    match crate::git::push_command(repo, pr, made) {
-        Ok(command) => said.push_str(&format!("press Push on the pull request page, or run this in a terminal (it skips Git hooks, which the fix could have changed):\n{command}")),
-        Err(why) => said.push_str(&format!("push {} yourself. {why}.", pr.branch)),
+    match crate::git::remote_of(repo, &pr.url, "(push)") {
+        Ok(_) => said.push_str("press Push on the pull request page. That push skips Git hooks, because the fix could have changed them."),
+        Err(why) => said.push_str(&format!("push {} from {dir} yourself. {why}.", pr.branch)),
     }
     if merge {
         said.push_str("\nMerging when ready was turned off. Turn it on again after you push.");
@@ -956,7 +955,7 @@ mod tests {
             run(&repo, &["config", "user.email", "t@t"]);
             crate::git::pull_worktree_tests::local_github(&repo, &dir.0);
             let url = "https://github.com/orbit/web/pull/42";
-            let from = crate::state::BranchFrom { name: "fix".into(), pull: Some(42), fork: false, url: url.into() };
+            let from = crate::state::BranchFrom { name: "fix".into(), pull: Some(42), fork: false, url: url.into(), ticket: String::new() };
             let (folder, _) = crate::git::add_pull_worktree(&repo, "pr-42", &from).unwrap();
             run(&folder, &["submodule", "--quiet", "update", "--init"]);
             let head = run(&folder, &["rev-parse", "HEAD"]);
@@ -1007,7 +1006,7 @@ mod tests {
         let said = rig.commit(&rig.pr);
         let made = run(&rig.folder, &["rev-parse", "HEAD"]);
         assert_eq!(rig.on_github(), rig.pr.head, "{said}");
-        for part in ["Committed the fix for #42", &made[..7], " on fix in ", &rig.folder, "a.rs, new/b.rs", "has not pushed", "turned off"] {
+        for part in ["Committed the fix for #42", &made[..7], "a.rs, new/b.rs", "Nothing is pushed yet", "press Push", "skips Git hooks", "turned off"] {
             assert!(said.contains(part), "{part}: {said}");
         }
         assert_eq!(run(&rig.folder, &["rev-parse", "HEAD^"]), rig.pr.head);
@@ -1022,15 +1021,6 @@ mod tests {
         let watch = fixed.harness.pull;
         assert_eq!((watch.merge, watch.committed), (false, rig.pr.head.clone()));
         assert!(!rig.core.commit_fix(&rig.id, &rig.folder, &rig.pr), "it is committed once");
-
-        let ran = rig.at("hooked");
-        script(&rig.at("repo/tools/hooks/pre-push"), &format!("touch '{ran}'"));
-        run(&rig.at("repo"), &["config", "core.hooksPath", "tools/hooks"]);
-        let command = said.lines().find(|line| line.starts_with("git -C ")).unwrap();
-        let out = std::process::Command::new("sh").args(["-c", command]).output().unwrap();
-        assert!(out.status.success(), "{command}: {}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(rig.on_github(), made);
-        assert!(!Path::new(&ran).exists(), "the command ran a hook");
     }
 
     #[test]
@@ -1387,7 +1377,7 @@ mod tests {
         let rig = Rig::new();
         rig.write("b.rs");
         let said = rig.commit(&Pr { url: "https://github.com/evil/web/pull/42".into(), ..rig.pr.clone() });
-        assert!(said.contains(" on fix in ") && said.contains("push fix yourself. No remote") && !said.contains("git -C"), "{said}");
+        assert!(said.contains(&format!("push fix from {} yourself. No remote", rig.folder)) && !said.contains("press Push"), "{said}");
     }
 
     #[test]

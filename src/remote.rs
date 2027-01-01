@@ -4,7 +4,8 @@ mod preview;
 mod push;
 mod settings;
 
-use crate::core::Core;
+use crate::core::{Core, snooze};
+use crate::options::Picks;
 use crate::state::*;
 pub use devices::Level;
 #[cfg(test)]
@@ -15,14 +16,14 @@ pub(crate) use envs::tests::{add_mac_for_test as envs_add_mac_for_test, set_stat
 pub use envs::{DesktopAction, DesktopActionKind, DesktopActionResult, LinkedMac, MacSnapshot, MacState, PairError, display_mac_name as envs_display_name};
 pub use push::AlertKind as RemoteAlertKind;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -52,6 +53,7 @@ const FILES_LIST_CAP: usize = 300;
 const FILES_SCAN_CAP: usize = 20_000;
 const FILE_READ_BYTES: usize = 128 * 1024;
 const FILE_READ_LINES: usize = 2_000;
+const FOUND_READ_BYTES: u64 = 1 << 20;
 const FILE_QUERY_CAP: usize = 120;
 const FILE_NAME_CAP: usize = 80;
 const DRAIN_CAP: usize = 256 * 1024;
@@ -64,6 +66,7 @@ const CONNECTIONS: usize = 16;
 const REMEMBERED: usize = 64;
 const IO_LIMIT: Duration = Duration::from_secs(5);
 const REQUEST_LIMIT: Duration = Duration::from_secs(10);
+const PACK_FROM: usize = 1024;
 const UPLOAD_LIMIT: Duration = Duration::from_secs(30);
 const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 const WAIT: Duration = Duration::from_millis(500);
@@ -71,9 +74,11 @@ const HELPER: &str = "leo-tailnet";
 const PREFACE_CAP: usize = 128;
 const FOLDER_CAP: usize = 500;
 const HISTORY_CAP: usize = 100;
+const SEARCH_TIME: Duration = Duration::from_secs(5);
 const NAME_CAP: usize = 100;
 const RESTART_AFTER: Duration = Duration::from_secs(30);
 const SKY_SIZE: [usize; 2] = [224, 384];
+const SKY_PREVIEW: [usize; 2] = [352, 220];
 const TEXT_EXTS: &[&str] = &[
     "txt", "md", "markdown", "json", "csv", "tsv", "log", "yaml", "yml", "toml", "xml",
     "rs", "js", "ts", "jsx", "tsx", "py", "go", "sh", "css", "html", "sql", "diff", "patch",
@@ -100,7 +105,7 @@ struct UploadedFile {
 }
 
 type Icons = HashMap<String, (Instant, Option<Arc<Vec<u8>>>)>;
-type Skies = HashMap<(&'static str, bool), Arc<Vec<u8>>>;
+type Skies = HashMap<(&'static str, bool, bool), Arc<Vec<u8>>>;
 type Totals = HashMap<String, (Instant, bool, Option<(usize, usize)>)>;
 
 #[cfg(test)]
@@ -124,6 +129,9 @@ type GhMock = Arc<dyn Fn(&str, &GhCall<'_>) -> Result<GhReply, String> + Send + 
 
 #[cfg(test)]
 type CheckLogMock = Arc<dyn Fn(&str, &crate::git::Pr, &str) -> Result<crate::github::CheckLog, String> + Send + Sync>;
+
+#[cfg(test)]
+type CheckStepsMock = Arc<dyn Fn(&str, &crate::git::Check) -> Result<crate::github::CheckSteps, String> + Send + Sync>;
 
 #[cfg(test)]
 type PullListMock = Arc<dyn Fn(&str, usize) -> Result<Vec<crate::github::PullInfo>, String> + Send + Sync>;
@@ -183,6 +191,8 @@ pub struct Remote {
     #[cfg(test)]
     check_log_mock: Mutex<Option<CheckLogMock>>,
     #[cfg(test)]
+    check_steps_mock: Mutex<Option<CheckStepsMock>>,
+    #[cfg(test)]
     pull_list_mock: Mutex<Option<PullListMock>>,
     #[cfg(test)]
     pull_view_mock: Mutex<Option<PullViewMock>>,
@@ -226,6 +236,8 @@ impl Remote {
             gh_mock: Mutex::default(),
             #[cfg(test)]
             check_log_mock: Mutex::default(),
+            #[cfg(test)]
+            check_steps_mock: Mutex::default(),
             #[cfg(test)]
             pull_list_mock: Mutex::default(),
             #[cfg(test)]
@@ -341,7 +353,8 @@ fn supervise(core: &Weak<Core>) {
             remote.set_dial_endpoint(helper.dial_endpoint());
             remote.push.ensure_vapid();
             remote.push.drop_muted_remote(&remote.phone_notify_targets());
-            remote.push.dispatch();
+            let quiet = core.in_use() && core.lock().settings.phone_quiet;
+            remote.push.dispatch(quiet, |alert| remote.still_news(&core, alert));
             for cmd in remote.push.drain_commands() {
                 if !helper.send_line(&cmd) {
                     break;
@@ -636,6 +649,8 @@ struct Request {
     /// The level of the phone behind a request another Mac passed on.
     relayed: Option<Level>,
     cookie: String,
+    gzip: bool,
+    known: String,
     body: Vec<u8>,
 }
 
@@ -718,6 +733,19 @@ fn is_upload(request: &Request) -> bool {
     request.method == "POST" && request.path == "/api/attachments"
 }
 
+fn packed(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 3), flate2::Compression::new(4));
+    out.write_all(body).ok()?;
+    out.finish().ok()
+}
+
+fn etag(body: &[u8]) -> String {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hash = DefaultHasher::new();
+    hash.write(body);
+    format!("\"{:016x}\"", hash.finish())
+}
+
 fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: &Peer) {
     if stream.set_nonblocking(false).is_err() || stream.set_write_timeout(Some(IO_LIMIT)).is_err() {
         return;
@@ -725,8 +753,11 @@ fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: &Peer) {
     let deadline = Instant::now() + REQUEST_LIMIT;
     let mut media_path = false;
     let mut set_cookie = String::new();
+    let (mut gzip, mut known, mut fixed) = (false, String::new(), false);
     let reply = match read_head(&mut stream, deadline) {
         Ok((mut request, mut body, length)) => {
+            (gzip, known) = (request.gzip, std::mem::take(&mut request.known));
+            fixed = request.method == "GET" && !request.path.starts_with("/api/");
             media_path = request.path.starts_with("/api/threads/");
             if !core.lock().settings.remote {
                 answer(403, json!({}))
@@ -764,14 +795,30 @@ fn converse(core: &Arc<Core>, mut stream: TcpStream, peer: &Peer) {
         }
         Err(code) => answer(code, json!({})),
     };
-    let (code, kind, body) = reply;
+    let (mut code, kind, mut body) = reply;
     let csp = if kind.starts_with("text/html") && media_path {
         HTML_MEDIA_POLICY
     } else {
         POLICY
     };
+    let mut cache = String::from("no-store\r\n");
+    if fixed && code == 200 {
+        let tag = etag(&body);
+        cache = format!("no-cache\r\nETag: {tag}\r\nVary: Accept-Encoding\r\n");
+        if known == tag {
+            (code, body) = (304, vec![]);
+        }
+    }
+    if gzip
+        && body.len() >= PACK_FROM
+        && (kind.starts_with("text/") || kind.starts_with("application/") || kind == "image/svg+xml")
+        && let Some(small) = packed(&body)
+    {
+        body = small;
+        cache.push_str("Content-Encoding: gzip\r\n");
+    }
     let head = format!(
-        "HTTP/1.1 {code} Leo\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nContent-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n{set_cookie}Connection: close\r\n\r\n",
+        "HTTP/1.1 {code} Leo\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nContent-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: {cache}{set_cookie}Connection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(&body));
@@ -838,6 +885,7 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let mut cookie = String::new();
+    let (mut gzip, mut known) = (false, String::new());
     let (mut token, mut agent, mut file_name, mut thread_id, mut relayed, mut length) = (String::new(), String::new(), String::new(), String::new(), None, 0);
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(400u16)?;
@@ -854,13 +902,17 @@ fn parse_head(head: &str) -> Result<(Request, usize), u16> {
             cookie = value.to_string();
         } else if name.eq_ignore_ascii_case("x-leo-relayed") {
             relayed = Some(serde_json::from_value(json!(value)).unwrap_or(Level::Look));
+        } else if name.eq_ignore_ascii_case("accept-encoding") {
+            gzip = value.split(',').any(|way| way.trim().eq_ignore_ascii_case("gzip"));
+        } else if name.eq_ignore_ascii_case("if-none-match") {
+            known = value.trim_start_matches("W/").to_string();
         } else if name.eq_ignore_ascii_case("content-length") {
             length = value.parse::<usize>().map_err(|_| 413u16)?;
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(400);
         }
     }
-    Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, agent, file_name, thread_id, relayed, cookie, body: vec![] }, length))
+    Ok((Request { method: method.into(), path: path.into(), query: query.into(), token, agent, file_name, thread_id, relayed, cookie, gzip, known, body: vec![] }, length))
 }
 
 fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
@@ -1038,10 +1090,10 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
                 Err(code) => answer(code, json!({})),
             }
         }
-        ("GET", ["api", "threads", id]) => match transcript(core, remote, id, request.query.strip_prefix("rev=")) {
+        ("GET", ["api", "threads", id]) => match transcript(core, remote, id, level, request.query.strip_prefix("rev=")) {
             Some(found) => {
-                if level >= Level::Send && core.lock().thread(id).is_some_and(|t| !t.busy() && t.unread && !t.archived) {
-                    core.set_thread(id, |t| if !t.busy() { t.mark_read() });
+                if level >= Level::Send && core.lock().thread(id).is_some_and(|t| !t.busy() && !t.archived) {
+                    core.mark_seen(id);
                 }
                 answer(200, found)
             }
@@ -1067,6 +1119,10 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             Ok(out) => answer(200, out),
             Err((code, msg)) => answer(code, json!({"error": msg})),
         },
+        ("GET", ["api", "threads", id, "pr", "check-steps"]) => match pr_check_steps_json(core, remote, id, &request.query) {
+            Ok(out) => answer(200, out),
+            Err((code, msg)) => answer(code, json!({"error": msg})),
+        },
         ("GET", ["api", "threads", id, "pulls"]) => match pr_pulls_json(core, remote, id, &request.query) {
             Ok(out) => answer(200, out),
             Err((code, msg)) => answer(code, json!({"error": msg})),
@@ -1080,6 +1136,10 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             Err(code) => answer(code, json!({})),
         },
         ("GET", ["api", "threads", id, "media", item_id, idx]) => match serve_media(core, id, item_id, idx) {
+            Ok((kind, bytes)) => (200, kind, bytes),
+            Err(code) => answer(code, json!({})),
+        },
+        ("GET", ["api", "threads", id, "picture", scope, idx, side]) => match change_picture(core, id, [*scope, *idx, *side], &request.query) {
             Ok((kind, bytes)) => (200, kind, bytes),
             Err(code) => answer(code, json!({})),
         },
@@ -1105,6 +1165,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             let outcome = match body {
                 Err(code) => Err(answer(code, json!({"error": "Invalid JSON request body."}))),
                 Ok(body) => match rest {
+                    ["drawing"] => drawing(&body).map(|out| (200, out)).map_err(reply_err),
                     ["threads", id, "run"] => script_start(core, remote, id, &body, &request.token, peer).map(|()| (202, json!({}))),
                     ["threads", id, "run", "stop"] => script_stop(core, remote, id, &request.token, peer).map(|()| (200, json!({}))),
                     ["threads", id, "preview"] => preview_open(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
@@ -1125,6 +1186,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
                     ["threads", id, "rules"] => save_rule_api(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "rules", "undo"] => undo_rule_api(core, remote, id, &body, &request.token, peer).map(|out| (200, out)),
                     ["threads", id, "jobs", worker, "stop"] => stop_job_api(core, id, worker, peer).map(|()| (202, json!({}))),
+                    ["secrets"] => secrets(&body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
                     ["keep-working"] => set_keep_working(core, &body, ip).map(|out| (200, out)).map_err(reply_err),
                     ["threads", id, action @ ..] => act(core, remote, id, action, &body, ip).map(|()| (202, json!({}))).map_err(|c| answer(c, json!({}))),
                     ["projects", id, "threads"] => begin(core, remote, id, &body, ip).map(|made| (200, made)).map_err(|c| answer(c, json!({}))),
@@ -1132,6 +1194,7 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
                     ["favorites"] => set_favorite(core, &body, ip).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
                     ["folders"] => folders(&remote.home, &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
                     ["history"] => past(&core.lock(), &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
+                    ["search"] => search_chats(core, &body).map(|found| (200, found)).map_err(|c| answer(c, json!({}))),
                     ["push", "status"] => remote.push.status(&body, &fingerprint(&request.token)).map(|out| (200, out)).map_err(|c| answer(c, json!({}))),
                     ["preview", "stop"] => {
                         remote.preview.leave(&fingerprint(&request.token));
@@ -1158,7 +1221,7 @@ fn encode_rgba_png(raw: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn png_of(pixels: &eframe::egui::ColorImage) -> Option<Vec<u8>> {
+pub(crate) fn png_of(pixels: &eframe::egui::ColorImage) -> Option<Vec<u8>> {
     let [width, height] = pixels.size;
     let mut raw = Vec::with_capacity(pixels.pixels.len() * 4);
     for color in &pixels.pixels {
@@ -1168,10 +1231,20 @@ fn png_of(pixels: &eframe::egui::ColorImage) -> Option<Vec<u8>> {
 }
 
 fn project_icon_png(core: &Core, remote: &Remote, project_id: &str) -> Result<Vec<u8>, u16> {
-    let path = {
+    let (path, icon, stack) = {
         let state = core.lock();
-        state.project(project_id).filter(|p| !p.archived).ok_or(404u16)?.path.clone()
+        let project = state.project(project_id).filter(|p| !p.archived).ok_or(404u16)?;
+        (project.path.clone(), project.icon.clone(), project.blocks())
     };
+    if let Some(stack) = stack {
+        return crate::ui::blocks_picture(stack).and_then(|img| png_of(&img)).ok_or(404);
+    }
+    if icon.picture > 0 {
+        return std::fs::read(core.store.icon_path(project_id)).map_err(|_| 404);
+    }
+    if icon.is_tile() {
+        return Err(404);
+    }
     if let Some((at, cached)) = remote.icons.lock().unwrap().get(&path)
         && at.elapsed() < ICON_TTL
     {
@@ -1189,33 +1262,29 @@ fn project_icon_png(core: &Core, remote: &Remote, project_id: &str) -> Result<Ve
 }
 
 pub(crate) fn phone_sky(saved: &str) -> &'static str {
-    match crate::ui::sky_scene(saved) {
-        scene @ ("constellation" | "galaxy" | "moonrise" | "bamboo" | "temple" | "none") => scene,
-        _ => "constellation",
-    }
+    crate::ui::sky_scene(saved)
 }
 
 fn sky_png(remote: &Remote, scene: &str, query: &str) -> Result<Vec<u8>, u16> {
-    let scene = match scene {
-        "constellation" => "constellation",
-        "galaxy" => "galaxy",
-        "moonrise" => "moonrise",
-        "bamboo" => "bamboo",
-        "temple" => "temple",
-        _ => return Err(404),
-    };
+    let known = crate::ui::sky_scene(scene);
+    if known != scene || known == "none" {
+        return Err(404);
+    }
+    let scene = known;
+    let small = query.split('&').any(|part| part == "size=small");
+    let size = if small { SKY_PREVIEW } else { SKY_SIZE };
     let light = query.split('&').any(|part| part == "tone=light");
-    if let Some(cached) = remote.skies.lock().unwrap().get(&(scene, light)) {
+    if let Some(cached) = remote.skies.lock().unwrap().get(&(scene, light, small)) {
         return Ok((**cached).clone());
     }
-    let pixels = crate::ui::sky_render(scene, SKY_SIZE);
+    let pixels = crate::ui::sky_render(scene, size);
     let tint = crate::theme::palette(light).sky;
     let mut raw = Vec::with_capacity(pixels.pixels.len() * 4);
     for color in &pixels.pixels {
         raw.extend_from_slice(&[tint.r(), tint.g(), tint.b(), color.a()]);
     }
-    let png = Arc::new(encode_rgba_png(&raw, SKY_SIZE[0] as u32, SKY_SIZE[1] as u32).ok_or(500u16)?);
-    remote.skies.lock().unwrap().insert((scene, light), png.clone());
+    let png = Arc::new(encode_rgba_png(&raw, size[0] as u32, size[1] as u32).ok_or(500u16)?);
+    remote.skies.lock().unwrap().insert((scene, light, small), png.clone());
     Ok((*png).clone())
 }
 
@@ -1354,8 +1423,12 @@ fn resolve_attachments(core: &Core, remote: &Remote, body: &Value) -> Result<(Ve
     Ok((images, refs))
 }
 
+fn searchable(state: &State, t: &Thread) -> bool {
+    !state.in_side_chat(t) && state.place(t).is_some_and(|(_, closed)| !closed)
+}
+
 fn shown(state: &State, t: &Thread) -> bool {
-    !t.archived && !state.in_side_chat(t) && state.place(t).is_some_and(|(_, closed)| !closed)
+    !t.archived && searchable(state, t)
 }
 
 fn visible<'a>(state: &'a State, id: &str) -> Option<&'a Thread> {
@@ -1400,13 +1473,16 @@ fn providers_json(state: &State) -> Vec<Value> {
             let models = valid_models(state, p);
             let default_model = default_model_for(state, p, &models);
             let default_effort = default_effort_for(state, p, &default_model);
-            let rows = |model: &str| -> Vec<Value> { state.efforts(p, model).iter().map(|e| json!({"id": e, "label": effort_label(e)})).collect() };
+            let rows = |model: &str| -> Vec<Value> { state.offer(p, model).efforts.iter().map(|e| json!({"id": e.id, "label": e.label})).collect() };
             let model_rows: Vec<Value> = models
                 .iter()
-                .map(|(id, label)| match p {
-                    Provider::Copilot => json!({"id": id, "label": label, "efforts": rows(id),
-                        "defaultEffort": default_effort_for(state, p, id).or_else(|| crate::copilot::reasoning(state, id)?.1.clone())}),
-                    _ => json!({"id": id, "label": label}),
+                .map(|(id, label)| {
+                    let default = Some(state.fit_effort(p, id, default_effort_for(state, p, id).as_deref().unwrap_or_default())).filter(|e| !e.is_empty());
+                    let mut row = json!({"id": id, "label": label, "efforts": rows(id), "defaultEffort": default, "options": options_json(state, p, id)});
+                    if state.settings.left_out(p, id) {
+                        row["hidden"] = json!(true);
+                    }
+                    row
                 })
                 .collect();
             let effort_rows = rows("");
@@ -1424,6 +1500,26 @@ fn providers_json(state: &State) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+fn options_json(state: &State, provider: Provider, model: &str) -> Vec<Value> {
+    let last = state.last_picks(model);
+    let extras = state.offer(provider, model).extras.into_iter().filter(|extra| extra.choices.len() != 1);
+    extras
+        .map(|extra| {
+            let value = extra.value(&last);
+            let choices: Vec<Value> = extra.choices.iter().map(|c| json!({"id": c.id, "label": c.label})).collect();
+            json!({"id": extra.id, "label": extra.label, "choices": choices, "default": extra.default, "value": value})
+        })
+        .collect()
+}
+
+fn validate_options(state: &State, provider: Provider, model: &str, options: Option<&Value>) -> Result<Option<Picks>, u16> {
+    let Some(options) = options.filter(|v| !v.is_null()) else { return Ok(None) };
+    let picks: Picks = serde_json::from_value(options.clone()).map_err(|_| 400u16)?;
+    let extras = state.offer(provider, model).extras;
+    let known = picks.iter().all(|(id, value)| extras.iter().any(|extra| extra.id == *id && extra.accepts(value)));
+    known.then_some(Some(picks)).ok_or(400)
 }
 
 fn validate_choice(state: &State, provider: Provider, model: Option<&str>, effort: Option<&Value>, require_model: bool) -> Result<(String, Option<String>), u16> {
@@ -1452,12 +1548,13 @@ fn summary(state: &State, t: &Thread) -> Value {
     let (art, who) = State::persona(t).map_or_else(|| (t.name.clone(), call_sign(&t.name)), |c| (c.sprite.clone(), c.name.clone()));
     let (group, status_label) = crate::ui::agent_classify(state, t);
     let progress = t.harness.progress();
-    json!({
+    let (now, until) = (crate::core::unix_now(), t.snooze.map(|s| s.until));
+    let mut row = json!({
         "id": t.id,
         "parent": t.parent,
         "home": captain.and_then(|c| c.home.as_deref()),
         "project": t.project,
-        "title": if t.title.is_empty() { &t.name } else { &t.title },
+        "title": masked(&[], if t.title.is_empty() { &t.name } else { &t.title }),
         "provider": t.provider.short_label(),
         "providerId": t.provider.name(),
         "engine": t.provider.name(),
@@ -1466,16 +1563,25 @@ fn summary(state: &State, t: &Thread) -> Value {
         "effort": t.effort,
         "effortLabel": t.effort.as_deref().map(effort_label),
         "walled": t.walled,
+        "approvals": state.approval_word(t),
+        "canAsk": !t.walled && !t.is_worker() && !t.project.is_empty(),
         "auto": t.auto,
         "archived": t.archived,
         "settled": t.settled,
         "canSettle": t.can_fold(),
+        "snoozed": until.map(|at| snooze::short_label(now, at)),
+        "snoozedUntil": until.map(|at| snooze::long_label(now, at)),
         "closed": state.place(t).is_some_and(|(_, closed)| closed),
         "status": t.status,
         "group": group.key(),
         "groupLabel": group.heading(),
-        "statusLabel": if t.settled && !t.archived && !t.busy() { "Settled" } else { status_label },
-        "activity": crate::ui::agent_activity(t),
+        "statusLabel": match t.snooze {
+            _ if t.archived || t.busy() => status_label,
+            _ if t.settled => "Settled",
+            Some(_) => "Snoozed",
+            None => status_label,
+        },
+        "activity": masked_approval(&crate::ui::agent_activity(t)),
         "lastActive": t.last_active,
         "branch": t.cwd.as_deref().filter(|cwd| cwd.contains("/.leo/worktrees/")).map(|cwd| state.branch_of(cwd)),
         "stepsDone": progress.map(|(done, _)| done),
@@ -1486,10 +1592,14 @@ fn summary(state: &State, t: &Thread) -> Value {
         "who": who,
         "captain": captain.filter(|_| State::is_captain_lead(t)).map(|c| json!({"name": c.name, "role": c.role, "chief": c.chief})),
         "pinned": t.pinned,
+        "folderId": state.folder_of(t).map(|f| &f.id),
         "turn": t.turn,
         "keepWorking": keep_working_eligible(state, t).then(|| thread_keep_mode(t)).flatten(),
         "keepWorkingAt": keep_working_eligible(state, t).then(|| t.harness.until.as_ref().map(|u| u.at)).flatten(),
-    })
+    });
+    row["options"] = json!(state.picks_for(t));
+    row["refused"] = json!(state.refused(t));
+    row
 }
 
 fn keep_working_eligible(state: &State, t: &Thread) -> bool {
@@ -1706,6 +1816,7 @@ fn usage_json(state: &State, core: &Core) -> Value {
         "updatedAt": core.plan_updated(),
         "refreshing": refreshing,
         "failed": failed,
+        "showUsed": state.settings.limits_used,
         "providers": providers,
     })
 }
@@ -1722,6 +1833,9 @@ fn set_favorite(core: &Core, body: &Value, peer: IpAddr) -> Result<Value, u16> {
         let models = valid_models(&state, provider);
         if !models.iter().any(|(id, _)| id == model) {
             return Err(400);
+        }
+        if favorite && state.settings.hidden(provider, model) {
+            return Err(409);
         }
         (model.to_string(), favorite)
     };
@@ -1801,35 +1915,66 @@ fn plan_offer_json(state: &State, signed: [bool; Provider::ALL.len()], t: &Threa
     })
 }
 
-fn opened(core: &Arc<Core>, remote: &Remote, state: &State, signed: [bool; Provider::ALL.len()], t: &Thread) -> Value {
+fn words(level: Level, text: &str) -> String {
+    let text = crate::github::shown(text);
+    if level == Level::Look { masked(&[], &text) } else { text.to_string() }
+}
+
+fn opened(core: &Arc<Core>, remote: &Remote, state: &State, signed: [bool; Provider::ALL.len()], t: &Thread, level: Level) -> Value {
     let workers = state.descendants(&t.id).iter().filter(|w| state.thread(w).is_some_and(Thread::busy)).count();
     let cwd = crate::state::thread_dir(state, t);
     let home = std::env::var("HOME").unwrap_or_default();
     let folder = if cwd.is_empty() {
         String::new()
     } else if t.project.is_empty() {
-        "Captain's folder".into()
+        if t.walled { "Captain's folder" } else { crate::state::NO_PROJECT }.into()
     } else if t.cwd.is_some() {
         std::path::Path::new(&cwd).file_name().map_or_else(|| cwd.clone(), |n| n.to_string_lossy().into_owned())
     } else {
         crate::ui::tilde(&cwd, &home)
     };
-    let (has_repo, totals) = cached_totals(core, remote, &cwd);
+    let (has_repo, totals) = if t.project.is_empty() { (false, None) } else { cached_totals(core, remote, &cwd) };
     let mut out = summary(state, t);
     out["busy"] = json!(t.busy() || t.harness.measuring);
     out["workers"] = json!(workers);
-    out["queue"] = json!(t.queue);
+    out["queue"] = t.queue.iter().map(|text| words(level, text)).collect();
+    if !t.later.is_empty() {
+        let now = crate::core::unix_now();
+        out["later"] = t.later.iter().map(|later| {
+            let (when, held) = crate::ui::later_when(state, t, later, now);
+            json!({"id": later.id, "text": words(level, &later.text), "when": when, "held": held})
+        }).collect();
+    }
+    if state.sends_later(t) && state.settings.prefs(t.provider).enabled {
+        out["laterTimes"] = later_times(state, t).into_iter().map(|(name, at, _)| json!({"name": name, "at": crate::core::snooze::short_label(crate::core::unix_now(), at)})).collect();
+    }
     out["hasRepo"] = json!(has_repo);
     out["hasFolder"] = json!(!cwd.is_empty());
     out["canRun"] = json!(!t.walled && state.project(&t.project).is_some());
     out["folder"] = json!(folder);
     out["contextTokens"] = json!(t.context_tokens);
     out["contextWindow"] = json!(t.effective_context_window());
+    let tokens = state.used_tokens(&t.id);
+    let used = core.used(&t.id).filter(|used| used.tokens == tokens).unwrap_or(crate::usage_log::Used { tokens, ..Default::default() });
+    let lines = crate::ui::used_lines(&used).into_iter().map(|(name, tokens, price)| [Some(format!("{name} {tokens}")), price].into_iter().flatten().collect::<Vec<_>>().join(" · "));
+    out["used"] = json!(lines.collect::<Vec<_>>());
+    if state.snoozable(t) && t.snooze.is_none() {
+        let now = crate::core::unix_now();
+        out["snoozeWaits"] = json!(state.needs_answer(&t.id));
+        out["snoozeTimes"] = snooze::times(now).into_iter().map(|(name, at)| json!({"name": name, "at": snooze::clock(at), "until": snooze::long_label(now, at)})).collect();
+    }
+    if state.fileable(t) && !t.settled && !t.archived && t.snooze.is_none() {
+        out["folders"] = state.folders.iter().filter(|f| f.project == t.project).map(|f| json!({"id": f.id, "name": f.name})).collect();
+    }
     out["scriptRunning"] = json!(core.script_run(&t.id).is_some_and(|r| r.running()));
     out["changes"] = totals.map_or(Value::Null, |(added, removed)| json!({"added": added, "removed": removed}));
     out["planOffer"] = plan_offer_json(state, signed, t);
     let open = shown(state, t);
     out["crew"] = state.crew(&t.id).filter(|c| if open { shown(state, c) } else { readable(state, &c.id).is_some() }).map(|c| summary(state, c)).collect();
+    if t.loaded {
+        let met: BTreeSet<&str> = t.items.iter().filter_map(|i| Some(i.peer.as_ref()?.thread.as_str())).collect();
+        out["peers"] = met.into_iter().filter_map(|id| Some(summary(state, readable(state, id)?))).collect();
+    }
     let jobs = jobs_json(core, state, t);
     if !jobs.is_empty() {
         out["jobs"] = json!(jobs);
@@ -2061,8 +2206,9 @@ fn listing(state: &State, level: Level) -> Value {
     let row = |t: &Thread| {
         let mut row = summary(state, t);
         row["muted"] = json!(state.muted(t));
-        row["stopped"] = json!(push::ended_by_person(t));
+        row["stopped"] = json!(crate::core::ended_by_person(t));
         row["held"] = json!(held.contains(t.id.as_str()));
+        row["read"] = json!(!t.busy() && !t.unread && t.turn > 0 && t.read_turn >= t.turn);
         row["canRetry"] = json!(phone_retryable(t) && state.settings.prefs(t.provider).enabled);
         if level == Level::Approve && t.status == Status::WaitingApproval
             && let Some(i) = t.items.iter().rev().find(|i| waiting(i))
@@ -2074,11 +2220,16 @@ fn listing(state: &State, level: Level) -> Value {
         row
     };
     let threads: Vec<Value> = state.threads.iter().rev().filter(|t| shown(state, t)).map(row).collect();
-    let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| json!({"id": p.id, "name": state.full_name(p), "worktree": !p.holds_repos && state.starts_in_copy(&p.id)})).collect();
+    let projects: Vec<Value> = state.projects.iter().filter(|p| !p.archived).map(|p| {
+        let (letters, tint) = p.tile();
+        let icon = if p.icon.is_tile() { "tile".into() } else if let Some(stack) = p.blocks() { format!("stack-{stack}") } else if p.icon.picture > 0 { p.icon.picture.to_string() } else { String::new() };
+        json!({"id": p.id, "name": state.full_name(p), "letters": letters, "tint": tint, "icon": icon, "worktree": !p.holds_repos && state.starts_in_copy(&p.id)})
+    }).collect();
     json!({
         "api": 1,
         "threads": threads,
         "projects": projects,
+        "folders": state.folders.iter().map(|f| json!({"id": f.id, "name": f.name, "project": f.project})).collect::<Vec<_>>(),
         "providers": providers_json(state),
         "favorites": state.settings.favorite_models,
         "provider": state.settings.provider().name(),
@@ -2089,9 +2240,16 @@ fn listing(state: &State, level: Level) -> Value {
         "accent": crate::theme::accent_id(&state.settings.accent),
         "theme": state.settings.theme,
         "reduceMotion": state.settings.reduce_motion,
+        "diffBlue": state.settings.diff_blue,
         "keepWorking": keep_working_json(state),
         "steerMidTurn": state.settings.steer_mid_turn,
     })
+}
+
+fn secrets(body: &Value) -> Result<Value, u16> {
+    let text = body["text"].as_str().ok_or(400u16)?;
+    let found: BTreeSet<&str> = crate::memory::find_secrets(text).into_iter().map(|range| &text[range]).collect();
+    Ok(json!({"secrets": found.into_iter().map(|key| json!({"text": key, "label": crate::memory::secret_label(key)})).collect::<Vec<_>>()}))
 }
 
 fn past(state: &State, body: &Value) -> Result<Value, u16> {
@@ -2125,11 +2283,37 @@ fn past(state: &State, body: &Value) -> Result<Value, u16> {
     }))
 }
 
+fn search_chats(core: &Core, body: &Value) -> Result<Value, u16> {
+    let query = body["query"].as_str().filter(|query| query.len() <= 400).ok_or(400u16)?;
+    if query.trim().chars().count() < crate::search::LEAST {
+        return Ok(json!({"chats": []}));
+    }
+    let began = Instant::now();
+    let scope = crate::search::Scope {
+        allowed: searchable,
+        mask: Some(|text| masked(&[], text)),
+        stop: &|| began.elapsed() > SEARCH_TIME,
+    };
+    let hits = crate::search::chats(core, query, &scope);
+    let st = core.lock();
+    let chats: Vec<Value> = hits.into_iter().filter_map(|hit| {
+        let t = st.thread(&hit.thread).filter(|t| searchable(&st, t))?;
+        let mut thread = summary(&st, t);
+        thread["place"] = json!(st.place(t)?.0);
+        Some(json!({"thread": thread, "line": hit.line, "count": hit.count}))
+    }).collect();
+    Ok(json!({"chats": chats}))
+}
+
 fn waiting(i: &Item) -> bool {
     matches!(i.kind, Kind::Approval { answer: None, .. })
 }
 
-fn item(provider: Provider, i: &Item) -> Value {
+fn masked_approval(text: &str) -> String {
+    if push::carries_credential(text) { HIDDEN.into() } else { masked(&[], text) }
+}
+
+fn item(provider: Provider, i: &Item, level: Level) -> Value {
     let open = waiting(i);
     let (approval, answer) = match i.kind {
         Kind::Approval { answer, .. } => (true, answer),
@@ -2143,7 +2327,16 @@ fn item(provider: Provider, i: &Item) -> Value {
         Kind::Review { by, state } | Kind::Opinion { by, state } => (Some(by.name()), Some(*state)),
         _ => (None, None),
     };
-    let questions = if open { i.questions() } else { None };
+    let restricted = approval && level != Level::Approve;
+    let mut questions = if open { i.questions() } else { None };
+    if restricted && let Some(questions) = &mut questions {
+        for question in questions {
+            question.question = masked_approval(&question.question);
+            for (label, note) in &mut question.options {
+                (*label, *note) = (masked_approval(label), masked_approval(note));
+            }
+        }
+    }
     let opinion = matches!(i.kind, Kind::Opinion { .. }).then(|| {
         let o = i.opinion();
         json!({
@@ -2158,7 +2351,7 @@ fn item(provider: Provider, i: &Item) -> Value {
         Kind::Review { by, state } => {
             let data = i.review();
             let (file_count, added, removed) = data.totals();
-            let first = data.comments.first();
+            let first = data.comments.iter().find(|f| !is_secret_path(&f.path));
             let [critical, high, medium, low] = data.counts();
             let error = if *state == Reviewed::Failed {
                 truncate(i.detail.lines().next().unwrap_or_default().trim(), 400)
@@ -2169,7 +2362,7 @@ fn item(provider: Provider, i: &Item) -> Value {
                 "by": by.name(),
                 "byLabel": by.short_label(),
                 "running": false,
-                "summary": data.summary,
+                "summary": masked(&[], &data.summary),
                 "files": file_count,
                 "added": added,
                 "removed": removed,
@@ -2178,26 +2371,49 @@ fn item(provider: Provider, i: &Item) -> Value {
                 "risks": medium,
                 "notes": low,
                 "comments": data.comments.len(),
-                "firstTitle": first.map_or("", |f| f.title.as_str()),
-                "firstNote": first.map_or("", |f| f.note.as_str()),
+                "firstTitle": masked(&[], first.map_or("", |f| f.title.as_str())),
+                "firstNote": masked(&[], first.map_or("", |f| f.note.as_str())),
                 "error": error,
             }))
         }
         _ => None,
     };
-    let (text, detail) = if open { (i.text.clone(), i.detail.clone()) } else { (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP)) };
+    let edit = crate::asked::Edit::on(i).map(crate::asked::Edit::masked);
+    let paths = tool_paths(i);
+    let live = !i.done && i.is_command() && i.running.is_some_and(|running| running.output);
+    let signed_out = i.kind == Kind::Notice && i.peer.is_none() && crate::core::signed_out(&i.text);
+    let (text, detail) = if signed_out {
+        (format!("{} is signed out. Sign in on your Mac.", provider.spoken()), String::new())
+    } else if restricted {
+        let detail = if edit.as_ref().is_some_and(|edit| edit.files.iter().any(|f| is_secret_path(&f.path))) {
+            HIDDEN.into()
+        } else {
+            masked_approval(&i.detail)
+        };
+        (masked_approval(&i.text), detail)
+    } else if open {
+        (i.text.clone(), i.detail.clone())
+    } else if approval || matches!(i.kind, Kind::Tool | Kind::Check { .. }) {
+        (truncate(&masked(&[], &crate::github::shown(&i.text)), TEXT_CAP), tool_output(&masked(&paths, &i.detail), live))
+    } else {
+        (truncate(&words(level, &i.text), TEXT_CAP), truncate(&if level == Level::Look { masked(&[], &i.detail) } else { i.detail.clone() }, DETAIL_CAP))
+    };
     let detail = if questions.is_some() || opinion.is_some() || review.is_some() { String::new() } else { detail };
     json!({
         "id": i.id,
         "kind": i.role(),
         "text": text,
         "detail": detail,
-        "diff": truncate(&i.diff, DETAIL_CAP),
+        "diff": if approval { String::new() } else { truncate(&masked(&paths, &i.diff), DETAIL_CAP) },
+        "edit": edit,
         "dispatch": i.dispatch,
         "done": i.done,
+        "seconds": i.running.filter(|_| !i.done && i.is_command()).map(|running| running.since.elapsed().as_secs()),
+        "live": live,
         "attachments": i.attachments.len(),
         "failed": i.kind == Kind::Tool && i.failed(provider),
         "thread": child,
+        "peer": i.peer,
         "reviewBy": review_by,
         "reviewState": review_state,
         "review": review,
@@ -2211,6 +2427,22 @@ fn item(provider: Provider, i: &Item) -> Value {
         "waiting": open,
         "answer": answer,
     })
+}
+
+fn tool_output(raw: &str, live: bool) -> String {
+    let plain = crate::compact::strip_ansi(raw);
+    let lines: Vec<&str> = plain.lines().collect();
+    let key_tail = lines
+        .iter()
+        .position(|line| crate::memory::private_key_marker(line, "-----END "))
+        .filter(|end| !lines[..*end].iter().any(|line| crate::memory::private_key_marker(line, "-----BEGIN ")))
+        .map_or(0, |end| end + 1);
+    let (shown, _) = redact_secret_lines(lines[key_tail..].to_vec());
+    let shown = format!("{}{}", if key_tail > 0 { "[redacted: looks like a secret]\n" } else { "" }, shown.join("\n"));
+    if live {
+        return shown[shown.ceil_char_boundary(shown.len().saturating_sub(DETAIL_CAP))..].to_string();
+    }
+    truncate(&shown, DETAIL_CAP)
 }
 
 fn recent(items: &[Item]) -> Vec<Item> {
@@ -2272,7 +2504,21 @@ fn media_refs(state: &State, t: &Thread, i: &Item) -> Vec<MediaRef> {
             out.push(MediaRef { path, name: label, is_html, attachment: false });
         }
     }
+    if i.kind == Kind::Tool {
+        for picture in &i.pictures {
+            let path = PathBuf::from(&picture.path);
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image").to_string();
+            out.push(MediaRef { path, name, is_html: false, attachment: false });
+        }
+    }
     out
+}
+
+fn path_mark(path: &Path) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    format!("{:x}", hasher.finish())
 }
 
 fn media_json(refs: &[MediaRef]) -> Vec<Value> {
@@ -2284,6 +2530,7 @@ fn media_json(refs: &[MediaRef]) -> Vec<Value> {
                 "kind": if entry.is_html { "html" } else { "image" },
                 "name": entry.name,
                 "attachment": entry.attachment,
+                "same": path_mark(&entry.path),
             })
         })
         .collect()
@@ -2300,10 +2547,17 @@ fn mime_matching_bytes(expected: &str, bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+fn drawing(body: &Value) -> Result<Value, (u16, String)> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let source = body["source"].as_str().ok_or((400, String::new()))?;
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    crate::ui::diagram_svg(source, body["light"] == true).map(|svg| json!({"svg": svg})).map_err(|note| (422, note.into()))
+}
+
 fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(&'static str, Vec<u8>), u16> {
     let idx: usize = idx.parse().map_err(|_| 400u16)?;
     core.ensure_loaded(id);
-    let (entry, walled, walls, attachments_dir) = {
+    let (entry, pinned, walled, plan, attachments_dir) = {
         let state = core.lock();
         let t = readable(&state, id).ok_or(404u16)?;
         let item = t.items.iter().find(|it| it.id == item_id).ok_or(404u16)?;
@@ -2312,17 +2566,18 @@ fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(
             return Err(404);
         }
         let entry = refs.swap_remove(idx);
-        let walls = if t.walled { state.walls(t, core.store.dir()) } else { vec![] };
+        let plan = t.walled.then(|| state.wall_plan(t, core.store.dir()));
         let attachments_dir = if t.walled { core.store.dir().join("attachments").canonicalize().ok() } else { None };
-        (entry, t.walled, walls, attachments_dir)
+        (entry, item.kind == Kind::Tool, t.walled, plan, attachments_dir)
     };
+    let walls = plan.map(crate::state::WallPlan::find).unwrap_or_default();
     let declared = media_kind_of(&entry.path).ok_or(403u16)?;
     if entry.attachment && declared == "html" {
         return Err(403);
     }
     let real = entry.path.canonicalize().map_err(|_| 404u16)?;
     let meta = std::fs::metadata(&real).map_err(|_| 404u16)?;
-    if !meta.is_file() {
+    if !meta.is_file() || pinned && real != entry.path {
         return Err(403);
     }
     let actual = media_kind_of(&real).ok_or(403u16)?;
@@ -2353,15 +2608,15 @@ fn serve_media(core: &Arc<Core>, id: &str, item_id: &str, idx: &str) -> Result<(
     Ok((mime, bytes))
 }
 
-fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) -> Option<Value> {
+fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, level: Level, since: Option<&str>) -> Option<Value> {
     let signed = core.signed_in();
-    let revision = |t: &Thread| format!("{}-{}", remote.run, t.rev);
+    let revision = |t: &Thread| format!("{}-{}-{level:?}", remote.run, t.rev);
     {
         let state = core.lock();
         let t = readable(&state, id)?;
         if since == Some(revision(t).as_str()) {
             return Some(json!({
-                "thread": opened(core, remote, &state, signed, t),
+                "thread": opened(core, remote, &state, signed, t, level),
                 "rev": since,
                 "items": null,
                 "background": phone_sky(&state.settings.background),
@@ -2379,7 +2634,7 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) 
             .into_iter()
             .enumerate()
             .map(|(at, i)| {
-                let mut val = item(provider, &i);
+                let mut val = item(provider, &i, level);
                 if matches!(i.kind, Kind::Check { state: Checked::Running, .. }) && !core.checking(&i.id) {
                     val["check"]["state"] = json!(Checked::Stopped);
                 }
@@ -2398,11 +2653,11 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, since: Option<&str>) 
             })
             .collect();
         (
-            opened(core, remote, &state, signed, t),
+            opened(core, remote, &state, signed, t, level),
             phone_sky(&state.settings.background),
             revision(t),
             rendered,
-            crate::core::checks::shown_ran_checks(t).into_iter().map(|r| json!({"command": r.command, "output": truncate(r.output, DETAIL_CAP), "failed": r.failed, "stale": r.stale})).collect::<Vec<_>>(),
+            crate::core::checks::shown_ran_checks(t).into_iter().map(|r| json!({"command": masked(&[], r.command), "output": tool_output(r.output, false), "failed": r.failed, "stale": r.stale})).collect::<Vec<_>>(),
             opinions,
             reviews,
         )
@@ -2465,6 +2720,15 @@ fn gh_check_log(remote: &Remote, cwd: &str, pr: &crate::git::Pr, name: &str) -> 
     }
     let _ = remote;
     crate::github::check_log(cwd, pr, name)
+}
+
+fn gh_check_steps(remote: &Remote, cwd: &str, pr: &crate::git::Pr, check: &crate::git::Check) -> Result<crate::github::CheckSteps, String> {
+    #[cfg(test)]
+    if let Some(mock) = remote.check_steps_mock.lock().unwrap().clone() {
+        return mock(cwd, check);
+    }
+    let _ = remote;
+    crate::github::check_steps(cwd, pr, check)
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {
@@ -2556,7 +2820,7 @@ pub(crate) fn is_secret_name(name: &str) -> bool {
     EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) || crate::memory::looks_secret(name)
 }
 
-fn is_secret_rel_path(rel: &Path) -> bool {
+pub(crate) fn is_secret_rel_path(rel: &Path) -> bool {
     rel.components().any(|part| match part {
         Component::Normal(name) => name.to_str().is_none_or(is_secret_name),
         _ => false,
@@ -2567,13 +2831,35 @@ fn in_walls(real: &Path, walls: &[PathBuf]) -> bool {
     walls.iter().any(|w| real.starts_with(w))
 }
 
-fn redact_secret_lines(lines: Vec<&str>) -> (Vec<String>, bool) {
+pub(crate) const HIDDEN: &str = "Values hidden. Open on your Mac to see them.";
+
+pub(crate) fn is_secret_path(path: &str) -> bool {
+    is_secret_rel_path(Path::new(path))
+}
+
+pub(crate) fn masked(paths: &[&str], text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    if paths.iter().any(|path| is_secret_path(path)) {
+        return HIDDEN.into();
+    }
+    redact_secret_lines(text.split('\n').collect()).0.join("\n")
+}
+
+fn tool_paths(item: &Item) -> Vec<&str> {
+    let (verb, rest) = item.text.split_once(' ').unwrap_or_default();
+    let on_file = item.kind == Kind::Tool && matches!(verb, "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "NotebookRead");
+    if on_file { rest.split(", ").collect() } else { vec![] }
+}
+
+pub(crate) fn redact_secret_lines(lines: Vec<&str>) -> (Vec<String>, bool) {
     let mut out = Vec::with_capacity(lines.len());
     let mut in_key = false;
     let mut redacted = false;
     for line in lines {
-        let starts_key = line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----");
-        let ends_key = line.contains("-----END ") && line.contains("PRIVATE KEY-----");
+        let starts_key = crate::memory::private_key_marker(line, "-----BEGIN ");
+        let ends_key = crate::memory::private_key_marker(line, "-----END ");
         if starts_key {
             in_key = true;
         }
@@ -2598,9 +2884,13 @@ struct ThreadFolder {
 }
 
 fn thread_folder(core: &Core, id: &str) -> Result<ThreadFolder, (u16, String)> {
-    let state = core.lock();
-    let t = readable(&state, id).ok_or((404, "Thread not found.".into()))?;
-    let raw_cwd = crate::state::thread_dir(&state, t);
+    let (title, raw_cwd, plan, readonly) = {
+        let state = core.lock();
+        let t = readable(&state, id).ok_or((404, "Thread not found.".into()))?;
+        let title = if t.title.is_empty() { t.name.clone() } else { t.title.clone() };
+        let closed = state.place(t).is_some_and(|(_, closed)| closed);
+        (title, crate::state::thread_dir(&state, t), state.wall_plan(t, core.store.dir()), t.archived || closed)
+    };
     if raw_cwd.is_empty() {
         return Err((404, "This thread has no folder.".into()));
     }
@@ -2608,16 +2898,9 @@ fn thread_folder(core: &Core, id: &str) -> Result<ThreadFolder, (u16, String)> {
     if !cwd.is_dir() {
         return Err((404, "This thread's folder is not available.".into()));
     }
-    let mut walls = state.walls(t, core.store.dir());
+    let mut walls = plan.find();
     walls.extend(private_paths(core.store.dir(), &cwd, vec![]));
-    let title = if t.title.is_empty() { t.name.clone() } else { t.title.clone() };
-    let closed = state.place(t).is_some_and(|(_, closed)| closed);
-    Ok(ThreadFolder {
-        title,
-        cwd,
-        walls,
-        readonly: t.archived || closed,
-    })
+    Ok(ThreadFolder { title, cwd, walls, readonly })
 }
 
 fn is_git_work_tree(cwd: &str) -> bool {
@@ -2905,6 +3188,32 @@ fn list_files_walk(folder: &ThreadFolder, dir_rel: &Path, query: &str) -> Result
     Ok((entries, more))
 }
 
+fn found_lines(folder: &ThreadFolder, words: &str) -> (Vec<Value>, bool) {
+    if words.chars().count() < 3 {
+        return (vec![], false);
+    }
+    let found = crate::git::grep(&folder.cwd.to_string_lossy(), words, Duration::from_secs(5), &AtomicBool::new(false));
+    let needle = words.to_lowercase();
+    let (mut shown, mut lines) = (String::new(), Vec::new());
+    let mut out = Vec::new();
+    for hit in found.hits {
+        if shown != hit.path {
+            let text = safe_canonical_child(folder, Path::new(&hit.path)).and_then(|_| crate::graph::read_inside(&folder.cwd, &hit.path, FOUND_READ_BYTES));
+            lines = text.map_or(vec![], |text| redact_secret_lines(text.split('\n').collect()).0);
+            shown.clone_from(&hit.path);
+        }
+        let Some(line) = hit.line.checked_sub(1).and_then(|at| lines.get(at)).filter(|line| line.to_lowercase().contains(&needle)) else { continue };
+        out.push(json!({
+            "path": hit.path,
+            "name": file_name_str(&hit.path),
+            "dir": parent_dir_str(&hit.path),
+            "line": hit.line,
+            "text": crate::git::around(line, words).0,
+        }));
+    }
+    (out, found.more)
+}
+
 fn thread_files_json(core: &Core, id: &str, query: &str) -> Result<Value, (u16, String)> {
     let folder = thread_folder(core, id)?;
     let dir_rel = clean_rel_path(&query_param(query, "dir").unwrap_or_default())?;
@@ -2934,6 +3243,7 @@ fn thread_files_json(core: &Core, id: &str, query: &str) -> Result<Value, (u16, 
     } else {
         list_files_walk(&folder, &dir_rel, &search)?
     };
+    let (lines, lines_more) = found_lines(&folder, &search);
     Ok(json!({
         "title": folder.title,
         "dir": dir_s,
@@ -2941,6 +3251,8 @@ fn thread_files_json(core: &Core, id: &str, query: &str) -> Result<Value, (u16, 
         "hasRepo": is_git,
         "entries": entries,
         "more": more,
+        "lines": lines,
+        "linesMore": lines_more,
     }))
 }
 
@@ -3048,11 +3360,53 @@ fn thread_file_json(core: &Core, id: &str, query: &str) -> Result<Value, (u16, S
     }))
 }
 
-fn pr_check_log_json(core: &Core, remote: &Remote, id: &str, query: &str) -> Result<Value, (u16, String)> {
-    let name = query_param(query, "name")
+fn check_name(query: &str) -> Result<String, (u16, String)> {
+    query_param(query, "name")
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s.len() <= 200)
-        .ok_or((400, "Missing check name.".into()))?;
+        .filter(|s| !s.is_empty() && s.len() <= 400)
+        .ok_or((400, "Missing check name.".into()))
+}
+
+fn pr_check_steps_json(core: &Core, remote: &Remote, id: &str, query: &str) -> Result<Value, (u16, String)> {
+    let name = check_name(query)?;
+    let at = query_param(query, "at").and_then(|at| at.parse::<usize>().ok()).unwrap_or(0);
+    let number = query_param(query, "number").and_then(|n| n.parse::<u64>().ok()).filter(|n| *n > 0).ok_or((400, "Invalid pull request number.".into()))?;
+    let (project, cwd) = {
+        let state = core.lock();
+        let t = readable(&state, id).ok_or((404, "Thread not found.".into()))?;
+        (t.project.clone(), crate::state::thread_dir(&state, t))
+    };
+    if !has_git(&cwd) {
+        return Err((409, "This thread is not in a git repository.".into()));
+    }
+    let [shown, head, link] = ["state", "head", "link"].map(|key| query_param(query, key));
+    let find = |pull: &crate::github::PullInfo, moved: bool| {
+        let same = |c: &&crate::git::Check| c.name == name && (moved || (shown.as_deref().is_none_or(|state| state == check_state(c.state)) && link.as_ref().is_none_or(|link| *link == c.link)));
+        pull.pr.checks.get(at).filter(same).or_else(|| pull.pr.checks.iter().find(same)).cloned()
+    };
+    let read = |cached| cached_pull_view(remote, &project, &cwd, Some(number), cached).map_err(|e| (502u16, e));
+    let mut pull = read(true)?;
+    let current = head.is_none_or(|head| head == pull.pr.head);
+    let check = match find(&pull, false).filter(|_| current) {
+        Some(check) => check,
+        None => {
+            pull = read(false)?;
+            find(&pull, false).or_else(|| find(&pull, true)).ok_or((404, "This check is no longer on the pull request.".into()))?
+        }
+    };
+    let found = gh_check_steps(remote, &cwd, &pull.pr, &check).map_err(|e| (502, e))?;
+    let steps: Vec<Value> = found.steps.iter().map(|s| json!({"name": masked(&[], &s.name), "state": s.state, "seconds": s.seconds, "url": s.link})).collect();
+    Ok(json!({
+        "name": name,
+        "steps": steps,
+        "summary": masked(&[], &found.summary),
+        "url": check.link,
+        "onGithub": crate::github::on_github(&check.link),
+    }))
+}
+
+fn pr_check_log_json(core: &Core, remote: &Remote, id: &str, query: &str) -> Result<Value, (u16, String)> {
+    let name = check_name(query)?;
     let cwd = {
         let state = core.lock();
         let t = readable(&state, id).ok_or((404, "Thread not found.".into()))?;
@@ -3078,19 +3432,16 @@ fn pr_check_log_json(core: &Core, remote: &Remote, id: &str, query: &str) -> Res
     }))
 }
 
+fn check_state(state: crate::git::CheckState) -> &'static str {
+    match state {
+        crate::git::CheckState::Passed => "passed",
+        crate::git::CheckState::Failed => "failed",
+        crate::git::CheckState::Pending => "pending",
+    }
+}
+
 fn pr_json(pr: &crate::git::Pr, method: MergeMethod) -> Value {
-    let checks: Vec<Value> = pr
-        .checks
-        .iter()
-        .map(|c| {
-            let label = match c.state {
-                crate::git::CheckState::Passed => "passed",
-                crate::git::CheckState::Failed => "failed",
-                crate::git::CheckState::Pending => "pending",
-            };
-            json!({"name": c.name, "state": label})
-        })
-        .collect();
+    let checks: Vec<Value> = pr.checks.iter().map(|c| json!({"name": c.name, "state": check_state(c.state), "link": c.link})).collect();
     let can_merge = pr.can_merge() && pr.count(crate::git::CheckState::Pending) == 0;
     json!({
         "number": pr.number,
@@ -3108,11 +3459,11 @@ fn pr_json(pr: &crate::git::Pr, method: MergeMethod) -> Value {
     })
 }
 
-fn diff_file_json(file: &crate::git::FileChange, staged: bool, budget: &mut usize, redact: bool) -> Value {
+fn diff_file_json(file: &crate::git::FileChange, staged: bool, budget: &mut usize) -> Value {
     let mut lines = Vec::new();
     let mut note = file.note.map(str::to_string);
     if *budget > 0 {
-        let redacted = redact.then(|| redact_secret_lines(file.lines.iter().take(DIFF_LINES_CAP).map(String::as_str).collect()).0);
+        let redacted = redact_secret_lines(file.lines.iter().take(DIFF_LINES_CAP).map(String::as_str).collect()).0;
         for (index, raw) in file.lines.iter().take(DIFF_LINES_CAP).enumerate() {
             let (kind, body) = if let Some(rest) = raw.strip_prefix('+') {
                 ("p", rest)
@@ -3123,7 +3474,7 @@ fn diff_file_json(file: &crate::git::FileChange, staged: bool, budget: &mut usiz
             } else {
                 ("c", raw.strip_prefix(' ').unwrap_or(raw.as_str()))
             };
-            let body = redacted.as_ref().map_or(body, |rows| if &rows[index] == raw { body } else { rows[index].as_str() });
+            let body = if &redacted[index] == raw { body } else { redacted[index].as_str() };
             let text = truncate(body, DIFF_LINE_BYTES);
             let cost = text.len() + 8;
             if cost > *budget {
@@ -3169,7 +3520,7 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
         }
     }
     core.ensure_loaded(id);
-    let (title, walled, cwd, trees, base, paths, provider_label, busy, fixing, archived, closed) = {
+    let (title, walled, cwd, trees, base, paths, provider_label, busy, fixing, archived, closed, project) = {
         let state = core.lock();
         let t = readable(&state, id).ok_or((404, "Thread not found.".into()))?;
         let base = t.items.iter().find_map(|i| i.snapshot.clone());
@@ -3187,8 +3538,11 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
             turn_is_pr_fix(t),
             t.archived,
             closed,
+            t.project.clone(),
         )
     };
+    let viewed = core.load_viewed(&project);
+    let mut ticks = vec![];
     if !has_git(&cwd) {
         return Ok(json!({
             "title": title,
@@ -3233,34 +3587,24 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
             counts = (file_count, view.all_files);
             let all_view = all.then(|| crate::git::review_view(&cwd, None)).transpose().map_err(|e| (409, e))?;
             let shown = all_view.as_ref().unwrap_or(&view);
-            let folder = all.then(|| thread_folder(core, id)).transpose()?;
-            let root = Path::new(&shown.root);
-            let root = folder.as_ref().and_then(|_| root.canonicalize().ok()).unwrap_or_else(|| root.to_path_buf());
-            let visible: Vec<_> = shown
-                .staged
-                .iter()
-                .map(|f| (f, true))
-                .chain(shown.files.iter().map(|f| (f, false)))
-                .filter(|(f, _)| folder.as_ref().is_none_or(|folder| {
-                    let visible_path = |path: &str| clean_rel_path(path).is_ok_and(|rel| {
-                        let target = root.join(&rel);
-                        !is_secret_rel_path(&rel) && target.starts_with(&folder.cwd) && !in_walls(&target, &folder.walls)
-                            && target.canonicalize().map_or_else(
-                                |error| error.kind() == std::io::ErrorKind::NotFound && !target.is_symlink(),
-                                |real| real.strip_prefix(&folder.cwd).is_ok_and(|path| !is_secret_rel_path(path)) && !in_walls(&real, &folder.walls),
-                            )
-                    });
-                    visible_path(&f.path) && f.renamed_from.as_deref().is_none_or(visible_path)
-                }))
-                .collect();
+            let folder = thread_folder(core, id)?;
+            let allowed = shown_changes(Some(&folder), shown);
+            let visible = if all { allowed.clone() } else { shown_changes(None, shown) };
             if all {
                 counts.1 = visible.iter().map(|(f, _)| &f.path).collect::<HashSet<_>>().len();
             }
             let total_rows = visible.len();
             let mut rows = Vec::with_capacity(total_rows.min(DIFF_FILES_CAP));
             for (f, staged) in visible.into_iter().take(DIFF_FILES_CAP) {
-                let mut row = diff_file_json(f, staged, &mut budget, all);
+                let hidden = !allowed.iter().any(|(open, _)| std::ptr::eq(*open, f));
+                let bare = hidden.then(|| crate::git::FileChange { lines: vec![], note: Some("Not shown on the phone"), ..f.clone() });
+                let mut row = diff_file_json(bare.as_ref().unwrap_or(f), staged, &mut budget);
                 row["discard"] = json!(!all && !staged && view.committable.contains(&f.path));
+                row["viewed"] = json!(f.viewed);
+                row["picture"] = json!(picture_sides(f).filter(|_| !hidden));
+                if viewed.contains_key(&f.viewed) {
+                    ticks.push(f.viewed.clone());
+                }
                 rows.push(row);
             }
             let more = total_rows.saturating_sub(rows.len());
@@ -3297,6 +3641,7 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
         "scope": if all { "all" } else { "thread" },
         "files": files,
         "filesMore": files_more,
+        "ticks": ticks,
         "pr": pr,
         "prError": pr_error,
         "diffError": diff_error,
@@ -3306,6 +3651,65 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
         "gitBlocked": git_blocked,
         "undo": undo,
     }))
+}
+
+fn shown_changes<'a>(folder: Option<&ThreadFolder>, view: &'a crate::git::ChangeView) -> Vec<(&'a crate::git::FileChange, bool)> {
+    let root = Path::new(&view.root);
+    let root = folder.and_then(|_| root.canonicalize().ok()).unwrap_or_else(|| root.to_path_buf());
+    let rows = view.staged.iter().map(|f| (f, true)).chain(view.files.iter().map(|f| (f, false)));
+    rows.filter(|(f, _)| folder.is_none_or(|folder| {
+        let visible_path = |path: &str| clean_rel_path(path).is_ok_and(|rel| {
+            let target = root.join(&rel);
+            !is_secret_rel_path(&rel) && target.starts_with(&folder.cwd) && !in_walls(&target, &folder.walls)
+                && target.canonicalize().map_or_else(
+                    |error| error.kind() == std::io::ErrorKind::NotFound && !target.is_symlink(),
+                    |real| real.strip_prefix(&folder.cwd).is_ok_and(|path| !is_secret_rel_path(path)) && !in_walls(&real, &folder.walls),
+                )
+        });
+        visible_path(&f.path) && f.renamed_from.as_deref().is_none_or(visible_path)
+    }))
+    .collect()
+}
+
+fn picture_sides(f: &crate::git::FileChange) -> Option<[bool; 2]> {
+    let kind = media_kind_of(Path::new(&f.path)).filter(|kind| f.lines.is_empty() && matches!(*kind, "png" | "jpeg"));
+    kind.and(crate::git::versions(&f.blob)).map(|sides| sides.map(|id| id.is_some()))
+}
+
+fn change_picture(core: &Arc<Core>, id: &str, [scope, idx, side]: [&str; 3], query: &str) -> Result<(&'static str, Vec<u8>), u16> {
+    let idx: usize = idx.parse().map_err(|_| 400u16)?;
+    let side = ["before", "after"].iter().position(|name| *name == side).ok_or(400u16)?;
+    let folder = thread_folder(core, id).map_err(|(code, _)| code)?;
+    core.ensure_loaded(id);
+    let (cwd, trees, base, paths) = {
+        let state = core.lock();
+        let t = readable(&state, id).ok_or(404u16)?;
+        (crate::state::thread_dir(&state, t), t.change_trees.clone(), t.items.iter().find_map(|i| i.snapshot.clone()), t.touched_paths.clone())
+    };
+    let view = match scope {
+        "all" => crate::git::review_view(&cwd, None),
+        "thread" => thread_view(&cwd, &trees, base.as_deref(), &paths),
+        _ => return Err(400),
+    }
+    .map_err(|_| 409u16)?;
+    let allowed = shown_changes(Some(&folder), &view);
+    let listed = if scope == "all" { allowed.clone() } else { shown_changes(None, &view) };
+    let &(file, staged) = listed.get(idx).ok_or(404u16)?;
+    if file.viewed.is_empty() || query.strip_prefix("key=") != Some(file.viewed.as_str()) {
+        return Err(409);
+    }
+    if !allowed.iter().any(|(f, _)| std::ptr::eq(*f, file)) {
+        return Err(403);
+    }
+    picture_sides(file).ok_or(404u16)?;
+    let blob = crate::git::versions(&file.blob).and_then(|sides| sides[side]).ok_or(404u16)?;
+    let found = crate::git::version_bytes(&view.root, &file.path, blob, side == 1 && file.live && !staged, MEDIA_IMAGE_CAP).ok_or(404u16)?;
+    if found.size > MEDIA_IMAGE_CAP {
+        return Err(413);
+    }
+    let kind = media_kind_of(Path::new(&file.path)).ok_or(403u16)?;
+    let mime = mime_matching_bytes(kind, &found.bytes).ok_or(415u16)?;
+    Ok((mime, found.bytes))
 }
 
 type Trees = std::collections::BTreeMap<String, (String, String)>;
@@ -3439,7 +3843,8 @@ fn git_discard(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token:
         .ok_or_else(|| refused((409, MOVED.into())))?;
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
     let saved = crate::git::discard_file(&view.root, file).map_err(|e| refused((409, e)))?;
-    core.notice(id, format!("Discarded {path} from your phone. To recover it: git -C \"{}\" restore --source={saved} -- \"{path}\"", view.root));
+    let plain = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
+    core.notice(id, format!("Discarded {path} from your phone. To recover it: git -C {} restore --source={saved} -- {}", plain(&view.root), plain(path)));
     core.log_event("remote", id, json!({"action": "discard", "path": path, "peer": peer.ip.to_string()}));
     Ok(json!({"path": path}))
 }
@@ -3453,7 +3858,7 @@ fn git_undo(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &s
     }
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
     core.undo(id, item);
-    let said = core.lock().thread(id).and_then(|t| t.items.last()).map(|i| i.text.clone()).unwrap_or_default();
+    let said = core.lock().thread(id).and_then(|t| t.last_own_item()).map(|i| i.text.clone()).unwrap_or_default();
     if said.starts_with("Could not undo") {
         return Err(refused((409, said)));
     }
@@ -3653,7 +4058,9 @@ fn pr_create(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &
     }
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
     let hooks = core.ship_hooks(&cwd).map_err(|e| err(409, &e))?;
-    let url = gh_create_pr(remote, &cwd, title, description, hooks).map_err(|e| err(502, &e))?;
+    let issue = core.lock().thread(id).and_then(|t| t.closes());
+    let description = crate::draft::closing(description.into(), issue.as_deref(), &cwd);
+    let url = gh_create_pr(remote, &cwd, title, &description, hooks).map_err(|e| err(502, &e))?;
     let pr = gh_pr_status(remote, &cwd).ok().flatten().map(|p| pr_json(&p, core.lock().settings.merge_method));
     core.log_event("remote", id, json!({"action": "pr create", "url": url, "peer": peer.ip.to_string()}));
     Ok(json!({"url": url, "pr": pr}))
@@ -3945,7 +4352,7 @@ fn pr_fix_eligibility(core: &Core, id: &str, cwd: &str, pull: &crate::github::Pu
         if t.walled {
             Err((403, "Pull request actions are not allowed on walled threads from your phone."))
         } else if !crate::core::pulls::may_watch(t) {
-            Err((403, "leo does not run fixes in this kind of thread."))
+            Err((403, "Leo does not run fixes in this kind of thread."))
         } else if !st.settings.prefs(t.provider).enabled {
             Err((409, "This provider is turned off in Settings."))
         } else if st.working(&t.id) || !t.queue.is_empty() || t.resume_at.is_some() {
@@ -3966,9 +4373,17 @@ fn pr_fix_eligibility(core: &Core, id: &str, cwd: &str, pull: &crate::github::Pu
     let tip = if pull.pr.fork {
         "Send this finding to the branch's thread. This PR is from a fork, so you review, commit and push the fix"
     } else {
-        "Send this finding to the branch's thread. leo commits the fix and you push it"
+        "Send this finding to the branch's thread. Leo commits the fix and you push it"
     };
     Ok(tip)
+}
+
+fn mask_review_files(files: &mut Vec<crate::core::ReviewFile>) {
+    files.retain(|file| !is_secret_path(&file.path));
+    for file in files {
+        file.summary = masked(&[], &file.summary);
+        file.lines = redact_secret_lines(file.lines.iter().map(String::as_str).collect()).0;
+    }
 }
 
 fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> Result<Value, (u16, String)> {
@@ -4020,17 +4435,21 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                 .iter()
                 .enumerate()
                 .map(|(i, issue)| {
-                    let lines: Vec<Value> = issue.lines.iter().map(|(n, text)| json!([n, text])).collect();
+                    if is_secret_path(&issue.file) || crate::memory::looks_secret(&issue.comment) {
+                        return json!({"hidden": true});
+                    }
+                    let rows = redact_secret_lines(issue.lines.iter().map(|(_, text)| text.as_str()).collect()).0;
+                    let lines: Vec<Value> = issue.lines.iter().zip(rows).map(|((n, _), text)| json!([n, text])).collect();
                     let extra_issue = extra.and_then(|e| e.issues.get(i));
                     json!({
                         "severity": issue.severity,
                         "file": issue.file,
                         "line": issue.line,
                         "deleted": issue.deleted,
-                        "codeLine": issue.code_line,
-                        "title": extra_issue.map(|e| e.title.as_str()).unwrap_or(""),
+                        "codeLine": masked(&[], &issue.code_line),
+                        "title": masked(&[], extra_issue.map(|e| e.title.as_str()).unwrap_or("")),
                         "comment": issue.comment,
-                        "suggestion": extra_issue.and_then(|e| e.suggestion.as_deref()).filter(|text| !text.is_empty()),
+                        "suggestion": extra_issue.and_then(|e| e.suggestion.as_deref()).filter(|text| !text.is_empty()).map(|text| masked(&[], text)),
                         "lines": lines,
                         "delta": pr_delta_key(issue.delta),
                         "movedFrom": issue.moved_from,
@@ -4040,6 +4459,7 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
             let fixed: Vec<Value> = answer
                 .fixed
                 .iter()
+                .filter(|issue| !is_secret_path(&issue.file) && !crate::memory::looks_secret(&issue.comment))
                 .map(|issue| {
                     json!({
                         "severity": issue.severity,
@@ -4059,7 +4479,7 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                 "stale": answer.head != pull.pr.head,
                 "cut": answer.cut,
                 "question": answer.question,
-                "text": crate::github::clean_text(&answer.text, 32_000),
+                "text": if issues.iter().any(|issue| issue["hidden"] == true) { HIDDEN.into() } else { masked(&[], &crate::github::clean_text(&answer.text, 32_000)) },
                 "skipped": answer.skipped,
                 "postedUrl": s.posted.get(&index),
                 "issues": issues,
@@ -4067,10 +4487,11 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                 "fixed": fixed,
             });
             if is_review {
-                let raw_files = extra
+                let mut raw_files = extra
                     .filter(|e| !e.files.is_empty())
                     .map(|e| e.files.clone())
                     .unwrap_or_else(|| crate::core::pr_helper::legacy_files(&answer.issues));
+                mask_review_files(&mut raw_files);
                 let files: Vec<Value> = raw_files
                     .iter()
                     .filter(|_| answer.head == pull.pr.head)
@@ -4088,7 +4509,7 @@ fn pr_detail_json(core: &Arc<Core>, remote: &Remote, id: &str, query: &str) -> R
                 let mut dismissed: Vec<usize> = s.dismissed.get(&index).map(|set| set.iter().copied().collect()).unwrap_or_default();
                 dismissed.sort_unstable();
                 let sent_fixes = s.active_sent_fixes(index, active_ref);
-                out["summary"] = json!(extra.map(|e| e.summary.as_str()).unwrap_or(""));
+                out["summary"] = json!(masked(&[], extra.map(|e| e.summary.as_str()).unwrap_or("")));
                 out["files"] = json!(files);
                 out["dismissed"] = json!(dismissed);
                 out["sentFixes"] = json!(sent_fixes);
@@ -4483,7 +4904,7 @@ fn pr_fix_finding(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, tok
             return Err(err(403, "Pull request actions are not allowed on walled threads from your phone."));
         }
         if !crate::core::pulls::may_watch(t) {
-            return Err(err(403, "leo does not run fixes in this kind of thread."));
+            return Err(err(403, "Leo does not run fixes in this kind of thread."));
         }
         let cwd = crate::state::thread_dir(&st, t);
         if !has_git(&cwd) {
@@ -4581,6 +5002,8 @@ fn pr_post(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &st
 
 fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> {
     core.ensure_loaded(id);
+    let project = readable(&core.lock(), id).ok_or(404u16)?.project.clone();
+    let viewed = core.load_viewed(&project);
     let (mut out, is_running_state) = {
         let state = core.lock();
         let t = readable(&state, id).ok_or(404u16)?;
@@ -4588,13 +5011,23 @@ fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> 
         let Kind::Review { by, state: rev_state } = item.kind else {
             return Err(404);
         };
-        let data = item.review();
+        let mut data = item.review();
+        mask_review_files(&mut data.files);
+        let count = data.comments.len();
+        data.comments.retain(|finding| !is_secret_path(&finding.path) && !crate::memory::looks_secret(&finding.note));
+        let ticks: Vec<&String> = data.files.iter().map(|f| &f.viewed).filter(|key| viewed.contains_key(*key)).collect();
         let mut asked: Vec<&str> = t.items.iter().skip_while(|i| i.id != item_id).filter(|i| i.kind == Kind::User).map(|i| i.text.as_str()).collect();
         if t.did_not_finish() && !t.busy() {
             asked.pop();
         }
         asked.extend(t.queue.iter().map(String::as_str));
         let sent: Vec<bool> = data.comments.iter().map(|f| f.fix_message()).map(|fix| asked.iter().any(|text| text.contains(&fix))).collect();
+        data.summary = masked(&[], &data.summary);
+        for finding in &mut data.comments {
+            finding.title = masked(&[], &finding.title);
+            finding.text = masked(&[], &finding.text);
+            finding.suggestion = finding.suggestion.as_deref().map(|text| masked(&[], text));
+        }
         let closed = state.place(t).is_some_and(|(_, closed)| closed);
         let title = if t.title.is_empty() { "Thread".to_string() } else { t.title.clone() };
         let detail = if rev_state == Reviewed::Failed { truncate(item.detail.trim(), DETAIL_CAP) } else { String::new() };
@@ -4615,6 +5048,8 @@ fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> 
             "running": false,
             "detail": detail,
             "data": data,
+            "hidden": count > data.comments.len(),
+            "ticks": ticks,
             "sent": sent,
         });
         (out, rev_state == Reviewed::Running)
@@ -4623,6 +5058,14 @@ fn review_json(core: &Arc<Core>, id: &str, item_id: &str) -> Result<Value, u16> 
         out["running"] = json!(core.reviewing(item_id));
     }
     Ok(out)
+}
+
+fn later_times(state: &State, t: &Thread) -> Vec<(&'static str, i64, Option<Provider>)> {
+    let now = crate::core::unix_now();
+    let (_, name, at) = crate::ui::evening(now);
+    let provider = state.next_provider(t);
+    let reset = state.reset_time(provider, now).map(|at| ("When my limit resets", at, Some(provider)));
+    std::iter::once((name, at, None)).chain(reset).collect()
 }
 
 fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Value, peer: IpAddr) -> Result<(), u16> {
@@ -4669,11 +5112,26 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             if !provider_on {
                 return Err(409);
             }
+            let later = match &body["when"] {
+                Value::Null => None,
+                Value::Number(at) => Some((at.as_i64().ok_or(400u16)?, None)),
+                name => {
+                    let times = { let state = core.lock(); later_times(&state, visible(&state, id).ok_or(404u16)?) };
+                    Some(times.into_iter().find(|(known, ..)| name == known).map(|(_, at, of)| (at, of)).ok_or(409u16)?)
+                }
+            };
             if remote.repeated(id, body) {
                 return Ok(());
             }
             mark_uploads_sent(remote, body);
-            if steer && images.is_empty() {
+            if let Some((at, reset_of)) = later {
+                let images = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                core.send_later(id, &text, images, at, reset_of).map_err(|_| {
+                    remote.forget(id, body);
+                    409u16
+                })?;
+            } else if steer && images.is_empty() {
+                core.unsnooze(id);
                 core.steer(id, &text).map_err(|_| {
                     remote.forget(id, body);
                     409u16
@@ -4683,8 +5141,16 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             }
             "message"
         }
+        ["later", item] => {
+            match body["action"].as_str() {
+                Some("send") => core.send_waiting_now(id, item).map_err(|_| 409u16)?,
+                Some("remove") => drop(core.take_later(id, item).ok_or(409u16)?),
+                _ => return Err(400),
+            }
+            "later"
+        }
         ["model"] => {
-            let (provider, model, effort) = {
+            let (provider, model, effort, options) = {
                 let state = core.lock();
                 let t = visible(&state, id).ok_or(404u16)?;
                 if t.busy() {
@@ -4693,13 +5159,25 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
                 let provider: Provider = serde_json::from_value(body["provider"].clone()).map_err(|_| 400u16)?;
                 let model = body["model"].as_str().ok_or(400u16)?;
                 let (model, effort) = validate_choice(&state, provider, Some(model), body.get("effort"), true)?;
-                (provider, model, effort)
+                let options = validate_options(&state, provider, &model, body.get("options"))?;
+                (provider, model, effort, options)
             };
-            if !core.set_model(id, provider, &model, effort.as_deref()) {
+            let mut picks = core.lock().picks_on(id, provider, &model);
+            picks.extend(options.into_iter().flatten());
+            if !core.set_choice(id, provider, &model, effort.as_deref(), picks) {
                 return Err(409);
             }
             core.log_event("remote", id, json!({"action": "model", "provider": provider.name(), "model": model, "effort": effort, "peer": peer.to_string()}));
             return Ok(());
+        }
+        ["approvals"] => {
+            if body["mode"] != "ask" {
+                return Err(400);
+            }
+            if walled || !core.set_approvals(id, Some(false)) {
+                return Err(403);
+            }
+            "approvals"
         }
         ["stop"] => {
             core.stop(id);
@@ -4708,6 +5186,25 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
         [action @ ("settle" | "unsettle")] => {
             if !core.set_settled(id, *action == "settle") { return Err(409); }
             *action
+        }
+        ["snooze"] => {
+            let done = match &body["when"] {
+                Value::Null => core.unsnooze(id),
+                when => {
+                    let at = snooze::times(crate::core::unix_now()).into_iter().find(|(name, _)| when == name).ok_or(409u16)?.1;
+                    core.snooze(id, at)
+                }
+            };
+            if !done { return Err(409); }
+            "snooze"
+        }
+        ["folder"] => {
+            let folder = match &body["folder"] {
+                Value::Null => None,
+                folder => Some(folder.as_str().ok_or(400u16)?),
+            };
+            core.file_thread(id, folder).ok_or(409u16)?;
+            "folder"
         }
         ["archive"] => {
             let modes = {
@@ -4879,6 +5376,12 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             }
             "review"
         }
+        ["viewed"] => {
+            let (key, on) = body["key"].as_str().zip(body["on"].as_bool()).ok_or(400u16)?;
+            let project = visible(&core.lock(), id).ok_or(404u16)?.project.clone();
+            core.set_viewed(&project, key, on);
+            return Ok(());
+        }
         ["approvals", item] => {
             decide(core, id, item, body)?;
             "approval"
@@ -4940,17 +5443,20 @@ fn compose_message(body: &Value, file_refs: &[String], has_images: bool) -> Resu
     }
 }
 
+const NO_PROJECT_ID: &str = "-";
+
 fn begin(core: &Arc<Core>, remote: &Remote, project: &str, body: &Value, peer: IpAddr) -> Result<Value, u16> {
     let (images, refs) = resolve_attachments(core, remote, body)?;
     let text = compose_message(body, &refs, !images.is_empty())?;
-    let (provider, model, effort, worktree) = {
+    let loose = project == NO_PROJECT_ID;
+    let (provider, model, effort, options, worktree) = {
         let state = core.lock();
-        let project = state.project(project).filter(|p| !p.archived).ok_or(404u16)?;
+        let project = (!loose).then(|| state.project(project).filter(|p| !p.archived).ok_or(404u16)).transpose()?;
         let worktree = match body.get("worktree") {
-            None => state.starts_in_copy(&project.id),
+            None => project.is_some_and(|p| state.starts_in_copy(&p.id)),
             Some(Value::Bool(worktree)) => *worktree,
             Some(_) => return Err(400),
-        } && !project.holds_repos;
+        } && project.is_some_and(|p| !p.holds_repos);
         let provider: Provider = serde_json::from_value(body["provider"].clone()).map_err(|_| 400u16)?;
         let model_opt = match body.get("model") {
             None | Some(Value::Null) => None,
@@ -4958,14 +5464,15 @@ fn begin(core: &Arc<Core>, remote: &Remote, project: &str, body: &Value, peer: I
             Some(_) => return Err(400),
         };
         let (model, effort) = validate_choice(&state, provider, model_opt, body.get("effort"), false)?;
-        (provider, model, effort, worktree)
+        let options = validate_options(&state, provider, &model, body.get("options"))?.unwrap_or_else(|| state.last_picks(&model));
+        (provider, model, effort, options, worktree)
     };
     if remote.repeated(&format!("new {project}"), body) {
         return Ok(json!({}));
     }
     mark_uploads_sent(remote, body);
-    let id = core.new_thread(project, provider, &model, None);
-    core.edit(&id, |t| (t.effort, t.worktree_pending) = (effort, worktree));
+    let id = if loose { core.new_chat(provider, &model) } else { core.new_thread(project, provider, &model, None) };
+    core.edit(&id, |t| (t.effort, t.options, t.worktree_pending) = (effort, options, worktree));
     core.send_with(&id, &text, images);
     core.log_event("remote", &id, json!({"action": "new thread", "peer": peer.to_string()}));
     Ok(json!({"thread": id}))
@@ -5159,6 +5666,32 @@ mod tests {
         fn claude(&self) -> std::io::PipeReader {
             crate::claude::tests::asking_proc(&self.core, &self.id, &["0", "1", "2"])
         }
+    }
+
+    #[test]
+    fn the_page_comes_compressed_and_only_once_while_it_is_the_same() {
+        let r = Running::new();
+        let ask = |path: &str, more: &str| {
+            let mut stream = r.connect();
+            write!(stream, "GET {path} HTTP/1.1\r\nHost: leo\r\nAuthorization: Bearer {}\r\n{more}\r\n", r.token).unwrap();
+            let mut out = vec![];
+            stream.read_to_end(&mut out).unwrap();
+            let at = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            (String::from_utf8(out[..at].to_vec()).unwrap(), out.split_off(at + 4))
+        };
+        let page = include_str!("remote/app.js");
+        let (head, plain) = ask("/app.js", "");
+        assert!(head.starts_with("HTTP/1.1 200") && !head.contains("gzip") && plain == page.as_bytes());
+        let (head, small) = ask("/app.js", "Accept-Encoding: gzip, br\r\n");
+        let mut opened = String::new();
+        flate2::read::GzDecoder::new(&small[..]).read_to_string(&mut opened).unwrap();
+        assert!(head.contains("Content-Encoding: gzip") && opened == page && small.len() * 3 < page.len(), "{}", small.len());
+        let tag = head.lines().find_map(|l| l.strip_prefix("ETag: ")).unwrap();
+        let (head, none) = ask("/app.js", &format!("Accept-Encoding: gzip\r\nIf-None-Match: {tag}\r\n"));
+        assert!(head.starts_with("HTTP/1.1 304") && none.is_empty());
+        assert!(ask("/style.css", &format!("If-None-Match: {tag}\r\n")).0.starts_with("HTTP/1.1 200"), "a changed file is sent again");
+        let (head, _) = ask("/api/threads", &format!("If-None-Match: {tag}\r\n"));
+        assert!(head.starts_with("HTTP/1.1 200") && head.contains("no-store") && !head.contains("ETag"), "chats are never kept by the browser");
     }
 
     #[test]
@@ -5486,13 +6019,16 @@ mod tests {
                 ("GET", format!("/api/projects/{project}/icon"), Value::Null, Look, 404),
                 ("GET", "/api/sky/galaxy".into(), Value::Null, Look, 200),
                 ("POST", "/api/history".into(), json!({}), Look, 200),
+                ("POST", "/api/search".into(), json!({"query": "line"}), Look, 200),
                 ("POST", "/api/push/status".into(), json!({"endpoint": endpoint}), Look, 200),
                 ("POST", "/api/push/subscribe".into(), json!({"endpoint": endpoint, "keys": {"p256dh": "a", "auth": "b"}}), Look, 200),
                 ("PATCH", "/api/push/prefs".into(), json!({"endpoint": endpoint, "prefs": {"failed": false}}), Look, 200),
                 ("POST", "/api/push/unsubscribe".into(), json!({"endpoint": endpoint}), Look, 200),
                 ("POST", at(&format!("approvals/{item}")), json!({"allow": false}), Approve, 202),
+                ("POST", at("approvals"), json!({"mode": "ask"}), Approve, 202),
                 ("POST", "/api/attachments".into(), json!("a file"), Send, 200),
                 ("POST", "/api/keep-working".into(), json!({"mode": "off"}), Send, 200),
+                ("POST", "/api/secrets".into(), json!({"text": "hi"}), Send, 200),
                 ("POST", at("messages"), json!({"text": "hi"}), Send, 202),
                 ("POST", at("rules"), json!({}), Send, 400),
                 ("POST", at("rules/undo"), json!({}), Send, 400),
@@ -5500,8 +6036,12 @@ mod tests {
                 ("POST", at("model"), json!({"provider": "claude", "model": model}), Send, 202),
                 ("POST", at("settle"), Value::Null, Send, 202),
                 ("POST", at("unsettle"), Value::Null, Send, 202),
+                ("POST", at("snooze"), json!({"when": "Tomorrow morning"}), Send, 202),
+                ("POST", at("folder"), json!({"folder": "gone"}), Send, 409),
+                ("POST", at("later/gone"), json!({"action": "remove"}), Send, 409),
                 ("POST", at("archive"), Value::Null, Send, 202),
                 ("POST", at("unarchive"), Value::Null, Send, 202),
+                ("POST", at("viewed"), json!({"key": "00000000000000aa", "on": true}), Send, 202),
                 ("POST", at("pr/fix"), json!({}), Send, 409),
                 ("POST", format!("/api/projects/{project}/threads"), json!({"provider": "codex", "text": "go"}), Send, 200),
                 ("PATCH", "/api/settings".into(), json!({"field": "notify", "value": false}), Approve, 200),
@@ -5599,7 +6139,7 @@ mod tests {
             remote.observe_state(&r.core.lock());
             r.core.edit(&r.id, |t| t.status = Status::Failed);
             remote.observe_state(&r.core.lock());
-            remote.push.dispatch();
+            remote.push.dispatch(false, |_| true);
         };
         remote.observe_state(&r.core.lock());
         fail();
@@ -5678,6 +6218,62 @@ mod tests {
     }
 
     #[test]
+    fn draft_keys_are_hidden_before_phone_search_and_in_command_and_edit_output() {
+        let r = Running::new();
+        let keys = "sk_live_1234567890abcdef\nrk_live_1234567890abcdef\nghu_1234567890abcdef\n-----BEGIN PGP PRIVATE KEY BLOCK-----\n1234567890abcdef\n-----END PGP PRIVATE KEY BLOCK-----";
+        r.core.edit(&r.id, |t| {
+            t.title = "ghu_1234567890abcdef".into();
+            t.items.push(Item::new(Kind::Assistant, format!("visible\n{keys}")));
+        });
+        let search = |word: &str| search_chats(&r.core, &json!({"query": word})).unwrap();
+        assert_eq!(search("123456")["chats"], json!([]));
+        let visible = search("visible");
+        assert_eq!(visible["chats"][0]["count"], 1);
+        assert!(!visible.to_string().contains("123456"));
+        assert!(!tool_output(keys, true).contains("123456"));
+        let file = crate::asked::File { path: "app.js".into(), lines: keys.lines().map(|line| format!("+{line}")).collect(), ..Default::default() };
+        assert!(!crate::asked::Edit { files: vec![file], ..Default::default() }.masked().saved().contains("123456"));
+    }
+
+    #[test]
+    fn phone_search_checks_the_candidate_without_looking_it_up_again() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let state = core.lock();
+        let mut candidate = state.thread(&id).unwrap().summary();
+        candidate.id = "not-in-state".into();
+        candidate.archived = true;
+        assert!(searchable(&state, &candidate));
+        candidate.side_of = Some(id);
+        assert!(!searchable(&state, &candidate));
+    }
+
+    #[test]
+    fn words_in_chats_are_found_without_showing_secrets_or_side_chats() {
+        let r = Running::new();
+        r.core.edit(&r.id, |t| {
+            t.items = vec![Item::new(Kind::User, "the dropped line"), Item::new(Kind::Assistant, "Found it.\nghp_hunter2dropped99")];
+        });
+        let found = |query: &str| {
+            let (code, found) = r.send("/api/search", json!({"query": query}));
+            assert_eq!(code, 200);
+            found["chats"].as_array().unwrap().clone()
+        };
+        let chats = found("DROPPED");
+        assert_eq!(chats.len(), 1);
+        assert_eq!((&chats[0]["thread"]["id"], &chats[0]["count"]), (&json!(r.id), &json!(1)));
+        assert_eq!(chats[0]["line"], json!(["the ", "dropped", " line"]));
+        assert!(found("hunter2").is_empty());
+        assert!(found("dr").is_empty());
+        r.core.set_archived(&r.id, true);
+        assert_eq!(found("dropped")[0]["thread"]["archived"], json!(true));
+        r.core.edit(&r.id, |t| t.side_of = Some("other".into()));
+        assert!(found("dropped").is_empty());
+        assert_eq!(r.send("/api/search", json!({"query": 1})).0, 400);
+        assert_eq!(r.request("POST", "/api/search", "wrong", "{}").0, 401);
+    }
+
+    #[test]
     fn history_lists_searches_and_unarchives() {
         let r = Running::new();
         r.core.edit(&r.id, |t| t.title = "Fix the dropped line".into());
@@ -5711,6 +6307,39 @@ mod tests {
         assert_eq!(r.read()["thread"]["statusLabel"], "Settled");
         assert_eq!(r.post("unsettle", Value::Null), 202);
         assert_eq!(r.read()["thread"]["settled"], false);
+        let time = r.read()["thread"]["snoozeTimes"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(r.post("snooze", json!({"when": "Next year"})), 409);
+        assert_eq!(r.post("snooze", json!({"when": time["name"]})), 202);
+        let away = r.read()["thread"].clone();
+        assert_eq!((&away["snoozedUntil"], &away["statusLabel"], &away["snoozeTimes"]), (&time["until"], &json!("Snoozed"), &Value::Null));
+        assert_eq!(r.post("snooze", Value::Null), 202);
+        assert_eq!(r.read()["thread"]["snoozed"], Value::Null);
+        assert_eq!(r.post("snooze", Value::Null), 409);
+
+        let waiting = || r.read()["thread"]["later"].clone();
+        let evening = r.read()["thread"]["laterTimes"][0].clone();
+        assert_eq!(r.post("messages", json!({"text": "run the tests", "id": "later-1", "when": evening["name"]})), 202);
+        assert_eq!(r.post("messages", json!({"text": "run the tests", "id": "later-1", "when": evening["name"]})), 202);
+        assert_eq!((waiting().as_array().unwrap().len(), &waiting()[0]["text"]), (1, &json!("run the tests")));
+        assert_eq!(r.post("messages", json!({"text": "too late", "id": "later-2", "when": 1000})), 409);
+        assert_eq!(r.post("messages", json!({"text": "unknown", "id": "later-3", "when": "Next year"})), 409);
+        assert_eq!(r.post("messages", json!({"text": "and the docs", "id": "later-4", "when": crate::core::unix_now() + 60})), 202);
+        assert_eq!(waiting()[0]["text"], "and the docs");
+        for _ in 0..2 {
+            let id = waiting()[0]["id"].as_str().unwrap().to_string();
+            assert_eq!(r.post(&format!("later/{id}"), json!({"action": "later"})), 400);
+            assert_eq!(r.post(&format!("later/{id}"), json!({"action": "remove"})), 202);
+            assert_eq!(r.post(&format!("later/{id}"), json!({"action": "remove"})), 409);
+        }
+        assert_eq!(waiting(), Value::Null);
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let folder = r.core.new_folder(&project, None).unwrap();
+        assert_eq!((r.post("folder", json!({"folder": "gone"})), r.post("folder", json!({"folder": 1}))), (409, 400));
+        assert_eq!(r.post("folder", json!({"folder": folder})), 202);
+        let filed = r.read()["thread"].clone();
+        assert_eq!((&filed["folderId"], &filed["folders"]), (&json!(folder), &json!([{"id": folder, "name": "New folder"}])));
+        assert_eq!(r.post("folder", json!({"folder": null})), 202);
+        assert_eq!(r.read()["thread"]["folderId"], Value::Null);
         assert_eq!(ids(json!({"shelf": "settled"})), (0, 0));
         assert_eq!(r.request("POST", &format!("/api/threads/{}/archive", r.id), "wrong", "").0, 401);
         r.core.edit(&r.id, |t| t.harness.until = Some(crate::state::Until { at: i64::MAX, started: 0, mission: String::new(), idle: 0 }));
@@ -5839,6 +6468,35 @@ mod tests {
     }
 
     #[test]
+    fn only_an_approving_phone_gets_unmasked_approval_text() {
+        let r = Running::new();
+        let key = "ghu_abcdefghijklmnop";
+        let mut ask = command(&format!("echo safe\necho {key}"));
+        ask.text = format!("Run {key}");
+        r.ask(ask);
+        let mut form = question();
+        form.detail = form.detail.replace("Which?", key).replace("first", key);
+        r.ask(form);
+        r.ask(command("PGPASSWORD=hunter2 psql"));
+        let approved = r.read();
+        assert_eq!(approved["items"][1]["questions"][0]["question"], key);
+        assert_eq!(approved["items"][0]["detail"], format!("echo safe\necho {key}"));
+        let path = format!("/api/threads/{}?rev={}", r.id, approved["rev"].as_str().unwrap());
+        for level in [Level::Look, Level::Send] {
+            let token = r.core.remote.get().unwrap().add_device(&r.core, level).0;
+            let (code, body) = r.request("GET", &path, &token, "");
+            assert_eq!(code, 200);
+            assert!(!body.contains(key));
+            let reply: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(reply["items"][0]["waiting"], true);
+            assert_eq!(reply["items"][0]["detail"], "echo safe\n[redacted: looks like a secret]");
+            assert_eq!(reply["items"][1]["questions"][0]["question"], "[redacted: looks like a secret]");
+            assert_eq!(reply["items"][2]["detail"], HIDDEN);
+            assert!(!body.contains("hunter2"));
+        }
+    }
+
+    #[test]
     fn a_waiting_command_is_sent_whole_and_is_answered_once() {
         let r = Running::new();
         let _agent = r.claude();
@@ -5876,7 +6534,7 @@ mod tests {
         assert_eq!(r.post(&path, json!({"answers": []})), 400);
         assert_eq!(r.post(&path, json!({"answers": [[" "]]})), 400);
         assert_eq!(r.post(&path, json!({"answers": [["A"]]})), 202);
-        assert_eq!(r.core.lock().thread(&r.id).unwrap().items[0].detail, "- Which?: A");
+        assert_eq!(r.core.lock().thread(&r.id).unwrap().items[0].detail, "- Which? A");
         let mut second = question();
         second.id = "second".into();
         second.kind = Kind::Approval { request: "2".into(), answer: None };
@@ -5982,6 +6640,26 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_asks_without_a_project() {
+        let r = Running::new();
+        r.core.update(|st| st.settings.codex.path = "/usr/bin/false".into());
+        let (code, made) = r.send("/api/projects/-/threads", json!({"provider": "codex", "text": "why is the sky blue", "worktree": true}));
+        assert_eq!(code, 200);
+        let id = made["thread"].as_str().unwrap().to_string();
+        {
+            let state = r.core.lock();
+            let t = state.thread(&id).unwrap();
+            assert!(t.project.is_empty() && !t.worktree_pending && !t.walled);
+            assert_eq!(t.cwd.as_deref(), r.core.store.chat_home(&id).to_str());
+        }
+        let shown = r.get(&format!("/api/threads/{id}")).1;
+        let shown = if shown["thread"].is_object() { &shown["thread"] } else { &shown };
+        assert_eq!((&shown["folder"], &shown["hasRepo"], &shown["canAsk"], &shown["canRun"]), (&json!("No project"), &json!(false), &json!(false), &json!(false)));
+        assert!(r.get("/api/threads").1["threads"].as_array().unwrap().iter().any(|t| t["id"] == id.as_str()));
+        r.core.cancel(&id);
+    }
+
+    #[test]
     fn phone_folder_choice_overrides_the_default_and_creates_a_real_worktree() {
         let r = Running::new();
         let repo = r._dir.0.join("phone-worktrees");
@@ -6023,6 +6701,77 @@ mod tests {
                 assert!(t.cwd.is_none());
             }
         }
+    }
+
+    #[test]
+    fn a_phone_gets_changed_pictures_by_row_and_never_by_path() {
+        let r = Running::new();
+        let repo = r._dir.0.join("pictures");
+        init_git_repo(&repo);
+        let png = |end: &str| [b"\x89PNG\r\n\x1a\n\0".as_slice(), end.as_bytes()].concat();
+        for (name, bytes) in [("shot.png", png("new")), ("fake.png", b"\0text".to_vec())] {
+            std::fs::write(repo.join(name), bytes).unwrap();
+        }
+        std::fs::create_dir_all(repo.join(".ssh")).unwrap();
+        std::fs::write(repo.join(".ssh/id.png"), png("key")).unwrap();
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().into_owned()));
+        let view = crate::git::review_view(repo.to_str().unwrap(), None).unwrap();
+        for scope in ["thread", "all"] {
+            let folder = thread_folder(&r.core, &r.id).unwrap();
+            let rows = shown_changes((scope == "all").then_some(&folder), &view);
+            let ask = |name: &str, side: &str| {
+                let at = rows.iter().position(|(f, _)| f.path == name).unwrap();
+                change_picture(&r.core, &r.id, [scope, &at.to_string(), side], &format!("key={}", rows[at].0.viewed))
+            };
+            assert_eq!(ask("shot.png", "after").unwrap(), ("image/png", png("new")));
+            assert_eq!(ask("shot.png", "before").unwrap_err(), 404, "a new picture has no before");
+            assert_eq!(ask("fake.png", "after").unwrap_err(), 415);
+            assert_eq!(ask("shot.png", "../shot.png").unwrap_err(), 400);
+            match scope {
+                "all" => assert!(!rows.iter().any(|(f, _)| f.path.contains(".ssh"))),
+                _ => assert_eq!(ask(".ssh/id.png", "after").unwrap_err(), 403),
+            }
+            assert_eq!(change_picture(&r.core, &r.id, [scope, "0", "after"], "key=0000000000000000").unwrap_err(), 409, "the list moved");
+            assert_eq!(change_picture(&r.core, &r.id, [scope, "99", "after"], "").unwrap_err(), 404);
+        }
+        std::fs::write(repo.join(".env"), "PASSWORD=hunter2").unwrap();
+        std::fs::write(repo.join("app.js"), "let a = 1;\nlet k = 'ghp_abcdefghijklmnop';\n").unwrap();
+        for all in [false, true] {
+            let sent = thread_changes_json(&r.core, r.core.remote.get().unwrap(), &r.id, all).unwrap();
+            let rows = sent["files"].as_array().unwrap();
+            let row = |path: &str| rows.iter().find(|row| row["path"] == path);
+            assert!(row("app.js").unwrap()["lines"].to_string().contains("let a = 1;"));
+            assert!(!sent.to_string().contains("ghp_") && !sent.to_string().contains("hunter2"), "{sent}");
+            assert_eq!(row(".env").map(|row| row["note"].as_str()), (!all).then_some(Some("Not shown on the phone")));
+        }
+        let path = format!("/api/threads/{}/picture/all/0/after", r.id);
+        assert_eq!(r.request("GET", &path, "", "").0, 401);
+    }
+
+    #[test]
+    fn edits_reach_a_phone_without_secrets() {
+        let mut row = Item::new(Kind::Tool, "Edit /p/.env");
+        row.detail = "{\"new_string\": \"PASSWORD=hunter2\"}".into();
+        row.diff = "- PASSWORD=old\n+ PASSWORD=hunter2".into();
+        let sent = item(Provider::Claude, &row, Level::Look);
+        assert_eq!((sent["diff"].as_str(), sent["detail"].as_str()), (Some(HIDDEN), Some(HIDDEN)));
+        row.text = "Edit /p/mail.js, /p/keys.js".into();
+        (row.detail, row.diff) = (String::new(), "+ let a = 1;\n+ let k = 'ghp_abcdefghijklmnop';".into());
+        assert_eq!(item(Provider::Codex, &row, Level::Look)["diff"], "+ let a = 1;\n[redacted: looks like a secret]");
+        let mut ask = Item::new(Kind::Approval { request: "r".into(), answer: None }, "Edit a file");
+        let file = crate::asked::File { path: ".env".into(), added: 1, lines: vec!["+PASSWORD=hunter2".into()], ..Default::default() };
+        ask.diff = crate::asked::Edit { files: vec![file], ..Default::default() }.saved();
+        let sent = item(Provider::Claude, &ask, Level::Approve);
+        assert_eq!((sent["edit"]["files"][0]["path"].as_str(), sent["edit"]["files"][0]["added"].as_u64()), (Some(".env"), Some(1)));
+        assert!(!sent.to_string().contains("hunter2"));
+        ask.detail = "curl -H 'token: ghp_abcdefghijklmnop' example.com".into();
+        assert!(item(Provider::Claude, &ask, Level::Approve)["detail"].as_str().unwrap().contains("ghp_"));
+        for level in [Level::Look, Level::Send] {
+            assert_eq!(item(Provider::Claude, &ask, level)["detail"], HIDDEN);
+        }
+        let told = Item::new(Kind::User, "Use this key:\nghp_abcdefghijklmnop");
+        assert_eq!(item(Provider::Claude, &told, Level::Look)["text"], "Use this key:\n[redacted: looks like a secret]");
+        assert_eq!(item(Provider::Claude, &told, Level::Send)["text"], "Use this key:\nghp_abcdefghijklmnop");
     }
 
     #[test]
@@ -6135,6 +6884,16 @@ mod tests {
             let t = st.thread(&r.id).unwrap();
             assert_eq!((t.provider, t.model.as_str(), t.effort.as_deref()), (Provider::Claude, "claude-sonnet-5-6", Some("high")));
         }
+        let choose = |options: Value| r.post("model", json!({"provider": "claude", "model": "claude-sonnet-5-6", "effort": "high", "options": options}));
+        for bad in [json!({"ultracode": "yes"}), json!({"speed": "fast"}), json!({"made-up": "on"}), json!("on"), json!({"ultracode": true})] {
+            assert_eq!(choose(bad.clone()), 400, "{bad}");
+        }
+        assert_eq!(choose(json!({"ultracode": "on"})), 202);
+        assert_eq!(r.core.lock().thread(&r.id).unwrap().options["ultracode"], "on");
+        assert_eq!(r.read()["thread"]["options"]["ultracode"], "on");
+        let listed = r.get("/api/threads").1;
+        let sonnet = listed["providers"].as_array().unwrap().iter().flat_map(|p| p["models"].as_array().unwrap()).find(|m| m["id"] == "claude-sonnet-5-6").unwrap().clone();
+        assert_eq!((&sonnet["options"][0]["id"], &sonnet["options"][0]["value"], &sonnet["defaultEffort"]), (&json!("ultracode"), &json!(""), &json!("high")));
 
         let project = r.core.lock().thread(&r.id).unwrap().project.clone();
         let (code, made) = r.send(&format!("/api/projects/{project}/threads"), json!({"provider": "codex", "model": "nope", "text": "hi"}));
@@ -6242,17 +7001,40 @@ mod tests {
         assert_eq!(r.request("GET", "/api/sky/galaxy?tone=dark", &r.token, "").0, 200);
         assert_eq!(r.request("GET", "/api/sky/moonrise?tone=light", &r.token, "").0, 200);
         assert_eq!(r.request("GET", "/api/sky/bamboo?tone=dark", &r.token, "").0, 200);
-        assert_eq!(r.request("GET", "/api/sky/temple?tone=light", &r.token, "").0, 200);
+        assert_eq!(r.request("GET", "/api/sky/temple?tone=light", &r.token, "").0, 404);
         r.core.update(|st| st.settings.background = "galaxy".into());
         assert_eq!(r.get("/api/threads").1["background"], "galaxy");
         assert_eq!(r.read()["background"], "galaxy");
         r.core.update(|st| st.settings.background = "none".into());
         assert_eq!(r.read()["background"], "none");
-        for scene in ["bamboo", "temple"] {
-            r.core.update(|st| st.settings.background = scene.into());
+        for scene in ["peaks", "planet", "lighthouse", "reef"] {
+            assert_eq!(r.request("GET", &format!("/api/sky/{scene}?tone=dark"), &r.token, "").0, 200);
+            assert_eq!(r.request("GET", &format!("/api/sky/{scene}?tone=dark&size=small"), &r.token, "").0, 200);
+        }
+        assert_eq!(r.request("GET", "/api/sky/none", &r.token, "").0, 404);
+        for (saved, scene) in [("bamboo", "bamboo"), ("reef", "reef"), ("temple", "constellation")] {
+            r.core.update(|st| st.settings.background = saved.into());
             assert_eq!(r.get("/api/threads").1["background"], scene);
             assert_eq!(r.read()["background"], scene);
         }
+
+        let route = format!("/api/projects/{project}/icon");
+        r.core.set_project_icon(&project, Icon { letters: "Hi".into(), tint: Some(3), picture: 0 });
+        assert_eq!(r.request("GET", &route, &r.token, "").0, 404, "chosen letters win over the folder's picture");
+        let shown = || r.get("/api/threads").1["projects"].as_array().unwrap().iter().find(|p| p["id"] == project.as_str()).cloned().unwrap();
+        let listed = shown();
+        assert_eq!((&listed["letters"], &listed["tint"], &listed["icon"]), (&json!("Hi"), &json!(3), &json!("tile")));
+        r.core.set_project_picture(&project, &encode_rgba_png(&[9, 9, 9, 255], 1, 1).unwrap()).unwrap();
+        assert_eq!(r.request("GET", &route, &r.token, "").0, 200);
+        assert_ne!(shown()["icon"], "tile");
+
+        r.core.set_project_icon(&project, Icon::default());
+        r.core.update(|st| {
+            let p = st.projects.iter_mut().find(|p| p.id == project).unwrap();
+            (p.holds_repos, p.stack) = (true, Some(4));
+        });
+        assert_eq!(shown()["icon"], "stack-4");
+        assert_eq!(r.request("GET", &route, &r.token, "").0, 200);
 
         r.core.set_project_archived(&project, true);
         assert_eq!(r.request("GET", &format!("/api/projects/{project}/icon"), &r.token, "").0, 404);
@@ -6263,15 +7045,55 @@ mod tests {
         let mut claude_fail = Item::new(Kind::Tool, "$ git pull");
         claude_fail.done = true;
         claude_fail.detail = "[tool failed]\nconflict".into();
-        assert_eq!(item(Provider::Claude, &claude_fail)["failed"], true);
+        assert_eq!(item(Provider::Claude, &claude_fail, Level::Look)["failed"], true);
         let mut codex_fail = Item::new(Kind::Tool, "$ git pull");
         codex_fail.done = true;
         codex_fail.detail = "error\nexit 1".into();
-        assert_eq!(item(Provider::Codex, &codex_fail)["failed"], true);
+        assert_eq!(item(Provider::Codex, &codex_fail, Level::Look)["failed"], true);
         let mut codex_ok = Item::new(Kind::Tool, "$ git pull");
         codex_ok.done = true;
         codex_ok.detail = "ok\nexit 0".into();
-        assert_eq!(item(Provider::Codex, &codex_ok)["failed"], false);
+        assert_eq!(item(Provider::Codex, &codex_ok, Level::Look)["failed"], false);
+        let signed_out = Item::new(Kind::Notice, "Claude is signed out. Sign in from Settings, then send again: API Error: 401");
+        assert_eq!(item(Provider::Claude, &signed_out, Level::Look)["text"], "Claude is signed out. Sign in on your Mac.");
+    }
+
+    #[test]
+    fn a_running_command_reaches_the_phone_with_its_time_and_no_secrets() {
+        let since = std::time::Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        let mut run = Item::new(Kind::Tool, "$ npm start");
+        run.done = false;
+        run.running = Some(crate::state::Running { since, output: true });
+        let secret = "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        run.detail = format!("{}\n{secret}\nlistening", "x\n".repeat(DETAIL_CAP));
+        let sent = item(Provider::Codex, &run, Level::Look);
+        assert_eq!((sent["live"].as_bool(), sent["seconds"].as_u64()), (Some(true), Some(5)));
+        let detail = sent["detail"].as_str().unwrap();
+        assert!(detail.ends_with("[redacted: looks like a secret]\nlistening") && !detail.contains("ghp_") && detail.len() <= DETAIL_CAP, "{detail}");
+        run.detail = "c2VjcmV0IGtleSBieXRlcw\n-----END RSA PRIVATE KEY-----\nok".into();
+        assert_eq!(item(Provider::Codex, &run, Level::Look)["detail"], "[redacted: looks like a secret]\nok");
+        run.done = true;
+        let sent = item(Provider::Codex, &run, Level::Look);
+        assert_eq!((sent["live"].as_bool(), sent["seconds"].as_u64()), (Some(false), None));
+        assert!(!sent["detail"].as_str().unwrap().contains("c2Vj"));
+    }
+
+    #[test]
+    fn check_output_reaches_a_phone_without_secrets() {
+        let secret = "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let state = Checked::Failed;
+        let mut check = Item::new(Kind::Check { state, ms: 1, then: None }, "cargo test");
+        check.detail = format!("exit 101\n{secret}\n1 failed");
+        let sent = item(Provider::Claude, &check, Level::Look);
+        assert_eq!((sent["text"].as_str(), sent["detail"].as_str()), (Some("cargo test"), Some("exit 101\n[redacted: looks like a secret]\n1 failed")));
+
+        let r = Running::new();
+        let mut ran = Item::new(Kind::Tool, "$ cargo test");
+        ran.detail = format!("{secret}\n1 passed");
+        r.core.edit(&r.id, |t| t.items = vec![Item::new(Kind::User, "go"), Item::new(Kind::Tool, "Edit src/a.rs"), ran]);
+        let sent = r.read();
+        let ran = &sent["ran"];
+        assert_eq!((ran[0]["command"].as_str(), ran[0]["output"].as_str()), (Some("cargo test"), Some("[redacted: looks like a secret]\n1 passed")));
     }
 
     #[test]
@@ -6318,6 +7140,9 @@ mod tests {
         assert_eq!(agy["limits"][1]["label"], "Weekly");
         assert_eq!(agy["limits"][1]["remaining"], 60.0);
         assert!(agy["limits"][1]["paceLeft"].as_f64().is_some());
+        assert_eq!(data["showUsed"], false);
+        r.core.update(|st| st.settings.limits_used = true);
+        assert_eq!(r.get("/api/usage").1["showUsed"], true);
     }
 
     #[test]
@@ -6405,15 +7230,23 @@ mod tests {
         );
         let assistant_id = assistant_item.id.clone();
         assistant_item.done = true;
+        let mut tool_item = Item::new(Kind::Tool, "Read shot.png");
+        let kept = |path: &Path| crate::state::Picture { path: path.to_string_lossy().into_owned(), time: 1 };
+        tool_item.pictures = vec![kept(&shot.canonicalize().unwrap()), kept(&link_to_html), kept(&dir.join("gone.png"))];
+        let tool_id = tool_item.id.clone();
 
         r.core.edit(&r.id, |t| {
             t.items.push(user_item);
             t.items.push(assistant_item);
+            t.items.push(tool_item);
         });
 
         let (code, tx) = r.get(&format!("/api/threads/{}", r.id));
         assert_eq!(code, 200);
         let items = tx["items"].as_array().unwrap();
+        let row = items.iter().find(|i| i["id"] == tool_id).unwrap();
+        assert_eq!((row["media"].as_array().unwrap().len(), &row["media"][0]["name"]), (3, &json!("shot.png")));
+        assert!(!row["media"].to_string().contains(&*dir.to_string_lossy()), "the phone never sees a path");
         let u = items.iter().find(|i| i["id"] == user_id).unwrap();
         assert_eq!(u["media"].as_array().unwrap().len(), 1);
         assert_eq!(u["media"][0]["attachment"], true);
@@ -6431,6 +7264,9 @@ mod tests {
             let code = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
             (code, head, out[split + 4..].to_vec())
         };
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{tool_id}/0", r.id), &look).0, 200);
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{tool_id}/1", r.id), &look).0, 403, "a path that became a link");
+        assert_eq!(fetch("GET", &format!("/api/threads/{}/media/{tool_id}/2", r.id), &look).0, 404);
 
         let (code, head, body) = fetch("GET", &format!("/api/threads/{}/media/{user_id}/0", r.id), &look);
         assert_eq!(code, 200);
@@ -6475,12 +7311,13 @@ mod tests {
                 path: wall_dir.to_string_lossy().into_owned(),
                 archived: false,
                 setup: String::new(),
+                cleanup: String::new(),
                 scripts: vec![],
                 checks: Default::default(),
                 muted: false,
                 overrides: Overrides::default(),
                 parent: None,
-                holds_repos: false, closed_with_main: false,
+                holds_repos: false, closed_with_main: false, icon: Default::default(), stack: None,
             });
             let t = st.thread_mut(&r.id).unwrap();
             t.walled = true;
@@ -6514,6 +7351,13 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(out["favorites"], json!(["gpt-test"]));
         assert_eq!(r.core.lock().settings.favorite_models, vec!["gpt-test"]);
+
+        r.core.update(|st| st.settings.hide_model(Provider::Claude, "claude-sonnet-5-6", true));
+        assert_eq!(r.send("/api/favorites", json!({"provider": "claude", "model": "claude-sonnet-5-6", "favorite": true})).0, 409);
+        let listed = r.get("/api/threads").1;
+        let models = listed["providers"].as_array().unwrap().iter().find(|p| p["id"] == "claude").unwrap()["models"].clone();
+        let hidden: Vec<&str> = models.as_array().unwrap().iter().filter(|m| m["hidden"] == true).filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(hidden, ["claude-sonnet-5-6"]);
     }
 
     #[test]
@@ -6637,20 +7481,26 @@ mod tests {
             assert_eq!(r.request("PATCH", "/api/settings", token, r#"{"field":"notify","value":false}"#).0, 401);
         }
         assert!(r.core.lock().settings.notify);
+        let how = crate::core::programs::How::Brew { brew: "/secret/bin/brew".into(), name: "codex", cask: true };
+        r.core.set_program(Provider::Codex, crate::core::programs::Program { binary: "/secret/bin/codex".into(), version: "1.0.0".into(), newest: Some("1.1.0".into()), how });
         r.core.edit(&r.id, |t| {
             t.title = "shelved".into();
             t.archived = true;
         });
+        let tool = crate::tools::Tool { name: "Course data".into(), url: "https://secret-address.dev/mcp".into(), on: true, ..Default::default() };
+        r.core.update(|st| st.settings.tools.push(tool));
         let (code, body) = r.request("GET", "/api/settings", &r.token, "");
         assert_eq!(code, 200);
         let hash = fingerprint(&r.token);
-        for secret in [r.token.as_str(), hash.as_str(), "/secret/bin", "secret-setup", "secret instructions"] {
+        for secret in [r.token.as_str(), hash.as_str(), "/secret/bin", "secret-setup", "secret instructions", "secret-address"] {
             assert!(!body.contains(secret), "{secret}");
         }
         let read: Value = serde_json::from_str(&body).unwrap();
         assert_eq!((read["theme"].as_str(), read["reduceMotion"].as_bool(), read["steerMidTurn"].as_bool()), (Some("system"), Some(false), Some(false)));
         assert_eq!(settings_row(&read, "autonomous")["value"], true);
-        assert!(body.contains("shelved"));
+        let told = |id: &str| read["providers"].as_array().unwrap().iter().find(|p| p["id"] == id).map(|p| (p["version"].clone(), p["update"].clone())).unwrap();
+        assert_eq!((told("codex"), told("claude")), ((json!("1.0.0"), json!(true)), (Value::Null, json!(false))));
+        assert!(body.contains("shelved") && body.contains("Course data"));
         r.core.update(|st| st.settings.remote = false);
         assert_eq!(r.request("PATCH", "/api/settings", &r.token, r#"{"field":"notify","value":false}"#).0, 403);
         assert!(r.core.lock().settings.notify);
@@ -6670,9 +7520,11 @@ mod tests {
             ("notify", json!(false)),
             ("notify_sound", json!(true)),
             ("sound_name", json!("Ping")),
+            ("phone_quiet", json!(false)),
             ("notify_finished", json!(false)),
             ("notify_approval", json!(false)),
             ("notify_failed", json!(false)),
+            ("fresh_copies", json!(false)),
             ("terse_replies", json!(false)),
             ("auto_continue", json!(false)),
             ("settle_days", json!(3)),
@@ -6702,8 +7554,8 @@ mod tests {
     fn every_other_setting_is_refused_and_bad_or_stale_values_change_nothing() {
         let r = Running::new();
         let allowed = [
-            "ui_zoom", "transcript_font", "transcript_size", "chat_width", "send_on_enter", "steer_mid_turn", "notify", "notify_sound", "sound_name",
-            "notify_finished", "notify_approval", "notify_failed", "model", "terse_replies", "auto_continue", "settle_days", "sidebar_sort", "row_status", "row_plan",
+            "ui_zoom", "transcript_font", "transcript_size", "chat_width", "send_on_enter", "steer_mid_turn", "notify", "notify_sound", "sound_name", "phone_quiet",
+            "notify_finished", "notify_approval", "notify_failed", "model", "fresh_copies", "terse_replies", "auto_continue", "settle_days", "sidebar_sort", "row_status", "row_plan",
             "row_branch", "autonomous",
         ];
         let before = r.core.lock().settings.clone();
@@ -6712,7 +7564,7 @@ mod tests {
         for locked in ["theme", "background", "reduce_motion", "remote", "computer_use", "max_procs", "profiles", "claude", "codex", "agy"] {
             assert!(refused.contains(&locked), "{locked}");
         }
-        refused.extend(["token", "projects", "setup", "walled", "claude.path", ""]);
+        refused.extend(["tools", "token", "projects", "setup", "walled", "claude.path", ""]);
         for field in refused {
             for value in [json!(true), json!(false), json!("x"), all[field].clone()] {
                 assert_eq!(patch(&r, json!({"field": field, "value": value})).0, 403, "{field}");
@@ -6725,6 +7577,7 @@ mod tests {
             ("ui_zoom", json!(3.0)),
             ("transcript_font", json!("comic")),
             ("sound_name", json!("../../secret")),
+            ("sound_name", json!("custom")),
             ("settle_days", json!(2)),
             ("sidebar_sort", json!("Random")),
             ("notify", json!("yes")),
@@ -6746,6 +7599,26 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_can_tighten_one_thread_but_never_loosen_it() {
+        let r = Running::new();
+        let saved = || r.core.lock().thread(&r.id).unwrap().approvals;
+        for mode in [json!("free"), json!("same"), json!(true), Value::Null] {
+            assert_eq!(r.post("approvals", json!({"mode": mode})), 400);
+        }
+        r.core.update(|st| st.settings.autonomous = false);
+        assert!(r.core.set_approvals(&r.id, Some(true)));
+        assert_eq!(r.get("/api/threads").1["threads"][0]["approvals"], "Runs freely");
+        assert_eq!(settings_row(&r.get("/api/settings").1, "autonomous")["value"], true);
+        assert_eq!(patch(&r, json!({"field": "autonomous", "value": false})).0, 200);
+        assert_eq!(saved(), None, "asking everywhere reaches threads that ran freely");
+        assert_eq!(r.post("approvals", json!({"mode": "ask"})), 202);
+        assert_eq!(saved(), Some(false));
+        assert_eq!(r.get("/api/threads").1["threads"][0]["approvals"], "Asks first");
+        r.core.edit(&r.id, |t| (t.walled, t.approvals) = (true, None));
+        assert_eq!(r.post("approvals", json!({"mode": "ask"})), 403);
+    }
+
+    #[test]
     fn a_phone_can_tighten_approvals_but_never_loosen_them() {
         let r = Running::new();
         let (code, out) = patch(&r, json!({"field": "autonomous", "value": false}));
@@ -6763,6 +7636,211 @@ mod tests {
         assert_eq!(patch(&r, json!({"field": "autonomous", "value": false, "was": true})).0, 200);
         assert!(!r.core.lock().runs_free(&r.id).is_some());
         assert_eq!(r.core.lock().project(&project).unwrap().overrides.autonomous, None);
+    }
+
+    #[test]
+    fn a_phone_message_is_checked_for_keys() {
+        let r = Running::new();
+        let key = "sk_live_x7Qm2LpV9aTn4RkW8sYd";
+        let (code, out) = r.send("/api/secrets", json!({"text": format!("A={key} B={key} and 9f2c41d7be03a58c6614f0e2")}));
+        assert_eq!((code, out), (200, json!({"secrets": [{"text": key, "label": "sk-live-••••"}]})));
+        assert_eq!(r.send("/api/secrets", json!({"text": 3})).0, 400);
+        assert!(r.core.lock().thread(&r.id).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn sending_only_clears_the_draft_that_was_sent() {
+        let script = include_str!("remote/app.js");
+        let start = script.find("function clearSentDraft(").unwrap();
+        let end = script[start..].find("\n}").unwrap() + start + 2;
+        let submit = &script[script.find("composer.addEventListener(\"submit\"").unwrap()..];
+        let success = &submit[submit.find("draft = null;").unwrap()..];
+        let success = &success[..success.find("      return;").unwrap()];
+        let later = &submit[submit.find("if (!kept) return;").unwrap()..];
+        let later = &later[later.find("draft = null;").unwrap()..];
+        let later = &later[..later.find("    return;").unwrap()];
+        let test = r#"
+            const key = "a", savedDraftText = "first", sentLocalIds = new Set();
+            const unsent = new Map([[key, "second"]]), keptKeys = new Map(), folderChoices = new Map();
+            const draftKey = () => key, message = {value: "second"}, clearSentFiles = () => {};
+            const sending = new Set(["senda"]);
+            let draft, disabled = true;
+            const updateComposerControls = () => { disabled = sending.has("senda"); };
+        "#;
+        let check = r#"
+            !disabled && unsent.get(key) === "second" && message.value === "second" &&
+                !clearSentDraft(key, "first") && clearSentDraft(key, "second") && !unsent.has(key)
+        "#;
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        assert!(context.with(|ctx| ctx.eval::<bool, _>(format!("{}{test}{success}{later}{check}", &script[start..end])).unwrap()));
+    }
+
+    fn page_part(from: &str) -> &'static str {
+        let script = include_str!("remote/app.js");
+        let part = &script[script.find(from).unwrap()..];
+        &part[..part.find("\n}").unwrap() + 2]
+    }
+
+    fn page_says(script: String) -> bool {
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        context.with(|ctx| ctx.eval::<bool, _>(script)).unwrap()
+    }
+
+    #[test]
+    fn the_phones_licenses_name_every_bundled_library() {
+        let screen = page_part("function renderLicensesScreen(");
+        for (name, license) in [("pele", "MIT"), ("egui_commonmark", "MIT"), ("tailscale.com (tsnet)", "BSD-3-Clause")] {
+            let listed = format!("const el = () => ({{ rows: [], append(row) {{ this.rows.push(row); }} }}); const sFact = (...row) => row.join(); {screen} renderLicensesScreen()[0].rows.includes('{name},{license},false')");
+            assert!(page_says(listed), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_drawn_diagram_takes_the_place_of_its_code() {
+        let page = r#"
+            class Node {
+                constructor() { this.kids = ["code"]; this.named = ""; }
+                get slot() { return this.named; }
+                set slot(name) { this.named = String(name); }
+                setAttribute() {}
+                addEventListener() {}
+                append(kid) { this.kids.push(kid); }
+                replaceChildren(...kids) { this.kids = kids; }
+            }
+            const el = () => new Node(), isDark = () => true, openMediaViewer = () => {};
+            const loadDiagram = (source) => ({ ready: true, error: source === "bad", url: "blob:1" });
+            const good = new Node(), bad = new Node();
+            good.source = "graph LR";
+            bad.source = "bad";
+        "#;
+        let check = r#"
+            drawDiagram(good);
+            drawDiagram(bad);
+            good.kids.length === 1 && good.kids[0].kids.at(-1).src === "blob:1" && bad.kids[0] === "code"
+        "#;
+        assert!(page_says(format!("{page}{}{check}", page_part("function drawDiagram("))));
+    }
+
+    #[test]
+    fn a_picture_on_the_page_is_never_dropped_to_make_room() {
+        let page = r#"
+            const MEDIA_CACHE_CAP = 3, gone = [], URL = { revokeObjectURL: (url) => gone.push(url) };
+            const document = { images: [{ src: "blob:a" }] };
+            const mediaCache = new Map([["a", { ready: true, url: "blob:a" }], ["b", { ready: false, url: "" }], ["c", { ready: true, url: "blob:c" }]]);
+        "#;
+        let check = r#"
+            roomForMedia();
+            gone.join() === "blob:c" && [...mediaCache.keys()].join() === "a,b"
+        "#;
+        assert!(page_says(format!("{page}{}{check}", page_part("function roomForMedia("))));
+    }
+
+    #[test]
+    fn a_phone_sees_what_another_thread_changed_and_said_while_it_exists() {
+        use crate::state::{Peer, PeerFolder, PeerNote};
+        let r = Running::new();
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let fox = r.core.new_thread(&project, Provider::Claude, "default", None);
+        r.core.edit(&fox, |t| t.title = "Add notes".into());
+        let peer = |what: PeerNote| Some(Peer { thread: fox.clone(), art: "fox".into(), who: "Fox".into(), what });
+        let mut changed = Item::new(Kind::Notice, "Note: Fox is also changing `src/orders.py`.");
+        changed.peer = peer(PeerNote::Changed { files: vec!["src/orders.py".into()], folder: PeerFolder::TheirCopy, live: true });
+        r.core.edit(&r.id, |t| t.items.push(changed));
+        r.core.message_peer(&fox, &r.id, "key ghp_abcdefghijklmnop").unwrap();
+        let seen = r.read();
+        let rows: Vec<&Value> = seen["items"].as_array().unwrap().iter().filter(|i| !i["peer"].is_null()).collect();
+        assert_eq!(rows[0]["peer"], json!({"thread": fox, "art": "fox", "who": "Fox", "what": {"Changed": {"files": ["src/orders.py"], "folder": "TheirCopy", "live": true}}}));
+        assert_eq!(rows[1]["peer"]["what"]["Said"], "[redacted: looks like a secret]");
+        assert!(!seen.to_string().contains("ghp_"));
+        let peers = seen["thread"]["peers"].as_array().unwrap();
+        assert_eq!((peers.len(), &peers[0]["id"], &peers[0]["title"]), (1, &json!(fox), &json!("Add notes")));
+        r.core.update(|st| st.threads.retain(|t| t.id != fox));
+        let seen = r.read();
+        assert_eq!(seen["thread"]["peers"], json!([]));
+        assert!(seen["items"].as_array().unwrap().iter().any(|i| i["peer"]["who"] == "Fox"));
+    }
+
+    #[test]
+    fn the_phone_words_a_row_about_another_thread_as_the_mac_does() {
+        let check = r#"
+            const el = (tag, css, text) => `<${tag}>${text}</${tag}>`;
+            const say = (what) => peerLine({ who: "Fox", what }).join("");
+            [
+                say({ Changed: { files: ["src/orders.py"], live: true } }) === "<b>Fox</b> is changing <code>orders.py</code>",
+                say({ Changed: { files: ["src/orders.py", "a", "b"], live: false } }) === "<b>Fox</b> changed <code>orders.py</code> and 2 more",
+                say({ Said: "Hi" }) === "<b>Fox</b> sent a message",
+                say({ Told: "Hi" }) === "Told <b>Fox</b>",
+                peerNames(["a"]) === "`a`",
+                peerNames(["a", "b", "c"]) === "`a`, `b` and `c`",
+            ].every(Boolean)
+        "#;
+        assert!(page_says(format!("{}{}{check}", page_part("function peerLine("), page_part("function peerNames("))));
+    }
+
+    #[test]
+    fn a_chat_seen_again_keeps_its_messages_and_checks() {
+        let script = include_str!("remote/app.js");
+        let show = page_part("function showThread(");
+        let keep = show.lines().find(|line| line.contains("viewCache.set(")).unwrap();
+        let page = r#"
+            const viewCache = new Map(), view = "a", viewKey = (v) => v, rev = "r1";
+            const items = [{ id: "i" }], ran = [{ command: "cargo test" }];
+            let shown = "x", activeThread = { id: "a" }, drawn = null;
+            const showThread = (data) => (drawn = data);
+            const data = { thread: activeThread, rev, items: null };
+        "#;
+        let check = r#"
+            redrawThread();
+            const kept = viewCache.get("a");
+            kept.items === items && kept.ran === ran && kept.rev === "r1" && drawn.items === items && drawn.ran === ran
+        "#;
+        assert!(page_says(format!("{page}{keep}{}{check}", page_part("function redrawThread("))));
+        assert!(script.contains("  items = [];\n  ran = [];\n  built.clear();"));
+    }
+
+    #[test]
+    fn a_time_chosen_before_the_key_question_is_asked_again_not_dropped() {
+        let page = r#"
+            let heldKeys, answers, later = 0;
+            const keyRowEl = { replaceChildren() {} }, unsent = new Map(), message = { value: "", focus() {} };
+            const keyQuestion = (found, remove, keep) => (answers = [remove, keep]), withoutKeys = () => "use it";
+            const keepKeys = () => {}, updateComposerControls = () => {}, openLaterSheet = () => (later += 1);
+            const activeThread = { laterTimes: [] };
+        "#;
+        let check = r#"
+            const counts = [];
+            for (const when of ["Tomorrow morning", null]) {
+                for (const which of [0, 1]) {
+                    message.value = "use sk-live";
+                    later = 0;
+                    holdKeys({ key: "a", found: [], when });
+                    answers[which]();
+                    counts.push(later);
+                }
+            }
+            counts.join() === "1,1,0,0"
+        "#;
+        assert!(page_says(format!("{page}{}{check}", page_part("function holdKeys("))));
+        assert!(include_str!("remote/app.js").contains("holdKeys({ key, found, when })"));
+    }
+
+    #[test]
+    fn a_phone_gets_a_diagram_as_a_picture_that_holds_no_page() {
+        let r = Running::new();
+        let source = "graph LR\n  A[\"<script>alert(1)</script>\"] -->|yes| B\n  click B \"javascript:alert(1)\"";
+        let (code, reply) = r.send("/api/drawing", json!({"source": source, "light": true}));
+        let svg = reply["svg"].as_str().unwrap_or_default();
+        assert!(code == 200 && svg.starts_with("<svg ") && svg.contains(">yes<"), "{code} {reply}");
+        for never in ["<script", "javascript:", "href", "foreignObject", "<image", "var("] {
+            assert!(!svg.contains(never), "{never} in {svg}");
+        }
+        assert_ne!(reply, r.send("/api/drawing", json!({"source": source})).1);
+        assert_eq!(r.send("/api/drawing", json!({"source": "not a diagram"})).0, 422);
+        assert_eq!(r.send("/api/drawing", json!({})).0, 400);
+        assert_eq!(r.request("POST", "/api/drawing", "", r#"{"source":"graph LR\nA-->B"}"#).0, 401);
+        assert_eq!(devices::needs("POST", &["api", "drawing"]), Level::Look);
     }
 
     #[test]
@@ -6913,6 +7991,18 @@ mod tests {
         assert_eq!(changes["pr"]["base"], "main");
         assert_eq!(changes["pr"]["canMerge"], true);
         assert!(seen_cwds.lock().unwrap().iter().all(|cwd| cwd == &expected_cwd));
+
+        let key = changes["files"][0]["viewed"].as_str().unwrap().to_owned();
+        assert_eq!(changes["ticks"], json!([]));
+        assert_eq!(r.post("viewed", json!({"key": key})), 400);
+        assert_eq!(r.post("viewed", json!({"key": key, "on": true})), 202);
+        let path = format!("/api/threads/{}/changes", r.id);
+        assert_eq!(r.get(&path).1["ticks"], json!([key]));
+        std::fs::write(repo.join("app.txt"), "one\ntwo-changed\nthree \n").unwrap();
+        let later = r.get(&path).1;
+        assert_eq!(later["ticks"], json!([]), "a changed file is not viewed any more");
+        assert_eq!(r.post("viewed", json!({"key": key, "on": true})), 202);
+        assert_eq!(r.get(&path).1["ticks"], json!([]), "a tick from the older page marks nothing newer");
 
         let detail = r.read();
         assert_eq!(detail["thread"]["hasRepo"], true);
@@ -7815,6 +8905,25 @@ mod tests {
     }
 
     #[test]
+    fn stored_review_diffs_hide_secret_files_and_matching_source_lines() {
+        let r = Running::new();
+        let key = "rk_live_1234567890abcdef";
+        let mut item = Item::new(Kind::Review { by: Provider::Codex, state: Reviewed::Found(2) }, "Review");
+        let mut data = crate::core::ReviewData::default();
+        for path in [".env", "app.txt"] {
+            data.files.push(crate::core::ReviewFile { path: path.into(), lines: vec![format!("+{key}")], ..Default::default() });
+            data.comments.push(crate::core::Finding { path: path.into(), text: key.into(), ..Default::default() });
+        }
+        item.detail = serde_json::to_string(&data).unwrap();
+        let id = item.id.clone();
+        r.core.edit(&r.id, |t| t.items.push(item));
+        let reply = review_json(&r.core, &r.id, &id).unwrap();
+        assert!(reply["hidden"] == true && reply["data"]["files"][0]["path"] == "app.txt");
+        assert!(!reply.to_string().contains(".env") && !reply.to_string().contains(key));
+        assert_eq!(reply["sent"], json!([false]));
+    }
+
+    #[test]
     fn review_route_serves_data_and_handles_fix_dismiss_and_refusals() {
         use std::os::unix::fs::PermissionsExt;
         let r = Running::new();
@@ -7834,6 +8943,7 @@ mod tests {
                 removed: 1,
                 lines: ["@@ -1,3 +1,3 @@", " let a = 1;", "-if !ok { return; }", "+if ok { return; }"].map(String::from).into(),
                 nums: vec![(0, 0), (1, 1), (2, 0), (0, 2)],
+                ..Default::default()
             }],
             comments: vec![crate::core::Finding {
                 path: "src/app.rs".into(),
@@ -8207,6 +9317,37 @@ mod tests {
     }
 
     #[test]
+    fn words_in_files_reach_a_phone_without_secrets_ignored_files_or_walls() {
+        let r = Running::new();
+        let repo = r._dir.0.join("repo-words");
+        init_git_repo(&repo);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let key = format!("-----BEGIN RSA {}-----\nneedleinsidekey\n-----END RSA {}-----", "PRIVATE KEY", "PRIVATE KEY");
+        std::fs::write(repo.join("src/a.rs"), format!("one\n    let Needle = 2;\n{key}\nlet k = \"sk-needle{}\";\n", "a1B2c3D4".repeat(5))).unwrap();
+        std::fs::write(repo.join(".gitignore"), "ignored.txt\n").unwrap();
+        for hidden in ["ignored.txt", ".env", "server.key"] {
+            std::fs::write(repo.join(hidden), "needle\n").unwrap();
+        }
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().to_string()));
+        let lines = |q: &str| {
+            let (code, found) = r.get(&format!("/api/threads/{}/files?q={q}", r.id));
+            assert_eq!(code, 200);
+            found["lines"].as_array().unwrap().clone()
+        };
+        let found = lines("needle");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0]["path"].as_str(), found[0]["line"].as_u64(), found[0]["text"].as_str()), (Some("src/a.rs"), Some(2), Some("let Needle = 2;")));
+        assert!(lines("ne").is_empty());
+
+        let wall = repo.join("walled");
+        std::fs::create_dir_all(&wall).unwrap();
+        std::fs::write(wall.join("note.txt"), "needle\n").unwrap();
+        let folder = |walls| ThreadFolder { title: "t".into(), cwd: repo.canonicalize().unwrap(), walls, readonly: false };
+        assert_eq!(found_lines(&folder(vec![]), "needle").0.len(), 2);
+        assert_eq!(found_lines(&folder(vec![wall.canonicalize().unwrap()]), "needle").0.len(), 1);
+    }
+
+    #[test]
     fn a_folder_holding_leos_data_never_shows_it() {
         let r = Running::new();
         let data = r.core.store.dir().canonicalize().unwrap();
@@ -8330,6 +9471,134 @@ mod tests {
         assert_eq!(r.get(&format!("/api/threads/{}/pr/check-log?name=lint", r.id)).0, 404);
         assert_eq!(r.get(&format!("/api/threads/{}/pr/check-log?name=missing", r.id)).0, 404);
         assert_eq!(r.get(&format!("/api/threads/{}/pr/check-log", r.id)).0, 400);
+    }
+
+    #[test]
+    fn a_phone_reads_a_checks_steps_without_secrets() {
+        let r = Running::new();
+        let path = |rest: &str| format!("/api/threads/{}/pr/check-steps?{rest}", r.id);
+        assert_eq!(r.get(&path("number=42&name=ci")).0, 409);
+        let repo = r._dir.0.join("repo-check-steps");
+        init_git_repo(&repo);
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().to_string()));
+        let remote = r.core.remote.get().unwrap();
+        *remote.pull_view_mock.lock().unwrap() = Some(Arc::new(|_, number| {
+            let mut pr = sample_pr("aaaa1111bbbb", "OPEN", vec![("ci", crate::git::CheckState::Passed), ("ci", crate::git::CheckState::Failed)]);
+            (pr.number, pr.checks[1].link) = (number.unwrap(), "https://github.com/org/repo/actions/runs/1/job/2".into());
+            Ok(crate::github::PullInfo { pr, ..Default::default() })
+        }));
+        *remote.check_steps_mock.lock().unwrap() = Some(Arc::new(|_, check| {
+            use crate::github::{CheckStep, CheckSteps, StepState};
+            if check.state == crate::git::CheckState::Passed {
+                return Err("No access to this check on GitHub.".into());
+            }
+            let step = |name: &str, state| CheckStep { name: name.into(), state, seconds: Some(3), link: format!("{}#step:1:1", check.link) };
+            Ok(CheckSteps { steps: vec![step("cargo test", StepState::Failed), step("echo ghp_abcdefghijklmnopqrstuvwxyz0123456789", StepState::Passed)], ..Default::default() })
+        }));
+        assert_eq!(r.request("GET", &path("number=42&name=ci&at=1"), "", "").0, 401);
+        let look = remote.add_device(&r.core, Level::Look).0;
+        let (code, body) = r.request("GET", &path("number=42&name=ci&at=1"), &look, "");
+        assert!(code == 200 && !body.contains("ghp_"), "{code} {body}");
+        let found: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(found["steps"][0], json!({"name": "cargo test", "state": "failed", "seconds": 3, "url": "https://github.com/org/repo/actions/runs/1/job/2#step:1:1"}));
+        assert_eq!((found["url"].as_str(), found["onGithub"].as_bool()), (Some("https://github.com/org/repo/actions/runs/1/job/2"), Some(true)));
+        let (code, error) = r.get(&path("number=42&name=ci&at=0"));
+        assert_eq!((code, error["error"].as_str()), (502, Some("No access to this check on GitHub.")));
+        for (rest, code) in [("number=42&name=ci&state=failed", 200), ("number=42&name=ci&state=pending", 502), ("number=42&name=ci&state=failed&head=aaaa1111bbbb&link=https%3A%2F%2Fgithub.com%2Forg%2Frepo%2Factions%2Fruns%2F1%2Fjob%2F2", 200), ("number=42&name=gone", 404), ("number=42", 400), ("name=ci", 400)] {
+            assert_eq!(r.get(&path(rest)).0, code, "{rest}");
+        }
+    }
+
+    #[test]
+    fn a_new_commit_reads_a_checks_steps_again() {
+        let r = Running::new();
+        let repo = r._dir.0.join("repo-check-again");
+        init_git_repo(&repo);
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().to_string()));
+        let remote = r.core.remote.get().unwrap();
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = reads.clone();
+        *remote.pull_view_mock.lock().unwrap() = Some(Arc::new(move |_, number| {
+            let run = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let mut pr = sample_pr(&format!("head{run}"), "OPEN", vec![("ci", crate::git::CheckState::Failed)]);
+            (pr.number, pr.checks[0].link) = (number.unwrap(), format!("https://github.com/org/repo/actions/runs/{run}/job/{run}"));
+            Ok(crate::github::PullInfo { pr, ..Default::default() })
+        }));
+        *remote.check_steps_mock.lock().unwrap() = Some(Arc::new(|_, _| Ok(Default::default())));
+        let read = |rest: &str| r.get(&format!("/api/threads/{}/pr/check-steps?number=42&name=ci&state=failed{rest}", r.id)).1["url"].as_str().unwrap().to_string();
+        assert!(read("&head=head1").ends_with("/job/1"));
+        assert!(read("&head=head1").ends_with("/job/1"));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(read("&head=head2").ends_with("/job/2"), "the first commit's run came back");
+        assert!(read("&link=https%3A%2F%2Fgithub.com%2Forg%2Frepo%2Factions%2Fruns%2F3%2Fjob%2F3").ends_with("/job/3"), "the run before a rerun came back");
+    }
+
+    #[test]
+    fn the_phone_keeps_a_codex_choice_before_any_model_is_listed_and_hides_what_a_thread_refuses() {
+        let page = r#"
+            const newChoices = new Map([["p", { provider: "codex", model: "default", effort: "low" }]]);
+            const codex = { id: "codex", models: [], efforts: [] };
+            const claude = { id: "claude", models: [{ id: "opus" }], efforts: [] };
+            const currentCatalog = () => ({ defaultProvider: "claude", defaultModel: "opus", providers: [claude, codex] });
+            const isRemoteMac = () => false, activeMac = () => "", forModel = (prov) => prov;
+            const offeredOptions = () => [{ id: "speed" }, { id: "ultracode" }];
+            const view = { name: "thread" }, activeThread = { model: "gpt", refused: ["ultracode"] };
+        "#;
+        let check = r#"
+            const kept = defaultChoiceFor("p").provider === "codex";
+            codex.models = [{ id: "gpt" }];
+            const gone = defaultChoiceFor("p").provider === "claude";
+            claude.models = [{ id: "sonnet" }];
+            claude.defaultModel = "opus";
+            const listed = defaultChoiceFor("p").model === "sonnet";
+            kept && gone && listed && optionsInView({ provider: "claude", model: "opus" }).map((o) => o.id).join() === "speed"
+        "#;
+        assert!(page_says(format!("{page}{}{}{check}", page_part("function defaultChoiceFor("), page_part("function optionsInView("))));
+    }
+
+    #[test]
+    fn the_phone_asks_again_for_a_check_that_ran_again() {
+        let page = r#"
+            const el = () => ({ dataset: {}, replaceChildren() {} });
+            const current = "t", STEPS_AGAIN = 1, asked = [];
+            const checkStepsOpen = new Set(), checkStepsRead = new Map();
+            const loadingBlock = el, loadingLine = el, button = el, stepNodes = () => [];
+            const apiAction = (path) => { asked.push(path); return new Promise(() => {}); };
+            const show = (head, link, state) => checkSteps({ name: "ci", state, link }, 0, { number: 1, head });
+        "#;
+        let check = r#"
+            show("a", "https://x/1", "failed").set(true);
+            const again = show("a", "https://x/1", "failed");
+            const same = asked.length === 1 && again.open;
+            show("a", "https://x/2", "failed");
+            const rerun = asked.length === 2;
+            show("b", "https://x/2", "failed");
+            same && rerun && asked.length === 3 && asked[2].includes("&head=b&link=https%3A%2F%2Fx%2F2")
+        "#;
+        assert!(page_says(format!("{page}{}{check}", page_part("function checkSteps("))));
+    }
+
+    #[test]
+    fn a_checks_steps_on_the_phone_link_only_to_web_pages() {
+        let page = r#"
+            const el = (tag, cls, text) => ({ tag, cls, text, kids: [], append(...kids) { this.kids.push(...kids); } });
+            const icon = (name, cls) => el("svg", cls, name);
+            const safeHref = (url) => (String(url).startsWith("https://") ? url : "");
+            const took = (seconds) => seconds + "s";
+            const words = (node) => [node.text, ...node.kids.flatMap(words)].filter(Boolean);
+        "#;
+        let check = r#"
+            const nodes = stepNodes({ url: "https://github.com/a", onGithub: true, steps: [
+                { name: "cargo test", state: "failed", seconds: 3, url: "https://github.com/a#step:1:1" },
+                { name: "Upload", state: "skipped", seconds: 0, url: "javascript:alert(1)" },
+            ] }, "failed");
+            const outside = stepNodes({ url: "", summary: "2 pages broke", steps: [] }, "failed");
+            nodes.length === 3 && nodes[0].href === "https://github.com/a#step:1:1" && words(nodes[0]).join() === "badCircle,cargo test,3s" &&
+                nodes[1].tag === "div" && !nodes[1].href && words(nodes[1]).join() === "minus,Upload,Skipped" &&
+                words(nodes[2]).includes("Open on GitHub") && outside.length === 1 && words(outside[0]).join() === "2 pages broke" &&
+                words(stepNodes({ steps: [] }, "pending")[0]).join() === "No steps yet"
+        "#;
+        assert!(page_says(format!("{page}{}{check}", page_part("function stepNodes("))));
     }
 
     #[test]
@@ -8795,7 +10064,7 @@ mod tests {
             (fingerprint(&phone_b), alert_for(push::AlertKind::Finished)),
             (fingerprint(&phone_b), alert_for(push::AlertKind::Approval)),
         ]);
-        remote.push.dispatch();
+        remote.push.dispatch(false, |_| true);
         let sent = remote.push.drain_commands();
         assert_eq!(sent.len(), 1);
         let cmd: Value = serde_json::from_str(&sent[0]).unwrap();
@@ -8807,7 +10076,7 @@ mod tests {
 
         remote.push.enqueue_remote_alerts(vec![(fingerprint(&phone_b), alert_for(push::AlertKind::Finished))]);
         remote.push.drop_muted_remote(&[(fingerprint(&phone_b), [mac_id.clone()].into())]);
-        remote.push.dispatch();
+        remote.push.dispatch(false, |_| true);
         assert!(remote.push.drain_commands().is_empty(), "switched off after it was raised");
 
         assert_eq!(home.request("PATCH", "/api/envs/missing/notify", &home.token, r#"{"notify":false}"#).0, 404);
@@ -9080,7 +10349,7 @@ mod tests {
                         line: 2,
                         comment: "Check edge case".into(),
                         deleted: false,
-                        lines: vec![(1, " one".into()), (2, "+two-changed".into())],
+                        lines: vec![(1, " ghu_1234567890abcdef".into()), (2, "+two-changed".into())],
                         code_line: "two-changed".into(),
                         delta: crate::core::pr_helper::Delta::New,
                         moved_from: None,
@@ -9110,8 +10379,9 @@ mod tests {
                         summary: "Updates line two".into(),
                         added: 2,
                         removed: 1,
-                        lines: vec!["@@ -1,2 +1,3 @@".into(), " one".into(), "+two-changed".into(), "+three".into()],
+                        lines: vec!["@@ -1,2 +1,3 @@".into(), " sk_live_1234567890abcdef".into(), "+two-changed".into(), "+three".into()],
                         nums: vec![(0, 0), (1, 1), (0, 2), (0, 3)],
+                        ..Default::default()
                     }],
                     issues: vec![
                         crate::core::pr_helper::IssueExtra {
@@ -9186,6 +10456,7 @@ mod tests {
         let detail: Value = serde_json::from_str(&detail_raw).unwrap();
         assert_eq!(detail["canFix"], json!(true));
         let rev = &detail["session"]["answers"][1];
+        assert!(!rev.to_string().contains("1234567890abcdef"));
         assert_eq!(rev["summary"], json!("One bug and one note."));
         assert_eq!(rev["files"][0]["path"], json!("app.txt"));
         assert_eq!(rev["files"][0]["summary"], json!("Updates line two"));

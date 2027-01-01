@@ -2,7 +2,7 @@
 
 A lead thread delegates through one tool, `leo_run`. The lead writes a short JavaScript program against a small `leo` API (`delegate`, `wait`, `waitAll`, `status`, `cancel`). It runs in an embedded QuickJS sandbox with no filesystem or network access. Only the program's result goes back into the lead's context — not the workers' tool calls or thinking.
 
-Only top-level threads can delegate this way. A main thread can also use its provider's own subagents. Captains, pull request fixes and forks can't, so everything they start goes through Leo.
+Only top-level threads can delegate this way. A main thread can also use its provider's own subagents, except with GitHub Copilot, whose own subagents Leo turns off. Captains, pull request fixes and forks can't, so everything they start goes through Leo.
 
 ## Choosing a model
 
@@ -26,7 +26,7 @@ A new worktree starts from your last commit, so leo copies in your ignored `.env
 
 To copy a worktree's work into your project folder as uncommitted changes, open that thread's Changes panel and choose **Bring into my folder**. Nothing is written if it conflicts with your edits or would overwrite a file Git doesn't track. You can ask the agent to resolve a text conflict in its worktree. Later brings carry only what changed since the last one, so changes you discarded stay discarded.
 
-To compare two models on one task, turn on **Try two** in a new thread's composer. Each model gets its own thread and worktree, starting from your last commit. The pair's page shows both answers and their diffs. **Keep this one** brings that attempt into your folder, then stops and archives the other: its work is committed to its `leo/` branch and its worktree folder is removed, including ignored files such as build output.
+To compare two models on one task, turn on **Try two** in a new thread's composer. Each model gets its own thread and worktree, and both start from the same commit: the newest main from GitHub. They start from your folder's last commit instead when GitHub can't be reached, when your folder has commits that aren't on main, or when **New copies start from** in Settings is **This folder**. The pair's page shows both answers and their diffs. **Keep this one** brings that attempt into your folder, then stops and archives the other: its work is committed to its `leo/` branch and its worktree folder is removed, including ignored files such as build output.
 
 ## Lean workers
 

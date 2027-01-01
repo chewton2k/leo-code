@@ -410,7 +410,7 @@ fn admit(p: &str) -> bool {
     !p.split('/').any(|c| SKIP.contains(&c)) && !p.rsplit_once('.').is_some_and(|(_, e)| SKIP_EXT.iter().any(|x| x.eq_ignore_ascii_case(e))) && !p.ends_with(".min.js")
 }
 
-fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+fn walk(base: &Path, dir: &Path, keep: fn(&str) -> bool, out: &mut Vec<String>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let name = e.file_name();
@@ -424,8 +424,8 @@ fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
                 continue;
             }
             match path.strip_prefix(base) {
-                Ok(repo) if path.join(".git").is_dir() => out.extend(list(&path).0.iter().map(|p| repo.join(p).to_string_lossy().into_owned())),
-                _ => walk(base, &path, out),
+                Ok(repo) if path.join(".git").is_dir() => out.extend(tracked(&path, keep).iter().map(|p| repo.join(p).to_string_lossy().into_owned())),
+                _ => walk(base, &path, keep, out),
             }
         } else if let (true, Ok(r)) = (ft.is_file(), e.path().strip_prefix(base)) {
             out.push(r.to_string_lossy().into_owned());
@@ -438,19 +438,24 @@ fn capped(mut cmd: Command, wait: Duration) -> Option<Vec<u8>> {
     crate::env::run_capped(&mut cmd, wait, usize::MAX).ok().filter(|r| r.0.success()).map(|r| r.1)
 }
 
-fn list(base: &Path) -> (Vec<String>, bool) {
+fn tracked(base: &Path, keep: fn(&str) -> bool) -> Vec<String> {
     let mut git = Command::new("git");
-    git.arg("--no-optional-locks").arg("-C").arg(base).args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+    git.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"]).arg(base).args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
     let mut v: Vec<String> = match capped(git, GIT_WAIT) {
         Some(o) => String::from_utf8_lossy(&o).split('\0').filter(|s| !s.is_empty()).map(String::from).collect(),
         None => {
             let mut v = Vec::new();
-            walk(base, base, &mut v);
+            walk(base, base, keep, &mut v);
             v.sort();
             v
         }
     };
-    v.retain(|p| admit(p));
+    v.retain(|p| keep(p));
+    v
+}
+
+pub(crate) fn list(base: &Path) -> (Vec<String>, bool) {
+    let mut v = tracked(base, admit);
     let cut = v.len() > MAX_FILES;
     v.truncate(MAX_FILES);
     (v, cut)
@@ -592,8 +597,17 @@ fn make(base: &Path, items: Vec<(&str, &Sym)>) -> Vec<Symbol> {
 }
 
 /// Every indexed file path under `root`, sorted; may scan, so call off the UI thread.
+#[cfg(test)]
 pub fn files(root: &str) -> Vec<String> {
     with_index(root, |ix, _| ix.files.keys().cloned().collect())
+}
+
+pub fn every_file(root: &str) -> Vec<String> {
+    let base = Path::new(root);
+    let mut found = tracked(base, |_| true);
+    found.sort_unstable();
+    found.dedup();
+    found.into_iter().filter(|path| fs::symlink_metadata(base.join(path)).is_ok_and(|meta| !meta.is_dir())).take(MAX_FILES).collect()
 }
 
 fn norm(path: &str) -> Result<String, String> {
@@ -1776,6 +1790,28 @@ mod tests {
         assert_eq!((r[0].sym.name.as_str(), r[1].sym.name.as_str()), ("capped", "kill_after"));
         assert!(r[0].score > 0.99);
         assert!(similar(t.root(), "", None, 5).is_err() && similar(t.root(), "", Some(("a.rs", 2)), 5).is_err());
+    }
+
+    #[test]
+    fn the_file_list_keeps_what_the_index_leaves_out() {
+        let dir = crate::core::tests::TestDir::new();
+        let root = dir.0.join("repo");
+        for path in ["src/main.rs", "Cargo.lock", "build/deploy.sh", "assets/logo.svg", "node_modules/pkg/index.js", "gone.txt"] {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), "x").unwrap();
+        }
+        fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
+        for args in [&["init", "-q", "--template="][..], &["add", "."]] {
+            assert!(Command::new("git").arg("-C").arg(&root).args(args).status().unwrap().success());
+        }
+        fs::remove_file(root.join("gone.txt")).unwrap();
+        let ran = dir.0.join("ran");
+        let hook = format!("touch '{}' #", ran.display());
+        assert!(Command::new("git").arg("-C").arg(&root).args(["config", "core.fsmonitor", &hook]).status().unwrap().success());
+        let root = root.to_str().unwrap();
+        assert_eq!(every_file(root), [".gitignore", "Cargo.lock", "assets/logo.svg", "build/deploy.sh", "src/main.rs"]);
+        assert_eq!(files(root), [".gitignore", "src/main.rs"]);
+        assert!(!ran.exists(), "listing files never runs a program the repository set");
     }
 
     #[test]

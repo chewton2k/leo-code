@@ -11,6 +11,8 @@ import time
 
 def main():
     executable = Path(sys.argv[1]).resolve() / "Contents/MacOS/leo-code"
+    if "MIT License" not in (executable.parents[1] / "Resources/pele-LICENSE").read_text():
+        raise SystemExit("The app is missing the pele license")
     with tempfile.TemporaryDirectory(prefix="leo-macos-smoke-") as scratch:
         root = Path(scratch)
         data = root / "data"

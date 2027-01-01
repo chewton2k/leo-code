@@ -81,6 +81,7 @@ pub struct CommonMarkViewerInternal {
     /// Only populated if the html_fn option has been set
     html_block: String,
     is_list_item: bool,
+    is_task: bool,
     def_list: DefinitionList,
     after_heading: bool,
     is_table: bool,
@@ -104,6 +105,7 @@ impl CommonMarkViewerInternal {
             image: None,
             line: Newline::default(),
             is_list_item: false,
+            is_task: false,
             def_list: Default::default(),
             after_heading: false,
             code_block: None,
@@ -312,6 +314,10 @@ impl CommonMarkViewerInternal {
         options: &CommonMarkOptions,
         max_width: f32,
     ) {
+        self.is_task = matches!(
+            events.peek(),
+            Some((_, (pulldown_cmark::Event::TaskListMarker(_), _)))
+        );
         self.event(ui, event, src_span, cache, options, max_width);
 
         self.def_list_def_wrapping(events, max_width, cache, options, ui);
@@ -562,10 +568,7 @@ impl CommonMarkViewerInternal {
             pulldown_cmark::Event::FootnoteReference(footnote) => {
                 footnote_start(ui, &footnote);
             }
-            pulldown_cmark::Event::SoftBreak => {
-                soft_break(ui);
-            }
-            pulldown_cmark::Event::HardBreak => newline(ui),
+            pulldown_cmark::Event::SoftBreak | pulldown_cmark::Event::HardBreak => newline(ui),
             pulldown_cmark::Event::Rule => {
                 self.line.try_insert_start(ui);
                 rule(ui, self.line.can_insert_end());
@@ -620,9 +623,45 @@ impl CommonMarkViewerInternal {
                 ui.label(self.text_style.to_richtext(ui, &text[..at]));
             }
             ui.label(self.text_style.to_richtext(ui, &text[at..]));
+        } else if self.text_style.code {
+            let mut rest = &text[..];
+            while let Some(at) = self.code_break(rest, ui) {
+                if at > 0 {
+                    ui.label(self.text_style.to_richtext(ui, rest[..at].trim_end()));
+                }
+                let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
+                ui.end_row();
+                ui.spacing_mut().item_spacing.y = gap;
+                ui.set_row_height(ui.text_style_height(&egui::TextStyle::Body));
+                rest = &rest[at..];
+            }
+            ui.label(self.text_style.to_richtext(ui, rest));
+        } else if text.starts_with(' ') && self.row_full(ui) {
+            ui.label(self.text_style.to_richtext(ui, text.trim_start_matches(' ')));
         } else {
             ui.label(rich_text);
         }
+    }
+
+    fn row_full(&self, ui: &Ui) -> bool {
+        let space = egui::WidgetText::from(self.text_style.to_richtext(ui, " "));
+        let space = space.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default).size().x;
+        ui.available_size_before_wrap().x < space
+    }
+
+    fn code_break(&self, text: &str, ui: &Ui) -> Option<usize> {
+        let width = |text: &str| {
+            let text = egui::WidgetText::from(self.text_style.to_richtext(ui, text));
+            text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default).size().x
+        };
+        let (left, whole) = (ui.available_size_before_wrap().x, ui.max_rect().width());
+        if width(text) <= left {
+            return None;
+        }
+        let fits = |at: &usize| width(text[..*at].trim_end()) <= left;
+        let at = text.match_indices(' ').map(|(at, _)| at + 1).take_while(fits).last().unwrap_or(0);
+        let word = text[at..].split(' ').next().unwrap_or_default();
+        (at > 0 || left + 1.0 < whole && width(word) <= whole).then_some(at)
     }
 
     fn overlong(&self, text: &str, ui: &Ui) -> Option<usize> {
@@ -718,7 +757,7 @@ impl CommonMarkViewerInternal {
 
             pulldown_cmark::Tag::Item => {
                 self.is_list_item = true;
-                self.list.start_item(ui, options);
+                self.list.start_item(ui, options, self.is_task);
             }
 
             pulldown_cmark::Tag::FootnoteDefinition(note) => {

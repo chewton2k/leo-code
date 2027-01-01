@@ -3,9 +3,58 @@ use crate::core::pr_helper::PullEdit;
 use crate::git::Check;
 use crate::state::Made;
 
-const WIDE: f32 = 560.0;
+const WIDE: f32 = 720.0;
 const WAIT: Duration = Duration::from_secs(45);
 const AGAIN: Duration = Duration::from_secs(5);
+const STEPS_AGAIN: Duration = Duration::from_secs(15);
+const STEP_INDENT: f32 = 22.0;
+
+type StepsRead = Result<github::CheckSteps, String>;
+
+#[derive(Default)]
+pub(super) struct Steps {
+    open: HashSet<String>,
+    pub read: HashMap<String, (Instant, StepsRead)>,
+    jobs: HashMap<String, Job<StepsRead>>,
+}
+
+impl Steps {
+    pub(super) fn key(check: &Check) -> String {
+        format!("{}\n{}\n{:?}", check.name, check.link, check.state)
+    }
+
+    fn poll(&mut self, ctx: &egui::Context, cwd: &str, pr: &Pr, check: &Check) {
+        let key = Self::key(check);
+        if let Some(found) = self.jobs.get(&key).and_then(take) {
+            self.jobs.remove(&key);
+            match self.read.get_mut(&key) {
+                Some((at, Ok(_))) if found.is_err() => *at = Instant::now(),
+                _ => {
+                    self.read.insert(key.clone(), (Instant::now(), found));
+                }
+            }
+        }
+        let pending = check.state == CheckState::Pending;
+        let due = match self.read.get(&key) {
+            None => true,
+            Some((at, Ok(_))) => pending && at.elapsed() >= STEPS_AGAIN,
+            Some((_, Err(_))) => false,
+        };
+        if due && !self.jobs.contains_key(&key) {
+            let (cwd, check) = (cwd.to_string(), check.clone());
+            let pr = Pr { url: pr.url.clone(), head: pr.head.clone(), ..Default::default() };
+            self.jobs.insert(key, spawn_job(ctx, move || github::check_steps(&cwd, &pr, &check)));
+        }
+        if pending {
+            ctx.request_repaint_after(STEPS_AGAIN);
+        }
+    }
+
+    pub(super) fn forget(&mut self) {
+        self.read.clear();
+        self.jobs.clear();
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum PullAct {
@@ -331,7 +380,7 @@ fn push_step(fixes: &Fixes, merge: Option<Press>) -> Option<Step> {
     Some(merge.into_iter().fold(step, Step::with).with(Press::new("Push", Do::Push).tip("Sends the fix to this pull request")))
 }
 
-fn check_rows(ui: &mut Ui, pr: &Pr, fix: Option<Option<&'static str>>) -> Option<Do> {
+fn check_rows(ui: &mut Ui, pr: &Pr, cwd: &str, steps: &mut Steps, fix: Option<Option<&'static str>>) -> Option<Do> {
     let mut act = None;
     egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -339,13 +388,15 @@ fn check_rows(ui: &mut Ui, pr: &Pr, fix: Option<Option<&'static str>>) -> Option
             let (glyph, color) = check_mark(check.state);
             let failed = check.state == CheckState::Failed;
             let name = github::one_line(&check.name, 80);
-            let online = check.link.starts_with("https://");
+            let place = format!("{}\n{}", check.name, check.link);
+            let mut open = steps.open.contains(&place);
+            let fold = ui.id().with(("check-steps", at));
+            let openness = disclosure_openness(ui.ctx(), fold, open);
             let row = ui.push_id(at, |ui| row_of(ui, 30.0, &name, false, 0.0, |ui| {
                 ui.label(ico(glyph).size(14.0).color(color));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if online {
-                        ui.add(egui::Label::new(ico(icon::ARROW_UP_RIGHT).size(12.0).color(p().faint)).selectable(false));
-                    }
+                    let (caret, _) = ui.allocate_exact_size(egui::vec2(12.0, 14.0), Sense::hover());
+                    disclosure_caret(ui, caret, openness, p().faint, 12.0);
                     if let Some(held) = fix.filter(|_| failed)
                         && word_button(ui, "Fix", held)
                     {
@@ -354,12 +405,20 @@ fn check_rows(ui: &mut Ui, pr: &Pr, fix: Option<Option<&'static str>>) -> Option
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(RichText::new(&name).size(13.0).color(p().text)).truncate().selectable(false)));
                 });
             })).inner;
-            if online {
-                if row.on_hover_text("Open the log in your browser").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(&check.link));
+            if row.on_hover_text(if open { "Hide steps" } else { "Show steps" }).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                open = !open;
+                if !steps.open.remove(&place) {
+                    steps.open.insert(place);
                 }
-            } else if failed && row.on_hover_text("Read the log").clicked() {
-                act = Some(Do::Log(Sub::Check { name: check.name.clone(), link: check.link.clone() }));
+            }
+            if open {
+                steps.poll(ui.ctx(), cwd, pr, check);
+            }
+            let key = Steps::key(check);
+            let mut again = false;
+            disclosure_body(ui, fold, open, |ui| act = step_rows(ui, check, steps.read.get(&key).map(|(_, read)| read), &mut again).or(act.take()));
+            if again {
+                steps.read.remove(&key);
             }
         }
     });
@@ -367,6 +426,63 @@ fn check_rows(ui: &mut Ui, pr: &Pr, fix: Option<Option<&'static str>>) -> Option
         egui::Popup::close_all(ui.ctx());
     }
     act
+}
+
+fn step_line(ui: &mut Ui, label: &str, lead: Lead, words: &str, side: &str) -> bool {
+    row_of(ui, 28.0, label, false, STEP_INDENT, |ui| {
+        lead.show(ui);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !side.is_empty() {
+                ui.add(egui::Label::new(RichText::new(side).size(12.0).color(p().faint)).selectable(false));
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(RichText::new(words).size(12.5).color(p().muted)).truncate().selectable(false)));
+        });
+    })
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .clicked()
+}
+
+fn step_rows(ui: &mut Ui, check: &Check, read: Option<&StepsRead>, again: &mut bool) -> Option<Do> {
+    let say = |ui: &mut Ui, words: &str| {
+        Frame::new().inner_margin(Margin { left: 8 + STEP_INDENT as i8, right: 8, top: 5, bottom: 5 }).show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(words).size(12.5).color(p().muted)).wrap());
+        });
+    };
+    let online = check.link.starts_with("https://");
+    match read {
+        None => say(ui, "Loading…"),
+        Some(Err(why)) => {
+            say(ui, why);
+            *again = step_line(ui, "Try again", Lead::Icon(icon::ARROW_CLOCKWISE, p().muted), "Try again", "");
+        }
+        Some(Ok(found)) if !found.summary.is_empty() => say(ui, &found.summary),
+        Some(Ok(found)) if found.steps.is_empty() => say(ui, if check.state == CheckState::Pending { "No steps yet" } else { "No details" }),
+        Some(Ok(found)) => {
+            for (at, step) in found.steps.iter().enumerate() {
+                use github::StepState::*;
+                let (lead, word) = match step.state {
+                    Failed => (Lead::Icon(icon::X_CIRCLE, p().bad), "Failed"),
+                    Running => (Lead::Spin(p().orange), "Running"),
+                    Passed => (Lead::Icon(icon::CHECK_CIRCLE, p().good), "Passed"),
+                    Waiting => (Lead::Icon(icon::CLOCK, p().faint), "Waiting"),
+                    Skipped => (Lead::Icon(icon::MINUS_CIRCLE, p().faint), "Skipped"),
+                };
+                let side = step.seconds.filter(|_| matches!(step.state, Failed | Passed)).map_or_else(|| word.to_string(), views::duration);
+                if ui.push_id(at, |ui| step_line(ui, &format!("{}, {word}", step.name), lead, &step.name, &side)).inner {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(&step.link));
+                }
+            }
+        }
+    }
+    if online {
+        let words = if github::on_github(&check.link) { "Open on GitHub" } else { "Open check" };
+        if step_line(ui, words, Lead::Icon(icon::ARROW_UP_RIGHT, p().muted), words, "") {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(&check.link));
+        }
+    } else if check.state == CheckState::Failed && step_line(ui, "Read the log", Lead::Icon(icon::FILE_TEXT, p().muted), "Read the log", "") {
+        return Some(Do::Log(Sub::Check { name: check.name.clone(), link: check.link.clone() }));
+    }
+    None
 }
 
 pub(super) fn people_menu(ui: &mut Ui, pull: &PullInfo) -> Option<String> {
@@ -449,9 +565,7 @@ impl Detail {
         if self.updating.as_ref().is_some_and(|(head, at)| *head != pull.pr.head || at.elapsed() > WAIT) {
             self.updating = None;
         }
-        if self.hurry.is_some_and(|until| Instant::now() < until) {
-            ui.ctx().request_repaint_after(AGAIN);
-        }
+        ui.ctx().request_repaint_after(self.reload_every());
         if let Some(t) = branch_thread(app, pull)
             && let Some(pushed) = app.core.take_pushed(&t.id)
         {
@@ -490,6 +604,7 @@ impl Detail {
             app.toast_as(Tone::Good, said);
         }
         app.refresh_side();
+        app.relist_pulls();
         self.look_again();
     }
 
@@ -498,7 +613,11 @@ impl Detail {
     }
 
     pub(super) fn reload_every(&self) -> Duration {
-        if self.hurry.is_some_and(|until| Instant::now() < until) { AGAIN } else { Duration::from_secs(60) }
+        if self.hurry.is_some_and(|until| Instant::now() < until) {
+            return AGAIN;
+        }
+        let checking = self.pull.as_ref().is_some_and(|pull| pull.pr.count(CheckState::Pending) > 0);
+        Duration::from_secs(if checking { 15 } else { 60 })
     }
 
     pub(super) fn run_pending(&mut self, ctx: &egui::Context, app: &mut App, pull: &Arc<PullInfo>) {
@@ -566,7 +685,7 @@ impl Detail {
             let step = Step::say(Lead::Icon(icon::CHECK_CIRCLE, p().good), "Ready to merge");
             return if may_merge { step.with(merge()) } else { step };
         }
-        if pr.count(CheckState::Failed) > 0 || !comments.is_empty() {
+        if pr.count(CheckState::Failed) > 0 || !pr.draft && !comments.is_empty() {
             return Step::press(Press::new("Fix all", Do::Fix(pr.checks.clone(), comments)).held(fixes.held()).tip("An agent fixes the tests and answers the comments. You push the result."));
         }
         if pr.conflicting {
@@ -589,7 +708,7 @@ impl Detail {
         pull.standing.behind > 0 && matches!(pull.merge_state.as_str(), "BEHIND" | "BLOCKED") || self.updating.is_some()
     }
 
-    fn marks(&self, ui: &mut Ui, pull: &PullInfo, state: &Session, fixes: &Fixes) -> Option<Do> {
+    fn marks(&mut self, ui: &mut Ui, cwd: &str, pull: &PullInfo, state: &Session, fixes: &Fixes) -> Option<Do> {
         let pr = &pull.pr;
         let mut act = None;
         let base = github::one_line(&pr.base, 40);
@@ -609,7 +728,7 @@ impl Detail {
             mark(ui, lead, "Tests", |ui| {
                 let shown = if failed > 0 { failed } else { pr.checks.len() - pending };
                 heading(ui, &title, &format!("{shown} of {}", pr.checks.len()));
-                act = check_rows(ui, pr, (live && !fixing && fixes.made.is_none() && failed > 1).then_some(held));
+                act = check_rows(ui, pr, cwd, &mut self.check_steps, (live && !fixing && fixes.made.is_none() && failed > 1).then_some(held));
                 let made = fixes.made.as_ref().filter(|m| m.checks && failed > 0);
                 let mut buttons = vec![];
                 if let Some(made) = made {
@@ -711,7 +830,7 @@ impl Detail {
         let wide = ui.available_width() >= WIDE;
         let mut act = None;
         let mut below = None;
-        let words = |ui: &mut Ui| {
+        let mut words = |ui: &mut Ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             let title = github::clean_text(&pull.pr.title, 256);
             ui.add(egui::Label::new(RichText::new(&title).font(medium(18.0)).color(p().text)).wrap());
@@ -720,7 +839,7 @@ impl Detail {
             let rect = ui.available_rect_before_wrap();
             let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.with_min_x(rect.left() - 8.0)).layout(Layout::left_to_right(Align::Min).with_main_wrap(true)));
             row.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
-            let act = self.marks(&mut row, pull, state, &fixes);
+            let act = self.marks(&mut row, &target.cwd, pull, state, &fixes);
             ui.advance_cursor_after_rect(row.min_rect().with_min_x(rect.left()));
             act
         };
@@ -765,10 +884,13 @@ impl Detail {
             Some(Do::Change(made)) => {
                 let repo = fixes.thread.as_ref().and_then(|t| app.core.lock().project(&t.project).map(|p| p.path.clone())).unwrap_or_default();
                 let (from, oid, shown) = (pr.head.clone(), made.commit.clone(), pull.clone());
-                let job = spawn_job(ui.ctx(), move || Ok(parsed_diff(&crate::git::fix_patch(&repo, &from, &oid)?, &shown, false)));
+                let job = spawn_job(ui.ctx(), move || Ok(parsed_diff(&crate::git::fix_patch(&repo, &from, &oid)?, &shown, false, &repo)));
                 self.tab = DetailTab::Code;
                 self.commit = Some(CommitDiff { oid: made.commit, job: Some(job), diff: None });
-                self.diff_head = Some(pr.head.clone());
+                if self.diff_head.as_ref() != Some(&pr.head) {
+                    (self.diff_head, self.diff, self.diff_job) = (Some(pr.head.clone()), None, None);
+                    self.merged_files.clear();
+                }
                 self.toggled_files.clear();
             }
             Some(Do::Resolve) => match &fixes.thread {
@@ -795,4 +917,47 @@ impl Detail {
 
 fn fixable(pull: &PullInfo) -> (bool, Vec<u64>) {
     (pull.pr.count(CheckState::Failed) > 0, pull.pr.open_comments(false).iter().map(|c| c.id).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_stay_while_a_check_is_unchanged_and_a_failed_reread_keeps_them() {
+        let ctx = egui::Context::default();
+        let job = |read: StepsRead| Arc::new(Mutex::new(Some(read)));
+        let found = |summary: &str| Ok(github::CheckSteps { summary: summary.into(), ..Default::default() });
+        let mut check = Check { name: "test".into(), state: CheckState::Pending, link: "https://github.com/a/b/actions/runs/1/job/2".into() };
+        let mut steps = Steps::default();
+        for (read, kept) in [(found("one"), "one"), (Err("offline".into()), "one"), (found("two"), "two")] {
+            steps.jobs.insert(Steps::key(&check), job(read));
+            steps.poll(&ctx, ".", &Pr::default(), &check);
+            assert!(steps.jobs.is_empty(), "nothing is read again at once");
+            assert_eq!(steps.read[&Steps::key(&check)].1, found(kept));
+        }
+        check.state = CheckState::Failed;
+        assert!(!steps.read.contains_key(&Steps::key(&check)), "a check that ended is read again");
+        steps.jobs.insert(Steps::key(&check), job(Err("offline".into())));
+        steps.poll(&ctx, ".", &Pr::default(), &check);
+        assert!(steps.jobs.is_empty() && steps.read[&Steps::key(&check)].1.is_err());
+    }
+
+    #[test]
+    fn seeing_a_fix_drops_only_the_diff_of_an_older_commit() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let project = core.open_project(dir.0.to_str().unwrap());
+        let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
+        let target = Target { project, cwd: dir.0.to_string_lossy().into_owned(), thread: None };
+        let pull = Arc::new(PullInfo { pr: Pr { number: 42, head: "new".into(), ..Default::default() }, ..Default::default() });
+        let ctx = egui::Context::default();
+        for (head, kept) in [("old", false), ("new", true)] {
+            let mut detail = Detail { diff_head: Some(head.into()), diff: Some(Ok(Arc::new((vec![], false)))), ..Default::default() };
+            let mut act = Some(Do::Change(Made { commit: "fix".into(), checks: true, comments: vec![], files: 1 }));
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| detail.run(ui, &mut app, &target, &pull, &Fixes::default(), act.take()));
+            assert_eq!((detail.diff.is_some(), detail.diff_head.as_deref()), (kept, Some("new")), "{head}");
+            assert!(detail.commit.is_some_and(|commit| commit.oid == "fix"));
+        }
+    }
 }

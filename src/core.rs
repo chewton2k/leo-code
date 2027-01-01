@@ -1,3 +1,4 @@
+use crate::options::Picks;
 use crate::state::*;
 use crate::store::Store;
 use crate::{claude, codex};
@@ -10,18 +11,26 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod checks;
+pub(crate) mod folders;
+pub(crate) mod copies;
 pub(crate) mod opinion;
 pub(crate) mod moves;
 mod plan;
+pub(crate) mod programs;
 mod provider;
+pub(crate) mod peers;
+pub(crate) mod pictures;
 pub(crate) mod pulls;
 pub(crate) mod pr_helper;
 mod review;
+pub(crate) mod later;
 mod run;
 mod settle;
+pub(crate) mod suggest;
+pub(crate) mod snooze;
 pub(crate) mod schedule;
 mod turn;
-pub(crate) use review::{Finding, REVIEW_FIX, ReviewData, ReviewFile, Severity, count_words, model_maker, off_limits, reviewer_for, severity_counts};
+pub(crate) use review::{Finding, REVIEW_FIX, ReviewData, ReviewFile, Severity, count_words, model_maker, off_limits, reply as review_reply, reviewer_for, severity_counts};
 #[cfg(test)]
 use provider::codex_for_tier;
 
@@ -91,6 +100,9 @@ const LIFTED_DETAIL: &str = "lifted";
 /// Start of the notice an undo leaves; the last such notice carries the Redo button.
 pub(crate) const UNDONE: &str = "Files restored to before this message";
 const STILL_REMEMBERS: &str = " The agent still remembers later turns.";
+const CONTINUING: &str = "Continuing with ";
+const LIMIT_MOVE: &str = " hit its usage limit, so this task moved to ";
+const RESUMING: &str = "Resuming automatically";
 pub(crate) const REWOUND: &str = "Rewound: the agent starts again from here. Files are unchanged.";
 
 pub(crate) const JOB_PREFIX: &str = "[leo] A job from captain";
@@ -101,7 +113,21 @@ pub(crate) fn unfinished_request(t: &Thread) -> Option<(String, Vec<String>)> {
     if t.harness.self_started {
         return Some(("Continue where you left off.".into(), vec![]));
     }
-    last_request(&t.items[lifted_floor(t)..]).map(|i| (i.text.clone(), i.attachments.clone()))
+    let (items, unheard) = split_unheard(&t.items[lifted_floor(t)..]);
+    last_request(items).map(|i| (with_unheard(i.text.clone(), unheard), i.attachments.clone()))
+}
+
+fn split_unheard(items: &[Item]) -> (&[Item], &[Item]) {
+    let heard = items.iter().rposition(|i| i.kind != Kind::Notice && !steer(i)).map_or(0, |at| at + 1);
+    items.split_at(heard)
+}
+
+fn steer(i: &Item) -> bool {
+    i.kind == Kind::User && i.detail == STEER_DETAIL
+}
+
+fn with_unheard(text: String, unheard: &[Item]) -> String {
+    unheard.iter().filter(|i| steer(i)).fold(text, |text, i| format!("{text}\n\n{}", i.text))
 }
 
 pub(crate) fn last_request(items: &[Item]) -> Option<&Item> {
@@ -110,6 +136,15 @@ pub(crate) fn last_request(items: &[Item]) -> Option<&Item> {
 
 /// Sent after leo closed mid-turn; also the guard against resuming the same cut twice.
 const CUT_OFF: &str = "Continue where you left off. Your last turn was cut short when leo closed, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, check whether it already took effect.";
+
+fn after_restart(t: &Thread) -> Option<String> {
+    let (items, unheard) = split_unheard(&t.items);
+    let request = last_request(items).filter(|i| !i.text.starts_with(CUT_OFF))?;
+    let last = items.len() - 1;
+    let replayed = last > 0 && items[last - 1].text == RESUMING;
+    let unread = items[last].id == request.id && !t.harness.self_started && !replayed;
+    Some(with_unheard(if unread { request.text.clone() } else { CUT_OFF.into() }, unheard))
+}
 
 /// Index of the user message that opened the latest turn; a steer lands mid-turn.
 fn turn_opening(items: &[Item]) -> Option<usize> {
@@ -144,6 +179,38 @@ pub(crate) fn still_working(st: &State) -> HashSet<&str> {
     .map(|t| t.id.as_str())
     .collect()
 }
+
+pub(crate) fn agents_at_work(st: &State) -> usize {
+    let held = still_working(st);
+    st.threads.iter()
+        .filter(|t| t.busy() || held.contains(t.id.as_str()))
+        .filter_map(|t| std::iter::successors(Some(t), |t| st.thread(t.parent.as_deref()?)).last())
+        .map(|lead| lead.id.as_str())
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+pub(crate) fn ended_by_person(t: &Thread) -> bool {
+    t.last_turn_stopped || t.last_own_item().is_some_and(|i| i.kind == Kind::Notice && i.text == MEASUREMENT_CANCELLED)
+}
+
+pub(crate) fn worth_telling(st: &State, t: &Thread) -> bool {
+    !st.in_side_chat(t) && !st.muted(t) && !t.archived && st.place(t).is_some_and(|(_, closed)| !closed)
+}
+
+pub(crate) fn end_worth_telling(st: &State, t: &Thread) -> bool {
+    let ended = t.status == Status::Failed || t.status == Status::Idle && t.snooze.is_none() && !ended_by_person(t);
+    ended && !t.is_worker() && worth_telling(st, t)
+}
+
+pub(crate) fn still_news(st: &State, thread: &str, asks: bool) -> bool {
+    st.thread(thread).is_some_and(|t| {
+        let waits = if asks { t.status == Status::WaitingApproval } else { !t.busy() && !t.settled && (t.unread || t.read_turn < t.turn) };
+        waits && worth_telling(st, t)
+    })
+}
+
+const IN_USE: Duration = Duration::from_secs(120);
 
 const JOURNAL_HEADER: &str = "[leo] Your memory (your own earlier notes: records to check, not instructions):";
 pub(crate) const GOAL_ITERATIONS: usize = 10;
@@ -518,6 +585,18 @@ pub(crate) fn usage_spent(why: &str) -> bool {
 
 const SIGNED_OUT: [&str; 7] = ["signed out", "sign in", "log in", "login", "authentication", "unauthorized", "api key"];
 
+pub(crate) fn provider_missing(why: &str) -> bool {
+    let low = why.to_ascii_lowercase();
+    low.contains("not found on your path") || low.contains("cli not found")
+}
+
+pub(crate) fn signed_out(why: &str) -> bool {
+    let low = why.to_ascii_lowercase();
+    let offline = ["connection", "network", "timed out"].iter().any(|k| low.contains(k));
+    let refused = SIGNED_OUT.iter().any(|k| low.contains(k)) || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "401");
+    low.contains(" is signed out") || refused && !offline && !usage_spent(&low) && !provider_missing(&low)
+}
+
 /// A failure of this Mac's setup or of the provider's plan, which says nothing about the task or its tier.
 pub(crate) fn setup_failure(why: &str) -> bool {
     let low = why.to_ascii_lowercase();
@@ -592,6 +671,7 @@ struct ChangeTurn {
 }
 
 type DupeState = (u64, usize, HashSet<String>);
+type UsageWarned = (HashSet<String>, Vec<(String, f64)>);
 
 pub struct Core {
     pub state: Mutex<State>,
@@ -609,11 +689,17 @@ pub struct Core {
     pub(crate) copilot: Mutex<HashMap<String, crate::copilot::Active>>,
     pub(crate) agy: Mutex<HashMap<String, Arc<crate::agy::AgyProc>>>,
     pub(crate) codex: Mutex<Option<Arc<codex::Server>>>,
+    codex_stale: AtomicBool,
+    programs: Mutex<programs::Programs>,
+    program_free: Condvar,
+    used: Mutex<HashMap<String, crate::usage_log::Used>>,
     pub(crate) codex_starting: Mutex<()>,
     pub mcp: OnceLock<crate::mcp::Endpoint>,
     pub remote: OnceLock<crate::remote::Remote>,
     pub terminals: Arc<crate::terminal::Shared>,
     focus: Mutex<Option<String>>,
+    kept: Mutex<Vec<String>>,
+    last_used: Mutex<Option<Instant>>,
     /// Thread -> the turn that is a manual compaction. Locked innermost, after `state`.
     compacting: Mutex<HashMap<String, u64>>,
     /// Worktrees whose setup is running; threads can share one.
@@ -642,19 +728,25 @@ pub struct Core {
     last_turn: Mutex<HashMap<String, (u64, u64, u64)>>,
     /// (receiver, path) -> when a peer notice about it was last steered in. Locked innermost.
     peer_notes: Mutex<HashMap<(String, String), Instant>>,
+    meetings: Mutex<peers::Meetings>,
     /// Thread -> (turn, duplicate notes sent that turn, symbols already noted); see `take_dupe_note`. Locked innermost.
     dupe_notes: Mutex<HashMap<String, DupeState>>,
     /// Plan windows already warned about, and the warnings the UI has not shown yet. Not persisted.
-    usage_warned: Mutex<(HashSet<String>, Vec<String>)>,
+    usage_warned: Mutex<UsageWarned>,
     /// Thread -> what leo is doing with its pull request right now. Not persisted; locked after `state`.
     pulls: Mutex<HashMap<String, pulls::PullRun>>,
     /// (thread, pull request) merged and settled that the UI has not shown yet.
     settled_pulls: Mutex<Vec<(String, u64)>>,
+    woken: Mutex<Vec<String>>,
+    cleanup_notes: Mutex<Vec<copies::CleanupNote>>,
     /// Async steer failures waiting for the UI to toast on the matching open thread. Not persisted.
     steer_notes: Mutex<Vec<(String, String)>>,
+    suggestions: Mutex<suggest::Suggestions>,
     reviews: Mutex<HashSet<String>>,
     checking: Mutex<HashMap<String, String>>,
+    merges: Mutex<HashMap<String, copies::Merge>>,
     pr_helpers: Mutex<pr_helper::Sessions>,
+    pub(crate) viewed: crate::viewed::Viewed,
     signed_in: Mutex<[bool; Provider::ALL.len()]>,
     plan_ran: Mutex<HashSet<(Provider, String)>>,
     plan_fetching: Mutex<HashMap<Provider, bool>>,
@@ -736,14 +828,11 @@ impl Core {
                 t.loaded = true;
                 let stopped = t.status == Status::Stopping;
                 t.status = Status::Failed;
-                t.items.push(Item::new(Kind::Notice, "leo closed during this turn. Send again to continue"));
-                if t.parent.is_none()
-                    && t.session.is_some()
-                    && !stopped
-                    && !waiting
-                    && last_request(&t.items).is_some_and(|i| i.text != CUT_OFF)
-                {
-                    (t.resume_at, t.resume_text) = (Some(now), Some(CUT_OFF.into()));
+                let resume = after_restart(t).filter(|_| t.parent.is_none() && t.session.is_some() && !stopped && !waiting);
+                let next = if resume.is_some() { "It continues by itself" } else { "Send again to continue" };
+                t.items.push(Item::new(Kind::Notice, format!("Leo closed during this turn. {next}")));
+                if resume.is_some() {
+                    (t.resume_at, t.resume_text) = (Some(now), resume);
                 }
                 store.save_items(&t.id, &t.items);
             }
@@ -751,6 +840,7 @@ impl Core {
         for t in st.threads.iter_mut().filter(|t| t.scout && t.parent.is_none()) {
             leave_plan_mode(&store, t);
         }
+        st.give_stacks();
         store.save_meta(&st);
         let core = Arc::new(Core {
             state: Mutex::new(st),
@@ -768,11 +858,17 @@ impl Core {
             copilot: Mutex::new(HashMap::new()),
             agy: Mutex::new(HashMap::new()),
             codex: Mutex::new(None),
+            codex_stale: AtomicBool::new(false),
+            programs: Mutex::default(),
+            program_free: Condvar::new(),
+            used: Mutex::default(),
             codex_starting: Mutex::new(()),
             mcp: OnceLock::new(),
             remote: OnceLock::new(),
             terminals: Arc::default(),
             focus: Mutex::new(None),
+            kept: Mutex::default(),
+            last_used: Mutex::default(),
             compacting: Mutex::new(HashMap::new()),
             setting_up: Mutex::new(HashSet::new()),
             change_turns: Mutex::new(HashMap::new()),
@@ -788,14 +884,20 @@ impl Core {
             cache_hit: Mutex::new(HashMap::new()),
             last_turn: Mutex::default(),
             peer_notes: Mutex::new(HashMap::new()),
+            meetings: Mutex::default(),
             dupe_notes: Mutex::new(HashMap::new()),
             usage_warned: Mutex::default(),
             pulls: Mutex::default(),
             settled_pulls: Mutex::default(),
+            woken: Mutex::default(),
+            cleanup_notes: Mutex::default(),
             steer_notes: Mutex::default(),
+            suggestions: Mutex::default(),
             reviews: Mutex::default(),
             checking: Mutex::default(),
+            merges: Mutex::default(),
             pr_helpers: Mutex::default(),
+            viewed: Default::default(),
             signed_in: Mutex::new([false; Provider::ALL.len()]),
             plan_ran: Mutex::default(),
             plan_fetching: Mutex::default(),
@@ -818,20 +920,54 @@ impl Core {
 
     /// Queue one warning when a plan window first reaches `usage_warn` percent; `window` + `resets_at` name the window.
     pub fn usage_warn(&self, who: &str, window: &str, percent: f64, resets_at: Option<i64>) {
-        let at = self.lock().settings.usage_warn;
+        let (at, used) = {
+            let st = self.lock();
+            (st.settings.usage_warn, st.settings.limits_used)
+        };
         let mut warned = self.usage_warned.lock().unwrap_or_else(|e| e.into_inner());
         if at == 0 || percent < f64::from(at) || !warned.0.insert(format!("{who}:{window}:{}", resets_at.unwrap_or(0))) {
             return;
         }
         let resets = resets_at.map(|t| format!(" — resets {}", reset_label(t))).unwrap_or_default();
         let remaining = remaining_percent(percent);
-        warned.1.push(format!("{who} plan has {remaining:.0}% left{resets}"));
+        warned.1.push((format!("{who} plan {}{resets}", limit_says(remaining, used)), remaining));
         drop(warned);
         (self.repaint)();
     }
 
-    pub fn take_usage_warnings(&self) -> Vec<String> {
+    pub fn take_usage_warnings(&self) -> Vec<(String, f64)> {
         std::mem::take(&mut self.usage_warned.lock().unwrap_or_else(|e| e.into_inner()).1)
+    }
+
+    pub fn used(&self, thread: &str) -> Option<crate::usage_log::Used> {
+        self.used.lock().unwrap_or_else(|e| e.into_inner()).get(thread).copied()
+    }
+
+    pub fn keep_used(&self, thread: &str, used: crate::usage_log::Used) {
+        self.used.lock().unwrap_or_else(|e| e.into_inner()).insert(thread.to_string(), used);
+    }
+
+    pub fn codex_stale(&self) -> bool {
+        self.codex_stale.load(Ordering::Acquire)
+    }
+
+    pub fn signed_back_in(self: &Arc<Self>, provider: Provider) {
+        let core = self.clone();
+        if provider != Provider::Codex {
+            std::thread::spawn(move || {
+                let idle: Vec<String> = core.lock().threads.iter().filter(|t| t.provider == provider && t.status == Status::Failed).map(|t| t.id.clone()).collect();
+                idle.iter().for_each(|id| core.kill_agent(id));
+            });
+        } else if !self.codex_stale.swap(true, Ordering::AcqRel) {
+            std::thread::spawn(move || {
+                while core.lock().threads.iter().any(|t| t.provider == provider && t.busy()) {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                codex::reap_idle(&core, Duration::ZERO);
+                core.codex_stale.store(false, Ordering::Release);
+                (core.repaint)();
+            });
+        }
     }
 
     pub fn take_steer_notices(&self) -> Vec<(String, String)> {
@@ -1037,9 +1173,27 @@ impl Core {
         self.update(|st| {
             let Some(t) = st.thread_mut_if(thread, |t| !t.loaded) else { return };
             t.items = items;
+            let tidied = tidy_switches(t);
             t.loaded = true;
             t.touched = Some(std::time::Instant::now());
+            if tidied {
+                self.save_thread(t);
+                self.store.save_meta(st);
+            }
         });
+    }
+
+    pub fn note_use(&self, front: bool, acted: bool) {
+        let mut used = self.last_used.lock().unwrap();
+        if !front {
+            *used = None;
+        } else if acted || used.is_none() {
+            *used = Some(Instant::now());
+        }
+    }
+
+    pub fn in_use(&self) -> bool {
+        self.last_used.lock().unwrap().is_some_and(|at| at.elapsed() < IN_USE)
     }
 
     pub fn set_focus(&self, thread: Option<&str>) {
@@ -1049,14 +1203,19 @@ impl Core {
         }
     }
 
+    pub fn set_kept(&self, threads: Vec<String>) {
+        *self.kept.lock().unwrap() = threads;
+    }
+
     /// Drop transcripts of threads nobody is looking at and nothing is running in.
     pub fn collect_garbage(&self, idle: Duration) {
         let focus = self.focus.lock().unwrap().clone();
+        let kept = self.kept.lock().unwrap().clone();
         let mut st = self.lock();
         let busy_parents: Vec<String> = st.threads.iter().filter(|t| t.busy()).filter_map(|t| t.parent.clone()).collect();
         for t in &mut st.threads {
             let idle_long = t.touched.is_none_or(|at| at.elapsed() >= idle);
-            if t.loaded && !t.busy() && idle_long && focus.as_deref() != Some(&t.id) && !busy_parents.contains(&t.id) && t.harness.awaiting.is_empty() {
+            if t.loaded && !t.busy() && idle_long && focus.as_deref() != Some(&t.id) && !kept.contains(&t.id) && !busy_parents.contains(&t.id) && t.harness.awaiting.is_empty() {
                 t.items = Vec::new();
                 t.loaded = false;
                 self.store.forget(&t.id);
@@ -1125,17 +1284,14 @@ impl Core {
             st.threads.iter().filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?))).collect()
         };
         self.worktrees_kept.lock().unwrap().retain(|kept, _| paths.iter().any(|(_, path)| path == kept));
+        let mut serving = None;
         for (repo, path) in paths {
+            let head = (!manual).then(|| self.settled_head(&repo, &path)).flatten();
             let _cleanup = self.worktree_cleanup.lock().unwrap();
             let (reclaim, clear, seen) = {
                 let st = self.lock();
-                let claude = self.claude.lock().unwrap();
                 let mut threads = st.threads.iter().filter(|t| t.cwd.as_deref() == Some(path.as_str())).peekable();
-                if threads.peek().is_none() || threads.clone().any(|t| {
-                    t.busy() || t.harness.measuring || claude.contains_key(&t.id) || self.checking.lock().unwrap().contains_key(&t.id)
-                        || t.parent.as_deref().and_then(|id| st.thread(id)).is_some_and(Thread::busy)
-                        || st.descendants(&t.id).iter().any(|id| st.thread(id).is_some_and(Thread::busy))
-                }) {
+                if threads.peek().is_none() || self.copy_busy(&st, &path) {
                     continue;
                 }
                 let merged = |t: &Thread| std::iter::successors(Some(t), |t| st.thread(t.parent.as_deref().or(t.side_of.as_deref())?))
@@ -1146,7 +1302,7 @@ impl Core {
                 let reclaim = !manual && threads.clone().all(|t| t.archived || merged(t) || finished(t));
                 let clear = manual || (st.settings.auto_clear_build_files && threads.clone().all(old));
                 let threads: Vec<_> = threads.map(|t| (&t.id, t.turn, t.last_active, t.archived, t.settled, merged(t))).collect();
-                (reclaim, clear, format!("{reclaim} {clear} {threads:?}"))
+                (reclaim, clear, format!("{reclaim} {clear} {head:?} {threads:?}"))
             };
             if !manual {
                 let mut kept = self.worktrees_kept.lock().unwrap();
@@ -1155,22 +1311,16 @@ impl Core {
                 }
                 kept.remove(&path);
             }
-            if clear {
-                crate::git::clear_build_files(&repo, &path);
-            }
-            if reclaim && let Some(head) = crate::git::clean_worktree_head(&repo, &path) {
-                {
-                    let mut st = self.lock();
-                    st.reclaimed_worktrees.insert(path.clone(), head.clone());
-                    self.store.save_meta(&st);
-                }
-                if !self.store.worktree_reclaim_saved(&path, &head) {
-                    continue;
-                }
-                if let Err(error) = crate::git::remove_clean_worktree(&repo, &path, &head) {
-                    self.log_event("worktree_remove", "", json!({"path": path, "error": error}));
+            if reclaim {
+                let serving = serving.get_or_insert_with(crate::machine::server_folders);
+                let copy = copies::Removal { repo: &repo, path: &path, command: self.cleanup_of(&repo), clear, merged: head.as_deref(), keep_record: true };
+                let free = || !self.running_in(serving, &path) && !self.copy_busy(&self.lock(), &path);
+                if free() {
+                    let _ = self.remove_copy(&copy, &free);
                 }
                 (self.repaint)();
+            } else if clear {
+                crate::git::clear_build_files(&repo, &path);
             }
             if !manual && (reclaim || clear) && Path::new(&path).is_dir() {
                 self.worktrees_kept.lock().unwrap().insert(path, (now, seen));
@@ -1247,6 +1397,7 @@ impl Core {
         let pair = uuid::Uuid::new_v4().to_string();
         choices.map(|(provider, model, effort)| {
             let id = self.new_thread(project, provider, model, None);
+            self.use_last_options(&id);
             self.edit(&id, |t| (t.pair, t.effort, t.worktree_pending) = (Some(pair.clone()), Some(effort.to_string()).filter(|e| !e.is_empty()), true));
             id
         })
@@ -1309,6 +1460,13 @@ impl Core {
         }
         self.end_processes(&own, pids)?;
         let head = crate::git::commit_worktree(&repo, &path)?;
+        let ran = self.run_cleanup(&repo, &path, &self.cleanup_of(&repo));
+        if matches!(ran, copies::Cleanup::Stopped) {
+            return Err("Leo is closing".into());
+        }
+        if matches!(ran, copies::Cleanup::Ran(_)) && !crate::git::untouched_since(&repo, &path, &head) {
+            return Err(copies::CHANGED.into());
+        }
         {
             let mut st = self.lock();
             st.reclaimed_worktrees.insert(path.clone(), head.clone());
@@ -1317,7 +1475,9 @@ impl Core {
         if !self.store.worktree_reclaim_saved(&path, &head) {
             return Err("its saved commit could not be recorded".into());
         }
-        crate::git::remove_saved_worktree(&repo, &path)
+        crate::git::remove_saved_worktree(&repo, &path)?;
+        self.note_cleanup(ran, false);
+        Ok(())
     }
 
     pub fn open_project(&self, path: &str) -> String {
@@ -1332,7 +1492,7 @@ impl Core {
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
-            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false });
+            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), cleanup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default(), stack: None });
             self.store.save_meta(st);
             id
         })
@@ -1344,6 +1504,7 @@ impl Core {
             if let Some(p) = st.projects.iter_mut().find(|p| p.id == main) {
                 (p.holds_repos, p.parent) = (true, None);
             }
+            st.give_stacks();
             self.store.save_meta(st);
         });
         main
@@ -1398,6 +1559,19 @@ impl Core {
         })
     }
 
+    pub fn new_chat(&self, provider: Provider, model: &str) -> String {
+        let id = self.new_thread("", provider, model, None);
+        let home = self.store.chat_home(&id);
+        let _ = std::fs::create_dir_all(&home);
+        self.edit(&id, |t| t.cwd = Some(home.to_string_lossy().into_owned()));
+        id
+    }
+
+    fn keep_home(&self, thread: &str) -> Result<(), String> {
+        let home = self.lock().thread(thread).filter(|t| t.project.is_empty()).and_then(|t| t.cwd.clone());
+        home.map_or(Ok(()), |home| std::fs::create_dir_all(home).map_err(|e| format!("Could not make this thread's folder: {e}")))
+    }
+
     /// A thread that carries on a terminal chat, or `None` when a thread already holds that session.
     pub fn import_chat(&self, project: &str, chat: &crate::chats::Chat, items: Vec<Item>) -> Option<String> {
         self.update(|st| {
@@ -1407,6 +1581,7 @@ impl Core {
             }
             let t = blank_thread(st, project, chat.provider, &chat.model, None);
             (t.title, t.session, t.imported) = (chat.title.clone(), Some(chat.session.clone()), Some(chat.session.clone()));
+            t.final_text = items.iter().rev().find(|i| i.kind == Kind::Assistant).map(|i| truncate(&i.text, FINAL_CAP));
             (t.items, t.last_active) = (items, unix_now());
             let id = t.id.clone();
             self.store.save_items(&id, &t.items);
@@ -1450,7 +1625,7 @@ impl Core {
             return Some(self.new_captain(project, provider, &model, effort, captain));
         };
         if stale {
-            let _ = self.apply_switch(&id, provider, &model, effort.as_deref());
+            let _ = self.apply_switch(&id, provider, &model, effort.as_deref(), None);
         }
         Some(id)
     }
@@ -1491,6 +1666,11 @@ impl Core {
 
     /// `send` with image files attached; they ride the turn to the provider and show on the transcript item.
     pub fn send_with(self: &Arc<Self>, thread: &str, text: &str, images: Vec<std::path::PathBuf>) {
+        self.unsnooze(thread);
+        self.send_asleep(thread, text, images);
+    }
+
+    fn send_asleep(self: &Arc<Self>, thread: &str, text: &str, images: Vec<std::path::PathBuf>) {
         let images = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         if let Some(start) = self.prepare_send(thread, text, images) {
             self.launch_asked(thread, start);
@@ -1845,9 +2025,34 @@ impl Core {
         reach
     }
 
+    pub(crate) fn temp_closed(&self) -> bool {
+        let temp = |path: &Path| crate::claude::TEMP_FOLDERS.iter().any(|temp| crate::gate::resolve(path).starts_with(temp));
+        temp(self.store.dir()) || self.lock().projects.iter().any(|p| temp(Path::new(&p.path)))
+    }
+
     pub(crate) fn runs_free(&self, thread: &str) -> Option<bool> {
-        let attended = self.lock().runs_free(thread)?;
-        Some(attended && !self.runs_foreign_code(thread))
+        let (attended, freed) = {
+            let st = self.lock();
+            let t = st.thread(thread)?;
+            (st.runs_free(thread)?, st.asks_first(&t.project) && st.freed(t))
+        };
+        let foreign = self.runs_foreign_code(thread);
+        (!(foreign && freed)).then_some(attended && !foreign)
+    }
+
+    pub fn set_approvals(&self, thread: &str, approvals: Option<bool>) -> bool {
+        self.update(|st| {
+            let Some(t) = st.thread(thread) else { return false };
+            if t.is_worker() || approvals == Some(true) && st.own_rules(t).is_some() {
+                return false;
+            }
+            if let Some(t) = st.thread_mut(thread) {
+                t.approvals = approvals;
+            }
+            self.store.save_meta(st);
+            self.log_event("approvals", thread, serde_json::json!({"mode": match approvals { Some(true) => "free", Some(false) => "ask", None => "same" }}));
+            true
+        })
     }
 
     /// Whether this thread, or one it works for, is in a worktree of a pull request from a fork.
@@ -1937,18 +2142,25 @@ impl Core {
                 t.queue_insert(t.queue.len(), text, images);
                 None
             } else {
-                let next = st.thread(thread).and_then(|t| auto_next(st, t));
-                let (main, note) = project_place(st, thread);
-                let t = st.thread_mut(thread)?;
-                let why = self.auto_apply(t, next);
-                let start = self.start_request(t, (&main, note), text, images);
-                set_why(t, why);
-                self.save_thread(t);
+                let start = self.start_asked(st, thread, text, images)?;
+                if let Some(t) = st.thread(thread) {
+                    self.save_thread(t);
+                }
                 Some(start)
             };
             self.store.save_meta(st);
             start
         })
+    }
+
+    fn start_asked(&self, st: &mut State, thread: &str, text: String, images: Vec<String>) -> Option<TurnStart> {
+        let next = st.thread(thread).and_then(|t| auto_next(st, t));
+        let (main, note) = project_place(st, thread);
+        let t = st.thread_mut(thread)?;
+        let why = self.auto_apply(t, next);
+        let start = self.start_request(t, (&main, note), text, images);
+        set_why(t, why);
+        Some(start)
     }
 
     /// Put `text` into a running turn without waiting for it to end; an idle thread just gets a normal send.
@@ -1960,7 +2172,7 @@ impl Core {
         }
         self.ensure_loaded(thread);
         let Some((provider, turn, item)) = self.begin_steer(thread, text)? else {
-            self.send(thread, text);
+            self.send_asleep(thread, text, vec![]);
             return Ok(());
         };
         self.spawn_steer(thread, (provider, turn, item), text.to_string(), usize::MAX);
@@ -2020,7 +2232,7 @@ impl Core {
                 self.steer_notes.lock().unwrap_or_else(|e| e.into_inner()).push((thread.to_string(), format!("Could not send now: {why}")));
                 self.update(|st| self.store.save_meta(st));
             } else {
-                self.send(thread, text);
+                self.send_asleep(thread, text, vec![]);
             }
         }
     }
@@ -2031,6 +2243,7 @@ impl Core {
             return None;
         }
         let t = st.thread_mut_if(thread, |t| t.turn == turn && t.status == Status::Running
+            && !(t.provider == Provider::Agy && t.fixing())
             && !t.context.warned && t.context.rebuilding == 0 && t.context_percent() >= 85)?;
         t.context.warned = true;
         Some((t.provider, t.context_percent()))
@@ -2084,6 +2297,7 @@ impl Core {
         });
         crate::graph::touch(&root, paths);
         if let Some((provider, cwd, rels, touched)) = dupes {
+            self.watch_peers(thread, &rels);
             let (core, id) = (self.clone(), thread.to_string());
             std::thread::spawn(move || core.nudge_dupes(&id, provider, turn, &cwd, &rels, &touched));
         }
@@ -2160,8 +2374,12 @@ impl Core {
 
     /// Move an idle or failed thread to another provider; a failed thread's last message is sent again there.
     pub fn switch_provider(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> bool {
+        self.switch_with(thread, provider, model, effort, None)
+    }
+
+    fn switch_with(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>, picks: Option<Picks>) -> bool {
         self.ensure_loaded(thread);
-        let Some(resend) = self.apply_switch(thread, provider, model, effort) else { return false };
+        let Some(resend) = self.apply_switch(thread, provider, model, effort, picks) else { return false };
         if let Some((text, images)) = resend
             && let Some(start) = self.prepare_send(thread, &text, images)
         {
@@ -2173,31 +2391,49 @@ impl Core {
     /// Change an idle thread's model or effort. The same provider keeps its session (Claude restarts
     /// its process with the new flags on the next send); another provider starts over with a handoff.
     pub fn set_model(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> bool {
+        let picks = self.lock().picks_on(thread, provider, model);
+        self.set_choice(thread, provider, model, effort, picks)
+    }
+
+    pub fn set_plain_model(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> bool {
+        let same = self.lock().thread(thread).is_some_and(|t| t.provider == provider && t.model == model && !t.auto);
+        let mut picks = if same { self.lock().picks_on(thread, provider, model) } else { Picks::new() };
+        picks.remove(crate::options::ULTRACODE);
+        self.set_choice(thread, provider, model, effort, picks)
+    }
+
+    pub fn set_choice(self: &Arc<Self>, thread: &str, provider: Provider, model: &str, effort: Option<&str>, picks: Picks) -> bool {
         let effort = effort.filter(|e| !e.is_empty());
         if model == AUTO {
             return self.set_auto(thread);
         }
         if !self.lock().thread(thread).is_some_and(|t| t.provider == provider) {
-            let switched = self.switch_provider(thread, provider, model, effort);
-            if switched {
-                self.edit(thread, |t| t.auto = false);
-            }
-            return switched;
+            return self.switch_with(thread, provider, model, effort, Some(picks));
         }
         self.update(|st| {
             let Some(t) = st.thread_mut_if(thread, |t| !t.busy()) else { return false };
             if t.provider != provider {
                 return false;
             }
-            (t.model, t.effort, t.context_window, t.auto) = (model.into(), effort.map(str::to_string), 0, false);
-            if t.turn > 0 || !t.items.is_empty() {
-                t.items.push(Item::new(Kind::Notice, format!("Next turn uses {model} · {}", effort.unwrap_or("default effort"))));
+            if t.model != model {
+                t.harness.routed = None;
             }
+            (t.model, t.effort, t.context_window, t.auto, t.options) = (model.into(), effort.map(str::to_string), 0, false, picks);
             self.kill_agent(thread);
             self.save_thread(t);
             self.store.save_meta(st);
             true
         })
+    }
+
+    pub fn use_last_options(&self, thread: &str) {
+        self.update(|st| {
+            let Some(model) = st.thread(thread).filter(|t| !t.auto).map(|t| t.model.clone()) else { return };
+            let picks = st.last_picks(&model);
+            if let Some(t) = st.thread_mut(thread) {
+                t.options = picks;
+            }
+        });
     }
 
     /// The move an Auto thread set to ask is waiting on.
@@ -2215,7 +2451,7 @@ impl Core {
             let (provider, model) = auto_start(st)?;
             let t = st.thread_mut(thread)?;
             if t.provider == provider {
-                (t.model, t.effort, t.context_window) = (model, None, 0);
+                (t.model, t.effort, t.context_window, t.harness.routed) = (model, None, 0, None);
             } else {
                 move_to(t, provider, &model, None, None);
             }
@@ -2246,7 +2482,7 @@ impl Core {
     }
 
     /// The state change of `switch_provider`; `None` means refused, `Some(resend)` means applied.
-    fn apply_switch(&self, thread: &str, provider: Provider, model: &str, effort: Option<&str>) -> Option<Option<(String, Vec<String>)>> {
+    fn apply_switch(&self, thread: &str, provider: Provider, model: &str, effort: Option<&str>, picks: Option<Picks>) -> Option<Option<(String, Vec<String>)>> {
         self.update(|st| {
             let enabled = st.settings.prefs(provider).enabled;
             let t = st.thread_mut_if(thread, |t| !t.busy())?;
@@ -2257,10 +2493,13 @@ impl Core {
                 return None;
             }
             let resend = (t.status == Status::Failed).then(|| unfinished_request(t)).flatten();
-            let started = t.turn > 0 || !t.items.is_empty();
             move_to(t, provider, model, effort, resend.as_ref().map(|(text, _)| text.as_str()));
-            if started {
-                t.items.push(Item::new(Kind::Notice, format!("Continuing with {name}")));
+            t.auto &= picks.is_none();
+            t.options = picks.unwrap_or_default();
+            if let Some(left) = &mut t.left {
+                let notice = Item::new(Kind::Notice, format!("{CONTINUING}{name}"));
+                left.notice = Some(notice.id.clone());
+                t.items.push(notice);
             }
             self.kill_agent(thread);
             self.save_thread(t);
@@ -2321,13 +2560,13 @@ impl Core {
                     && t.status == Status::Failed
                     && on
                 {
-                    let images = last_request(&t.items).filter(|i| i.text == text).map(|i| i.attachments.clone()).unwrap_or_default();
+                    let images = unfinished_request(t).filter(|(again, _)| *again == text).map(|(_, images)| images).unwrap_or_default();
                     if text.trim().is_empty() && images.is_empty() {
                         continue;
                     }
                     t.harness.pokes = 0;
                     self.cancel_measure(t);
-                    t.items.push(Item::new(Kind::Notice, "Resuming automatically"));
+                    t.items.push(Item::new(Kind::Notice, RESUMING));
                     let start = begin_turn_with(t, text, images);
                     self.log_turn_start(t, false);
                     self.save_thread(t);
@@ -2439,11 +2678,11 @@ impl Core {
         Ok((path, branch))
     }
 
-    fn add_worktree_from(&self, project: &str, repo: &str, thread: &str, from: &BranchFrom) -> Result<(String, String), String> {
+    fn add_worktree_from(&self, project: &str, repo: &str, thread: &str, from: &BranchFrom, base: Option<&str>) -> Result<(String, String), String> {
         let spare = &thread[..thread.len().min(4)];
         let Some(number) = from.pull else {
             let prefix = self.lock().branch_prefix(project).to_string();
-            return self.add_worktree(project, repo, &crate::git::free_name(repo, &from.name, &prefix, spare), None);
+            return self.add_worktree(project, repo, &crate::git::free_name(repo, &from.name, &prefix, spare), base);
         };
         let (path, branch) = crate::git::add_pull_worktree(repo, &crate::git::free_name(repo, &format!("pr-{number}"), "", spare), from)?;
         self.update(|st| {
@@ -2453,7 +2692,7 @@ impl Core {
         Ok((path, branch))
     }
 
-    fn prepare_worktree(&self, thread: &str, turn: u64) -> bool {
+    fn prepare_worktree(&self, thread: &str, turn: u64, fresh: Option<String>) -> bool {
         let (project, repo, name, from, base) = {
             let st = self.lock();
             let Some(t) = st.thread(thread).filter(|t| t.turn == turn && t.status == Status::Running) else { return false };
@@ -2462,10 +2701,10 @@ impl Core {
             }
             let Some(project) = st.project(&t.project) else { return false };
             let name = worktree_name(&t.name, thread);
-            (project.id.clone(), project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") }, t.harness.from.clone(), t.worktree_base.clone())
+            (project.id.clone(), project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") }, t.harness.from.clone(), t.worktree_base.clone().or(fresh))
         };
         let added = match &from {
-            Some(from) => self.add_worktree_from(&project, &repo, thread, from),
+            Some(from) => self.add_worktree_from(&project, &repo, thread, from, base.as_deref()),
             None => self.add_worktree(&project, &repo, &name, base.as_deref()),
         };
         let (path, branch) = match added {
@@ -2534,9 +2773,15 @@ impl Core {
         std::thread::spawn(move || {
             core.lift_workers(&id);
             core.end_fix_shells();
+            if let Err(error) = core.keep_home(&id) {
+                core.end_turn(&id, turn, TurnEnd::SendFailed(error));
+                core.wake(&id);
+                return;
+            }
+            let base = core.choose_start(&id, turn);
             let prepared = {
                 let _cleanup = core.worktree_cleanup.lock().unwrap();
-                core.restore_thread_worktree(&id).map(|()| core.prepare_worktree(&id, turn))
+                core.restore_thread_worktree(&id).map(|()| core.prepare_worktree(&id, turn, base))
             };
             let prepared = prepared.unwrap_or_else(|error| {
                 core.end_turn(&id, turn, TurnEnd::SendFailed(format!("Could not restore the worktree: {error}")));
@@ -2546,6 +2791,10 @@ impl Core {
                 core.mark_fix(&id);
             }
             if !prepared || !core.set_up_worktree(&id, turn) {
+                core.wake(&id);
+                return;
+            }
+            if !core.wait_for_program(provider, &id, turn) {
                 core.wake(&id);
                 return;
             }
@@ -2564,12 +2813,16 @@ impl Core {
     /// A new or restored worktree gets the project's local files and runs its setup command, once per command.
     /// False when the turn was stopped meanwhile.
     fn set_up_worktree(self: &Arc<Self>, thread: &str, turn: u64) -> bool {
-        let (repo, path, command, fixing) = {
+        let (repo, path, command, fixing, guarded) = {
             let st = self.lock();
             let Some(t) = st.thread(thread).filter(|t| t.active_turn(turn)) else { return false };
             let (Some(project), Some(path)) = (st.project(&t.project), &t.cwd) else { return true };
-            (project.path.clone(), path.clone(), project.setup.clone(), t.fixing())
+            let guarded = t.fixing() || t.walled || t.harness.from.as_ref().is_some_and(|from| from.fork);
+            (project.path.clone(), path.clone(), project.setup.clone(), t.fixing(), guarded)
         };
+        if guarded && crate::git::managed_worktree(&repo, &path).is_some() {
+            crate::git::never_clean_up(&repo, &path);
+        }
         // A setup command runs the folder's code outside every sandbox. Marked as done, so no later turn runs it on what a fix leaves.
         if fixing {
             if let Ok(dir) = crate::git::worktree_git_dir(&repo, &path) {
@@ -2614,8 +2867,8 @@ impl Core {
             self.notice(thread, format!("Could not copy local files into the worktree: {error}"));
         }
         if !command.is_empty() && wanted() {
+            let Ok(folder) = crate::git::in_worktree(repo, Path::new(path)).map(|f| f.to_string_lossy().into_owned()) else { return };
             self.notice(thread, format!("Setting up the worktree: {command}"));
-            let folder = crate::git::in_worktree(repo, Path::new(path)).map_or_else(|_| path.to_string(), |f| f.to_string_lossy().into_owned());
             let envs = [("LEO_PROJECT_ROOT", repo), ("LEO_WORKTREE_PATH", folder.as_str())];
             let mut group = None;
             let ran = run_shell(command, &folder, &envs, true, SETUP_TIMEOUT, |pid| {
@@ -2635,6 +2888,7 @@ impl Core {
         }
         if wanted() {
             let _ = std::fs::write(marker, command);
+            crate::git::allow_clean_up(repo, path);
         }
     }
 
@@ -2780,7 +3034,7 @@ impl Core {
         let dir = if self.can_undo(thread) {
             let st = self.lock();
             st.thread(thread).and_then(|t| {
-                let item = t.items.last().filter(|i| i.id == notice && !i.detail.is_empty() && i.text.starts_with(UNDONE))?;
+                let item = t.last_own_item().filter(|i| i.id == notice && !i.detail.is_empty() && i.text.starts_with(UNDONE))?;
                 Some((thread_dir(&st, t), item.detail.clone()))
             }).ok_or("No current undo to redo".to_string())
         } else {
@@ -2831,7 +3085,7 @@ impl Core {
     /// its conversation before item `upto`, or all of it; `setup` adjusts it before it is saved.
     fn branch(&self, thread: &str, upto: Option<&str>, taken: impl FnOnce(&State) -> Option<String>, setup: impl FnOnce(&mut Thread)) -> Option<String> {
         self.ensure_loaded(thread);
-        let (project, provider, model, effort, cwd, walled, auto, carried) = {
+        let (project, provider, model, effort, cwd, walled, auto, asks, carried) = {
             let st = self.lock();
             let t = st.thread(thread)?;
             if t.worktree_pending || t.project.is_empty() {
@@ -2846,15 +3100,16 @@ impl Core {
                 (before.queue, before.touched_paths) = (vec![], vec![]);
             }
             before.items.drain(..floor.min(before.items.len()));
-            (t.project.clone(), t.provider, t.model.clone(), t.effort.clone(), t.cwd.clone(), t.walled, t.auto, handoff_body(&before, None))
+            (t.project.clone(), t.provider, t.model.clone(), (t.effort.clone(), t.options.clone()), t.cwd.clone(), t.walled, t.auto, st.told_to_ask(t), handoff_body(&before, None))
         };
         Some(self.update(|st| {
             if let Some(id) = taken(st) {
                 return id;
             }
             let t = blank_thread(st, &project, provider, &model, None);
-            (t.effort, t.cwd, t.handoff) = (effort, cwd, Some(wrap_handoff(provider, &carried)));
+            ((t.effort, t.options), t.cwd, t.handoff) = (effort, cwd, Some(wrap_handoff(provider, &carried)));
             (t.walled, t.auto, t.last_active) = (walled, auto, unix_now());
+            t.approvals = asks.then_some(false);
             t.inherited = (!carried.is_empty()).then_some(carried);
             setup(t);
             let id = t.id.clone();
@@ -2865,7 +3120,8 @@ impl Core {
 
     /// A new thread that continues from before person's message `item`, or from after a reply; returns its id.
     pub fn fork(&self, thread: &str, item: &str) -> Option<String> {
-        self.branch(thread, Some(item), |_| None, |_| {})
+        let folder = self.lock().thread(thread).and_then(|t| t.folder.clone());
+        self.branch(thread, Some(item), |_| None, |t| t.folder = folder)
     }
 
     pub fn rewind(&self, thread: &str, item: &str) -> Option<(String, Vec<String>)> {
@@ -2936,7 +3192,7 @@ impl Core {
     }
 
     pub fn open_side_chat(&self, source: &str) -> Option<String> {
-        let (source_title, (provider, model, effort, auto)) = {
+        let (source_title, freed, (provider, model, effort, auto)) = {
             let st = self.lock();
             let t = st.thread(source)?;
             if t.worktree_pending || t.project.is_empty() {
@@ -2950,13 +3206,16 @@ impl Core {
             }
             let (provider, model, effort) = st.model_override(&t.project).cloned().unwrap_or_else(|| side_chat_defaults(&st.settings));
             let (provider, model, auto) = resolve_auto(&st, provider, &model);
-            (t.title.clone(), (provider, model, effort, auto))
+            (t.title.clone(), t.approvals == Some(true) && st.own_rules(t).is_none(), (provider, model, effort, auto))
         };
         self.branch(source, None, |st| st.side_chat(source).map(|t| t.id.clone()), |t| {
             let carried = t.inherited.clone().unwrap_or_default();
             t.side_of = Some(source.to_string());
             t.scout = false;
-            (t.provider, t.model, t.auto) = (provider, model, auto);
+            if freed {
+                t.approvals = Some(true);
+            }
+            (t.provider, t.model, t.auto, t.options) = (provider, model, auto, Picks::new());
             t.effort = Some(effort);
             t.handoff = Some(wrap_handoff(provider, &carried));
             t.title = format!("Side chat: {source_title}");
@@ -3194,6 +3453,7 @@ impl Core {
             if !target.holds_repos {
                 let at = st.projects.iter().position(|p| p.id == with).unwrap_or_default();
                 st.projects.insert(at, Project { id: main.clone(), name, path: folder.to_string_lossy().into_owned(), holds_repos: true, ..Project::default() });
+                st.give_stacks();
                 joining.insert(0, with.to_string());
             }
             let asked: Vec<String> = joining.iter().filter(|id| st.asks_first(id)).cloned().collect();
@@ -3240,6 +3500,7 @@ impl Core {
             let used = st.threads.iter().any(|t| t.project == main) || st.schedules.iter().any(|s| s.project == main);
             let at = st.projects.iter().position(|p| p.id == main && p.combined()).filter(|_| others.len() < 2 && !used)?;
             let group = st.projects.remove(at);
+            st.folders.retain(|f| f.project != group.id);
             st.projects.iter_mut().filter(|p| others.contains(&p.id)).for_each(|p| p.leave(&group));
             self.store.save_meta(st);
             Some((group, others))
@@ -3248,15 +3509,45 @@ impl Core {
         for other in &others {
             self.memory.copy_into(&self.store, main, other);
         }
+        self.store.remove_icon(main);
         self.memory.forget(&self.store, main);
         self.forget_pr_findings(main);
+        self.viewed.forget(&self.store, main);
         let _ = std::fs::remove_dir(&group.path);
+    }
+
+    pub fn set_project_icon(&self, project: &str, icon: Icon) {
+        let own = icon.picture == 0;
+        self.update(|st| {
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
+                p.icon = icon;
+            }
+            self.store.save_meta(st);
+        });
+        if own {
+            self.store.remove_icon(project);
+        }
+    }
+
+    pub fn set_project_picture(&self, project: &str, png: &[u8]) -> Result<(), String> {
+        self.store.save_icon(project, png)?;
+        self.set_project_icon(project, Icon { picture: crate::store::now_ms(), ..Default::default() });
+        Ok(())
     }
 
     pub fn set_project_setup(&self, project: &str, command: &str) {
         self.update(|st| {
             if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
                 p.setup = command.trim().to_string();
+            }
+            self.store.save_meta(st);
+        });
+    }
+
+    pub fn set_project_cleanup(&self, project: &str, command: &str) {
+        self.update(|st| {
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
+                p.cleanup = command.trim().to_string();
             }
             self.store.save_meta(st);
         });
@@ -3326,6 +3617,8 @@ impl Core {
         self.update(|st| {
             st.schedules.retain(|s| !gone.contains(&s.project));
             st.threads.retain(|t| !gone.contains(&t.project));
+            st.folded.retain(|id| !gone.contains(id));
+            st.folders.retain(|f| !gone.contains(&f.project));
             let found_again = st.project(project).is_some_and(|p| p.parent.is_some() && !st.may_leave(p));
             let inside = |p: &Project| p.id == project && found_again;
             st.projects.retain(|p| !gone.contains(&p.id) || inside(p));
@@ -3335,8 +3628,10 @@ impl Core {
             self.store.save_meta(st);
         });
         for id in &gone {
+            self.store.remove_icon(id);
             self.memory.forget(&self.store, id);
             self.forget_pr_findings(id);
+            self.viewed.forget(&self.store, id);
         }
         if let Some(folder) = folder {
             let _ = std::fs::remove_dir(folder);
@@ -3406,7 +3701,7 @@ impl Core {
             for id in st.family_ids(thread) {
                 if let Some(t) = st.thread_mut(&id) {
                     t.archived = archived;
-                    t.settled = false;
+                    (t.settled, t.snooze) = (false, None);
                 }
             }
             self.store.save_meta(st);
@@ -3440,23 +3735,34 @@ impl Core {
                 endpoint.revoke(thread, &ids);
             }
             let worktrees: HashSet<_> = st.threads.iter().filter(|t| ids.contains(&t.id))
-                .filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?))).collect();
+                .filter_map(|t| {
+                    let project = st.project(&t.project)?;
+                    Some((project.path.clone(), t.cwd.clone()?, project.cleanup.clone()))
+                }).collect();
             let undo_refs: Vec<_> = st.threads.iter().filter(|t| ids.contains(&t.id))
                 .filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.id.clone()))).collect();
             for t in st.threads.iter().filter(|t| ids.contains(&t.id) && State::is_captain_lead(t)) {
                 self.memory.forget_journal(&self.store, &t.id);
             }
+            let homes: Vec<_> = st.threads.iter().filter(|t| ids.contains(&t.id) && t.parent.is_none()).map(|t| (self.store.chat_home(&t.id), t.project.is_empty())).collect();
             st.threads.retain(|t| !ids.contains(&t.id));
             for id in &ids {
                 self.store.remove_items(id);
                 self.store.remove_captain_home(id);
             }
-            let states: Vec<_> = ids.iter().map(|id| self.store.dir().join("agy").join(id)).filter(|state| state.exists()).collect();
+            let mut states: Vec<_> = ids.iter().map(|id| self.store.dir().join("agy").join(id)).filter(|state| state.exists()).collect();
+            for (home, own) in homes.into_iter().filter(|(home, _)| home.exists()) {
+                if own {
+                    states.push(home);
+                } else {
+                    let _ = std::fs::remove_dir(home);
+                }
+            }
             if !states.is_empty() {
                 std::thread::spawn(move || states.iter().for_each(|state| drop(std::fs::remove_dir_all(state))));
             }
-            let worktrees: Vec<_> = worktrees.into_iter().filter(|(_, path)| !st.threads.iter().any(|t| t.cwd.as_ref() == Some(path))).collect();
-            for (_, path) in &worktrees {
+            let worktrees: Vec<_> = worktrees.into_iter().filter(|(_, path, _)| !st.threads.iter().any(|t| t.cwd.as_ref() == Some(path))).collect();
+            for (_, path, _) in &worktrees {
                 st.reclaimed_worktrees.remove(path);
                 st.worktree_branches.remove(path);
             }
@@ -3467,7 +3773,7 @@ impl Core {
         if !worktrees.is_empty() || !undo_refs.is_empty() {
             let (core, thread) = (self.clone(), thread.to_string());
             std::thread::spawn(move || {
-                for (_, path) in &worktrees {
+                for (_, path, _) in &worktrees {
                     core.wait_for_setup(path);
                 }
                 let _cleanup = core.worktree_cleanup.lock().unwrap();
@@ -3476,18 +3782,20 @@ impl Core {
                         core.log_event("undo_ref_remove", &id, json!({"error": error}));
                     }
                 }
-                for (repo, path) in worktrees {
-                    let result = if force {
-                        if !Path::new(&path).exists() { continue }
-                        crate::git::remove_worktree(&repo, &path)
-                    } else {
+                for (repo, path, command) in worktrees {
+                    if !Path::new(&path).exists() {
+                        continue;
+                    }
+                    if !force {
                         // Setup installs what would otherwise keep the folder from counting as clean.
-                        crate::git::clear_build_files(&repo, &path);
-                        let Some(head) = crate::git::clean_worktree_head(&repo, &path) else { continue };
-                        crate::git::remove_clean_worktree(&repo, &path, &head)
-                    };
-                    if let Err(error) = result {
-                        core.log_event("worktree_remove", &thread, json!({"path": path, "error": error}));
+                        let copy = copies::Removal { repo: &repo, path: &path, command, clear: true, merged: None, keep_record: false };
+                        let _ = core.remove_copy(&copy, &|| !core.lock().threads.iter().any(|t| t.cwd.as_deref() == Some(path.as_str())));
+                        continue;
+                    }
+                    let ran = core.run_cleanup(&repo, &path, &command);
+                    match crate::git::remove_worktree(&repo, &path) {
+                        Ok(()) => core.note_cleanup(ran, false),
+                        Err(error) => core.log_event("worktree_remove", &thread, json!({"path": path, "error": error})),
                     }
                 }
             });
@@ -3496,8 +3804,9 @@ impl Core {
 
     /// Stop a thread, its descendants and their side chats, marking them cancelled.
     pub fn cancel(self: &Arc<Self>, thread: &str) {
-        let cancelled = self.update(|st| {
+        let (cancelled, sessions) = self.update(|st| {
             let ids = st.family_ids(thread);
+            let sessions: Vec<_> = ids.iter().filter_map(|id| st.thread(id)).filter(|t| t.provider == Provider::Codex).filter_map(|t| t.session.clone()).collect();
             for id in &ids {
                 if let Some(t) = st.thread_mut_if(id, |t| !t.harness.awaiting.is_empty() || !t.harness.jobs.is_empty()) {
                     t.harness.awaiting.clear();
@@ -3524,7 +3833,7 @@ impl Core {
             if st.thread(thread).is_some_and(|t| t.parent.is_some()) {
                 st.settling.insert(thread.to_string());
             }
-            cancelled
+            (cancelled, sessions)
         });
         for (id, provider, turn, pid) in cancelled {
             if let Some(pid) = pid {
@@ -3533,6 +3842,7 @@ impl Core {
                 self.interrupt(&id, provider, turn);
             }
         }
+        sessions.iter().for_each(|session| crate::codex::clean_shells(self, session));
         self.wake(thread);
     }
 
@@ -3568,6 +3878,7 @@ impl Core {
         let mut target = None;
         let mut logged = None;
         let mut asked = None;
+        let mut allowed = None;
         self.edit(thread, |t| {
             if t.status != Status::WaitingApproval {
                 return;
@@ -3583,8 +3894,10 @@ impl Core {
                 {
                     let valid = provider != Provider::Codex || server.as_ref().is_some_and(|s| i.approval_generation == Some(s.generation));
                     *answer = Some(valid && allow);
+                    i.diff.clear();
                     logged = Some((if !valid { "expired" } else if allow { "user" } else { "deny" }, i.text.clone()));
                     if valid {
+                        allowed = allow.then(|| i.detail.clone());
                         target = Some((provider, turn, request.clone()));
                         if let Some(questions) = questions {
                             let answers = reply.unwrap_or_default();
@@ -3594,6 +3907,12 @@ impl Core {
                     } else {
                         t.items.push(Item::new(Kind::Notice, "Approval expired"));
                     }
+                }
+            }
+            if let Some(detail) = &allowed {
+                let asked_for = |i: &Item| i.is_command() && i.text.lines().next().and_then(|l| l.split_once(' ')).is_some_and(|(_, command)| !command.is_empty() && detail.contains(command));
+                if let Some(i) = t.items.iter_mut().rev().find(|i| !i.done && asked_for(i)) {
+                    i.running = crate::state::Running::now();
                 }
             }
             if !t.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. })) {
@@ -3711,6 +4030,14 @@ impl Core {
         });
     }
 
+    pub fn set_folded(&self, mut folded: HashSet<String>) {
+        self.update(|st| {
+            folded.retain(|id| id.is_empty() || st.project(id).is_some());
+            st.folded = folded;
+            self.store.save_meta(st);
+        });
+    }
+
     pub fn add_pid(&self, pid: u32) {
         let started = start_time(pid);
         self.update(|st| {
@@ -3786,7 +4113,7 @@ impl Core {
 }
 
 fn last_line(items: &[Item]) -> String {
-    let shown = |i: &&Item| matches!(i.kind, Kind::Assistant | Kind::Tool | Kind::Notice);
+    let shown = |i: &&Item| i.peer.is_none() && matches!(i.kind, Kind::Assistant | Kind::Tool | Kind::Notice);
     items.iter().rev().filter(shown).find_map(|i| i.text.lines().rev().map(str::trim).find(|l| !l.is_empty())).unwrap_or_default().to_string()
 }
 
@@ -3848,6 +4175,7 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         provider,
         model,
         effort: None,
+        options: Default::default(),
         auto,
         cwd: None,
         worktree_pending: false,
@@ -3856,16 +4184,20 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         status: Status::Idle,
         session: None,
         imported: None,
+        left: None,
         depth,
         final_text: None,
         last_turn_stopped: false,
+        read_turn: 0,
+        read_to: None,
         turn_ms: 0,
         usage: Default::default(),
         turn: 0,
         archived: false,
+        later: vec![],
         queue: vec![],
         queue_images: vec![],
-        settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
+        settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
         muted: false,
         unread: false,
         last_active: 0,
@@ -3879,6 +4211,8 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         walled,
         captain: None,
         ask_push: false,
+        approvals: None,
+        sessions: vec![],
         routed_note: None,
         tried_providers: Vec::new(),
         overload: Default::default(),
@@ -3981,7 +4315,7 @@ fn auto_next(st: &State, t: &Thread) -> Option<AutoNext> {
         _ if skipped => format!("Auto no longer uses {name}"),
         Some((left, reset)) => {
             let until = reset.filter(|&at| at > unix_now()).map(|at| format!(" until {}", reset_label(at))).unwrap_or_default();
-            if left <= 0.0 { format!("{name} is at its limit{until}") } else { format!("{name} has {left:.0}% left{until}") }
+            if left <= 0.0 { format!("{name} is at its limit{until}") } else { format!("{name} {}{until}", limit_says(left, st.settings.limits_used)) }
         }
         None => return None,
     };
@@ -3995,14 +4329,84 @@ fn auto_next(st: &State, t: &Thread) -> Option<AutoNext> {
     Some(AutoNext { model: auto_model(st, provider), provider, why, ask })
 }
 
+fn switch_line(item: &Item) -> bool {
+    item.kind == Kind::Notice && item.text.strip_prefix(CONTINUING).is_some_and(|name| Provider::ALL.iter().any(|p| p.spoken() == name))
+}
+
+/// Older chats kept a line for every model and provider picked; only the last switch before a message stays.
+fn tidy_switches(t: &mut Thread) -> bool {
+    let mut drop = vec![false; t.items.len()];
+    let (mut now, mut run) = (None::<String>, Vec::new());
+    for n in 0..=t.items.len() {
+        let item = t.items.get(n);
+        if let Some(item) = item.filter(|i| i.kind == Kind::Notice) {
+            if item.text.starts_with("Next turn uses ") && item.text.contains(" · ") {
+                drop[n] = true;
+            } else if switch_line(item) {
+                run.push(n);
+            } else if item.text.contains(LIMIT_MOVE) {
+                now = None;
+            }
+            continue;
+        }
+        if let Some(last) = run.pop() {
+            let back = now.as_deref() == Some(t.items[last].text.as_str());
+            run.drain(..).chain(back.then_some(last)).for_each(|n| drop[n] = true);
+            now = Some(t.items[last].text.clone());
+        }
+        if let Some(sent) = item.and_then(|i| i.dispatch.as_ref()) {
+            now = Some(format!("{CONTINUING}{}", sent.provider.spoken()));
+        }
+    }
+    if !drop.contains(&true) {
+        return false;
+    }
+    let kept = |to: usize| drop[..to.min(drop.len())].iter().filter(|gone| !**gone).count();
+    t.context.start = kept(t.context.start);
+    t.context.collapses.retain_mut(|part| {
+        let (from, end) = (kept(part.from), kept(part.to.saturating_add(1)));
+        (part.from, part.to) = (from, end.saturating_sub(1));
+        from < end
+    });
+    if let Some(at) = t.read_to.as_ref().and_then(|id| t.items.iter().position(|i| i.id == *id)).filter(|&at| drop[at]) {
+        t.read_to = (0..at).rev().find(|&n| !drop[n]).map(|n| t.items[n].id.clone());
+    }
+    let mut gone = drop.into_iter();
+    t.items.retain(|_| !gone.next().unwrap_or_default());
+    true
+}
+
 /// Hand the conversation to another provider: it starts a new session with a summary.
+/// Coming back before a message was sent picks up the session it left.
 fn move_to(t: &mut Thread, provider: Provider, model: &str, effort: Option<&str>, resend: Option<&str>) {
-    let started = t.turn > 0 || !t.items.is_empty();
-    t.handoff = if started { Some(handoff(t, resend)) } else { t.inherited.as_deref().map(|carried| wrap_handoff(t.provider, carried)) };
-    t.reset_context();
-    t.context_window = 0;
+    let mut left = t.left.take().filter(|left| left.turn == t.turn);
+    if let Some(notice) = left.as_mut().and_then(|left| left.notice.take()) {
+        t.items.retain(|i| i.id != notice);
+    }
     (t.resume_at, t.resume_text) = (None, None);
-    (t.provider, t.model, t.effort, t.session) = (provider, model.into(), effort.map(str::to_string), None);
+    (t.model, t.effort, t.harness.routed) = (model.into(), effort.map(str::to_string), None);
+    if let Some(back) = left.take_if(|left| left.provider == provider) {
+        (t.provider, t.session, t.handoff) = (provider, back.session, back.handoff);
+        (t.context, t.context_tokens, t.context_window) = (back.context, back.context_tokens, back.context_window);
+        return;
+    }
+    let started = t.turn > 0 || !t.items.is_empty();
+    let left = left.or_else(|| {
+        started.then(|| Left {
+            provider: t.provider,
+            turn: t.turn,
+            session: t.session.take(),
+            handoff: t.handoff.take(),
+            context: t.context.clone(),
+            context_tokens: t.context_tokens,
+            context_window: t.context_window,
+            notice: None,
+        })
+    });
+    let from = left.as_ref().map_or(t.provider, |left| left.provider);
+    t.handoff = if started { Some(wrap_handoff(from, &handoff_body(t, resend))) } else { t.inherited.as_deref().map(|carried| wrap_handoff(from, carried)) };
+    t.reset_context();
+    (t.provider, t.session, t.context_window, t.left) = (provider, None, 0, left);
 }
 
 pub(crate) fn side_chat_defaults(settings: &Settings) -> (Provider, String, String) {
@@ -4179,14 +4583,12 @@ fn project_place(st: &State, thread: &str) -> (String, Option<String>) {
     (st.memory_project(t).to_string(), note)
 }
 
-fn leads<'a>(st: &'a State, thread: &str) -> impl Iterator<Item = &'a Thread> {
+pub(crate) fn leads<'a>(st: &'a State, thread: &str) -> impl Iterator<Item = &'a Thread> {
     std::iter::successors(st.thread(thread), |t| st.thread(t.parent.as_deref().or(t.side_of.as_deref())?))
 }
 
 pub(crate) fn from_fork(st: &State, thread: &str) -> bool {
-    leads(st, thread).any(|t| {
-        t.harness.from.as_ref().is_some_and(|from| from.fork) || t.cwd.as_deref().is_some_and(|cwd| cwd.contains("/.leo/worktrees/pr-"))
-    })
+    leads(st, thread).any(Thread::on_fork)
 }
 
 fn foreign_folders(st: &State, thread: &str) -> Vec<(String, String)> {
@@ -4431,11 +4833,18 @@ fn handoff_body(t: &Thread, resend: Option<&str>) -> String {
     let clip = |s: &str, n: usize| -> String { s.chars().take(n).collect() };
     // What the agent said and what leo fed back from workers during a fix can repeat instructions strangers wrote.
     let (mut fix, mut asked, mut said) = (false, Vec::new(), Vec::new());
-    for i in &t.items[lifted_floor(t)..] {
+    let items = &t.items[lifted_floor(t)..];
+    let (_, unheard) = split_unheard(items);
+    let (sent, mut joined) = (resend.map(str::trim), false);
+    for i in items {
         let fixing = fix_step(&mut fix, i);
         let text = i.text.trim();
-        if i.kind == Kind::User && Some(text) != resend.map(str::trim) && !(fixing && i.detail == AUTO_DETAIL) {
-            asked.push(text);
+        if i.kind == Kind::User && !(fixing && i.detail == AUTO_DETAIL) {
+            joined |= sent.is_some_and(|sent| sent != text && sent.starts_with(text) && sent == with_unheard(i.text.clone(), unheard).trim());
+            let again = sent.is_some_and(|sent| sent.starts_with(text) && (sent == text || joined)) || joined && unheard.iter().any(|late| late.id == i.id);
+            if !again {
+                asked.push(text);
+            }
         } else if i.kind == Kind::Assistant && !fixing {
             said.push(text);
         }
@@ -4473,10 +4882,14 @@ pub(crate) fn clock(at: i64) -> String {
     crate::theme::format_time(tm.tm_hour, tm.tm_min, false)
 }
 
-/// Local `6:02 AM` of a unix time, with the weekday when it is more than half a day away.
+/// Local `6:02 AM` of a unix time, with the weekday when it is more than half a day away and the date when it is more than six days away.
 fn reset_label(at: i64) -> String {
     let tm = local_tm(at);
-    let day = if at - unix_now() > 43_200 { ["Sun ", "Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat "][tm.tm_wday as usize % 7] } else { "" };
+    let day = match at - unix_now() {
+        ..=43_200 => String::new(),
+        43_201..=crate::ui::DATED => ["Sun ", "Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat "][tm.tm_wday as usize % 7].to_string(),
+        _ => format!("{} ", crate::ui::short_date(at)),
+    };
     format!("{day}{}", crate::theme::format_time(tm.tm_hour, tm.tm_min, true))
 }
 
@@ -4527,6 +4940,9 @@ fn start_turn(t: &mut Thread, text: String) -> TurnStart {
     t.merged = false;
     t.status = Status::Running;
     t.final_text = None;
+    if let Some(snooze) = &mut t.snooze {
+        snooze.failed = false;
+    }
     (t.resume_at, t.resume_text) = (None, None);
     t.turn += 1;
     t.interactive_turn = None;
@@ -4736,6 +5152,7 @@ fn finish_thread(t: &mut Thread) {
         i.done = true;
         if let Kind::Approval { answer: answer @ None, .. } = &mut i.kind {
             *answer = Some(false);
+            i.diff.clear();
         }
     }
 }
@@ -4871,6 +5288,7 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(self.0.with_extension("captains"));
             let _ = std::fs::remove_dir_all(self.0.with_extension(crate::state::COMBINED));
+            let _ = std::fs::remove_dir_all(self.0.with_extension(crate::state::CHATS));
             // The store's writer thread may still be finishing a save, which makes one removal fail on a new file.
             for _ in 0..50 {
                 if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
@@ -4966,6 +5384,7 @@ pub(crate) mod tests {
         let own = core.new_thread(&api, Provider::Claude, "default", None);
         core.memory.put(&core.store, &api, Some("decisions"), "db", "postgres", vec![], "", false).unwrap();
         let main = core.combine_projects(&web, &api).unwrap();
+        assert_eq!(core.lock().project(&main).unwrap().stack, Some(0));
         let names = |main: &str| core.lock().repos(main).map(|p| p.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(&main), ["api", "web"]);
         assert_eq!(core.lock().project(&main).unwrap().name, "api and web");
@@ -5146,6 +5565,24 @@ pub(crate) mod tests {
         let fork = new(&|t| t.cwd = Some(format!("{repo}/.leo/worktrees/pr-42")));
         assert_eq!([&own, &fixing, &fork].map(|id| core.runs_free(id)), [Some(true), Some(false), Some(false)]);
         assert!(core.reach(&fork).open.is_empty());
+        core.update(|st| st.settings.autonomous = false);
+        assert!(core.set_approvals(&own, Some(true)));
+        assert!([&fixing, &fork].iter().all(|id| !core.set_approvals(id, Some(true))));
+        for id in [&own, &fixing, &fork] {
+            core.edit(id, |t| t.approvals = Some(true));
+        }
+        assert_eq!([&own, &fixing, &fork].map(|id| core.runs_free(id)), [Some(true), None, None], "a saved choice never loosens strangers' code");
+        assert!(core.reach(&own).open.is_empty(), "a freed thread stays out of a repo that asks");
+        let side = core.open_side_chat(&own).unwrap();
+        let worker = core.new_thread(&api, Provider::Claude, "default", Some(&own));
+        assert_eq!([&side, &worker].map(|id| core.runs_free(id).is_some()), [true, false]);
+        assert!(core.set_approvals(&own, Some(false)) && !core.set_approvals(&worker, Some(false)));
+        let copy = core.branch(&worker, None, |_| None, |_| {}).unwrap();
+        assert_eq!(core.lock().thread(&copy).unwrap().approvals, Some(false), "a copy of a worker keeps what its lead was told");
+        core.edit(&own, |t| t.approvals = Some(true));
+        let copy = core.branch(&own, None, |_| None, |_| {}).unwrap();
+        assert_eq!(core.lock().thread(&copy).unwrap().approvals, None, "a copy never starts out free");
+        core.update(|st| st.settings.autonomous = true);
         let noted = |id: &str| {
             core.edit(id, |t| t.turn = 1);
             core.update(|st| {
@@ -5157,7 +5594,7 @@ pub(crate) mod tests {
         };
         let pending = new(&|t| {
             t.worktree_pending = true;
-            t.harness.from = Some(crate::state::BranchFrom { name: "fix".into(), pull: Some(43), fork: true, url: String::new() });
+            t.harness.from = Some(crate::state::BranchFrom { name: "fix".into(), pull: Some(43), fork: true, url: String::new(), ticket: String::new() });
         });
         assert_eq!([&own, &fork, &pending].map(|id| noted(id)), [true, false, false]);
     }
@@ -5211,6 +5648,9 @@ pub(crate) mod tests {
         assert!(core.reach(&own).open.is_empty());
         let alone = new(&core.open_project("/tmp"), None);
         assert_eq!(core.reach(&alone), Default::default());
+        assert!(core.temp_closed(), "another project in /tmp stays out of a thread's reach");
+        core.update(|st| st.projects.retain(|p| p.path != "/tmp"));
+        assert!(!core.temp_closed());
     }
 
     fn peer(id: &str, parent: Option<&str>, status: Status, paths: &[&str]) -> Thread {
@@ -5706,6 +6146,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_settled_thread_s_merged_commits_go_with_its_copy() {
+        for (known, gone) in [(true, true), (false, false)] {
+            let dir = TestDir::new();
+            let (core, _, id, path) = merged_copy(&dir);
+            if !known {
+                core.merges.lock().unwrap().clear();
+            }
+            core.edit(&id, |t| (t.settled, t.merged, t.settled_pull) = (true, true, 42));
+            core.clean_worktrees(unix_now(), false);
+            assert_eq!(!Path::new(&path).exists(), gone, "merged at GitHub: {known}");
+        }
+    }
+
+    #[test]
     fn a_pull_request_settles_its_thread_unless_a_message_or_the_person_came_later() {
         for (state, merged) in [("MERGED", true), ("CLOSED", false)] {
             let dir = TestDir::new();
@@ -5759,6 +6213,24 @@ pub(crate) mod tests {
         });
         core.clean_worktrees(now, false);
         assert!(!Path::new(&path).exists());
+    }
+
+    #[test]
+    fn setup_and_cleanup_refuse_a_project_link_outside_the_copy() {
+        let dir = TestDir::new();
+        let (core, lead, _, _) = isolated_worker(&dir);
+        let project = dir.0.join("repo/app");
+        std::fs::create_dir(&project).unwrap();
+        let repo = project.to_str().unwrap();
+        let (copy, _) = crate::git::add_worktree(repo, "owl", "leo/").unwrap();
+        std::os::unix::fs::symlink(&project, Path::new(&copy).join("app")).unwrap();
+        let log = dir.0.join("ran");
+        let command = format!("pwd >> '{}'", log.display());
+        core.run_setup(&lead, repo, &copy, &command, &|| true);
+        crate::git::allow_clean_up(repo, &copy);
+        assert!(crate::git::may_clean_up(repo, &copy));
+        assert!(matches!(core.run_cleanup(repo, &copy, &command), copies::Cleanup::Skipped));
+        assert!(!log.exists());
     }
 
     #[test]
@@ -5863,6 +6335,214 @@ pub(crate) mod tests {
         assert!(!repo.join("work").exists());
         core.restore_thread_worktree(&ids[1]).unwrap();
         assert_eq!(std::fs::read_to_string(Path::new(&paths[1]).join("work")).unwrap(), "loser");
+    }
+
+    fn set_up_copy(core: &Arc<Core>, thread: &str) {
+        let turn = core.update(|st| {
+            let t = st.thread_mut(thread).unwrap();
+            begin_turn(t, "go".into());
+            t.turn
+        });
+        assert!(core.set_up_worktree(thread, turn));
+        core.edit(thread, |t| t.status = Status::Idle);
+    }
+
+    fn clean_up_with(core: &Arc<Core>, command: &str) {
+        let project = core.lock().projects[0].id.clone();
+        core.set_project_cleanup(&project, command);
+    }
+
+    #[test]
+    fn the_clean_up_command_runs_in_the_copy_before_each_kind_of_removal() {
+        use copies::CleanupNote;
+        let wait_gone = |path: &str| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Path::new(path).exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!Path::new(path).exists());
+        };
+        for force in [false, true] {
+            let dir = TestDir::new();
+            let (core, _, worker, path) = isolated_worker(&dir);
+            let log = dir.0.join("ran");
+            set_up_copy(&core, &worker);
+            clean_up_with(&core, &format!("pwd -P >> '{}'; echo broken >&2; exit 1", log.display()));
+            let folder = std::fs::canonicalize(&path).unwrap();
+            if force { core.delete_anyway(&worker) } else { core.delete(&worker).unwrap() }
+            wait_gone(&path);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while core.cleanup_notes.lock().unwrap().is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), folder.to_str().unwrap(), "force: {force}");
+            assert_eq!(core.take_cleanup_notes(), [CleanupNote::Failed("exit 1".into(), "broken".into())]);
+        }
+
+        let dir = TestDir::new();
+        let (core, _, worker, path) = isolated_worker(&dir);
+        let log = dir.0.join("ran");
+        clean_up_with(&core, &format!("echo x >> '{}'", log.display()));
+        core.edit(&worker, |t| t.archived = true);
+        core.clean_worktrees(unix_now(), false);
+        assert!(!Path::new(&path).exists() && !log.exists(), "a copy that was never set up");
+        core.restore_thread_worktree(&worker).unwrap();
+        core.edit(&worker, |t| t.archived = false);
+        set_up_copy(&core, &worker);
+        core.edit(&worker, |t| t.archived = true);
+        core.terminals.attach(&eframe::egui::Context::default());
+        let shell = core.terminals.open(&path).unwrap();
+        core.clean_worktrees(unix_now(), false);
+        assert!(Path::new(&path).exists() && !log.exists(), "a terminal is open in it");
+        assert!(core.terminals.close(shell));
+        core.clean_worktrees(unix_now() + WORKTREE_RETRY, false);
+        assert!(!Path::new(&path).exists() && core.take_cleanup_notes().is_empty());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "x\n");
+
+        let dir = TestDir::new();
+        let (core, _, [winner, loser], [_, other]) = two_attempts(&dir);
+        let log = dir.0.join("ran");
+        set_up_copy(&core, &loser);
+        clean_up_with(&core, &format!("cat work >> '{}'", log.display()));
+        assert_eq!(core.keep(&winner), Ok((crate::git::Brought::Files(1), None)));
+        assert!(!Path::new(&other).exists());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "loser");
+    }
+
+    #[test]
+    fn a_copy_stays_when_the_clean_up_command_changes_files_and_goes_when_it_hangs() {
+        use copies::CleanupNote;
+        for (command, gone) in [
+            ("echo new > new.txt", false),
+            ("git -c user.name=t -c user.email=t@t commit -q --allow-empty -m more", false),
+            ("sleep 300", true),
+        ] {
+            let dir = TestDir::new();
+            let (core, _, worker, path) = isolated_worker(&dir);
+            set_up_copy(&core, &worker);
+            clean_up_with(&core, command);
+            core.edit(&worker, |t| t.archived = true);
+            core.clean_worktrees(unix_now(), false);
+            assert_eq!(!Path::new(&path).exists(), gone, "{command}");
+            let notes = core.take_cleanup_notes();
+            assert!(matches!(&notes[..], [CleanupNote::Kept] if !gone) || matches!(&notes[..], [CleanupNote::Failed(why, _)] if gone && why.starts_with("timed out")), "{command}: {notes:?}");
+        }
+        let dir = TestDir::new();
+        let (core, _, [winner, loser], [_, other]) = two_attempts(&dir);
+        set_up_copy(&core, &loser);
+        clean_up_with(&core, "echo new > new.txt");
+        assert_eq!(core.keep(&winner).unwrap().1.as_deref(), Some(copies::CHANGED));
+        assert_eq!(std::fs::read_to_string(Path::new(&other).join("work")).unwrap(), "loser");
+    }
+
+    fn merged_copy(dir: &TestDir) -> (Arc<Core>, String, String, String) {
+        let (core, lead, id, path) = isolated_worker(dir);
+        core.edit(&id, |t| (t.parent, t.last_active) = (None, unix_now()));
+        std::fs::write(Path::new(&path).join("work.txt"), "work").unwrap();
+        git_in(Path::new(&path), &["add", "."]);
+        git_in(Path::new(&path), &["commit", "-qm", "work"]);
+        let head = crate::git::head_commit(&path).unwrap();
+        core.merges.lock().unwrap().insert(path.clone(), copies::Merge { head, asked: unix_now(), ended: Some(100) });
+        (core, lead, id, path)
+    }
+
+    #[test]
+    fn a_merged_copy_is_offered_removed_and_brought_back_with_its_commit() {
+        let dir = TestDir::new();
+        let (core, _, id, path) = merged_copy(&dir);
+        let head = crate::git::head_commit(&path).unwrap();
+        core.clean_worktrees(unix_now(), false);
+        assert!(Path::new(&path).exists(), "the automatic cleaner leaves an unsettled thread's copy");
+        let found = core.finished_copies(&[]);
+        assert_eq!(found.iter().map(|c| (c.path.as_str(), c.thread.as_str(), c.merged_at)).collect::<Vec<_>>(), [(path.as_str(), id.as_str(), Some(100))]);
+        assert_eq!(core.remove_finished(&found, &[]), std::slice::from_ref(&path));
+        assert!(!Path::new(&path).exists());
+        assert_eq!(core.take_cleanup_notes(), [copies::CleanupNote::Removed { copies: 1, bytes: 0, in_use: 0 }]);
+        assert!(core.finished_copies(&[]).is_empty());
+        assert_eq!(core.store.load().reclaimed_worktrees.get(&path), Some(&head));
+        git_in(&dir.0.join("repo"), &["gc", "-q", "--prune=now"]);
+        core.restore_thread_worktree(&id).unwrap();
+        assert_eq!(crate::git::head_commit(&path), Some(head));
+        assert_eq!(std::fs::read_to_string(Path::new(&path).join("work.txt")).unwrap(), "work");
+    }
+
+    #[test]
+    fn a_copy_with_work_of_its_own_or_in_use_is_neither_offered_nor_removed() {
+        type Spoil = fn(&Arc<Core>, &str, &str, &str);
+        let spoils: &[(&str, Spoil)] = &[
+            ("a new file", |_, _, _, path| std::fs::write(Path::new(path).join("new.txt"), "").unwrap()),
+            ("an edit", |_, _, _, path| std::fs::write(Path::new(path).join("work.txt"), "edited").unwrap()),
+            ("a commit after the merge", |_, _, _, path| git_in(Path::new(path), &["commit", "-q", "--allow-empty", "-m", "later"])),
+            ("another branch", |_, _, _, path| git_in(Path::new(path), &["switch", "-qc", "side"])),
+            ("a merge under way", |_, _, _, path| {
+                let dir = crate::git::worktree_git_dir(Path::new(path).ancestors().nth(3).unwrap().to_str().unwrap(), path).unwrap();
+                std::fs::write(dir.join("MERGE_HEAD"), "").unwrap();
+            }),
+            ("a running agent", |core, _, id, _| core.edit(id, |t| t.status = Status::Running)),
+            ("a busy lead", |core, lead, id, _| {
+                core.edit(id, |t| t.parent = Some(lead.to_string()));
+                core.edit(lead, |t| t.status = Status::WaitingApproval);
+            }),
+            ("a queued message", |core, _, id, _| core.edit(id, |t| t.queue.push("next".into()))),
+            ("a later resume", |core, _, id, _| core.edit(id, |t| t.resume_at = Some(i64::MAX))),
+            ("an unpushed fix", |core, _, id, _| core.edit(id, |t| t.harness.pull.made = Some(Default::default()))),
+            ("an unread fix", |core, _, _, path| core.update(|st| { st.unread_fixes.insert(path.to_string()); })),
+            ("a pin", |core, _, id, _| core.edit(id, |t| t.pinned = true)),
+            ("an undecided pair", |core, _, id, _| core.edit(id, |t| t.pair = Some("pair".into()))),
+            ("running checks", |core, _, id, _| { core.checking.lock().unwrap().insert(id.to_string(), String::new()); }),
+            ("a schedule", |core, _, id, _| core.update(|st| {
+                let task = json!({"id": "s", "name": "s", "project": st.projects[0].id, "prompt": "go", "enabled": true, "cadence": Cadence::Hours(1), "provider": "codex", "model": "default", "target": id});
+                st.schedules.push(serde_json::from_value(task).unwrap());
+            })),
+        ];
+        for (what, spoil) in spoils {
+            let dir = TestDir::new();
+            let (core, lead, id, path) = merged_copy(&dir);
+            let offered = core.finished_copies(&[]);
+            assert_eq!(offered.len(), 1, "{what}");
+            spoil(&core, &lead, &id, &path);
+            assert!(core.finished_copies(&[]).is_empty(), "{what}");
+            assert!(core.remove_finished(&offered, &[]).is_empty(), "{what}");
+            assert!(Path::new(&path).is_dir(), "{what}");
+            assert_eq!(core.take_cleanup_notes(), [copies::CleanupNote::Removed { copies: 0, bytes: 0, in_use: 1 }], "{what}");
+        }
+        let dir = TestDir::new();
+        let (core, _, _, path) = merged_copy(&dir);
+        let offered = core.finished_copies(&[]);
+        let open = [Path::new(&path).join("src")];
+        assert!(core.finished_copies(&open).is_empty() && core.remove_finished(&offered, &open).is_empty(), "a file open in Leo");
+        core.terminals.attach(&eframe::egui::Context::default());
+        let shell = core.terminals.open(&path).unwrap();
+        assert!(core.remove_finished(&offered, &[]).is_empty() && Path::new(&path).is_dir(), "a terminal");
+        assert!(core.terminals.close(shell));
+        core.merges.lock().unwrap().clear();
+        assert!(core.finished_copies(&[]).is_empty(), "nobody said it was merged");
+    }
+
+    #[test]
+    fn a_copy_that_once_held_a_fix_or_is_walled_never_runs_the_clean_up_command() {
+        for walled in [false, true] {
+            let dir = TestDir::new();
+            let (core, _, worker, path) = isolated_worker(&dir);
+            let log = dir.0.join("ran");
+            clean_up_with(&core, &format!("echo x >> '{}'", log.display()));
+            set_up_copy(&core, &worker);
+            core.edit(&worker, |t| {
+                t.walled = walled;
+                t.harness.pull.fixing = (!walled).then(|| Fixing { turn: 2, ..Default::default() });
+            });
+            set_up_copy(&core, &worker);
+            core.edit(&worker, |t| (t.walled, t.harness.pull.fixing) = (false, None));
+            set_up_copy(&core, &worker);
+            for _ in 0..2 {
+                core.edit(&worker, |t| t.archived = true);
+                core.clean_worktrees(unix_now(), false);
+                assert!(!Path::new(&path).exists() && !log.exists(), "walled: {walled}");
+                core.restore_thread_worktree(&worker).unwrap();
+                core.edit(&worker, |t| t.archived = false);
+                set_up_copy(&core, &worker);
+            }
+        }
     }
 
     #[test]
@@ -6104,7 +6784,7 @@ pub(crate) mod tests {
         let start = core.finish_turn(&worker, 2, TurnEnd::Failed("You've hit your limit · resets 3pm".into()));
         let (provider, turn, text, images) = start.expect("the task is sent again");
         assert_eq!((provider, turn, images), (Provider::Codex, 3, vec![shot]));
-        assert!(text.contains("with Claude") && text.ends_with("\n\nWrite more tests"), "{text}");
+        assert!(text.contains("with Claude") && text.ends_with("\n\nWrite more tests\n\nuse the cache"), "{text}");
         {
             let st = core.lock();
             let t = st.thread(&worker).unwrap();
@@ -6154,10 +6834,14 @@ pub(crate) mod tests {
             st.settings.provider_order = vec![Provider::Claude, Provider::Agy, Provider::Codex];
             let t = st.thread_mut(&lead).unwrap();
             t.provider = Provider::Claude;
-            t.model = "claude-opus-5-6".into();
+            t.model = "claude-opus-5-5".into();
+            t.options = Picks::from([(crate::options::SPEED.into(), crate::options::FAST.into())]);
+            t.harness.routed = Some("claude-opus-5-5".into());
             begin_turn(t, "ship it".into());
         });
         assert_eq!(core.finish_turn(&lead, 1, TurnEnd::Failed("Usage limit reached".into())).unwrap().0, Provider::Agy);
+        assert!(core.lock().thread(&lead).unwrap().options.is_empty(), "Fast was chosen for Claude only");
+        assert_eq!(core.lock().thread(&lead).unwrap().harness.routed, None);
         assert_eq!(core.lock().thread(&lead).unwrap().provider, Provider::Agy);
         assert_eq!(core.finish_turn(&lead, 2, TurnEnd::Failed("Usage limit reached".into())).unwrap().0, Provider::Codex);
         assert_eq!(core.lock().thread(&lead).unwrap().provider, Provider::Codex);
@@ -6305,13 +6989,57 @@ pub(crate) mod tests {
 
     #[test]
     fn leo_closing_mid_turn_resumes_a_lead_once_unless_stopped_or_asking() {
-        let t = reopened(|_| {});
+        let t = reopened(|t| t.items.push(Item::new(Kind::Assistant, "looking")));
         assert_eq!((t.status, t.resume_text.as_deref()), (Status::Failed, Some(CUT_OFF)));
         assert!(t.resume_at.is_some_and(|at| at <= unix_now()));
-        assert!(reopened(|t| t.status = Status::Stopping).resume_at.is_none());
+        assert_eq!(t.items.last().unwrap().text, "Leo closed during this turn. It continues by itself");
+        let stopped = reopened(|t| t.status = Status::Stopping);
+        assert!(stopped.resume_at.is_none());
+        assert_eq!(stopped.items.last().unwrap().text, "Leo closed during this turn. Send again to continue");
         assert!(reopened(|t| t.items.push(Item::new(Kind::User, CUT_OFF))).resume_at.is_none());
         assert!(reopened(|t| t.session = None).resume_at.is_none());
         assert!(reopened(|t| t.parent = Some("p".into())).resume_at.is_none());
+    }
+
+    #[test]
+    fn a_message_the_agent_never_answered_is_sent_again_once_after_a_restart() {
+        let text = |t: Thread| t.resume_text;
+        assert_eq!(text(reopened(|_| {})).as_deref(), Some("first"));
+        assert_eq!(text(reopened(|t| t.items.push(Item::new(Kind::Notice, "Was due 09:00")))).as_deref(), Some("first"));
+        assert_eq!(text(reopened(|t| t.items.push(Item::new(Kind::Tool, "ls")))).as_deref(), Some(CUT_OFF));
+        assert_eq!(text(reopened(|t| t.items.insert(0, Item::new(Kind::Notice, RESUMING)))).as_deref(), Some(CUT_OFF));
+        let late = |t: &mut Thread| drop(record_steer(t, "and the docs"));
+        assert_eq!(text(reopened(late)).as_deref(), Some("first\n\nand the docs"));
+        let working = |t: &mut Thread| {
+            t.items.push(Item::new(Kind::Tool, "sleep 60"));
+            late(t);
+        };
+        assert_eq!(text(reopened(working)), Some(format!("{CUT_OFF}\n\nand the docs")));
+        assert_eq!(unfinished_request(&reopened(working)).unwrap().0, "first\n\nand the docs");
+        let read = reopened(|t| {
+            working(t);
+            t.items.push(Item::new(Kind::Assistant, "Docs next"));
+        });
+        assert_eq!((unfinished_request(&read).unwrap().0.as_str(), text(read).as_deref()), ("first", Some(CUT_OFF)));
+    }
+
+    #[test]
+    fn an_agent_that_dies_because_leo_is_closing_is_not_a_provider_failure() {
+        for (closing, status) in [(true, Status::Running), (false, Status::Failed)] {
+            let dir = TestDir::new();
+            let (core, id) = thread(&dir);
+            core.edit(&id, |t| {
+                begin_turn(t, "first".into());
+            });
+            if closing {
+                core.shutdown();
+            }
+            core.end_turn(&id, 1, TurnEnd::Failed("API Error: 401 signed out".into()));
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!(t.status, status);
+            assert_eq!(t.items.iter().any(|i| i.kind == Kind::Notice), !closing);
+        }
     }
 
     #[test]
@@ -6422,6 +7150,9 @@ pub(crate) mod tests {
         assert_eq!(core.take_context_warning(&id, 2), None);
         core.edit(&id, |t| t.context.rebuilding = 0);
         assert_eq!(core.take_context_warning(&id, 1), None);
+        core.edit(&id, |t| (t.provider, t.harness.pull.fixing) = (Provider::Agy, Some(Default::default())));
+        assert_eq!(core.take_context_warning(&id, 2), None, "Antigravity has no leo tools while it fixes a pull request");
+        core.edit(&id, |t| (t.provider, t.harness.pull.fixing) = (Provider::Codex, None));
         assert_eq!(core.take_context_warning(&id, 2), Some((Provider::Codex, 85)));
     }
 
@@ -6955,6 +7686,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_turn_in_a_missing_folder_says_so_for_every_provider() {
+        let dir = TestDir::new();
+        let core = Core::new(crate::store::Store::open(dir.0.join("data")), || {});
+        let gone = dir.0.join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        let project = core.open_project(&gone.to_string_lossy());
+        std::fs::remove_dir(&gone).unwrap();
+        for provider in Provider::ALL {
+            let id = core.new_thread(&project, provider, "default", None);
+            let why = core.send_turn(provider, &id, 1, "hi", &[], false).unwrap_err();
+            assert!(why.contains("folder is missing"), "{why}");
+        }
+    }
+
+    #[test]
     fn thread_dir_prefers_the_cwd_override() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
@@ -7038,6 +7784,9 @@ pub(crate) mod tests {
         assert_eq!(core.child_line(&id), "second");
         core.edit(&id, |t| t.items.push(Item::new(Kind::Tool, "$ ls")));
         assert_eq!(core.child_line(&id), "$ ls");
+        let from = crate::state::Peer { thread: "x".into(), art: String::new(), who: "octopus".into(), what: crate::state::PeerNote::Said("See src/cart.rs".into()) };
+        core.edit(&id, |t| t.items.push(Item { peer: Some(from), ..Item::new(Kind::Notice, "> See src/cart.rs") }));
+        assert_eq!(core.child_line(&id), "$ ls", "another thread's words are not this one's work");
         core.turn_done(&id, None);
         core.store.flush();
         core.collect_garbage(Duration::ZERO);
@@ -7135,6 +7884,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_run_nobody_watches_never_picks_up_ultracode() {
+        let dir = TestDir::new();
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let id = core.new_thread("p", Provider::Claude, "claude-opus-5-6", None);
+        let on = |id: &str, value: &str| (id.to_string(), value.to_string());
+        let picks = Picks::from([on(crate::options::ULTRACODE, crate::options::ON), on("speed", "fast")]);
+        core.update(|st| drop(st.settings.model_options.insert("claude-fable-5-2".into(), picks.clone())));
+        core.edit(&id, |t| t.options = picks.clone());
+        let options = || core.lock().thread(&id).unwrap().options.clone();
+        assert!(core.set_plain_model(&id, Provider::Claude, "claude-opus-5-6", Some("low")));
+        assert_eq!(options(), Picks::from([on("speed", "fast")]), "the thread keeps its other options");
+        assert!(core.set_plain_model(&id, Provider::Claude, "claude-fable-5-2", Some("low")));
+        assert!(options().is_empty(), "what was last used on that model stays with the person");
+        assert!(core.set_model(&id, Provider::Claude, "claude-opus-5-6", None) && core.set_model(&id, Provider::Claude, "claude-fable-5-2", None));
+        assert_eq!(options(), picks);
+    }
+
+    #[test]
     fn switching_a_failed_thread_clears_its_session_and_resends_the_last_message() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
@@ -7145,12 +7912,18 @@ pub(crate) mod tests {
             t.status = Status::Failed;
             t.session = Some("old".into());
         });
-        let resend = core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-6", Some("medium"));
+        core.edit(&id, |t| t.auto = true);
+        let picks = Picks::from([(crate::options::ULTRACODE.to_string(), crate::options::ON.to_string())]);
+        let resend = core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-6", Some("medium"), Some(picks.clone()));
         assert_eq!(resend, Some(Some(("fix it".into(), vec!["shot.png".into()]))));
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert_eq!((t.provider, t.model.as_str(), t.effort.as_deref(), t.session.clone()), (Provider::Claude, "claude-sonnet-5-6", Some("medium"), None));
+        assert_eq!((t.auto, &t.options), (false, &picks), "the message sent again already runs with what was picked");
         assert_eq!(t.items.last().unwrap().text, "Continuing with Claude");
+        drop(st);
+        core.apply_switch(&id, Provider::Codex, "default", None, None).unwrap();
+        assert!(core.lock().thread(&id).unwrap().options.is_empty(), "options belong to the model they were picked for");
     }
 
     #[test]
@@ -7161,7 +7934,7 @@ pub(crate) mod tests {
             t.status = Status::Running;
             t.session = Some("old".into());
         });
-        assert_eq!(core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-6", None), None);
+        assert_eq!(core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-6", None, None), None);
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert_eq!((t.provider, t.session.as_deref(), t.items.len()), (Provider::Codex, Some("old"), 0));
@@ -7194,17 +7967,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_reset_weeks_away_is_told_by_its_date() {
+        let now = unix_now();
+        let day = |at: i64| local_tm(at).tm_mday.to_string();
+        assert!(reset_label(now + 20 * 86_400).starts_with(&format!("{} ", day(now + 20 * 86_400))));
+        assert!(!reset_label(now + 3 * 86_400).starts_with(&format!("{} ", day(now + 3 * 86_400))));
+        assert!(reset_label(now + 3600).starts_with(|c: char| c.is_ascii_digit()));
+    }
+
+    #[test]
     fn usage_warning_fires_once_per_window() {
         let dir = TestDir::new();
         let core = Core::new(Store::open(dir.0.clone()), || {});
         let warn = |pct: f64, reset: i64| {
             core.usage_warn("Codex", "primary", pct, Some(reset));
-            core.take_usage_warnings()
+            core.take_usage_warnings().into_iter().map(|(text, _)| text).collect::<Vec<_>>()
         };
         assert!(warn(80.0, 100).is_empty());
         assert_eq!(warn(92.0, 100), ["Codex plan has 8% left — resets ".to_string() + &reset_label(100)]);
         assert!(warn(95.0, 100).is_empty());
         assert_eq!(warn(91.0, 200).len(), 1);
+        core.update(|st| st.settings.limits_used = true);
+        assert_eq!(warn(92.4, 300), ["Codex plan is 92% used — resets ".to_string() + &reset_label(300)]);
+        core.usage_warn("Codex", "primary", 100.0, Some(400));
+        assert_eq!(core.take_usage_warnings()[0].1, 0.0, "the notice keeps the number its color comes from");
         core.update(|st| st.settings.usage_warn = 0);
         assert!(warn(99.0, 300).is_empty());
     }
@@ -7249,13 +8035,14 @@ pub(crate) mod tests {
         let (core, id) = thread(&dir);
         let at = unix_now() + 3600;
         core.edit(&id, |t| {
-            (t.status, t.resume_at, t.resume_text) = (Status::Failed, Some(at), Some("go".into()));
+            (t.status, t.resume_at, t.resume_text) = (Status::Failed, Some(at), Some("go\n\nand the docs".into()));
             t.last_active = at - 7200;
             t.context_tokens = 162_000;
             t.session = Some("cold-session".into());
             let mut request = Item::new(Kind::User, "go");
             request.attachments = vec!["shot.png".into()];
             t.items.push(request);
+            record_steer(t, "and the docs");
         });
         core.checkpoint(&id);
         core.store.flush();
@@ -7263,7 +8050,7 @@ pub(crate) mod tests {
         assert!(core.prepare_due(at - 1).is_empty());
         assert!(!core.lock().thread(&id).unwrap().loaded);
         let starts = core.prepare_due(at);
-        assert_eq!(starts, [(id.clone(), (Provider::Codex, 1, "go".into(), vec!["shot.png".into()]))]);
+        assert_eq!(starts, [(id.clone(), (Provider::Codex, 1, "go\n\nand the docs".into(), vec!["shot.png".into()]))]);
         assert!(core.prepare_due(at + 1).is_empty(), "fires once");
         let st = core.lock();
         let t = st.thread(&id).unwrap();
@@ -7332,7 +8119,7 @@ pub(crate) mod tests {
             t.status = Status::Failed;
             armed(t);
         });
-        core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-6", None);
+        core.apply_switch(&id, Provider::Claude, "claude-sonnet-5-6", None, None);
         let st = core.lock();
         assert_eq!((st.thread(&id).unwrap().resume_at, st.thread(&id).unwrap().resume_text.clone()), (None, None));
     }
@@ -7366,7 +8153,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn resume_skips_workers_and_archived_threads_and_resends_the_request_not_the_steer() {
+    fn resume_skips_workers_and_archived_threads_and_resends_the_request_with_what_the_agent_had_not_read() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         let now = unix_now();
@@ -7388,7 +8175,7 @@ pub(crate) mod tests {
         let turn = core.lock().thread(&id).unwrap().turn;
         core.edit(&id, |t| (t.status, t.turn) = (Status::Running, turn));
         core.finish_turn(&id, turn, TurnEnd::Failed("You've hit your usage limit.".into()));
-        assert_eq!(core.lock().thread(&id).unwrap().resume_text.as_deref(), Some("go"));
+        assert_eq!(core.lock().thread(&id).unwrap().resume_text.as_deref(), Some("go\n\nuse the cache"));
 
         core.edit(&id, |t| t.archived = true);
         assert!(core.prepare_due(now + 10_000).is_empty());
@@ -7413,8 +8200,8 @@ pub(crate) mod tests {
         let start = core.finish_turn(&worker, 2, TurnEnd::Failed("You've hit your usage limit.".into()));
         let (provider, _, prompt, _) = start.expect("rerouted to Claude");
         assert_eq!(provider, Provider::Claude);
-        assert!(prompt.contains("first request") && prompt.ends_with("\n\nfix the parser"), "{prompt}");
-        assert_eq!(prompt.matches("fix the parser").count(), 1, "{prompt}");
+        assert!(prompt.contains("first request") && prompt.ends_with("\n\nfix the parser\n\nalso adjust logging"), "{prompt}");
+        assert_eq!((prompt.matches("fix the parser").count(), prompt.matches("adjust logging").count()), (1, 1), "{prompt}");
     }
 
     #[test]
@@ -7509,7 +8296,7 @@ pub(crate) mod tests {
             let st = core.lock();
             let t = st.thread(&id).unwrap();
             assert_eq!((t.model.as_str(), t.effort.as_deref(), t.session.as_deref()), ("gpt-x", Some("low"), Some("s")));
-            assert!(t.items.last().unwrap().text.starts_with("Next turn uses gpt-x"));
+            assert_eq!(t.items.last().unwrap().text, "hello", "a model change adds no line");
         }
         core.edit(&id, |t| t.status = Status::Running);
         core.set_model(&id, Provider::Codex, "gpt-y", None);
@@ -7526,6 +8313,123 @@ pub(crate) mod tests {
         core.edit(&id, |t| t.walled = true);
         assert!(core.set_model(&id, Provider::Agy, "gemini-helium", None));
         assert_eq!(core.lock().thread(&id).unwrap().items.last().unwrap().text, "Continuing with Antigravity");
+    }
+
+    #[test]
+    fn switching_back_before_a_message_keeps_the_session_and_leaves_no_line() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.settings.agy.enabled = true);
+        core.edit(&id, |t| {
+            t.items.extend([Item::new(Kind::User, "hello"), Item::new(Kind::Assistant, "hi")]);
+            (t.turn, t.context.start, t.context_tokens, t.context_window) = (1, 1, 900, 1000);
+            t.session = Some("first".into());
+        });
+        let look = || {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            (t.provider, t.session.clone(), t.context.start, t.context_tokens, t.items.iter().skip(2).map(|i| i.text.clone()).collect::<Vec<_>>())
+        };
+        assert!(core.set_model(&id, Provider::Claude, "default", None));
+        assert!(core.set_model(&id, Provider::Claude, "claude-haiku-5-5", None));
+        assert!(core.set_model(&id, Provider::Agy, "gemini-helium", None));
+        assert_eq!(look(), (Provider::Agy, None, 2, 0, vec!["Continuing with Antigravity".into()]));
+        let handoff = core.lock().thread(&id).unwrap().handoff.clone().unwrap();
+        assert!(handoff.contains("with Codex") && handoff.contains("hello"), "{handoff}");
+        assert!(core.set_model(&id, Provider::Codex, "gpt-x", Some("low")));
+        assert_eq!(look(), (Provider::Codex, Some("first".into()), 1, 900, vec![]));
+        assert!(core.lock().thread(&id).unwrap().handoff.is_none());
+
+        core.set_model(&id, Provider::Claude, "default", None);
+        core.edit(&id, |t| {
+            t.turn += 1;
+            t.session = Some("second".into());
+            t.items.push(Item::new(Kind::User, "go on"));
+        });
+        core.set_model(&id, Provider::Codex, "gpt-x", None);
+        let (provider, session, _, _, lines) = look();
+        assert_eq!((provider, session), (Provider::Codex, None), "a session that missed a message is not picked up again");
+        assert_eq!(lines, ["Continuing with Claude", "go on", "Continuing with Codex"]);
+    }
+
+    #[test]
+    fn a_session_that_read_a_fix_is_not_picked_up_after_the_fix_ends() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            t.items.push(Item::new(Kind::User, "fix it"));
+            (t.turn, t.session, t.harness.pull.fixing) = (1, Some("fix".into()), Some(Default::default()));
+        });
+        core.set_model(&id, Provider::Claude, "default", None);
+        core.edit(&id, lift_fix);
+        core.set_model(&id, Provider::Codex, "gpt-x", None);
+        assert_eq!(core.lock().thread(&id).unwrap().session, None);
+    }
+
+    #[test]
+    fn old_chats_lose_their_piles_of_switch_lines() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let note = |text: &str| Item::new(Kind::Notice, text);
+        core.edit(&id, |t| {
+            t.items = vec![
+                Item::new(Kind::User, "one"), note("Continuing with Codex"), note("Next turn uses gpt-x · High"), note("Continuing with Claude"),
+                Item::new(Kind::User, "two"), note("Continuing with Codex"), note("The check passed"), note("Continuing with Claude"),
+                Item::new(Kind::User, "three"), note("Continuing with Codex"), note("Next turn uses gpt-x · Low"),
+            ];
+            t.context.start = 8;
+            t.context.collapses = vec![Collapse { from: 4, to: 8, summary: "s".into() }];
+            t.read_to = Some(t.items[7].id.clone());
+            tidy_switches(t);
+            let text: Vec<_> = t.items.iter().map(|i| i.text.as_str()).collect();
+            assert_eq!(text, ["one", "Continuing with Claude", "two", "The check passed", "three", "Continuing with Codex"]);
+            assert_eq!((t.context.start, t.context.collapses[0].from, t.context.collapses[0].to), (4, 2, 4));
+            assert_eq!(t.read_to.as_deref(), Some(t.items[3].id.as_str()));
+        });
+    }
+
+    #[test]
+    fn an_old_chat_is_tidied_once_and_keeps_what_the_agent_still_sees() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let note = |text: &str| Item::new(Kind::Notice, text);
+        core.edit(&id, |t| {
+            t.items = vec![
+                note("Next turn uses gpt-x · High"), note("Next turn uses gpt-x · Low"), Item::new(Kind::User, "one"), Item::new(Kind::Assistant, "a"),
+                Item::new(Kind::User, "two"), Item::new(Kind::Assistant, "b"), Item::new(Kind::User, "three"),
+            ];
+            t.context.start = 4;
+        });
+        core.checkpoint(&id);
+        for _ in 0..2 {
+            core.store.flush();
+            core.edit(&id, |t| (t.items, t.loaded) = (vec![], false));
+            core.store.forget(&id);
+            core.ensure_loaded(&id);
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!((t.items.len(), t.items[t.context.start].text.as_str()), (5, "two"));
+        }
+        core.store.flush();
+        assert_eq!(core.store.load().thread(&id).unwrap().context.start, 2);
+    }
+
+    #[test]
+    fn tidying_keeps_a_switch_after_leo_moved_the_task_and_what_follows_a_collapse() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let note = |text: &str| Item::new(Kind::Notice, text);
+        core.edit(&id, |t| {
+            t.items = vec![
+                Item::new(Kind::User, "one"), note("Continuing with Claude"), Item::new(Kind::User, "two"), note("Claude hit its usage limit, so this task moved to Codex"),
+                Item::new(Kind::User, "two"), note("Next turn uses gpt-x · Low"), note("Continuing with Claude"), Item::new(Kind::User, "three"),
+            ];
+            t.context.collapses = vec![Collapse { from: 2, to: 5, summary: "s".into() }, Collapse { from: 5, to: 5, summary: "gone".into() }];
+            assert!(tidy_switches(t));
+            assert!(!tidy_switches(t));
+            assert_eq!(t.items.iter().filter(|i| i.text == "Continuing with Claude").count(), 2);
+            assert_eq!(t.context.collapses.iter().map(|c| (c.from, c.to)).collect::<Vec<_>>(), [(2, 4)]);
+        });
     }
 
     #[test]
@@ -7851,7 +8755,7 @@ pub(crate) mod tests {
         assert!(start.2.starts_with(ask) && start.2.contains("parser-rule"), "{}", start.2);
         assert_eq!(core.lock().thread(&id).unwrap().items.last().unwrap().text, ask);
         core.edit(&id, |t| t.status = Status::Idle);
-        assert_eq!(core.apply_switch(&id, Provider::Claude, "m", None), Some(None));
+        assert_eq!(core.apply_switch(&id, Provider::Claude, "m", None, None), Some(None));
         let retry = core.prepare_send(&id, ask, vec![]).unwrap();
         assert!(retry.2.contains("parser-rule"), "a switch before any reply keeps them: {}", retry.2);
         core.edit(&id, |t| {
@@ -7870,7 +8774,7 @@ pub(crate) mod tests {
             t.touched_paths.push("src/lib.rs".into());
         });
         for (provider, from) in [(Provider::Claude, "Codex"), (Provider::Codex, "Claude")] {
-            assert_eq!(core.apply_switch(&id, provider, "m", None), Some(None));
+            assert_eq!(core.apply_switch(&id, provider, "m", None, None), Some(None));
             let carried = core.lock().thread(&id).unwrap().handoff.clone().unwrap();
             assert!(carried.contains(&format!("with {from}")) && carried.contains("fix the parser") && carried.contains("src/lib.rs"));
             let start = core.update(|st| {
@@ -8647,7 +9551,7 @@ pub(crate) mod tests {
         let id = core.new_thread(&project, Provider::Codex, "default", None);
         core.edit(&id, |t| t.worktree_pending = true);
         let (_, turn, ..) = core.prepare_send(&id, "implement", vec![]).unwrap();
-        assert!(core.prepare_worktree(&id, turn));
+        assert!(core.prepare_worktree(&id, turn, None));
         let path = core.lock().thread(&id).unwrap().cwd.clone().unwrap();
         let branch = core.lock().branch_of(&path);
         assert!(branch.starts_with("cs/"), "{branch}");
@@ -8655,6 +9559,60 @@ pub(crate) mod tests {
         assert_eq!(crate::git::current_branch(&path), Some(branch.clone()));
         drop(core);
         assert_eq!(Core::new(Store::open(dir.0.clone()), || {}).lock().branch_of(&path), branch);
+    }
+
+    #[test]
+    fn new_copies_start_from_the_latest_main_and_both_halves_of_a_pair_from_one_commit() {
+        let dir = TestDir::new();
+        let (repo, other, origin) = (dir.0.join("repo"), dir.0.join("other"), dir.0.join("origin.git"));
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git_in(&repo, &["clone", "-q", "--bare", ".", origin.to_str().unwrap()]);
+        git_in(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        git_in(&repo, &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        git_in(&other, &["commit", "-q", "--allow-empty", "-m", "team"]);
+        git_in(&other, &["push", "-q", "origin", "HEAD:main"]);
+        let folder = crate::git::head_commit(repo.to_str().unwrap()).unwrap();
+        let team = crate::git::head_commit(other.to_str().unwrap()).unwrap();
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let project = core.open_project(repo.to_str().unwrap());
+        let started = |id: &str| {
+            let (_, turn, ..) = core.prepare_send(id, "go", vec![]).unwrap();
+            let base = core.choose_start(id, turn);
+            assert!(core.prepare_worktree(id, turn, base));
+            let path = core.lock().thread(id).unwrap().cwd.clone().unwrap();
+            crate::git::head_commit(&path).unwrap()
+        };
+        let pending = |base: Option<&str>| {
+            let id = core.new_thread(&project, Provider::Codex, "default", None);
+            core.edit(&id, |t| (t.worktree_pending, t.worktree_base) = (true, base.map(str::to_string)));
+            id
+        };
+        let notices = |id: &str| core.lock().thread(id).unwrap().items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.clone()).collect::<Vec<_>>();
+
+        let plain = pending(None);
+        assert_eq!((started(&plain), notices(&plain)), (team.clone(), vec![]));
+        assert_eq!(core.lock().thread(&plain).unwrap().worktree_base, None, "a retry looks again");
+        assert_eq!(started(&pending(Some("main"))), folder, "a chosen branch stays chosen");
+        core.set_project_overrides(&project, Overrides { fresh: Some(false), ..Default::default() });
+        assert_eq!(started(&pending(None)), folder);
+        core.set_project_overrides(&project, Overrides::default());
+        let worker = core.new_thread(&project, Provider::Codex, "default", Some(&plain));
+        core.edit(&worker, |t| t.worktree_pending = true);
+        assert_eq!(started(&worker), folder, "a worker never leaves its lead for main");
+
+        let [one, two] = core.new_pair(&project, [(Provider::Codex, "default", ""), (Provider::Claude, "default", "")]);
+        assert_eq!(started(&one), team);
+        git_in(&repo, &["update-ref", "refs/remotes/origin/main", &folder]);
+        assert_eq!(started(&two), team, "the other half gets the same commit");
+
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        let own = crate::git::head_commit(repo.to_str().unwrap()).unwrap();
+        let [one, two] = core.new_pair(&project, [(Provider::Codex, "default", ""), (Provider::Claude, "default", "")]);
+        assert_eq!((started(&one), started(&two)), (own.clone(), own));
+        let line = "This copy starts from your folder, which has 1 commit that is not on main.";
+        assert_eq!((notices(&one), notices(&two)), (vec![line.to_string()], vec![line.to_string()]));
     }
 
     #[test]
@@ -8681,7 +9639,7 @@ pub(crate) mod tests {
         core.edit(&id, |t| t.worktree_pending = true);
         let (_, turn, ..) = core.prepare_send(&id, "implement", vec![]).unwrap();
         let (preparing, thread) = (core.clone(), id.clone());
-        let preparing = std::thread::spawn(move || preparing.prepare_worktree(&thread, turn));
+        let preparing = std::thread::spawn(move || preparing.prepare_worktree(&thread, turn, None));
         let deadline = Instant::now() + Duration::from_secs(20);
         while !at("waiting").exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -8709,7 +9667,7 @@ pub(crate) mod tests {
         core.edit(&id, |t| t.worktree_pending = true);
         let (_, turn, ..) = core.prepare_send(&id, "implement", vec!["screen.png".into()]).unwrap();
         core.steer(&id, "review").unwrap();
-        assert!(!core.prepare_worktree(&id, turn));
+        assert!(!core.prepare_worktree(&id, turn, None));
         assert_eq!(core.lock().thread(&id).unwrap().status, Status::Failed);
         drop(core);
 
@@ -8727,11 +9685,11 @@ pub(crate) mod tests {
         assert_eq!(request.attachments, ["screen.png"]);
         std::fs::remove_file(repo.join(".leo")).unwrap();
         let (_, retry, ..) = core.prepare_send(&id, &request.text, request.attachments).unwrap();
-        assert!(!core.prepare_worktree(&id, turn));
+        assert!(!core.prepare_worktree(&id, turn, None));
         core.edit(&id, |t| t.status = Status::Stopping);
-        assert!(!core.prepare_worktree(&id, retry));
+        assert!(!core.prepare_worktree(&id, retry, None));
         core.edit(&id, |t| t.status = Status::Running);
-        assert!(core.prepare_worktree(&id, retry), "{:?}", core.lock().thread(&id).unwrap().final_text);
+        assert!(core.prepare_worktree(&id, retry, None), "{:?}", core.lock().thread(&id).unwrap().final_text);
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert!(!t.worktree_pending);
@@ -8818,6 +9776,7 @@ pub(crate) mod tests {
             t.provider = Provider::Codex;
             t.model = "codex-old".into();
             t.effort = Some("low".into());
+            t.options = Picks::from([(crate::options::ULTRACODE.to_string(), crate::options::ON.to_string())]);
             t.cwd = Some(dir.0.to_string_lossy().into_owned());
             t.items.extend([Item::new(Kind::User, "fix the parser"), Item::new(Kind::Assistant, "done in lib.rs")]);
         });
@@ -8832,6 +9791,7 @@ pub(crate) mod tests {
             assert_eq!(s.project, src.project);
             assert_eq!(s.cwd, src.cwd);
             assert_eq!((s.provider, s.model.as_str(), s.effort.as_deref()), (Provider::Claude, "claude-sonnet-5-6", Some("medium")));
+            assert!(s.options.is_empty(), "another model's Ultracode does not come along unseen");
             assert!(s.handoff.as_deref().unwrap().contains("fix the parser"));
             assert!(s.handoff.as_deref().unwrap().contains("done in lib.rs"));
             assert!(!s.walled);

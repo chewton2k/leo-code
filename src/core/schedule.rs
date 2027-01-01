@@ -21,6 +21,7 @@ pub fn start(core: &Arc<Core>) {
             std::thread::sleep(TICK);
             let Some(core) = weak.upgrade() else { return };
             core.tend_runs(TICK.as_secs());
+            core.send_due(unix_now());
             core.run_schedules(unix_now());
         }
     });
@@ -86,7 +87,7 @@ fn queued_at(t: &Thread, prompt: &str) -> Option<usize> {
 }
 
 fn retargets(t: &Thread, s: &Schedule) -> bool {
-    t.provider == s.provider && !(t.auto && s.model == AUTO) && (t.model != s.model || t.effort != s.effort)
+    t.provider == s.provider && !(t.auto && s.model == AUTO) && (t.model != s.model || t.effort != s.effort || crate::options::ultracode(&t.options))
 }
 
 fn await_run(t: &mut Thread, s: &Schedule) {
@@ -165,7 +166,11 @@ impl Core {
             } else {
                 running_out(&st, provider)
                     .filter(|_| !moves && !matches!(s.cadence, Cadence::Once { .. }))
-                    .map(|(left, _)| format!("Skipped a run: {} has {left:.0}% of its plan left.", provider.short_label()))
+                    .map(|(left, _)| {
+                        let (figure, _) = crate::state::limit_figure(left, st.settings.limits_used);
+                        let name = provider.short_label();
+                        if st.settings.limits_used { format!("Skipped a run: {name} has used {figure:.0}% of its plan.") } else { format!("Skipped a run: {name} has {figure:.0}% of its plan left.") }
+                    })
             }
         };
         let Some(why) = held else { return true };
@@ -441,8 +446,11 @@ impl Core {
         });
         if !queued {
             self.update(|st| unqueue_prompt(st, &Schedule { target: Some(thread.clone()), ..s.clone() }));
+            let now = self.lock().thread(&thread).filter(|t| !t.auto && crate::options::ultracode(&t.options)).map(|t| (t.provider, t.model.clone(), t.effort.clone()));
             if self.lock().thread(&thread).is_some_and(|t| retargets(t, &s)) {
-                self.set_model(&thread, s.provider, &s.model, s.effort.as_deref());
+                self.set_plain_model(&thread, s.provider, &s.model, s.effort.as_deref());
+            } else if let Some((provider, model, effort)) = now {
+                self.set_plain_model(&thread, provider, &model, effort.as_deref());
             }
         }
         self.update(|st| {
@@ -1027,6 +1035,30 @@ mod tests {
     }
 
     #[test]
+    fn a_run_in_a_thread_set_to_ultracode_goes_without_it() {
+        for (provider, waits) in [(Provider::Claude, true), (Provider::Codex, false)] {
+            let dir = TestDir::new();
+            let (core, project) = setup(&dir);
+            let id = core.new_thread(&project, Provider::Claude, "claude-opus-5-6", None);
+            core.edit(&id, |t| t.options = [(crate::options::ULTRACODE.to_string(), crate::options::ON.to_string())].into());
+            let plan = Schedule { provider, ..schedule(&project, Cadence::Hours(1), Some(&id)) };
+            let slot = create(&core, plan, 1_800_000_000);
+            if waits {
+                core.edit(&id, |t| drop(crate::core::begin_turn(t, "mine".into())));
+            }
+            assert_eq!(core.fire_due(slot).is_empty(), waits);
+            if waits {
+                assert!(crate::options::ultracode(&core.lock().thread(&id).unwrap().options), "the person's own turn keeps it");
+                assert!(core.finish_turn(&id, 1, TurnEnd::Completed(None)).is_some());
+            }
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert!(t.busy() && t.provider == Provider::Claude);
+            assert!(!crate::options::ultracode(&st.picks_for(t)), "{provider:?}");
+        }
+    }
+
+    #[test]
     fn an_archived_thread_pauses_the_schedule_instead_of_being_replaced() {
         let dir = TestDir::new();
         let (core, project) = setup(&dir);
@@ -1401,7 +1433,7 @@ mod tests {
         let s = Schedule { worktree: true, base: Some("old".into()), ..schedule(&project, Cadence::Hours(1), None) };
         let slot = create(&core, s, 1_800_000_000);
         let (id, start) = core.fire_due(slot).pop().unwrap();
-        assert!(core.prepare_worktree(&id, start.1));
+        assert!(core.prepare_worktree(&id, start.1, None));
         let path = core.lock().thread(&id).unwrap().cwd.clone().unwrap();
         assert!(path.contains(".leo/worktrees/"), "{path}");
         assert_eq!(git(&["-C", &path, "rev-parse", "HEAD"]), old);

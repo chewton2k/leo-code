@@ -21,7 +21,7 @@ const EDITORS: [&str; 12] = [
 const FINDER: &str = "Finder";
 const FINDER_APP: &str = "/System/Library/CoreServices/Finder.app";
 
-type GitRead = (Result<Option<Pr>, String>, Option<(usize, usize)>, crate::git::Place);
+type GitRead = (Result<Option<Pr>, String>, Option<(usize, usize)>, crate::git::Place, usize);
 
 #[derive(Default)]
 pub(super) struct Side {
@@ -58,6 +58,7 @@ struct GitInfo {
     pr: Option<Pr>,
     totals: Option<(usize, usize)>,
     place: crate::git::Place,
+    files: usize,
     loaded: bool,
 }
 
@@ -162,8 +163,8 @@ pub(super) fn name(ui: &mut Ui, text: &str) {
 }
 
 pub(super) fn counts(ui: &mut Ui, added: usize, removed: usize) {
-    ui.label(RichText::new(format!("−{removed}")).font(mono(SMALL)).color(p().bad));
-    ui.label(RichText::new(format!("+{added}")).font(mono(SMALL)).color(p().good));
+    ui.label(RichText::new(format!("−{removed}")).font(mono(SMALL)).color(p().removed()));
+    ui.label(RichText::new(format!("+{added}")).font(mono(SMALL)).color(p().added()));
 }
 
 impl App {
@@ -243,11 +244,11 @@ impl App {
 
     pub(super) fn poll_side(&mut self, ctx: &egui::Context) {
         self.poll_repo_url(ctx);
-        if let Some((pr, totals, place)) = self.side.git_job.as_ref().and_then(take) {
+        if let Some((pr, totals, place, files)) = self.side.git_job.as_ref().and_then(take) {
             let place = crate::git::Place { github: pr.is_ok() || self.side.git.place.github, ..place };
             // A read that failed keeps what was last known.
             let pr = pr.unwrap_or_else(|_| self.side.git.pr.take());
-            self.side.git = GitInfo { pr, totals, place, loaded: true };
+            self.side.git = GitInfo { pr, totals, place, files, loaded: true };
             self.side.git_job = None;
         }
         self.side.load = crate::machine::latest().or(self.side.load);
@@ -278,10 +279,14 @@ impl App {
         if self.side.git_job.is_none() && self.side.git_at.is_none_or(|at| at.elapsed() >= every) {
             self.side.git_at = Some(Instant::now());
             let (core, cwd) = (self.core.clone(), dir.clone());
+            let outside = self.no_project();
             self.side.git_job = Some(spawn_job(ctx, move || {
+                if outside {
+                    return (Ok(None), None, Default::default(), crate::core::moves::count_files(Path::new(&cwd)));
+                }
                 let pr = crate::git::pr_status(&cwd, None);
                 core.settle_fixes(&cwd, pr.as_ref().ok().and_then(Option::as_ref));
-                (pr, crate::git::branch_totals(&cwd).ok(), crate::git::place(&cwd))
+                (pr, crate::git::branch_totals(&cwd).ok(), crate::git::place(&cwd), 0)
             }));
         }
     }
@@ -338,11 +343,30 @@ impl App {
         if self.shows(Part::Terminal) {
             self.terminal_rows(ui);
         }
+        if self.shows(Part::Folder) && self.no_project() {
+            self.files_row(ui);
+        }
         if self.shows(Part::Servers) {
             self.server_rows(ui);
         }
         if self.shows(Part::Schedules) {
             self.schedule_rows(ui);
+        }
+    }
+
+    fn files_row(&mut self, ui: &mut Ui) {
+        let count = self.side.git.files;
+        let row = line(ui, "Files", icon::FILE_CODE, p().muted, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if count > 0 {
+                    ui.label(RichText::new(count.to_string()).color(p().faint));
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| name(ui, "Files"));
+            });
+        });
+        if row.clicked() {
+            self.editor.tab = changes::RightTab::Code;
+            self.set_panel(true);
         }
     }
 
@@ -352,7 +376,10 @@ impl App {
         let thread = self.focused.as_ref().map(|(_, t)| t);
         let own_folder = thread.is_some_and(|t| t.project.is_empty());
         let worktree = thread.is_some_and(|t| t.cwd.is_some()) && !own_folder;
-        let shown = if own_folder {
+        let outside = self.no_project();
+        let shown = if outside {
+            NO_PROJECT.into()
+        } else if own_folder {
             "Captain's folder".into()
         } else if worktree {
             std::path::Path::new(&dir).file_name().map_or(dir.clone(), |n| n.to_string_lossy().into_owned())
@@ -360,7 +387,7 @@ impl App {
             let st = self.core.lock();
             self.project.as_deref().and_then(|id| st.project(id)).map_or_else(|| tilde(&dir, &home), |project| project.name.clone())
         };
-        let glyph = if worktree { icon::GIT_FORK } else { icon::FOLDER };
+        let glyph = if outside { icon::FOLDER_DASHED } else if worktree { icon::GIT_FORK } else { icon::FOLDER };
         let copy = line(ui, "Copy folder path", glyph, p().muted, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(ico(icon::COPY).color(p().faint));
@@ -371,7 +398,9 @@ impl App {
             ui.ctx().copy_text(dir.clone());
             self.toast_as(Tone::Good, "Copied path");
         }
-        self.open_in_row(ui, dir);
+        if !outside {
+            self.open_in_row(ui, dir);
+        }
     }
 
     fn open_in_row(&mut self, ui: &mut Ui, dir: String) {
@@ -517,17 +546,19 @@ impl App {
 
     fn change_rows(&mut self, ui: &mut Ui) {
         let mut open_tab = None;
-        let totals = self.side.git.totals;
-        let changed = line(ui, "Changes", icon::GIT_DIFF, p().muted, |ui| {
+        let GitInfo { totals, loaded, .. } = self.side.git;
+        let plain = loaded && totals.is_none() && self.side.git.place.branch.is_empty();
+        let changed = !plain && line(ui, "Changes", icon::GIT_DIFF, p().muted, |ui| {
             name(ui, "Changes");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| match totals {
-                Some((added, removed)) => counts(ui, added, removed),
-                None => {
+                Some((added, removed)) if added + removed > 0 => counts(ui, added, removed),
+                None if !loaded => {
                     ui.label(small("…"));
                 }
+                _ => {}
             });
-        });
-        if changed.clicked() {
+        }).clicked();
+        if changed {
             open_tab = Some(changes::RightTab::Changes);
         }
         if line(ui, "Browse code", icon::FILE_CODE, p().muted, |ui| name(ui, "Browse code")).clicked() {
@@ -577,7 +608,7 @@ impl App {
                     let tip = if pr.fork {
                         "Send the failing logs and open comments to this thread. This PR is from a fork, so you review, commit and push the fix"
                     } else {
-                        "Send the failing logs and open comments to this thread. leo commits the fix and you push it"
+                        "Send the failing logs and open comments to this thread. Leo commits the fix and you push it"
                     };
                     let button = ui.add_enabled(!busy, button).on_hover_text(tip).on_disabled_hover_text("Waiting for the agent to finish");
                     self.hot.insert("pr-fix", button.rect);
@@ -615,8 +646,8 @@ impl App {
         }
         if self.side.confirm_merge.as_ref().is_some_and(|(n, head)| *n == pr.number && *head == pr.head) {
             let method = self.core.lock().settings.merge_method;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("{} #{} into {}?", method.action(), pr.number, pr.base)).size(SMALL).color(p().warn));
+            ui.add(egui::Label::new(RichText::new(format!("{} #{} into {}?", method.action(), pr.number, pr.base)).size(SMALL).color(p().warn)).wrap());
+            ui.horizontal(|ui| {
                 if ui.button("Confirm merge").clicked() {
                     self.side.confirm_merge = None;
                     if let Some(dir) = self.side.dir.clone() {
@@ -756,7 +787,7 @@ impl App {
         }
         if watch.merge && pr.checks.is_empty() {
             ui.add_space(4.0);
-            ui.add(egui::Label::new(small("It has no checks yet, so leo will not merge it on its own.")).wrap());
+            ui.add(egui::Label::new(small("It has no checks yet, so Leo will not merge it on its own.")).wrap());
         }
         if asking && merge && !watch.merge {
             let method = self.core.lock().settings.merge_method;
@@ -832,10 +863,13 @@ impl App {
         if self.shows(Part::SideChats) {
             self.side_chat_rows(ui);
         }
+        if self.shows(Part::Cost) {
+            self.used_rows(ui);
+        }
     }
 
     fn agent_and_context_rows(&mut self, ui: &mut Ui) {
-        let Some(thread) = self.focused.as_ref().map(|(_, t)| t.clone()) else { return };
+        let Some(thread) = self.focused.as_ref().map(|(_, t)| t.list_entry()) else { return };
         let mut open_agent = None;
         if let Some(agents) = self.lineage_agents(&thread) {
             let id = egui::Id::new(("overview-prev", &agents[0].id));
@@ -862,7 +896,9 @@ impl App {
                         name(ui, "Previous agents");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             caret(ui, show_previous);
-                            ui.label(small(&finished.len().to_string()));
+                            if !finished.is_empty() {
+                                ui.label(small(&finished.len().to_string()));
+                            }
                             if failed > 0 {
                                 ui.label(RichText::new(format!("{failed} failed")).size(SMALL).color(p().bad));
                             }
@@ -893,16 +929,19 @@ impl App {
     }
 
     pub(super) fn plan_meters(&self, ui: &mut Ui, provider: Provider) {
-        let limits = plan_limits(&self.core.lock(), provider);
+        let (limits, used) = {
+            let st = self.core.lock();
+            (plan_limits(&st, provider), st.settings.limits_used)
+        };
         let now = crate::core::unix_now();
         for (window, remaining, reset) in limits {
             let Some(remaining) = remaining else { continue };
             let resets = reset.map_or_else(String::new, |at| format!(" · resets {}", clock(at)));
             let name = if window.starts_with("Monthly ") { "Monthly" } else { plan_label(&window) };
-            let (bar, response) = meter(ui, name, &format!("{remaining:.0}% left{resets}"));
-            plan_bar(ui, bar, remaining);
+            let (bar, response) = meter(ui, name, &format!("{}{resets}", limit_words(remaining, used)));
+            plan_bar(ui, bar, remaining, used);
             if let Some(even) = super::thread::even_pace_left(&window, reset, now) {
-                let x = bar.left() + bar.width() * (even / 100.0) as f32;
+                let x = bar.left() + bar.width() * (limit_fill(even, used) / 100.0) as f32;
                 ui.painter().vline(x, bar.center().y - 5.0..=bar.center().y + 5.0, Stroke::new(1.0, p().text));
                 response.on_hover_text("The mark is where an even pace would be.");
             }

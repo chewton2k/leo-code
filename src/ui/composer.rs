@@ -2,9 +2,12 @@ use super::*;
 use crate::skills;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 
 const MENU_ROWS: usize = 8;
+const NEW_THREAD_TOOLS: f32 = 168.0;
+const EFFORT_SETTLES: Duration = Duration::from_millis(600);
+const EFFORT_NOTE: Duration = Duration::from_secs(2);
 const IMAGE_EXT: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
 /// The native paste callback can finish writing after the active draft changes.
@@ -12,10 +15,8 @@ static IMAGES: std::sync::LazyLock<Mutex<HashMap<String, Vec<PathBuf>>>> = std::
 /// Pasted images still being written to disk; a send waits for them so they ride this message, not the next.
 pub(super) static PASTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FILES: skills::Slots<String> = skills::Slots::new();
-/// Frame number + 1 of the last frame a popup was open, so `shortcuts` leaves Esc to it.
-static MENU_FRAME: AtomicU64 = AtomicU64::new(0);
 
-fn images() -> std::sync::MutexGuard<'static, HashMap<String, Vec<PathBuf>>> {
+pub(super) fn images() -> std::sync::MutexGuard<'static, HashMap<String, Vec<PathBuf>>> {
     IMAGES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -37,6 +38,19 @@ pub(super) fn paste_chip(text: &str, taken: &HashMap<String, String>) -> String 
         .map(|k| if k == 1 { format!("[Pasted {grouped} {unit}]") } else { format!("[Pasted {grouped} {unit} #{k}]") })
         .find(|chip| !taken.contains_key(chip))
         .unwrap_or_default()
+}
+
+pub(super) fn fold_pastes(ui: &Ui, pastes: &mut HashMap<String, String>) {
+    ui.input_mut(|i| {
+        for event in &mut i.events {
+            if let egui::Event::Paste(text) = event
+                && (text.chars().count() > 2000 || text.lines().count() > 40)
+            {
+                let chip = paste_chip(text, pastes);
+                pastes.insert(chip.clone(), std::mem::replace(text, chip));
+            }
+        }
+    });
 }
 
 pub(super) fn cite_chip(text: &str, taken: &HashMap<String, String>) -> String {
@@ -62,7 +76,7 @@ pub(super) fn cite_chip(text: &str, taken: &HashMap<String, String>) -> String {
         .unwrap_or_default()
 }
 
-fn unmarked(line: &str) -> String {
+pub(super) fn unmarked(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut code = false;
     let kept = chars.iter().enumerate().filter(|&(i, &c)| {
@@ -95,6 +109,23 @@ pub(super) fn insert_chip(draft: &mut String, pastes: &mut HashMap<String, Strin
     chip
 }
 
+pub(super) fn place_chip(draft: &mut String, pastes: &mut HashMap<String, String>, at: usize, label: &str, full: String) -> usize {
+    let chip = (1..)
+        .map(|k| if k == 1 { format!("{} {label}", icon::QUOTES) } else { format!("{} {label} #{k}", icon::QUOTES) })
+        .find(|chip| !pastes.contains_key(chip))
+        .unwrap_or_default();
+    let at = chip_ranges(draft, pastes).into_iter().find(|&(_, _, start, end, _)| start < at && at < end).map_or(at, |chip| chip.3);
+    let split = byte_at_char(draft, at);
+    let (before, after) = draft.split_at(split);
+    let lead = if before.is_empty() || before.ends_with("\n\n") { "" } else if before.ends_with('\n') { "\n" } else { "\n\n" };
+    let tail = if after.starts_with('\n') { "" } else { "\n\n" };
+    let placed = format!("{lead}{chip}{tail}");
+    let cursor = before.chars().count() + placed.chars().count();
+    draft.insert_str(split, &placed);
+    pastes.insert(chip, full);
+    cursor
+}
+
 pub(super) fn cited(draft: &str, pastes: &HashMap<String, String>, chip: &str) -> Option<usize> {
     draft.match_indices(chip).map(|(at, _)| at).find(|&at| chip_at(draft, at, pastes).is_some_and(|(len, _)| len == chip.len()))
 }
@@ -111,7 +142,7 @@ pub(super) fn remove_cite(draft: &mut String, pastes: &mut HashMap<String, Strin
     pastes.remove(chip);
 }
 
-fn chip_ranges(text: &str, pastes: &HashMap<String, String>) -> Vec<(usize, usize, usize, usize, String)> {
+pub(super) fn chip_ranges(text: &str, pastes: &HashMap<String, String>) -> Vec<(usize, usize, usize, usize, String)> {
     let mut out = Vec::new();
     let mut byte = 0;
     let mut ch = 0;
@@ -131,7 +162,7 @@ fn chip_ranges(text: &str, pastes: &HashMap<String, String>) -> Vec<(usize, usiz
     out
 }
 
-fn byte_at_char(text: &str, target: usize) -> usize {
+pub(super) fn byte_at_char(text: &str, target: usize) -> usize {
     text.char_indices().nth(target).map_or(text.len(), |(b, _)| b)
 }
 
@@ -323,8 +354,12 @@ pub(super) fn draft_id() -> egui::Id {
 }
 
 pub(super) fn cursor_to_end(ctx: &egui::Context, edit_id: egui::Id, text: &str) {
+    cursor_to(ctx, edit_id, text.chars().count());
+}
+
+pub(super) fn cursor_to(ctx: &egui::Context, edit_id: egui::Id, at: usize) {
     if let Some(mut state) = egui::TextEdit::load_state(ctx, edit_id) {
-        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()))));
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
         state.store(ctx, edit_id);
     }
 }
@@ -363,16 +398,36 @@ pub(super) fn is_leo_command(draft: &str) -> bool {
     name.is_some_and(|name| crate::skills::LEO_COMMANDS.iter().any(|(command, _)| *command == name))
 }
 
+pub(super) fn queue_button(ui: &mut Ui, content: egui::Button<'_>, name: &'static str, blocked: Option<&str>) -> bool {
+    let enabled = blocked.is_none();
+    let response = ui
+        .add_enabled(enabled, content.small().frame_when_inactive(false).min_size(egui::Vec2::splat(24.0)))
+        .on_hover_text(name)
+        .on_disabled_hover_text(blocked.unwrap_or_default());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
+    response.clicked()
+}
+
 pub(super) fn has_images(owner: Option<&str>) -> bool {
     owner.is_some_and(|owner| images().get(owner).is_some_and(|draft| !draft.is_empty()))
 }
 
+/// Frame number + 1 of the last frame a popup was open, so `shortcuts` leaves Esc to it.
+fn menu_frame() -> egui::Id {
+    egui::Id::new("menu-frame")
+}
+
 pub(super) fn menu_open(ctx: &egui::Context) -> bool {
-    ctx.cumulative_frame_nr() <= MENU_FRAME.load(Relaxed)
+    ctx.data(|d| d.get_temp::<u64>(menu_frame())).is_some_and(|until| ctx.cumulative_frame_nr() <= until)
 }
 
 pub(super) fn mark_menu_open(ctx: &egui::Context) {
-    MENU_FRAME.store(ctx.cumulative_frame_nr() + 1, Relaxed);
+    let until = ctx.cumulative_frame_nr() + 1;
+    ctx.data_mut(|d| d.insert_temp(menu_frame(), until));
+}
+
+pub(super) fn cursor_in(ctx: &egui::Context, edit_id: egui::Id, draft: &str) -> usize {
+    egui::TextEdit::load_state(ctx, edit_id).and_then(|s| s.cursor.char_range()).map_or(draft.chars().count(), |r| r.primary.index.into())
 }
 
 fn is_image(path: &Path) -> bool {
@@ -384,27 +439,63 @@ pub(super) enum ImagePreview {
     Ready(Option<egui::TextureHandle>),
 }
 
-const FILE_CAP: u64 = 50 * 1024 * 1024;
+pub(super) const FILE_CAP: u64 = 50 * 1024 * 1024;
+
+pub(super) static DECODING: Mutex<()> = Mutex::new(());
+const CHIP_PIXELS: u32 = 96;
+const TILE_PIXELS: u32 = 640;
 
 pub(super) fn decode_preview(path: &Path, max: u32) -> Option<egui::ColorImage> {
-    static DECODING: Mutex<()> = Mutex::new(());
-    let _decoding = DECODING.lock().ok()?;
+    let _decoding = DECODING.lock().unwrap_or_else(|e| e.into_inner());
+    decode(picture_bytes(path)?, max)
+}
+
+pub(super) fn picture_bytes(path: &Path) -> Option<Vec<u8>> {
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path).ok()?, FILE_CAP + 1), &mut bytes).ok()?;
-    if bytes.len() as u64 > FILE_CAP {
+    (bytes.len() as u64 <= FILE_CAP).then_some(bytes)
+}
+
+pub(super) fn decode_bytes(bytes: Vec<u8>, max: u32) -> Option<egui::ColorImage> {
+    let _decoding = DECODING.lock().unwrap_or_else(|e| e.into_inner());
+    decode(bytes, max)
+}
+
+pub(super) fn upright(bytes: Vec<u8>, mut limits: image::Limits, most_pixels: u64) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
+    use image::ImageDecoder;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    limits.reserve(decoder.total_bytes()).ok()?;
+    if u64::from(width) * u64::from(height) > most_pixels {
         return None;
     }
+    let colors = decoder.icc_profile().ok().flatten().filter(|profile| profile.get(16..20) == Some(b"RGB ".as_slice()));
+    let turn = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(turn);
+    Some((image, colors))
+}
+
+pub(super) fn upright_size(bytes: &[u8]) -> Option<[u32; 2]> {
+    use image::{ImageDecoder, metadata::Orientation as O};
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    let turned = matches!(decoder.orientation(), Ok(O::Rotate90 | O::Rotate270 | O::Rotate90FlipH | O::Rotate270FlipH));
+    Some(if turned { [height, width] } else { [width, height] })
+}
+
+fn decode(bytes: Vec<u8>, max: u32) -> Option<egui::ColorImage> {
     // shortcut: GIF and WebP use system Preview until inline decoding is needed.
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(12_000);
     limits.max_image_height = Some(12_000);
     limits.max_alloc = Some(128 * 1024 * 1024);
-    reader.limits(limits);
-    let image = reader.decode().ok()?;
+    let (image, _) = upright(bytes, limits, u64::MAX)?;
     let image = if image.width() > max || image.height() > max { image.thumbnail(max, max) } else { image }.to_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw()))
 }
@@ -461,6 +552,10 @@ fn slash_source(provider: Provider, source: &str) -> &'static str {
 }
 
 pub(super) fn attachment_chip(ui: &mut Ui, glyph: &str, label: &str, tint: Color32, remove_label: &str) -> (egui::Response, bool) {
+    chip(ui, |ui| _ = ui.label(ico(glyph).size(12.5).color(tint)), label, tint, remove_label)
+}
+
+pub(super) fn chip(ui: &mut Ui, lead: impl FnOnce(&mut Ui), label: &str, tint: Color32, remove_label: &str) -> (egui::Response, bool) {
     let max_label = (ui.available_width() - 56.0).clamp(40.0, 220.0);
     let mut remove_clicked = false;
     let shown = Frame::new()
@@ -470,7 +565,7 @@ pub(super) fn attachment_chip(ui: &mut Ui, glyph: &str, label: &str, tint: Color
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(ico(glyph).size(12.5).color(tint));
+                lead(ui);
                 let shown = ui.scope(|ui| {
                     ui.set_max_width(max_label);
                     ui.add(egui::Label::new(RichText::new(label).font(medium(12.0)).color(if tint == p().link { p().link } else { p().muted })).truncate().selectable(false).sense(Sense::click()))
@@ -628,6 +723,7 @@ pub(super) fn skill_layout(text: &str, names: &HashSet<&str>, allow_leading: boo
                 let glyph = match kind {
                     "issue" => icon::CIRCLE,
                     "pull" => icon::GIT_PULL_REQUEST,
+                    "linear" | "jira" => icon::TICKET,
                     _ => icon::QUOTES,
                 };
                 job.append(glyph, 0.0, egui::TextFormat::simple(icon_font(14.0), p().link));
@@ -805,7 +901,7 @@ impl App {
     }
 
     pub(super) fn cursor(&self, ctx: &egui::Context, edit_id: egui::Id) -> usize {
-        egui::TextEdit::load_state(ctx, edit_id).and_then(|s| s.cursor.char_range()).map_or(self.draft.chars().count(), |r| r.primary.index.into())
+        cursor_in(ctx, edit_id, &self.draft)
     }
 
     fn draft_hash(&self, end: usize, root: &str, provider: Provider, list_ptr: usize) -> u64 {
@@ -867,7 +963,7 @@ impl App {
         } else {
             let dir = root.to_owned();
             let ctx = ui.ctx().clone();
-            let files = FILES.get(root, move || crate::graph::files(&dir), move || ctx.request_repaint());
+            let files = FILES.get(root, move || crate::graph::every_file(&dir), move || ctx.request_repaint());
             // Filtering every indexed path is the costly part, so it is redone only when the query or the list changes.
             let (memo, key) = (egui::Id::new("composer-menu-memo"), format!("{q}\0{root}\0{:p}", Arc::as_ptr(&files)));
             match ui.data(|d| d.get_temp::<(String, Vec<Hit>)>(memo)).filter(|m| m.0 == key) {
@@ -1010,11 +1106,11 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                 for path in paths {
-                    if self.image_chip(ui, &path) {
+                    if self.image_chip(ui, owner, &path) {
                         if let Some(draft) = images().get_mut(owner) {
                             draft.retain(|p| p != &path);
                         }
-                        self.image_previews.remove(&path);
+                        self.image_previews.remove(&(path, CHIP_PIXELS));
                         if edit_id == draft_id().with(owner) && owner.starts_with("side:") {
                             self.side_focus_composer = true;
                         } else {
@@ -1042,7 +1138,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
             for path in &paths {
-                if self.image_chip(ui, path) {
+                if self.image_chip(ui, owner, path) {
                     remove_image = Some(path.clone());
                 }
             }
@@ -1066,7 +1162,7 @@ impl App {
             if let Some(draft) = images().get_mut(owner) {
                 draft.retain(|p| p != &path);
             }
-            self.image_previews.remove(&path);
+            self.image_previews.remove(&(path, CHIP_PIXELS));
             self.focus_composer = true;
         }
         if let Some(key) = remove_paste {
@@ -1076,11 +1172,11 @@ impl App {
         }
     }
 
-    fn image_chip(&mut self, ui: &mut Ui, path: &Path) -> bool {
+    fn image_chip(&mut self, ui: &mut Ui, owner: &str, path: &Path) -> bool {
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-        let preview = self.image_previews.entry(path.to_owned()).or_insert_with(|| {
+        let preview = self.image_previews.entry((path.to_owned(), CHIP_PIXELS)).or_insert_with(|| {
             let path = path.to_owned();
-            ImagePreview::Loading(spawn_job(ui.ctx(), move || decode_preview(&path, 640)))
+            ImagePreview::Loading(spawn_job(ui.ctx(), move || decode_preview(&path, CHIP_PIXELS)))
         });
         if let ImagePreview::Loading(job) = preview {
             let loaded = job.lock().unwrap().take();
@@ -1092,12 +1188,22 @@ impl App {
             ImagePreview::Ready(Some(texture)) => Some(egui::load::SizedTexture::from_handle(texture)),
             _ => None,
         };
-        let (chip, removed) = attachment_chip(ui, icon::FILE, &name, p().muted, &format!("Remove {name}"));
-        let id = chip.id.with(("image-preview", path));
+        let (chip, removed) = chip(
+            ui,
+            |ui| {
+                match texture {
+                    Some(picture) => ui.add(egui::Image::from_texture(picture).fit_to_exact_size(egui::vec2(24.0, 16.0)).corner_radius(3)),
+                    None => ui.label(ico(icon::FILE).size(12.5).color(p().muted)),
+                };
+            },
+            &name,
+            p().muted,
+            &format!("Remove {name}"),
+        );
+        self.hot.insert("picture-chip", chip.rect);
         if chip.on_hover_text(&name).clicked() {
-            ui.data_mut(|d| d.insert_temp(id, true));
+            self.draw_on(ui.ctx(), owner, path);
         }
-        image_preview(ui, id, &name, path, texture, matches!(preview, ImagePreview::Loading(_)));
         removed
     }
 
@@ -1108,9 +1214,9 @@ impl App {
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
         let resp = resp.on_hover_text(name.as_ref());
         ui.painter().rect_filled(rect, 8, p().tint);
-        let preview = self.image_previews.entry(path.to_owned()).or_insert_with(|| {
+        let preview = self.image_previews.entry((path.to_owned(), TILE_PIXELS)).or_insert_with(|| {
             let path = path.to_owned();
-            ImagePreview::Loading(spawn_job(ui.ctx(), move || decode_preview(&path, 640)))
+            ImagePreview::Loading(spawn_job(ui.ctx(), move || decode_preview(&path, TILE_PIXELS)))
         });
         if let ImagePreview::Loading(job) = preview {
             let loaded = job.lock().unwrap().take();
@@ -1131,7 +1237,10 @@ impl App {
         if resp.clicked() {
             ui.data_mut(|d| d.insert_temp(id, true));
         }
-        image_preview(ui, id, &name, path, texture, matches!(preview, ImagePreview::Loading(_)));
+        let loading = matches!(preview, ImagePreview::Loading(_));
+        if image_preview(ui, id, &name, path, texture, loading, self.may_draw()) {
+            self.draw_copy(ui.ctx(), None, path.to_owned());
+        }
         if !removable {
             return false;
         }
@@ -1246,7 +1355,7 @@ impl App {
 
     pub(super) fn approval_shortcut(&self, ui: &Ui) -> bool {
         let ctx = ui.ctx();
-        let Some((key, modifiers)) = approval_key(ui) else { return false };
+        let Some((key, modifiers)) = approval_key(ui).filter(|_| self.in_beside == self.beside_active()) else { return false };
         let Some(thread) = self.thread.as_deref() else { return false };
         let edit = draft_id().with(thread);
         if !self.draft.is_empty() || has_images(self.draft_key()) || self.links.contains_key(thread) || PASTING.load(Relaxed) > 0
@@ -1266,10 +1375,10 @@ impl App {
         let ctx = ui.ctx();
         self.page_open() || self.show_settings || self.issues.is_some() || self.import.is_some()
             || self.usage_window.is_some() || self.selection_bar.is_some() || self.review.confirm.is_some()
-            || self.terminal_focused() || self.opening.is_some() || self.editor.expanded && self.show_changes
+            || self.terminal_focused() || self.opening.is_some() || !self.in_beside && self.editor.expanded && self.show_changes
             || self.escape_text_edit.is_some_and(|id| id != edit) || ctx.memory(|m| m.focused().is_some_and(|id| id != edit))
             || egui::Popup::is_any_open(ctx) || menu_open(ctx) || self.sidebar_wants_escape(ctx)
-            || ctx.memory(|m| m.top_modal_layer().is_some()) || self.show_changes && ctx.viewport_rect().width() < changes::OVERLAY_BELOW
+            || ctx.memory(|m| m.top_modal_layer().is_some()) || !self.in_beside && self.show_changes && ctx.viewport_rect().width() < changes::OVERLAY_BELOW
             || ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new("lineage-open-id")).and_then(|id| d.get_temp::<bool>(id)).unwrap_or(false))
             || ui.input(|i| !i.raw.dropped_files.is_empty() || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::Text(_))))
     }
@@ -1283,6 +1392,10 @@ impl App {
             if !t.queue.is_empty() {
                 let queue_height = (ui.available_height() * 0.3).clamp(0.0, 176.0);
                 self.queued_messages(ui, t, queue_height);
+            }
+            if !t.later.is_empty() {
+                let waiting_height = (ui.available_height() * 0.3).clamp(0.0, 176.0);
+                self.waiting_messages(ui, t, waiting_height);
             }
         }
         let worker = t
@@ -1309,6 +1422,9 @@ impl App {
         let mut edit_id = draft_id();
         if let Some(owner) = self.draft_key() {
             edit_id = draft_id().with(owner);
+        }
+        if std::mem::take(&mut self.caret_at_end) {
+            cursor_to_end(ui.ctx(), edit_id, &self.draft);
         }
         let (root, provider) = self.menu_scope(t);
         self.skill_typo_note(ui, &root, provider, edit_id);
@@ -1360,55 +1476,71 @@ impl App {
                 }
                 let (enter_sends, steer_mid_turn) = {
                     let st = self.core.lock();
+                    self.spell.on = st.settings.check_spelling;
                     (st.settings.send_on_enter, st.settings.steer_mid_turn)
                 };
                 let plain_enter_sends = (busy || enter_sends)
                     && !composing
                     && ui.memory(|m| m.has_focus(edit_id))
                     && ui.input_mut(|input| consume_bare(input, Key::Enter));
+                if !composing && self.draft.is_empty() && ui.memory(|m| m.has_focus(edit_id)) {
+                    let mut choice = t.map_or_else(|| (self.provider, self.model.clone(), self.effort.clone()), |t| self.thread_choice(t));
+                    let ultracode = {
+                        let st = self.core.lock();
+                        crate::options::ultracode(&t.map_or_else(|| st.draft_picks(choice.0, &choice.1), |t| st.picks_for(t)))
+                    };
+                    if let Some(next) = self.think(ui.ctx(), edit_id, busy, ultracode, &choice) {
+                        self.pick_effort(t, next, &mut choice);
+                        if t.is_none() {
+                            self.effort = choice.2;
+                        }
+                    }
+                }
                 if let Some(t) = t.filter(|_| ui.memory(|m| m.has_focus(edit_id))) {
                     self.prompt_history(ui, t, edit_id);
                 }
-                let linked = self.link_row(ui, t, edit_id);
+                let owner = self.draft_key().unwrap_or_default().to_owned();
+                let secret = self.desk.secret_row(ui, &owner, edit_id, &mut self.draft, &mut self.pastes, self.escape_text_edit);
+                let linked = !secret && self.link_row(ui, t, edit_id);
+                if !secret && !linked {
+                    self.desk.opened(ui, &owner, &self.draft, &self.pastes);
+                }
                 if let Some(owner) = self.draft_key().map(str::to_owned) {
                     self.draft_attachments(ui, &owner, edit_id);
                 } else {
                     self.picked_row(ui);
                 }
+                let suggestion = t.filter(|_| !secret && !linked && !preview).and_then(|t| self.next_message(ui, t, edit_id, composing));
                 let skills = self.draft.contains('/').then(|| {
                     let ctx = ui.ctx().clone();
                     skills::known(&root, provider, move || ctx.request_repaint())
                 });
                 let names = skills.iter().flat_map(|list| list.iter()).map(|skill| skill.name.as_str()).collect();
                 if !terminal_focused && ui.memory(|m| m.focused().is_none_or(|f| f == edit_id)) {
-                    ui.input_mut(|i| {
-                        for event in &mut i.events {
-                            if let egui::Event::Paste(text) = event
-                                && (text.chars().count() > 2000 || text.lines().count() > 40)
-                            {
-                                let chip = paste_chip(text, &self.pastes);
-                                self.pastes.insert(chip.clone(), std::mem::replace(text, chip));
-                            }
-                        }
-                    });
+                    fold_pastes(ui, &mut self.pastes);
                 }
                 handle_chip_keys(ui, edit_id, &mut self.draft, &mut self.pastes, composing);
-                let pastes = &self.pastes;
+                let (pastes, spell) = (&self.pastes, &self.spell);
+                let after_cursor = ui.memory(|m| m.has_focus(edit_id)).then(|| super::spelling::after_cursor(ui.ctx(), edit_id, &self.draft));
                 let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, width: f32| {
                     let mut job = draft_layout(buf.as_str(), pastes, &names, false, p().text, width);
+                    spell.underline(&mut job, pastes, after_cursor);
                     job.keep_trailing_whitespace = true;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
+                let outside = self.no_project();
                 let edit = egui::TextEdit::multiline(&mut self.draft)
                     .id(edit_id)
-                    .hint_text(RichText::new(if linked { "Or say what you want done" } else { "Describe the task, / for skills, @ for files" }).font(writing(14.0)).color(p().faint))
+                    .hint_text(RichText::new(if suggestion.is_some() { "" } else if linked { "Or say what you want done" } else if self.in_beside { "Message this thread" } else if outside { "Ask anything" } else { "Describe the task, / for skills, @ for files" }).font(writing(14.0)).color(p().faint))
                     .font(writing(14.0))
                     .layouter(&mut layouter)
                     .desired_rows(2)
                     .frame(egui::Frame::NONE)
                     .desired_width(f32::INFINITY);
-                let single_row_width = if busy { 560.0 } else if t.is_none() { 540.0 } else { 440.0 };
-                let stacked = ui.available_width() < single_row_width;
+                let single_row_width: f32 = if busy { 560.0 } else if t.is_none() { 540.0 } else { 440.0 };
+                let width_id = edit_id.with("controls-width");
+                let known = ui.data(|d| d.get_temp::<f32>(width_id));
+                let stacked = ui.available_width() < single_row_width.max(known.filter(|_| t.is_none()).map_or(0.0, |width| width + NEW_THREAD_TOOLS));
                 let footer_height = if stacked { 64.0 + ui.spacing().item_spacing.y } else { 32.0 };
                 let pair_height = if t.is_none() && self.second.is_some() { 64.0 } else { 0.0 };
                 let edit_height = (ui.available_height() - footer_height - pair_height - ui.spacing().item_spacing.y).clamp(0.0, 168.0);
@@ -1419,12 +1551,19 @@ impl App {
                             ui.label(RichText::new("Nothing to preview").font(writing(14.0)).color(p().faint));
                         } else {
                             let text = super::thread::hard_breaks(&expand_pastes(&self.draft, &self.pastes));
-                            super::thread::markdown(ui, &mut self.md, "draft-preview", &text, p().text, false);
+                            super::thread::markdown_typed(ui, &mut self.md, "draft-preview", &text, p().text, false);
                         }
                     });
                 } else {
-                    let edited = egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| ui.add(edit)).inner;
-                    if edited.changed() {
+                    let edited = egui::ScrollArea::vertical().max_height(edit_height).min_scrolled_height(0.0).show(ui, |ui| edit.show(ui)).inner;
+                    if self.spell.menu(ui, edit_id, &edited, &mut self.draft, &self.pastes) {
+                        self.focus_composer = true;
+                    }
+                    if let Some(text) = suggestion.filter(|_| self.draft.is_empty()) {
+                        super::suggest::show(ui, edit_id, &edited, &text);
+                    }
+                    self.spell.check(ui.ctx(), edit_id, &self.draft, &self.pastes, composing);
+                    if edited.response.response.changed() {
                         self.take_link(ui, t, edit_id);
                     }
                 }
@@ -1453,10 +1592,13 @@ impl App {
                     egui::lerp(0.72..=1.0, ui.ctx().animate_bool_responsive(edit_id.with("controls-fade"), active_controls))
                 };
                 if stacked {
-                    ui.horizontal_wrapped(|ui| {
+                    let row = ui.horizontal_wrapped(|ui| {
                         ui.multiply_opacity(tools_fade);
-                        self.footer_controls(ui, t);
-                    });
+                        ui.scope_builder(egui::UiBuilder::new().id(edit_id.with("controls")), |ui| self.footer_controls(ui, t)).response.rect
+                    }).inner;
+                    if row.height() < 40.0 {
+                        ui.data_mut(|d| d.insert_temp(width_id, row.width()));
+                    }
                 }
                 ui.horizontal(|ui| {
                     ui.set_min_height(32.0);
@@ -1467,14 +1609,12 @@ impl App {
                         self.draft_tools(ui, t, edit_id, &mut preview);
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let width_id = edit_id.with("controls-width");
-                        let known = ui.data(|d| d.get_temp::<f32>(width_id));
                         let reserved = if stacked { 0.0 } else { known.map_or(f32::INFINITY, |width| width + 16.0) };
                         self.footer_actions(ui, t, stop_shortcut && t.is_none_or(|t| t.status != Status::WaitingApproval), reserved);
                         if !stacked {
                             let used = ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.multiply_opacity(tools_fade);
-                                self.footer_controls(ui, t);
+                                ui.scope_builder(egui::UiBuilder::new().id(edit_id.with("controls")), |ui| self.footer_controls(ui, t));
                             }).response.rect.width();
                             if known != Some(used) {
                                 ui.data_mut(|d| d.insert_temp(width_id, used));
@@ -1516,6 +1656,7 @@ impl App {
             });
         }
         let (mut back, mut skip) = (false, false);
+        let owner = format!("{}:{step}", item.id);
         let margin = Margin { left: 16, right: 16, top: 6, bottom: 12 };
         Frame::new().fill(p().raised).stroke(Stroke::new(1.0, p().line)).shadow(lift()).corner_radius(14).inner_margin(margin).outer_margin(Margin { bottom: 16, ..Default::default() }).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1588,6 +1729,10 @@ impl App {
             }
             let (picked, typed) = &mut chosen[step];
             super::checks::hairline(ui);
+            if !self.desk.found(&owner, typed, &HashMap::new()).is_empty() {
+                ui.add_space(8.0);
+            }
+            let secret = self.desk.secret_row(ui, &owner, key.with(("typed", step)), typed, &mut HashMap::new(), self.escape_text_edit);
             let field = ui.horizontal(|ui| {
                 ui.set_min_height(44.0);
                 ui.spacing_mut().item_spacing.x = 12.0;
@@ -1600,7 +1745,7 @@ impl App {
                 picked.clear();
             }
             forward |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let ready = !picked.is_empty() || !typed.trim().is_empty();
+            let ready = !secret && (!picked.is_empty() || !typed.trim().is_empty());
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
@@ -1615,6 +1760,7 @@ impl App {
                 self.stop_prompt(lead, &stop, !stopping && stop_shortcut);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let send = ui.add_enabled(ready, primary_button(if last { "Send answer" } else { "Next" }));
+                    let send = if secret { send.on_disabled_hover_text(super::drafts::CHOOSE_FIRST) } else { send };
                     self.hot.insert("question-send", send.rect);
                     forward |= send.clicked();
                     skip = ui.add(egui::Button::new(RichText::new("Skip").color(p().muted)).frame_when_inactive(false)).on_hover_text("Tell the agent to decide").clicked();
@@ -1622,6 +1768,7 @@ impl App {
                 });
             });
         });
+        forward = forward && !self.desk.holds(&owner, &chosen[step].1, &HashMap::new());
         let answered = |(picked, typed): &Answer| !picked.is_empty() || !typed.trim().is_empty();
         if skip {
             self.core.answer(&t.id, &item.id, false);
@@ -1646,6 +1793,8 @@ impl App {
     fn footer_actions(&mut self, ui: &mut Ui, t: Option<&Thread>, stop_shortcut: bool, reserved: f32) {
         let has_images = has_images(self.draft_key());
         let has_draft = !self.draft.trim().is_empty() || has_images;
+        let held = !self.desk.found(self.draft_owner.as_deref().unwrap_or_default(), &self.draft, &self.pastes).is_empty();
+        let can_send = has_draft && !held;
         let (enter_sends, steer_mid_turn) = {
             let st = self.core.lock();
             (st.settings.send_on_enter, st.settings.steer_mid_turn)
@@ -1661,24 +1810,24 @@ impl App {
             let can_steer = !has_images && !command;
             let steer_first = steer_mid_turn && can_steer;
             if steer_first {
-                let now = icon_button(ui, icon::LIGHTNING, "Send now", true, has_draft)
+                let now = icon_button(ui, icon::LIGHTNING, "Send now", true, can_send)
                     .on_hover_text("Send now: delivered after the agent's current step")
-                    .on_disabled_hover_text("Write a message to send");
-                if now.clicked() {
+                    .on_disabled_hover_text(if held { super::drafts::CHOOSE_FIRST } else { "Write a message to send" });
+                if !self.send_menu(ui, Some(t), &now, can_send) && now.clicked() {
                     self.steer();
                 }
-                if has_draft && icon_button(ui, icon::ARROW_UP, "Queue", false, true).on_hover_text("Queue for after this turn").clicked() {
+                if has_draft && icon_button(ui, icon::ARROW_UP, "Queue", false, can_send).on_hover_text("Queue for after this turn").clicked() {
                     self.send();
                 }
                 hint = Some((send_key, "to send now"));
             } else {
-                let queue = icon_button(ui, icon::ARROW_UP, "Queue", true, has_draft)
+                let queue = icon_button(ui, icon::ARROW_UP, "Queue", true, can_send)
                     .on_hover_text("Queue for after this turn")
-                    .on_disabled_hover_text("Write a message to queue");
-                if queue.clicked() {
+                    .on_disabled_hover_text(if held { super::drafts::CHOOSE_FIRST } else { "Write a message to queue" });
+                if !self.send_menu(ui, Some(t), &queue, can_send) && queue.clicked() {
                     self.send();
                 }
-                if has_draft && can_steer && icon_button(ui, icon::LIGHTNING, "Send now", false, true).on_hover_text("Send now: delivered after the agent's current step").clicked() {
+                if has_draft && can_steer && icon_button(ui, icon::LIGHTNING, "Send now", false, can_send).on_hover_text("Send now: delivered after the agent's current step").clicked() {
                     self.steer();
                 }
                 hint = Some(if command { (send_key, "to run") } else { ("↵", "to queue") });
@@ -1690,11 +1839,11 @@ impl App {
             let pair = t.is_none() && self.second.is_some();
             let label = if pair { "Send to both" } else { "Send" };
             let blocked = pair && self.project_path().is_none_or(|path| self.uncommitted.blocked(&path));
-            let why = if blocked { "Try two isn't ready in this folder" } else { "Write a message to send" };
-            let send = icon_button(ui, icon::ARROW_UP, label, true, has_draft && !blocked)
+            let why = if held { super::drafts::CHOOSE_FIRST } else if blocked { "Try two isn't ready in this folder" } else { "Write a message to send" };
+            let send = icon_button(ui, icon::ARROW_UP, label, true, can_send && !blocked)
                 .on_hover_text(label)
                 .on_disabled_hover_text(why);
-            if send.clicked() {
+            if !self.send_menu(ui, t, &send, can_send && !blocked) && send.clicked() {
                 self.send();
             }
             hint = Some((send_key, "to send"));
@@ -1719,7 +1868,7 @@ impl App {
             self.focus_composer = true;
             ui.ctx().request_repaint();
         }
-        if t.is_none() {
+        if t.is_none() && !self.no_project() {
             self.issues_button(ui);
         }
         let (tip, glyph) = if *preview { ("Back to editing", icon::PENCIL_SIMPLE) } else { ("Preview Markdown", icon::EYE) };
@@ -1735,9 +1884,11 @@ impl App {
 
     fn footer_controls(&mut self, ui: &mut Ui, t: Option<&Thread>) {
         if let Some(t) = t {
-            let mut choice = shown_choice(&self.core.lock(), t);
-            ui.add_enabled_ui(!t.busy(), |ui| self.pick_for(ui, &mut choice, true)).response.on_disabled_hover_text("Change the model after this turn");
-            self.apply_choice(t, &choice);
+            let shown = self.thread_choice(t);
+            let mut choice = shown.clone();
+            self.pick_for(ui, &mut choice, Approve::Thread(&t.id));
+            self.effort_note_ui(ui, draft_id().with(&t.id));
+            self.keep_choice(t, &shown, &choice);
             self.checks_chip(ui, t);
             if ui.available_width() >= 48.0 && let Some(cwd) = t.cwd.as_deref().filter(|c| c.contains("/.leo/worktrees/")) {
                 let branch = self.core.lock().branch_of(cwd);
@@ -1745,7 +1896,9 @@ impl App {
                 ui.add(egui::Label::new(tag(&branch)).truncate());
             }
         } else {
-            self.model_picker(ui);
+            self.project_picker(ui);
+            self.model_menu(ui, Approve::Draft, &Provider::ALL);
+            self.effort_note_ui(ui, draft_id().with(self.draft_key().unwrap_or_default()));
             if !self.can_copy() {
                 self.second = None;
                 self.project_pills(ui, false);
@@ -1790,9 +1943,49 @@ impl App {
             let toggle = toggle_button(ui, icon::COLUMNS, "Try two: ask two models and keep the better answer", "", both);
             self.hot.insert("try-two", toggle.rect);
             if toggle.clicked() {
-                self.second = (!both).then(|| self.default_second());
+                (self.second, self.second_picks) = ((!both).then(|| self.default_second()), None);
             }
             self.project_pills(ui, worktree);
+        }
+    }
+
+    fn project_picker(&mut self, ui: &mut Ui) {
+        let own = self.project.clone().unwrap_or_default();
+        let (name, projects) = {
+            let st = self.core.lock();
+            let projects: Vec<(String, String)> = st.projects.iter().filter(|p| !p.archived).map(|p| (p.id.clone(), st.full_name(p))).collect();
+            (st.project(&own).map_or_else(|| NO_PROJECT.to_string(), |p| st.full_name(p)), projects)
+        };
+        let short = if name.chars().count() > 22 { name.chars().take(21).chain(['…']).collect() } else { name.clone() };
+        let glyph = if own.is_empty() { icon::FOLDER_DASHED } else { icon::FOLDER };
+        let content = (ico(glyph).size(14.0).color(p().muted), RichText::new(short).color(p().muted), ico(icon::CARET_DOWN).size(12.0).color(p().muted));
+        let pill = ui.add(egui::Button::new(content).frame_when_inactive(false).corner_radius(8));
+        pill.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Project: {name}")));
+        self.hot.insert("project-picker", pill.rect);
+        let pill = pill.on_hover_text(if own.is_empty() { "Works in its own empty folder and always asks first".into() } else { format!("Starts in {name}") });
+        let mut picked = None;
+        egui::Popup::menu(&pill).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            menu_list(ui);
+            let lead = |glyph| Some(ico(glyph).size(14.0).color(p().muted).into());
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for (id, name) in &projects {
+                    if menu_choice(ui, lead(icon::FOLDER), name, "", *id == own).clicked() {
+                        picked = Some(id.clone());
+                    }
+                }
+            });
+            if !projects.is_empty() {
+                ui.separator();
+            }
+            if menu_choice(ui, lead(icon::FOLDER_DASHED), NO_PROJECT, "", own.is_empty()).clicked() {
+                picked = Some(String::new());
+            }
+            if picked.is_some() {
+                ui.close();
+            }
+        });
+        if let Some(id) = picked {
+            self.start_in(id);
         }
     }
 
@@ -1832,47 +2025,137 @@ impl App {
     }
 
     /// The picker edits the draft's choice, so it borrows those fields and gives them back.
-    pub(super) fn pick_for(&mut self, ui: &mut Ui, choice: &mut Choice, approvals: bool) {
-        self.pick_from(ui, choice, approvals, &Provider::ALL);
+    pub(super) fn pick_for(&mut self, ui: &mut Ui, choice: &mut Choice, approve: Approve) {
+        self.pick_from(ui, choice, approve, &Provider::ALL);
     }
 
-    pub(super) fn pick_from(&mut self, ui: &mut Ui, choice: &mut Choice, approvals: bool, allowed: &[Provider]) {
+    pub(super) fn pick_from(&mut self, ui: &mut Ui, choice: &mut Choice, approve: Approve, allowed: &[Provider]) {
         let swap = |app: &mut Self, choice: &mut Choice| {
             std::mem::swap(&mut app.provider, &mut choice.0);
             std::mem::swap(&mut app.model, &mut choice.1);
             std::mem::swap(&mut app.effort, &mut choice.2);
         };
         swap(self, choice);
-        self.model_menu(ui, approvals, allowed);
+        self.model_menu(ui, approve, allowed);
         swap(self, choice);
     }
 
+    pub(super) fn thread_choice(&self, t: &Thread) -> Choice {
+        match &self.effort_pick {
+            Some((thread, choice, _)) if *thread == t.id => choice.clone(),
+            _ => shown_choice(&self.core.lock(), t),
+        }
+    }
+
+    pub(super) fn keep_choice(&mut self, t: &Thread, shown: &Choice, choice: &Choice) {
+        if choice != shown {
+            self.effort_pick.take_if(|(thread, ..)| *thread == t.id);
+            self.apply_choice(t, choice);
+        }
+    }
+
+    pub(super) fn think(&mut self, ctx: &egui::Context, edit_id: egui::Id, busy: bool, ultracode: bool, choice: &Choice) -> Option<Choice> {
+        let more = self.keys.consume(ctx, Action::ThinkMore);
+        if !more && !self.keys.consume(ctx, Action::ThinkLess) {
+            return None;
+        }
+        if choice.1 == AUTO || busy || ultracode {
+            let note = if choice.1 == AUTO { "Auto picks this" } else if busy { "Change this after the current turn" } else { "Ultracode is on. Pick a level to leave it" };
+            self.effort_note = Some((edit_id, note, Instant::now()));
+            return None;
+        }
+        let efforts = self.core.lock().efforts(choice.0, &choice.1);
+        let at = efforts.iter().position(|effort| *effort == choice.2)?;
+        let next = efforts.get(if more { at + 1 } else { at.checked_sub(1)? })?;
+        Some((choice.0, choice.1.clone(), next.clone()))
+    }
+
+    pub(super) fn pick_effort(&mut self, t: Option<&Thread>, next: Choice, choice: &mut Choice) {
+        if let Some(t) = t {
+            if self.effort_pick.as_ref().is_some_and(|(thread, ..)| *thread != t.id) {
+                self.settle_effort();
+            }
+            self.effort_pick = Some((t.id.clone(), next.clone(), Instant::now()));
+        }
+        *choice = next;
+    }
+
+    pub(super) fn tick_effort(&mut self, ctx: &egui::Context) {
+        let Some((_, _, at)) = &self.effort_pick else { return };
+        match EFFORT_SETTLES.checked_sub(at.elapsed()) {
+            Some(left) if !left.is_zero() => ctx.request_repaint_after(left),
+            _ => self.settle_effort(),
+        }
+    }
+
+    pub(super) fn settle_effort(&mut self) {
+        let Some((thread, choice, _)) = self.effort_pick.take() else { return };
+        let listed = self.core.lock().thread(&thread).map(Thread::list_entry);
+        if let Some(t) = listed {
+            self.apply_choice(&t, &choice);
+        }
+    }
+
+    pub(super) fn effort_note_ui(&mut self, ui: &Ui, edit_id: egui::Id) {
+        let Some((_, note, at)) = self.effort_note.filter(|(owner, ..)| *owner == edit_id) else { return };
+        let Some(left) = EFFORT_NOTE.checked_sub(at.elapsed()).filter(|left| !left.is_zero()) else {
+            self.effort_note = None;
+            return;
+        };
+        ui.ctx().request_repaint_after(left);
+        let Some(chip) = self.hot.get("model-chip") else { return };
+        egui::Area::new(edit_id.with("effort-note"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(chip.left_top() - egui::vec2(0.0, 6.0))
+            .constrain_to(ui.ctx().content_rect().shrink(8.0))
+            .interactable(false)
+            .fade_in(false)
+            .show(ui.ctx(), |ui| {
+                Frame::popup(ui.style()).inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(note).size(13.0).color(p().muted)).extend());
+                });
+            });
+    }
+
     pub(super) fn apply_choice(&self, t: &Thread, choice: &Choice) -> bool {
-        let shown = shown_choice(&self.core.lock(), t);
+        let (shown, unset) = {
+            let st = self.core.lock();
+            let t = st.thread(&t.id).unwrap_or(t);
+            (shown_choice(&st, t), t.effort.is_none())
+        };
         if *choice == shown || (choice.1 == AUTO && shown.1 == AUTO) {
             return true;
         }
         // An untouched effort stays the provider's default rather than becoming the "high" shown for it.
-        let keep = t.effort.is_none() && choice.2 == shown.2;
+        let keep = unset && choice.2 == shown.2;
         self.core.set_model(&t.id, choice.0, &choice.1, (!keep).then_some(choice.2.as_str()))
     }
 
     pub(super) fn default_second(&self) -> (Provider, String, String) {
         let st = self.core.lock();
-        let provider = Provider::ALL.into_iter().find(|&p| p != self.provider && st.settings.prefs(p).enabled).unwrap_or(self.provider);
-        let prefs = st.settings.prefs(provider);
-        let listed: Vec<String> = match provider {
-            Provider::Claude => CLAUDE_MODELS.iter().map(|m| m.0.into()).collect(),
-            Provider::Codex => st.codex_models.iter().map(|m| m.0.clone()).collect(),
-            Provider::Agy if st.agy_models.is_empty() => AGY_MODELS.iter().map(|m| m.0.into()).collect(),
-            Provider::Copilot => crate::copilot::models(&st).into_iter().map(|m| m.0).collect(),
-        Provider::Agy => st.agy_models.iter().map(|m| m.0.clone()).collect(),
+        let pick = |provider: Provider, fits: &dyn Fn(&str) -> bool| {
+            let listed: Vec<String> = match provider {
+                Provider::Claude => CLAUDE_MODELS.iter().map(|m| m.0.into()).collect(),
+                Provider::Codex => st.codex_models.iter().map(|m| m.0.clone()).collect(),
+                Provider::Copilot => crate::copilot::models(&st).into_iter().map(|m| m.0).collect(),
+                Provider::Agy if st.agy_models.is_empty() => AGY_MODELS.iter().map(|m| m.0.into()).collect(),
+                Provider::Agy => st.agy_models.iter().map(|m| m.0.clone()).collect(),
+            };
+            std::iter::once(st.settings.prefs(provider).model.clone()).chain(listed).find(|m| !m.is_empty() && *m != self.model && !st.settings.left_out(provider, m) && fits(m))
         };
-        let model = std::iter::once(prefs.model.clone())
-            .chain(listed)
-            .find(|m| !m.is_empty() && *m != self.model)
-            .unwrap_or_else(|| "default".into());
-        let effort = if prefs.effort.is_empty() { self.effort.clone() } else { prefs.effort.clone() };
+        let maker = crate::core::model_maker;
+        let other_family = |m: &str| maker(m).is_some() && maker(m) != maker(&self.model);
+        let same = (self.provider == Provider::Copilot).then(|| pick(Provider::Copilot, &other_family)).flatten();
+        let (provider, model) = same.map_or_else(
+            || {
+                let provider = Provider::ALL.into_iter().find(|&p| p != self.provider && st.settings.prefs(p).enabled).unwrap_or(self.provider);
+                (provider, pick(provider, &|_| true).unwrap_or_else(|| "default".into()))
+            },
+            |model| (Provider::Copilot, model),
+        );
+        let saved = &st.settings.prefs(provider).effort;
+        let effort = st.fit_effort(provider, &model, if saved.is_empty() { &self.effort } else { saved });
         (provider, model, effort)
     }
 
@@ -1886,7 +2169,7 @@ impl App {
                 std::mem::swap(&mut app.effort, &mut second.2);
             };
             swap(self);
-            ui.push_id("second-model", |ui| self.model_picker(ui));
+            ui.push_id("second-model", |ui| self.model_menu(ui, Approve::Second, &Provider::ALL));
             swap(self);
         });
         self.second = Some(second);
@@ -1937,7 +2220,7 @@ impl App {
     fn continue_chip(&self, ui: &mut Ui, t: &Thread) {
         let dismissed = ui.make_persistent_id(("dismissed-continue", &t.id));
         // shortcut: item order cannot say if a worker finished after the lead's last item, so a trailing Child or Tool row stands in.
-        let waiting = matches!(t.items.last().map(|i| &i.kind), Some(Kind::Child { .. } | Kind::Tool));
+        let waiting = matches!(t.last_own_item().map(|i| &i.kind), Some(Kind::Child { .. } | Kind::Tool));
         if t.status != Status::Idle || !waiting || ui.data(|d| d.get_temp::<u64>(dismissed)) == Some(t.turn) {
             return;
         }
@@ -2015,7 +2298,12 @@ impl App {
     /// Up in an empty composer recalls earlier prompts of this thread, Down goes forward.
     fn prompt_history(&mut self, ui: &mut Ui, t: &Thread, edit_id: egui::Id) {
         let (at, back) = recall(ui, t, &expand_pastes(&self.draft, &self.pastes));
-        let press = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        let press = |key| {
+            ui.input_mut(|i| {
+                let shifted = i.events.iter().any(|event| matches!(event, egui::Event::Key { key: k, pressed: true, modifiers, .. } if *k == key && modifiers.shift));
+                !shifted && i.consume_key(egui::Modifiers::NONE, key)
+            })
+        };
         let next = if (back > 0 || self.draft.is_empty()) && press(Key::ArrowUp) {
             back + 1
         } else if back > 0 && press(Key::ArrowDown) {
@@ -2051,6 +2339,16 @@ impl App {
         texts.push(std::mem::take(&mut self.draft));
         texts.retain(|text| !text.trim().is_empty());
         self.draft = texts.join("\n");
+        self.caret_at_end = true;
+    }
+
+    pub(super) fn back_to_draft(&mut self, thread: &str, text: &str, images: Vec<String>) {
+        let text = fold_data(text, &mut self.pastes);
+        self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
+        for path in images.into_iter().map(PathBuf::from) {
+            add_image(thread, path);
+        }
+        (self.focus_composer, self.caret_at_end) = (true, true);
     }
 
     fn queued_messages(&mut self, ui: &mut Ui, t: &Thread, height: f32) {
@@ -2080,15 +2378,7 @@ impl App {
                     ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
                         ui.set_min_size(size);
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        let button = |ui: &mut Ui, content: egui::Button<'_>, name: &'static str, blocked: Option<&str>| {
-                            let enabled = blocked.is_none();
-                            let response = ui
-                                .add_enabled(enabled, content.small().frame_when_inactive(false).min_size(egui::Vec2::splat(24.0)))
-                                .on_hover_text(name)
-                                .on_disabled_hover_text(blocked.unwrap_or_default());
-                            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
-                            response.clicked()
-                        };
+                        let button = queue_button;
                         let glyph = |g: &str| egui::Button::new(ico(g).color(p().faint));
                         if close_button(ui, "Remove from the queue", true, 24.0).clicked() {
                             removed = true;
@@ -2096,12 +2386,7 @@ impl App {
                         if button(ui, glyph(icon::PENCIL_SIMPLE), "Edit in the composer", None)
                             && let Some((text, images)) = self.core.unqueue(&t.id, index, text, images)
                         {
-                            let text = fold_data(&text, &mut self.pastes);
-                            self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
-                            for path in images.into_iter().map(PathBuf::from) {
-                                add_image(&t.id, path);
-                            }
-                            self.focus_composer = true;
+                            self.back_to_draft(&t.id, &text, images);
                         }
                         let send = egui::Button::new((ico(icon::ARROW_UP).color(p().muted), RichText::new("Send now").size(13.0).color(p().muted)));
                         if button(ui, send, "Send now", blocked)
@@ -2136,10 +2421,67 @@ impl App {
         });
     }
 
-    fn failure_banner(&self, ui: &mut Ui, t: &Thread, height: f32) {
+    fn mend(&self, t: &Thread, notice: &Item) -> Option<Mend> {
+        let missing = crate::core::provider_missing(&notice.text);
+        let moved = t.items.iter().rev().take_while(|i| !std::ptr::eq(*i, notice)).any(|i| super::thread::model_switch_notice(&i.text));
+        if moved || !missing && !crate::core::signed_out(&notice.text) {
+            return None;
+        }
+        if self.sign_in.back.contains(&(t.id.clone(), t.turn)) {
+            return Some(Mend::In { waits: t.provider == Provider::Codex && self.core.codex_stale() });
+        }
+        let open = self.terminal_cmd.is_some() || !self.auth_shells.is_empty();
+        if let Some((_, install)) = self.sign_in.job.filter(|(provider, _)| *provider == t.provider) {
+            return Some(if open { Mend::Running { install } } else { Mend::Checking });
+        }
+        if missing && !self.provider_found(t.provider).is_some_and(|info| info.installed) {
+            return Some(Mend::Missing { other: open });
+        }
+        Some(Mend::Out { other: open, half: self.sign_in.half == Some(t.provider) })
+    }
+
+    fn start_mending(&mut self, provider: Provider, install: bool) {
+        if install {
+            self.start_provider_install(provider);
+        } else {
+            let path = self.core.lock().settings.prefs(provider).path.clone();
+            let binary = self.provider_found(provider).and_then(|info| info.binary);
+            self.start_provider_sign_in(provider, binary.as_deref(), &path);
+        }
+        if let Some(command) = &mut self.terminal_cmd {
+            command.push_str(if install { " && exit 0" } else { "; exit 0" });
+            (self.sign_in.job, self.sign_in.seen, self.sign_in.half) = (Some((provider, install)), false, None);
+        }
+    }
+
+    pub(super) fn follow_sign_in(&mut self) {
+        let Some((provider, install)) = self.sign_in.job.filter(|_| self.terminal_cmd.is_none()) else { return };
+        if !self.auth_shells.is_empty() {
+            self.sign_in.seen = true;
+            return;
+        }
+        if !self.sign_in.seen {
+            self.sign_in.job = None;
+            return;
+        }
+        let Some(info) = self.provider_found(provider) else { return };
+        self.sign_in.job = None;
+        if info.signed_in {
+            let st = self.core.lock();
+            self.sign_in.back.extend(st.threads.iter().filter(|t| t.provider == provider && t.status == Status::Failed).map(|t| (t.id.clone(), t.turn)));
+            drop(st);
+            self.core.signed_back_in(provider);
+        } else if !install {
+            self.sign_in.half = Some(provider);
+        }
+    }
+
+    fn failure_banner(&mut self, ui: &mut Ui, t: &Thread, height: f32) {
         let Some(notice) = shown_failure(ui, t) else { return };
         let dismiss = dismissed_failure(t);
         let spent = crate::core::usage_spent(&notice.text);
+        let mend = if spent { None } else { self.mend(t, notice) };
+        let mut act = None;
         let (title, detail) = if spent {
             let detail = t.resume_at.map_or_else(|| notice.text.clone(), |at| {
                 let wait = at.saturating_sub(crate::core::unix_now());
@@ -2151,6 +2493,16 @@ impl App {
                 }
             });
             (format!("{} is out of usage", super::limits::plan_name(t.provider)), detail)
+        } else if let Some(mend) = mend {
+            let name = t.provider.spoken();
+            match mend {
+                Mend::Out { half, .. } => (format!("{name} is signed out"), if half { "Sign-in did not finish" } else { "" }.into()),
+                Mend::Missing { .. } => (format!("{name} is not installed"), String::new()),
+                Mend::Running { install: true } => (format!("Installing {name}"), String::new()),
+                Mend::Running { install: false } => (format!("{name} is signed out"), "Finish signing in below".into()),
+                Mend::Checking => ("Checking…".into(), String::new()),
+                Mend::In { .. } => (format!("{name} is signed in"), String::new()),
+            }
         } else {
             let (title, detail) = failure_copy(&notice.text);
             (title.into(), detail.into())
@@ -2158,15 +2510,25 @@ impl App {
         card(p().raised).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
-                let (glyph, color) = if spent { (icon::CLOCK, p().warn) } else { (icon::WARNING_CIRCLE, p().bad) };
-                ui.label(ico(glyph).color(color));
+                let (glyph, color) = match mend {
+                    Some(Mend::In { .. }) => (icon::CHECK_CIRCLE, p().good),
+                    _ if spent => (icon::CLOCK, p().warn),
+                    _ if notice.text.contains("closed during this turn") => (icon::CLOCK, p().muted),
+                    _ => (icon::WARNING_CIRCLE, p().bad),
+                };
+                if mend.is_some_and(|m| !matches!(m, Mend::In { .. })) {
+                    ui.add(provider_logo(t.provider, 16.0));
+                } else {
+                    ui.label(ico(glyph).color(color));
+                }
                 egui::ScrollArea::vertical().id_salt(("failure-text", &t.id, t.turn)).max_height(height).min_scrolled_height(0.0).show(
                     ui,
                     |ui| {
                         let mut copy = egui::text::LayoutJob::default();
-                        copy.append(&title, 0.0, egui::TextFormat::simple(medium(14.0), p().text));
-                        copy.append("  ", 0.0, egui::TextFormat::simple(writing(13.0), p().muted));
-                        copy.append(&detail, 0.0, egui::TextFormat::simple(writing(13.0), p().muted));
+                        let middle = |font, color| egui::TextFormat { valign: Align::Center, ..egui::TextFormat::simple(font, color) };
+                        copy.append(&title, 0.0, middle(medium(14.0), p().text));
+                        copy.append("  ", 0.0, middle(writing(13.0), p().muted));
+                        copy.append(&detail, 0.0, middle(writing(13.0), p().muted));
                         ui.add(egui::Label::new(copy).wrap());
                     },
                 );
@@ -2214,13 +2576,15 @@ impl App {
                             let effort = if effort.is_empty() { fallback_effort } else { Some(effort.as_str()) };
                             self.core.switch_provider(&t.id, provider, model, effort);
                         }
-                        if !switches && request.is_some() && ui.add(primary_button("Retry")).clicked() {
+                        if let Some(mend) = mend {
+                            act = mend_buttons(ui, mend, t.provider, request.is_some());
+                        } else if !switches && request.is_some() && ui.add(primary_button("Retry")).clicked() {
                             retry();
                         }
                         if t.resume_at.is_some() && ui.button("Cancel resume").on_hover_text("Do not send again after the reset").clicked() {
                             self.core.cancel_resume(&t.id);
                         }
-                        if ui.add(egui::Button::new("Dismiss").frame_when_inactive(false)).clicked() {
+                        if !matches!(mend, Some(Mend::Checking)) && ui.add(egui::Button::new("Dismiss").frame_when_inactive(false)).clicked() {
                             ui.data_mut(|d| d.insert_temp(dismiss, t.turn));
                             ui.ctx().request_repaint();
                         }
@@ -2228,10 +2592,99 @@ impl App {
                 });
             });
         });
+        match act {
+            Some(MendAct::Start { install }) => self.start_mending(t.provider, install),
+            Some(MendAct::Stop) => {
+                self.sign_in.job = None;
+                self.stop_sign_in();
+            }
+            Some(MendAct::Retry) => {
+                self.sign_in.half = None;
+                if let Some((text, attached)) = crate::core::unfinished_request(t) {
+                    self.core.send_with(&t.id, &text, attached.iter().map(PathBuf::from).collect());
+                }
+            }
+            None => {}
+        }
     }
 }
 
-fn image_preview(ui: &mut Ui, id: egui::Id, name: &str, path: &Path, texture: Option<egui::load::SizedTexture>, loading: bool) {
+#[derive(Default)]
+pub(super) struct SignIn {
+    job: Option<(Provider, bool)>,
+    seen: bool,
+    half: Option<Provider>,
+    back: HashSet<(String, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mend {
+    Out { other: bool, half: bool },
+    Missing { other: bool },
+    Running { install: bool },
+    Checking,
+    In { waits: bool },
+}
+
+enum MendAct {
+    Start { install: bool },
+    Stop,
+    Retry,
+}
+
+fn mend_buttons(ui: &mut Ui, mend: Mend, provider: Provider, can_retry: bool) -> Option<MendAct> {
+    let mut act = None;
+    let mut retry = |ui: &mut Ui, primary: bool, enabled: bool| {
+        if !can_retry {
+            return;
+        }
+        let button = if primary { primary_button("Retry") } else { secondary_button("Retry") };
+        if ui.add_enabled(enabled, button).on_disabled_hover_text("Waits until Codex is idle").clicked() {
+            act = Some(MendAct::Retry);
+        }
+    };
+    match mend {
+        Mend::Out { other, .. } => {
+            let sign = ui.add_enabled(!other, primary_button("Sign in"))
+                .on_hover_text("Runs its own sign-in in the terminal")
+                .on_disabled_hover_text("Finish the one in the terminal first");
+            retry(ui, false, true);
+            if sign.clicked() {
+                act = Some(MendAct::Start { install: false });
+            }
+        }
+        Mend::Missing { other } => {
+            let install = ui.add_enabled(!other, primary_button("Install"))
+                .on_hover_text(format!("Runs in the terminal: {}", super::settings::install_command(provider)))
+                .on_disabled_hover_text("Finish the one in the terminal first");
+            retry(ui, false, true);
+            if install.clicked() {
+                act = Some(MendAct::Start { install: true });
+            }
+        }
+        Mend::Running { .. } => {
+            if ui.add(secondary_button("Stop")).on_hover_text("Stop and close the terminal").clicked() {
+                act = Some(MendAct::Stop);
+            }
+        }
+        Mend::Checking => {
+            ui.add_enabled(false, secondary_button("Sign in"));
+            if can_retry {
+                ui.add_enabled(false, secondary_button("Retry"));
+            }
+        }
+        Mend::In { waits } => retry(ui, true, !waits),
+    }
+    act
+}
+
+pub(super) fn open_in_preview(path: &Path) {
+    let path = path.to_owned();
+    std::thread::spawn(move || { let _ = std::process::Command::new("open").args(["-a", "Preview"]).arg(path).status(); });
+}
+
+fn image_preview(ui: &mut Ui, id: egui::Id, name: &str, path: &Path, texture: Option<egui::load::SizedTexture>, loading: bool, may_draw: bool) -> bool {
+    let mut draw = false;
     if ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
         let modal = egui::Modal::new(id).show(ui.ctx(), |ui| {
             if let Some(source) = texture {
@@ -2246,9 +2699,12 @@ fn image_preview(ui: &mut Ui, id: egui::Id, name: &str, path: &Path, texture: Op
             }
             ui.horizontal(|ui| {
                 ui.label(name);
+                if may_draw && texture.is_some() && ui.button("Draw").clicked() {
+                    draw = true;
+                    ui.close();
+                }
                 if cfg!(target_os = "macos") && ui.button("Open in Preview").clicked() {
-                    let path = path.to_owned();
-                    std::thread::spawn(move || { let _ = std::process::Command::new("open").args(["-a", "Preview"]).arg(path).status(); });
+                    open_in_preview(path);
                 }
                 if ui.button("Close").clicked() {
                     ui.close();
@@ -2260,6 +2716,7 @@ fn image_preview(ui: &mut Ui, id: egui::Id, name: &str, path: &Path, texture: Op
         }
     }
     linger(ui.ctx(), id);
+    draw
 }
 
 fn dismissed_failure(t: &Thread) -> egui::Id {
@@ -2268,7 +2725,9 @@ fn dismissed_failure(t: &Thread) -> egui::Id {
 
 fn failure_copy(text: &str) -> (&str, &str) {
     let low = text.to_ascii_lowercase();
-    if ["stream ended", "disconnect", "connection closed", "connection failed", "stopped during this turn", "exited unexpectedly"]
+    if let Some((_, next)) = text.split_once("closed during this turn. ") {
+        ("Leo closed while this was working", next)
+    } else if ["stream ended", "disconnect", "connection closed", "connection failed", "stopped during this turn", "exited unexpectedly"]
         .iter().any(|phrase| low.contains(phrase))
     {
         ("The reply was cut off", "the connection closed before it finished")
@@ -2281,7 +2740,11 @@ pub(super) fn shown_failure<'a>(ui: &Ui, t: &'a Thread) -> Option<&'a Item> {
     if t.status != Status::Failed || ui.data(|d| d.get_temp::<u64>(dismissed_failure(t))) == Some(t.turn) {
         return None;
     }
-    t.items.iter().rev().find(|item| item.kind == Kind::Notice && !super::thread::model_switch_notice(&item.text) && !super::thread::resume_notice(item))
+    failure_notice(t)
+}
+
+pub(super) fn failure_notice(t: &Thread) -> Option<&Item> {
+    t.items.iter().rev().find(|item| item.kind == Kind::Notice && item.peer.is_none() && !super::thread::model_switch_notice(&item.text) && !super::thread::resume_notice(item))
 }
 
 #[cfg(test)]
@@ -2289,11 +2752,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn try_two_offers_a_copilot_model_from_another_family() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let models = ["copilot:auto", "copilot:claude-opus-5", "copilot:claude-sonnet-5", "copilot:gpt-5.5", "copilot:gemini-3-pro"];
+        app.core.update(|st| {
+            let mut account = crate::copilot::tests::spent_but_paid();
+            account.models = models.map(|m| (m.to_string(), m.to_string())).to_vec();
+            st.copilot = Some(account);
+            st.settings.copilot.model = "copilot:claude-opus-5".into();
+        });
+        app.provider = Provider::Copilot;
+        for (first, second) in [
+            ("copilot:claude-opus-5", "copilot:gpt-5.5"),
+            ("copilot:claude-sonnet-5", "copilot:gpt-5.5"),
+            ("copilot:gpt-5.5", "copilot:claude-opus-5"),
+            ("copilot:auto", "copilot:claude-opus-5"),
+        ] {
+            app.model = first.into();
+            let (provider, model, _) = app.default_second();
+            assert_eq!((provider, model.as_str()), (Provider::Copilot, second), "{first}");
+        }
+        app.core.update(|st| st.copilot = None);
+        app.model = "copilot:claude-opus-5".into();
+        assert_ne!(app.default_second().0, Provider::Copilot);
+        app.provider = Provider::Claude;
+        app.model = "claude-opus-5-6".into();
+        assert_ne!(app.default_second().0, Provider::Claude);
+    }
+
+    #[test]
     fn a_failure_banner_is_only_as_tall_as_its_words_and_buttons() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
         let lock = store.lock().unwrap();
-        let app = App::new(Core::new(store, || {}), lock, Default::default());
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
         let project = app.core.open_project(dir.0.to_str().unwrap());
         let id = app.core.new_thread(&project, Provider::Claude, "claude-opus-5-6", None);
         app.core.edit(&id, |t| {
@@ -2319,10 +2814,73 @@ mod tests {
     }
 
     #[test]
+    fn a_signed_out_agent_is_fixed_from_the_failed_thread() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(dir.0.to_str().unwrap());
+        let failed = |app: &App, provider: Provider, why: &str| {
+            let id = app.core.new_thread(&project, provider, "default", None);
+            app.core.edit(&id, |t| {
+                t.items.extend([Item::new(Kind::User, "Add the tests."), Item::new(Kind::Notice, why)]);
+                (t.status, t.turn) = (Status::Failed, 1);
+            });
+            id
+        };
+        let mend = |app: &App, id: &str| {
+            let t = app.core.lock().thread(id).unwrap().clone();
+            app.mend(&t, t.items.last().unwrap())
+        };
+        for (provider, why) in [
+            (Provider::Claude, "Claude is signed out. Sign in from Settings, then send again: API Error: 401"),
+            (Provider::Codex, "unexpected status 401 Unauthorized"),
+            (Provider::Agy, "Antigravity is not signed in. Run `agy` in a terminal and sign in, then send again"),
+            (Provider::Copilot, "Copilot is signed out. Run copilot login on this Mac."),
+        ] {
+            let id = failed(&app, provider, why);
+            assert_eq!(mend(&app, &id), Some(Mend::Out { other: false, half: false }), "{why}");
+        }
+        for why in ["API Error: 500 broke", "connection failed: login page", "You've hit your usage limit"] {
+            let id = failed(&app, Provider::Claude, why);
+            assert_eq!(mend(&app, &id), None, "{why}");
+        }
+        let gone = failed(&app, Provider::Claude, "`claude` was not found on your PATH. Install it and sign in, then send again");
+        assert_eq!(mend(&app, &gone), Some(Mend::Missing { other: false }));
+
+        let [one, two] = [(); 2].map(|()| failed(&app, Provider::Claude, "Claude is signed out."));
+        let found = |signed_in| {
+            let mut info = ProviderInfo::default();
+            (info.installed, info.signed_in) = (true, signed_in);
+            Some(Arc::new(Mutex::new(Some(Provider::ALL.map(|_| info.clone())))))
+        };
+        let finish = |app: &mut App, signed_in| {
+            app.start_mending(Provider::Claude, false);
+            assert_eq!(app.terminal_cmd.take().as_deref(), Some("'claude' auth login; exit 0"));
+            app.auth_shells.insert(7);
+            app.follow_sign_in();
+            assert_eq!(mend(app, &one), Some(Mend::Running { install: false }));
+            app.auth_shells.clear();
+            app.providers = Some(Default::default());
+            app.follow_sign_in();
+            assert_eq!(mend(app, &one), Some(Mend::Checking));
+            app.providers = found(signed_in);
+            app.follow_sign_in();
+        };
+        finish(&mut app, false);
+        assert_eq!(mend(&app, &one), Some(Mend::Out { other: false, half: true }));
+        finish(&mut app, true);
+        assert!([&one, &two].iter().all(|id| mend(&app, id) == Some(Mend::In { waits: false })));
+        app.core.edit(&one, |t| t.turn = 2);
+        assert_eq!(mend(&app, &one), Some(Mend::Out { other: false, half: false }), "a new failure asks again");
+    }
+
+    #[test]
     fn failure_copy_explains_a_cut_off_reply_and_keeps_other_details() {
         for error in ["Claude stopped during this turn. Send again to continue", "stream ended (connection failed)", "Antigravity exited unexpectedly"] {
             assert_eq!(failure_copy(error), ("The reply was cut off", "the connection closed before it finished"));
         }
+        assert_eq!(failure_copy("Leo closed during this turn. Send again to continue"), ("Leo closed while this was working", "Send again to continue"));
         assert_eq!(failure_copy("API Error: 500 broke"), ("The request failed", "API Error: 500 broke"));
     }
 
@@ -2370,7 +2928,9 @@ mod tests {
 
         app.core.edit(&id, |t| t.last_turn_stopped = true);
         let stopped = app.core.lock().thread(&id).unwrap().clone();
+        assert!(!app.caret_at_end);
         app.restore_stopped_queue(&stopped);
+        assert!(app.caret_at_end);
         assert_eq!(app.draft, "first\nsecond\ntyping");
         assert!(app.core.lock().thread(&id).unwrap().queue.is_empty());
     }
@@ -2433,6 +2993,18 @@ mod tests {
         let broken = draft.replacen(&first, &shorter, 1);
         let expanded_broken = expand_pastes(broken.trim(), &pastes);
         assert_eq!(expanded_broken.matches("> line 20").count(), 1);
+    }
+
+    #[test]
+    fn a_terminal_chip_lands_at_the_cursor_and_never_inside_another() {
+        let (mut draft, mut pastes) = ("before after".to_string(), HashMap::new());
+        let at = place_chip(&mut draft, &mut pastes, 7, "Terminal · 2 lines", "> a\n> b".into());
+        let chip = format!("{} Terminal · 2 lines", icon::QUOTES);
+        assert_eq!(draft, format!("before \n\n{chip}\n\nafter"));
+        assert_eq!(draft.chars().skip(at).collect::<String>(), "after");
+        let inside = draft.chars().take_while(|c| *c != 'T').count() + 3;
+        place_chip(&mut draft, &mut pastes, inside, "Terminal · 2 lines", "> c".into());
+        assert_eq!(expand_pastes(&draft, &pastes), "before \n\n> a\n> b\n\n> c\n\nafter");
     }
 
     #[test]
@@ -2530,7 +3102,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let st = app.core.lock();
-        assert_eq!(st.thread(&id).unwrap().items.last().unwrap().detail, "- Which db?: postgres\n- Which extras?: sqlite, postgres");
+        assert_eq!(st.thread(&id).unwrap().items.last().unwrap().detail, "- Which db? postgres\n- Which extras? sqlite, postgres");
         assert_eq!(app.draft, "half typed");
     }
 
@@ -2629,6 +3201,170 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_key_holds_the_message_until_remove_or_keep() {
+        let key = "ghp_x7Qm2LpV9aTn4RkW8sYd";
+        let mut d = Draft::new(&[]);
+        d.app.pastes.insert("[Pasted 50 lines]".into(), format!("TOKEN={key}"));
+        d.typed("run [Pasted 50 lines]");
+        d.key(Key::Enter);
+        assert!(d.queue().is_empty());
+        d.frame(vec![]);
+        d.key(Key::Enter);
+        assert_eq!(d.app.draft, "run [Pasted 50 lines #2]");
+        assert!(d.queue().is_empty() && d.focused());
+        d.press(Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(d.app.draft, "run [Pasted 50 lines]");
+        d.press(Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+        d.key(Key::Enter);
+        assert_eq!(d.queue(), ["run TOKEN=[key removed]"]);
+
+        d.typed(&format!("use {key}"));
+        d.key(Key::Enter);
+        d.frame(vec![]);
+        d.press(Key::Tab, egui::Modifiers::SHIFT);
+        d.key(Key::Space);
+        assert_eq!(d.app.draft, format!("use {key}"));
+        d.key(Key::Enter);
+        assert_eq!(d.queue()[1], format!("use {key}"));
+        d.typed(&format!("again {key}"));
+        d.key(Key::Enter);
+        assert_eq!(d.queue().len(), 2);
+    }
+
+    #[test]
+    fn escape_on_the_key_question_goes_back_to_the_message() {
+        let mut d = Draft::new(&[]);
+        d.typed("use ghp_x7Qm2LpV9aTn4RkW8sYd");
+        d.key(Key::Enter);
+        d.frame(vec![]);
+        assert!(!d.focused());
+        d.key(Key::Escape);
+        d.frame(vec![]);
+        assert!(d.focused());
+        assert_eq!(d.app.core.lock().thread(&d.threads[0]).unwrap().status, Status::Running);
+    }
+
+    #[test]
+    fn shift_arrows_change_thinking_only_in_an_empty_box_and_once() {
+        let mut d = Draft::new(&[]);
+        let id = d.threads[0].clone();
+        d.app.core.edit(&id, |t| {
+            t.status = Status::Idle;
+            t.model = "claude-opus-5-6".into();
+            t.effort = Some("medium".into());
+            t.items.push(Item::new(Kind::User, "an old message"));
+        });
+        d.typed("");
+        let notices = |d: &Draft| d.app.core.lock().thread(&id).unwrap().items.iter().filter(|i| i.kind == Kind::Notice).count();
+        let effort = |d: &Draft| d.app.core.lock().thread(&id).unwrap().effort.clone();
+        for _ in 0..2 {
+            d.press(Key::ArrowUp, egui::Modifiers::SHIFT);
+        }
+        assert_eq!((d.app.draft.as_str(), effort(&d).as_deref(), notices(&d)), ("", Some("medium"), 0));
+        let thread = d.app.core.lock().thread(&id).cloned().unwrap();
+        assert_eq!(d.app.thread_choice(&thread).2, "xhigh");
+        d.press(Key::ArrowDown, egui::Modifiers::SHIFT);
+        d.app.settle_effort();
+        assert_eq!((effort(&d).as_deref(), notices(&d)), (Some("high"), 0));
+        for _ in 0..9 {
+            d.press(Key::ArrowUp, egui::Modifiers::SHIFT);
+        }
+        d.app.settle_effort();
+        assert_eq!(effort(&d).as_deref(), Some("max"));
+
+        d.key(Key::ArrowUp);
+        assert_eq!(d.app.draft, "an old message");
+        d.press(Key::ArrowUp, egui::Modifiers::SHIFT);
+        assert!(d.app.effort_pick.is_none());
+        assert_eq!(d.app.draft, "an old message");
+
+        d.app.core.edit(&id, |t| t.status = Status::Running);
+        d.typed("");
+        d.press(Key::ArrowDown, egui::Modifiers::SHIFT);
+        assert!(d.app.effort_pick.is_none());
+        assert_eq!(d.app.effort_note.map(|(_, note, _)| note), Some("Change this after the current turn"));
+    }
+
+    #[test]
+    fn a_right_click_on_a_typo_offers_fixes_and_escape_only_closes_them() {
+        let mut d = Draft::new(&[]);
+        super::super::spelling::teach(&d.app.spell, &["teh"]);
+        d.typed("teh button");
+        let menu = d.edit_id().with("spelling");
+        let click = |d: &mut Draft, pos: egui::Pos2, button| {
+            d.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                d.frame(vec![egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }]);
+            }
+        };
+        let text = d.ctx.read_response(d.edit_id()).unwrap().rect;
+        click(&mut d, text.left_top() + egui::vec2(120.0, 8.0), egui::PointerButton::Secondary);
+        assert!(!egui::Popup::is_id_open(&d.ctx, menu));
+        let typo = text.left_top() + egui::vec2(6.0, 8.0);
+        click(&mut d, typo, egui::PointerButton::Secondary);
+        assert!(egui::Popup::is_id_open(&d.ctx, menu));
+        d.key(Key::Escape);
+        d.frame(vec![]);
+        assert!(!egui::Popup::is_id_open(&d.ctx, menu) && d.focused());
+        assert_eq!(d.app.core.lock().thread(&d.threads[0]).unwrap().status, Status::Running);
+
+        click(&mut d, typo, egui::PointerButton::Secondary);
+        super::super::spelling::offer(&mut d.app.spell, "the");
+        d.frame(vec![]);
+        d.frame(vec![]);
+        let first = d.ctx.memory(|m| m.area_rect(menu)).unwrap().left_top() + egui::vec2(28.0, 20.0);
+        click(&mut d, first, egui::PointerButton::Primary);
+        assert_eq!(d.app.draft, "the button");
+        d.frame(vec![]);
+        assert_eq!(d.cursor(), 3);
+        d.press(Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(d.app.draft, "teh button");
+    }
+
+    #[test]
+    fn tab_takes_the_suggestion_without_sending_and_escape_only_hides_it() {
+        let mut d = Draft::new(&[]);
+        let id = d.threads[0].clone();
+        d.app.core.update(|st| st.settings.suggest_next = true);
+        let reply = |d: &mut Draft, turn: u64| {
+            d.app.core.edit(&id, |t| {
+                t.status = Status::Idle;
+                t.turn = turn;
+                t.items.push(Item::new(Kind::Assistant, "Done."));
+            });
+            d.app.draft.clear();
+            d.app.core.suggested(&id, turn, "Now add a test for it");
+            d.typed("");
+        };
+        let items = |d: &Draft| d.app.core.lock().thread(&id).unwrap().items.len();
+        reply(&mut d, 1);
+        d.key(Key::Tab);
+        assert_eq!((d.app.draft.as_str(), d.cursor(), d.focused()), ("Now add a test for it", 21, true));
+        assert!(d.queue().is_empty() && items(&d) == 1);
+        d.press(Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(d.app.draft, "");
+        d.key(Key::Tab);
+        assert_eq!(d.app.draft, "");
+
+        reply(&mut d, 2);
+        d.key(Key::Escape);
+        d.frame(vec![]);
+        assert!(d.focused());
+        d.key(Key::Tab);
+        assert_eq!(d.app.draft, "");
+
+        reply(&mut d, 3);
+        d.press(Key::Tab, egui::Modifiers::SHIFT);
+        d.frame(vec![]);
+        assert!(!d.focused() && d.app.draft.is_empty());
+
+        reply(&mut d, 4);
+        d.frame(vec![egui::Event::Text("x".into())]);
+        d.key(Key::Tab);
+        assert_eq!(d.app.draft.trim_end(), "x");
+    }
+
+    #[test]
     fn tab_accepts_a_plain_word_suggestion_and_shift_tab_does_not() {
         let mut d = Draft::new(&["zzprobe-alpha"]);
         d.typed("use zzpr");
@@ -2705,6 +3441,21 @@ mod tests {
         d.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "zzpr".into(), active_range_chars: None })]);
         d.key(Key::Tab);
         assert!(!d.app.draft.contains('/'), "{}", d.app.draft);
+    }
+
+    #[test]
+    fn dictated_text_arrives_once_and_the_next_return_sends_it() {
+        let mut d = Draft::new(&[]);
+        d.typed("say ");
+        let marked = |text: &str| egui::Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None });
+        let inserted = |text: &str| vec![marked(text), marked(""), egui::Event::Ime(egui::ImeEvent::Commit(text.into())), marked("")];
+        d.frame(inserted("hello"));
+        assert_eq!(d.app.draft, "say hello");
+        d.frame(inserted(" \n"));
+        d.frame(inserted("👍"));
+        assert_eq!(d.app.draft, "say hello \n👍");
+        d.key(Key::Enter);
+        assert_eq!(d.queue(), ["say hello \n👍"]);
     }
 
     #[test]
@@ -2856,6 +3607,42 @@ mod tests {
         d.frame(vec![]);
         tap(&mut d, Key::Enter, egui::Modifiers::COMMAND);
         assert!(matches!(core.lock().thread(&id).unwrap().items.iter().find(|i| i.id == long_id).unwrap().kind, Kind::Approval { answer: None, .. }));
+    }
+
+    #[test]
+    fn an_edit_with_hidden_lines_is_never_allowed_from_the_keyboard() {
+        let mut d = Draft::new(&["zzprobe-alpha"]);
+        let id = d.threads[0].clone();
+        let core = d.app.core.clone();
+        let _provider = crate::claude::tests::asking_proc(&core, &id, &["r1", "r2"]);
+        let mut ask = |request: &str, more: usize| {
+            let mut item = Item::new(Kind::Approval { request: request.into(), answer: None }, "Edit a file");
+            let file = crate::asked::File { path: ".env".into(), added: 1 + more, lines: vec!["+MAIL=weekly".into()], ..Default::default() };
+            item.diff = crate::asked::Edit { files: vec![file], more, reason: "This file can hold secrets.".into(), ..Default::default() }.saved();
+            let key = item.id.clone();
+            core.edit(&id, |t| {
+                t.status = Status::WaitingApproval;
+                t.items.push(item);
+            });
+            d.frame(vec![]);
+            d.frame(vec![]);
+            d.press(Key::Enter, egui::Modifiers::COMMAND);
+            d.frame(vec![egui::Event::Key { key: Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND }]);
+            let answered = || {
+                let st = core.lock();
+                let item = st.thread(&id).unwrap().items.iter().find(|i| i.id == key).cloned().unwrap();
+                matches!(item.kind, Kind::Approval { answer: Some(true), .. }).then_some(item.diff)
+            };
+            let deadline = std::time::Instant::now() + Duration::from_millis(if more > 0 { 200 } else { 5000 });
+            while answered().is_none() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let result = answered();
+            core.edit(&id, |t| t.items.retain(|i| i.id != key));
+            result
+        };
+        assert_eq!(ask("r1", 2310), None);
+        assert_eq!(ask("r2", 0), Some(String::new()));
     }
 
     #[test]

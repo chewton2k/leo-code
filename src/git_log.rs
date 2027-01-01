@@ -646,7 +646,7 @@ pub fn detail(cwd: &str, commit: &Commit) -> Result<Detail, String> {
             file.note = Some("No lines changed");
         }
         if let Some(diff) = found {
-            (file.lines, file.nums) = (diff.lines, diff.nums);
+            (file.lines, file.nums, file.blob) = (diff.lines, diff.nums, diff.blob);
         }
     }
     let mut detail = Detail { files, ..Default::default() };

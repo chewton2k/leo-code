@@ -1,6 +1,7 @@
 use crate::theme;
 use alacritty_terminal::grid::{Dimensions, Grid};
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::selection::{SelectionRange, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::vte::ansi::Color;
 use eframe::egui::{self, Event, Key, Modifiers, Ui};
@@ -16,12 +17,58 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const PHONE_HOLD: Duration = Duration::from_secs(4);
 const PHONE_SCROLLBACK: usize = 300;
 const PHONE_MAX_OPEN: usize = 16;
+const PICK_LINES: usize = 2_000;
+const PICK_BYTES: usize = 64 * 1024;
 const SPACERS: Flags = Flags::WIDE_CHAR_SPACER.union(Flags::LEADING_WIDE_CHAR_SPACER);
 
 struct Pty {
     backend: TerminalBackend,
     cell: (u16, u16),
     phone: Option<(Instant, u16, u16)>,
+    typed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Typing {
+    Done,
+    Starting,
+    Busy,
+    RunsLines,
+    Failed,
+}
+
+const SHELL_START: Duration = Duration::from_secs(3);
+const COMMAND_CAP: usize = 8 * 1024;
+
+pub fn command_in(lang: &str, code: &str) -> Option<Result<String, &'static str>> {
+    let lang = lang.to_ascii_lowercase();
+    if !matches!(lang.as_str(), "sh" | "bash" | "zsh" | "shell" | "console") || code.len() > COMMAND_CAP {
+        return None;
+    }
+    let code = code.replace("\r\n", "\n");
+    let prompted: Vec<&str> = code.lines().filter_map(|line| line.trim_start().strip_prefix("$ ")).collect();
+    let text = if lang == "console" && !prompted.is_empty() { prompted.join("\n") } else { code };
+    let text = text.trim_end_matches('\n');
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(if text.chars().any(hidden) { Err("Has hidden characters") } else { Ok(text.to_string()) })
+}
+
+fn hidden(c: char) -> bool {
+    c.is_control() && !matches!(c, '\t' | '\n')
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+}
+
+fn leaves_text(event: &Event) -> Option<bool> {
+    match event {
+        Event::Text(text) | Event::Ime(egui::ImeEvent::Commit(text)) => (!text.is_empty()).then_some(true),
+        Event::Paste(_) => Some(true),
+        Event::Key { key: Key::Enter, pressed: true, .. } => Some(false),
+        Event::Key { key: Key::C, pressed: true, modifiers, .. } if modifiers.ctrl && !modifiers.mac_cmd => Some(false),
+        Event::Key { key: Key::ArrowUp | Key::ArrowDown, pressed: true, .. } => Some(true),
+        _ => None,
+    }
 }
 
 type Live = Arc<Mutex<Pty>>;
@@ -138,7 +185,11 @@ impl Shared {
 
     pub fn input(&self, id: u64, bytes: Vec<u8>, from: &str) -> Option<bool> {
         let (_, live) = self.find(id)?;
-        lock(&live).backend.process_command(BackendCommand::Write(bytes));
+        {
+            let mut pty = lock(&live);
+            pty.typed = !matches!(bytes.last(), Some(b'\r' | b'\n' | 3));
+            pty.backend.process_command(BackendCommand::Write(bytes));
+        }
         Some(lock(&self.listed).iter_mut().find(|entry| entry.id == id).is_some_and(|entry| entry.typed_from.insert(from.to_string())))
     }
 
@@ -225,7 +276,59 @@ fn phone_lines(grid: &Grid<Cell>, mode: TerminalMode) -> (Vec<Vec<Run>>, Option<
     (lines, cursor)
 }
 
+pub struct Picked {
+    pub text: String,
+    pub clipped: bool,
+    pub anchor: Option<egui::Rect>,
+    pub pane: egui::Rect,
+    pub bar: Option<egui::Rect>,
+    pub opened: Instant,
+    pub frame: u64,
+}
+
+fn picked_text(grid: &Grid<Cell>, range: &SelectionRange) -> Option<(String, bool)> {
+    let first = range.start.line.0.max(-(grid.history_size() as i32));
+    let last = range.end.line.0.min(grid.screen_lines() as i32 - 1);
+    let from = first.max(last + 1 - PICK_LINES as i32);
+    let mut text = String::new();
+    for line in from..=last {
+        let mut row = String::new();
+        for column in (0..grid.columns()).filter(|column| range.contains(Point::new(Line(line), Column(*column)))) {
+            let cell = &grid[Line(line)][Column(column)];
+            if cell.flags.contains(Flags::HIDDEN) {
+                row.push(' ');
+            } else if !cell.flags.intersects(SPACERS) {
+                row.push(cell.c);
+                row.extend(cell.zerowidth().into_iter().flatten());
+            }
+        }
+        if grid[Line(line)][Column(grid.columns() - 1)].flags.contains(Flags::WRAPLINE) {
+            text.push_str(&row);
+        } else {
+            text.push_str(row.trim_end());
+            text.push('\n');
+        }
+    }
+    let cut = text.len().saturating_sub(PICK_BYTES);
+    let cut = (cut..=text.len()).find(|at| text.is_char_boundary(*at)).unwrap_or(0);
+    let kept = text[cut..].trim_end();
+    let start = kept.len() - kept.trim_start().len();
+    let start = kept[..start].rfind('\n').map_or(0, |at| at + 1);
+    (!kept.is_empty()).then(|| (kept[start..].to_string(), from > first || cut > 0))
+}
+
+fn picked_rect(grid: &Grid<Cell>, range: &SelectionRange, origin: egui::Pos2, cell: egui::Vec2) -> Option<egui::Rect> {
+    let offset = grid.display_offset() as i32;
+    let top = (range.start.line.0 + offset).max(0);
+    let bottom = (range.end.line.0 + offset).min(grid.screen_lines() as i32 - 1);
+    let (left, right) = if range.start.line == range.end.line { (range.start.column.0, range.end.column.0 + 1) } else { (0, grid.columns()) };
+    let at = |column: usize, line: i32| origin + egui::vec2(column as f32 * cell.x, line as f32 * cell.y);
+    (top <= bottom).then(|| egui::Rect::from_min_max(at(left, top), at(right, bottom + 1)))
+}
+
 pub struct Terminal {
+    pub picked: Option<Picked>,
+    pressing: bool,
     pub cwd: String,
     pub focused: bool,
     backend: Option<Live>,
@@ -248,11 +351,11 @@ impl Terminal {
             Ok(b) => (Some(Terminal::share(b)), None),
             Err(e) => (None, Some(format!("Could not start a shell: {e}"))),
         };
-        Terminal { cwd: cwd.to_string(), focused: true, backend, events, error, started_at }
+        Terminal { cwd: cwd.to_string(), focused: true, backend, events, error, started_at, picked: None, pressing: false }
     }
 
     fn share(backend: TerminalBackend) -> Live {
-        Arc::new(Mutex::new(Pty { backend, cell: (1, 1), phone: None }))
+        Arc::new(Mutex::new(Pty { backend, cell: (1, 1), phone: None, typed: false }))
     }
 
     /// Type a command into the shell, as if the user had.
@@ -260,6 +363,27 @@ impl Terminal {
         if let Some(pty) = &self.backend {
             lock(pty).backend.process_command(BackendCommand::Write(format!("{command}\n").into_bytes()));
         }
+    }
+
+    pub fn type_in(&self, text: &str) -> Typing {
+        let Some(live) = &self.backend else { return Typing::Failed };
+        let mut pty = lock(live);
+        let brackets = pty.backend.sync().terminal_mode.contains(TerminalMode::BRACKETED_PASTE);
+        if !brackets && self.started_at.elapsed() < SHELL_START {
+            return Typing::Starting;
+        }
+        let shell = pty.backend.pty_id() as i32;
+        if pty.typed || foreground(shell).or_else(|| suspended(shell)).is_some() {
+            return Typing::Busy;
+        }
+        let bytes = match brackets {
+            true => format!("\x1b[200~{text}\x1b[201~"),
+            false if text.contains('\n') => return Typing::RunsLines,
+            false => text.replace('\t', " "),
+        };
+        pty.typed = true;
+        pty.backend.process_command(BackendCommand::Write(bytes.into_bytes()));
+        Typing::Done
     }
 
     pub fn busy_with(&self) -> Option<String> {
@@ -290,7 +414,67 @@ impl Terminal {
         self.error.as_deref()
     }
 
+    pub fn unpick(&mut self) {
+        self.picked = None;
+        if let Some(pty) = &self.backend {
+            lock(pty).backend.process_command(BackendCommand::SelectStart(SelectionType::Simple, 0.0, 0.0));
+        }
+    }
+
+    fn hide_pick(&mut self, ui: &Ui, allow_keyboard: bool) {
+        let Some(picked) = &self.picked else { return };
+        let (pressed, held, pos) = ui.input(|i| (i.pointer.any_pressed(), i.pointer.any_down() || i.pointer.any_released(), i.pointer.interact_pos()));
+        let mut hide = if pressed { !pos.is_some_and(|pos| picked.bar.is_some_and(|bar| bar.contains(pos))) } else { !self.focused && !held };
+        if self.focused && allow_keyboard {
+            ui.input_mut(|i| {
+                i.events.retain(|event| match event {
+                    Event::Key { key: Key::Escape, pressed: true, modifiers, .. } if modifiers.is_none() && !hide => {
+                        hide = true;
+                        false
+                    }
+                    Event::Key { pressed: true, modifiers, .. } => {
+                        hide |= !modifiers.command;
+                        true
+                    }
+                    Event::Text(_) | Event::Paste(_) => {
+                        hide = true;
+                        true
+                    }
+                    _ => true,
+                });
+            });
+        }
+        if hide {
+            self.picked = None;
+        }
+    }
+
+    fn pick(&mut self, ui: &Ui, pty: &Pty, response: &egui::Response, pane: egui::Rect) {
+        let (pressed, released) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released()));
+        if pressed {
+            self.pressing = self.focused && response.contains_pointer();
+        }
+        let content = pty.backend.last_content();
+        let Some(range) = content.selectable_range.filter(|_| !content.terminal_mode.intersects(TerminalMode::MOUSE_MODE)) else {
+            self.picked = None;
+            return;
+        };
+        if released
+            && std::mem::take(&mut self.pressing)
+            && let Some((text, clipped)) = picked_text(&content.grid, &range)
+        {
+            self.picked = Some(Picked { text, clipped, anchor: None, pane, bar: None, opened: Instant::now(), frame: 0 });
+            ui.ctx().request_repaint();
+        }
+        if let Some(picked) = &mut self.picked {
+            let cell = egui::vec2(f32::from(pty.cell.0), f32::from(pty.cell.1));
+            picked.anchor = picked_rect(&content.grid, &range, response.rect.min, cell);
+            (picked.pane, picked.frame) = (pane, ui.ctx().cumulative_frame_nr());
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, allow_keyboard: bool) -> Option<egui::Id> {
+        self.hide_pick(ui, allow_keyboard);
         let Some(live) = self.backend.clone() else {
             ui.label(egui::RichText::new(self.error.as_deref().unwrap_or("")).color(theme::p().faint));
             return None;
@@ -298,6 +482,9 @@ impl Terminal {
         let mut pty = lock(&live);
         let take_focus = self.focused && allow_keyboard && !egui::Popup::is_any_open(ui.ctx())
             && ui.memory(|m| m.top_modal_layer().is_none());
+        if take_focus && let Some(typed) = ui.input(|i| i.events.iter().rev().find_map(leaves_text)) {
+            pty.typed = typed;
+        }
         let palette = ColorPalette {
             background: egui::ecolor::HexColor::Hex6(theme::p().terminal_bg).to_string(),
             foreground: egui::ecolor::HexColor::Hex6(theme::p().text).to_string(),
@@ -320,6 +507,7 @@ impl Terminal {
             .set_theme(TerminalTheme::new(Box::new(palette)))
             .set_font(font);
         let response = pane.add(view);
+        self.pick(ui, &pty, &response, area.intersect(ui.clip_rect()));
         ui.allocate_rect(area, egui::Sense::hover());
         if let Some((left, ..)) = held {
             ui.ctx().request_repaint_after(left);
@@ -449,7 +637,7 @@ pub(crate) fn scripted(ctx: &egui::Context, script: &str) -> Terminal {
     let (tx, events) = channel();
     let settings = BackendSettings { shell: "/bin/sh".into(), args: vec!["-c".into(), script.into()], working_directory: Some("/".into()) };
     let backend = TerminalBackend::new(0, ctx.clone(), tx, settings).unwrap();
-    Terminal { cwd: "/".into(), focused: false, backend: Some(Terminal::share(backend)), events, error: None, started_at: Instant::now() }
+    Terminal { cwd: "/".into(), focused: false, backend: Some(Terminal::share(backend)), events, error: None, started_at: Instant::now(), picked: None, pressing: false }
 }
 
 #[cfg(test)]
@@ -469,6 +657,48 @@ mod tests {
         };
         assert_eq!(seen("set -m; sleep 21 & sleep 0.3; kill -STOP $!; read x", Some("sleep 21")).as_deref(), Some("sleep 21"));
         assert_eq!(seen("read x", None), None);
+    }
+
+    #[test]
+    fn only_plain_shell_commands_are_offered_and_their_last_line_end_is_dropped() {
+        let ready = |lang: &str, code: &str| command_in(lang, code).and_then(Result::ok);
+        assert_eq!(ready("bash", "npm test\r\n\n").as_deref(), Some("npm test"));
+        assert_eq!(ready("zsh", "a\n\tb").as_deref(), Some("a\n\tb"));
+        assert_eq!(ready("console", "$ ls\na.txt\n$ cat a.txt\nhi").as_deref(), Some("ls\ncat a.txt"));
+        assert_eq!(ready("console", "ls").as_deref(), Some("ls"));
+        for (lang, code) in [("", "ls"), ("rust", "ls"), ("sh", "\n"), ("sh", &*"x".repeat(COMMAND_CAP + 1))] {
+            assert_eq!(command_in(lang, code), None, "{lang}");
+        }
+        for code in ["ls\x1b[201~\nrm x", "ls\rrm x", "ls\u{3}", "a\u{202e}b", "a\u{200b}b", "a\u{9b}b"] {
+            assert_eq!(command_in("sh", code), Some(Err("Has hidden characters")), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_is_put_at_the_prompt_without_running_and_only_in_a_free_shell() {
+        let ctx = egui::Context::default();
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let (mark, heard) = (dir.0.join("mark"), dir.0.join("heard"));
+        let shell = scripted(&ctx, &format!("stty -echo -icanon; printf '\\033[?2004h'; exec cat > '{}'", heard.display()));
+        let until = Instant::now() + Duration::from_secs(5);
+        let text = format!("touch {}\nls", mark.display());
+        while shell.type_in(&text) == Typing::Starting && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let read = || std::fs::read_to_string(&heard).unwrap_or_default();
+        while !read().ends_with("\x1b[201~") && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(read(), format!("\x1b[200~{text}\x1b[201~"));
+        assert_eq!(shell.type_in("ls"), Typing::Busy, "something is typed already");
+
+        let mut old = scripted(&ctx, "exec cat");
+        assert_eq!(old.type_in("ls"), Typing::Starting);
+        old.started_at = Instant::now().checked_sub(SHELL_START).unwrap();
+        assert_eq!(old.type_in("ls\npwd"), Typing::RunsLines);
+        assert_eq!(old.type_in("ls"), Typing::Done);
+        assert!(!mark.exists());
     }
 
     #[test]
@@ -551,7 +781,7 @@ mod tests {
             args: vec!["-c".into(), "stty -echo -icanon && printf 'READY\\n' && exec cat -v".into()],
             working_directory: None,
         }).unwrap();
-        let mut terminal = Terminal { cwd: "/".into(), focused: true, backend: Some(Terminal::share(backend)), events, error: None, started_at: Instant::now() };
+        let mut terminal = Terminal { cwd: "/".into(), focused: true, backend: Some(Terminal::share(backend)), events, error: None, started_at: Instant::now(), picked: None, pressing: false };
         let frame = |terminal: &mut Terminal, events| {
             let _ = ctx.run_ui(egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))), ..Default::default() }, |ui| {
                 ui.set_max_size(egui::vec2(300.0, 150.0));
@@ -592,10 +822,80 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_is_offered_on_release_and_escape_only_hides_the_offer() {
+        let ctx = egui::Context::default();
+        let mut terminal = scripted(&ctx, "stty -echo -icanon; printf '\\n  first line\\nsecond\\n'; exec cat -v");
+        terminal.focused = true;
+        let frame = |terminal: &mut Terminal, events| {
+            let _ = ctx.run_ui(egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))), ..Default::default() }, |ui| {
+                terminal.show(ui, true);
+            });
+        };
+        let screen = |terminal: &Terminal| lock(terminal.backend.as_ref().unwrap()).backend.sync().grid.display_iter().map(|cell| cell.c).collect::<String>();
+        let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let until = Instant::now() + Duration::from_secs(2);
+        frame(&mut terminal, vec![Event::PointerMoved(egui::pos2(20.0, 20.0))]);
+        while !screen(&terminal).contains("second") && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (from, to) = (egui::pos2(9.0, 9.0), egui::pos2(500.0, 120.0));
+        let drag = |terminal: &mut Terminal| {
+            frame(terminal, vec![Event::PointerMoved(from), button(from, true)]);
+            frame(terminal, vec![Event::PointerMoved(to)]);
+            assert!(terminal.picked.is_none());
+            frame(terminal, vec![button(to, false)]);
+        };
+        drag(&mut terminal);
+        let picked = terminal.picked.as_ref().expect("the selection is offered");
+        assert_eq!((picked.text.as_str(), picked.clipped), ("  first line\nsecond", false));
+        assert!(picked.anchor.is_some());
+
+        frame(&mut terminal, vec![key(Key::Escape)]);
+        assert!(terminal.picked.is_none());
+        frame(&mut terminal, vec![Event::Text("x".into())]);
+        let until = Instant::now() + Duration::from_secs(2);
+        while !screen(&terminal).contains('x') && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let shown = screen(&terminal);
+        assert!(shown.contains('x') && !shown.contains("^["), "{shown}");
+
+        drag(&mut terminal);
+        assert!(terminal.picked.is_some());
+        terminal.unpick();
+        frame(&mut terminal, vec![]);
+        assert!(lock(terminal.backend.as_ref().unwrap()).backend.last_content().selectable_range.is_none());
+        frame(&mut terminal, vec![button(from, true)]);
+        frame(&mut terminal, vec![button(from, false)]);
+        assert!(terminal.picked.is_none());
+    }
+
+    #[test]
+    fn a_long_selection_keeps_its_end_and_a_blank_one_is_not_offered() {
+        let ctx = egui::Context::default();
+        let terminal = scripted(&ctx, "seq 1 2100; printf done; exec cat");
+        let mut pty = lock(terminal.backend.as_ref().unwrap());
+        let until = Instant::now() + Duration::from_secs(3);
+        while !pty.backend.sync().grid.display_iter().map(|cell| cell.c).collect::<String>().contains("done") && Instant::now() < until {
+            drop(pty);
+            std::thread::sleep(Duration::from_millis(10));
+            pty = lock(terminal.backend.as_ref().unwrap());
+        }
+        let grid = &pty.backend.sync().grid;
+        let end = grid.cursor.point;
+        let (text, clipped) = picked_text(grid, &SelectionRange::new(Point::new(Line(-(grid.history_size() as i32)), Column(0)), end, false)).unwrap();
+        assert!(clipped && text.ends_with("2100\ndone"));
+        assert_eq!(text.lines().count(), PICK_LINES);
+        let blank = Point::new(end.line, Column(end.column.0 + 2));
+        assert_eq!(picked_text(grid, &SelectionRange::new(blank, Point::new(end.line, Column(end.column.0 + 9)), false)), None);
+    }
+
+    #[test]
     fn only_a_shell_exit_dismisses_the_terminal() {
         let (tx, events) = channel();
         let mut terminal = Terminal {
-            cwd: "/".into(), focused: false, backend: None, events, error: Some("Shell failed to start".into()), started_at: Instant::now(),
+            cwd: "/".into(), focused: false, backend: None, events, error: Some("Shell failed to start".into()), started_at: Instant::now(), picked: None, pressing: false,
         };
         assert!(terminal.failed_to_start());
         tx.send((0, PtyEvent::Wakeup)).unwrap();
@@ -610,7 +910,7 @@ mod tests {
         use std::process::ExitStatus;
 
         let (tx, events) = channel();
-        let mut terminal = Terminal { cwd: "/".into(), focused: false, backend: None, events, error: None, started_at: Instant::now() };
+        let mut terminal = Terminal { cwd: "/".into(), focused: false, backend: None, events, error: None, started_at: Instant::now(), picked: None, pressing: false };
         tx.send((0, PtyEvent::ChildExit(ExitStatus::from_raw(7 << 8)))).unwrap();
         assert!(!terminal.exited());
         tx.send((0, PtyEvent::Exit)).unwrap();

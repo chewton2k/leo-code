@@ -216,7 +216,7 @@ impl Detail {
             if rerunnable {
                 let running = self.rerun.is_some();
                 let button = quiet_button(icon::ARROWS_CLOCKWISE, if running { "Rerunning…" } else { "Rerun" });
-                if ui.add_enabled(!running, button).clicked() {
+                if reloading(ui, icon::ARROWS_CLOCKWISE, running, |ui| ui.add_enabled(!running, button)).clicked() {
                     let (cwd, pr, check_name) = (target.cwd.clone(), only.clone(), name.to_string());
                     self.rerun = Some((name.to_string(), spawn_job(ui.ctx(), move || github::rerun(&cwd, &pr, &check_name))));
                 }
@@ -257,8 +257,8 @@ impl Detail {
                     .hunk
                     .lines()
                     .map(|line| match line.chars().next() {
-                        Some('+') => (line, p().text, Some(p().good.gamma_multiply(0.14))),
-                        Some('-') => (line, p().text, Some(p().bad.gamma_multiply(0.14))),
+                        Some('+') => (line, p().text, Some(p().added().gamma_multiply(0.14))),
+                        Some('-') => (line, p().text, Some(p().removed().gamma_multiply(0.14))),
                         Some('@') => (line, p().faint, None),
                         _ => (line, p().muted, None),
                     })
@@ -369,8 +369,8 @@ pub(super) fn fix_button(ui: &mut Ui, app: &mut App, pull: &PullInfo, only: &Pr)
     let held = fixes.held();
     let tip = held.unwrap_or(match (&fixes.thread, pull.pr.fork) {
         (_, true) => "An agent fixes this. The pull request is from a fork, so you review, commit and push the fix",
-        (Some(_), _) => "This branch's agent fixes it and leo commits the fix. You push it",
-        (None, _) => "Starts an agent on this branch to fix it. leo commits the fix and you push it",
+        (Some(_), _) => "This branch's agent fixes it and Leo commits the fix. You push it",
+        (None, _) => "Starts an agent on this branch to fix it. Leo commits the fix and you push it",
     });
     let (ink, fill) = if held.is_none() { (p().on_accent, p().accent) } else { (p().muted, p().tint) };
     let button = egui::Button::new((ico(icon::ROBOT).size(14.0).color(ink), RichText::new("Fix with an agent").size(12.5).color(ink)))
@@ -426,9 +426,11 @@ fn footer(ui: &mut Ui, quiet: impl FnOnce(&mut Ui), main: impl FnOnce(&mut Ui)) 
         main(ui);
         quiet(ui);
     } else {
-        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
-            quiet(ui);
-            ui.with_layout(Layout::right_to_left(Align::Center), main);
+        Frame::new().inner_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
+                quiet(ui);
+                ui.with_layout(Layout::right_to_left(Align::Center), main);
+            });
         });
     }
     ui.add_space(8.0);
@@ -480,7 +482,7 @@ fn quiet_button(glyph: &str, label: &str) -> egui::Button<'static> {
         .min_size(egui::vec2(0.0, 32.0))
 }
 
-fn duration(seconds: i64) -> String {
+pub(super) fn duration(seconds: i64) -> String {
     match seconds {
         ..60 => format!("{seconds}s"),
         _ => format!("{}m {}s", seconds / 60, seconds % 60),

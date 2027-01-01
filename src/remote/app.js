@@ -76,6 +76,7 @@ const sendBtn = byId("send-btn");
 const modelChip = byId("model-chip");
 const composerHint = byId("composer-hint");
 const pendingEl = byId("pending-files");
+const keyRowEl = byId("key-row");
 const noteEl = byId("note");
 const noteText = byId("note-text");
 const noteClose = byId("note-close");
@@ -94,6 +95,7 @@ const pickerSearch = byId("picker-search");
 const pickerModels = byId("picker-models");
 const pickerOptions = byId("picker-options");
 const pickerEffort = byId("picker-effort");
+const pickerExtras = byId("picker-extras");
 const projectSheet = byId("project-sheet");
 const projectBackdrop = byId("project-backdrop");
 const projectList = byId("project-list");
@@ -119,7 +121,37 @@ const openJobReports = new Set();
 const foldedTools = new Set();
 const promotedGroups = new Set();
 const sending = new Set();
-const unsent = new Map();
+const KEY_TEXT = /-----BEGIN [^\n-]*PRIVATE KEY(?: BLOCK)?-----(?=[\s\S]*?[A-Za-z0-9+/=]{16})[\s\S]*?(?:-----END [^\n]*?-----|$)|(^|[^\w-])(?:sk-|sk_live_|rk_live_|gh[oprsu]_|github_pat_|xox[abprs]-|AIza|AKIA)[\w-]{16,}/g;
+
+class SavedDrafts extends Map {
+  set(key, text) {
+    super.delete(key);
+    super.set(key, text);
+    this.save();
+    return this;
+  }
+
+  delete(key) {
+    const had = super.delete(key);
+    this.save();
+    return had;
+  }
+
+  save() {
+    const kept = [...this].filter(([key, text]) => text && !key.startsWith("name ")).slice(-200);
+    store("leo-drafts", kept.map(([key, text]) => [key, text.replace(KEY_TEXT, "$1[key not saved]")]));
+  }
+
+  load() {
+    const saved = recall("leo-drafts");
+    for (const [key, text] of Array.isArray(saved) ? saved : []) super.set(key, text);
+  }
+}
+const unsent = new SavedDrafts();
+unsent.load();
+const keptKeys = new Map();
+const heldAnswers = new Map();
+let heldKeys = null;
 const built = new Map();
 const scrolled = new Map();
 const pendingFiles = new Map();
@@ -171,9 +203,12 @@ const ACCENTS = [
 const THEME_PRESETS = [
   ["night", "Night sky", "constellation", "default"],
   ["bamboo", "Bamboo", "bamboo", "green"],
-  ["temple", "Temple", "temple", "amber"],
   ["moonrise", "Moonrise", "moonrise", "blue"],
   ["galaxy", "Galaxy", "galaxy", "violet"],
+  ["peaks", "Mountain lake", "peaks", "default"],
+  ["planet", "Ringed planet", "planet", "violet"],
+  ["lighthouse", "Lighthouse", "lighthouse", "amber"],
+  ["reef", "Deep sea", "reef", "blue"],
   ["plain", "Plain", "none", "default"],
 ];
 const STRENGTHS = [["subtle", "Subtle"], ["normal", "Normal"], ["bright", "Bright"]];
@@ -183,11 +218,14 @@ const SWIPES = [["settle", "Settle"], ["archive", "Archive"], ["stop", "Stop"], 
 const OFFLINE = "Offline. Showing the last synced settings. Edits pause until your Mac reconnects.";
 const SVG = "http://www.w3.org/2000/svg";
 const PATHS = {
+  compact: ["M4 14h6v6", "M20 10h-6V4", "M14 10l7-7", "M3 21l7-7"],
   folder: ["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"],
   folderPlus: ["M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M12 10.5v5", "M9.5 13h5"],
   chevron: ["M9 5l7 7-7 7"],
   chevronDown: ["M6 9l6 6 6-6"],
   check: ["M5 12.5l4.5 4.5L19 7.5"],
+  minus: ["M5 12h14"],
+  arrowUp: ["M12 19V5", "M6 11l6-6 6 6"],
   alertCircle: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 7.5v5.5", "M12 16.5h.01"],
   shuffle: ["M3 7h12M12 4l3 3-3 3M21 17H9M12 14l-3 3 3 3"],
   star: ["M12 2.8l2.8 5.7 6.3.9-4.55 4.4 1.07 6.26L12 17.1l-5.62 2.96 1.07-6.26L2.9 9.4l6.3-.9z"],
@@ -218,6 +256,7 @@ const PATHS = {
   shield: ["M12 3.2l7.5 2.6v5.7c0 4.5-3.1 7.7-7.5 9.3-4.4-1.6-7.5-4.8-7.5-9.3V5.8z", "M8.8 12l2.3 2.3 4.2-4.4"],
   disk: ["M5.5 5.5h13L21 13v4.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5V13z", "M3 13h18", "M7 16.2h.01", "M10 16.2h.01"],
   unsettle: ["M9 14L4 9l5-5", "M4 9h10a6 6 0 010 12h-3"],
+  alarm: ["M12 6a7 7 0 1 0 0 14 7 7 0 0 0 0-14z", "M12 9.5V13l2.5 1.5", "M4.5 6.5L7 4", "M19.5 6.5L17 4"],
   archive: ["M3.5 4.5h17V9h-17z", "M5 9v9a1.8 1.8 0 0 0 1.8 1.8h10.4A1.8 1.8 0 0 0 19 18V9", "M10 13h4"],
   info: ["M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z", "M12 11v5", "M12 8h.01"],
   copy: ["M8.5 8.5h11v11h-11z", "M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"],
@@ -282,6 +321,8 @@ let held = false;
 let reveal = "";
 let catalog = { providers: [], favorites: [], defaultProvider: "", defaultModel: "", defaultEffort: "" };
 let projectsCache = [];
+const NO_PROJECT = { id: "-", name: "No project", worktree: false };
+const placeName = (names, thread) => names.get(thread.project) || (!thread.project && !thread.walled ? NO_PROJECT.name : undefined);
 let activeThread = null;
 let currentSky = "";
 let skyScene = "";
@@ -298,8 +339,12 @@ let changesFixing = false;
 let changesFixingThread = "";
 let changesErrorShown = false;
 const changesOpenFiles = new Map();
-const changesOpenLogs = new Set();
+const changesSpacing = new Set();
+let changesRun = "";
 const changesCheckLogs = new Map();
+const checkStepsOpen = new Set();
+const checkStepsRead = new Map();
+const STEPS_AGAIN = 15000;
 let filesData = null;
 let filesThread = "";
 let filesDir = "";
@@ -427,10 +472,11 @@ function store(key, value) {
 
 function look() {
   const validAccent = (id) => (ACCENTS.some(([k]) => k === id) ? id : "");
+  const validScene = (id) => (THEME_PRESETS.some(([, , scene]) => scene === id) ? id : "");
   return {
     theme: myLook.theme || macLook.theme || "system",
     accent: validAccent(myLook.accent) || validAccent(macLook.accent) || "default",
-    background: myLook.background || macLook.background || "constellation",
+    background: validScene(myLook.background) || validScene(macLook.background) || "constellation",
     strength: myLook.strength || macLook.strength || "normal",
     textSize: Number(myLook.textSize) || 16,
     codeSize: myLook.codeSize || "m",
@@ -646,12 +692,14 @@ function applyLook() {
   if (accent && accent !== "default") root.dataset.accent = accent;
   else delete root.dataset.accent;
   root.dataset.codeWrap = codeWrap ? "on" : "off";
+  root.dataset.diff = macLook.diffBlue ? "blue" : "green";
   root.style.setProperty("--text-size", `${Math.min(22, Math.max(13, textSize))}px`);
   const cs = CODE_SIZES.find(([k]) => k === codeSize)?.[2] || 13;
   root.style.setProperty("--code-size", `${cs}px`);
   root.style.setProperty("--sky-opacity", skyOpacityFor(strength));
   for (const meta of document.querySelectorAll('meta[name="theme-color"]')) meta.content = isDark() ? "#0e0e0e" : "#fafafa";
   if (skyScene && token) syncSky(skyScene);
+  for (const box of document.querySelectorAll(".diagram")) drawDiagram(box);
 }
 
 function followMac(data) {
@@ -662,6 +710,7 @@ function followMac(data) {
     strength: data.backgroundStrength || macLook.strength || "normal",
     accent: data.accent || macLook.accent || "default",
     motion: data.theme ? Boolean(data.reduceMotion) : Boolean(macLook.motion),
+    diffBlue: data.theme ? Boolean(data.diffBlue) : Boolean(macLook.diffBlue),
     steerMidTurn: typeof data.steerMidTurn === "boolean" ? data.steerMidTurn : Boolean(macLook.steerMidTurn),
   };
   if (JSON.stringify(next) === JSON.stringify(macLook)) return;
@@ -1446,10 +1495,11 @@ function stateCard(title, body, iconNode, extra) {
 const BLOT = "M50 17.4C55.4 17.3 61.1 21.3 66.6 24.2C72.1 27.1 80.7 30 82.9 35C85 40 80.6 47.9 79.5 54.2C78.4 60.6 79.7 68.3 76.4 72.9C73 77.4 65.1 80.8 59.3 81.7C53.5 82.6 47.6 79.9 41.7 78.4C35.7 76.9 27.3 76.7 23.9 72.6C20.4 68.6 21.7 60.3 20.9 54.2C20.1 48.1 17.1 40.8 19.3 36C21.5 31.1 28.8 28 33.9 25C39 21.9 44.6 17.6 50 17.4Z";
 
 function landing(project, captain) {
+  const loose = project === NO_PROJECT.name && !captain;
   const box = el("div", "landing");
   const blot = shape("svg", { class: "blot", viewBox: "0 0 100 100", "aria-hidden": "true" });
   blot.append(shape("path", { d: BLOT }), shape("circle", { cx: 80, cy: 84, r: 4 }), shape("circle", { cx: 88, cy: 74, r: 2.4 }));
-  box.append(blot, el("h3", "", captain ? `What should ${captain.name} do?` : "What should we build?"));
+  box.append(blot, el("h3", "", captain ? `What should ${captain.name} do?` : loose ? "What do you want to know?" : "What should we build?"));
   if (project) box.append(el("p", "", project));
   return box;
 }
@@ -1595,16 +1645,24 @@ if (typeof ResizeObserver === "function") {
   }).observe(changesBar);
 }
 
-function tile(name) {
+function tile({ name, letters, tint }) {
   let hash = 2166136261;
   for (const byte of new TextEncoder().encode(name)) hash = Math.imul(hash ^ byte, 16777619) >>> 0;
-  const mark = el("span", "tile tile" + (hash % 6), (name.match(/[\p{L}\p{N}]/u)?.[0] || "?").toUpperCase());
+  const color = Number.isInteger(tint) && tint >= 0 && tint < 5 ? tint : hash % 5;
+  const mark = el("span", "tile tile" + color, letters || (name.match(/[\p{L}\p{N}]/u)?.[0] || "?").toUpperCase());
   mark.setAttribute("aria-hidden", "true");
   return mark;
 }
 
 function projectMark(project) {
-  const cached = projectIcons.get(project.id);
+  if (project === NO_PROJECT) return icon("folder", "glyph dashed");
+  const version = project.icon || "";
+  let cached = projectIcons.get(project.id);
+  if (cached && cached.version !== version) {
+    if (cached.url) URL.revokeObjectURL(cached.url);
+    projectIcons.delete(project.id);
+    cached = undefined;
+  }
   if (cached?.state === "ready" && cached.url) {
     const img = el("img", "project-icon");
     img.src = cached.url;
@@ -1612,27 +1670,29 @@ function projectMark(project) {
     img.dataset.projectIcon = project.id;
     return img;
   }
-  const fallback = tile(project.name);
+  const fallback = tile(project);
+  if (version === "tile") return fallback;
   fallback.dataset.projectIcon = project.id;
-  if (!cached) loadProjectIcon(project.id);
+  if (!cached) loadProjectIcon(project.id, version);
   return fallback;
 }
 
-async function loadProjectIcon(projectId) {
-  projectIcons.set(projectId, { state: "loading", url: "" });
+async function loadProjectIcon(projectId, version) {
+  const slot = { state: "loading", url: "", version };
+  projectIcons.set(projectId, slot);
   try {
     const response = await authed(`/api/projects/${encodeURIComponent(projectId)}/icon`, {
       signal: AbortSignal.timeout(10000),
     });
     if (response.status === 401) return signedOut();
     if (!response.ok) {
-      projectIcons.set(projectId, { state: "missing", url: "" });
+      slot.state = "missing";
       return;
     }
     const blob = await response.blob();
-    if (!token) return;
+    if (!token || projectIcons.get(projectId) !== slot) return;
     const url = URL.createObjectURL(blob);
-    projectIcons.set(projectId, { state: "ready", url });
+    Object.assign(slot, { state: "ready", url });
     for (const node of document.querySelectorAll(`[data-project-icon="${CSS.escape(projectId)}"]`)) {
       if (node.tagName === "IMG") {
         node.src = url;
@@ -1645,14 +1705,14 @@ async function loadProjectIcon(projectId) {
       }
     }
   } catch {
-    projectIcons.delete(projectId);
+    if (projectIcons.get(projectId) === slot) projectIcons.delete(projectId);
   }
 }
 
 async function syncSky(scene) {
   if (!scene || !token) return;
   skyScene = scene;
-  const chosen = myLook.background || scene;
+  const chosen = myLook.background ? look().background : scene;
   const tone = isDark() ? "dark" : "light";
   const key = `${chosen}:${tone}`;
   if (key === currentSky) return;
@@ -1704,6 +1764,19 @@ function rememberThreads(threads, macId) {
     if (isRemoteMac(macId)) envRowPreviews.set(previewKey(t.id, macId), t);
     else rowPreview.set(t.id, t);
   }
+  clearHandledAlerts(threads, isRemoteMac(macId) ? macId : "");
+}
+
+async function clearHandledAlerts(threads, macId) {
+  if (document.visibilityState !== "visible" || window.Notification?.permission !== "granted") return;
+  try {
+    const registration = await navigator.serviceWorker?.getRegistration();
+    for (const shown of (await registration?.getNotifications()) || []) {
+      const { thread, mac, kind } = shown.data || {};
+      const row = (mac || "") === macId && threads.find((t) => t.id === thread);
+      if (row && (kind === "approval" ? row.status !== "WaitingApproval" : row.read === true)) shown.close();
+    }
+  } catch {}
 }
 
 function providerInfo(id) {
@@ -1719,15 +1792,43 @@ function forModel(prov, modelId) {
   return model?.efforts ? { ...prov, efforts: model.efforts, defaultEffort: model.defaultEffort } : prov;
 }
 
+function offeredOptions(providerId, modelId) {
+  return providerInfo(providerId)?.models.find((m) => m.id === modelId)?.options || [];
+}
+
+function pickedOptions(providerId, modelId, picks) {
+  const offered = offeredOptions(providerId, modelId);
+  if (!offered.length) return undefined;
+  const valid = (option, value) => (option.choices.length ? option.choices.some((c) => c.id === value) : value === "on" || value === "");
+  return Object.fromEntries(offered.map((option) => [option.id, valid(option, picks?.[option.id]) ? picks[option.id] : picks ? option.default : option.value]));
+}
+
+function ultracodeOn(choice) {
+  return choice.model !== "auto" && pickedOptions(choice.provider, choice.model, choice.options)?.ultracode === "on";
+}
+
+function levelWord(choice) {
+  if (choice.model === "auto") return "";
+  return ultracodeOn(choice) ? "Ultracode" : labelForEffort(choice.provider, choice.effort, choice.effortLabel, choice.model);
+}
+
+function optionWords(choice) {
+  if (choice.model === "auto") return "";
+  const picks = pickedOptions(choice.provider, choice.model, choice.options) || {};
+  const changed = offeredOptions(choice.provider, choice.model).filter((option) => option.id !== "ultracode" && picks[option.id] !== option.default);
+  return changed.map((option) => option.choices.find((c) => c.id === picks[option.id])?.label || option.label).join(" · ");
+}
+
 function defaultChoiceFor(projectId) {
   const cat = currentCatalog();
   const saved = newChoices.get(isRemoteMac(activeMac()) ? `${activeMac()}:${projectId}` : projectId);
-  if (saved && cat.providers.some((p) => p.id === saved.provider)) return saved;
+  const offered = saved && cat.providers.find((p) => p.id === saved.provider);
+  if (offered && (saved.model === "auto" || !offered.models.length || offered.models.some((m) => m.id === saved.model))) return saved;
   const prov = cat.providers.find((p) => p.id === cat.defaultProvider) || cat.providers[0];
   if (!prov) return { provider: "", model: "", effort: "" };
-  const model = prov.models.some((m) => m.id === cat.defaultModel)
-    ? cat.defaultModel
-    : prov.defaultModel || prov.models[0]?.id || "default";
+  const offers = (id) => prov.models.some((m) => m.id === id);
+  const fallback = prov.defaultModel === "auto" || offers(prov.defaultModel) ? prov.defaultModel : prov.models[0]?.id || prov.defaultModel || "default";
+  const model = offers(cat.defaultModel) ? cat.defaultModel : fallback;
   const own = forModel(prov, model);
   const effort = own.efforts.some((e) => e.id === cat.defaultEffort)
     ? cat.defaultEffort
@@ -1748,6 +1849,7 @@ function currentChoice() {
       provider: activeThread.engine,
       model: activeThread.auto ? "auto" : activeThread.model,
       effort: activeThread.effort || "",
+      options: activeThread.options || {},
       modelLabel: activeThread.modelLabel,
       effortLabel: activeThread.effortLabel,
     };
@@ -1815,7 +1917,8 @@ function updateComposerControls(animateLayout) {
   if (!inThread) {
     const separate = folderChoice();
     const label = remote && typeof project?.worktree !== "boolean" ? "Mac default" : separate ? "Separate copy" : "This folder";
-    newProject.replaceChildren(!project ? icon("folder") : remote ? tile(project.name) : projectMark(project), el("span", "", project?.name || "Project"), icon("chevronDown"));
+    newProject.replaceChildren(!project ? icon("folder") : remote ? tile(project) : projectMark(project), el("span", "", project?.name || "Project"), icon("chevronDown"));
+    newFolder.hidden = project === NO_PROJECT;
     newFolder.replaceChildren(icon(separate ? "branch" : "folder"), el("span", "", label), icon("chevronDown"));
     newProject.disabled = sending.has("send" + key);
     newFolder.disabled = newProject.disabled || (remote && typeof project?.worktree !== "boolean");
@@ -1825,15 +1928,17 @@ function updateComposerControls(animateLayout) {
     const choice = currentChoice();
     const prov = providerInfo(choice.provider);
     const modelText = labelForModel(choice.provider, choice.model, choice.modelLabel);
-    const effortText = choice.model === "auto" ? "" : labelForEffort(choice.provider, choice.effort, choice.effortLabel, choice.model);
-    const chipLabel = `Model: ${prov?.short || choice.provider} ${modelText} ${effortText}`.trim();
-    const chipSig = `${macId}|${choice.provider}|${modelText}|${effortText}|${Boolean(current && busy)}|${pickerOpen}`;
+    const effortText = levelWord(choice);
+    const extraText = optionWords(choice);
+    const chipLabel = `Model: ${prov?.short || choice.provider} ${modelText} ${effortText} ${extraText}`.trim();
+    const chipSig = `${macId}|${choice.provider}|${modelText}|${effortText}|${extraText}|${Boolean(current && busy)}|${pickerOpen}`;
     if (modelChip.dataset.sig !== chipSig) {
       modelChip.dataset.sig = chipSig;
       modelChip.replaceChildren();
       if (choice.provider) modelChip.append(choice.model === "auto" ? icon("shuffle") : logo(choice.provider));
       modelChip.append(el("span", "chip-model", modelText));
       if (effortText && choice.provider) modelChip.append(el("span", "chip-effort", effortText));
+      if (extraText) modelChip.append(icon("bolt"));
       modelChip.append(el("span", "caret"));
       modelChip.disabled = (inThread && busy) || (!catalogLoaded && !choice.provider);
       modelChip.setAttribute("aria-label", chipLabel);
@@ -1846,11 +1951,94 @@ function updateComposerControls(animateLayout) {
   composerHint.textContent = hint;
   composerHint.hidden = !hint;
   sendBtn.classList.remove("is-sending");
-  sendBtn.disabled = uploading || (!inThread && sending.has("send" + key));
+  if (heldKeys && heldKeys.key !== key) holdKeys(null);
+  sendBtn.disabled = uploading || Boolean(heldKeys) || (!inThread && sending.has("send" + key));
   attachBtn.hidden = remote;
   attachBtn.disabled = remote || list.length >= MAX_FILES;
   renderPendingFiles(key);
   syncComposerLayout(Boolean(animateLayout));
+}
+
+async function keysIn(slot, text) {
+  if (text.search(KEY_TEXT) < 0) return [];
+  const found = (await api("/api/secrets", { text })).secrets || [];
+  return found.filter((secret) => !keptKeys.get(slot)?.has(secret.text));
+}
+
+function keepKeys(slot, found) {
+  keptKeys.set(slot, new Set([...(keptKeys.get(slot) || []), ...found.map((secret) => secret.text)]));
+}
+
+function withoutKeys(text, found) {
+  return found.reduce((left, secret) => left.split(secret.text).join("[key removed]"), text);
+}
+
+function keyQuestion(found, remove, keep) {
+  const words = el("p", "key-words");
+  words.append(icon("warning"), el("span", "", found.length > 1 ? `${found.length} things look like secret keys` : "This looks like a secret key"));
+  if (found.length === 1) words.append(el("code", "", found[0].label));
+  const row = el("div", "actions approval-actions");
+  row.append(button("Remove", "primary", remove), button("Keep", "", keep));
+  return [words, row];
+}
+
+function holdKeys(held) {
+  heldKeys = held;
+  keyRowEl.hidden = !held;
+  if (!held) return keyRowEl.replaceChildren();
+  const { key, found, when } = held;
+  const sendLater = () => {
+    if (when && message.value.trim() && activeThread?.laterTimes) openLaterSheet(activeThread);
+  };
+  keyRowEl.replaceChildren(...keyQuestion(found, () => {
+    message.value = withoutKeys(message.value, found);
+    unsent.set(key, message.value);
+    holdKeys(null);
+    updateComposerControls(true);
+    message.focus();
+    sendLater();
+  }, () => {
+    keepKeys(key, found);
+    holdKeys(null);
+    updateComposerControls(true);
+    sendLater();
+  }));
+}
+
+async function sendAnswers(item, control) {
+  const slots = item.questions.map((_, index) => item.id + index);
+  const chosen = picked.get(`${activeMac()}:${current}:${item.id}`);
+  const answers = slots.map((slot, index) => {
+    const own = (typed.get(slot) || "").trim();
+    return own ? [...chosen[index], own] : chosen[index];
+  });
+  if (answers.some((a) => !a.length)) return note("Answer every question first.", "error");
+  const thread = current;
+  const macId = activeMac();
+  const written = () => slots.map((slot) => typed.get(slot) || "").join("\n\n");
+  const text = written();
+  if (text.search(KEY_TEXT) >= 0) {
+    control.disabled = true;
+    try {
+      const found = await keysIn(item.id, text);
+      if (written() !== text || current !== thread || activeMac() !== macId) return;
+      if (found.length) {
+        heldAnswers.set(item.id, found);
+        return redrawThread();
+      }
+    } catch (error) {
+      return error === 401 ? signedOut() : note("That did not go through. Try again.", "error");
+    } finally {
+      control.disabled = false;
+    }
+  }
+  reply(item, { answers }, control, thread, macId);
+}
+
+function redrawThread() {
+  if (!activeThread) return;
+  shown = "";
+  showThread({ thread: activeThread, items, ran, rev });
 }
 
 function formatBytes(bytes) {
@@ -2128,13 +2316,13 @@ async function uploadSelectedFiles(files) {
 }
 
 function setBackgroundInert(active) {
-  for (const node of [headerEl, content, tabbar, composer, jumpLatestBtn, readonlyBar, changesBar, reviewBar]) {
+  for (const node of [headerEl, content, tabbar, composer, jumpLatestBtn, readonlyBar, changesBar, reviewBar, fileBar, prBar]) {
     if (active) node.inert = true;
     else if (node === composer) node.inert = !composer.classList.contains("is-visible");
     else if (node === tabbar) node.inert = !tabbar.classList.contains("is-visible");
     else if (node === jumpLatestBtn) node.inert = !jumpLatestBtn.classList.contains("is-visible");
     else if (node === readonlyBar) node.inert = !readonlyBar.classList.contains("is-visible");
-    else if (node === changesBar || node === reviewBar) node.inert = !node.classList.contains("is-visible");
+    else if ([changesBar, reviewBar, fileBar, prBar].includes(node)) node.inert = !node.classList.contains("is-visible");
     else node.inert = false;
   }
 }
@@ -2254,6 +2442,7 @@ function projectGroups() {
 
 function selectedProject() {
   const macId = activeMac();
+  if (!isRemoteMac(macId) && view.arg === NO_PROJECT.id) return NO_PROJECT;
   const projects = isRemoteMac(macId) ? remoteCatalog(macId)?.projects || [] : projectsCache;
   return projects.find((p) => p.id === view.arg);
 }
@@ -2267,6 +2456,7 @@ function startNewThread() {
   if (!group) {
     if (!catalogLoaded) return note("Loading projects…");
     if (may("approve")) go("add", 1);
+    else if (may("send")) go(newHash(NO_PROJECT.id, "home"));
     return;
   }
   setEnvPrefs({ lastMac: group.mac.id });
@@ -2278,8 +2468,10 @@ function openProjectSheet() {
   lastFocusedBeforeSheet = document.activeElement;
   const groups = projectGroups();
   const nodes = [];
-  for (const { mac, projects } of groups) {
-    nodes.push(sHeading(groups.length > 1 ? mac.name : "Project"));
+  const places = groups.map(({ mac, projects }) => [groups.length > 1 ? mac.name : "Project", mac, projects]);
+  if (may("send")) places.push(["", macInfo("home"), [NO_PROJECT]]);
+  for (const [heading, mac, projects] of places) {
+    if (heading) nodes.push(sHeading(heading));
     const card = el("div", "group flat");
     for (const project of projects) {
       const selected = mac.id === activeMac() && project.id === view.arg;
@@ -2292,7 +2484,7 @@ function openProjectSheet() {
         newProject.focus({ preventScroll: true });
       });
       row.setAttribute("aria-pressed", String(selected));
-      row.append(isRemoteMac(mac.id) ? tile(project.name) : projectMark(project), el("span", "name", project.name));
+      row.append(isRemoteMac(mac.id) ? tile(project) : projectMark(project), el("span", "name", project.name));
       if (selected) row.append(icon("check", "glyph"));
       card.append(row);
     }
@@ -2317,7 +2509,7 @@ function openProjectSheet() {
     if (selected) row.append(icon("check", "glyph"));
     folders.append(row);
   }
-  nodes.push(sHeading("Folder"), folders);
+  if (selectedProject() !== NO_PROJECT) nodes.push(sHeading("Folder"), folders);
   if (may("approve")) {
     nodes.push(sNavRow("folderPlus", "Add project on this Mac", "", () => {
       closeProjectSheet(false);
@@ -2436,6 +2628,7 @@ async function flushModelQueue(threadId) {
   pendingModelQueue.delete(threadId);
   const body = { provider: next.provider, model: next.model };
   if (next.effort) body.effort = next.effort;
+  if (next.options) body.options = next.options;
   const done = await act(threadId, "model", body, key, {
     400: "That model or effort is not available.",
     409: "Change the model after this turn finishes.",
@@ -2451,7 +2644,7 @@ async function flushModelQueue(threadId) {
   }
 }
 
-function applyModelChoice(providerId, modelId, effortId) {
+function applyModelChoice(providerId, modelId, effortId, picks = currentChoice().options) {
   const prov = forModel(providerInfo(providerId), modelId);
   if (!prov) return;
   const effort = prov.efforts.some((e) => e.id === effortId)
@@ -2461,8 +2654,9 @@ function applyModelChoice(providerId, modelId, effortId) {
       : prov.efforts.some((e) => e.id === "high")
         ? "high"
         : prov.efforts[0]?.id || "";
+  const options = pickedOptions(providerId, modelId, picks);
   if (view.name === "new") {
-    newChoices.set(isRemoteMac(activeMac()) ? `${activeMac()}:${view.arg}` : view.arg, { provider: providerId, model: modelId, effort });
+    newChoices.set(isRemoteMac(activeMac()) ? `${activeMac()}:${view.arg}` : view.arg, { provider: providerId, model: modelId, effort, options });
     updateComposerControls(false);
     renderPicker();
     return;
@@ -2474,8 +2668,8 @@ function applyModelChoice(providerId, modelId, effortId) {
   }
   if (!current) return;
   const threadId = current;
-  optimisticModels.set(threadId, { provider: providerId, model: modelId, effort });
-  pendingModelQueue.set(threadId, { provider: providerId, model: modelId, effort });
+  optimisticModels.set(threadId, { provider: providerId, model: modelId, effort, options });
+  pendingModelQueue.set(threadId, { provider: providerId, model: modelId, effort, options });
   updateComposerControls(false);
   renderPicker();
   flushModelQueue(threadId);
@@ -2509,7 +2703,7 @@ function renderPicker() {
   const choice = currentChoice();
   const searching = pickerQuery.trim().length > 0;
   const query = pickerQuery.trim().toLowerCase();
-  const sig = JSON.stringify([providers, choice.provider, choice.model, choice.effort, catalog.favorites, pickerTab, pickerQuery]);
+  const sig = JSON.stringify([providers, choice.provider, choice.model, choice.effort, choice.options, catalog.favorites, pickerTab, pickerQuery]);
   if (sig === lastPickerSig) return;
   lastPickerSig = sig;
 
@@ -2573,7 +2767,7 @@ function renderPicker() {
         : pickerTab === "favorites"
           ? catalog.favorites.includes(model.id)
           : pickerTab === prov.id;
-      if (!match) continue;
+      if (!match || (model.hidden && !(choice.provider === prov.id && choice.model === model.id))) continue;
       rows.push({ prov, model });
     }
   }
@@ -2591,7 +2785,7 @@ function renderPicker() {
         const selected = choice.provider === prov.id && choice.model === model.id;
         const fav = catalog.favorites.includes(model.id);
         const wrap = el("div", selected ? "picker-model-row is-selected" : "picker-model-row");
-        const pick = button("", "picker-model-pick", () => applyModelChoice(prov.id, model.id, choice.effort));
+        const pick = button("", "picker-model-pick", () => applyModelChoice(prov.id, model.id, choice.effort, selected ? choice.options : null));
         pick.setAttribute("aria-pressed", String(selected));
         if (searching || pickerTab === "favorites") pick.append(logo(prov.id));
         pick.append(el("span", "picker-model-name", model.label));
@@ -2604,7 +2798,7 @@ function renderPicker() {
         star.setAttribute("aria-pressed", String(fav));
         star.setAttribute("aria-label", fav ? `Remove ${model.label} from favorites` : `Add ${model.label} to favorites`);
         star.append(icon("star", ""));
-        wrap.append(pick, ...(may("approve") ? [star] : []));
+        wrap.append(pick, ...(may("approve") && !model.hidden ? [star] : []));
         return wrap;
       }),
     );
@@ -2623,15 +2817,20 @@ function renderPicker() {
     pickerModels.replaceChildren(wrap);
   }
 
-  const activeProv = forModel(effortProvider(providers, choice), choice.model);
-  if (!activeProv?.efforts?.length) {
+  const shown = choiceInView(providers, choice);
+  const activeProv = forModel(effortProvider(providers, choice), shown.model);
+  const extras = activeProv ? optionsInView(shown) : [];
+  if (!activeProv?.efforts?.length && !extras.length) {
     pickerOptions.hidden = true;
     pickerEffort.replaceChildren();
+    pickerExtras.replaceChildren();
     return;
   }
   pickerOptions.hidden = false;
-  const activeEffort = activeProv.efforts.some((e) => e.id === choice.effort)
-    ? choice.effort
+  pickerExtras.replaceChildren(...extraRows(shown, extras.filter((option) => option.id !== "ultracode")));
+  pickerEffort.closest(".option-row").hidden = !activeProv.efforts.length;
+  const activeEffort = activeProv.efforts.some((e) => e.id === shown.effort)
+    ? shown.effort
     : activeProv.defaultEffort && activeProv.efforts.some((e) => e.id === activeProv.defaultEffort)
       ? activeProv.defaultEffort
       : activeProv.efforts.some((e) => e.id === "high")
@@ -2642,22 +2841,68 @@ function renderPicker() {
     opt.value = effort.id;
     return opt;
   });
-  if (choice.model === "auto") {
+  if (extras.some((option) => option.id === "ultracode")) {
+    const opt = el("option", "", "Ultracode (Extra High)");
+    opt.value = "ultracode";
+    opts.push(opt);
+  }
+  if (shown !== choice) {
     const unset = el("option", "", "Choose");
     unset.value = "";
     unset.disabled = true;
     opts.unshift(unset);
   }
   pickerEffort.replaceChildren(...opts);
-  pickerEffort.value = choice.model === "auto" ? "" : activeEffort;
+  pickerEffort.value = shown !== choice ? "" : ultracodeOn(choice) && extras.some((option) => option.id === "ultracode") ? "ultracode" : activeEffort;
+}
+
+function optionsInView(choice) {
+  if (view.name === "setting" || choice.model === "auto") return [];
+  const refused = (view.name !== "new" && activeThread?.refused) || [];
+  return offeredOptions(choice.provider, choice.model).filter((option) => !refused.includes(option.id));
+}
+
+function extraRows(choice, offered) {
+  const picks = pickedOptions(choice.provider, choice.model, choice.options) || {};
+  const pick = (id, value) => applyModelChoice(choice.provider, choice.model, choice.effort, { ...picks, [id]: value });
+  return offered.map((option) => {
+    if (!option.choices.length) {
+      const on = picks[option.id] === "on";
+      const row = button("", "option-row", () => pick(option.id, on ? "" : "on"));
+      row.setAttribute("role", "switch");
+      row.setAttribute("aria-checked", String(on));
+      row.append(el("span", "", option.label), el("span", "switch"));
+      return row;
+    }
+    const row = el("label", "option-row");
+    const wrap = el("span", "select-wrap");
+    const select = el("select");
+    select.setAttribute("aria-label", option.label);
+    select.append(...option.choices.map((c) => {
+      const opt = el("option", "", c.label);
+      opt.value = c.id;
+      return opt;
+    }));
+    select.value = picks[option.id];
+    select.addEventListener("change", () => pick(option.id, select.value));
+    wrap.append(select, pickerEffort.nextElementSibling.cloneNode(true));
+    row.append(el("span", "", option.label), wrap);
+    return row;
+  });
 }
 
 function effortProvider(providers, choice) {
   const searching = Boolean(pickerQuery.trim());
   if (pickerTab === "auto" && !searching) return null;
   const tab = providers.find((p) => p.id === pickerTab);
-  if (choice.model === "auto") return searching ? null : tab;
-  return providerInfo(choice.provider) || tab || providers[0];
+  if (tab && !searching) return tab;
+  return choice.model === "auto" ? null : providerInfo(choice.provider) || providers[0];
+}
+
+function choiceInView(providers, choice) {
+  const prov = effortProvider(providers, choice);
+  if (!prov || (choice.provider === prov.id && choice.model && choice.model !== "auto")) return choice;
+  return { provider: prov.id, model: prov.defaultModel || prov.models[0]?.id || "default", effort: "" };
 }
 
 function pickAuto() {
@@ -2675,7 +2920,18 @@ function safeHref(raw) {
   }
 }
 
-const INLINE_RE = /(`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*\n]+\*\*|(?<!\*)\*[^*\n*]+\*(?!\*)|(?<![\w_])_[^_\n_]+_(?![\w_]))/g;
+const GITHUB_MARK = "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12";
+
+function siteMark(href) {
+  const host = new URL(href).hostname;
+  if (host === "claude.ai" || host === "claude.com" || host.endsWith(".claude.com")) return el("span", "logo claude site");
+  if (host !== "github.com" && !host.endsWith(".github.com")) return icon("globe", "glyph site is-web");
+  const svg = shape("svg", { class: "site is-github", viewBox: "0 0 24 24", "aria-hidden": "true" });
+  svg.append(shape("path", { d: GITHUB_MARK }));
+  return svg;
+}
+
+const INLINE_RE = /(`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/(?:\([^\s()]*\)|[^\s)])+\)|\*\*[^*\n]+\*\*|(?<!\*)\*[^*\n*]+\*(?!\*)|(?<![\w_])_[^_\n_]+_(?![\w_])|(?<![\w"'=])https?:\/\/(?:\([^\s()<>[\]"'`*]*\)|[^\s()<>[\]"'`*])*(?:\([^\s()<>[\]"'`*]*\)|[^\s()<>[\]"'`*.,;:!?_]))/g;
 
 function inline(node, text, plain) {
   let at = 0;
@@ -2693,7 +2949,20 @@ function inline(node, text, plain) {
         a.href = href;
         a.target = "_blank";
         a.rel = "noopener noreferrer";
-        inline(a, label);
+        a.append(siteMark(href));
+        inline(a, label, true);
+        node.append(a);
+      } else {
+        node.append(token);
+      }
+    } else if (token.startsWith("http")) {
+      const href = !plain && safeHref(token);
+      if (href) {
+        const a = el("a", "", token);
+        a.href = href;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.prepend(siteMark(href));
         node.append(a);
       } else {
         node.append(token);
@@ -2749,23 +3018,68 @@ function safeHtmlSrcdoc(raw) {
   return MOCKUP_CSP + html;
 }
 
+function roomForMedia() {
+  if (mediaCache.size < MEDIA_CACHE_CAP) return;
+  const onPage = new Set([...document.images].map((img) => img.src));
+  for (const [key, slot] of mediaCache) {
+    if (!slot.ready || onPage.has(slot.url)) continue;
+    if (slot.url) URL.revokeObjectURL(slot.url);
+    mediaCache.delete(key);
+    return;
+  }
+}
+
+function loadDiagram(source, light) {
+  const key = `diagram:${light}:${source}`;
+  const cached = mediaCache.get(key);
+  if (cached) return cached;
+  roomForMedia();
+  const slot = { key, kind: "diagram", url: "", html: "", error: false, ready: false, promise: null };
+  slot.promise = api("/api/drawing", { source, light }, "POST", 20000)
+    .then(({ svg }) => {
+      slot.url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+      slot.ready = true;
+    })
+    .catch((why) => {
+      slot.error = true;
+      slot.ready = true;
+      if (why !== 422 && mediaCache.get(key) === slot) mediaCache.delete(key);
+    });
+  mediaCache.set(key, slot);
+  return slot;
+}
+
+function drawDiagram(box) {
+  const slot = loadDiagram(box.source, !isDark());
+  box.drawn = slot;
+  const apply = () => {
+    if (slot.error || box.drawn !== slot) return;
+    const hit = el("button");
+    hit.type = "button";
+    hit.setAttribute("aria-label", "Open the diagram");
+    const img = el("img");
+    img.alt = "Diagram";
+    img.src = slot.url;
+    hit.append(img);
+    hit.addEventListener("click", () => openMediaViewer(slot, "Diagram"));
+    box.replaceChildren(hit);
+  };
+  if (slot.ready) apply();
+  else slot.promise.then(apply);
+}
+
 function loadMedia(threadId, itemId, entry) {
   // Pictures and mockups are not passed on from another Mac.
   if (isRemoteMac(activeMac())) {
     const why = `Stays on ${macShortName(macInfo(activeMac())?.name) || "the other Mac"}`;
     return { error: true, ready: true, why, promise: Promise.resolve() };
   }
-  const key = `${threadId}:${itemId}:${entry.index}`;
+  const key = entry.from || `${threadId}:${itemId}:${entry.index}`;
   const cached = mediaCache.get(key);
   if (cached) return cached;
-  if (mediaCache.size >= MEDIA_CACHE_CAP) {
-    const oldestKey = mediaCache.keys().next().value;
-    const oldest = mediaCache.get(oldestKey);
-    if (oldest?.url) URL.revokeObjectURL(oldest.url);
-    mediaCache.delete(oldestKey);
-  }
+  roomForMedia();
   const slot = { key, kind: entry.kind, url: "", html: "", error: false, ready: false, promise: null };
-  slot.promise = authed(`/api/threads/${encodeURIComponent(threadId)}/media/${encodeURIComponent(itemId)}/${entry.index}`, {})
+  slot.promise = authed(entry.from || `/api/threads/${encodeURIComponent(threadId)}/media/${encodeURIComponent(itemId)}/${entry.index}`, {})
     .then(async (res) => {
       if (res.status === 401) {
         signedOut();
@@ -2787,6 +3101,106 @@ function loadMedia(threadId, itemId, entry) {
     });
   mediaCache.set(key, slot);
   return slot;
+}
+
+function sameButSpacing(lines, olds, news) {
+  const bare = (at) => {
+    const text = lines[at][1];
+    return text.startsWith("[redacted") || text.includes("\n") ? null : text.replace(/[ \t]/g, "");
+  };
+  const left = olds.map(bare);
+  const right = news.map(bare);
+  const equal = (a, b) => left[a] !== null && left[a] === right[b];
+  const found = [];
+  if (left.length * right.length > 40000) {
+    for (let at = 0; at < Math.min(left.length, right.length); at += 1) if (equal(at, at)) found.push([at, at]);
+    return found;
+  }
+  const best = Array.from({ length: left.length + 1 }, () => new Array(right.length + 1).fill(0));
+  for (let a = left.length - 1; a >= 0; a -= 1) {
+    for (let b = right.length - 1; b >= 0; b -= 1) {
+      best[a][b] = equal(a, b) ? best[a + 1][b + 1] + 1 : Math.max(best[a + 1][b], best[a][b + 1]);
+    }
+  }
+  for (let a = 0, b = 0; a < left.length && b < right.length;) {
+    if (equal(a, b)) found.push([a++, b++]);
+    else if (best[a + 1][b] >= best[a][b + 1]) a += 1;
+    else b += 1;
+  }
+  return found;
+}
+
+function withoutSpacing(lines) {
+  const out = [];
+  let hidden = 0;
+  let hunk = { at: 0, joined: 0, changed: 0 };
+  const close = () => {
+    if (hunk.joined > 0 && hunk.joined * 2 === hunk.changed) out.splice(hunk.at, out.length - hunk.at, ["fold", ""]);
+  };
+  for (let at = 0; at < lines.length;) {
+    const kind = lines[at][0];
+    if (kind === "h") {
+      close();
+      hunk = { at: out.length, joined: 0, changed: 0 };
+    }
+    if (kind !== "m" && kind !== "p") {
+      out.push(lines[at]);
+      at += 1;
+      continue;
+    }
+    const olds = [];
+    const news = [];
+    while (lines[at]?.[0] === "m") olds.push(at++);
+    while (lines[at]?.[0] === "p") news.push(at++);
+    let a = 0;
+    let b = 0;
+    const upTo = (nextOld, nextNew) => {
+      while (a < nextOld) out.push(lines[olds[a++]]);
+      while (b < nextNew) out.push(lines[news[b++]]);
+    };
+    for (const [old, fresh] of sameButSpacing(lines, olds, news)) {
+      upTo(old, fresh);
+      out.push(["c", lines[news[fresh]][1]]);
+      a += 1;
+      b += 1;
+      hidden += 1;
+      hunk.joined += 1;
+    }
+    upTo(olds.length, news.length);
+    hunk.changed += olds.length + news.length;
+  }
+  close();
+  return { lines: out, hidden };
+}
+
+function changePictures(data, index, file) {
+  const wrap = el("div", "change-pictures");
+  const thread = current;
+  const load = () => {
+    if (wrap.childElementCount) return;
+    for (const [at, side] of ["before", "after"].entries()) {
+      if (!file.picture[at]) continue;
+      const name = at ? "After" : "Before";
+      const box = el("figure", "change-picture");
+      const spot = el("div", "media-placeholder is-loading");
+      box.append(el("figcaption", "", name), spot);
+      wrap.append(box);
+      const from = `/api/threads/${thread}/picture/${data.scope}/${index}/${side}?key=${file.viewed}`;
+      const slot = loadMedia(thread, "", { kind: "image", from });
+      slot.promise.then(() => {
+        if (!slot.url) {
+          spot.classList.remove("is-loading");
+          spot.textContent = slot.why || "Can't show this picture";
+          return;
+        }
+        const img = el("img");
+        img.alt = `${name}, ${file.path}`;
+        img.src = slot.url;
+        spot.replaceWith(img);
+      });
+    }
+  };
+  return { wrap, load };
 }
 
 function mediaZoomLabel() {
@@ -2887,6 +3301,7 @@ function openMediaViewer(slot, name) {
     img.src = slot.url;
     img.alt = name || "Image preview";
     img.draggable = false;
+    img.classList.toggle("is-diagram", slot.kind === "diagram");
     mediaViewState.img = img;
     mediaViewerStage.append(img);
   }
@@ -3002,6 +3417,268 @@ function parseFileLine(line) {
   return { name, isHtml: ext === "html" };
 }
 
+function formulaAt(lines, first) {
+  const close = { "$$": "$$", "\\[": "\\]" }[lines[first].slice(0, 2)];
+  if (!close) return null;
+  for (let last = first; last < lines.length && (last === first || lines[last].trim()); last += 1) {
+    const line = last === first ? lines[last].slice(2) : lines[last];
+    const at = line.indexOf(close);
+    if (at < 0) continue;
+    const source = [lines[first].slice(2), ...lines.slice(first + 1, last + 1)].join("\n").trim().slice(0, -2).trim();
+    return source && !line.slice(at + 2).trim() ? { source, last } : null;
+  }
+  return null;
+}
+
+const CHART_UNITS = {
+  k: [1e3, "n"], K: [1e3, "n"], M: [1e6, "n"], B: [1e9, "n"], T: [1e12, "n"],
+  KB: [1e3, "b"], kB: [1e3, "b"], KiB: [1e3, "b"], MB: [1e6, "b"], MiB: [1e6, "b"], GB: [1e9, "b"], GiB: [1e9, "b"], TB: [1e12, "b"], TiB: [1e12, "b"],
+  ms: [1e-3, "t"], s: [1, "t"], sec: [1, "t"], secs: [1, "t"], second: [1, "t"], seconds: [1, "t"],
+  m: [60, "t"], min: [60, "t"], mins: [60, "t"], minute: [60, "t"], minutes: [60, "t"],
+  h: [3600, "t"], hr: [3600, "t"], hrs: [3600, "t"], hour: [3600, "t"], hours: [3600, "t"], d: [86400, "t"], day: [86400, "t"], days: [86400, "t"],
+};
+const CHART_TYPES = { bar: "bar", bars: "bar", split: "split", stacked: "split", pie: "split", donut: "split", line: "line", lines: "line", area: "line" };
+
+function chartNumber(text) {
+  const start = text.search(/\d/);
+  if (start < 0) return null;
+  const before = text.slice(0, start);
+  const negative = /[-−]$/.test(before.replace(/[$€£¥. ]+$/, ""));
+  let rest = text.slice(start);
+  let total = 0;
+  let unit = null;
+  while (/^\d/.test(rest)) {
+    const digits = rest.match(/^[\d.,]+/)[0].replace(/[.,]+$/, "");
+    if (!/^(\d+|\d{1,3}(,\d{3})+)(\.\d+)?$/.test(digits)) return null;
+    const plain = digits.replace(/,/g, "");
+    const value = Number(before.endsWith(".") && !unit ? "." + plain : plain);
+    rest = rest.slice(digits.length).trimStart();
+    const word = rest.match(/^[A-Za-z]*/)[0];
+    const [times, kind] = Object.hasOwn(CHART_UNITS, word) ? CHART_UNITS[word] : [1, "n"];
+    if (unit && (kind !== "t" || unit !== "t")) return null;
+    total += value * times;
+    unit = kind;
+    if (kind !== "t") break;
+    rest = rest.slice(word.length).trimStart();
+  }
+  if (/\d/.test(rest) || !(total <= 1e300)) return null;
+  return [negative ? -total : total, unit];
+}
+
+const chartWords = (text) => text.replaceAll("**", "").replaceAll("`", "").trim();
+
+function parseChart(code) {
+  if (code.length > 16384) return null;
+  const chart = { title: "", note: "", type: "bar", unit: null, series: [], rows: [] };
+  for (const raw of code.split("\n")) {
+    let line = raw.trim().replace(/^- /, "");
+    if (!line) continue;
+    const head = chart.rows.length ? null : line.match(/^(title|note|series|type)\s*:(.*)$/i);
+    if (head) {
+      const key = head[1].toLowerCase();
+      if (key === "series") chart.series = head[2].split(",").map(chartWords).filter(Boolean);
+      else if (key === "type") {
+        const type = head[2].trim().toLowerCase();
+        if (!Object.hasOwn(CHART_TYPES, type)) return null;
+        chart.type = CHART_TYPES[type];
+      } else chart[key] = chartWords(head[2]);
+      continue;
+    }
+    const bar = line.indexOf(" | ");
+    const detail = bar < 0 ? "" : chartWords(line.slice(bar + 3));
+    if (bar >= 0) line = line.slice(0, bar);
+    const at = line.lastIndexOf(":");
+    const label = line.slice(0, Math.max(at, 0));
+    const value = line.slice(at + 1);
+    if (!label.trim() || !value.trim() || (/\d$/.test(label) && /^\d/.test(value))) return null;
+    const count = chart.series.length;
+    const cells = count < 2 ? [value] : [value.split(", "), value.split(",")].find((parts) => parts.length === count);
+    if (!cells) return null;
+    const shown = cells.map(chartWords);
+    const values = [];
+    for (const text of shown) {
+      const read = chartNumber(text);
+      if (!read && /\d/.test(text)) return null;
+      if (read && chart.unit && chart.unit !== read[1]) return null;
+      if (read) chart.unit = read[1];
+      values.push(read ? read[0] : null);
+    }
+    chart.rows.push({ label: chartWords(label), detail, shown, values });
+  }
+  if (!chart.unit || chart.series.length > 8 || chart.rows.length > (chart.type === "line" ? 400 : 60)) return null;
+  if (chart.type === "split") {
+    const parts = chart.rows.map((row) => row.values[0]);
+    if (chart.series.length > 1 || parts.some((part) => part === null || part < 0) || !parts.some((part) => part > 0)) return null;
+    if (parts.length > 8) chart.type = "bar";
+  }
+  return chart;
+}
+
+function chartAxis(low, high) {
+  if (low >= 0 && low <= high * 0.6) low = 0;
+  if (high <= 0 && high >= low * 0.6) high = 0;
+  const rough = (high > low ? high - low : Math.abs(high) || 1) / 3;
+  const size = 10 ** Math.floor(Math.log10(rough));
+  const step = [1, 2, 2.5, 5, 10].map((n) => n * size).find((n) => n >= rough * 0.999) || rough;
+  const bottom = Math.floor(low / step + 1e-9) * step;
+  return [bottom, Math.max(Math.ceil(high / step - 1e-9) * step, bottom + step), step];
+}
+
+function chartShort(value, step, unit, like) {
+  const scales = {
+    n: [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "k"]],
+    b: [[1e12, " TB"], [1e9, " GB"], [1e6, " MB"], [1e3, " KB"]],
+    t: [[3600, " h"], [60, " min"], [1, " s"], [1e-3, " ms"]],
+  }[unit];
+  const [scale, mark] = scales.find(([scale]) => Math.abs(value) >= scale * 0.999) || [1, ""];
+  const fine = [0, 1, 2, 3].find((places) => Math.abs((step / scale) * 10 ** places - Math.round((step / scale) * 10 ** places)) < 1e-6) ?? 4;
+  const money = like.match(/[$€£¥]/)?.[0] || "";
+  return `${value < 0 ? "−" : ""}${money}${Number((Math.abs(value) / scale).toFixed(fine))}${mark}${like.endsWith("%") ? "%" : ""}`;
+}
+
+function swatch(at) {
+  const node = el("i", "chart-swatch");
+  node.style.background = `var(--chart-${at})`;
+  return node;
+}
+
+function chartBars(chart) {
+  const box = el("div", "chart-bars");
+  const all = chart.rows.flatMap((row) => row.values).filter((value) => value !== null);
+  const low = Math.min(0, ...all);
+  const span = Math.max(0, ...all) - low || 1;
+  for (const row of chart.rows) {
+    const item = el("div", "chart-row");
+    item.append(el("span", "chart-label", row.label));
+    row.values.forEach((value, at) => {
+      const track = el("span", "chart-track");
+      const fill = el("i", value < 0 ? "chart-fill is-below" : "chart-fill");
+      fill.style.background = `var(--chart-${at})`;
+      fill.style.left = `${((Math.min(value, 0) - low) / span) * 100}%`;
+      fill.style.width = `${(Math.abs(value) / span) * 100}%`;
+      if (value) track.append(fill);
+      item.append(track, el("b", "", row.shown[at]));
+    });
+    if (row.detail) item.append(el("span", "chart-detail", row.detail));
+    box.append(item);
+  }
+  return box;
+}
+
+function chartSplit(chart) {
+  const box = el("div");
+  const strip = el("div", "chart-split");
+  strip.setAttribute("aria-hidden", "true");
+  const list = el("div", "chart-parts");
+  chart.rows.forEach((row, at) => {
+    if (row.values[0] > 0) {
+      const part = el("i");
+      part.style.flexGrow = row.values[0];
+      part.style.background = `var(--chart-${at})`;
+      strip.append(part);
+    }
+    const item = el("div");
+    const name = el("span", "", row.label);
+    if (row.detail) name.append(el("span", "chart-muted", ` · ${row.detail}`));
+    item.append(swatch(at), name, el("b", "", row.shown[0]));
+    list.append(item);
+  });
+  box.append(strip, list);
+  return box;
+}
+
+function chartLines(chart) {
+  const box = el("div", "chart-lines");
+  const all = chart.rows.flatMap((row) => row.values).filter((value) => value !== null);
+  const [bottom, top, step] = chartAxis(Math.min(...all), Math.max(...all));
+  const like = chart.rows.flatMap((row) => row.shown).find((text) => chartNumber(text)) || "";
+  const last = chart.rows.length - 1;
+  const x = (at) => (last ? (at / last) * 100 : 50);
+  const y = (value) => 100 - ((value - bottom) / (top - bottom)) * 100;
+  const scale = el("div", "chart-scale");
+  const plot = el("div", "chart-plot");
+  for (let n = 0; n <= Math.round((top - bottom) / step); n += 1) {
+    const mark = el("span", "", chartShort(bottom + n * step, step, chart.unit, like));
+    const rule = el("i", "chart-rule");
+    mark.style.top = rule.style.top = `${y(bottom + n * step)}%`;
+    scale.append(mark);
+    plot.append(rule);
+  }
+  const widest = Math.max(...[...scale.children].map((mark) => mark.textContent.length));
+  scale.style.width = `${widest * 7 + 8}px`;
+  const svg = shape("svg", { viewBox: "0 0 100 100", preserveAspectRatio: "none", "aria-hidden": "true" });
+  const cursor = el("i", "chart-cursor");
+  const dots = [];
+  for (let at = 0; at < Math.max(chart.series.length, 1); at += 1) {
+    let path = "";
+    let down = false;
+    chart.rows.forEach((row, n) => {
+      const value = row.values[at];
+      if (value !== null) path += `${down ? "L" : "M"}${x(n)} ${y(value)}${down ? "" : "h0"}`;
+      down = value !== null;
+    });
+    const line = shape("path", { d: path || "M0 0", fill: "none", "vector-effect": "non-scaling-stroke" });
+    line.style.stroke = `var(--chart-${at})`;
+    svg.append(line);
+    const dot = el("i", "chart-dot");
+    dot.style.background = `var(--chart-${at})`;
+    dots.push(dot);
+  }
+  plot.append(svg, cursor, ...dots);
+  const names = el("div", "chart-names");
+  names.append(el("span", "", chart.rows[0].label));
+  if (last && last % 2 === 0) names.append(el("span", "", chart.rows[last / 2].label));
+  if (last) names.append(el("span", "", chart.rows[last].label));
+  const said = el("p", "chart-said");
+  const pick = (at) => {
+    const row = chart.rows[at];
+    cursor.style.left = `${x(at)}%`;
+    dots.forEach((dot, n) => {
+      dot.hidden = row.values[n] === null;
+      dot.style.left = `${x(at)}%`;
+      dot.style.top = `${y(row.values[n] ?? bottom)}%`;
+    });
+    said.replaceChildren(el("span", "", row.label), ...row.shown.map((text, n) => {
+      const item = el("span");
+      if (chart.series[n]) item.append(swatch(n), chart.series[n] + " ");
+      item.append(el("b", "", text));
+      return item;
+    }));
+  };
+  const follow = (event) => {
+    const area = plot.getBoundingClientRect();
+    pick(Math.min(last, Math.max(0, Math.round(((event.clientX - area.left) / area.width) * last))));
+  };
+  plot.addEventListener("pointerdown", follow);
+  plot.addEventListener("pointermove", follow);
+  pick(last);
+  box.append(said, scale, plot, names);
+  return box;
+}
+
+function chartNode(code) {
+  const chart = parseChart(code);
+  if (!chart) return null;
+  const box = el("div", "chart");
+  box.setAttribute("role", "figure");
+  if (chart.title) {
+    box.setAttribute("aria-label", chart.title);
+    box.append(el("h4", "", chart.title));
+  }
+  if (chart.note) box.append(el("p", "chart-muted", chart.note));
+  if (chart.series.length > 1 && chart.type === "bar") {
+    const legend = el("div", "chart-legend");
+    chart.series.forEach((name, at) => {
+      const item = el("span", "", name);
+      item.prepend(swatch(at));
+      legend.append(item);
+    });
+    box.append(legend);
+  }
+  box.append({ bar: chartBars, split: chartSplit, line: chartLines }[chart.type](chart));
+  return box;
+}
+
 function markdown(text, mediaOpts) {
   const root = el("div", "assistant");
   const lines = text.split("\n");
@@ -3020,10 +3697,21 @@ function markdown(text, mediaOpts) {
     const line = lines[i];
     if (line.trimStart().startsWith("```")) {
       if (fence) {
+        const chart = fence.chart && chartNode(fence.textContent);
+        if (chart) fence.parentNode.replaceWith(chart);
+        if (fence.diagram) {
+          const box = el("div", "diagram");
+          box.source = fence.textContent;
+          fence.parentNode.replaceWith(box);
+          box.append(fence.parentNode);
+          drawDiagram(box);
+        }
         fence = null;
       } else {
         flush();
         fence = el("code");
+        fence.chart = line.trim() === "```chart";
+        fence.diagram = line.trim().toLowerCase() === "```mermaid";
         const block = el("pre");
         block.append(fence);
         root.append(block);
@@ -3032,6 +3720,15 @@ function markdown(text, mediaOpts) {
     }
     if (fence) {
       fence.append(line + "\n");
+      continue;
+    }
+    const formula = formulaAt(lines, i);
+    if (formula) {
+      flush();
+      const block = el("pre");
+      block.append(el("code", "", formula.source));
+      root.append(block);
+      i = formula.last;
       continue;
     }
     if (mediaOpts && fileIdx < fileEntries.length && parseFileLine(line)) {
@@ -3178,11 +3875,59 @@ async function act(thread, action, body, key, refused, macId) {
   return done;
 }
 
+function snooze(thread, when, macId = activeMac()) {
+  return act(thread, "snooze", { when }, "snooze" + thread, { 409: when ? "It needs an answer first." : "It is already awake." }, macId);
+}
+
+function moveToFolder(thread, folder, macId = activeMac()) {
+  return act(thread, "folder", { folder }, "folder" + thread, { 409: "That folder is gone." }, macId);
+}
+
 async function reply(item, body, control, thread = current, macId = activeMac()) {
   const controls = [...control.parentElement.children];
   for (const other of controls) other.disabled = true;
   const applied = await act(thread, "approvals/" + encodeURIComponent(item.id), body, item.id, { 409: "That was already answered or has expired." }, macId);
   if (!applied) for (const other of controls) other.disabled = false;
+}
+
+function viewedTicks(data) {
+  return Array.isArray(data.ticks) ? data.ticks : [];
+}
+
+function viewedCount(data, keys) {
+  const all = keys.filter(Boolean);
+  if (all.length === 0) return null;
+  const seen = all.filter((key) => viewedTicks(data).includes(key)).length;
+  return el("span", "viewed-count", seen === all.length ? "All viewed" : `${seen} of ${all.length} viewed`);
+}
+
+function viewedRow(row, data, key, path, redraw) {
+  if (!key) return row;
+  const on = viewedTicks(data).includes(key);
+  const thread = current;
+  const box = button("", "viewed-box", async () => {
+    const before = viewedTicks(data);
+    data.ticks = on ? before.filter((one) => one !== key) : [...before, key];
+    redraw(!on);
+    try {
+      await apiAction(`/api/threads/${thread}/viewed`, { key, on: !on });
+    } catch (error) {
+      data.ticks = before;
+      if (error?.status === 401) return signedOut();
+      if (current === thread) redraw(on);
+      note("Could not save the tick.", "error");
+    }
+  });
+  box.setAttribute("role", "checkbox");
+  box.setAttribute("aria-checked", String(on));
+  box.setAttribute("aria-label", `Viewed ${path}`);
+  box.disabled = !may("send");
+  const mark = el("span", "viewed-mark");
+  if (on) mark.append(icon("check", "viewed-check"));
+  box.append(mark);
+  const line = el("div", "viewed-row" + (on ? " is-viewed" : ""));
+  line.append(row, box);
+  return line;
 }
 
 function sectionLabel(text, opts) {
@@ -3373,6 +4118,7 @@ function threadStatusMeta(thread, statusOverride) {
   const status = statusOverride || thread.status;
   if (thread.archived) return { word: "Archived", tone: "idle" };
   if (status === "WaitingApproval") return { word: "Needs you", tone: "needs" };
+  if (thread.snoozed) return { word: "Snoozed", tone: "idle" };
   if (status === "Running" && thread.statusLabel === "Quiet") return { word: "Quiet", tone: "needs" };
   if (status === "Running") return { word: thread.statusLabel === "Checking goal" ? "Checking goal" : "Working", tone: "working" };
   if (status === "Stopping") return { word: "Stopping", tone: "working" };
@@ -3433,7 +4179,8 @@ function draw(data, nodes, customKey) {
   return true;
 }
 
-const expandedSettled = new Set();
+const expandedFolds = new Set();
+const closedFolders = new Set();
 const projectFolds = new Map();
 let agentFilter = "all";
 let searchingAgents = false;
@@ -3451,6 +4198,8 @@ function homeRow(thread, depth, name, status, detailPrefix, swipeable, macId, is
     statusLine = { word: "", tone: "idle", rest: asks };
   } else if (isOff) {
     statusLine = { word: "Offline", tone: "idle", rest: [detailPrefix, shortAge(thread.lastActive)].filter(Boolean).join(" · ") };
+  } else if (thread.snoozed) {
+    statusLine = { word: "", tone: "idle", rest: `Until ${thread.snoozed}` };
   } else {
     const { word, tone } = threadStatusMeta(thread, status);
     const detail = status === "WaitingApproval" ? (thread.activity || shortAge(thread.lastActive)) : shortAge(thread.lastActive);
@@ -3468,7 +4217,8 @@ function homeRow(thread, depth, name, status, detailPrefix, swipeable, macId, is
 }
 
 function priorityThreads(list, group, projectNames, macId) {
-  const rows = sortThreadsList(list.filter((t) => t.group === group && !t.settled));
+  const asleep = new Set(list.filter((t) => t.snoozed).map((t) => t.id));
+  const rows = sortThreadsList(list.filter((t) => t.group === group && !t.settled && !asleep.has(t.id) && !asleep.has(t.parent)));
   if (!rows.length) return null;
   const section = el("section", "block");
   section.append(sectionLabel(group === "needs" ? "Needs you" : "Working", { group }));
@@ -3476,7 +4226,7 @@ function priorityThreads(list, group, projectNames, macId) {
   for (const thread of rows) {
     const row = el("div", "priority-row");
     const asks = Boolean(thread.approval) && mayOn("approve", macId);
-    row.append(homeRow(thread, 0, thread.captain?.name || thread.title, thread.status, projectNames.get(thread.project), false, macId, false, asks ? "Wants to run a command" : ""));
+    row.append(homeRow(thread, 0, thread.captain?.name || thread.title, thread.status, placeName(projectNames, thread), false, macId, false, asks ? "Wants to run a command" : ""));
     if (asks) {
       row.append(approval({ ...thread.approval, who: threadProviderTitle(thread) }, encodeURIComponent(thread.id), macId, true));
     }
@@ -3512,9 +4262,10 @@ function showHome(data) {
       nodes.push(segWrap);
     }
 
-    function appendThreads(listEl, roots, key, mac, offline, render, children) {
-      const appendRoot = (root) => {
-        const row = el("div", root.settled ? "thread-line settled" : "thread-line");
+    function appendThreads(listEl, roots, key, mac, offline, render, children, folders = []) {
+      const appendRoot = (root, inside = false) => {
+        const row = el("div", root.settled || root.snoozed ? "thread-line settled" : "thread-line");
+        row.classList.toggle("in-folder", inside);
         row.append(render(root));
         if (!offline && !root.captain && mayOn("send", mac)) {
           const action = (glyph, label, run) => {
@@ -3525,28 +4276,48 @@ function showHome(data) {
           };
           const toggle = (mode) => act(root.id, mode, {}, mode + root.id, { 409: "This thread is still active." }, mac);
           if (root.settled) action("unsettle", "Unsettle", () => toggle("unsettle"));
+          else if (root.snoozed) action("alarm", "Wake now", () => snooze(root.id, null, mac));
           else if (root.canSettle) action("check", "Settle", async () => {
             if (await toggle("settle")) note(`Settled “${root.title}”`, "good", () => toggle("unsettle"), "Undo");
           });
           if (isRemoteMac(mac)) action("archive", "Archive", () => toggle("archive"));
-          else if (root.settled || prefs.swipe !== "archive") action("archive", "Archive", () => runSwipeAction(root, "archive"));
+          else if (root.settled || root.snoozed || prefs.swipe !== "archive") action("archive", "Archive", () => runSwipeAction(root, "archive"));
         }
-        listEl.append(row, ...children(root));
+        listEl.append(row, ...(root.snoozed ? [] : children(root)));
       };
-      roots.filter((t) => !t.settled).forEach(appendRoot);
-      const settled = roots.filter((t) => t.settled);
-      if (settled.length) {
-        const open = expandedSettled.has(key);
-        const fold = button("", "row settled-fold", () => {
-          if (open) expandedSettled.delete(key);
-          else expandedSettled.add(key);
+      const active = roots.filter((t) => !t.settled && !t.snoozed);
+      const home = (t) => (!t.pinned && folders.some((f) => f.id === t.folderId) ? t.folderId : null);
+      if (folders.length) active.filter((t) => t.pinned).forEach((t) => appendRoot(t));
+      for (const folder of folders) {
+        const rows = active.filter((t) => home(t) === folder.id);
+        const open = !closedFolders.has(folder.id);
+        const fold = button("", "row settled-fold folder-fold", () => {
+          if (open) closedFolders.add(folder.id);
+          else closedFolders.delete(folder.id);
           shown = "";
           showHome(data);
         });
         fold.setAttribute("aria-expanded", String(open));
-        fold.append(icon(open ? "chevronDown" : "chevron", "row-chevron"), el("span", "", `Settled · ${settled.length}`));
+        fold.append(icon(open ? "chevronDown" : "chevron", "row-chevron"), icon("folder", "glyph"), el("span", "name", folder.name), el("span", "meta", String(rows.length)));
         listEl.append(fold);
-        if (open) settled.forEach(appendRoot);
+        if (open) rows.forEach((t) => appendRoot(t, true));
+        if (open && !rows.length) listEl.append(el("p", "hint in-folder", "No threads"));
+      }
+      active.filter((t) => !home(t) && !(folders.length && t.pinned)).forEach((t) => appendRoot(t));
+      for (const [name, rows] of [["Snoozed", roots.filter((t) => t.snoozed)], ["Settled", roots.filter((t) => t.settled)]]) {
+        if (!rows.length) continue;
+        const foldKey = name + key;
+        const open = expandedFolds.has(foldKey);
+        const fold = button("", "row settled-fold", () => {
+          if (open) expandedFolds.delete(foldKey);
+          else expandedFolds.add(foldKey);
+          shown = "";
+          showHome(data);
+        });
+        fold.setAttribute("aria-expanded", String(open));
+        fold.append(icon(open ? "chevronDown" : "chevron", "row-chevron"), el("span", "", `${name} · ${rows.length}`));
+        listEl.append(fold);
+        if (open) rows.forEach((t) => appendRoot(t));
       }
     }
 
@@ -3585,17 +4356,26 @@ function showHome(data) {
       if (projects.length) section.append(sectionLabel(hasMany ? "Projects · " + (envsData?.home?.name || "This Mac") : "Projects"));
       if (!projects.length) {
         section.append(el("p", "hint", may("approve") ? "No projects yet. Tap Add project to start an agent." : "No projects yet. Add one on your Mac."));
+        if (may("send")) {
+          const ask = button("", "row", () => go(newHash(NO_PROJECT.id, "home")));
+          ask.append(icon("chat", "glyph"), el("span", "name", "Ask without a project"), icon("chevron", "row-chevron"));
+          const card = el("div", "flat-list");
+          card.append(ask);
+          section.append(card);
+        }
       }
-      for (const [index, project] of projects.entries()) {
+      const loose = threads.some((t) => !t.project && !t.walled && !leadOf(t));
+      for (const [index, project] of [...projects, ...(loose ? [NO_PROJECT] : [])].entries()) {
         const listEl = el("div", "flat-list");
         listEl.dataset.project = project.id;
+        const folders = (data.folders || []).filter((f) => f.project === project.id);
         const head = el("div", "project");
-        const roots = sortThreadsList(threads.filter((t) => !t.captain && t.project === project.id && !leadOf(t)));
+        const roots = sortThreadsList(threads.filter((t) => !t.captain && !leadOf(t) && (project === NO_PROJECT ? !t.project && !t.walled : t.project === project.id)));
         const start = button("", "project-add", () => {
           setEnvPrefs({ lastMac: "home" });
           go("new=" + project.id);
         });
-        start.setAttribute("aria-label", "New thread in " + project.name);
+        start.setAttribute("aria-label", project === NO_PROJECT ? "Ask without a project" : "New thread in " + project.name);
         start.append(shape("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }));
         start.lastChild.append(shape("path", { d: "M12 5v14M5 12h14" }));
         const open = reveal === project.id || (projectFolds.get(project.id) ?? index === 0);
@@ -3612,8 +4392,8 @@ function showHome(data) {
         if (may("send")) head.append(start);
         listEl.append(head);
         if (open) {
-          appendThreads(listEl, roots, project.id, "home", false, (t) => worker([t, 0], false), (t) => under(t.id, 1).map((found) => worker(found, false)));
-          if (!roots.length) listEl.append(el("p", "hint", "No threads yet."));
+          appendThreads(listEl, roots, project.id, "home", false, (t) => worker([t, 0], false), (t) => under(t.id, 1).map((found) => worker(found, false)), folders);
+          if (!roots.length && !folders.length) listEl.append(el("p", "hint", "No threads yet."));
         }
         section.append(listEl);
       }
@@ -3637,7 +4417,7 @@ function showHome(data) {
           }
         }
         const threads = sortThreadsList(rData.threads);
-        const render = (t) => homeRow(t, t.parent ? 1 : 0, t.captain?.name || t.title, t.status, names.get(t.project), false, mac.id, isOff);
+        const render = (t) => homeRow(t, t.parent ? 1 : 0, t.captain?.name || t.title, t.status, placeName(names, t), false, mac.id, isOff);
         const ids = new Set(threads.map((t) => t.id));
         const children = (root) => threads.filter((t) => t.parent === root.id && (isBusyStatus(t.status) || t.status === "Failed")).flatMap((t) => [render(t), ...children(t)]);
         appendThreads(listEl, threads.filter((t) => !ids.has(t.parent)), "mac:" + mac.id, mac.id, isOff, render, children);
@@ -3828,7 +4608,7 @@ function showAgents(data) {
   subtitle(itemsList.length ? (active ? `${active} active · ${itemsList.length} total` : `${itemsList.length} total · all quiet`) : "All quiet");
   const needle = searchingAgents ? agentsSearch.value.trim().toLowerCase() : "";
   const results = needle ? itemsList.filter(({ t, projNames }) =>
-    [t.title, t.captain?.name, t.activity, projNames.get(t.project)].some((value) => value?.toLowerCase().includes(needle))
+    [t.title, t.captain?.name, t.activity, placeName(projNames, t)].some((value) => value?.toLowerCase().includes(needle))
   ) : itemsList;
   const key = JSON.stringify([itemsList.map(({ t, macId }) => [macId, effectiveLevelForMac(macId), t]), data.keepWorking, rowPrefs(), agentFilter, searchingAgents, needle]);
   const focused = document.activeElement === agentsSearch;
@@ -3860,7 +4640,7 @@ function showAgents(data) {
       const card = el("div", "group");
       for (const { t, macId, projNames } of rows) {
         const prefs = rowPrefs();
-        const meta = [projNames.get(t.project), prefs.model && (t.modelLabel || t.provider)];
+        const meta = [placeName(projNames, t), prefs.model && (t.modelLabel || t.provider)];
         if (t.stepsTotal && !prefs.plan) meta.push(`${t.stepsDone || 0}/${t.stepsTotal} steps`);
         if (t.queueCount) meta.push(`${t.queueCount} queued`);
         if (t.contextPercent) meta.push(`${t.contextPercent}% context`);
@@ -3930,6 +4710,7 @@ let historyQuery = "";
 let historyShelf = "all";
 let historyPage = null;
 let historyTyping = 0;
+let chatHits = { query: "", chats: null };
 
 function historyParts() {
   if (historyPage) return historyPage;
@@ -3939,7 +4720,7 @@ function historyParts() {
   glass.append(shape("circle", { cx: 11, cy: 11, r: 7 }), shape("path", { d: "M20 20l-3.5-3.5" }));
   const input = el("input", "search-box");
   input.type = "search";
-  input.placeholder = "Search title, request or reply";
+  input.placeholder = "Search titles and chats";
   input.autocomplete = "off";
   input.setAttribute("autocapitalize", "none");
   input.setAttribute("aria-label", "Search history");
@@ -4003,7 +4784,51 @@ function historyRow(t) {
   return row;
 }
 
+function searchChats() {
+  const query = historyQuery.trim();
+  if (query === chatHits.query) return;
+  chatHits = { query, chats: [...query].length < 3 ? [] : null };
+  if (chatHits.chats) return;
+  const found = (chats) => {
+    if (chatHits.query !== query) return;
+    chatHits.chats = chats;
+    const data = viewCache.get("history");
+    if (view.name === "history" && data) showHistory(data);
+  };
+  apiAction("/api/search", { query }, 30000).then((data) => found(data.chats || []), () => found([]));
+}
+
+function chatNodes() {
+  if (!chatHits.query) return [];
+  const chats = (chatHits.chats || []).filter(({ thread }) => historyShelf === "all" || thread[historyShelf]);
+  if (chatHits.chats && !chats.length) return [];
+  const section = el("section", "block");
+  section.append(sectionLabel("In chats", chats.length ? { count: chats.length } : {}));
+  if (!chatHits.chats) {
+    section.append(el("p", "hint", "Searching chats…"));
+    return [section];
+  }
+  const card = el("div", "group");
+  card.append(...chats.map(({ thread, line, count }) => {
+    const row = agentRow(thread, 0, thread.captain?.name || thread.title, [thread.place], thread.status, { group: thread.group });
+    row.querySelector(".dot")?.remove();
+    const said = el("span", "meta meta-clip");
+    said.append(line[0], el("b", "", line[1]), line[2]);
+    row.querySelector(".label .meta")?.remove();
+    row.querySelector(".label").append(said);
+    const side = el("span", "row-trailing is-stacked");
+    const notes = [thread.archived && "Archived", count > 1 && `${count} matches`].filter(Boolean).join(" · ");
+    side.append(el("span", "row-status", ago(thread.lastActive)), el("span", "row-outcome", notes));
+    row.lastChild.replaceWith(side);
+    return row;
+  }));
+  section.append(card);
+  return [section];
+}
+
 function historyNodes({ threads, more }) {
+  const chats = chatNodes();
+  if (!threads.length && chats.length) return chats;
   if (!threads.length) {
     const query = historyQuery.trim();
     const [title, body] = query
@@ -4035,11 +4860,12 @@ function historyNodes({ threads, more }) {
     return section;
   });
   if (more) blocks.push(el("p", "hint", `Showing the newest ${threads.length}. Search to find older ones.`));
-  return blocks;
+  return [...blocks, ...chats];
 }
 
 function showHistory(data) {
   viewCache.set("history", data);
+  searchChats();
   rememberThreads(data.threads);
   const { root, input, shelves, list } = historyParts();
   if (content.firstElementChild !== root) {
@@ -4052,7 +4878,7 @@ function showHistory(data) {
     node.textContent = `${name} ${data.counts[node.dataset.value]}`;
   }
   const minute = Math.floor(Date.now() / 60000);
-  const key = JSON.stringify([data, historyQuery.trim(), historyShelf, minute]);
+  const key = JSON.stringify([data, historyQuery.trim(), historyShelf, minute, chatHits]);
   if (key === shown) return;
   shown = key;
   list.replaceChildren(...historyNodes(data));
@@ -4081,6 +4907,10 @@ function syncUsagePace(node, text) {
   if (node.textContent === text) return;
   node.textContent = text;
   node.dataset.pace = text === "Ahead of pace" ? "ahead" : text === "Under pace" ? "under" : "even";
+}
+
+function limitFill(left) {
+  return usageCache?.showUsed ? 100 - left : left;
 }
 
 function usageResetCopy(win, now) {
@@ -4123,7 +4953,7 @@ function showUsage(data) {
   const hasAny = providers.some((p) => p.limits?.length);
   const now = typeof data?.now === "number" ? data.now : Math.floor(Date.now() / 1000);
   subtitle("");
-  const drawKey = "usage:" + JSON.stringify(
+  const drawKey = "usage:" + Boolean(data?.showUsed) + JSON.stringify(
     providers.map((p) => [
       p.id,
       (p.limits || []).map((w) => [w.window, w.label, w.remaining === null ? null : Math.round(Number(w.remaining) || 0), w.resetsAt, typeof w.paceLeft === "number", Boolean(usageResetCopy(w, now))]),
@@ -4162,16 +4992,16 @@ function showUsage(data) {
         const top = el("div", "usage-row");
         top.append(
           el("span", "usage-label", win.label || win.window || "Plan"),
-          el("span", low ? "usage-pct is-low" : "usage-pct", rem === null ? "Unknown" : `${Math.round(rem)}% left`),
+          el("span", low ? "usage-pct is-low" : "usage-pct", rem === null ? "Unknown" : `${limitFill(Math.round(rem))}% ${data.showUsed ? "used" : "left"}`),
         );
         const track = el("div", "usage-track");
         const fill = el("div", `usage-fill ${prov.id}`);
-        fill.style.width = `${rem ?? 0}%`;
+        fill.style.width = `${rem === null ? 0 : limitFill(rem)}%`;
         track.append(fill);
         let markEl = null;
         if (typeof win.paceLeft === "number") {
           markEl = el("span", "usage-pace-mark");
-          markEl.style.left = `${Math.max(0, Math.min(100, win.paceLeft))}%`;
+          markEl.style.left = `${limitFill(Math.max(0, Math.min(100, win.paceLeft)))}%`;
           track.append(markEl);
         }
         wrap.append(top, track);
@@ -4216,7 +5046,7 @@ function showUsage(data) {
           if (next && slot.textEl.textContent !== next) slot.textEl.textContent = next;
         }
         if (slot.markEl && typeof win.paceLeft === "number") {
-          const left = `${Math.max(0, Math.min(100, win.paceLeft))}%`;
+          const left = `${limitFill(Math.max(0, Math.min(100, win.paceLeft)))}%`;
           if (slot.markEl.style.left !== left) slot.markEl.style.left = left;
         }
         if (slot.paceEl) {
@@ -4228,220 +5058,17 @@ function showUsage(data) {
   }
 }
 
-const SKY_SCALE = 1.5;
-const SKY_BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
-
-function skyHash(x, y) {
-  let n = Math.imul(x | 0, 374761393) ^ Math.imul(y | 0, 668265263);
-  n = Math.imul(n ^ (n >>> 13), 1274126177);
-  return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
-}
-
-function skyNoise(x, y) {
-  const i = Math.floor(x), j = Math.floor(y), f = x - i, g = y - j;
-  const u = f * f * (3 - 2 * f), v = g * g * (3 - 2 * g);
-  return skyHash(i, j) * (1 - u) * (1 - v)
-    + skyHash(i + 1, j) * u * (1 - v)
-    + skyHash(i, j + 1) * (1 - u) * v
-    + skyHash(i + 1, j + 1) * u * v;
-}
-
-function skyFbm(x, y) {
-  return skyNoise(x, y) * 0.55 + skyNoise(x * 2.1, y * 2.1) * 0.3 + skyNoise(x * 4.3, y * 4.3) * 0.15;
-}
-
-function skyClamp(v) {
-  return Math.max(0, Math.min(1, v));
-}
-
-function skyCanvasOf(W, H) {
-  const a = new Float32Array(W * H);
-  const set = (x, y, v) => {
-    x = Math.round(x);
-    y = Math.round(y);
-    if (x >= 0 && y >= 0 && x < W && y < H) a[y * W + x] = Math.max(a[y * W + x], skyClamp(v));
-  };
-  const c = {
-    W, H, a, set,
-    dot: (x, y, v) => set(x * SKY_SCALE, y * SKY_SCALE, v),
-    star(x, y, s) {
-      x = Math.round(x * SKY_SCALE);
-      y = Math.round(y * SKY_SCALE);
-      s = Math.round(s * SKY_SCALE);
-      for (const [i, j] of [[0, 0], [1, 0], [0, 1], [1, 1]]) set(x + i, y + j, 1);
-      for (let k = 1; k <= s; k++) {
-        for (const [i, j] of [[k, 0], [-k, 0], [0, k], [0, -k]]) set(x + i, y + j, 1 - k / (s + 1));
-      }
-    },
-    stars(w, h, seed, keep) {
-      for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-          if (skyHash(x + seed, y + seed * 3) > 0.995 && keep(x, y)) c.dot(x, y, 0.18 + 0.55 * skyHash(y, x) * (y / h));
-        }
-      }
-    },
-    dither(value) {
-      for (let y = 0; y < H; y++) {
-        for (let x = 0; x < W; x++) {
-          const v = value(x / SKY_SCALE, y / SKY_SCALE);
-          if (v > (SKY_BAYER[(y & 3) * 4 + (x & 3)] + 0.5) / 16) set(x, y, v > 0.8 ? 0.88 : v > 0.45 ? 0.6 : 0.4);
-        }
-      }
-    },
-  };
-  return c;
-}
-
-const SKY_SCENES = {
-  constellation(c, w, h) {
-    const P = [[0.8, 0.88, 4], [0.77, 0.62, 2], [0.67, 0.46, 3], [0.72, 0.22, 2], [0.87, 0.06, 1], [0.96, 0.18, 2], [0.34, 0.4, 3], [0.34, 0.7, 2], [0.02, 0.68, 3]];
-    const L = [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [2, 6], [6, 8], [8, 7], [7, 0], [6, 7]];
-    const left = w * 0.05, bw = Math.min(w * 0.52, 156), top = h * 0.57, bh = h * 0.27;
-    const at = (i) => [left + P[i][0] * bw, top + P[i][1] * bh];
-    c.dither((x, y) => skyClamp((skyFbm(x / 17, y / 17) - 0.34) * 1.5) * Math.exp(-(((y - (h * 0.8 - (x - w * 0.4) * 0.28)) / (h * 0.11)) ** 2)) * 0.75);
-    c.stars(w, h, 7, () => true);
-    for (const [a, b] of L) {
-      const [x1, y1] = at(a), [x2, y2] = at(b), n = Math.hypot(x2 - x1, y2 - y1);
-      for (let k = 4; k < n - 3; k += 2.5) c.dot(x1 + (x2 - x1) * k / n, y1 + (y2 - y1) * k / n, 0.6);
-    }
-    P.forEach((s, i) => c.star(...at(i), s[2]));
-  },
-  galaxy(c, w, h) {
-    const cx = w * 0.37, cy = h * 0.72, R = Math.min(w * 0.21, 64), s = Math.sin(-0.32), o = Math.cos(-0.32);
-    c.dither((x, y) => {
-      const dx = x - cx, dy = y - cy, u = dx * o - dy * s, v = (dx * s + dy * o) * 2.1;
-      const r = Math.hypot(u, v);
-      const arm = Math.pow(skyClamp(0.5 + 0.5 * Math.cos(2 * Math.atan2(v, u) - 7.5 * Math.log(r + 7))), 3.5);
-      return skyClamp(Math.exp(-r / R) * (0.07 + 1.5 * arm * skyClamp(r / 9)) * (0.45 + 1.1 * skyFbm(x / 4, y / 4)) + 0.95 * Math.exp(-r * r / 34));
+async function loadSkyPreview(img, scene) {
+  try {
+    const response = await authed(`/api/sky/${scene}?size=small&tone=${isDark() ? "dark" : "light"}`, {
+      signal: AbortSignal.timeout(10000),
     });
-    c.stars(w, h, 4, () => true);
-    c.star(w * 0.09, h * 0.62, 2);
-    c.star(w * 0.62, h * 0.84, 1);
-  },
-  moonrise(c, w, h) {
-    const cx = w * 0.36, cy = h * 0.66, R = Math.min(w * 0.1, 28), hz = h * 0.755;
-    c.dither((x, y) => {
-      if (y < hz) {
-        const d = Math.hypot(x - cx, y - cy);
-        if (d < R) {
-          const lit = skyClamp(1.05 - Math.hypot(x - cx + R * 0.35, y - cy + R * 0.35) / (R * 2.6));
-          return skyClamp(lit - 0.5 * skyClamp((skyFbm(x / 4.5, y / 4.5) - 0.56) * 3));
-        }
-        return 0.42 * Math.exp(-(d - R) / 9);
-      }
-      if (y - hz < 1) return 0.5;
-      const depth = (y - hz) / (h - hz);
-      const near = skyClamp(1 - Math.abs(x - cx) / (R * (0.7 + depth * 1.9)));
-      const wave = skyNoise(x / (4 + depth * 9), y / 1.3);
-      return skyClamp((wave - 0.46) * 3) * near * (1 - depth * 0.45) + skyClamp((skyNoise(x / 11, y / 1.6) - 0.62) * 1.4) * 0.3;
-    });
-    c.stars(w, hz - 4, 2, (x, y) => Math.hypot(x - cx, y - cy) > R + 6);
-  },
-  bamboo(c, w, h) {
-    c.dither((x, y) => skyClamp((skyFbm(x / 22, y / 9) - 0.3) * 1.3) * skyClamp((y - h * 0.78) / (h * 0.22)) * 0.5);
-    const stalks = [[0.035, 3.6, 0.5, 0], [0.09, 1.8, 0.26, 0.03], [0.15, 2.8, 0.4, -0.02], [0.23, 1.2, 0.18, 0.015], [0.77, 1.2, 0.18, -0.015], [0.84, 3.2, 0.46, 0.025], [0.9, 1.8, 0.26, -0.025], [0.965, 4, 0.54, 0]];
-    const blade = (x, y, dx, dy, len, ink) => {
-      const m = Math.hypot(dx, dy);
-      for (let t = 0; t < len; t += 0.45) {
-        const f = t / len, half = Math.pow(Math.sin(Math.PI * Math.min(1, f * 0.92 + 0.05)), 1.4) * 1.05;
-        const px = x + dx / m * t, py = y + dy / m * t + f * f * len * 0.22;
-        for (let d = -half; d <= half; d += 0.5) c.dot(px - dy / m * d, py + dx / m * d, ink * (d < 0 ? 1.15 : 0.8));
-      }
-    };
-    stalks.forEach(([px, wide, ink, lean], n) => {
-      const base = w * px, joint = 19 + skyHash(n, 3) * 9, top = h * (0.01 + skyHash(n, 7) * 0.14);
-      const at = (y) => base + lean * (h - y);
-      for (let y = top; y < h; y += 1 / SKY_SCALE) {
-        const gap = ((h - y) + skyHash(n, 1) * joint) % joint;
-        if (gap < 0.9) continue;
-        const node = gap < 1.9, half = wide / 2 + (node ? 0.5 : 0);
-        for (let d = -half; d <= half; d += 1 / SKY_SCALE) c.dot(at(y) + d, y, node ? ink + 0.22 : ink * (d < -half * 0.3 ? 1.15 : d > half * 0.4 ? 0.6 : 0.9));
-      }
-      for (let y = top + joint * 0.3, k = 0; y < h * 0.55; y += joint * 0.85, k++) {
-        const side = (k + n) % 2 ? 1 : -1, sx = at(y), reach = 5 + skyHash(n, k) * 5;
-        const tx = sx + side * reach, ty = y - reach * 0.45;
-        for (let t = 0; t <= 1; t += 0.06) c.dot(sx + (tx - sx) * t, y + (ty - y) * t, ink * 0.9);
-        [[1, 0.15], [0.85, 0.75], [0.35, 1], [1, -0.3]].slice(0, 3 + (skyHash(k, n) > 0.5 ? 1 : 0)).forEach(([dx, dy], i) => {
-          blade(tx, ty, side * dx, dy, 8 + skyHash(n + i, k) * 7, ink * 1.05);
-        });
-      }
-    });
-    c.stars(w, h * 0.9, 11, (x) => x > w * 0.3 && x < w * 0.7);
-  },
-  temple(c, w, h) {
-    const ground = h * 0.86, cx = w * 0.8, unit = Math.min(w * 0.0042, h * 0.0058);
-    const ridge = (x, base, amp, seed) => base - skyFbm(x / 34 + seed, seed) * amp;
-    c.dither((x, y) => {
-      const far = ridge(x, h * 0.82, h * 0.3, 3), near = ridge(x, h * 0.93, h * 0.16, 9);
-      if (y > near) return 0.2 + 0.12 * skyClamp((y - near) / 20);
-      if (y > far) return 0.12;
-      return 0;
-    });
-    for (let x = 0; x < w; x += 1 / SKY_SCALE) {
-      c.dot(x, ridge(x, h * 0.82, h * 0.3, 3), 0.3);
-      c.dot(x, ridge(x, h * 0.93, h * 0.16, 9), 0.42);
-    }
-    const box = (x0, y0, x1, y1, v) => {
-      for (let y = y0; y < y1; y += 1 / SKY_SCALE) for (let x = x0; x < x1; x += 1 / SKY_SCALE) c.dot(x, y, v);
-    };
-    const roof = (y, half, rise) => {
-      for (let x = -half; x <= half; x += 1 / SKY_SCALE) {
-        const t = Math.abs(x) / half;
-        const lip = y - Math.pow(t, 4) * rise * 0.8;
-        const topy = y - rise * (1 - Math.pow(t, 0.55)) - Math.pow(t, 4) * rise * 0.8;
-        for (let q = topy; q <= lip; q += 1 / SKY_SCALE) c.dot(cx + x, q, 0.5);
-        c.dot(cx + x, lip, 0.95);
-        c.dot(cx + x, topy, 0.75);
-      }
-    };
-    let y = ground;
-    box(cx - 30 * unit, y - 5 * unit, cx + 30 * unit, y, 0.42);
-    y -= 5 * unit;
-    [[19, 34, 19], [15, 28, 15], [12, 23, 13], [9, 18, 11]].forEach(([half, eave, tall], i) => {
-      box(cx - half * unit, y - tall * unit, cx + half * unit, y, 0.3);
-      for (const s of [-0.55, 0, 0.55]) {
-        box(cx + s * half * unit - 1.3 * unit, y - tall * unit * 0.62, cx + s * half * unit + 1.3 * unit, y - tall * unit * 0.2, i === 0 && s === 0 ? 1 : 0.82);
-      }
-      y -= tall * unit;
-      roof(y, eave * unit, 8 * unit);
-      y -= 7 * unit;
-    });
-    box(cx - 0.6, y - 20 * unit, cx + 0.6, y, 0.85);
-    for (let k = 0; k < 4; k++) box(cx - (4 - k) * unit, y - (4 + k * 4) * unit, cx + (4 - k) * unit, y - (3 + k * 4) * unit, 0.8);
-    const gx = w * 0.17, g = unit * 1.15;
-    box(gx - 13 * g, ground - 30 * g, gx - 10 * g, ground, 0.55);
-    box(gx + 10 * g, ground - 30 * g, gx + 13 * g, ground, 0.55);
-    box(gx - 16 * g, ground - 24 * g, gx + 16 * g, ground - 21.5 * g, 0.55);
-    for (let x = -20 * g; x <= 20 * g; x += 1 / SKY_SCALE) {
-      const lift = Math.pow(Math.abs(x) / (20 * g), 3) * 4 * g;
-      for (let q = 0; q < 3 * g; q += 1 / SKY_SCALE) c.dot(gx + x, ground - 33 * g - lift + q, q < 1 ? 0.95 : 0.55);
-    }
-    const mx = w * 0.55, my = h * 0.22, R = Math.min(w * 0.045, h * 0.075);
-    c.dither((x, y) => {
-      const d = Math.hypot(x - mx, y - my);
-      return d < R ? skyClamp(0.95 - Math.hypot(x - mx + R * 0.4, y - my + R * 0.4) / (R * 4)) : 0.3 * Math.exp(-(d - R) / 6) * (d < R * 3 ? 1 : 0);
-    });
-    c.stars(w, h * 0.6, 5, (x, y) => Math.hypot(x - mx, y - my) > R + 5 && Math.abs(x - cx) > 36 * unit);
-  },
-};
-
-function drawSkyThumb(canvas, scene, w, h, strength) {
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext("2d");
-  if (!ctx || !SKY_SCENES[scene]) return;
-  const c = skyCanvasOf(w, h);
-  SKY_SCENES[scene](c, w / SKY_SCALE, h / SKY_SCALE);
-  const img = ctx.createImageData(w, h);
-  const ink = isDark() ? [176, 192, 228] : [79, 63, 27];
-  for (let i = 0; i < c.a.length; i++) {
-    const o = i * 4;
-    img.data[o] = ink[0];
-    img.data[o + 1] = ink[1];
-    img.data[o + 2] = ink[2];
-    img.data[o + 3] = Math.round(c.a[i] * 255 * strength);
-  }
-  ctx.putImageData(img, 0, 0);
+    if (response.status === 401) return signedOut();
+    if (!response.ok) return;
+    const url = URL.createObjectURL(await response.blob());
+    img.onload = img.onerror = () => URL.revokeObjectURL(url);
+    img.src = url;
+  } catch {}
 }
 
 function sIcon(name, cls) {
@@ -4594,7 +5221,7 @@ function settingsScreens() {
       title: "Display",
       summary: THEMES.find(([k]) => k === mine.theme)?.[1] || "Auto",
       editable: true,
-      searchTerms: "Color scheme Auto Light Dark Themes Night sky Bamboo Temple Moonrise Galaxy Plain Accent color Background strength Text size Code size Wrap long lines Tool activity Times 12-hour 24-hour Reduce motion Match my Mac",
+      searchTerms: "Color scheme Auto Light Dark Themes Night sky Bamboo Moonrise Galaxy Mountain lake Ringed planet Lighthouse Deep sea Plain Accent color Background strength Text size Code size Wrap long lines Tool activity Times 12-hour 24-hour Reduce motion Match my Mac",
       custom: true,
     },
     {
@@ -4934,9 +5561,10 @@ function renderAppearanceScreen() {
     if (scene === "none") {
       card.append(el("span", "s-plain"));
     } else {
-      const canvas = el("canvas");
-      drawSkyThumb(canvas, scene, 176, 110, 0.95);
-      card.append(canvas);
+      const preview = el("img");
+      preview.alt = "";
+      loadSkyPreview(preview, scene);
+      card.append(preview);
     }
     const cap = el("span", "s-cap");
     const chip = el("i", "s-chip");
@@ -5238,6 +5866,7 @@ function openProviderSheet(prov) {
   const card = el("div", "s-group");
   card.append(
     sFact("Used for new work", prov.enabled ? "On" : "Off", true),
+    ...(prov.version ? [sFact("Version", prov.update ? `${prov.version} · Update available` : prov.version, true)] : []),
     sFact("Sign-in", "Set on the Mac", true),
     sFact("Auto-switch on limit", prov.autoSwitch ? "On" : "Off", true),
   );
@@ -5260,7 +5889,7 @@ function renderProvidersScreen() {
     const lbl = el("span", "s-lbl");
     lbl.append(el("b", "", prov.label || prov.short || prov.id));
     const st = el("small", "s-st");
-    st.append(el("i", prov.enabled ? "s-dot is-on" : "s-dot is-off"), el("span", "", `${prov.enabled ? "On" : "Off"} · ${ord[(prov.priority || 1) - 1] || `Priority ${prov.priority}`}`));
+    st.append(el("i", prov.enabled ? "s-dot is-on" : "s-dot is-off"), el("span", "", `${prov.enabled ? "On" : "Off"} · ${ord[(prov.priority || 1) - 1] || `Priority ${prov.priority}`}${prov.enabled && prov.update ? " · Update available" : ""}`));
     lbl.append(st);
     row.append(tileBox, lbl, sIcon("dots", "s-ico is-dots"));
     card.append(row);
@@ -5427,6 +6056,7 @@ function renderLicensesScreen() {
     ["resvg", "MPL-2.0"],
     ["image", "MIT OR Apache-2.0"],
     ["egui_term", "MIT"],
+    ["pele", "MIT"],
     ["ed25519-compact", "ISC"],
     ["qrcode", "MIT OR Apache-2.0"],
     ["tailscale.com (tsnet)", "BSD-3-Clause"],
@@ -6006,7 +6636,7 @@ function showNew(data) {
   else if (Array.isArray(data?.projects)) envListings.set(macId, { ...envListings.get(macId), data, offline: false });
   if (data.background && !remote) syncSky(data.background);
   const cat = remote ? { projects: data.projects || [], providers: data.providers || [] } : data;
-  const project = cat.projects.find((p) => p.id === view.arg);
+  const project = selectedProject() === NO_PROJECT ? NO_PROJECT : cat.projects.find((p) => p.id === view.arg);
   if (!project) return replace("");
   activeThread = null;
   byId("title").textContent = "New thread";
@@ -6121,6 +6751,32 @@ function splitApprovalDetail(detail) {
   return { reason: "", command: raw };
 }
 
+function diffLines(lines, className = "") {
+  const box = el("pre", `tinted ${className}`.trim());
+  for (const line of lines) {
+    const sign = line[0];
+    box.append(el("span", sign === "+" ? "is-add" : sign === "-" ? "is-del" : "", line || " "));
+  }
+  return box;
+}
+
+function askedEdit(card, edit) {
+  const reason = el("p", "approval-reason", edit.reason);
+  if (edit.folder) reason.append(" ", el("span", "approval-folder", `Also allows more edits in ${edit.folder}`));
+  card.append(reason);
+  for (const file of edit.files) {
+    const head = el("div", "asked-file");
+    const counts = el("span", "diff-counts");
+    if (file.added) counts.append(el("span", "add", `+${file.added.toLocaleString("en-US")}`));
+    if (file.removed) counts.append(el("span", "del", `−${file.removed.toLocaleString("en-US")}`));
+    head.append(el("span", "asked-path", file.path), counts);
+    card.append(head);
+    if (file.note) card.append(el("p", "approval-reason", file.note));
+    if (file.lines.length) card.append(diffLines(file.lines));
+  }
+  if (edit.more) card.append(el("p", "approval-folder", `${edit.more.toLocaleString("en-US")} more line${edit.more === 1 ? "" : "s"} not shown`));
+}
+
 function approval(item, thread = current, macId = activeMac(), compact = false) {
   const card = el("section", item.waiting ? "card approval open" : "card approval");
   if (compact) card.classList.add("inline-approval");
@@ -6144,12 +6800,13 @@ function approval(item, thread = current, macId = activeMac(), compact = false) 
     head.append(icoWrap, el("span", "", approvalTitle(item.text, who)));
     card.append(head);
   }
-  if (item.detail) {
+  if (item.edit) {
+    askedEdit(card, item.edit);
+  } else if (item.detail) {
     const { reason, command } = splitApprovalDetail(item.detail);
     if (reason) card.append(el("p", "approval-reason", reason));
     if (command) card.append(el("pre", "", command));
   }
-  if (item.diff) card.append(el("pre", "", item.diff));
   if (item.locked) {
     const where = isRemoteMac(macId) ? macInfo(macId)?.name || "that Mac" : "your Mac";
     card.append(el("p", "meta", `Answer this on ${where}`));
@@ -6193,20 +6850,34 @@ function questions(card, item) {
     own.placeholder = "Or type an answer";
     own.setAttribute("aria-label", question.question);
     own.value = typed.get(slot) || "";
-    own.addEventListener("input", () => typed.set(slot, own.value));
+    own.addEventListener("input", () => {
+      typed.set(slot, own.value);
+      if (heldAnswers.delete(item.id)) {
+        card.querySelector(".key-question")?.remove();
+        send.disabled = sending.has(item.id);
+      }
+    });
     card.append(choices, own);
   });
   const row = el("div", "actions approval-actions");
   const skip = button("Skip", "", () => reply(item, { allow: false }, skip));
-  const send = button("Send answer", "primary", () => {
-    const answers = item.questions.map((question, index) => {
-      const own = (typed.get(item.id + index) || "").trim();
-      return own ? [...chosen[index], own] : chosen[index];
-    });
-    if (answers.some((a) => !a.length)) note("Answer every question first.", "error");
-    else reply(item, { answers }, send);
-  });
+  const send = button("Send answer", "primary", () => sendAnswers(item, send));
   send.disabled = skip.disabled = sending.has(item.id);
+  const held = heldAnswers.get(item.id);
+  if (held) {
+    const ask = el("div", "key-question");
+    const settle = (change) => () => {
+      change();
+      heldAnswers.delete(item.id);
+      redrawThread();
+    };
+    ask.append(...keyQuestion(held, settle(() => item.questions.forEach((_, index) => {
+      const slot = item.id + index;
+      if (typed.has(slot)) typed.set(slot, withoutKeys(typed.get(slot), held));
+    })), settle(() => keepKeys(item.id, held))));
+    card.append(ask);
+    send.disabled = true;
+  }
   row.append(skip, send);
   card.append(row);
 }
@@ -6278,7 +6949,117 @@ function bindDisclosure(fold, head, key, body, startOpen, onCloseExtra) {
   });
 }
 
+const SLOW_COMMAND_MS = 2000;
+let liveSince = new Map();
+
+function noteLive(list) {
+  const next = new Map();
+  for (const item of list) {
+    if (item.since) next.set(item.id, item.since);
+    if (typeof item.seconds !== "number") continue;
+    const at = Date.now() - item.seconds * 1000;
+    const old = liveSince.get(item.id);
+    item.since = old !== undefined && Math.abs(at - old) < 3000 ? old : at;
+    next.set(item.id, item.since);
+    delete item.seconds;
+  }
+  liveSince = next;
+}
+
+function tickLive(root) {
+  for (const time of root.querySelectorAll("[data-since]")) {
+    const ms = Date.now() - Number(time.dataset.since);
+    if (ms < SLOW_COMMAND_MS) continue;
+    const s = Math.floor(ms / 1000);
+    time.textContent = s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+    time.closest(".tool-stack").classList.add("is-slow");
+  }
+}
+
+setInterval(() => tickLive(content), 1000);
+
+function liveTime(item) {
+  const time = el("span", "tool-time");
+  time.dataset.since = item.since;
+  return time;
+}
+
+function liveLines(item) {
+  const lines = (item.live ? item.detail : "").split("\n").map((line) => line.replace(/\r+$/, "").split("\r").pop()).filter((line) => line.trim());
+  return lines.length ? [el("pre", "tool-live", lines.slice(-3).join("\n"))] : [];
+}
+
+function liveStack(...children) {
+  const stack = el("div", "tool-stack");
+  stack.append(...children);
+  tickLive(stack);
+  return stack;
+}
+
+const thumbWatcher = new IntersectionObserver((seen) => {
+  for (const { target, isIntersecting } of seen) {
+    if (!isIntersecting) continue;
+    thumbWatcher.unobserve(target);
+    target.load();
+  }
+}, { rootMargin: "200px" });
+
+function thumbNode(threadId, itemId, entry) {
+  const thumb = el("button", "tool-thumb");
+  thumb.type = "button";
+  thumb.disabled = true;
+  thumb.setAttribute("aria-label", `Open ${entry.name}`);
+  thumb.load = () => {
+    const slot = loadMedia(threadId, itemId, entry);
+    const gone = () => {
+      const strip = thumb.parentElement;
+      thumb.remove();
+      if (strip && !strip.children.length) strip.remove();
+    };
+    slot.promise.then(() => {
+      if (slot.error) return gone();
+      const img = el("img");
+      img.alt = "";
+      img.onload = () => { thumb.disabled = false; };
+      img.onerror = gone;
+      img.src = slot.url;
+      thumb.append(img);
+      thumb.addEventListener("click", () => openMediaViewer(slot, entry.name));
+    });
+  };
+  thumbWatcher.observe(thumb);
+  return thumb;
+}
+
+function thumbStrip(run) {
+  if (isRemoteMac(activeMac())) return [];
+  const seen = new Set();
+  const strip = el("div", "tool-thumbs");
+  for (const item of run) {
+    for (const entry of item.media || []) {
+      if (seen.has(entry.same)) continue;
+      seen.add(entry.same);
+      strip.append(thumbNode(current, item.id, entry));
+    }
+  }
+  return strip.children.length ? [strip] : [];
+}
+
 function toolNode(item, insideGroup) {
+  const node = toolFold(item, insideGroup);
+  if (!item.since || item.done) {
+    const strip = thumbStrip([item]);
+    return strip.length ? liveStack(node, ...strip) : node;
+  }
+  if (node.tagName === "DETAILS") node.querySelector("summary .tool-chevron").before(liveTime(item));
+  else {
+    node.classList.add("has-time");
+    node.replaceChildren(el("span", "tool-label", node.textContent), liveTime(item));
+  }
+  return liveStack(node, ...liveLines(item));
+}
+
+function toolFold(item, insideGroup) {
   const firstLine = (item.text || "").split("\n")[0];
   if (item.detail || item.diff) {
     const fold = el("details", item.failed ? "tool-item failed" : "tool-item");
@@ -6287,7 +7068,7 @@ function toolNode(item, insideGroup) {
     head.append(el("span", "tool-label", firstLine), icon("chevronDown", "tool-chevron"));
     const body = el("div", "tool-collapse");
     const inner = el("div", "tool-collapse-inner");
-    inner.append(el("pre", "", item.diff || item.detail));
+    inner.append(item.diff ? diffLines(item.diff.split("\n")) : el("pre", "", item.detail));
     body.append(inner);
     const startOpen = unfolded.has(item.id) || (look().tools === "open" && !foldedTools.has(item.id));
     bindDisclosure(fold, head, item.id, body, startOpen);
@@ -6295,6 +7076,63 @@ function toolNode(item, insideGroup) {
     return fold;
   }
   return el("div", item.failed ? "tool-line failed" : "tool-line", firstLine);
+}
+
+const PEER_FOLDERS = {
+  Shared: () => "Both work in the same folder, so one can overwrite the other.",
+  TheirCopy: (who) => `${who} has its own copy of the code, so nothing gets overwritten.`,
+  OwnCopy: () => "This thread has its own copy of the code, so nothing gets overwritten.",
+};
+
+function peerLine({ who, what }) {
+  const name = el("b", "", who);
+  if (what.Told !== undefined) return ["Told ", name];
+  if (!what.Changed) return [name, " sent a message"];
+  const { files, live } = what.Changed;
+  const more = files.length > 1 ? [` and ${files.length - 1} more`] : [];
+  return [name, live ? " is changing " : " changed ", el("code", "", (files[0] || "a file").split("/").pop()), ...more];
+}
+
+function peerNames(files) {
+  const names = files.slice(0, 8).map((file) => "`" + file + "`");
+  if (files.length > 8) names.push(`${files.length - 8} more`);
+  const last = names.pop() || "";
+  return names.length ? `${names.join(", ")} and ${last}` : last;
+}
+
+function peerRow(item) {
+  const { who, art: face, what, thread } = item.peer;
+  const other = item.other;
+  const fold = el("details", "tool-item peer");
+  const head = el("summary");
+  const line = el("span", "tool-label");
+  line.append(...peerLine(item.peer));
+  const portrait = el("span", "peer-art");
+  portrait.setAttribute("aria-hidden", "true");
+  const drawn = sprite(String(face).split(" ")[0]);
+  if (drawn) portrait.append(drawn);
+  head.append(icon("chevron", "peer-chevron"), portrait, line);
+  const more = el("div", "peer-more");
+  if (what.Changed) {
+    if (other) {
+      const top = el("div", "peer-other");
+      const word = el("span", "status-word", other.word);
+      word.dataset.tone = other.tone;
+      top.append(el("b", "", other.title), word, el("span", "", "· " + other.provider));
+      more.append(top);
+    }
+    more.append(ticked(el("p"), `Both threads change ${peerNames(what.Changed.files)}. ${PEER_FOLDERS[what.Changed.folder](who)}`));
+  } else {
+    more.append(ticked(el("p"), what.Said ?? what.Told));
+  }
+  if (other) more.append(button("Open thread", "peer-open", () => go(threadHash(thread, activeMac()))));
+  const body = el("div", "tool-collapse");
+  const inner = el("div", "tool-collapse-inner");
+  inner.append(more);
+  body.append(inner);
+  bindDisclosure(fold, head, item.id, body, unfolded.has(item.id));
+  fold.append(head, body);
+  return fold;
 }
 
 function toolGroup(run) {
@@ -6316,7 +7154,13 @@ function toolGroup(run) {
   const startOpen = unfolded.has(groupKey) || (look().tools === "open" && !foldedTools.has(groupKey));
   bindDisclosure(fold, head, groupKey, body, startOpen);
   fold.append(head, body);
-  return fold;
+  const now = run.findLast((item) => item.since && !item.done);
+  const strip = thumbStrip(run);
+  strip[0]?.classList.add("is-group");
+  if (!now) return strip.length ? liveStack(fold, ...strip) : fold;
+  const row = el("div", "tool-line tool-now");
+  row.append(el("span", "tool-label", (now.text || "").split("\n")[0]), liveTime(now));
+  return liveStack(fold, ...strip, row, ...liveLines(now));
 }
 
 const CHECK_STATES = {
@@ -6686,7 +7530,13 @@ function entry(item) {
     return markdown(item.text + pictures, opts);
   }
   if (item.kind === "user") return userBubble(item);
+  if (item.peer) return peerRow(item);
   const pictures = item.attachments ? ` [${item.attachments} image${item.attachments > 1 ? "s" : ""}]` : "";
+  if (item.kind === "notice" && /^(Context compacted|Compacted the earlier conversation$|Compacted .* tokens$)/.test(item.text)) {
+    const row = el("div", "compacted");
+    row.append(icon("compact"), el("span", "", item.text));
+    return row;
+  }
   return el("div", item.kind, item.text + pictures);
 }
 
@@ -6835,6 +7685,7 @@ function threadHeaderCapabilities(thread) {
     showRun: !remote && !locked && mayOn("approve", macId),
     showNew: canSendHere && !thread.closed,
     showModel: canSendHere && !locked,
+    showAsk: !remote && !locked && Boolean(thread.canAsk) && mayOn("approve", macId),
   };
 }
 
@@ -6846,6 +7697,84 @@ function syncThreadHeaderActions(thread) {
   threadMoreBtn.hidden = !hasMore;
   pillDivider.hidden = !(caps.showStop && hasMore);
   headerActions.hidden = !caps.showStop && !hasMore;
+}
+
+function openLaterSheet(thread) {
+  const send = (when) => {
+    closeActionSheet(false);
+    if (current !== thread.id) return;
+    sendHeld = false;
+    sendWhen = when;
+    composer.requestSubmit();
+  };
+  const card = el("div", "group flat");
+  const now = button("", "row", () => send(null));
+  now.append(icon("arrowUp", "glyph"), el("span", "name", "Send now"));
+  card.append(now);
+  for (const time of thread.laterTimes) {
+    const row = button("", "row", () => send(time.name));
+    row.append(icon("clockCircle", "glyph"), el("span", "name", time.name), el("span", "row-status", time.at));
+    card.append(row);
+  }
+  const pick = el("div", "row later-pick");
+  const input = el("input");
+  input.type = "datetime-local";
+  input.setAttribute("aria-label", "Pick a time");
+  const set = button("Set", "job-btn is-small", () => send(Math.floor(new Date(input.value).getTime() / 1000)));
+  set.disabled = true;
+  input.addEventListener("input", () => (set.disabled = !(new Date(input.value).getTime() > Date.now())));
+  pick.append(input, set);
+  card.append(pick);
+  openActionSheet("Send later", [card]);
+}
+
+function laterBubble(thread, waiting, canSend) {
+  const node = el("div", "user", waiting.text || "Image");
+  const line = el("div", waiting.held ? "later-line is-held" : "later-line");
+  line.append(icon("clockCircle", "glyph"), el("span", "", waiting.when));
+  if (canSend) {
+    const ask = (action) => act(thread, `later/${waiting.id}`, { action }, "later" + waiting.id, { 409: "It was already sent or removed." });
+    line.append(
+      button("Send now", "job-btn is-small", () => ask("send")),
+      button("Remove", "job-btn is-small", () => confirm("Remove this message?") && ask("remove")),
+    );
+  }
+  node.append(line);
+  return node;
+}
+
+function openSnoozeSheet(thread, macId) {
+  const card = el("div", "group flat");
+  for (const time of thread.snoozeTimes) {
+    const row = button("", "row", async () => {
+      closeActionSheet(false);
+      if (!(await snooze(thread.id, time.name, macId))) return;
+      note(`Snoozed until ${time.until}`, "good", async () => {
+        if ((await snooze(thread.id, null, macId)) && thread.settled) act(thread.id, "settle", {}, "settle" + thread.id, {}, macId);
+      }, "Undo");
+    });
+    row.append(icon("clockCircle", "glyph"), el("span", "name", time.name), el("span", "row-status", time.at));
+    card.append(row);
+  }
+  openActionSheet("Snooze", [card]);
+}
+
+function openFolderSheet(thread, macId) {
+  const card = el("div", "group flat");
+  const own = thread.folderId || null;
+  for (const folder of [...thread.folders, { id: null, name: "No folder" }]) {
+    const on = folder.id === own;
+    const row = button("", "row", async () => {
+      closeActionSheet(false);
+      if (on || !(await moveToFolder(thread.id, folder.id, macId))) return;
+      const text = !folder.id ? "Took out of the folder" : thread.pinned ? `Goes to ${folder.name} when unpinned` : `Added to ${folder.name}`;
+      note(text, "good", () => moveToFolder(thread.id, own, macId), "Undo");
+    });
+    row.setAttribute("aria-pressed", String(on));
+    row.append(icon(folder.id ? "folder" : "minus", "glyph"), el("span", "name", folder.name), ...(on ? [icon("check", "glyph")] : []));
+    card.append(row);
+  }
+  openActionSheet("Move to folder", [card]);
 }
 
 function openThreadActionsSheet() {
@@ -6916,8 +7845,8 @@ function openThreadActionsSheet() {
     const choice = currentChoice();
     const prov = providerInfo(choice.provider);
     const modelText = labelForModel(choice.provider, choice.model, choice.modelLabel);
-    const effortText = choice.model === "auto" ? "" : labelForEffort(choice.provider, choice.effort, choice.effortLabel, choice.model);
-    const modelSummary = [prov ? providerDisplayName(prov) : "", modelText, effortText].filter(Boolean).join(" · ");
+    const effortText = levelWord(choice);
+    const modelSummary = [prov ? providerDisplayName(prov) : "", modelText, effortText, optionWords(choice)].filter(Boolean).join(" · ");
     const busy = Boolean(thread.busy);
     const row = button("", "row", () => {
       closeActionSheet(false);
@@ -6934,10 +7863,47 @@ function openThreadActionsSheet() {
     card.append(row);
   }
 
+  if (caps.showAsk) {
+    const asks = thread.approvals === "Asks first";
+    const row = button("", "row", () => {
+      closeActionSheet(false);
+      act(current, "approvals", { mode: "ask" }, "approvals" + current, {});
+    });
+    row.disabled = asks || sending.has("approvals" + current);
+    const label = el("span", "label");
+    label.append(
+      el("span", "name", asks ? "Asks first" : "Ask first in this thread"),
+      el("span", "meta", asks ? "Change it on your Mac" : thread.approvals === "Runs freely" ? "Runs freely now" : "Risky commands wait for you"),
+    );
+    row.append(icon("shield", "glyph"), label);
+    card.append(row);
+  }
+
+  if (caps.showModel && thread.folders?.length) {
+    const row = button("", "row", () => openFolderSheet(thread, caps.macId));
+    row.append(icon("folder", "glyph"), el("span", "name", "Move to folder"), chevron());
+    card.append(row);
+  }
+
+  if (caps.showModel && thread.snoozed) {
+    const row = button("", "row", () => {
+      closeActionSheet(false);
+      snooze(thread.id, null, caps.macId);
+    });
+    row.append(icon("alarm", "glyph"), el("span", "name", "Wake now"));
+    card.append(row);
+  } else if (caps.showModel && thread.snoozeTimes?.length) {
+    const row = button("", "row", () => openSnoozeSheet(thread, caps.macId));
+    row.disabled = Boolean(thread.snoozeWaits);
+    row.append(icon("clockCircle", "glyph"), el("span", "name", "Snooze"), thread.snoozeWaits ? el("span", "row-status", "Answer it first") : chevron());
+    card.append(row);
+  }
+
   if (caps.showNew) {
     const row = button("", "row", () => {
       closeActionSheet(false);
       if (thread.project) go(newHash(thread.project, caps.macId));
+      else if (!thread.captain && !thread.walled && !caps.remote) go(newHash(NO_PROJECT.id, "home"));
       else openProjectSheet();
     });
     row.append(icon("compose", "glyph"), el("span", "name", "New thread"), icon("chevron", "row-chevron"));
@@ -6946,11 +7912,12 @@ function openThreadActionsSheet() {
 
   const projects = caps.remote ? (envListings.get(caps.macId)?.data?.projects || []) : projectsCache;
   const about = [
-    projects.find((p) => p.id === thread.project)?.name,
+    placeName(new Map(projects.map((p) => [p.id, p.name])), thread),
     caps.remote ? macInfo(caps.macId)?.name : "",
     caps.showModel ? "" : [threadProviderTitle(thread), thread.modelLabel].filter(Boolean).join(" · "),
   ].filter(Boolean).join(" · ");
-  openActionSheet("More", [...(about ? [el("p", "hint", about)] : []), card]);
+  const used = Array.isArray(thread.used) ? thread.used : [];
+  openActionSheet("More", [...[about, ...used].filter(Boolean).map((line) => el("p", "hint", line)), card]);
 }
 
 function localSyncWarning(data) {
@@ -7296,6 +8263,17 @@ function fmtJobElapsed(startedAt) {
   return mins === 0 ? `${hours} hr` : `${hours} hr ${mins} min`;
 }
 
+function refreshButton() {
+  const refresh = button("", "pr-pill-btn", async () => {
+    refresh.classList.add("is-turning");
+    refresh.disabled = true;
+    await Promise.all([poll(), new Promise((done) => setTimeout(done, 800))]);
+    refresh.classList.remove("is-turning");
+    refresh.disabled = false;
+  });
+  refresh.append(icon("refresh", "glyph"), el("span", "", "Refresh"));
+  return refresh;
+}
 function refreshJobClocks() {
   if (view.name !== "thread") return;
   for (const node of content.querySelectorAll(".job-elapsed[data-started]")) {
@@ -8814,8 +9792,9 @@ function filesHash(thread, dir) {
   return dir ? base + "&dir=" + encodeURIComponent(dir) : base;
 }
 
-function fileHash(thread, path) {
-  return "file=" + encodeURIComponent(decodeURIComponent(thread)) + "&path=" + encodeURIComponent(path);
+function fileHash(thread, path, line) {
+  const base = "file=" + encodeURIComponent(decodeURIComponent(thread)) + "&path=" + encodeURIComponent(path);
+  return line ? base + "&line=" + line : base;
 }
 
 function syncFileBar(data) {
@@ -8847,7 +9826,7 @@ function renderFilesList(entries, query, more, depth = 0) {
   if (!entries.length) {
     frag.append(
       stateCard(
-        query ? "No matching files" : "No files here",
+        query ? "No matches" : "No files here",
         query ? "Try a different search. Ignored and secret files are hidden." : "Ignored and secret files are hidden.",
         stateIcon("file"),
       ),
@@ -8901,6 +9880,49 @@ function renderFilesList(entries, query, more, depth = 0) {
   return frag;
 }
 
+function withWord(text, word) {
+  const code = el("span", "found-text");
+  const lower = text.toLowerCase();
+  const at = lower.length === text.length ? lower.indexOf(word.toLowerCase()) : -1;
+  if (at < 0) {
+    code.textContent = text;
+    return code;
+  }
+  code.append(text.slice(0, at), el("mark", "", text.slice(at, at + word.length)), text.slice(at + word.length));
+  return code;
+}
+
+function foundLines(lines, query, more) {
+  const block = el("div", "found-lines");
+  block.append(sectionLabel("In files"));
+  const card = el("div", "files-list");
+  let shownPath = "";
+  for (const hit of lines) {
+    if (hit.path !== shownPath) {
+      shownPath = hit.path;
+      const head = el("div", "found-file");
+      head.append(icon("file", "glyph"), el("span", "name", hit.name));
+      if (hit.dir) head.append(el("span", "meta meta-clip", hit.dir));
+      card.append(head);
+    }
+    const row = button("", "found-line", () => go(fileHash(current, hit.path, hit.line)));
+    row.setAttribute("aria-label", `${hit.path}, line ${hit.line}: ${hit.text}`);
+    row.append(el("span", "file-ln", String(hit.line)), withWord(hit.text, query));
+    card.append(row);
+  }
+  block.append(card);
+  if (more) block.append(el("p", "files-footnote", "More matches. Type more to narrow."));
+  return block;
+}
+
+function filesNodes(data) {
+  const entries = Array.isArray(data.entries) ? data.entries : [];
+  const lines = Array.isArray(data.lines) ? data.lines : [];
+  const nodes = entries.length || !lines.length ? [renderFilesList(entries, data.query || "", Boolean(data.more))] : [];
+  if (lines.length) nodes.push(foundLines(lines, data.query || "", Boolean(data.linesMore)));
+  return nodes;
+}
+
 function filesLoading(searching) {
   const rows = loadingRows(searching ? "file-search" : "file");
   if (!searching) {
@@ -8943,7 +9965,7 @@ async function fetchFilesResults(q) {
     if (seq !== filesReqSeq || view.name !== "files" || current !== thread || filesDir !== dir) return;
     filesData = data;
     if (filesResultsEl) {
-      filesResultsEl.replaceChildren(renderFilesList(Array.isArray(data.entries) ? data.entries : [], data.query || "", Boolean(data.more)));
+      filesResultsEl.replaceChildren(...filesNodes(data));
     }
   } catch (error) {
     if (seq !== filesReqSeq || view.name !== "files" || current !== thread || filesDir !== dir) return;
@@ -8964,10 +9986,10 @@ function showFiles(data) {
     const input = document.createElement("input");
     input.type = "search";
     input.className = "files-search";
-    input.placeholder = "Search files";
+    input.placeholder = "Find files or words…";
     input.autocomplete = "off";
     input.autocapitalize = "none";
-    input.setAttribute("aria-label", "Search files");
+    input.setAttribute("aria-label", "Find files or words");
     input.value = filesQuery;
     input.hidden = !filesQuery;
     filesSearchBtn.setAttribute("aria-expanded", String(!input.hidden));
@@ -8983,8 +10005,7 @@ function showFiles(data) {
   }
   filesSearchBtn.hidden = false;
   headerActions.hidden = false;
-  const entries = Array.isArray(data.entries) ? data.entries : [];
-  filesResultsEl.replaceChildren(renderFilesList(entries, data.query || "", Boolean(data.more)));
+  filesResultsEl.replaceChildren(...filesNodes(data));
 }
 
 function showFile(data) {
@@ -8994,8 +10015,8 @@ function showFile(data) {
   if (data.dir) subParts.push(data.dir);
   subParts.push("read only");
   subtitle(subParts.join(" · "));
-  const drawKey = "file:" + JSON.stringify([current, data.path, data.size, data.binary, data.cut, data.redacted, data.readonly]);
-  draw(data, () => {
+  const drawKey = "file:" + JSON.stringify([current, data.path, data.size, data.binary, data.cut, data.redacted, data.readonly, view.line]);
+  const drawn = draw(data, () => {
     const nodes = [];
     if (data.binary) {
       nodes.push(stateCard("Binary file", "This file cannot be shown as text on your phone.", stateIcon("file")));
@@ -9016,13 +10037,14 @@ function showFile(data) {
     viewer.setAttribute("role", "region");
     viewer.setAttribute("aria-label", data.name || "File contents");
     for (let i = 0; i < lines.length; i += 1) {
-      const row = el("div", "file-line");
+      const row = el("div", i + 1 === view.line ? "file-line is-found" : "file-line");
       row.append(el("span", "file-ln", String(i + 1)), el("span", "file-code", lines[i]));
       viewer.append(row);
     }
     nodes.push(viewer);
     return nodes;
   }, drawKey);
+  if (drawn) content.querySelector(".file-line.is-found")?.scrollIntoView({ block: "center" });
   syncFileBar(data);
 }
 
@@ -9077,6 +10099,103 @@ async function ensureCheckLog(name, box, force) {
   }
 }
 
+function took(seconds) {
+  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
+function stepNodes(data, checkState) {
+  const looks = {
+    failed: ["badCircle", "is-bad", "Failed"],
+    running: ["clockCircle", "is-warn", "Running"],
+    passed: ["okCircle", "is-good", "Passed"],
+    waiting: ["clockCircle", "", "Waiting"],
+    skipped: ["minus", "", "Skipped"],
+  };
+  const line = (url, ic, cls, text, side) => {
+    const href = safeHref(url);
+    const node = el(href ? "a" : "div", "check-step");
+    if (href) {
+      node.href = href;
+      node.target = "_blank";
+      node.rel = "noopener noreferrer";
+    }
+    node.append(icon(ic, "glyph " + cls), el("span", "check-step-name", text));
+    if (side) node.append(el("span", "check-state", side));
+    return node;
+  };
+  const steps = Array.isArray(data.steps) ? data.steps : [];
+  const nodes = steps.map((step) => {
+    const [ic, cls, word] = looks[step.state] || looks.waiting;
+    const timed = (step.state === "failed" || step.state === "passed") && Number.isFinite(step.seconds);
+    return line(step.url, ic, cls, step.name, timed ? took(step.seconds) : word);
+  });
+  if (!steps.length) nodes.push(el("p", "check-words", data.summary || (checkState === "pending" ? "No steps yet" : "No details")));
+  if (safeHref(data.url)) nodes.push(line(data.url, "globe", "", data.onGithub ? "Open on GitHub" : "Open check", ""));
+  return nodes;
+}
+
+function checkSteps(check, at, pr) {
+  const thread = current;
+  const number = pr.number;
+  const key = [thread, number, pr.head, check.link, at, check.name, check.state].join("\n");
+  const place = [thread, number, at, check.name].join("\n");
+  const box = el("div", "check-steps");
+  let timer = 0;
+  const fill = () => {
+    const state = checkStepsRead.get(key);
+    if (state?.data) return box.replaceChildren(...stepNodes(state.data, check.state));
+    if (state?.error) return box.replaceChildren(el("p", "check-words", state.error), button("Retry", "check-log-retry", () => load(true)));
+    return box.replaceChildren(loadingBlock(...["82%", "64%", "73%"].map((width) => loadingLine(width))));
+  };
+  const load = async (retry) => {
+    const old = checkStepsRead.get(key);
+    const due = !old || retry || (old.data && check.state === "pending" && Date.now() - old.at >= STEPS_AGAIN);
+    if (due && !old?.loading) {
+      const reading = { ...old, error: "", loading: true };
+      if (checkStepsRead.size >= 200) checkStepsRead.clear();
+      checkStepsRead.set(key, reading);
+      fill();
+      try {
+        const query = `number=${number}&name=${encodeURIComponent(check.name)}&state=${check.state}&at=${at}&head=${encodeURIComponent(pr.head || "")}&link=${encodeURIComponent(check.link || "")}`;
+        reading.data = await apiAction(`/api/threads/${thread}/pr/check-steps?${query}`, undefined, 60000);
+      } catch (error) {
+        if (error?.status === 401) return signedOut();
+        if (!reading.data) reading.error = error?.message || "Could not read the steps.";
+      }
+      reading.loading = false;
+      reading.at = Date.now();
+      for (const node of content.querySelectorAll(".check-steps")) {
+        if (node.dataset.key === key) node.refill();
+      }
+    }
+    clearTimeout(timer);
+    if (check.state === "pending") timer = setTimeout(() => box.isConnected && checkStepsOpen.has(place) && load(false), STEPS_AGAIN);
+  };
+  box.dataset.key = key;
+  box.refill = fill;
+  fill();
+  if (checkStepsOpen.has(place)) load(false);
+  return { box, open: checkStepsOpen.has(place), set: (next) => {
+    if (!next) return checkStepsOpen.delete(place);
+    checkStepsOpen.add(place);
+    return load(false);
+  } };
+}
+
+function checkFold(check, at, pr, cls, parts) {
+  const steps = checkSteps(check, at, pr);
+  const turn = icon("chevronDown", "row-chevron fold-turn" + (steps.open ? " is-open" : ""));
+  const fold = makeFold(steps.open, steps.box);
+  const row = button("", cls, () => {
+    const next = row.getAttribute("aria-expanded") !== "true";
+    toggleFold(row, fold, turn, next);
+    steps.set(next);
+  });
+  row.setAttribute("aria-expanded", String(steps.open));
+  row.append(...parts, turn);
+  return [row, fold];
+}
+
 function showChanges(data) {
   changesData = data;
   viewCache.set("changes:" + current, data);
@@ -9099,7 +10218,7 @@ function showChanges(data) {
   const done = committed && committed.thread === current ? committed : null;
   const canDiscard = may("approve") && !data.gitBlocked;
   const scope = data.scope || "thread";
-  const drawKey = "changes:" + JSON.stringify([current, data, done, canDiscard]);
+  const drawKey = "changes:" + JSON.stringify([current, data, done, canDiscard, recall("leo-spacing").hide, [...changesSpacing]]);
   draw(data, () => {
     const browse = el("section", "block");
     const all = el("div", "group");
@@ -9164,6 +10283,9 @@ function showChanges(data) {
           const pending = pr.checks.filter((c) => c.state === "pending").length;
           const passed = pr.checks.length - failed - pending;
           const total = pr.checks.length;
+          const run = JSON.stringify([current, pr.head, pr.checks.map((c) => c.link)]);
+          if (run !== changesRun) changesCheckLogs.clear();
+          changesRun = run;
           if (!changesChecksToggled && failed > 0) changesChecksOpen = true;
           const summaryText = failed
             ? `${failed} of ${total} checks failed`
@@ -9179,35 +10301,38 @@ function showChanges(data) {
           ckRow.append(icon(icName, "glyph " + icCls), ckLabel, ckTurn);
 
           const list = el("div", "checks-list");
-          for (const check of pr.checks) {
+          for (const [at, check] of pr.checks.entries()) {
             const [ci, cc] = checkVisual(check.state);
             if (check.state === "failed") {
-              const isLogOpen = changesOpenLogs.has(check.name);
+              const steps = checkSteps(check, at, pr);
+              const isLogOpen = steps.open;
               const wrap = el("div", "check-item-wrap");
               const btn = button("", "check-item check-btn is-failed", () => {
-                const next = !changesOpenLogs.has(check.name);
-                if (next) changesOpenLogs.add(check.name);
-                else changesOpenLogs.delete(check.name);
+                const next = btn.getAttribute("aria-expanded") !== "true";
                 toggleFold(btn, logFold, logTurn, next);
+                steps.set(next);
                 if (next) ensureCheckLog(check.name, logBox, false);
               });
               btn.setAttribute("aria-expanded", String(isLogOpen));
               const textWrap = el("span", "check-label-wrap");
-              textWrap.append(el("span", "check-name", check.name), el("span", "check-state", "Failed · tap for log"));
+              textWrap.append(el("span", "check-name", check.name), el("span", "check-state", "Failed · tap for steps and log"));
               const logTurn = icon("chevronDown", "row-chevron fold-turn" + (isLogOpen ? " is-open" : ""));
               btn.append(icon(ci, "glyph " + cc), textWrap, logTurn);
               const logBox = el("div", "check-log");
               logBox.dataset.checkLog = check.name;
-              if (isLogOpen) renderCheckLogContent(logBox, check.name);
-              const logFold = makeFold(isLogOpen, logBox);
+              if (isLogOpen && changesCheckLogs.has(check.name)) renderCheckLogContent(logBox, check.name);
+              else if (isLogOpen) ensureCheckLog(check.name, logBox, false);
+              const inside = el("div", "check-inside");
+              inside.append(steps.box, logBox);
+              const logFold = makeFold(isLogOpen, inside);
               wrap.append(btn, logFold);
               list.append(wrap);
             } else {
-              const item = el("div", "check-item");
               const textWrap = el("span", "check-label-wrap");
               textWrap.append(el("span", "check-name", check.name), el("span", "check-state", check.state === "pending" ? "Pending" : "Passed"));
-              item.append(icon(ci, "glyph " + cc), textWrap);
-              list.append(item);
+              const wrap = el("div", "check-item-wrap");
+              wrap.append(...checkFold(check, at, pr, "check-item check-open", [icon(ci, "glyph " + cc), textWrap]));
+              list.append(wrap);
             }
           }
           const ckFold = makeFold(changesChecksOpen, list);
@@ -9239,11 +10364,25 @@ function showChanges(data) {
 
     if (files.length > 0) {
       const fileSection = el("section", "block");
-      fileSection.append(sectionLabel("Files", { count: files.length + filesMore }));
+      const quiet = Boolean(recall("leo-spacing").hide);
+      const calm = files.map((file) => withoutSpacing(Array.isArray(file.lines) ? file.lines : []));
+      const side = el("span", "files-tools");
+      if (quiet || calm.some((one) => one.hidden > 0)) {
+        const toggle = button(quiet ? "Show spacing" : "Hide spacing", "files-spacing", () => {
+          store("leo-spacing", { hide: !quiet });
+          changesSpacing.clear();
+          showChanges(data);
+        });
+        toggle.setAttribute("aria-label", quiet ? "Show spacing changes" : "Hide spacing changes");
+        side.append(toggle);
+      }
+      const seen = viewedCount(data, files.map((f) => f.viewed));
+      if (seen) side.append(seen);
+      fileSection.append(sectionLabel("Files", { count: files.length + filesMore, right: side.childElementCount ? side : null }));
       const card = el("div", "group");
       for (const [index, file] of files.entries()) {
         const fileKey = (file.staged ? "s:" : "u:") + file.path;
-        const isOpen = changesOpenFiles.get(fileKey) ?? index === 0;
+        const isOpen = changesOpenFiles.get(fileKey) ?? (index === 0 && !viewedTicks(data).includes(file.viewed));
         const row = button("", "row");
         row.setAttribute("aria-expanded", String(isOpen));
         const [, name] = splitFilePath(file.path);
@@ -9258,15 +10397,27 @@ function showChanges(data) {
 
         const diff = el("div", "diff-view");
         if (Array.isArray(file.lines) && file.lines.length > 0) {
-          for (const [kind, text] of file.lines) {
+          const real = !quiet || changesSpacing.has(fileKey);
+          if (!real && /(^|\/)makefile$|\.(py|ya?ml|mk)$/i.test(file.path)) diff.append(el("div", "diff-note is-warn", "Spacing matters in this file"));
+          for (const [kind, text] of real ? file.lines : calm[index].lines) {
+            if (kind === "fold") {
+              diff.append(button("Only spacing changed \u00b7 Show", "diff-fold", () => {
+                changesSpacing.add(fileKey);
+                showChanges(data);
+              }));
+              continue;
+            }
             const cls = kind === "p" ? "diff-line is-add" : kind === "m" ? "diff-line is-del" : kind === "h" ? "diff-line is-hunk" : "diff-line";
             diff.append(el("div", cls, text || " "));
           }
         }
-        if (file.note) diff.append(el("div", "diff-note", file.note));
-        if (!file.lines?.length && !file.note) diff.append(el("div", "diff-note", "No textual diff."));
+        const pictures = file.picture && file.viewed ? changePictures(data, index, file) : null;
+        if (isOpen) pictures?.load();
+        if (file.note && !(pictures && file.note === "Binary file changed")) diff.append(el("div", "diff-note", file.note));
+        if (!file.lines?.length && !file.note && !pictures) diff.append(el("div", "diff-note", "No textual diff."));
         const body = el("div", "change-file-body");
-        body.append(diff);
+        if (diff.childElementCount) body.append(diff);
+        if (pictures) body.append(pictures.wrap);
         const actions = el("div", "actions change-file-actions");
         if (may("send") && !data.readonly) actions.append(button("Comment", "", () => {
           const existing = (unsent.get(current) || "").trimEnd();
@@ -9279,10 +10430,14 @@ function showChanges(data) {
         const fold = makeFold(isOpen, body);
         row.addEventListener("click", () => {
           const next = row.getAttribute("aria-expanded") !== "true";
+          if (next) pictures?.load();
           changesOpenFiles.set(fileKey, next);
           toggleFold(row, fold, turn, next);
         });
-        card.append(row, fold);
+        card.append(viewedRow(row, data, file.viewed, file.path, (viewed) => {
+          changesOpenFiles.set(fileKey, !viewed);
+          if (view.name === "changes" && changesData === data) showChanges(data);
+        }), fold);
       }
       if (filesMore > 0) {
         card.append(el("div", "diff-note files-more", `Showing first ${files.length} files (${filesMore} more not shown).`));
@@ -9476,11 +10631,11 @@ async function runPrFix(pr) {
   }
 }
 
-function settledCard(id, macId, canSend) {
+function settledCard(id, macId, canSend, until) {
   const card = el("div", "job-card is-compact");
   const top = el("div", "job-top");
-  top.append(el("span", "job-title", "Settled"));
-  if (canSend) top.append(button("Unsettle", "job-btn is-small", () => act(id, "unsettle", {}, "unsettle" + id, {}, macId)));
+  top.append(el("span", "job-title", until ? `Snoozed until ${until}` : "Settled"));
+  if (canSend) top.append(button(until ? "Wake" : "Unsettle", "job-btn is-small", () => (until ? snooze(id, null, macId) : act(id, "unsettle", {}, "unsettle" + id, {}, macId))));
   card.append(top);
   return card;
 }
@@ -9488,8 +10643,9 @@ function settledCard(id, macId, canSend) {
 function showThread(data) {
   const macId = activeMac();
   const remote = isRemoteMac(macId);
-  viewCache.set(viewKey(view), data);
+  viewCache.set(viewKey(view), data.items ? data : { ...data, items, ran, rev });
   const thread = data.thread;
+  thread.peers ||= (activeThread?.id === thread.id && activeThread.peers) || [];
   activeThread = thread;
   if (remote) envRowPreviews.set(previewKey(thread.id, macId), thread);
   else rowPreview.set(thread.id, thread);
@@ -9505,6 +10661,7 @@ function showThread(data) {
   updateComposerControls(false);
   if (pickerOpen) renderPicker();
   if (data.items) {
+    noteLive(data.items);
     items = data.items;
     ran = data.ran || [];
     rev = data.rev;
@@ -9518,12 +10675,17 @@ function showThread(data) {
   const jobs = thread.jobs || null;
   const openReports = [...openJobReports];
   const jobStops = [...sending].filter((k) => k.startsWith("jobstop"));
-  const key = macId + ":" + current + JSON.stringify([level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.engine, thread.status, thread.queue, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, thread.settled, thread.changes, thread.hasRepo, outbound, ruleKey]);
+  const peers = thread.peers.map((peer) => {
+    const { word, tone } = threadStatusMeta(peer);
+    return { id: peer.id, title: peer.title, provider: peer.provider, word, tone };
+  });
+  const key = macId + ":" + current + JSON.stringify([peers, level, canSendHere, canApproveHere, locked, items, ran, planOffer, planBy, thread.engine, thread.status, thread.queue, thread.later, thread.crew, jobs, openReports, jobStops, thread.model, thread.effort, thread.settled, thread.snoozedUntil, thread.changes, thread.hasRepo, outbound, ruleKey]);
   if (key === shown) return;
   const isInitial = seededThread !== `${macId}:${current}`;
   const atEnd = isInitial || pinnedToBottom;
   shown = key;
   const crew = new Map(thread.crew.map((agent) => [agent.id, agent]));
+  const met = new Map(peers.map((peer) => [peer.id, peer]));
   const lastJobItem = new Map();
   for (const it of items) {
     if (it.kind === "child" && isJobCard(it) && it.thread) lastJobItem.set(it.thread, it.id);
@@ -9562,6 +10724,7 @@ function showThread(data) {
     else if (item.kind === "child") enriched = isJobCard(item)
       ? { ...item, job: jobs?.[item.thread] || null, isLatestJob: lastJobItem.get(item.thread) === item.id, jobOpen: openJobReports.has(item.id), canSend: canSendHere && !locked, stopping: sending.has("jobstop" + item.thread) }
       : { ...item, agent: crew.get(item.thread) };
+    else if (item.peer) enriched = { ...item, other: met.get(item.peer.thread) };
     else if (item.kind === "approval") enriched = { ...item, who: threadProviderTitle(thread), ...((locked || !canApproveHere) && item.waiting ? { locked: true } : {}) };
     const node = cached(item.id, enriched, () => entry(enriched), isNew);
     const echo = isNew && item.kind === "user" && outbound.find((o) => o.text === stripAttachmentRefs(item.text));
@@ -9594,10 +10757,15 @@ function showThread(data) {
     nodes.push(cached("plan-offer:" + current, { planOffer, picked, canSend }, () => planOfferCard(planOffer, picked, canSend), false));
   }
   for (const text of thread.queue) nodes.push(cached("queue:" + text, text, () => el("div", "user queued", "Queued: " + text), false));
+  for (const waiting of thread.later || []) {
+    const canSend = canSendHere && !locked && !remote;
+    nodes.push(cached("later:" + waiting.id, { waiting, canSend }, () => laterBubble(current, waiting, canSend), false));
+  }
   for (const out of keptOutbound) nodes.push(cached("out:" + out.id, out, () => pendingBubble(out), true));
   if (offer && ruleState) nodes.push(cached("rule:" + offer.id, ruleKey, () => renderRuleCard(thread.id, offer, ruleState), false));
-  if (thread.settled && !locked) {
-    nodes.push(cached("settled:" + current, { canSendHere }, () => settledCard(thread.id, macId, canSendHere), false));
+  if ((thread.settled || thread.snoozed) && !locked) {
+    const until = thread.settled ? "" : thread.snoozedUntil;
+    nodes.push(cached("settled:" + current, { canSendHere, until }, () => settledCard(thread.id, macId, canSendHere, until), false));
   }
   if (!remote && thread.hasRepo && (thread.changes?.added || thread.changes?.removed)) {
     const { added, removed } = thread.changes;
@@ -9612,7 +10780,7 @@ function showThread(data) {
   }
   if (!nodes.length) {
     const pList = remote ? (envListings.get(macId)?.data?.projects || []) : projectsCache;
-    nodes.push(landing(pList.find((p) => p.id === thread.project)?.name, thread.captain));
+    nodes.push(landing(placeName(new Map(pList.map((p) => [p.id, p.name])), thread), thread.captain));
   }
   place(nodes);
   if (atEnd) {
@@ -9656,9 +10824,7 @@ function getRuleState(macId, threadId, offer) {
 }
 
 function redrawRuleOffer() {
-  if (!activeThread || !current) return;
-  shown = "";
-  showThread({ thread: activeThread, items, rev });
+  if (current) redrawThread();
 }
 
 async function savePhoneRule(threadId, st, replace) {
@@ -9896,6 +11062,7 @@ function effectiveReviewFiles(rev) {
     removed: Number(f.removed) || 0,
     lines: Array.isArray(f.lines) ? f.lines : [],
     nums: Array.isArray(f.nums) ? f.nums : [],
+    viewed: String(f.viewed || ""),
   })) : [];
   const comments = Array.isArray(rev?.comments) ? rev.comments : [];
   for (const c of comments) {
@@ -10336,7 +11503,7 @@ function reviewFlatFile(file, comments, opts) {
     counts.append(el("span", "add", `+${file.added}`), el("span", "del", `\u2212${file.removed}`));
     head.append(counts);
   }
-  wrap.append(head);
+  wrap.append(opts.tick ? opts.tick(head) : head);
   if (open) {
     const body = el("div", "rv-flat-code");
     reviewDiffRows(body, file, comments.filter((c) => opts.notesOpen || c.severity !== "low"), opts.isSent, (c) => {
@@ -10417,6 +11584,10 @@ function showReview(data) {
     mark = ["alertCircle", open.some((c) => c.severity === "critical" || c.severity === "high") ? "is-bad" : "is-warn"];
     verdict = `${open.length} to fix`;
     sentence ||= open.length === 1 ? "Fix this before merging." : open.length === 2 ? "Fix both before merging." : "Fix these before merging.";
+  } else if (data.hidden) {
+    mark = ["warning", "is-warn"];
+    verdict = "Some findings are hidden";
+    sentence = "Open the review on your Mac to see them.";
   } else if (comments.some(isSent)) {
     verdict = "Nothing left to send";
     sentence = "Check the changes on your Mac before you push.";
@@ -10479,13 +11650,20 @@ function showReview(data) {
       if (reviewNotesOpen) page.append(...notes.map(finding));
     }
     if (!isFailed && files.length > 0) {
-      page.append(el("div", "rv-flat-label", "Files"));
+      const label = el("div", "rv-flat-label", "Files");
+      const count = viewedCount(data, files.map((f) => f.viewed));
+      if (count) label.append(count);
+      page.append(label);
       for (const f of files) {
         page.append(reviewFlatFile(f, comments.filter((c) => c.path === f.path), {
           notesOpen: reviewNotesOpen,
           open: reviewOpenFiles.get(f.path),
           isRunning,
           isSent,
+          tick: (row) => viewedRow(row, data, f.viewed, f.path, (viewed) => {
+            reviewOpenFiles.set(f.path, !viewed);
+            if (view.name === "review" && reviewData === data) redraw();
+          }),
           onToggle: (next) => {
             reviewOpenFiles.set(f.path, next);
             redraw();
@@ -10539,9 +11717,7 @@ function showPulls(data) {
   draw(data, () => {
     const blocks = [];
     const actions = el("div", "pr-top-actions");
-    const refresh = button("", "pr-pill-btn", () => poll());
-    refresh.append(icon("refresh", "glyph"), el("span", "", "Refresh"));
-    actions.append(refresh);
+    actions.append(refreshButton());
     blocks.push(actions);
     const branch = data.branchUrl ? pulls.find((p) => p.url === data.branchUrl) : null;
     if (branch) {
@@ -10675,12 +11851,10 @@ function pullChecks(pull) {
   const checks = el("section", "block");
   checks.append(sectionLabel("Checks"));
   const list = el("div", "group flat");
-  for (const check of pull.checks || []) {
+  for (const [at, check] of (pull.checks || []).entries()) {
     const [name, tone] = checkVisual(check.state);
-    const row = el("div", "row");
     const status = check.state === "pending" ? "Running" : check.state === "failed" ? "Failed" : "Passed";
-    row.append(icon(name, "glyph " + tone), el("span", "name", check.name), el("span", "meta " + tone, status));
-    list.append(row);
+    list.append(...checkFold(check, at, pull, "row", [icon(name, "glyph " + tone), el("span", "name", check.name), el("span", "meta " + tone, status)]));
   }
   if (!list.childElementCount) list.append(el("p", "hint", "No checks reported."));
   checks.append(list);
@@ -10797,9 +11971,7 @@ function showPrDetail(data) {
       gh.append(icon("globe", "glyph"), el("span", "", "GitHub"));
       headActions.append(gh);
     }
-    const refresh = button("", "pr-pill-btn", () => poll());
-    refresh.append(icon("refresh", "glyph"), el("span", "", "Refresh"));
-    headActions.append(refresh);
+    headActions.append(refreshButton());
     hc.append(headActions);
     headCard.append(hc);
     blocks.push(headCard, pullChecks(pull));
@@ -10959,6 +12131,7 @@ function showPrDetail(data) {
         for (let n = 0; n < rawIssues.length; n += 1) {
           if (dismissedSet.has(n)) continue;
           const it = rawIssues[n];
+          if (it.hidden) continue;
           comments.push({
             id: n,
             path: String(it.file || ""),
@@ -10975,6 +12148,7 @@ function showPrDetail(data) {
         }
         const files = effectiveReviewFiles({ files: ans.files, comments });
         const verdictOverride = comments.length > 0 ? null
+          : rawIssues.some((issue) => issue.hidden) ? { icon: "warning", cls: "is-warn", text: "Some findings are hidden" }
           : rawIssues.length > 0 ? { icon: "x", cls: "is-quiet", text: "All findings dismissed" }
           : fixed.length > 0 ? { icon: "okCircle", cls: "is-good", text: "All findings fixed" }
           : null;
@@ -11119,6 +12293,10 @@ async function startPrAction(action, question, finding) {
   } catch (error) {
     if (error?.status === 401) return signedOut();
     note(error?.message || "Could not start pull request helper.", "error");
+    if (action === "ask" && !prQuestion && current === thread && prNumber === num) {
+      prQuestion = question;
+      prFinding = finding || null;
+    }
     if (prData) showPrDetail(prData);
   }
 }
@@ -11464,6 +12642,10 @@ function signedOut(reason) {
     route();
     return;
   }
+  if (reason === "manual") {
+    unsent.clear();
+    unsent.save();
+  }
   clearTimeout(timer);
   round += 1;
   token = "";
@@ -11494,8 +12676,9 @@ function signedOut(reason) {
   syncFileBar(null);
   syncPrBar(null);
   syncReviewBar(null);
-  changesOpenLogs.clear();
   changesCheckLogs.clear();
+  checkStepsOpen.clear();
+  checkStepsRead.clear();
   filesData = null;
   fileData = null;
   pullsData = null;
@@ -11524,7 +12707,7 @@ function parse(hash) {
   if (hash.get("run")) return { name: "run", arg: encodeURIComponent(hash.get("run")), mac: "" };
   if (hash.get("terminal")) return { name: "terminal", arg: encodeURIComponent(hash.get("terminal")), mac: "" };
   if (hash.get("files")) return { name: "files", arg: encodeURIComponent(hash.get("files")), dir: hash.get("dir") || "", mac: "" };
-  if (hash.get("file")) return { name: "file", arg: encodeURIComponent(hash.get("file")), path: hash.get("path") || "", mac: "" };
+  if (hash.get("file")) return { name: "file", arg: encodeURIComponent(hash.get("file")), path: hash.get("path") || "", line: Number(hash.get("line")) || 0, mac: "" };
   if (hash.get("pulls")) return { name: "pulls", arg: encodeURIComponent(hash.get("pulls")), mac: "" };
   if (hash.get("pr")) return { name: "pr", arg: encodeURIComponent(hash.get("pr")), number: Number(hash.get("n")) || 0, mac: "" };
   if (hash.get("review")) return { name: "review", arg: encodeURIComponent(hash.get("review")), item: hash.get("i") || "", mac: "" };
@@ -11633,7 +12816,7 @@ function route() {
     changesFixingThread = "";
     changesErrorShown = false;
     changesOpenFiles.clear();
-    changesOpenLogs.clear();
+    changesSpacing.clear();
     changesCheckLogs.clear();
     prDraft = { title: "", body: "" };
     mergeSettle = true;
@@ -11659,6 +12842,7 @@ function route() {
   rev = "";
   shown = "";
   items = [];
+  ran = [];
   built.clear();
   workingNode = null;
   hasUnseenReply = false;
@@ -11734,7 +12918,7 @@ function route() {
     const macId = activeMac();
     const remote = isRemoteMac(macId);
     const pList = remote ? (envListings.get(macId)?.data?.projects || []) : projectsCache;
-    const project = pList.find((p) => p.id === view.arg);
+    const project = selectedProject() || pList.find((p) => p.id === view.arg);
     const mac = remote ? macInfo(macId) : null;
     if (project) {
       subtitle([project.name, mac?.name].filter(Boolean).join(" · "));
@@ -11799,7 +12983,7 @@ function route() {
       content.replaceChildren(...(preview ? [preview] : []));
     }
     if (prevView.name !== view.name || prevView.arg !== view.arg) {
-      if (!chatView) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
+      if (!chatView && !view.line) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
     }
   } else if (pairing) {
     byId("title").textContent = "Leo Code";
@@ -12218,12 +13402,22 @@ unarchiveBtn.addEventListener("click", () => {
 });
 let sendHoldTimer = 0;
 let sendAltMode = "";
+let sendHeld = false;
+let sendWhen = null;
 sendBtn.addEventListener("pointerdown", (event) => {
-  if (view.name !== "thread" || !activeThread?.busy || sendBtn.disabled) return;
+  sendHeld = false;
+  if (view.name !== "thread" || !activeThread || sendBtn.disabled) return;
+  if (!activeThread.busy && (!activeThread.laterTimes || isRemoteMac(activeMac()))) return;
   if (event.button !== undefined && event.button !== 0) return;
   clearTimeout(sendHoldTimer);
   sendAltMode = "";
   sendHoldTimer = setTimeout(() => {
+    if (!activeThread?.busy) {
+      if (!activeThread?.laterTimes) return;
+      sendHeld = true;
+      openLaterSheet(activeThread);
+      return;
+    }
     const other = chatPrefs().run === "steer" ? "queue" : "steer";
     sendAltMode = other;
     sendBtn.classList.add("is-alt-mode");
@@ -12233,6 +13427,7 @@ sendBtn.addEventListener("pointerdown", (event) => {
 for (const ev of ["pointerup", "pointercancel", "pointerleave"]) {
   sendBtn.addEventListener(ev, () => {
     clearTimeout(sendHoldTimer);
+    setTimeout(() => (sendHeld = false), 300);
     sendBtn.classList.remove("is-alt-mode");
     if (ev !== "pointerup" || sendBtn.disabled) {
       const hadAlt = Boolean(sendAltMode);
@@ -12259,15 +13454,25 @@ pickerSearch.addEventListener("input", () => {
 pickerEffort.addEventListener("change", () => {
   const providers = allowedProviders();
   const choice = currentChoice();
-  const prov = effortProvider(providers, choice);
-  if (!prov) return;
-  const model = choice.provider === prov.id && choice.model && choice.model !== "auto"
-    ? choice.model
-    : prov.defaultModel || prov.models[0]?.id || "default";
-  applyModelChoice(prov.id, model, pickerEffort.value);
+  if (!effortProvider(providers, choice)) return;
+  const shown = choiceInView(providers, choice);
+  const picks = pickedOptions(shown.provider, shown.model, shown.options || null);
+  const ultracode = pickerEffort.value === "ultracode";
+  if (picks && "ultracode" in picks) picks.ultracode = ultracode ? "on" : "";
+  applyModelChoice(shown.provider, shown.model, ultracode ? shown.effort : pickerEffort.value, picks || null);
 });
+function clearSentDraft(key, sent) {
+  if ((unsent.get(key) || "") !== sent) return false;
+  unsent.delete(key);
+  keptKeys.delete(key);
+  return draftKey() === key && message.value === sent;
+}
+
 composer.addEventListener("submit", async (event) => {
   event.preventDefault();
+  const when = sendWhen;
+  sendWhen = null;
+  if (sendHeld) return;
   const altMode = sendAltMode;
   clearTimeout(sendHoldTimer);
   sendAltMode = "";
@@ -12277,7 +13482,8 @@ composer.addEventListener("submit", async (event) => {
     if (altMode) note("");
     return;
   }
-  const text = message.value.trim();
+  const savedDraftText = message.value;
+  const text = savedDraftText.trim();
   const files = pendingFiles.get(key) || [];
   if (files.some((f) => f.uploading)) {
     if (altMode) note("");
@@ -12291,6 +13497,21 @@ composer.addEventListener("submit", async (event) => {
     return;
   }
   if (tooLong(text)) return note("That message is too long to send from here.", "error");
+  if (text.search(KEY_TEXT) >= 0) {
+    let found;
+    try {
+      found = await keysIn(key, text);
+    } catch (error) {
+      return error === 401 ? signedOut() : note("That did not go through. Try again.", "error");
+    }
+    if (draftKey() !== key || message.value !== savedDraftText) return;
+    if (found.length) {
+      if (altMode) note("");
+      holdKeys({ key, found, when });
+      updateComposerControls(true);
+      return;
+    }
+  }
 
   if (view.name === "new") {
     if (altMode) note("");
@@ -12305,20 +13526,23 @@ composer.addEventListener("submit", async (event) => {
     const body = { provider: choice.provider, model: choice.model, text, id: draftId(JSON.stringify([key, choice, worktree]), text, attachments) };
     if (worktree !== undefined) body.worktree = worktree;
     if (choice.effort) body.effort = choice.effort;
+    if (choice.options) body.options = choice.options;
     if (!remote && attachments.length) body.attachments = attachments;
     sending.add("send" + key);
     updateComposerControls(false);
     try {
       const made = await api(`${apiBaseForMac(macId)}/projects/${encodeURIComponent(projectId)}/threads`, body);
       draft = null;
-      unsent.delete(key);
-      folderChoices.delete(key);
+      const clear = clearSentDraft(key, savedDraftText);
+      if (!unsent.has(key)) folderChoices.delete(key);
       clearSentFiles(key, sentLocalIds);
       sending.delete("send" + key);
-      if (view.name === "new" && view.arg === projectId && activeMac() === macId) {
+      if (clear) {
         message.value = "";
         syncComposerLayout(false);
         replace(made.thread ? threadHash(made.thread, macId) : "", "forward");
+      } else if (draftKey() === key) {
+        updateComposerControls(false);
       }
       return;
     } catch (error) {
@@ -12334,6 +13558,24 @@ composer.addEventListener("submit", async (event) => {
 
   const thread = current;
   const targetMac = activeMac();
+  if (when !== null) {
+    const body = { text, id: draftId(key, text, attachments), when };
+    if (attachments.length) body.attachments = attachments;
+    const kept = await act(thread, "messages", body, "send" + body.id, {
+      400: LEO_ONLY,
+      403: WALLED_FILE,
+      409: "That time has passed, or ten messages are already waiting.",
+      413: "Attachments exceed the size limit.",
+    });
+    if (!kept) return;
+    draft = null;
+    clearSentFiles(key, sentLocalIds);
+    if (clearSentDraft(key, savedDraftText)) {
+      message.value = "";
+      updateComposerControls(true);
+    }
+    return;
+  }
   const reqId = draftId(draftKey(), text, isRemoteMac(targetMac) ? [] : attachments);
   const sendMode = altMode || chatPrefs().run;
   const hasImages = !isRemoteMac(targetMac) && files.some((f) => f.image);
@@ -12349,7 +13591,6 @@ composer.addEventListener("submit", async (event) => {
     note(msg, "good");
     noteClearTimer = setTimeout(() => note(""), 2200);
   }
-  const savedDraftText = message.value;
   const outItem = {
     id: reqId,
     at: performance.now(),
@@ -12363,17 +13604,13 @@ composer.addEventListener("submit", async (event) => {
   pendingOutbound.set(thread, list);
 
   draft = null;
-  unsent.delete(thread);
-  clearSentFiles(thread, sentLocalIds);
-  if (current === thread) {
+  clearSentFiles(key, sentLocalIds);
+  if (clearSentDraft(key, savedDraftText)) {
     message.value = "";
     pinnedToBottom = true;
     setJumpVisible(false);
     updateComposerControls(true);
-    if (activeThread) {
-      shown = "";
-      showThread({ thread: activeThread, items, rev });
-    }
+    redrawThread();
   }
 
   const sent = await act(thread, "messages", body, "send" + reqId, {
@@ -12390,22 +13627,23 @@ composer.addEventListener("submit", async (event) => {
   const nextOut = curOut.filter((o) => o.id !== reqId);
   if (nextOut.length) pendingOutbound.set(thread, nextOut);
   else pendingOutbound.delete(thread);
-  if (!unsent.get(thread)) {
-    unsent.set(thread, savedDraftText);
-    if (current === thread && !message.value) {
+  if (!unsent.get(key)) {
+    unsent.set(key, savedDraftText);
+    if (draftKey() === key && !message.value) {
       message.value = savedDraftText;
       updateComposerControls(true);
     }
   }
-  if (current === thread && activeThread) {
-    shown = "";
-    showThread({ thread: activeThread, items, rev });
-  }
+  if (current === thread) redrawThread();
 });
 message.addEventListener("input", () => {
   const key = draftKey();
   if (key) unsent.set(key, message.value);
   if (!message.value) draft = null;
+  if (heldKeys) {
+    holdKeys(null);
+    updateComposerControls(false);
+  }
   syncComposerLayout(true);
 });
 window.addEventListener("popstate", () => {

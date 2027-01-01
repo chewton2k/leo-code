@@ -112,13 +112,23 @@ pub(super) fn scrim(ctx: &egui::Context, id: &str, shown: f32, open: bool) -> bo
         .inner
 }
 
+pub fn repaint_in(ctx: &egui::Context, after: Duration) {
+    const EGUI_TAKES_OFF: Duration = Duration::from_nanos(16_666_667);
+    ctx.request_repaint_after(after + EGUI_TAKES_OFF);
+}
+
+pub fn wake(ctx: &egui::Context) {
+    let away = ctx.input_for(egui::ViewportId::ROOT, |i| i.viewport().focused == Some(false));
+    repaint_in(ctx, Duration::from_millis(if away { 100 } else { 33 }));
+}
+
 /// Opacity of a breathing mark: 0.45 to 1 and back, 1.6 s each way. Asks for repaints, so call it only while something is busy.
 pub fn breathe(ctx: &egui::Context) -> f32 {
     if ctx.global_style().animation_time == 0.0 {
         return 1.0;
     }
     // A 3.2 s fade reads smooth at 10 fps; 20 fps doubled the full-frame cost of every busy minute.
-    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    repaint_in(ctx, Duration::from_millis(100));
     let ph = (ctx.input(|i| i.time) as f32 % 3.2) / 1.6;
     0.45 + 0.55 * egui::emath::easing::sin_in_out(if ph < 1.0 { ph } else { 2.0 - ph })
 }
@@ -186,6 +196,7 @@ pub(super) fn tool_icon(summary: &str) -> &'static str {
         "KillShell" | "TaskStop" => icon::STOP_CIRCLE,
         "Read" | "NotebookRead" => icon::FILE_TEXT,
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => icon::PENCIL_SIMPLE,
+        "View" | "Create" | "generate_image" => icon::IMAGE,
         "Grep" | "Glob" | "ToolSearch" | "Search" => icon::MAGNIFYING_GLASS,
         "WebFetch" | "WebSearch" => icon::GLOBE,
         f if f.contains("leo_run") || f.starts_with("leo.") => icon::GIT_FORK,
@@ -203,6 +214,7 @@ pub(super) fn tool_label(summary: &str, root: Option<&str>) -> (String, String) 
         "$" | "Bash" => "Run",
         "Edit" | "MultiEdit" | "NotebookEdit" => "Edit",
         "NotebookRead" => "Read",
+        "generate_image" => "Create picture",
         "Grep" | "Glob" => "Search",
         "Search" | "WebSearch" => "Search web",
         "WebFetch" => "Fetch",
@@ -335,6 +347,10 @@ pub(super) fn menu_check(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
     menu_choice(ui, None, label, "", on)
 }
 
+pub(super) fn submenu_button<'a>(glyph: &'a str, label: &'a str) -> egui::containers::menu::SubMenuButton<'a> {
+    egui::containers::menu::SubMenuButton::from_button(egui::Button::new((ico(glyph).size(14.0), label)).gap(9.0).right_text(ico(icon::CARET_RIGHT).size(12.0)))
+}
+
 pub(super) fn menu_choice(ui: &mut Ui, lead: Option<egui::Atom<'_>>, label: &str, note: &str, on: bool) -> egui::Response {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let full = ui.painter().layout_no_wrap(label.to_owned(), font, p().text).size().x;
@@ -364,6 +380,12 @@ pub(super) fn menu_list(ui: &mut Ui) {
     ui.set_width(204.0);
     ui.spacing_mut().item_spacing.y = 1.0;
     ui.spacing_mut().icon_spacing = 8.0;
+}
+
+pub(super) fn slim_bar(ui: &mut Ui) {
+    let scroll = &mut ui.spacing_mut().scroll;
+    scroll.floating_allocated_width = 8.0;
+    scroll.bar_width = 5.0;
 }
 
 pub(super) fn menu_switch(ui: &mut Ui, label: &str, on: &mut bool) -> egui::InnerResponse<(bool, egui::Rect)> {
@@ -554,9 +576,26 @@ pub(super) fn dialog(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
 
 pub(super) fn line_counts(added: usize, removed: usize) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
-    job.append(&format!("+{added}"), 0.0, egui::TextFormat::simple(medium(12.5), p().good));
-    job.append(&format!("−{removed}"), 6.0, egui::TextFormat::simple(medium(12.5), p().bad));
+    job.append(&format!("+{added}"), 0.0, egui::TextFormat::simple(medium(12.5), p().added()));
+    job.append(&format!("−{removed}"), 6.0, egui::TextFormat::simple(medium(12.5), p().removed()));
     job
+}
+
+fn short_path(path: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(path) {
+        return path.to_string();
+    }
+    let whole = path.trim_end_matches('/');
+    let shorter = whole.match_indices('/').map(|(at, _)| format!("…{}", &path[at..])).find(|short| fits(short));
+    shorter.unwrap_or_else(|| whole.rsplit('/').next().unwrap_or(path).to_string())
+}
+
+pub(super) fn path_label(ui: &mut Ui, path: &str, font: egui::FontId, ink: Color32) -> egui::Response {
+    let room = ui.available_width();
+    let fits = |text: &str| ui.painter().layout_no_wrap(text.to_string(), font.clone(), ink).size().x <= room;
+    let (shown, whole) = (short_path(path, fits), fits(path));
+    let label = ui.add(egui::Label::new(RichText::new(shown).font(font).color(ink)).truncate().show_tooltip_when_elided(false));
+    if whole { label } else { label.on_hover_text(path) }
 }
 
 pub(super) fn tag(s: &str) -> RichText {
@@ -767,6 +806,18 @@ fn row_content(ui: &mut Ui, rect: egui::Rect, indent: f32, content: impl FnOnce(
     content(&mut row_ui);
 }
 
+pub(super) fn viewed_box(ui: &mut Ui, viewed: bool, name: &str, tip: &str) -> egui::Response {
+    let mut on = viewed;
+    let mark = ui.checkbox(&mut on, "");
+    mark.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, format!("Viewed {name}")));
+    mark.on_hover_text(tip)
+}
+
+pub(super) fn viewed_count(seen: usize, files: usize) -> RichText {
+    let text = if seen == files { "All viewed".into() } else { format!("{seen} of {files} viewed") };
+    RichText::new(text).size(12.0).color(p().faint)
+}
+
 /// An on/off switch: green when on, so it reads as state at a glance.
 pub(super) fn switch(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(36.0, 22.0), Sense::click());
@@ -793,21 +844,26 @@ pub(super) fn choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: 
 }
 
 pub(super) fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], tooltip: Option<&str>) -> bool {
-    segments(ui, value, options, &[], tooltip, false)
+    segments(ui, value, options, &[], tooltip, false, None)
 }
 
 pub(super) fn icon_segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], names: &[&str]) -> bool {
-    segments(ui, value, options, names, None, false)
+    segments(ui, value, options, names, None, false, None)
+}
+
+pub(super) fn segmented_without<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], tooltip: &str, off: Option<(T, &str)>) -> bool {
+    segments(ui, value, options, &[], Some(tooltip), false, off)
 }
 
 pub(super) fn full_choice<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
-    segments(ui, value, options, &[], None, true)
+    segments(ui, value, options, &[], None, true, None)
 }
 
-fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], names: &[&str], tooltip: Option<&str>, full: bool) -> bool {
+fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &str)], names: &[&str], tooltip: Option<&str>, full: bool, off: Option<(T, &str)>) -> bool {
     if options.is_empty() {
         return false;
     }
+    let why_off = |v: &T| off.as_ref().filter(|(o, _)| o == v).map(|(_, why)| *why);
     let compact = tooltip.is_some() || !names.is_empty();
     let height = if compact { ui.spacing().interact_size.y } else if full { 38.0 } else { 32.0 };
     let padding = if !names.is_empty() { 20.0 } else if compact { 16.0 } else { 24.0 };
@@ -828,7 +884,10 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
             .show_ui(ui, |ui| {
                 menu_list(ui);
                 for (v, label) in options {
-                    changed |= menu_pick(ui, value, v.clone(), label);
+                    let why = why_off(v);
+                    let pick = ui.add_enabled_ui(why.is_none(), |ui| menu_pick(ui, value, v.clone(), label));
+                    changed |= pick.inner;
+                    pick.response.on_disabled_hover_text(why.unwrap_or_default());
                 }
             });
         return changed;
@@ -836,9 +895,6 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
     let rows = options.len().div_ceil(columns);
     let line = height - 6.0;
     let (track, resp) = ui.allocate_exact_size(egui::vec2(total, rows as f32 * line + 6.0), Sense::hover());
-    if let Some(tooltip) = tooltip {
-        resp.clone().on_hover_text(tooltip).on_disabled_hover_text(tooltip);
-    }
     ui.painter().rect_filled(track, 10, p().tint);
     let mut changed = false;
     let mut at = track.min + egui::vec2(3.0, 3.0);
@@ -851,11 +907,15 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
         segs.push(egui::Rect::from_min_size(at, egui::vec2(*w, line)));
         at.x += w;
         let hit = segs[i].expand2(egui::vec2(0.0, if rows == 1 { 3.0 } else { 0.0 }));
-        hits.push(ui.interact(hit, resp.id.with(i), Sense::click()));
+        hits.push(ui.interact(hit, resp.id.with(i), if why_off(&options[i].0).is_some() { Sense::hover() } else { Sense::click() }));
         if hits[i].clicked() && *value != options[i].0 {
             *value = options[i].0.clone();
             changed = true;
         }
+    }
+    let refused = options.iter().zip(&hits).find_map(|((v, _), hit)| why_off(v).filter(|_| hit.contains_pointer()));
+    if let Some(tooltip) = refused.or(tooltip) {
+        resp.clone().on_hover_text(tooltip).on_disabled_hover_text(tooltip);
     }
     if let Some(sel) = options.iter().position(|(v, _)| *v == *value) {
         let pill = glide(ui, resp.id.with("seg-pill"), sel, segs[sel]);
@@ -864,13 +924,14 @@ fn segments<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, &st
     for (i, (v, label)) in options.iter().enumerate() {
         let name = names.get(i).copied();
         let active = *v == *value;
-        hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled(), active, name.unwrap_or(label)));
+        let refused = why_off(v).is_some();
+        hits[i].widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, hits[i].enabled() && !refused, active, name.unwrap_or(label)));
         if let Some(name) = name {
             hits[i].clone().on_hover_text(name);
         }
         let on_t = motion_linear(ui.ctx(), hits[i].id.with("on"), active, BASE);
-        let hov_t = motion_linear(ui.ctx(), hits[i].id.with("hov"), hits[i].hovered(), FAST);
-        let color = p().muted.lerp_to_gamma(p().text, (hov_t * 0.55).max(on_t));
+        let hov_t = motion_linear(ui.ctx(), hits[i].id.with("hov"), hits[i].hovered() && !refused, FAST);
+        let color = if refused { p().faint } else { p().muted.lerp_to_gamma(p().text, (hov_t * 0.55).max(on_t)) };
         ui.painter().text(segs[i].center(), egui::Align2::CENTER_CENTER, *label, medium(13.0), color);
         if hits[i].has_focus() {
             ui.painter().rect_stroke(segs[i], 8, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
@@ -1255,8 +1316,8 @@ pub(super) fn area_menu(ui: &mut Ui, id: egui::Id, area: egui::Rect, contents: i
 }
 pub(super) const LOW_PLAN_PERCENT: f64 = 10.0;
 
-pub(super) fn plan_bar(ui: &Ui, rect: egui::Rect, remaining: f64) {
-    meter(ui, rect, remaining, if remaining <= LOW_PLAN_PERCENT { p().bad } else { p().muted });
+pub(super) fn plan_bar(ui: &Ui, rect: egui::Rect, remaining: f64, used: bool) {
+    meter(ui, rect, limit_fill(remaining, used), if remaining <= LOW_PLAN_PERCENT { p().bad } else { p().muted });
 }
 
 fn meter(ui: &Ui, rect: egui::Rect, percent: f64, color: Color32) {
@@ -1521,6 +1582,53 @@ fn toggle(ui: &mut Ui, icon: egui::Atom<'static>, text: &str, badge: egui::Widge
     button
 }
 
+const TURN: f64 = 0.8;
+
+pub(super) fn reloading(ui: &mut Ui, glyph: &str, busy: bool, add: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    turning(ui, glyph, false, busy, add)
+}
+
+pub(super) fn turning(ui: &mut Ui, glyph: &str, unasked: bool, busy: bool, add: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
+    let drawn = || ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
+    let first = drawn();
+    let response = add(ui);
+    let last = drawn();
+    if ctx.global_style().animation_time == 0.0 {
+        return response;
+    }
+    let (key, now) = (response.id.with("turning"), ctx.input(|i| i.time));
+    let Some((from, mut until)) = ctx.data(|d| d.get_temp::<(f64, f64)>(key)).or_else(|| (response.clicked() || unasked && busy).then_some((now, now + TURN))) else {
+        return response;
+    };
+    if busy {
+        until = from + (((now - from) / TURN).floor() + 1.0) * TURN;
+    }
+    if now >= until {
+        ctx.data_mut(|d| d.remove_temp::<(f64, f64)>(key));
+        return response;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, (from, until)));
+    ctx.request_repaint();
+    let way = if glyph == icon::ARROW_COUNTER_CLOCKWISE { -1.0 } else { 1.0 };
+    let turn = egui::emath::Rot2::from_angle(((now - from) / TURN).fract() as f32 * std::f32::consts::TAU * way);
+    ctx.graphics_mut(|g| {
+        let list = g.entry(layer);
+        for at in first..last {
+            list.mutate_shape(egui::layers::ShapeIdx(at), |shape| {
+                if let egui::Shape::Text(text) = &mut shape.shape
+                    && text.galley.text() == glyph
+                {
+                    let middle = egui::vec2(text.galley.rect.center().x, text.galley.mesh_bounds.center().y);
+                    text.pos += middle - turn * middle;
+                    text.angle = turn.angle();
+                }
+            });
+        }
+    });
+    response
+}
+
 pub(super) fn icon_button(ui: &mut Ui, glyph: &str, label: &str, primary: bool, enabled: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), if enabled { Sense::click() } else { Sense::hover() });
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
@@ -1558,6 +1666,104 @@ pub(super) fn icon_button(ui: &mut Ui, glyph: &str, label: &str, primary: bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_narrow_path_gives_up_its_folders_before_its_file_name() {
+        let shown = |path: &str, room: usize| short_path(path, |text| text.chars().count() <= room);
+        let path = "src/ui/checkout/orders.rs";
+        assert_eq!(shown(path, 25), path);
+        assert_eq!(shown(path, 24), "…/ui/checkout/orders.rs");
+        assert_eq!(shown(path, 20), "…/checkout/orders.rs");
+        assert_eq!(shown(path, 19), "…/orders.rs");
+        assert_eq!(shown(path, 9), "orders.rs");
+        assert_eq!(shown(path, 4), "orders.rs", "the label cuts a name that does not fit by itself");
+        assert_eq!(shown("vendor/library/", 10), "…/library/");
+        assert_eq!(shown("vendor/library/", 9), "library");
+    }
+
+    #[test]
+    fn a_narrow_path_label_draws_the_whole_file_name() {
+        let drawn = |width: f32| {
+            let out = egui::Context::default().run_ui(Default::default(), |ui| {
+                ui.set_width(width);
+                path_label(ui, "src/orders/checkout/orders.rs", egui::FontId::monospace(12.0), Color32::WHITE);
+            });
+            out.shapes.iter().find_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).unwrap()
+        };
+        assert_eq!(drawn(1000.0), "src/orders/checkout/orders.rs");
+        assert_eq!(drawn(100.0), "…/orders.rs");
+    }
+
+    #[test]
+    fn a_delayed_repaint_waits_the_whole_delay_and_draws_once() {
+        for after in [1, 33, 100].map(Duration::from_millis) {
+            let ctx = egui::Context::default();
+            let frame = |draw: &mut dyn FnMut(&egui::Context)| ctx.run_ui(Default::default(), |ui| draw(ui.ctx())).viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            for _ in 0..3 {
+                frame(&mut |_| {});
+            }
+            let waits = frame(&mut |ctx| repaint_in(ctx, after));
+            assert!(waits.abs_diff(after) < Duration::from_micros(1), "{waits:?}");
+            assert_eq!(frame(&mut |_| {}), Duration::MAX);
+        }
+    }
+
+    #[test]
+    fn work_redraws_less_often_while_another_app_is_in_front() {
+        for (focused, wait) in [(Some(true), 33), (None, 33), (Some(false), 100)] {
+            let ctx = egui::Context::default();
+            let frame = |draw: &mut dyn FnMut(&egui::Context)| {
+                let mut input = egui::RawInput::default();
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = focused;
+                ctx.run_ui(input, |ui| draw(ui.ctx())).viewport_output[&egui::ViewportId::ROOT].repaint_delay
+            };
+            for _ in 0..3 {
+                frame(&mut |_| {});
+            }
+            let waits = frame(&mut |ctx| wake(ctx));
+            assert!(waits.abs_diff(Duration::from_millis(wait)) < Duration::from_micros(1), "{focused:?} {waits:?}");
+        }
+    }
+
+    #[test]
+    fn a_reload_button_turns_until_the_work_is_done_and_ends_upright() {
+        let angle = |ctx: &egui::Context, time: f64, press: Option<bool>, busy: bool| {
+            let at = egui::pos2(20.0, 20.0);
+            let events = press.map(|pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            let input = egui::RawInput { time: Some(time), events: [egui::Event::PointerMoved(at)].into_iter().chain(events).collect(), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(6.0, 6.0), egui::Vec2::splat(28.0))), |ui| {
+                    reloading(ui, icon::ARROWS_CLOCKWISE, busy, |ui| icon_button(ui, icon::ARROWS_CLOCKWISE, "Refresh", false, !busy));
+                });
+            });
+            let text = out.shapes.iter().find_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.clone()) } else { None }).unwrap();
+            let turn = egui::emath::Rot2::from_angle(text.angle);
+            let middle = egui::vec2(text.galley.rect.center().x, text.galley.mesh_bounds.center().y);
+            (text.angle, text.pos + turn * middle)
+        };
+        for still in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            crate::theme::follow_system(&ctx, "dark", still);
+            angle(&ctx, 0.0, None, true);
+            assert_eq!(angle(&ctx, 0.2, None, true).0, 0.0, "a refresh nobody asked for stays still");
+            angle(&ctx, 0.5, None, false);
+            angle(&ctx, 1.0, Some(true), false);
+            angle(&ctx, 1.01, Some(false), false);
+            let (quarter, middle) = angle(&ctx, 1.21, None, true);
+            let (later, same) = angle(&ctx, 2.01, None, true);
+            let (finishing, _) = angle(&ctx, 2.21, None, false);
+            let rest = angle(&ctx, 2.7, None, false).0;
+            assert_eq!(rest, 0.0);
+            if still {
+                assert_eq!((quarter, later, finishing), (0.0, 0.0, 0.0));
+            } else {
+                assert!((quarter - std::f32::consts::FRAC_PI_2).abs() < 0.01, "{quarter}");
+                assert!(later.abs() > 0.1 && finishing.abs() > 0.1, "{later} {finishing}");
+                assert!(middle.distance(same) < 0.6, "{middle:?} {same:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_fold_mid_animation_takes_only_the_height_it_shows() {

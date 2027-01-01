@@ -10,28 +10,36 @@ copilot-sdk = { version = "=2.0.16", default-features = false }
 tokio = { version = "1", features = ["rt", "process", "time", "macros"] }
 alacritty_terminal = "0.26"
 eframe = { version = "0.35", default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }
+flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 rfd = { version = "0.15", default-features = false }
 tiny_http = "0.12"
 libc = "0.2"
+memmap2 = "0.9"
 rquickjs = "0.15"
 egui_commonmark = { version = "0.24", default-features = false }
 egui-phosphor = "0.13"
 egui_extras = { version = "0.35", default-features = false, features = ["svg"] }
-resvg = { version = "0.45", default-features = false }
+resvg = { version = "0.45", default-features = false, features = ["text"] }
 image = { version = "0.25", default-features = false, features = ["ico", "jpeg", "png"] }
 egui_term = { git = "https://github.com/Harzu/egui_term", rev = "31bbc7ab85" }
 ed25519-compact = { version = "2.6.1", default-features = false }
+ttf-parser = "0.25"
+ratex-layout = "=0.1.16"
+ratex-parser = "=0.1.16"
+ratex-svg = { version = "=0.1.16", default-features = false, features = ["standalone", "embed-fonts"] }
+ratex-types = "=0.1.16"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.5.2"
-objc2-web-kit = { version = "0.2.2", features = ["WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKNavigation", "WKNavigationAction", "WKContentWorld", "WKFrameInfo", "WKNavigationDelegate", "objc2-app-kit", "block2"] }
+objc2-web-kit = { version = "0.2.2", features = ["WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKNavigation", "WKNavigationAction", "WKContentWorld", "WKFrameInfo", "WKNavigationDelegate", "WKSnapshotConfiguration", "objc2-app-kit", "block2"] }
 objc2-foundation = { version = "0.2.2", features = ["NSString", "NSArray", "NSGeometry", "NSData", "NSDictionary", "NSURL", "NSURLRequest"] }
-objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSWorkspace", "NSResponder", "NSDockTile", "NSWindow", "NSView", "NSControl", "NSButton", "NSEvent", "NSMenu", "NSMenuItem", "NSPasteboard", "NSBitmapImageRep", "NSImageRep", "NSImage", "block2"] }
+objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSWorkspace", "NSResponder", "NSDockTile", "NSWindow", "NSScreen", "NSView", "NSControl", "NSButton", "NSEvent", "NSMenu", "NSMenuItem", "NSPanel", "NSSavePanel", "NSOpenPanel", "NSPasteboard", "NSBitmapImageRep", "NSImageRep", "NSImage", "NSSpellChecker", "block2"] }
 block2 = "0.5.1"
+security-framework = "2.11.1"
 
 [profile.release]
 lto = "thin"

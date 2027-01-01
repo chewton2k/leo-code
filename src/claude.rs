@@ -1,4 +1,5 @@
 use crate::core::{Core, LOST_SESSION, TurnEnd, kill_group, spawn, with_stderr};
+use crate::options;
 use crate::state::*;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -20,9 +21,12 @@ pub struct Proc {
     background: Mutex<BackgroundTasks>,
     walls: Vec<std::path::PathBuf>,
     reach: crate::state::Reach,
+    temp_closed: bool,
     fixing: bool,
     foreign: bool,
     backup: Option<(String, String)>,
+    suggests: bool,
+    tools: Vec<crate::tools::Tool>,
 }
 
 #[derive(Default)]
@@ -32,6 +36,7 @@ struct BackgroundTasks {
     finished: HashSet<String>,
     // Tool-use ID -> what it runs, for the list the person can open.
     labels: HashMap<String, String>,
+    blocking: HashMap<String, (String, String)>,
 }
 
 /// A background task or terminal the person can see: its id and what it runs.
@@ -45,7 +50,7 @@ pub(crate) struct BgTask {
 
 impl BackgroundTasks {
     fn end(&mut self, task: Option<&str>, tool: Option<&str>) -> bool {
-        if task.is_some_and(|id| self.finished.contains(id)) {
+        if task.is_some_and(|id| self.blocking.remove(id).is_some() || self.finished.contains(id)) {
             return false;
         }
         let key = if let Some(tool) = tool {
@@ -130,11 +135,14 @@ pub struct Fence {
     pub git: Vec<std::path::PathBuf>,
     /// A stranger wrote the code in the folder.
     pub foreign: bool,
+    pub temp_closed: bool,
 }
 
-pub(crate) const PACKAGE_CACHES: [&str; 22] = [
+pub(crate) const TEMP_FOLDERS: [&str; 2] = ["/tmp", "/private/tmp"];
+
+pub(crate) const PACKAGE_CACHES: [&str; 23] = [
     "~/.cargo/registry", "~/.cargo/git", "~/.cargo/.package-cache", "~/.cargo/.package-cache-mutate", "~/.cargo/.global-cache", "~/.cargo/.global-cache-journal",
-    "~/.npm/_cacache", "~/.npm/_logs", "~/.cache/uv", "~/.cache/pip", "~/.cache/node-gyp", "~/.bun/install/cache", "~/go/pkg/mod", "~/.gradle/caches", "~/.m2/repository",
+    "~/.npm/_cacache", "~/.npm/_logs", "~/.npm/_npx", "~/.cache/uv", "~/.cache/pip", "~/.cache/node-gyp", "~/.bun/install/cache", "~/go/pkg/mod", "~/.gradle/caches", "~/.m2/repository",
     "~/Library/pnpm/store", "~/Library/Caches/pip", "~/Library/Caches/pnpm", "~/Library/Caches/Yarn", "~/Library/Caches/go-build", "~/Library/Caches/node-gyp", "~/Library/Caches/org.swift.swiftpm",
 ];
 
@@ -199,15 +207,26 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if t.walled {
         settings["permissions"]["ask"] = json!(["Bash", "Edit", "Write", "NotebookEdit"]);
     }
-    if let Some(effort) = t.run_effort() {
-        a.extend(["--effort".into(), effort.clone()]);
+    let picks = options::picks(t, options::claude(t.run_model()));
+    let ultracode = !fence.foreign && options::ultracode(&picks);
+    if let Some(effort) = if ultracode { Some("xhigh") } else { t.run_effort().map(String::as_str) } {
+        a.extend(["--effort".into(), effort.into()]);
+    }
+    for (option, value) in picks {
+        match option.as_str() {
+            options::SPEED => settings["fastMode"] = json!(value == options::FAST),
+            options::ULTRACODE if !fence.foreign => settings["ultracode"] = json!(ultracode),
+            _ => {}
+        }
     }
     if let Some(hints) = system_hints(prefs.terse_replies, t.is_worker()) {
         a.extend(["--append-system-prompt".into(), hints]);
     }
     if !t.walled && !t.fixing() && !fence.foreign {
-        settings["sandbox"]["network"] = json!({"allowLocalBinding": true});
-        settings["sandbox"]["filesystem"]["allowWrite"] = json!(PACKAGE_CACHES);
+        let temp = format!("tmp/claude-{}", unsafe { libc::getuid() });
+        settings["sandbox"]["network"] = json!({"allowLocalBinding": true, "allowUnixSockets": [format!("/private/{temp}"), format!("/{temp}")]});
+        settings["sandbox"]["enableWeakerNetworkIsolation"] = json!(true);
+        settings["sandbox"]["filesystem"]["allowWrite"] = json!([if fence.temp_closed { &[] } else { &TEMP_FOLDERS[..] }, &PACKAGE_CACHES].concat());
     }
     if t.fixing() {
         // Strangers' text started this: no network and no way out of the sandbox, whatever the person's or the project's settings allow.
@@ -232,6 +251,7 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if let Some(sources) = sources {
         a.extend(["--setting-sources".into(), sources.into()]);
     }
+    settings["promptCacheTtl"] = json!(if prefs.lead_cache_1h && !t.is_worker() { "1h" } else { "5m" });
     if t.is_worker() {
         if !t.connectors || t.walled || t.fixing() || fence.foreign {
             a.push("--strict-mcp-config".into());
@@ -242,9 +262,6 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
             settings["hooks"] = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}]});
         }
     } else {
-        if prefs.lead_cache_1h {
-            settings["promptCacheTtl"] = json!("1h");
-        }
         // Leads keep the user's own settings, rtk hook included; without rtk they get leo's.
         if !rtk && let Some(command) = crate::compact::hook_command() {
             settings["hooks"] = json!({"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}]});
@@ -277,13 +294,41 @@ fn fix_denials(cwd: &str) -> Vec<std::path::PathBuf> {
     crate::git::guarded(cwd).into_iter().chain(anywhere).collect()
 }
 
+fn knows_suggestions(path: &str) -> bool {
+    static KNOWN: Mutex<Option<(String, bool)>> = Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, knows)) = known.as_ref().filter(|(seen, _)| seen == path) {
+        return *knows;
+    }
+    let Some(program) = crate::env::resolve("claude", path) else { return false };
+    let mut help = std::process::Command::new(program);
+    help.arg("--help").env("PATH", crate::env::login_path());
+    let Ok((status, out, _)) = crate::env::run_capped(&mut help, Duration::from_secs(10), 256 << 10) else { return false };
+    let knows = String::from_utf8_lossy(&out).contains("--prompt-suggestions");
+    if status.success() {
+        *known = Some((path.to_owned(), knows));
+    }
+    knows
+}
+
+fn wants_suggestions(core: &Core, id: &str) -> bool {
+    let path = {
+        let st = core.lock();
+        let wanted = st.settings.suggest_next && st.thread(id).is_some_and(crate::core::suggest::may_suggest);
+        wanted.then(|| st.settings.claude.path.clone())
+    };
+    path.is_some_and(|path| knows_suggestions(&path)) && !core.runs_foreign_code(id)
+}
+
 fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, String> {
-    let reach = core.reach(id);
+    let (reach, temp_closed) = (core.reach(id), core.temp_closed());
+    let suggests = wants_suggestions(core, id);
+    let tools = crate::tools::given(core, id);
     let (t, cwd, prefs, walls) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(None) };
         let walls = st.walls(t, core.store.dir());
-        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls && p.reach == reach && p.fixing == t.fixing() && p.backup == t.overload.backup) {
+        if let Some(p) = core.claude.lock().unwrap().get(id).filter(|p| p.walls == walls && p.reach == reach && p.temp_closed == temp_closed && p.fixing == t.fixing() && p.backup == t.overload.backup && (p.tools == tools && p.suggests == suggests || p.has_background() && p.tools.iter().all(|tool| tools.contains(tool)))) {
             *p.turn.lock().unwrap() = ProcTurn { number: turn, ..ProcTurn::default() };
             return Ok(Some(p.clone()));
         }
@@ -298,12 +343,18 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
     core.edit(id, Thread::stop_helpers);
     // Every thread gets leo's tools: workers for leo.context, leads also to delegate.
     let cfg = match core.mcp.get() {
-        Some(m) => Some(m.claude_config_file(id)?),
+        Some(m) => {
+            let theirs = if tools.is_empty() { vec![] } else { crate::tools::claude_own(Some(std::path::Path::new(&cwd))) };
+            Some(m.claude_config_file(id, &crate::tools::ready(&tools, &theirs))?)
+        }
         _ => None,
     };
     let git = if t.fixing() { fix_denials(&cwd) } else { vec![] };
-    let fence = Fence { walls: walls.clone(), reach: reach.clone(), git, foreign: core.runs_foreign_code(id) };
-    let a = args(&t, &prefs, cfg.as_deref(), core.mcp.get().map(|m| m.dir()), &fence, crate::env::resolve("rtk", "").is_some());
+    let fence = Fence { walls: walls.clone(), reach: reach.clone(), git, foreign: core.runs_foreign_code(id), temp_closed };
+    let mut a = args(&t, &prefs, cfg.as_deref(), core.mcp.get().map(|m| m.dir()), &fence, crate::env::resolve("rtk", "").is_some());
+    if suggests {
+        a.push("--prompt-suggestions=true".into());
+    }
     let (mut child, stderr) = match spawn(core, "claude", &a, &cwd, &[("MCP_TOOL_TIMEOUT", "1800000".into()), ("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "0".into())]) {
         Ok(pair) => pair,
         Err(e) => {
@@ -324,9 +375,12 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         background: Mutex::default(),
         walls,
         reach,
+        temp_closed,
         foreign: fence.foreign,
         fixing: t.fixing(),
         backup,
+        suggests,
+        tools,
     });
     let registered = {
         let st = core.lock();
@@ -515,6 +569,7 @@ pub fn answer(core: &Core, id: &str, turn: u64, request: &str, allow: bool) -> b
 
 /// Leads the reason, which has the first line of an approval's detail to itself.
 pub const NEEDS_APPROVAL: &str = "Needs approval because it ";
+pub(crate) const NOBODY: &str = "No one can answer questions here. Decide, state your assumption in your reply, and continue.";
 
 /// Answer an `AskUserQuestion` by denying the tool with the person's answers as the reason, which the model reads.
 pub fn answer_question(core: &Core, id: &str, turn: u64, request: &str, asked: &[Question], answers: &[Vec<String>]) -> bool {
@@ -584,6 +639,13 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
     for (window, percent, resets_at) in rate_windows(v) {
         record_window(core, window, percent, resets_at);
     }
+    if v["type"] == "prompt_suggestion" {
+        let turn = proc.turn.lock().unwrap().number;
+        if let Some(text) = v["suggestion"].as_str().filter(|_| proc.suggests) {
+            core.suggested(id, turn, text);
+        }
+        return;
+    }
     // Claude starts a turn of its own when a background task finishes after the last one ended.
     if v["type"] == "system" && v["subtype"] == "init" {
         let ended = {
@@ -614,6 +676,18 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
     }
     for ev in events(v) {
         match ev {
+            Ev::ForegroundStarted { task, tool, description } => {
+                proc.background.lock().unwrap().blocking.insert(task, (tool, description));
+            }
+            Ev::BackgroundMoved(task) => {
+                let mut background = proc.background.lock().unwrap();
+                if let Some((tool, description)) = background.blocking.remove(&task) {
+                    background.running.insert(tool.clone(), Some(task));
+                    background.labels.insert(tool, description);
+                    drop(background);
+                    core.update(|_| ());
+                }
+            }
             Ev::BackgroundStarted { task, tool, description } => {
                 let mut background = proc.background.lock().unwrap();
                 if !background.finished.contains(&task) {
@@ -644,7 +718,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     if t.session.as_ref() != Some(&s) {
                         *proc.background.lock().unwrap() = BackgroundTasks::default();
                     }
-                    t.session = Some(s);
+                    t.hold_session(s, crate::core::unix_now());
                 }) {
                     core.checkpoint(id);
                 }
@@ -674,7 +748,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 });
             }
             Ev::ThinkingDelta(d) => {
-                core.edit_turn(id, turn, |t| match t.items.last_mut().filter(|i| i.kind == Kind::Thinking && !i.done) {
+                core.edit_turn(id, turn, |t| match t.items.iter_mut().rev().find(|i| i.peer.is_none()).filter(|i| i.kind == Kind::Thinking && !i.done) {
                     Some(i) => i.text.push_str(&d),
                     None => {
                         let mut i = Item::new(Kind::Thinking, d);
@@ -741,6 +815,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 i.detail = truncate(&serde_json::to_string_pretty(&input).unwrap_or_default(), 8192);
                 i.diff = edit_diff(&name, &input);
                 i.done = false;
+                i.running = crate::state::Running::now();
                 core.edit_turn(id, turn, |t| match t.item_mut(&tid) {
                     Some(old) => *old = i,
                     None => t.items.push(i),
@@ -772,6 +847,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                         i.done = true;
                     }
                 });
+                core.note_pictures(id, turn, &tid, &output, None);
             }
             Ev::Permission { request, name, input } => {
                 let (cwd, who) = {
@@ -785,9 +861,8 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 if name == "AskUserQuestion" {
                     let asked = if core.lock().may_ask(id) { questions_of(&input) } else { vec![] };
                     if asked.is_empty() {
-                        let msg = "No one can answer questions here. Decide, state your assumption in your reply, and continue.";
                         core.log_event("approval", id, json!({"how": "deny", "rule": name}));
-                        let _ = proc.write(&deny_response(&request, msg));
+                        let _ = proc.write(&deny_response(&request, NOBODY));
                         continue;
                     }
                     core.log_event("approval", id, json!({"how": "ask", "rule": name}));
@@ -815,6 +890,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 }
                 let verdict = crate::gate::judge_for(&who, &name, &input, crate::gate::Bounds::new(&cwd, &proc.reach.open).closed(proc.foreign));
                 let free = core.runs_free(id);
+                let folder = cwd.clone();
                 let verdict = crate::gate::settle(verdict, free);
                 let left = input["command"].as_str().filter(|_| input["dangerouslyDisableSandbox"] == true && proc.foreign);
                 let verdict = verdict.max(left.map_or(crate::gate::Verdict::Allow, |cmd| crate::gate::foreign_guard(true, free, cmd, &cwd)));
@@ -844,6 +920,7 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     }
                     crate::gate::Verdict::Ask(why) => why,
                 };
+                let asked = crate::asked::Edit::of_tool(&name, &input, &folder, why).map_or_else(String::new, |edit| edit.saved());
                 core.edit_turn(id, turn, |t| {
                     if t.status == Status::Stopping {
                         return;
@@ -861,17 +938,14 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                     } else {
                         tool_summary(&name, &input)
                     };
+                    i.diff = asked;
                     t.items.push(i);
                     t.status = Status::WaitingApproval;
                 });
             }
             Ev::Compacted { pre, post } => {
                 core.log_event("compact", id, json!({"pre": pre, "post": post}));
-                core.edit_turn(id, turn, |t| {
-                    t.reset_context();
-                    t.context_tokens = post;
-                    t.items.push(Item::new(Kind::Notice, format!("Compacted {} → {} tokens", kilo(pre), kilo(post))));
-                });
+                core.edit_turn(id, turn, |t| t.compacted(Some(pre), Some(post)));
             }
             Ev::Retry(msg) => {
                 core.retry_notice(id, turn, "Claude is retrying: ", &msg);
@@ -923,6 +997,8 @@ pub enum Ev {
     ToolUse { id: String, name: String, input: Value },
     ToolResult { id: String, output: String, error: bool },
     BackgroundStarted { task: String, tool: String, description: String },
+    ForegroundStarted { task: String, tool: String, description: String },
+    BackgroundMoved(String),
     BackgroundEnded { task: Option<String>, tool: Option<String> },
     Permission { request: String, name: String, input: Value },
     Usage { input: u64, writes: u64, cached: u64, output: u64 },
@@ -1111,11 +1187,14 @@ fn turn_events(v: &Value) -> Vec<Ev> {
     match v["type"].as_str() {
         Some("system") if v["subtype"] == "init" => s("/session_id").map(Ev::Session).into_iter().collect(),
         Some("system") if v["subtype"] == "task_started" && v["task_type"] == "local_bash" => {
+            let description = s("/description").unwrap_or_default();
             match (s("/task_id"), s("/tool_use_id")) {
-                (Some(task), Some(tool)) => vec![Ev::BackgroundStarted { task, tool, description: s("/description").unwrap_or_default() }],
+                (Some(task), Some(tool)) if v["is_backgrounded"] == false => vec![Ev::ForegroundStarted { task, tool, description }],
+                (Some(task), Some(tool)) => vec![Ev::BackgroundStarted { task, tool, description }],
                 _ => vec![],
             }
         }
+        Some("system") if v["subtype"] == "task_updated" && v["patch"]["is_backgrounded"] == true => s("/task_id").map(Ev::BackgroundMoved).into_iter().collect(),
         Some("system") if (v["subtype"] == "task_notification" && matches!(v["status"].as_str(), Some("completed" | "failed" | "killed" | "stopped")))
             || (v["subtype"] == "task_updated" && matches!(v["patch"]["status"].as_str(), Some("completed" | "failed" | "killed"))) =>
         {
@@ -1227,10 +1306,6 @@ fn turn_events(v: &Value) -> Vec<Ev> {
     }
 }
 
-fn kilo(n: u64) -> String {
-    format!("{}k", (n + 500) / 1000)
-}
-
 fn session_missing(s: &str) -> bool {
     let s = s.to_lowercase();
     s.contains("no conversation found") || s.contains("session not found")
@@ -1244,7 +1319,7 @@ fn failure_text(v: &Value, text: Option<&str>) -> String {
     if body.is_empty() {
         body = "Claude ended the turn with an error".into();
     }
-    if let Some(sub) = v["subtype"].as_str().filter(|s| !s.is_empty()) {
+    if let Some(sub) = v["subtype"].as_str().filter(|s| !matches!(*s, "" | "success")) {
         body = format!("{body} ({sub})");
     }
     let low = body.to_lowercase();
@@ -1343,6 +1418,7 @@ pub(crate) fn approval_title(name: &str) -> String {
 }
 
 pub fn start_reaper(core: &Arc<Core>) {
+    core.wake_due(crate::core::unix_now(), true);
     let weak = Arc::downgrade(core);
     std::thread::spawn(move || {
         let mut swept = Instant::now();
@@ -1351,6 +1427,7 @@ pub fn start_reaper(core: &Arc<Core>) {
             std::thread::sleep(Duration::from_secs(5));
             let Some(core) = weak.upgrade() else { return };
             core.resume_due(crate::core::unix_now());
+            core.wake_due(crate::core::unix_now(), false);
             let limit = Duration::from_secs(core.lock().settings.idle_minutes.max(1) * 60);
             core.reap_claude(limit);
             if swept.elapsed() < Duration::from_secs(60) {
@@ -1408,7 +1485,7 @@ pub(crate) mod tests {
         for ev in lines.flat_map(|line| events(&serde_json::from_str(line).unwrap())) {
             match ev {
                 Ev::Helpers(seen) => core.see_helpers(&id, seen),
-                Ev::BackgroundEnded { .. } => {}
+                Ev::BackgroundEnded { .. } | Ev::ForegroundStarted { .. } | Ev::BackgroundMoved(_) => {}
                 other => panic!("a sub-agent line reached the thread: {other:?}"),
             }
         }
@@ -1427,6 +1504,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_prompt_suggestion_reaches_the_thread_after_its_turn_ended() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let proc = Proc {
+            pid: u32::MAX >> 1,
+            stdin: Mutex::new(ChildStdin::from(std::os::fd::OwnedFd::from(writer))),
+            last_used: Mutex::new(Instant::now()),
+            streaming: Mutex::new(None),
+            turn: Mutex::new(ProcTurn { number: 1, answered: true, ..ProcTurn::default() }),
+            background: Mutex::default(),
+            walls: vec![], reach: Default::default(), temp_closed: false,
+            fixing: false,
+            foreign: false,
+            backup: None,
+            suggests: true, tools: Default::default(),
+        };
+        core.update(|st| st.settings.suggest_next = true);
+        core.edit(&id, |t| {
+            (t.provider, t.status, t.turn) = (Provider::Claude, Status::Idle, 1);
+            t.items.push(Item::new(Kind::Assistant, "Done."));
+        });
+        handle(&core, &id, &proc, &json!({"type": "prompt_suggestion", "suggestion": "Now add a test for it", "session_id": "s"}));
+        let t = core.lock().thread(&id).cloned().unwrap();
+        assert_eq!(core.suggestion(&t).as_deref(), Some("Now add a test for it"));
+        assert_eq!(t.items.len(), 1);
+    }
+
+    #[test]
     fn a_captured_follow_up_after_a_background_task_reaches_the_thread() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
@@ -1438,10 +1544,12 @@ pub(crate) mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
             background: Mutex::default(),
-            walls: vec![], reach: Default::default(),
+            walls: vec![], reach: Default::default(), temp_closed: false,
             fixing: false,
             foreign: false,
             backup: None,
+            suggests: true,
+            tools: vec![],
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
         core.edit(&id, |t| (t.provider, t.status, t.turn) = (Provider::Claude, Status::Running, 1));
@@ -1470,10 +1578,12 @@ pub(crate) mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn::default()),
             background: Mutex::default(),
-            walls: vec![], reach: Default::default(),
+            walls: vec![], reach: Default::default(), temp_closed: false,
             fixing: true,
             foreign: false,
             backup: None,
+            suggests: true,
+            tools: vec![],
         });
         core.claude.lock().unwrap().insert(worker.clone(), proc);
         core.lift_workers(&id);
@@ -1492,10 +1602,12 @@ pub(crate) mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready: true, interrupt: Some("stop".into()), ..ProcTurn::default() }),
             background: Mutex::default(),
-            walls: vec![], reach: Default::default(),
+            walls: vec![], reach: Default::default(), temp_closed: false,
             fixing: false,
             foreign: false,
             backup: None,
+            suggests: true,
+            tools: vec![],
         });
         core.claude.lock().unwrap().insert(id.clone(), proc.clone());
         core.edit(&id, |t| {
@@ -1578,6 +1690,21 @@ pub(crate) mod tests {
         assert_eq!((items[0].kind.clone(), items[0].text.as_str(), items[0].done), (Kind::Thinking, "let me think.", true));
         assert_eq!((items[1].text.as_str(), items[1].diff.as_str(), items[1].done), ("Edit /p/a.rs", "- a\n+ b", false));
         assert!(items[1].detail.contains("old_string"));
+    }
+
+    #[test]
+    fn a_note_from_another_thread_does_not_split_a_thought() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (proc, _reader) = live_proc(&core, &id, true);
+        let thought = |text: &str| json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": text}}});
+        handle(&core, &id, &proc, &thought("let me "));
+        let from = crate::state::Peer { thread: "x".into(), art: String::new(), who: "octopus".into(), what: crate::state::PeerNote::Said("See src/cart.rs".into()) };
+        core.edit(&id, |t| t.items.push(Item { peer: Some(from), ..Item::new(Kind::Notice, "> See src/cart.rs") }));
+        handle(&core, &id, &proc, &thought("think"));
+        let st = core.lock();
+        let items = &st.thread(&id).unwrap().items;
+        assert_eq!((items.len(), items[0].text.as_str()), (2, "let me think"));
     }
 
     #[test]
@@ -1681,10 +1808,12 @@ pub(crate) mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready: true, ..ProcTurn::default() }),
             background: Mutex::default(),
-            walls: vec![], reach: Default::default(),
+            walls: vec![], reach: Default::default(), temp_closed: false,
             fixing: false,
             foreign: false,
             backup: None,
+            suggests: true,
+            tools: vec![],
         };
         core.edit(&id, |t| {
             t.provider = Provider::Claude;
@@ -1697,7 +1826,7 @@ pub(crate) mod tests {
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert_eq!(t.context_tokens, 4695);
-        assert_eq!(t.items.last().unwrap().text, "Compacted 34k → 5k tokens");
+        assert_eq!(t.items.last().unwrap().text, "Context compacted 34K → 5K tokens");
     }
 
     fn worker() -> Thread {
@@ -1713,6 +1842,7 @@ pub(crate) mod tests {
             provider: Provider::Claude,
             model: "haiku".into(),
             effort: Some("medium".into()),
+            options: Default::default(),
             auto: false,
             cwd: None,
             worktree_pending: false,
@@ -1721,16 +1851,20 @@ pub(crate) mod tests {
             status: Status::Idle,
             session: Some("s".into()),
             imported: None,
+            left: None,
             depth: 1,
             final_text: None,
             last_turn_stopped: false,
+            read_turn: 0,
+            read_to: None,
             turn_ms: 0,
             usage: Default::default(),
             turn: 0,
             archived: false,
+            later: vec![],
             queue: vec![],
             queue_images: vec![],
-            settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
+            settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
             muted: false,
             unread: false,
             last_active: 0,
@@ -1744,6 +1878,8 @@ pub(crate) mod tests {
             walled: false,
             captain: None,
             ask_push: false,
+            approvals: None,
+            sessions: vec![],
             routed_note: None,
             tried_providers: Vec::new(),
             overload: Default::default(),
@@ -1761,6 +1897,28 @@ pub(crate) mod tests {
             loaded: true,
             touched: None,
         }
+    }
+
+    #[test]
+    fn speed_and_ultracode_follow_the_pick_and_never_reach_a_confined_thread() {
+        let mut t = Thread { parent: None, tier: None, model: "claude-opus-5-5".into(), ..worker() };
+        let sent = |t: &Thread, fence: &Fence| -> (Value, Value) {
+            let settings: Value = serde_json::from_str(args(t, &Settings::default(), None, None, fence, true).last().unwrap()).unwrap();
+            (settings["fastMode"].clone(), settings["ultracode"].clone())
+        };
+        assert_eq!(sent(&t, &Fence::default()), (json!(false), json!(false)));
+        t.options = [(options::SPEED, options::FAST), (options::ULTRACODE, options::ON)].map(|(id, value)| (id.to_string(), value.to_string())).into();
+        assert_eq!(sent(&t, &Fence::default()), (json!(true), json!(true)));
+        let level = |t: &Thread, fence: &Fence| args(t, &Settings::default(), None, None, fence, true).windows(2).find(|w| w[0] == "--effort").map(|w| w[1].clone());
+        t.effort = Some("low".into());
+        assert_eq!(level(&t, &Fence::default()).as_deref(), Some("xhigh"), "Ultracode is a level of its own");
+        assert_eq!(level(&t, &Fence { foreign: true, ..Default::default() }).as_deref(), Some("low"));
+        assert_eq!(sent(&t, &Fence { foreign: true, ..Default::default() }).1, Value::Null);
+        t.model = "claude-opus-5-6".into();
+        assert_eq!(sent(&t, &Fence::default()), (Value::Null, json!(true)), "this model has no fast speed");
+        t.walled = true;
+        assert_eq!(sent(&t, &Fence::default()).1, Value::Null);
+        assert_eq!(level(&t, &Fence::default()).as_deref(), Some("low"));
     }
 
     #[test]
@@ -1782,7 +1940,7 @@ pub(crate) mod tests {
         assert!(command.starts_with("'/") && command.ends_with("' --leo-hook claude"));
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
         assert!(settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"].as_str().unwrap().ends_with(" --leo-hook claude-output"));
-        assert!(settings.get("promptCacheTtl").is_none());
+        assert_eq!(settings["promptCacheTtl"], "5m");
         assert!(settings.get("idleCompaction").is_none());
     }
 
@@ -1884,10 +2042,12 @@ pub(crate) mod tests {
             streaming: Mutex::new(None),
             turn: Mutex::new(ProcTurn { number: 1, ready, ..ProcTurn::default() }),
             background: Mutex::default(),
-            walls: vec![], reach: Default::default(),
+            walls: vec![], reach: Default::default(), temp_closed: false,
             fixing: false,
             foreign: false,
             backup: None,
+            suggests: true,
+            tools: vec![],
         });
         core.claude.lock().unwrap().insert(id.into(), proc.clone());
         core.edit(id, |t| {
@@ -1896,6 +2056,20 @@ pub(crate) mod tests {
             t.turn = 1;
         });
         (proc, reader)
+    }
+
+    #[test]
+    fn a_risky_edit_shows_its_lines_until_it_is_answered() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.settings.autonomous = false);
+        let (proc, _reader) = live_proc(&core, &id, true);
+        handle(&core, &id, &proc, &json!({"type": "control_request", "request_id": "first", "request": {
+            "subtype": "can_use_tool", "tool_name": "Edit", "input": {"file_path": ".env", "old_string": "A=1", "new_string": "A=2"}}}));
+        let item = core.lock().thread(&id).unwrap().items.last().unwrap().clone();
+        assert_eq!(crate::asked::Edit::on(&item).unwrap().files[0].lines, ["-A=1", "+A=2"]);
+        assert!(core.answer_approval(&id, &item.id, false, None));
+        assert!(core.lock().thread(&id).unwrap().items.iter().all(|i| i.diff.is_empty()));
     }
 
     #[test]
@@ -2011,8 +2185,14 @@ pub(crate) mod tests {
     fn a_fix_runs_without_network_user_settings_or_user_mcp_servers() {
         let mut t = worker();
         let sandbox = |t: &Thread| serde_json::from_str::<Value>(args(t, &Settings::default(), None, None, &Fence::default(), false).last().unwrap()).unwrap()["sandbox"].clone();
-        assert_eq!(sandbox(&t)["network"], json!({"allowLocalBinding": true}));
-        assert_eq!(sandbox(&t)["filesystem"]["allowWrite"], json!(PACKAGE_CACHES));
+        assert_eq!((&sandbox(&t)["network"]["allowLocalBinding"], &sandbox(&t)["enableWeakerNetworkIsolation"]), (&json!(true), &json!(true)));
+        let sockets = sandbox(&t)["network"]["allowUnixSockets"].clone();
+        assert!(sockets.as_array().unwrap().iter().all(|path| path.as_str().unwrap().contains("tmp/claude-")), "{sockets}");
+        let writes = sandbox(&t)["filesystem"]["allowWrite"].as_array().unwrap().clone();
+        assert!(TEMP_FOLDERS.iter().chain(&PACKAGE_CACHES).all(|path| writes.contains(&json!(path))), "{writes:?}");
+        let closed = Fence { temp_closed: true, ..Default::default() };
+        let closed: Value = serde_json::from_str(args(&t, &Settings::default(), None, None, &closed, false).last().unwrap()).unwrap();
+        assert_eq!(closed["sandbox"]["filesystem"]["allowWrite"], json!(PACKAGE_CACHES));
         t.harness.pull.fixing = Some(Default::default());
         for parent in [None, Some("lead".to_string())] {
             t.parent = parent;
@@ -2022,7 +2202,8 @@ pub(crate) mod tests {
             assert!(a.windows(2).any(|w| w[0] == "--disallowedTools" && w[1].contains("WebFetch,WebSearch")));
             assert_eq!((&sandbox(&t)["allowUnsandboxedCommands"], &sandbox(&t)["network"]["deniedDomains"]), (&json!(false), &json!(["*"])));
             assert_eq!(sandbox(&t)["failIfUnavailable"], json!(true));
-            assert!(sandbox(&t)["network"].get("allowLocalBinding").is_none() && sandbox(&t)["filesystem"].get("allowWrite").is_none());
+            assert!(["allowLocalBinding", "allowUnixSockets"].iter().all(|open| sandbox(&t)["network"].get(open).is_none()) && sandbox(&t)["filesystem"].get("allowWrite").is_none());
+            assert!(sandbox(&t).get("enableWeakerNetworkIsolation").is_none());
             let fence = Fence { git: fix_denials("/web"), ..Default::default() };
             let a = args(&t, &Settings::default(), None, None, &fence, false);
             let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
@@ -2087,7 +2268,7 @@ pub(crate) mod tests {
         let reply = &written[0]["response"]["response"];
         assert_eq!(reply["behavior"], "deny");
         let text = reply["message"].as_str().unwrap();
-        assert!(text.contains("- Which db?: postgres\n- Which extras?: tls, ipv6"), "{text}");
+        assert!(text.contains("- Which db? postgres\n- Which extras? tls, ipv6"), "{text}");
         assert!(question_reply(&asked, &[]).contains("chose not to answer"));
     }
 
@@ -2133,6 +2314,13 @@ pub(crate) mod tests {
 
         core.edit(&id, |t| t.status = Status::Running);
         proc.turn.lock().unwrap().ready = true;
+        let blocking = |task, tool| json!({"type": "system", "subtype": "task_started", "task_type": "local_bash", "task_id": task, "tool_use_id": tool, "description": "Sleep", "is_backgrounded": false});
+        send(tool("front", "Bash", json!({"command": "sleep 25"})), 0);
+        send(blocking("front1", "front"), 0);
+        send(json!({"type": "system", "subtype": "task_updated", "task_id": "front1", "patch": {"status": "completed"}}), 0);
+        send(blocking("front2", "moved"), 0);
+        send(json!({"type": "system", "subtype": "task_updated", "task_id": "front2", "patch": {"is_backgrounded": true}}), 1);
+        send(json!({"type": "system", "subtype": "task_updated", "task_id": "front2", "patch": {"status": "completed"}}), 0);
         send(tool("shell2", "Bash", json!({"run_in_background": true})), 1);
         send(tool("kill", "KillShell", json!({"shell_id": "shell2"})), 0);
         send(tool("watch2", "Monitor", json!({})), 1);
@@ -2223,7 +2411,7 @@ pub(crate) mod tests {
         prefs.lead_cache_1h = false;
         let a = args(&t, &prefs, None, None, &Fence::default(), true);
         let settings: Value = serde_json::from_str(a.last().unwrap()).unwrap();
-        assert!(settings.get("promptCacheTtl").is_none());
+        assert_eq!(settings["promptCacheTtl"], "5m");
     }
 
     #[test]

@@ -635,6 +635,8 @@ pub(super) enum ForwardKind {
     Unarchive(String),
     Settle(String),
     Unsettle(String),
+    Snooze(String),
+    Folder(String),
     Approval(String, String),
     NewThread(String),
 }
@@ -663,6 +665,8 @@ pub(super) fn forward_spec(method: &str, rest: &[&str]) -> Option<ForwardSpec> {
         ("POST", ["threads", id, "model"]) if valid_seg(id) => spec(Model((*id).into()), Send, format!("/api/threads/{id}/model"), "/api/threads/:id/model"),
         ("POST", ["threads", id, "settle"]) if valid_seg(id) => spec(Settle((*id).into()), Send, format!("/api/threads/{id}/settle"), "/api/threads/:id/settle"),
         ("POST", ["threads", id, "unsettle"]) if valid_seg(id) => spec(Unsettle((*id).into()), Send, format!("/api/threads/{id}/unsettle"), "/api/threads/:id/unsettle"),
+        ("POST", ["threads", id, "snooze"]) if valid_seg(id) => spec(Snooze((*id).into()), Send, format!("/api/threads/{id}/snooze"), "/api/threads/:id/snooze"),
+        ("POST", ["threads", id, "folder"]) if valid_seg(id) => spec(Folder((*id).into()), Send, format!("/api/threads/{id}/folder"), "/api/threads/:id/folder"),
         ("POST", ["threads", id, "archive"]) if valid_seg(id) => spec(Archive((*id).into()), Send, format!("/api/threads/{id}/archive"), "/api/threads/:id/archive"),
         ("POST", ["threads", id, "unarchive"]) if valid_seg(id) => spec(Unarchive((*id).into()), Send, format!("/api/threads/{id}/unarchive"), "/api/threads/:id/unarchive"),
         ("POST", ["threads", id, "approvals", item]) if valid_seg(id) && valid_seg(item) => {
@@ -737,6 +741,14 @@ fn sanitize_forward_body(spec: &ForwardSpec, raw: &[u8]) -> Result<Option<String
             let v = parse_obj()?;
             reject_attachments(&v)?;
             Ok(Some(copy_fields(&v, &["text", "id", "mode", "retryTurn"])))
+        }
+        Snooze(_) => {
+            let v = parse_obj()?;
+            Ok(Some(copy_fields(&v, &["when"])))
+        }
+        Folder(_) => {
+            let v = parse_obj()?;
+            Ok(Some(copy_fields(&v, &["folder"])))
         }
         Model(_) => {
             let v = parse_obj()?;
@@ -1354,6 +1366,24 @@ impl Remote {
     pub fn listing_poll_due(&self, mac_id: &str, every: Duration) -> bool {
         let envs = self.envs.lock().unwrap();
         envs.last_listing_poll.get(mac_id).is_none_or(|at| at.elapsed() >= every)
+    }
+
+    pub(super) fn still_news(&self, core: &Core, alert: &AlertEvent) -> bool {
+        let asks = alert.kind == AlertKind::Approval;
+        let Some(mac) = &alert.mac_id else { return crate::core::still_news(&core.lock(), &alert.thread_id, asks) };
+        let envs = self.envs.lock().unwrap();
+        if envs.statuses.get(mac) != Some(&MacState::Online) {
+            return true;
+        }
+        let Some((_, listing)) = envs.caches.get(mac).and_then(|c| c.listing.as_ref()) else { return true };
+        let row = listing["threads"].as_array().into_iter().flatten().find(|t| t["id"] == alert.thread_id.as_str());
+        row.is_some_and(|t| {
+            let on = |flag: &str| t[flag].as_bool() == Some(true);
+            let status = parse_remote_status(&t["status"]);
+            let busy = matches!(status, Some(Status::Running | Status::Stopping | Status::WaitingApproval));
+            let waits = if asks { status == Some(Status::WaitingApproval) } else { !busy && !on("read") && !on("settled") };
+            waits && !["archived", "closed", "muted"].into_iter().any(on)
+        })
     }
 
     pub fn take_desktop_alerts(&self) -> Vec<RemoteDesktopAlert> {
@@ -2149,7 +2179,7 @@ pub(super) mod tests {
         assert!(forward_spec("GET", &["usage"]).is_some());
         assert!(forward_spec("GET", &["settings"]).is_some());
         assert!(forward_spec("POST", &["history"]).is_some());
-        for action in ["messages", "settle", "unsettle"] {
+        for action in ["messages", "settle", "unsettle", "snooze", "folder"] {
             assert_eq!(forward_needs("POST", &["threads", "t1", action]), Some(Level::Send));
         }
         assert_eq!(forward_needs("POST", &["threads", "t1", "approvals", "i1"]), Some(Level::Approve));
@@ -2185,6 +2215,7 @@ pub(super) mod tests {
             ("POST", &["threads", "t1", "pr", "fix"][..]),
             ("POST", &["threads", "t1", "pr", "merge"][..]),
             ("GET", &["threads", "t1", "pr", "check-log"][..]),
+            ("GET", &["threads", "t1", "pr", "check-steps"][..]),
             ("GET", &["threads", "t1", "media", "i1", "0"][..]),
             ("GET", &["threads", ".."][..]),
             ("GET", &["threads", "a%2fb"][..]),
@@ -2400,6 +2431,39 @@ pub(super) mod tests {
         let (_, at, cached) = remote.cached_listing(&mac_id).unwrap();
         assert_eq!(at, 100);
         assert_eq!(cached["threads"][0]["title"], "Rotate logs");
+    }
+
+    #[test]
+    fn a_held_alert_from_a_linked_mac_is_dropped_once_handled_there() {
+        let dir = TestDir::new();
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let remote = Remote::load(&core);
+        let mac_id = add_mac_for_test(&remote, &core, "leo-mini", "Mac mini", Level::Look, "k1");
+        let alert = |kind, thread: &str| AlertEvent {
+            kind,
+            thread_id: thread.into(),
+            mac_id: Some(mac_id.clone()),
+            mac_name: None,
+            title: String::new(),
+            detail: String::new(),
+            walled: false,
+            question: false,
+            command: false,
+        };
+        let listing = json!({"projects": [], "threads": [
+            {"id": "new", "status": "Idle", "read": false},
+            {"id": "read", "status": "Idle", "read": true},
+            {"id": "asks", "status": "WaitingApproval"},
+        ]});
+        seed_listing_for_test(&remote, &mac_id, 1, listing);
+        let news = || {
+            [(AlertKind::Finished, "new"), (AlertKind::Finished, "read"), (AlertKind::Approval, "asks"), (AlertKind::Approval, "new")]
+                .map(|(kind, thread)| remote.still_news(&core, &alert(kind, thread)))
+        };
+        set_status_for_test(&remote, &mac_id, MacState::Online);
+        assert_eq!(news(), [true, false, true, false]);
+        set_status_for_test(&remote, &mac_id, MacState::Offline("Not answering".into()));
+        assert_eq!(news(), [true; 4]);
     }
 
     #[test]

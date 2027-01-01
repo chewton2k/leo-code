@@ -5,6 +5,7 @@ use crate::claude::NEEDS_APPROVAL;
 use crate::confine::Confine;
 use crate::core::{Core, TurnEnd, kill_group, kill_group_and_wait};
 use crate::gate::Verdict;
+use crate::options::{Choice, Offer};
 use crate::state::{Helper, HelperStatus, Item, Kind, Provider, QUESTION, Question, Settings, ShellCommand, State, Status, Step, StepStatus, Thread, thread_dir, truncate};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -26,6 +27,7 @@ const QUIET: Duration = Duration::from_secs(3);
 const ABANDONED: Duration = Duration::from_secs(300);
 const REFUSAL_ROUNDS: u32 = 5;
 const COMMAND_LIMIT: Duration = Duration::from_secs(600);
+const SHOWN_EVERY: Duration = Duration::from_millis(250);
 const OUTPUT_KEPT: usize = 32 * 1024;
 const HOOK: &str = r#"{"leo":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"decision\":\"force_ask\",\"reason\":\"leo decides\"}'"}]}]}}"#;
 const GONE: &str = "Antigravity exited";
@@ -211,6 +213,20 @@ fn families(listed: Vec<(String, String)>) -> Vec<(String, String)> {
             out.push((base.to_string(), name.to_string()));
         }
     }
+    out
+}
+
+fn model_offers(listed: &[(String, String)]) -> Vec<(String, Offer)> {
+    let mut out: Vec<(String, Offer)> = vec![];
+    for (id, _) in listed {
+        let base = family(id);
+        let levels = |offer: &Offer| Provider::Agy.efforts().iter().filter(|level| offer.efforts.iter().any(|e| e.id == **level) || id[base.len()..].strip_prefix('-') == Some(level)).map(|level| Choice::level(level, "")).collect::<Vec<_>>();
+        match out.iter_mut().find(|(known, _)| known == base) {
+            Some((_, offer)) => offer.efforts = levels(offer),
+            None => out.push((base.to_string(), Offer { efforts: levels(&Offer::default()), ..Default::default() })),
+        }
+    }
+    out.retain(|(_, offer)| !offer.efforts.is_empty());
     out
 }
 
@@ -483,6 +499,7 @@ pub fn read_usage(core: &Arc<Core>) -> bool {
         return false;
     }
     for (window, used, reset) in &limits {
+        core.usage_warn("AGY", window, *used, *reset);
         if crate::ui::plan_window(window) == Some("7d") {
             core.week_reading(Provider::Agy, *used, *reset);
         }
@@ -534,9 +551,16 @@ pub fn load_models(core: &Arc<Core>) {
         ) && out.success()
         {
             let text = String::from_utf8_lossy(&stdout);
-            let parsed = families(parse_models(&text));
+            let listed = parse_models(&text);
+            let offers = model_offers(&listed);
+            let parsed = families(listed);
             if !parsed.is_empty() {
-                core.update(|st| st.agy_models = parsed);
+                core.update(|st| {
+                    for (gone, _) in std::mem::replace(&mut st.agy_models, parsed) {
+                        st.offers.remove(&gone);
+                    }
+                    st.offers.extend(offers);
+                });
             }
         }
         core.load_usage([false, false, true, false]);
@@ -637,12 +661,13 @@ fn shell_for(confine: &Confine, private: Vec<PathBuf>, cwd: &str, temp: PathBuf)
 }
 
 fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>, String> {
-    let (thread, path, cwd, mut walls, project) = {
+    let (thread, path, cwd, plan, project) = {
         let st = core.lock();
         let Some(t) = st.thread(id).filter(|t| t.active_turn(turn)) else { return Ok(None) };
         let project = st.project(&t.project).map(|p| p.path.clone());
-        (t.summary(), st.settings.agy.path.clone(), thread_dir(&st, t), st.walls(t, core.store.dir()), project)
+        (t.summary(), st.settings.agy.path.clone(), thread_dir(&st, t), st.wall_plan(t, core.store.dir()), project)
     };
+    let mut walls = plan.find();
     let foreign = core.runs_foreign_code(id);
     let confined = thread.walled || thread.fixing() || foreign;
     let found = Path::new(&cwd).is_dir();
@@ -680,6 +705,8 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
     let repos: Vec<String> = core.reach(id).open.iter().map(|repo| repo.display().to_string()).collect();
     let mut launched = launch_key(&thread, &dir, confine.as_ref());
     launched.extend(repos.iter().cloned());
+    let tools = crate::tools::given(core, id);
+    launched.extend(tools.iter().map(|tool| tool.id.clone()));
     let gate = own.join("gate");
     let held = confine.is_some() || gate_untouched(&gate);
     if confine.is_none() {
@@ -735,6 +762,8 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
     core.agy.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), proc.clone());
     let server = (!thread.fixing()).then(|| core.mcp.get().map(|endpoint| endpoint.agy_server(id))).flatten();
     let (token, server) = server.unzip();
+    let theirs = if tools.is_empty() { vec![] } else { crate::tools::agy_own() };
+    let servers: Vec<Value> = server.into_iter().chain(crate::tools::ready(&tools, &theirs).iter().map(crate::tools::Ready::agy)).collect();
     let (core_out, tid, proc_out) = (core.clone(), id.to_string(), proc.clone());
     std::thread::spawn(move || {
         for line in crate::env::lines_lossy(BufReader::new(stdout)) {
@@ -771,7 +800,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
             core_out.end_turn(&tid, turn, TurnEnd::Failed(msg));
         }
     });
-    if let Err(why) = open(core, id, turn, &proc, &thread, &dir, server) {
+    if let Err(why) = open(core, id, turn, &proc, &thread, &dir, servers) {
         let mut procs = core.agy.lock().unwrap_or_else(|e| e.into_inner());
         if procs.get(id).is_some_and(|p| Arc::ptr_eq(p, &proc)) {
             procs.remove(id);
@@ -788,13 +817,13 @@ fn select(found: &Value, matches: impl Fn(&Value) -> bool) -> Option<(&Value, Ve
     Some((option, option["options"].as_array()?.iter().filter_map(|o| o["value"].as_str()).collect()))
 }
 
-fn open(core: &Arc<Core>, id: &str, turn: u64, p: &AgyProc, t: &Thread, dir: &str, server: Option<Value>) -> Result<(), String> {
+fn open(core: &Arc<Core>, id: &str, turn: u64, p: &AgyProc, t: &Thread, dir: &str, servers: Vec<Value>) -> Result<(), String> {
     p.call("initialize", json!({
         "protocolVersion": 1,
         "clientCapabilities": {"elicitation": {"form": {}}},
         "clientInfo": {"name": "leo", "version": env!("CARGO_PKG_VERSION")},
     }))?;
-    let mut params = json!({"cwd": dir, "mcpServers": server.into_iter().collect::<Vec<_>>(), "_meta": {"antigravity": {"eagerMcpServers": ["leo"]}}});
+    let mut params = json!({"cwd": dir, "mcpServers": servers, "_meta": {"antigravity": {"eagerMcpServers": ["leo"]}}});
     let saved = t.session.as_deref().filter(|s| !s.is_empty());
     let mut found = match saved {
         Some(session) => {
@@ -847,7 +876,7 @@ fn open(core: &Arc<Core>, id: &str, turn: u64, p: &AgyProc, t: &Thread, dir: &st
         let mut live = p.live();
         (live.session, live.sandboxed) = (session.clone(), mode == "auto");
     }
-    core.edit_turn(id, turn, |t| t.session = Some(session));
+    core.edit_turn(id, turn, |t| t.hold_session(session, crate::core::unix_now()));
     Ok(())
 }
 
@@ -952,10 +981,7 @@ fn finish(core: &Arc<Core>, id: &str, p: &AgyProc, turn: u64, reply: Reply) {
                     TurnEnd::Failed(refused(&warning, &core.lock().agy_limits, crate::core::unix_now()))
                 }
                 None if compacting => {
-                    core.edit_turn(id, turn, |t| {
-                        t.reset_context();
-                        t.items.push(Item::new(Kind::Notice, "Compacted the earlier conversation"));
-                    });
+                    core.edit_turn(id, turn, |t| t.compacted(None, None));
                     TurnEnd::Completed(None)
                 }
                 None => TurnEnd::Completed(said),
@@ -966,11 +992,14 @@ fn finish(core: &Arc<Core>, id: &str, p: &AgyProc, turn: u64, reply: Reply) {
         },
     };
     let over = if matches!(end, TurnEnd::Completed(_)) && !stopping { HelperStatus::Done } else { HelperStatus::Stopped };
-    core.edit_turn(id, turn, |t| t.end_helpers(over));
+    core.edit_turn(id, turn, |t| {
+        t.end_helpers(over);
+        t.usage.turns = t.usage.turns.saturating_add(u64::from(reply.is_ok()));
+    });
     core.end_turn(id, turn, end);
 }
 
-fn refused(warning: &str, limits: &[(String, f64, Option<i64>)], now: i64) -> String {
+pub(crate) fn refused(warning: &str, limits: &[(String, f64, Option<i64>)], now: i64) -> String {
     let why = warning.trim_start_matches(['⚠', '\u{fe0f}', ' ']).trim();
     if !why.to_lowercase().contains("quota") || why.contains("Resets in") {
         return why.to_string();
@@ -1074,7 +1103,7 @@ fn update(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, u: &Value) {
             };
             core.edit_turn(id, turn, |t| {
                 if let Some(size) = u["used"].as_u64().filter(|n| *n > 0) {
-                    t.context_tokens = size;
+                    t.measure_context(size);
                 }
                 if let Some(size) = u["size"].as_u64().filter(|n| *n > 0) {
                     t.context_window = size;
@@ -1162,17 +1191,23 @@ fn tool(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, turn: u64, u: &Value) {
         if t.item_mut(call).is_none() {
             let mut i = Item::new(Kind::Tool, "");
             i.id = call.to_string();
+            i.running = crate::state::Running::now();
             t.items.push(i);
         }
         let Some(i) = t.item_mut(call) else { return };
         i.done = done || failed;
         i.text = crate::claude::tool_summary(&shared, &fields);
         i.diff = crate::claude::edit_diff(&shared, &fields);
-        i.detail = if i.done && !result.is_empty() { truncate(&result, 8192) } else { truncate(&serde_json::to_string_pretty(&input).unwrap_or_default(), 8192) };
+        if i.done || !i.running.is_some_and(|running| running.output) {
+            i.detail = if i.done && !result.is_empty() { truncate(&result, 8192) } else { truncate(&serde_json::to_string_pretty(&input).unwrap_or_default(), 8192) };
+        }
         if i.done && wrong {
             i.detail = format!("[tool failed]\n{}", i.detail);
         }
     });
+    if done || failed {
+        core.note_pictures(id, turn, call, &result, Some(&p.artifacts));
+    }
     if unasked || tampered {
         let why = if unasked { "ran a tool without asking leo first" } else { "changed the file that makes it ask leo first" };
         kill_group(p.pid);
@@ -1292,7 +1327,7 @@ fn permission(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, cal
     let verdict = judged(&who, name, &shared, &fields, &cwd, crate::gate::Bounds::new(&cwd, &core.reach(id).open).closed(core.runs_foreign_code(id)), free);
     let command = fields["command"].as_str().filter(|cmd| !cmd.trim().is_empty());
     let unsandboxed = fields["dangerouslyDisableSandbox"] == true;
-    let known = command.map(|cmd| ShellCommand { provider: Provider::Agy, command: cmd.into(), cwd, outside_sandbox: unsandboxed });
+    let known = command.map(|cmd| ShellCommand { provider: Provider::Agy, command: cmd.into(), cwd: cwd.clone(), outside_sandbox: unsandboxed });
     let pending = Pending {
         id: request.clone(),
         tool: tool.to_string(),
@@ -1320,6 +1355,7 @@ fn permission(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, cal
         Some(cmd) => format!("{NEEDS_APPROVAL}{why}\n{}{}", truncate(cmd, 8192), if unsandboxed { "\n(outside the sandbox)" } else { "" }),
         None => pending.title.clone(),
     };
+    item.diff = crate::asked::Edit::of_tool(&shared, &fields, &cwd, why).map_or_else(String::new, |edit| edit.saved());
     present(core, id, p, turn, pending, item, known);
 }
 
@@ -1351,7 +1387,17 @@ fn grant(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, turn: u64, pending: Pendi
     let (core, id, p) = (core.clone(), id.to_string(), p.clone());
     std::thread::spawn(move || {
         let (Some(shell), Some(command)) = (&p.shell, &pending.command) else { return };
-        let (output, failed, ended) = run_command(&core, &p, shell, command);
+        let show = |output: String| {
+            core.edit_turn(&id, turn, |t| {
+                if let Some(i) = t.item_mut(&pending.tool).filter(|i| !i.done)
+                    && let Some(running) = &mut i.running
+                {
+                    running.output = true;
+                    i.detail = output;
+                }
+            });
+        };
+        let (output, failed, ended) = run_command(&core, &p, shell, command, show);
         if !ended {
             kill_group(p.pid);
             finish(&core, &id, &p, turn, Err("leo stopped Antigravity because a process its command left running would not end. Restart leo to end it".into()));
@@ -1378,7 +1424,7 @@ fn grant(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, turn: u64, pending: Pendi
     true
 }
 
-fn run_command(core: &Arc<Core>, p: &AgyProc, shell: &Shell, command: &str) -> (String, bool, bool) {
+fn run_command(core: &Arc<Core>, p: &AgyProc, shell: &Shell, command: &str, show: impl Fn(String)) -> (String, bool, bool) {
     let var = |name: &str| format!("{name}={}", std::env::var(name).unwrap_or_default());
     let mut args = vec!["-i".to_string(), format!("PATH={}", crate::env::login_path()), var("HOME"), var("USER"), var("LOGNAME"), var("LANG")];
     args.extend(["SHELL=/bin/zsh".into(), "TERM=dumb".into(), format!("TMPDIR={}", shell.temp.display())]);
@@ -1397,7 +1443,7 @@ fn run_command(core: &Arc<Core>, p: &AgyProc, shell: &Shell, command: &str) -> (
         live.commands.insert(pid);
         live.stopping
     };
-    let (kept, (ended, end)) = (Arc::new(Mutex::new((Vec::new(), false))), channel());
+    let (kept, (ended, end)) = (Arc::new(Mutex::new((Vec::new(), false, 0usize))), channel());
     if let Some(mut out) = child.stdout.take() {
         let kept = kept.clone();
         std::thread::spawn(move || {
@@ -1405,6 +1451,7 @@ fn run_command(core: &Arc<Core>, p: &AgyProc, shell: &Shell, command: &str) -> (
             while let Ok(n @ 1..) = out.read(&mut buf) {
                 let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
                 kept.0.extend_from_slice(&buf[..n]);
+                kept.2 = kept.2.wrapping_add(n);
                 if kept.0.len() > OUTPUT_KEPT * 2 {
                     let extra = kept.0.len() - OUTPUT_KEPT;
                     kept.0.drain(..extra);
@@ -1415,8 +1462,23 @@ fn run_command(core: &Arc<Core>, p: &AgyProc, shell: &Shell, command: &str) -> (
         });
     }
     let deadline = Instant::now() + COMMAND_LIMIT;
+    let (mut shown, mut next) = (0, Instant::now() + SHOWN_EVERY);
     while !stopping && crate::core::exited_unreaped(pid) == Some(false) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(30));
+        if Instant::now() < next {
+            continue;
+        }
+        next = Instant::now() + SHOWN_EVERY;
+        let tail = {
+            let kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+            (kept.2 != shown).then(|| {
+                shown = kept.2;
+                kept.0[kept.0.len().saturating_sub(8192)..].to_vec()
+            })
+        };
+        if let Some(tail) = tail {
+            show(String::from_utf8_lossy(&tail).into_owned());
+        }
     }
     let late = !stopping && Instant::now() >= deadline;
     let code = kill_group_and_wait(&mut child);
@@ -1424,7 +1486,7 @@ fn run_command(core: &Arc<Core>, p: &AgyProc, shell: &Shell, command: &str) -> (
     p.live().commands.remove(&pid);
     core.update(|st| st.procs.retain(|(p, _)| *p != pid));
     let _ = end.recv_timeout(Duration::from_secs(1));
-    let (bytes, cut) = std::mem::take(&mut *kept.lock().unwrap_or_else(|e| e.into_inner()));
+    let (bytes, cut, _) = std::mem::take(&mut *kept.lock().unwrap_or_else(|e| e.into_inner()));
     let state = match code {
         _ if late => format!("Stopped after {} minutes.", COMMAND_LIMIT.as_secs() / 60),
         Some(code) => format!("Exit code {code}."),
@@ -1481,7 +1543,7 @@ fn question(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, param
     }
     if !core.lock().may_ask(id) {
         core.log_event("approval", id, json!({"how": "deny", "rule": "ask_question"}));
-        let nobody = vec!["No one can answer questions here. Decide, state your assumption in your reply, and continue.".to_string()];
+        let nobody = vec![crate::claude::NOBODY.to_string()];
         p.respond(request, json!({"action": "accept", "content": filled(form, &asked, &vec![nobody; asked.len()])}));
         return;
     }
@@ -1498,6 +1560,15 @@ fn blocks(core: &Core, id: &str, turn: u64, text: &str, images: &[String]) -> Ve
     }
     let pictures = pictures.iter().map(|b| json!({"type": "image", "mimeType": b["source"]["media_type"], "data": b["source"]["data"]}));
     (!text.is_empty()).then(|| text_block(text)).into_iter().chain(pictures).collect()
+}
+
+fn hints(core: &Core, id: &str) -> Option<Value> {
+    core.update(|st| {
+        let terse = st.settings.terse_replies;
+        let t = st.thread_mut(id).filter(|t| t.harness.hinted != t.session)?;
+        t.harness.hinted.clone_from(&t.session);
+        crate::state::system_hints(terse, t.is_worker()).map(|hints| text_block(&hints))
+    })
 }
 
 pub(crate) fn background(core: &Core, id: &str) -> Vec<crate::claude::BgTask> {
@@ -1525,7 +1596,7 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
     if text.is_empty() && images.is_empty() {
         return Err("empty message".into());
     }
-    let blocks = blocks(core, id, turn, text, images);
+    let mut blocks = blocks(core, id, turn, text, images);
     if blocks.is_empty() {
         return Err("no picture in this message could be sent".into());
     }
@@ -1547,6 +1618,9 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
         live.compacting = compact;
     }
     if !stopped() {
+        if !text.starts_with('/') {
+            blocks.extend(hints(core, id));
+        }
         p.prompt(blocks, None).inspect_err(|_| p.live().busy = false)?;
     }
     if stopped() {
@@ -1819,7 +1893,21 @@ next
         rig.done("again");
         let t = rig.thread();
         assert_eq!((t.usage.input, t.usage.cached, t.usage.output, t.final_text.as_deref()), (1510, 720, 43, Some("four")));
+        assert_eq!(t.usage.turns, 2);
         assert_eq!(rig.log().matches("\"method\":\"initialize\"").count(), 1, "the process is reused");
+        assert_eq!(rig.log().matches("draws pictures and HTML mockups").count(), 1, "the first message alone says what the app can show");
+    }
+
+    #[test]
+    fn a_chat_that_opens_with_a_command_says_what_the_app_can_show_in_its_next_message() {
+        let rig = Rig::new("next; text step-1 one; end; next; text step-2 two; end; next; text step-3 three; end; next");
+        let heard = || rig.log().matches("draws pictures and HTML mockups").count();
+        rig.done("/tidy the parser");
+        assert_eq!(heard(), 0, "{}", rig.log());
+        rig.done("go on");
+        assert_eq!(heard(), 1, "{}", rig.log());
+        rig.done("and again");
+        assert_eq!((heard(), rig.thread().final_text.as_deref()), (1, Some("three")));
     }
 
     #[test]
@@ -1827,12 +1915,14 @@ next
         let rig = Rig::new("next; end; next");
         rig.core.edit(&rig.id, |t| {
             (t.model, t.effort, t.session) = ("gemini-carbon-low".into(), Some("high".into()), Some("saved-1".into()));
+            t.harness.hinted = Some("s".into());
         });
         let shot = rig._dirs[1].0.join("shot.png");
         std::fs::write(&shot, b"png").unwrap();
         rig.core.send_with(&rig.id, "look", vec![shot]);
         rig.until("ended", |t| !t.busy());
         let log = rig.log();
+        assert!(!log.contains("draws pictures and HTML mockups"), "a resumed conversation has heard it");
         for sent in [
             r#""sessionId":"saved-1""#, r#""modeId":"auto""#, r#""configId":"model","value":"gemini-carbon""#,
             r#""configId":"thinking_level","value":"high""#, r#"{"type":"image","mimeType":"image/png","data":"cG5n"}"#,
@@ -2062,7 +2152,7 @@ next; text step-1 fresh; end; next"#);
         let t = rig.thread();
         assert_eq!(t.status, Status::Idle, "{:?}", rig.said());
         assert_eq!(rig.log().lines().rfind(|l| l.contains("session/prompt")).map(|l| serde_json::from_str::<Value>(l).unwrap()["params"]["prompt"].clone()), Some(json!([{"type": "text", "text": "/compact"}])));
-        assert_eq!(rig.said().last().map(|s| s.contains("Compacted the earlier conversation")), Some(true), "{:?}", rig.said());
+        assert_eq!(rig.said().last().map(|s| s.contains("Context compacted")), Some(true), "{:?}", rig.said());
 
         let rig = Rig::new(&(OFFERS.replace("NAME", "plan") + "next; text a answer; end; next"));
         rig.done("go");
@@ -2100,6 +2190,22 @@ next"#);
         std::fs::write(rig.own.join("over"), "").unwrap();
         assert!(soon(|| background(&rig.core, &rig.id).is_empty()));
         assert!(idle_out(&p.live(), Duration::ZERO));
+    }
+
+    #[test]
+    fn a_nearly_used_plan_warns_once_per_window() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let core = dir.core();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let script = dir.0.join("agy");
+        std::fs::write(&script, "#!/bin/sh\nprintf 'Weekly Limit Remaining\\t62%%\\t2027-01-03T08:42:05Z\\nFive Hour Limit Remaining\\t4%%\\t2026-12-29T11:29:24Z\\n'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.update(|st| st.settings.agy.path = script.to_string_lossy().into_owned());
+        assert!(read_usage(&core) && read_usage(&core));
+        let warnings = core.take_usage_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].0.starts_with("AGY plan has 4% left"), "{warnings:?}");
     }
 
     #[test]
@@ -2159,16 +2265,18 @@ next; text step-2 heard; end; next
     #[test]
     fn stop_ends_a_command_leo_runs_for_a_walled_thread() {
         let rig = Rig::new(r#"next
-ask a run_command '{"CommandLine":"touch began; sleep 30; touch after"}'
+tool a run_command '{"CommandLine":"x"}' in_progress
+ask a run_command '{"CommandLine":"echo step one; touch began; sleep 30; touch after"}'
 while read -r line; do case $line in *session/cancel*) break;; esac; done
 ok '{"stopReason":"cancelled"}'; next
 "#);
         rig.core.edit(&rig.id, |t| t.walled = true);
         rig.core.send(&rig.id, "go");
         assert!(soon(|| rig.own.join("began").exists()));
+        assert!(soon(|| rig.thread().items.iter().any(|i| i.id == "a" && !i.done && i.detail == "step one\n" && i.running.is_some_and(|r| r.output))));
+        let p = rig.core.agy.lock().unwrap().get(&rig.id).cloned().unwrap();
         rig.core.stop(&rig.id);
         rig.until("stopped", |t| !t.busy());
-        let p = rig.core.agy.lock().unwrap().get(&rig.id).cloned().unwrap();
         assert!(soon(|| p.live().commands.is_empty()));
         std::thread::sleep(Duration::from_millis(300));
         assert!(p.live().notes.is_empty(), "a stopped command must not reach the next turn");
@@ -2338,6 +2446,8 @@ read -r line; ok '{"stopReason":"end_turn","usage":{}}'; next
     fn effort_levels_are_not_listed_or_saved_as_models() {
         let listed = parse_models("gemini-helium-high\tGemini Helium (High)\ngemini-helium-low\tGemini Helium (Low)\ngemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)\ngemini-carbon\tGemini Carbon (Preview)\n");
         let pair = |id: &str, name: &str| (id.to_string(), name.to_string());
+        let levels: Vec<(String, Vec<String>)> = model_offers(&listed).into_iter().map(|(id, offer)| (id, offer.efforts.into_iter().map(|e| e.label).collect())).collect();
+        assert_eq!(levels, [("gemini-helium".to_string(), vec!["Low".to_string(), "High".into()]), ("gemini-4-hydrogen".into(), vec!["Extra High".into()])]);
         assert_eq!(families(listed), [pair("gemini-helium", "Gemini Helium"), pair("gemini-4-hydrogen", "Gemini Hydrogen"), pair("gemini-carbon", "Gemini Carbon (Preview)")]);
 
         let dir = crate::core::tests::TestDir::new();

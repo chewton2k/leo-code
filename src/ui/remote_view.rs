@@ -44,6 +44,15 @@ enum DraftKey {
     NewThread(String, String),
 }
 
+impl DraftKey {
+    fn owner(&self) -> String {
+        match self {
+            Self::Thread(mac, id) => format!("{mac}:{id}"),
+            Self::NewThread(mac, id) => format!("{mac}:new:{id}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct RemoteDraft {
     text: String,
@@ -80,6 +89,7 @@ pub(super) struct RemoteModelOption {
     pub(super) id: String,
     pub(super) label: String,
     pub(super) own: Option<(Vec<RemoteModelOption>, Option<String>)>,
+    pub(super) hidden: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +123,8 @@ struct RemoteModelChoice {
 pub(super) struct RemoteProject {
     pub(super) id: String,
     pub(super) name: String,
+    tile: (String, u8),
+    stack: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -369,7 +381,7 @@ fn parse_model_option(v: &Value) -> Option<RemoteModelOption> {
         let efforts = efforts.iter().take(MAX_REMOTE_EFFORTS).filter_map(parse_model_option).collect();
         (efforts, v["defaultEffort"].as_str().map(|s| clean_line(s, 32)).filter(|s| !s.is_empty()))
     });
-    Some(RemoteModelOption { id, label, own })
+    Some(RemoteModelOption { id, label, own, hidden: v["hidden"] == true })
 }
 
 pub(super) fn parse_listing(val: &Value) -> ParsedListing {
@@ -383,7 +395,13 @@ pub(super) fn parse_listing(val: &Value) -> ParsedListing {
         .filter_map(|p| {
             let id = clean_line(p["id"].as_str()?, 128);
             let name = clean_line(p["name"].as_str().unwrap_or(""), MAX_NAME_CHARS);
-            (!id.is_empty() && !name.is_empty() && project_ids.insert(id.clone())).then_some(RemoteProject { id, name })
+            (!id.is_empty() && !name.is_empty() && project_ids.insert(id.clone())).then(|| {
+                let letters = Some(clean_line(p["letters"].as_str().unwrap_or(""), 2)).filter(|letters| !letters.is_empty());
+                let tint = p["tint"].as_u64().filter(|tint| *tint < u64::from(ICON_TINTS)).map(|tint| tint as u8);
+                let tile = (letters.unwrap_or_else(|| project_letters(&name)), tint.unwrap_or_else(|| project_tint(&id)));
+                let stack = p["icon"].as_str().and_then(|icon| icon.strip_prefix("stack-")?.parse().ok());
+                RemoteProject { id, name, tile, stack }
+            })
         })
         .collect();
     let threads = val["threads"]
@@ -461,6 +479,20 @@ fn parse_review(v: &Value) -> Option<(Provider, Reviewed)> {
     Some((by, state))
 }
 
+fn parse_peer(v: &Value) -> Option<Peer> {
+    let mut peer = serde_json::from_value::<Peer>(v.clone()).ok()?;
+    peer.thread = clean_line(&peer.thread, 128);
+    (peer.art, peer.who) = (clean_line(&peer.art, MAX_NAME_CHARS), clean_line(&peer.who, MAX_NAME_CHARS));
+    match &mut peer.what {
+        PeerNote::Changed { files, .. } => {
+            files.truncate(crate::core::peers::FILES_MAX);
+            files.iter_mut().for_each(|file| *file = clean_line(file, 300));
+        }
+        PeerNote::Said(text) | PeerNote::Told(text) => *text = clean_multiline(text, MAX_DETAIL_CHARS),
+    }
+    Some(peer)
+}
+
 fn parse_item(v: &Value) -> Option<RemoteItem> {
     let id = clean_line(v["id"].as_str()?, 128);
     if id.is_empty() {
@@ -468,7 +500,10 @@ fn parse_item(v: &Value) -> Option<RemoteItem> {
     }
     let text = clean_multiline(v["text"].as_str().unwrap_or(""), MAX_TEXT_CHARS);
     let detail = clean_multiline(v["detail"].as_str().unwrap_or(""), MAX_DETAIL_CHARS);
-    let diff = clean_multiline(v["diff"].as_str().unwrap_or(""), MAX_DETAIL_CHARS);
+    let diff = match crate::asked::Edit::received(&v["edit"]).filter(|_| v["kind"] == "approval") {
+        Some(edit) => edit.saved(),
+        None => clean_multiline(v["diff"].as_str().unwrap_or(""), MAX_DETAIL_CHARS),
+    };
     let done = v["done"].as_bool().unwrap_or(true);
     let failed = v["failed"].as_bool().unwrap_or(false);
     let attachment_count = v["attachments"].as_u64().unwrap_or(0).min(100) as usize;
@@ -516,6 +551,11 @@ fn parse_item(v: &Value) -> Option<RemoteItem> {
         snapshot: None,
         diff,
         dispatch,
+        running: v["seconds"].as_u64().and_then(|secs| {
+            Some(crate::state::Running { since: Instant::now().checked_sub(Duration::from_secs(secs))?, output: v["live"] == true })
+        }),
+        pictures: vec![],
+        peer: parse_peer(&v["peer"]),
     };
     Some(RemoteItem { item, failed, attachment_count, waiting, is_question, questions, child_thread })
 }
@@ -683,9 +723,12 @@ fn mac_header_row(ui: &mut Ui, id: impl egui::AsIdSalt, label: &str, state: Opti
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn remote_project_tile(ui: &mut Ui, name: &str, size: f32) {
+fn remote_project_icon(ui: &mut Ui, project: &RemoteProject, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::hover());
-    super::avatar::tile(ui.painter(), rect, name);
+    match project.stack {
+        Some(stack) => super::avatar::blocks(ui.painter(), rect, stack),
+        None => super::avatar::tile(ui.painter(), rect, &project.tile.0, project.tile.1),
+    }
 }
 
 fn remote_status_color(t: &RemoteThreadSummary) -> Color32 {
@@ -693,6 +736,17 @@ fn remote_status_color(t: &RemoteThreadSummary) -> Color32 {
         Status::Running | Status::WaitingApproval => p().agent,
         Status::Failed => p().bad,
         _ => p().faint,
+    }
+}
+
+fn remote_word(t: &RemoteThreadSummary) -> &'static str {
+    match t.status {
+        Status::WaitingApproval => "Needs you",
+        Status::Running => "Working",
+        Status::Stopping => "Stopping",
+        Status::Failed => "Failed",
+        Status::Cancelled => "Stopped",
+        Status::Idle => "Idle",
     }
 }
 
@@ -1210,8 +1264,8 @@ impl App {
         let frame = ui.ctx().cumulative_frame_nr();
         let Some(request) = tr.items.iter().find(|entry| {
             entry.waits_for_command_approval(tr.summary.status)
-                && ui.data(|d| d.get_temp::<u64>(egui::Id::new(("remote-approval", mac, thread, &entry.item.id))))
-                    .is_some_and(|visible| visible + 1 == frame)
+                && ui.data(|d| d.get_temp::<(u64, bool)>(egui::Id::new(("remote-approval", mac, thread, &entry.item.id))))
+                    .is_some_and(|(visible, whole)| visible + 1 == frame && (whole || key == Key::Escape))
                 && self.remote_ui.approvals.get(&(mac.into(), thread.into(), entry.item.id.clone()))
                     .is_none_or(|state| !state.sending && state.decided.is_none())
         }) else { return false };
@@ -1481,7 +1535,7 @@ impl App {
                             let prow = sidebar::header_bar(ui, |ui| row_of(ui, self.remote_project_height(), &proj.name, new_selected, 0.0, |ui| {
                                 ui.spacing_mut().interact_size.y = 20.0;
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                remote_project_tile(ui, &proj.name, 18.0);
+                                remote_project_icon(ui, proj, 18.0);
                                 ui.add_space(5.0);
                                 let name = egui::Label::new(RichText::new(&proj.name).font(strong(13.5)).color(p().text)).truncate().selectable(false);
                                 let reserve = if can_create { 51.0 } else { 24.0 };
@@ -1544,24 +1598,24 @@ impl App {
                 ui.label(RichText::new(format!("{done}/{total}")).size(12.0).color(p().faint)).on_hover_text("Plan steps done");
             }
         };
+        let (word, ink) = match t.status {
+            _ if offline => ("Offline", p().faint),
+            Status::WaitingApproval => ("Needs you", p().warn),
+            Status::Running | Status::Stopping => ("Working", p().running),
+            Status::Failed => ("Failed", p().bad),
+            Status::Cancelled => ("Stopped", p().faint),
+            _ if t.turn == 0 => ("New", p().faint),
+            _ => ("Done", p().faint),
+        };
         let resp = row_of(ui, height, &t.title, selected, 0.0, |ui| {
             if !self.compact_sidebar {
-                let (word, ink) = match t.status {
-                    _ if offline => ("Offline", p().faint),
-                    Status::WaitingApproval => ("Needs you", p().warn),
-                    Status::Running | Status::Stopping => ("Working", p().running),
-                    Status::Failed => ("Failed", p().bad),
-                    Status::Cancelled => ("Stopped", p().faint),
-                    _ if t.turn == 0 => ("New", p().faint),
-                    _ => ("Done", p().faint),
-                };
                 let text = sidebar::CardText { status: Some((word.into(), ink)), mac: Some(&mac.name), branch: None };
                 return sidebar::thread_card(ui, &remote_face(t), t.provider, text, |ui| {
                     let age = if t.busy && !offline { "now".into() } else { compact_age(crate::core::unix_now(), t.last_active) };
                     ui.label(RichText::new(age).size(11.5).color(p().faint));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         let title = RichText::new(&t.title).font(reading(13.0)).color(color);
-                        ui.add(egui::Label::new(title).truncate().selectable(false));
+                        ui.add(egui::Label::new(title).truncate().show_tooltip_when_elided(false).selectable(false));
                     });
                 }, steps);
             }
@@ -1574,7 +1628,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 steps(ui);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let title = egui::Label::new(RichText::new(&t.title).color(color)).truncate().selectable(false);
+                    let title = egui::Label::new(RichText::new(&t.title).color(color)).truncate().show_tooltip_when_elided(false).selectable(false);
                     if asks {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
@@ -1589,6 +1643,7 @@ impl App {
                 });
             });
         });
+        self.peek_remote_thread(&resp, mac, t, (word, ink));
         resp.context_menu(|ui| {
             menu_list(ui);
             if menu_item(ui, icon::COPY, "Copy title", "", p().text).clicked() {
@@ -1737,7 +1792,7 @@ impl App {
             if dismiss && let Some(d) = self.remote_ui.drafts.get_mut(&key) {
                 d.error = None;
             }
-            if retry {
+            if retry && !self.remote_held(&key) {
                 self.submit_remote_new_thread(mac_id, project_id);
             }
         }
@@ -1776,6 +1831,11 @@ impl App {
                 }
                 let entry = self.remote_ui.drafts.entry(key.clone()).or_default();
                 let before = entry.text.clone();
+                let owner = key.owner();
+                if before.is_empty() {
+                    self.desk.forget(&owner);
+                }
+                let secret = !sending && self.desk.secret_row(ui, &owner, edit_id, &mut entry.text, &mut HashMap::new(), self.escape_text_edit);
                 let edit = egui::TextEdit::multiline(&mut entry.text)
                     .id(edit_id)
                     .hint_text(RichText::new(format!("Describe the task on {}", snap.mac.name)).font(writing(15.0)).color(p().faint))
@@ -1798,13 +1858,15 @@ impl App {
                         ui.add(egui::Label::new(tag(&format!("No provider on {}", snap.mac.name))).truncate());
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let enabled = has_draft && !offline && !sending && choice.is_some();
+                        let enabled = has_draft && !secret && !offline && !sending && choice.is_some();
                         let tip = if sending {
                             "Starting thread…"
                         } else if offline {
                             "Offline"
                         } else if choice.is_none() {
                             "No provider enabled on the other Mac"
+                        } else if secret {
+                            super::drafts::CHOOSE_FIRST
                         } else {
                             "Start thread"
                         };
@@ -1825,7 +1887,7 @@ impl App {
         if let Some(new_choice) = picked_choice {
             self.remote_ui.new_choices.insert((mac_id.to_string(), project_id.to_string()), new_choice);
         }
-        if send_now {
+        if send_now && !self.remote_held(&key) {
             self.submit_remote_new_thread(mac_id, project_id);
         }
     }
@@ -1892,6 +1954,9 @@ impl App {
                         menu_heading(ui, &prov.label);
                         for model in &prov.models {
                             let selected = current.is_some_and(|c| c.provider == prov.id && c.model == model.id);
+                            if model.hidden && !selected {
+                                continue;
+                            }
                             if menu_check(ui, &model.label, selected).clicked() {
                                 let (efforts, default) = prov.efforts_for(&model.id);
                                 let kept = current.filter(|_| prov.id == cur_prov.id).and_then(|c| c.effort.clone());
@@ -2083,6 +2148,10 @@ impl App {
         });
     }
 
+    fn remote_held(&mut self, key: &DraftKey) -> bool {
+        self.remote_ui.drafts.get(key).is_some_and(|draft| self.desk.holds(&key.owner(), &draft.text, &HashMap::new()))
+    }
+
     fn remote_composer(&mut self, ui: &mut Ui, snap: &MacSnapshot, mac_id: &str, thread_id: &str, tr: &RemoteTranscript, offline: bool) {
         let key = DraftKey::Thread(mac_id.to_string(), thread_id.to_string());
         let edit_id = egui::Id::new(("remote-draft", mac_id, thread_id));
@@ -2100,7 +2169,7 @@ impl App {
             if dismiss && let Some(d) = self.remote_ui.drafts.get_mut(&key) {
                 d.error = None;
             }
-            if retry {
+            if retry && !self.remote_held(&key) {
                 self.submit_remote_message(mac_id, thread_id, last_steer, true);
             }
         }
@@ -2145,6 +2214,11 @@ impl App {
                 }
                 let entry = self.remote_ui.drafts.entry(key.clone()).or_default();
                 let before = entry.text.clone();
+                let owner = key.owner();
+                if before.is_empty() {
+                    self.desk.forget(&owner);
+                }
+                let secret = !sending && self.desk.secret_row(ui, &owner, edit_id, &mut entry.text, &mut HashMap::new(), self.escape_text_edit);
                 let edit = egui::TextEdit::multiline(&mut entry.text)
                     .id(edit_id)
                     .hint_text(RichText::new(format!("Message this agent on {}", snap.mac.name)).font(writing(15.0)).color(p().faint))
@@ -2158,7 +2232,7 @@ impl App {
                     entry.msg_id.clear();
                 }
                 let has_draft = !entry.text.trim().is_empty();
-                let can_send = has_draft && !offline && !sending;
+                let can_send = has_draft && !secret && !offline && !sending;
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.set_min_height(32.0);
@@ -2188,7 +2262,7 @@ impl App {
                             if steer_first {
                                 let now = icon_button(ui, icon::LIGHTNING, "Send now", true, can_send)
                                     .on_hover_text("Send now: delivered after the agent's current step")
-                                    .on_disabled_hover_text(if sending { "Sending…" } else if offline { "Offline" } else { "Write a message to send" });
+                                    .on_disabled_hover_text(if sending { "Sending…" } else if offline { "Offline" } else if secret { super::drafts::CHOOSE_FIRST } else { "Write a message to send" });
                                 if now.clicked() {
                                     send_mode = Some(true);
                                 }
@@ -2198,7 +2272,7 @@ impl App {
                             } else {
                                 let queue = icon_button(ui, icon::ARROW_UP, "Queue", true, can_send)
                                     .on_hover_text("Queue for after this turn")
-                                    .on_disabled_hover_text(if sending { "Sending…" } else if offline { "Offline" } else { "Write a message to queue" });
+                                    .on_disabled_hover_text(if sending { "Sending…" } else if offline { "Offline" } else if secret { super::drafts::CHOOSE_FIRST } else { "Write a message to queue" });
                                 if queue.clicked() {
                                     send_mode = Some(false);
                                 }
@@ -2215,7 +2289,7 @@ impl App {
                         } else {
                             let send = icon_button(ui, icon::ARROW_UP, if sending { "Sending…" } else { "Send" }, true, can_send)
                                 .on_hover_text("Send")
-                                .on_disabled_hover_text(if sending { "Sending…" } else if offline { "Offline" } else { "Write a message to send" });
+                                .on_disabled_hover_text(if sending { "Sending…" } else if offline { "Offline" } else if secret { super::drafts::CHOOSE_FIRST } else { "Write a message to send" });
                             if send.clicked() {
                                 send_mode = Some(false);
                             }
@@ -2232,7 +2306,9 @@ impl App {
         if stop_now {
             self.submit_remote_stop(mac_id, thread_id);
         }
-        if let Some(steer) = send_mode {
+        if let Some(steer) = send_mode
+            && !self.remote_held(&key)
+        {
             self.submit_remote_message(mac_id, thread_id, steer, false);
         }
     }
@@ -2275,6 +2351,7 @@ impl App {
         let mut stop_now = false;
         let mut dismiss_err = false;
         let ui_key = egui::Id::new(("remote-answers", mac_id, thread_id, item_id));
+        let owner = format!("{mac_id}:{item_id}:{step}");
         let idle = !terminal_focused && ui.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none());
         if idle && !sending && !decided {
             const DIGITS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
@@ -2353,6 +2430,8 @@ impl App {
                     }
                 }
                 let (picked, typed) = &mut chosen[step];
+                let secret = !sending && !decided
+                    && self.desk.secret_row(ui, &owner, ui_key.with(("typed", step)), typed, &mut HashMap::new(), self.escape_text_edit);
                 let field = ui.add(
                     text_field(egui::TextEdit::singleline(typed))
                         .id(ui_key.with(("typed", step)))
@@ -2364,7 +2443,7 @@ impl App {
                     picked.clear();
                 }
                 forward |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let ready = !picked.is_empty() || !typed.trim().is_empty();
+                let ready = !secret && (!picked.is_empty() || !typed.trim().is_empty());
                 ui.horizontal(|ui| {
                     ui.set_min_height(32.0);
                     let stopping = tr.summary.status == Status::Stopping || stop_sending;
@@ -2382,6 +2461,7 @@ impl App {
                             "Next"
                         };
                         let send = ui.add_enabled(ready && !sending && !decided, primary_button(send_label));
+                        let send = if secret { send.on_disabled_hover_text(super::drafts::CHOOSE_FIRST) } else { send };
                         self.hot.insert("question-send", send.rect);
                         forward |= send.clicked();
                         skip = !sending && !decided && ui.button("Skip").on_hover_text("Tell the agent to decide").clicked();
@@ -2389,6 +2469,7 @@ impl App {
                     });
                 });
             });
+        forward = forward && !self.desk.holds(&owner, &chosen[step].1, &HashMap::new());
         let answered = |(picked, typed): &(Vec<String>, String)| !picked.is_empty() || !typed.trim().is_empty();
         let mut next_step = step;
         let mut send_answers: Option<Option<Vec<Vec<String>>>> = None;
@@ -2556,8 +2637,8 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui.label(RichText::new("Changes in this thread").font(medium(12.0)).color(p().faint));
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("+{added}")).font(mono(12.5)).color(p().good));
-                        ui.label(RichText::new(format!("−{removed}")).font(mono(12.5)).color(p().bad));
+                        ui.label(RichText::new(format!("+{added}")).font(mono(12.5)).color(p().added()));
+                        ui.label(RichText::new(format!("−{removed}")).font(mono(12.5)).color(p().removed()));
                     });
                 });
             }
@@ -2715,10 +2796,14 @@ impl App {
                     let frame = if command_approval { thread::approval_frame(true) } else if waiting { card(p().raised).shadow(lift()) } else { card(p().tint) };
                     let mut action: Option<bool> = None;
                     let mut dismiss_err = false;
+                    let edit = thread::asked_edit(ui.ctx(), item);
                     frame.show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = if command_approval { 8.0 } else { 10.0 };
-                        let heading = if first.is_question {
+                        let title = edit.as_ref().map(|edit| format!("{}?", edit.title()));
+                        let heading = if let Some(title) = &title {
+                            title.as_str()
+                        } else if first.is_question {
                             "Question from the agent"
                         } else if item.text.is_empty() {
                             "Approval requested"
@@ -2742,7 +2827,11 @@ impl App {
                                 });
                             }
                         });
-                        let (reason, command) = thread::split_reason(&item.detail);
+                        let (reason, command) = if edit.is_some() { (None, "") } else { thread::split_reason(&item.detail) };
+                        if let Some(edit) = &edit {
+                            thread::edit_reason(ui, edit);
+                            thread::edit_lines(ui, &item.id, edit);
+                        }
                         if let Some(reason) = reason {
                             ui.add_space(-6.0);
                             Frame::new().inner_margin(Margin { left: 23, ..Default::default() }).show(ui, |ui| {
@@ -2788,7 +2877,8 @@ impl App {
                                     } else {
                                         ui.horizontal(|ui| {
                                             ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
-                                                let allow = ui.add_enabled(!sending, primary_button(&format!("Allow on {mac_name}   ⌘↵")).wrap());
+                                                let keys = edit.as_ref().is_none_or(|edit| edit.more == 0);
+                                                let allow = ui.add_enabled(!sending, primary_button(&format!("Allow on {mac_name}{}", if keys { "   ⌘↵" } else { "" })).wrap());
                                                 self.hot.insert("allow", allow.rect);
                                                 if allow.clicked() {
                                                     action = Some(true);
@@ -2800,7 +2890,7 @@ impl App {
                                                 if !sending && ui.clip_rect().contains_rect(allow.rect.union(deny.rect)) {
                                                     let frame = ui.ctx().cumulative_frame_nr();
                                                     let id = egui::Id::new(("remote-approval", &snap.mac.id, &tr.summary.id, &item.id));
-                                                    ui.data_mut(|d| d.insert_temp(id, frame));
+                                                    ui.data_mut(|d| d.insert_temp(id, (frame, keys)));
                                                 }
                                             });
                                         });
@@ -2885,7 +2975,21 @@ impl App {
                         self.toggle_tool_default(&fold, false, true);
                     }
                 }
+                Kind::Notice if item.peer.is_some() => {
+                    let Some(peer) = &item.peer else { return };
+                    let now = self.remote_ui.parsed_listings.get(&snap.mac.id)
+                        .and_then(|(_, listing)| listing.threads.iter().find(|t| t.id == peer.thread))
+                        .map(|t| peers::Now { title: t.title.clone(), word: remote_word(t), ink: remote_status_color(t), provider: t.provider });
+                    let key = format!("rpeer:{}", item.id);
+                    let open = self.tool_open_default(&key, false);
+                    let pressed = peers::row(ui, &item.id, peer, p().muted, open, now);
+                    self.toggle_tool_default(&key, false, pressed.toggle);
+                    if pressed.open {
+                        self.open_remote_thread(snap.mac.id.clone(), peer.thread.clone());
+                    }
+                }
                 Kind::Notice if checks::goal_row(ui, &item.text, goal) => {}
+                Kind::Notice if crate::state::compacted_notice(&item.text) => super::thread::compacted_row(ui, &item.text, p().muted),
                 Kind::Notice => {
                     ui.horizontal_top(|ui| {
                         if tr.summary.status == Status::Failed {
@@ -2936,7 +3040,17 @@ impl App {
             RichText::new(shown_arg).font(mono(13.5)).color(p().faint).atom_shrink(true),
         ))
         .frame(false);
-        let resp = ui.add(if is_open { button.wrap() } else { button.truncate() });
+        let button = if is_open { button.wrap() } else { button.truncate() };
+        let resp = ui.add(match item.slow_secs() {
+            Some(secs) => {
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+                thread::running_time(ui, button, thread::elapsed(secs), is_open)
+            }
+            None => button,
+        });
+        if !is_open && item.slow_secs().is_some() {
+            thread::live_output(ui, item);
+        }
         self.toggle_tool_default(&key, default_open, resp.clicked());
         resp.context_menu(|ui| {
             menu_list(ui);
@@ -3109,7 +3223,7 @@ mod tests {
         let mut app = App::new(Core::new(store, || {}), lock, Default::default());
         app.open_remote_thread("mac-1".into(), "t1".into());
         let shown = app.palette_labels_for_test();
-        for hidden in ["Add file to draft", "Add symbol to draft", "Toggle Changes and checkpoints", "Open Code editor", "Open Code workspace (expanded)", "Toggle Terminal"] {
+        for hidden in ["Add file to draft", "Add symbol to draft", "Find in files…", "Toggle Changes and checkpoints", "Open Code editor", "Open Code workspace (expanded)", "Toggle Terminal"] {
             assert!(!shown.iter().any(|l| l == hidden), "{hidden} should be hidden");
         }
         assert!(shown.iter().any(|l| l == "Settings"));

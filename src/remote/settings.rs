@@ -3,6 +3,7 @@ use crate::core::Core;
 use crate::state::*;
 use crate::theme::{DEFAULT_CHAT_WIDTH, TRANSCRIPT_FONTS, WIDE_CHAT};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -12,12 +13,13 @@ const STORAGE_TTL: Duration = Duration::from_secs(300);
 const ARCHIVED_CAP: usize = 200;
 const ON_MAC: &str = "Change on your Mac";
 
-pub(super) type Usage = (Option<u64>, Vec<(String, Option<u64>)>);
+pub(super) type Usage = (Option<u64>, Vec<(String, Option<u64>)>, (usize, u64));
 
 #[derive(Default)]
 struct Facts {
     reach: Option<Reach>,
     storage: Option<Usage>,
+    programs: HashMap<Provider, (String, bool)>,
 }
 
 fn facts(core: &Arc<Core>, remote: &Remote) -> Facts {
@@ -26,13 +28,17 @@ fn facts(core: &Arc<Core>, remote: &Remote) -> Facts {
         storage.0 = Some(Instant::now());
         let core = core.clone();
         std::thread::spawn(move || {
-            let usage = core.storage_usage();
+            let finished = core.finished_copies(&[]);
+            let (data, worktrees) = core.storage_usage();
+            let bytes = worktrees.iter().filter(|(path, _)| finished.iter().any(|copy| copy.path == *path)).filter_map(|(_, bytes)| *bytes).sum();
+            let usage = (data, worktrees, (finished.len(), bytes));
             if let Some(remote) = core.remote.get() {
                 remote.storage.lock().unwrap().1 = Some(usage);
             }
         });
     }
-    Facts { reach: Some(remote.reach()), storage: storage.1.clone() }
+    let programs = Provider::ALL.into_iter().filter_map(|p| core.program(p).map(|program| (p, (program.version.clone(), program.outdated())))).collect();
+    Facts { reach: Some(remote.reach()), storage: storage.1.clone(), programs }
 }
 
 fn size(bytes: Option<u64>) -> String {
@@ -114,14 +120,15 @@ fn groups(state: &State, facts: &Facts) -> Value {
         choice("steer_mid_turn", "While agent is working", "", vec![(json!(false), "Queue"), (json!(true), "Steer")]),
     ];
 
-    let sound = crate::ui::SOUNDS.iter().find(|(file, _)| *file == settings.sound_name).map_or(crate::ui::SOUNDS[0].1, |(_, label)| label);
+    let sound = crate::ui::sound_label(settings);
     let notifications = vec![
         toggle("notify", "Notify me", "Banners on your Mac while Leo Code is in the background"),
         toggle("notify_sound", "Play sound", "A macOS tone with each banner"),
-        choice("sound_name", "Sound", "", crate::ui::SOUNDS.iter().map(|&(file, label)| (json!(file), label)).collect()),
+        choice("sound_name", "Sound", "", crate::ui::sound_choices(settings).into_iter().map(|(file, label)| (json!(file), label)).collect()),
         toggle("notify_finished", "Agent finishes", "A turn ended with a reply ready"),
         toggle("notify_approval", "Needs approval", "An agent paused for you"),
         toggle("notify_failed", "Agent fails", "An error, crash, or limit"),
+        toggle("phone_quiet", "Quiet while I use Leo", "Alerts reach your phone after 2 minutes away"),
     ];
     let alerts = match (settings.notify, settings.notify_sound) {
         (false, _) => "Off".into(),
@@ -140,30 +147,35 @@ fn groups(state: &State, facts: &Facts) -> Value {
             "value": {"provider": settings.model_provider().name(), "model": settings.model, "effort": settings.effort},
         }),
         json!({"action": "favorites", "label": "Favorites", "value": format!("{} starred", settings.favorite_models.len())}),
+        choice("fresh_copies", "New copies start from", "Falls back to your folder when offline", vec![(json!(true), "Latest main"), (json!(false), "This folder")]),
         choice("terse_replies", "Reply style", "Applies to every agent", vec![(json!(true), "Short"), (json!(false), "Standard")]),
         toggle("auto_continue", "Auto-continue plans", "Nudge an agent that stops with open steps"),
     ];
 
     let freed = state.projects.iter().filter(|p| p.overrides.autonomous == Some(true)).count();
+    let freed_threads = state.threads.iter().filter(|t| t.approvals == Some(true)).count();
     let runs = match (settings.autonomous, freed) {
         (true, _) => "Run freely".to_string(),
+        (false, 0) if freed_threads == 1 => "Run freely in 1 thread".to_string(),
+        (false, 0) if freed_threads > 1 => format!("Run freely in {freed_threads} threads"),
         (false, 0) => "Ask first".to_string(),
         (false, 1) => "Run freely in 1 project".to_string(),
         (false, n) => format!("Run freely in {n} projects"),
     };
-    let approvals = if settings.autonomous || freed > 0 {
-        let mut row = choice("autonomous", "Command approvals", "Ask first covers every project. Only your Mac can turn Run freely back on.", vec![(json!(false), "Ask first"), (json!(true), "Run freely")]);
+    let approvals = if settings.autonomous || freed + freed_threads > 0 {
+        let mut row = choice("autonomous", "Command approvals", "Ask first covers every project and thread. Only your Mac can turn Run freely back on.", vec![(json!(false), "Ask first"), (json!(true), "Run freely")]);
         row["value"] = json!(true);
         row
     } else {
         locked("Command approvals", "Ask first")
     };
-    let permissions = vec![
+    let mut permissions = vec![
         approvals,
         locked("Let agents use this Mac", on_off(settings.computer_use)),
         locked("Agents running at once", settings.max_procs.to_string()),
         locked("Worker profiles", format!("{} saved", settings.profiles.len())),
     ];
+    permissions.extend(settings.tools.iter().map(|tool| info(&tool.name, "Tool for every agent", on_off(tool.on))));
 
     let projects: Vec<Value> = state
         .projects
@@ -190,9 +202,13 @@ fn groups(state: &State, facts: &Facts) -> Value {
     ];
 
     let (total, storage) = match &facts.storage {
-        Some((data, worktrees)) => {
+        Some((data, worktrees, (finished, freed))) => {
             let total = worktrees.iter().filter_map(|(_, bytes)| *bytes).chain(*data).sum();
             let mut rows = vec![info("Leo data", "", size(*data))];
+            if *finished > 0 {
+                let copies = if *finished == 1 { "copy" } else { "copies" };
+                rows.push(info(&format!("{finished} finished {copies}"), "Remove on your Mac", size(Some(*freed))));
+            }
             rows.extend(worktrees.iter().map(|(path, bytes)| {
                 let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 info(&name, "Worktree", size(*bytes))
@@ -216,7 +232,7 @@ fn groups(state: &State, facts: &Facts) -> Value {
         .take(ARCHIVED_CAP)
         .map(|t| {
             let title = if t.title.is_empty() { &t.name } else { &t.title };
-            let place = state.project(&t.project).map_or("", |p| p.name.as_str());
+            let place = state.place(t).map_or("", |(name, _)| name);
             info(title, [place, t.provider.short_label()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "), "")
         })
         .collect();
@@ -252,7 +268,7 @@ fn groups(state: &State, facts: &Facts) -> Value {
     ])
 }
 
-fn provider_details(state: &State) -> Vec<Value> {
+fn provider_details(state: &State, facts: &Facts) -> Vec<Value> {
     let settings = &state.settings;
     settings
         .normalized_order()
@@ -266,6 +282,8 @@ fn provider_details(state: &State) -> Vec<Value> {
                 "enabled": settings.prefs(p).enabled,
                 "priority": at + 1,
                 "autoSwitch": settings.auto_switch,
+                "version": facts.programs.get(&p).map(|(version, _)| version),
+                "update": facts.programs.get(&p).is_some_and(|(_, newer)| *newer),
             })
         })
         .collect()
@@ -276,7 +294,7 @@ fn model(state: &State, facts: &Facts) -> Value {
         "api": 1,
         "version": env!("CARGO_PKG_VERSION"),
         "groups": groups(state, facts),
-        "providers": provider_details(state),
+        "providers": provider_details(state, facts),
         "theme": state.settings.theme,
         "background": super::phone_sky(&state.settings.background),
         "backgroundStrength": state.settings.background_strength,
@@ -332,6 +350,9 @@ fn apply(state: &mut State, field: &str, value: &Value, was: Option<&Value>) -> 
     if field == "autonomous" {
         for project in &mut state.projects {
             project.overrides.autonomous = project.overrides.autonomous.filter(|&freely| !freely);
+        }
+        for thread in &mut state.threads {
+            thread.approvals = thread.approvals.filter(|&freely| !freely);
         }
     }
     Ok(allowed.clone())

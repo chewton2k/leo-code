@@ -1,5 +1,6 @@
 use super::*;
 use crate::github::{self, Entry, Glance, Listing, Picked};
+use crate::trackers::{self, Source, Ticket, Tracker};
 
 const ISSUE_ROW_HEIGHT: f32 = 34.0;
 
@@ -18,6 +19,155 @@ const WIDE: f32 = 700.0;
 const FULL: f32 = 860.0;
 const LIST: f32 = 470.0;
 
+const PAUSE: Duration = Duration::from_millis(350);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Group {
+    Issues,
+    Pulls,
+    Tracker(Source),
+}
+
+impl Group {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Issues => "Issues",
+            Self::Pulls => "Pull requests",
+            Self::Tracker(source) => source.name(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Row {
+    Hub(Entry),
+    Ticket(Ticket),
+}
+
+impl Row {
+    fn title(&self) -> &str {
+        match self {
+            Self::Hub(entry) => &entry.title,
+            Self::Ticket(ticket) => &ticket.title,
+        }
+    }
+
+    fn url(&self) -> &str {
+        match self {
+            Self::Hub(entry) => &entry.url,
+            Self::Ticket(ticket) => &ticket.url,
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Hub(entry) => format!("#{}", entry.number),
+            Self::Ticket(ticket) => ticket.key.clone(),
+        }
+    }
+
+    fn pull(&self) -> bool {
+        matches!(self, Self::Hub(entry) if entry.pull)
+    }
+
+    fn group(&self) -> Group {
+        match self {
+            Self::Hub(entry) if entry.pull => Group::Pulls,
+            Self::Hub(_) => Group::Issues,
+            Self::Ticket(ticket) => Group::Tracker(ticket.source),
+        }
+    }
+}
+
+type Tickets = Result<Vec<Ticket>, String>;
+
+struct Desk {
+    tracker: Tracker,
+    job: Option<Job<Tickets>>,
+    mine: Option<Tickets>,
+    looking: Option<(String, Job<Tickets>)>,
+    found: Option<(String, Tickets)>,
+}
+
+impl Desk {
+    fn new(ctx: &egui::Context, tracker: Tracker) -> Self {
+        let asked = tracker.clone();
+        let job = Some(spawn_job(ctx, move || trackers::mine(&asked)));
+        Self { tracker, job, mine: None, looking: None, found: None }
+    }
+
+    fn group(&self) -> Group {
+        Group::Tracker(self.tracker.source)
+    }
+
+    fn searches(needle: &str) -> bool {
+        needle.chars().count() > 1
+    }
+
+    fn work(&mut self, ctx: &egui::Context, needle: &str, typed: Instant) {
+        if let Some(mine) = self.job.as_ref().and_then(take) {
+            (self.mine, self.job) = (Some(mine), None);
+        }
+        if let Some((text, job)) = &self.looking
+            && let Some(found) = take(job)
+        {
+            self.found = Some((text.clone(), found));
+            self.looking = None;
+        }
+        if self.looking.is_some() || !self.waiting(needle) || self.mine.is_none() {
+            return;
+        }
+        let rest = PAUSE.saturating_sub(typed.elapsed());
+        if !rest.is_zero() {
+            ctx.request_repaint_after(rest);
+            return;
+        }
+        let (tracker, text) = (self.tracker.clone(), needle.to_string());
+        self.looking = Some((needle.into(), spawn_job(ctx, move || trackers::search(&tracker, &text))));
+    }
+
+    fn waiting(&self, needle: &str) -> bool {
+        match &self.mine {
+            None => true,
+            Some(Err(_)) => false,
+            Some(Ok(_)) => Self::searches(needle) && self.found.as_ref().is_none_or(|(text, _)| text != needle),
+        }
+    }
+
+    fn trouble(&self, needle: &str) -> Option<String> {
+        let found = self.found.as_ref().filter(|(text, _)| text == needle).and_then(|(_, found)| found.as_ref().err());
+        self.mine.as_ref().and_then(|mine| mine.as_ref().err()).or(found).cloned()
+    }
+
+    fn rows(&self, needle: &str) -> Vec<Ticket> {
+        let mine = self.mine.iter().flatten().flatten();
+        let mut rows: Vec<Ticket> = mine.filter(|t| t.title.to_lowercase().contains(needle) || t.key.to_lowercase().contains(needle)).cloned().collect();
+        for ticket in self.found.iter().filter(|(text, _)| text == needle).flat_map(|(_, found)| found.iter().flatten()) {
+            if !rows.iter().any(|t| t.key == ticket.key) {
+                rows.push(ticket.clone());
+            }
+        }
+        rows
+    }
+}
+
+fn read_row<T: Send + 'static>(ctx: &egui::Context, dir: &str, row: &Row, trackers: &[Tracker], hub: fn(&str, &Entry) -> Result<T, String>, desk: fn(&Tracker, &Ticket) -> Result<T, String>) -> Job<Result<T, String>> {
+    match row.clone() {
+        Row::Hub(entry) => {
+            let dir = dir.to_string();
+            spawn_job(ctx, move || hub(&dir, &entry))
+        }
+        Row::Ticket(ticket) => {
+            let tracker = trackers.iter().find(|t| t.source == ticket.source).cloned();
+            spawn_job(ctx, move || desk(&tracker.ok_or_else(|| ticket.source.needs_key())?, &ticket))
+        }
+    }
+}
+
+fn needs_key(why: &str) -> bool {
+    Source::ALL.iter().any(|source| source.needs_key() == why)
+}
+
 pub(super) struct Issues {
     project: String,
     dir: String,
@@ -25,11 +175,12 @@ pub(super) struct Issues {
     sel: usize,
     job: Option<Job<Result<Listing, String>>>,
     list: Option<Result<Listing, String>>,
-    picking: Option<(Entry, Job<Result<Picked, String>>)>,
+    desks: Vec<Desk>,
+    typed: Instant,
+    picking: Option<(Row, Job<Result<Picked, String>>)>,
     /// The pick GitHub did not give, and why.
-    failed: Option<(Entry, String)>,
-    /// Only issues (`false`) or only pull requests (`true`).
-    only: Option<bool>,
+    failed: Option<(Row, String)>,
+    only: Option<Group>,
     glances: std::collections::HashMap<String, Result<Glance, String>>,
     glancing: Option<(String, Job<Result<Glance, String>>)>,
     both: bool,
@@ -39,7 +190,7 @@ pub(super) struct Issues {
 #[cfg(test)]
 impl Issues {
     pub(super) fn starts(&self, number: u64) -> bool {
-        self.picking.as_ref().is_some_and(|(entry, _)| entry.number == number) && self.ask.is_some()
+        self.picking.as_ref().is_some_and(|(row, _)| row.label() == format!("#{number}")) && self.ask.is_some()
     }
 
     pub(super) fn answer(&mut self, ctx: &egui::Context, picked: Picked) {
@@ -61,7 +212,7 @@ pub(super) enum Work {
 }
 
 pub(super) struct Link {
-    entry: Entry,
+    entry: Row,
     dir: String,
     raw: String,
     at: usize,
@@ -73,18 +224,37 @@ pub(super) struct Link {
     failed: bool,
 }
 
-fn read_link(ctx: &egui::Context, dir: &str, entry: &Entry) -> Job<Result<(Picked, bool), String>> {
+impl Link {
+    pub(super) fn put_back(&self, draft: &str) -> String {
+        let at = self.place(draft);
+        let split = draft.char_indices().nth(at).map_or(draft.len(), |(i, _)| i);
+        format!("{}{}{}", &draft[..split], self.spaced(draft, at), &draft[split..])
+    }
+
+    fn place(&self, draft: &str) -> usize {
+        let count = draft.chars().count();
+        if draft == self.after { self.at.min(count) } else { count }
+    }
+
+    fn spaced(&self, draft: &str, at: usize) -> String {
+        let gap = |c: Option<char>| if c.is_none_or(char::is_whitespace) { "" } else { " " };
+        format!("{}{}{}", gap(draft.chars().take(at).last()), self.raw, gap(draft.chars().nth(at)))
+    }
+}
+
+fn read_link(ctx: &egui::Context, dir: &str, row: &Row, trackers: &[Tracker]) -> Job<Result<(Picked, bool), String>> {
     if cfg!(test) {
         return Job::default();
     }
-    let (dir, entry) = (dir.to_string(), entry.clone());
-    spawn_job(ctx, move || {
-        let home = crate::git::repo_url(&dir);
-        if !trusted_host(&entry.url, || home.clone()) {
-            return Err("That link is on another GitHub server than this project, so Leo cannot read it.".into());
-        }
-        Ok((github::pick(&dir, &entry)?, home.is_some_and(|home| github::same_repo(&home, &entry.url))))
-    })
+    read_row(ctx, dir, row, trackers, read_hub_link, |tracker, ticket| Ok((trackers::pick(tracker, ticket)?, false)))
+}
+
+fn read_hub_link(dir: &str, entry: &Entry) -> Result<(Picked, bool), String> {
+    let home = crate::git::repo_url(dir);
+    if !trusted_host(&entry.url, || home.clone()) {
+        return Err("That link is on another GitHub server than this project, so Leo cannot read it.".into());
+    }
+    Ok((github::pick(dir, entry)?, home.is_some_and(|home| github::same_repo(&home, &entry.url))))
 }
 
 fn trusted_host(url: &str, home: impl FnOnce() -> Option<String>) -> bool {
@@ -92,7 +262,7 @@ fn trusted_host(url: &str, home: impl FnOnce() -> Option<String>) -> bool {
     host.eq_ignore_ascii_case("github.com") || home().is_some_and(|home| github::repo_of(&home).is_some_and(|(own, ..)| own.eq_ignore_ascii_case(host)))
 }
 
-fn link_at(draft: &str, cursor: usize, pasted: Option<&str>) -> Option<(usize, String, Entry)> {
+fn link_at(draft: &str, cursor: usize, pasted: Option<&str>, trackers: &[Tracker]) -> Option<(usize, String, Row)> {
     let end = draft.char_indices().nth(cursor).map_or(draft.len(), |(i, _)| i);
     let (before, after) = draft.split_at(end);
     let words = before.trim_end();
@@ -107,8 +277,11 @@ fn link_at(draft: &str, cursor: usize, pasted: Option<&str>) -> Option<(usize, S
         return None;
     }
     let url = raw.replacen("http://", "https://", 1);
-    let entry = github::pasted(&url, &url)?.ok()?;
-    github::on_github(&entry.url).then(|| (lead.chars().count(), raw.to_string(), entry))
+    let row = match trackers::pasted(&url, trackers) {
+        Some(ticket) => Row::Ticket(ticket.ok()?),
+        None => Row::Hub(github::pasted(&url, &url)?.ok().filter(|entry| github::on_github(&entry.url))?),
+    };
+    Some((lead.chars().count(), raw.to_string(), row))
 }
 
 fn link_requests(pull: bool) -> [(&'static str, &'static str, &'static str); 3] {
@@ -157,7 +330,7 @@ fn tag_color(entry: &Entry) -> Color32 {
     }
 }
 
-fn glance_meta(number: u64, glance: &Glance, now: i64) -> String {
+fn glance_meta(label: &str, glance: &Glance, now: i64) -> String {
     let age = glance.created.map_or_else(String::new, |at| history::age(now, at).to_lowercase());
     let opened = if age.is_empty() { age } else { format!(" · opened {age}") };
     let comments = match glance.comments {
@@ -165,7 +338,7 @@ fn glance_meta(number: u64, glance: &Glance, now: i64) -> String {
         1 => " · 1 comment".into(),
         n => format!(" · {n} comments"),
     };
-    format!("#{number}{opened}{comments}")
+    format!("{label}{opened}{comments}")
 }
 
 impl App {
@@ -175,7 +348,7 @@ impl App {
     }
 
     pub(super) fn issues_button(&mut self, ui: &mut Ui) {
-        let tip = "Start from an issue or pull request";
+        let tip = if self.core.lock().settings.trackers.is_empty() { "Start from an issue or pull request" } else { "Start from an issue, ticket or pull request" };
         let open = toggle_button(ui, icon::GITHUB_LOGO, tip, "", self.picked().is_some());
         self.hot.insert("issues", open.rect);
         if open.clicked()
@@ -188,6 +361,8 @@ impl App {
     pub(super) fn open_issues(&mut self, ctx: &egui::Context, project: String, dir: String) {
         let cwd = dir.clone();
         let job = Some(spawn_job(ctx, move || github::list(&cwd)));
+        let trackers = self.core.lock().settings.trackers.clone();
+        let desks = Source::ALL.iter().filter_map(|source| trackers.iter().find(|t| t.source == *source)).map(|t| Desk::new(ctx, t.clone())).collect();
         self.issues = Some(Issues {
             project,
             dir,
@@ -195,6 +370,8 @@ impl App {
             sel: 0,
             job,
             list: None,
+            desks,
+            typed: Instant::now(),
             picking: None,
             failed: None,
             only: None,
@@ -213,7 +390,7 @@ impl App {
         self.open_issues(ctx, project, dir.clone());
         if let Some(issues) = &mut self.issues {
             let picked = entry.clone();
-            issues.picking = Some((entry, spawn_job(ctx, move || github::pick(&dir, &picked))));
+            issues.picking = Some((Row::Hub(entry), spawn_job(ctx, move || github::pick(&dir, &picked))));
         }
     }
 
@@ -228,7 +405,7 @@ impl App {
         self.open_issues(ctx, project, dir.clone());
         if let Some(issues) = &mut self.issues {
             let picked = entry.clone();
-            issues.picking = Some((entry, spawn_job(ctx, move || github::pick(&dir, &picked))));
+            issues.picking = Some((Row::Hub(entry), spawn_job(ctx, move || github::pick(&dir, &picked))));
             issues.ask = Some(ask);
         }
     }
@@ -241,6 +418,7 @@ impl App {
     fn start_asked(&mut self, project: &str, picked: Picked, ask: Ask) {
         let (provider, model, effort) = self.choice_for(project);
         let (id, here) = (self.core.new_thread(project, provider, &model, None), picked.here);
+        self.core.use_last_options(&id);
         self.core.edit(&id, |t| {
             t.effort = Some(effort).filter(|e| !e.is_empty());
             (t.title, t.worktree_pending, t.harness.from) = (picked.title, !here, Some(picked.from));
@@ -268,9 +446,13 @@ impl App {
     /// The pick above the message, with a way to drop it.
     pub(super) fn picked_row(&mut self, ui: &mut Ui) {
         let Some((pull, block)) = self.picked().map(|p| (p.from.pull.is_some(), p.block.clone())) else { return };
-        let title = github::parts(&block).into_iter().find_map(|p| if let github::Part::Data { title, .. } = p { Some(title.to_string()) } else { None }).unwrap_or_default();
+        let (kind, title) = github::parts(&block).into_iter().find_map(|p| if let github::Part::Data { kind, title, .. } = p { Some((kind, title.to_string())) } else { None }).unwrap_or_default();
         let glyph = if pull { icon::GIT_PULL_REQUEST } else { icon::GITHUB_LOGO };
-        let (_, drop) = super::composer::attachment_chip(ui, glyph, &title, p().link, &format!("Remove {title}"));
+        let remove = format!("Remove {title}");
+        let (_, drop) = match Source::of_kind(kind) {
+            Some(source) => super::composer::chip(ui, |ui| _ = ui.add(tracker_logo(source, 14.0)), &title, p().link, &remove),
+            None => super::composer::attachment_chip(ui, glyph, &title, p().link, &remove),
+        };
         if drop && let Some(project) = &self.project {
             self.picked.remove(project);
             if self.draft == starter(pull) {
@@ -281,24 +463,28 @@ impl App {
 
     pub(super) fn take_link(&mut self, ui: &Ui, t: Option<&Thread>, edit_id: egui::Id) {
         let Some(t) = t.filter(|t| !t.walled && !t.fixing() && !self.links.contains_key(&t.id) && self.draft_owner.as_ref() == Some(&t.id)) else { return };
-        let Some(dir) = self.core.lock().project(&t.project).map(|p| p.path.clone()) else { return };
+        let Some((dir, mut trackers)) = (|| {
+            let st = self.core.lock();
+            Some((st.project(&t.project)?.path.clone(), st.settings.trackers.clone()))
+        })() else { return };
+        if t.captain.is_some() || t.harness.from.as_ref().is_some_and(|from| from.fork) {
+            trackers.clear();
+        }
         let pasted = ui.input(|i| i.events.iter().find_map(|e| if let egui::Event::Paste(text) = e { Some(text.clone()) } else { None }));
         let end = self.cursor(ui.ctx(), edit_id);
-        let Some((at, raw, entry)) = link_at(&self.draft, end, pasted.as_deref()) else { return };
+        let Some((at, raw, entry)) = link_at(&self.draft, end, pasted.as_deref(), &trackers) else { return };
         if pasted.is_none() && ui.data(|d| d.get_temp::<String>(edit_id.with("plain-link"))).as_ref() == Some(&raw) {
             return;
         }
         self.splice(ui.ctx(), edit_id, at, end, "");
-        let read = Some(read_link(ui.ctx(), &dir, &entry));
+        let read = Some(read_link(ui.ctx(), &dir, &entry, &trackers));
         self.links.insert(t.id.clone(), Link { entry, dir, raw, at, after: self.draft.clone(), read, got: None, own: false, waiting: None, failed: false });
     }
 
     fn drop_link(&mut self, ctx: &egui::Context, id: &str, edit_id: egui::Id) {
         let Some(link) = self.links.remove(id) else { return };
-        let count = self.draft.chars().count();
-        let at = if self.draft == link.after { link.at.min(count) } else { count };
-        let gap = |c: Option<char>| if c.is_none_or(char::is_whitespace) { "" } else { " " };
-        let text = format!("{}{}{}", gap(self.draft.chars().take(at).last()), link.raw, gap(self.draft.chars().nth(at)));
+        let at = link.place(&self.draft);
+        let text = link.spaced(&self.draft, at);
         ctx.data_mut(|d| d.insert_temp(edit_id.with("plain-link"), link.raw));
         self.splice(ctx, edit_id, at, at, &text);
     }
@@ -307,11 +493,11 @@ impl App {
         let Some((id, link)) = t.and_then(|t| Some((t.id.as_str(), self.links.get(&t.id)?))) else { return false };
         let undo = self.draft == link.after && ui.memory(|m| m.has_focus(edit_id))
             && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::COMMAND, Key::Z));
-        let (pull, waiting) = (link.entry.pull, link.waiting.is_some());
-        let title = link.got.as_ref().map_or_else(|| link.entry.title.split('#').next().unwrap_or_default(), |got| got.title.as_str());
+        let (pull, waiting) = (link.entry.pull(), link.waiting.is_some());
+        let title = link.got.as_ref().map_or_else(|| link.entry.title().split('#').next().unwrap_or_default(), |got| got.title.as_str());
         let ink = if link.got.as_ref().is_some_and(|got| got.block.contains("\nState: OPEN\n")) { p().good } else { p().muted };
         let (mut dropped, mut ask, mut fix) = (undo || link.failed, None, false);
-        let fixable = !pull || link.own || self.repo_of(&link.entry.url).is_some();
+        let fixable = !pull || link.own || self.repo_of(link.entry.url()).is_some();
         Frame::new().fill(p().tint).corner_radius(10).inner_margin(Margin { left: 12, right: 6, top: 0, bottom: 0 }).show(ui, |ui| {
             let size = egui::vec2(ui.available_width(), 40.0);
             ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
@@ -321,14 +507,16 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if waiting {
                         blot(ui, 17.0, p().running);
+                    } else if let Group::Tracker(source) = link.entry.group() {
+                        ui.add(tracker_logo(source, 17.0));
                     } else {
                         ui.label(ico(if pull { icon::GIT_PULL_REQUEST } else { icon::RADIO_BUTTON }).size(17.0).color(ink));
                     }
-                    let number = ui.painter().layout_no_wrap(format!("#{}", link.entry.number), egui::FontId::proportional(13.0), p().faint);
+                    let number = ui.painter().layout_no_wrap(link.entry.label(), egui::FontId::proportional(13.0), p().faint);
                     let room = (ui.available_width() - number.size().x - 8.0).max(0.0);
                     ui.scope(|ui| {
                         ui.set_max_width(room);
-                        ui.add(egui::Label::new(RichText::new(title).color(p().text)).truncate()).on_hover_text(&link.entry.url);
+                        ui.add(egui::Label::new(RichText::new(title).color(p().text)).truncate()).on_hover_text(link.entry.url());
                     });
                     ui.label(number);
                 });
@@ -353,14 +541,15 @@ impl App {
             return false;
         }
         if fix {
-            let url = link.entry.url.clone();
+            let url = link.entry.url().to_string();
             self.links.remove(id);
             self.act_on_pull(url, super::pr_helper::PullAct::Fix);
             return false;
         }
         if let Some(request) = ask {
+            let request = if matches!(link.entry, Row::Ticket(_)) { request.replace("this issue", "this ticket") } else { request.to_string() };
             let typed = composer::expand_pastes(self.draft.trim(), &self.pastes);
-            let text = if typed.is_empty() { request.to_string() } else { format!("{request}\n\n{typed}") };
+            let text = if typed.is_empty() { request } else { format!("{request}\n\n{typed}") };
             self.ask_link(id, text, false);
         }
         true
@@ -389,6 +578,10 @@ impl App {
 
     pub(super) fn poll_links(&mut self, ctx: &egui::Context) {
         let (mut ready, mut errors) = (vec![], vec![]);
+        if self.links.is_empty() {
+            return;
+        }
+        let trackers = self.core.lock().settings.trackers.clone();
         for (id, link) in &mut self.links {
             if let Some(result) = link.read.as_ref().and_then(take) {
                 link.read = None;
@@ -404,11 +597,11 @@ impl App {
             if link.waiting.is_some() && link.got.is_some() {
                 ready.push(id.clone());
             } else if link.waiting.is_some() && link.read.is_none() {
-                link.read = Some(read_link(ctx, &link.dir, &link.entry));
+                link.read = Some(read_link(ctx, &link.dir, &link.entry, &trackers));
             }
         }
         for why in errors {
-            self.toast_as(Tone::Bad, format!("{why} The plain link is back in your message."));
+            self.toast_as(Tone::Bad, format!("{}. The plain link is back in your message.", why.trim_end_matches('.')));
         }
         for id in ready {
             self.deliver_link(&id);
@@ -418,7 +611,7 @@ impl App {
     fn deliver_link(&mut self, id: &str) {
         let Some(link) = self.links.get_mut(id) else { return };
         let (Some(picked), Some((text, steer))) = (&link.got, link.waiting.take()) else { return };
-        let message = if text.starts_with('/') { format!("{text}\n\n{}", link.entry.url) } else { format!("{}\n\n{text}", picked.block) };
+        let message = if text.starts_with('/') { format!("{text}\n\n{}", link.entry.url()) } else { format!("{}\n\n{text}", picked.block) };
         let fixing = match self.core.lock().thread(id) {
             Some(t) => t.fixing(),
             None => {
@@ -428,6 +621,7 @@ impl App {
         };
         let images = composer::take_images(Some(id));
         if steer && !fixing && images.is_empty() {
+            self.core.unsnooze(id);
             if let Err(why) = self.core.steer(id, &message) {
                 self.toast_as(Tone::Bad, why);
                 return;
@@ -445,6 +639,7 @@ impl App {
             self.focus_composer = true;
         } else if self.drafts.get(&owner).is_some_and(|(draft, pastes)| text.ends_with(&composer::expand_pastes(draft.trim(), pastes))) {
             self.drafts.remove(&owner);
+            self.desk.forget(id);
         }
     }
 
@@ -457,6 +652,7 @@ impl App {
     fn take_pick(&mut self, project: String, picked: Picked) {
         if self.draft.trim().is_empty() || self.draft == starter(true) || self.draft == starter(false) {
             self.draft = starter(picked.from.pull.is_some()).into();
+            self.caret_at_end = true;
         }
         self.copy_picks.remove(&project);
         (self.worktree, self.second, self.focus_composer) = (!picked.here, None, true);
@@ -473,7 +669,7 @@ impl App {
             match result {
                 Ok(picked) => {
                     if let Some(ask) = issues.ask {
-                        if ask.pull.url == entry.url {
+                        if ask.pull.url == entry.url() {
                             return self.start_asked(&issues.project, picked, ask);
                         }
                         self.select_project(issues.project.clone());
@@ -489,14 +685,37 @@ impl App {
                 Err(why) => issues.failed = Some((entry, why)),
             }
         }
-        let listing = issues.list.as_ref().and_then(|l| l.as_ref().ok()).cloned().unwrap_or_default();
         let needle = issues.query.trim().to_lowercase();
-        let shown = |e: &Entry| issues.only.is_none_or(|pull| e.pull == pull) && matches(e, &needle);
-        let (mut rows, mut refused) = (vec![], None);
-        match github::pasted(&issues.query, &listing.url) {
-            Some(Ok(link)) => rows.push(listing.entries.iter().find(|e| e.url == link.url).cloned().unwrap_or(link)),
+        let listing = issues.list.as_ref().and_then(|l| l.as_ref().ok()).cloned().unwrap_or_default();
+        let trackers: Vec<Tracker> = issues.desks.iter().map(|desk| desk.tracker.clone()).collect();
+        let (mut rows, mut refused, mut linked) = (vec![], None, true);
+        match trackers::pasted(&issues.query, &trackers) {
+            Some(Ok(link)) => {
+                let mine = issues.desks.iter().flat_map(|desk| desk.rows("")).find(|t| t.key == link.key && t.url.starts_with(&link.url));
+                rows.push(Row::Ticket(mine.unwrap_or(link)));
+            }
             Some(Err(why)) => refused = Some(why),
-            None => rows.extend(listing.entries.iter().filter(|e| shown(e)).cloned()),
+            None => match github::pasted(&issues.query, &listing.url) {
+                Some(Ok(link)) => rows.push(Row::Hub(listing.entries.iter().find(|e| e.url == link.url).cloned().unwrap_or(link))),
+                Some(Err(why)) => refused = Some(why),
+                None => linked = false,
+            },
+        }
+        let hub = !matches!(issues.only, Some(Group::Tracker(_)));
+        let (mut waiting, mut troubles) = (hub && issues.list.is_none(), vec![]);
+        if !linked {
+            if hub {
+                rows.extend(listing.entries.iter().filter(|e| matches(e, &needle)).cloned().map(Row::Hub).filter(|row| issues.only.is_none_or(|only| only == row.group())));
+                troubles.extend(issues.list.as_ref().and_then(|l| l.as_ref().err()).map(|why| (None, why.clone())));
+            }
+            for desk in &mut issues.desks {
+                desk.work(ctx, &needle, issues.typed);
+                if issues.only.is_none_or(|only| only == desk.group()) {
+                    rows.extend(desk.rows(&needle).into_iter().map(Row::Ticket));
+                    troubles.extend(desk.trouble(&needle).map(|why| (Some(desk.tracker.source), why)));
+                    waiting |= desk.waiting(&needle);
+                }
+            }
         }
         let count = rows.len();
         let (mut down, mut up, mut enter, mut leave) = (false, false, false, false);
@@ -510,7 +729,10 @@ impl App {
             issues.sel = (issues.sel + usize::from(down) + if up { count - 1 } else { 0 }) % count;
         }
         let mut chosen = rows.get(issues.sel).filter(|_| enter).cloned();
-        let (mut sign_in, mut again, mut both) = (false, false, false);
+        let (mut sign_in, mut again, mut settings, mut both) = (false, None, false, false);
+        let tabs: Vec<(Option<Group>, &str)> = std::iter::once((None, "All"))
+            .chain([Group::Issues, Group::Pulls].into_iter().chain(issues.desks.iter().map(Desk::group)).map(|group| (Some(group), group.name())))
+            .collect();
         let width = (ctx.content_rect().width() - 80.0).clamp(280.0, FULL);
         let wide = width >= WIDE;
         let height = (ctx.content_rect().height() - 320.0).clamp(BODY, 400.0);
@@ -523,23 +745,24 @@ impl App {
             Frame::new().inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
                 let edit = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
                     leave |= toggle_button(ui, icon::X, "Close issue picker", "", false).clicked();
-                    if wide && choice(ui, &mut issues.only, &[(None, "All"), (Some(false), "Issues"), (Some(true), "Pull requests")]) {
+                    if wide && choice(ui, &mut issues.only, &tabs) {
                         issues.sel = 0;
                     }
                     ui.add(text_field(egui::TextEdit::singleline(&mut issues.query)).id(egui::Id::new(FIELD))
-                        .hint_text("Search issues and pull requests or paste a link").desired_width(f32::INFINITY))
+                        .hint_text("Search or paste a link").desired_width(f32::INFINITY))
                 }).inner;
                 if ui.memory(|m| m.focused().is_none()) {
                     edit.request_focus();
                 }
                 if edit.changed() {
-                    (issues.sel, issues.failed) = (0, None);
+                    (issues.sel, issues.failed, issues.typed) = (0, None, Instant::now());
                 }
             });
             let line = ui.cursor();
             ui.painter().hline(line.x_range(), line.min.y, Stroke::new(1.0, p().line));
-            let loading = issues.list.is_none() && issues.picking.is_none() && issues.failed.is_none();
-            let split = wide && (loading || !rows.is_empty() && issues.picking.is_none() && issues.failed.is_none() && issues.list.as_ref().is_some_and(Result::is_ok));
+            let free = issues.picking.is_none() && issues.failed.is_none() && refused.is_none();
+            let loading = free && rows.is_empty() && waiting;
+            let split = wide && free && (loading || !rows.is_empty());
             let list_width = if split { width * LIST / FULL } else { width };
             let top = ui.cursor().min;
             let listed = ui.allocate_ui_with_layout(egui::vec2(list_width, BODY), Layout::top_down(Align::Min), |ui| {
@@ -549,28 +772,35 @@ impl App {
                 let quiet = |ui: &mut Ui, text: &str| {
                     Frame::new().inner_margin(Margin::symmetric(8, 8)).show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).color(p().muted)).wrap()));
                 };
-                let failed = issues.failed.as_ref().map(|(_, why)| why.clone()).or_else(|| issues.list.as_ref().and_then(|l| l.as_ref().err().cloned()));
-                if let Some(why) = failed {
+                let mut mend = |ui: &mut Ui, source: Option<Source>, why: &str| {
+                    if why == github::SIGNED_OUT {
+                        sign_in |= ui.add(secondary_button("Sign in from the terminal")).clicked();
+                    } else if needs_key(why) {
+                        settings |= ui.add(secondary_button("Settings")).clicked();
+                    } else if icon_pill_button(ui, icon::ARROWS_CLOCKWISE, "Try again", "Try again").clicked() {
+                        again = Some(source);
+                    }
+                };
+                let failed = issues.failed.as_ref().map(|(row, why)| (if let Row::Ticket(t) = row { Some(t.source) } else { None }, why.clone()));
+                let failed = failed.or_else(|| troubles.first().filter(|_| rows.is_empty() && troubles.len() == 1 && !waiting).cloned());
+                if let Some((source, why)) = failed {
                     Frame::new().inner_margin(Margin { left: 4, right: 4, top: 12, bottom: 0 }).show(ui, |ui| {
-                        error_state_with(ui, "Could not load issues", &why, |ui| {
-                            if why == github::SIGNED_OUT {
-                                sign_in = ui.add(secondary_button("Sign in from the terminal")).clicked();
-                            } else {
-                                again = icon_pill_button(ui, icon::ARROWS_CLOCKWISE, "Try again", "Try again").clicked();
-                            }
-                        });
+                        let (title, detail) = if source.is_some() { (why.as_str(), "") } else { ("Could not load issues", why.as_str()) };
+                        error_state_with(ui, title, detail, |ui| mend(ui, source, &why));
                     });
-                } else if let Some((entry, _)) = &issues.picking {
-                    quiet(ui, &format!("Reading #{}…", entry.number));
-                } else if issues.list.is_none() {
+                } else if let Some((row, _)) = &issues.picking {
+                    quiet(ui, &format!("Reading {}…", row.label()));
+                } else if let Some(why) = &refused {
+                    quiet(ui, why);
+                } else if loading {
                     let skeleton = Skeleton::new(ui, ui.id().with("issues-loading"));
                     egui::ScrollArea::vertical().id_salt("issue-rows").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        for pull in [false, true].into_iter().filter(|pull| issues.only.is_none_or(|only| only == *pull)) {
+                        for group in tabs.iter().filter_map(|(group, _)| *group).filter(|group| issues.only.is_none_or(|only| only == *group)) {
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 ui.add_space(8.0);
-                                ui.label(RichText::new(if pull { "Pull requests" } else { "Issues" }).size(12.0).color(p().muted));
+                                ui.label(RichText::new(group.name()).size(12.0).color(p().muted));
                             });
                             ui.add_space(4.0);
                             for fraction in [0.76, 0.57, 0.68] {
@@ -588,44 +818,54 @@ impl App {
                             }
                         }
                     });
-                } else if let Some(why) = &refused {
-                    quiet(ui, why);
-                } else if listing.entries.is_empty() && needle.is_empty() {
+                } else if rows.is_empty() && troubles.is_empty() {
                     Frame::new().inner_margin(Margin::symmetric(8, 16)).show(ui, |ui| {
-                        empty_state(
-                            ui,
-                            icon::CHECK_CIRCLE,
-                            &format!("Nothing open in {}", listing.repo),
-                            "Paste a link to use a closed one.",
-                            None,
-                        );
-                    });
-                } else if rows.is_empty() {
-                    Frame::new().inner_margin(Margin::symmetric(8, 16)).show(ui, |ui| {
-                        empty_state(ui, icon::MAGNIFYING_GLASS, "No matches", "Try another search or paste a link.", None);
+                        if !needle.is_empty() || hub && !listing.entries.is_empty() {
+                            empty_state(ui, icon::MAGNIFYING_GLASS, "No matches", "Try another search or paste a link.", None);
+                        } else if hub {
+                            empty_state(
+                                ui,
+                                icon::CHECK_CIRCLE,
+                                &format!("Nothing open in {}", listing.repo),
+                                "Paste a link to use a closed one.",
+                                None,
+                            );
+                        } else {
+                            empty_state(ui, icon::CHECK_CIRCLE, "No open tickets assigned to you", "", None);
+                        }
                     });
                 } else {
                     egui::ScrollArea::vertical().id_salt("issue-rows").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         let mut heading = None;
                         for (i, entry) in rows.iter().enumerate() {
-                            if heading != Some(entry.pull) {
-                                heading = Some(entry.pull);
+                            if heading != Some(entry.group()) {
+                                heading = Some(entry.group());
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
                                     ui.add_space(8.0);
-                                    ui.label(RichText::new(if entry.pull { "Pull requests" } else { "Issues" }).size(12.0).color(p().muted));
+                                    ui.label(RichText::new(entry.group().name()).size(12.0).color(p().muted));
                                 });
                                 ui.add_space(4.0);
                             }
-                            let row = row_of(ui, ISSUE_ROW_HEIGHT, &entry.title, i == issues.sel, 0.0, |ui| {
-                                ui.label(RichText::new(format!("#{}", entry.number)).font(mono(12.0)).color(p().muted));
+                            let label = entry.label();
+                            let row = row_of(ui, ISSUE_ROW_HEIGHT, entry.title(), i == issues.sel, 0.0, |ui| {
+                                let number = RichText::new(&label).font(mono(12.0)).color(p().muted);
+                                if let Row::Hub(_) = entry {
+                                    ui.label(number.clone());
+                                }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if !entry.tag.is_empty() && ui.available_width() > 200.0 {
-                                        ui.add(egui::Label::new(RichText::new(&entry.tag).size(12.0).color(tag_color(entry))).truncate());
+                                    match entry {
+                                        Row::Hub(entry) if !entry.tag.is_empty() && ui.available_width() > 200.0 => {
+                                            ui.add(egui::Label::new(RichText::new(&entry.tag).size(12.0).color(tag_color(entry))).truncate());
+                                        }
+                                        Row::Hub(_) => {}
+                                        Row::Ticket(_) => {
+                                            ui.label(number);
+                                        }
                                     }
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                        ui.add(egui::Label::new(RichText::new(&entry.title).color(p().text)).truncate());
+                                        ui.add(egui::Label::new(RichText::new(entry.title()).color(p().text)).truncate());
                                     });
                                 });
                             });
@@ -635,12 +875,22 @@ impl App {
                             if i == issues.sel && (down || up) {
                                 row.scroll_to_me(None);
                             }
-                            let row = row.on_hover_text(format!("#{} {}  {}", entry.number, entry.title, entry.tag));
+                            let tag = if let Row::Hub(entry) = entry { entry.tag.as_str() } else { "" };
+                            let row = row.on_hover_text(format!("{label} {}  {tag}", entry.title()).trim_end());
                             if row.double_clicked() || row.clicked() && !split {
                                 chosen = Some(entry.clone());
                             } else if row.clicked() {
                                 issues.sel = i;
                             }
+                        }
+                        for (source, why) in &troubles {
+                            ui.push_id(source.map(Source::name), |ui| {
+                                Frame::new().inner_margin(Margin::symmetric(8, 12)).show(ui, |ui| {
+                                    ui.add(egui::Label::new(RichText::new(why).color(p().text)).wrap());
+                                    ui.add_space(8.0);
+                                    mend(ui, *source, why);
+                                });
+                            });
                         }
                     });
                 }
@@ -650,9 +900,6 @@ impl App {
                 return;
             }
             let entry = rows.get(issues.sel);
-            if !loading && entry.is_none() {
-                return;
-            }
             let height = listed.response.rect.height();
             let left = top.x + list_width;
             ui.painter().vline(left, top.y..=top.y + height, Stroke::new(1.0, p().line));
@@ -662,7 +909,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         ui.add_enabled(false, primary_button("Start on this"));
-                        if issues.only != Some(true) {
+                        if issues.only != Some(Group::Pulls) {
                             ui.add_enabled(false, secondary_button("Try two"));
                         }
                     });
@@ -680,27 +927,30 @@ impl App {
                     if ui.add(primary_button("Start on this")).clicked() {
                         chosen = Some(entry.clone());
                     }
-                    if !entry.pull && ui.add(secondary_button("Try two")).on_hover_text("Ask two models and keep the better answer").clicked() {
+                    if !entry.pull() && ui.add(secondary_button("Try two")).on_hover_text("Ask two models and keep the better answer").clicked() {
                         (chosen, both) = (Some(entry.clone()), true);
                     }
                 });
                 ui.add_space(8.0);
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    egui::ScrollArea::vertical().id_salt(("issue-glance", &entry.url)).auto_shrink([false, false]).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(&entry.title).font(medium(15.0)).color(p().text)).wrap());
+                    egui::ScrollArea::vertical().id_salt(("issue-glance", entry.url())).auto_shrink([false, false]).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(entry.title()).font(medium(15.0)).color(p().text)).wrap());
                         ui.add_space(4.0);
-                        match issues.glances.get(&entry.url) {
+                        match issues.glances.get(entry.url()) {
                             Some(Ok(glance)) => {
-                                ui.label(RichText::new(glance_meta(entry.number, glance, crate::core::unix_now())).size(12.0).color(p().faint));
+                                ui.label(RichText::new(glance_meta(&entry.label(), glance, crate::core::unix_now())).size(12.0).color(p().faint));
                                 ui.add_space(12.0);
-                                let body = if glance.body.is_empty() { "No description." } else { &glance.body };
-                                ui.add(egui::Label::new(RichText::new(body).color(p().muted)).wrap());
+                                if glance.body.is_empty() {
+                                    ui.label(RichText::new("No description.").color(p().muted));
+                                } else {
+                                    super::pr_helper::rich(ui, &mut self.side_md, &format!("glance-{}", entry.url()), &glance.body);
+                                }
                             }
                             Some(Err(why)) => {
                                 ui.add_space(8.0);
                                 ui.add(egui::Label::new(RichText::new(why).color(p().muted)).wrap());
                             }
-                            None => glance_loading(ui, Skeleton::new(ui, ui.id().with(("glance-loading", &entry.url)))),
+                            None => glance_loading(ui, Skeleton::new(ui, ui.id().with(("glance-loading", entry.url())))),
                         }
                     });
                 });
@@ -714,25 +964,33 @@ impl App {
         }
         if wide
             && issues.glancing.is_none()
-            && let Some(entry) = rows.get(issues.sel).filter(|e| !issues.glances.contains_key(&e.url))
+            && let Some(row) = rows.get(issues.sel).filter(|row| !issues.glances.contains_key(row.url()))
         {
-            let (cwd, wanted) = (issues.dir.clone(), entry.clone());
-            issues.glancing = Some((entry.url.clone(), spawn_job(ctx, move || github::glance(&cwd, &wanted))));
+            issues.glancing = Some((row.url().to_string(), read_row(ctx, &issues.dir, row, &trackers, github::glance, trackers::glance)));
         }
-        if again {
-            match issues.failed.take() {
-                Some((entry, _)) => chosen = Some(entry),
-                None => return self.open_issues(ctx, issues.project, issues.dir),
+        if let Some(source) = again {
+            match (issues.failed.take(), source) {
+                (Some((row, _)), _) => chosen = Some(row),
+                (None, None) => return self.open_issues(ctx, issues.project, issues.dir),
+                (None, Some(source)) => {
+                    if let Some(desk) = issues.desks.iter_mut().find(|desk| desk.tracker.source == source) {
+                        *desk = Desk::new(ctx, desk.tracker.clone());
+                    }
+                }
             }
         }
-        if let Some(entry) = chosen.filter(|_| issues.picking.is_none()) {
-            let (cwd, wanted) = (issues.dir.clone(), entry.clone());
-            issues.picking = Some((entry, spawn_job(ctx, move || github::pick(&cwd, &wanted))));
+        if let Some(row) = chosen.filter(|_| issues.picking.is_none()) {
+            let job = read_row(ctx, &issues.dir, &row, &trackers, github::pick, trackers::pick);
+            issues.picking = Some((row, job));
             (issues.failed, issues.both) = (None, both);
         }
         if sign_in {
             self.terminal_cmd = Some("gh auth login".into());
             self.open_terminal_drawer();
+            return;
+        }
+        if settings {
+            self.open_tickets();
             return;
         }
         if !leave && !modal.backdrop_response.clicked() {
@@ -748,17 +1006,17 @@ mod tests {
     #[test]
     fn a_glance_says_when_it_was_opened_and_how_much_was_said() {
         let glance = Glance { body: String::new(), created: Some(1_000), comments: 3 };
-        assert_eq!(glance_meta(42, &glance, 1_000 + 2 * 86_400), "#42 · opened 2 days ago · 3 comments");
-        assert_eq!(glance_meta(7, &Glance::default(), 5_000), "#7");
+        assert_eq!(glance_meta("#42", &glance, 1_000 + 2 * 86_400), "#42 · opened 2 days ago · 3 comments");
+        assert_eq!(glance_meta("#7", &Glance::default(), 5_000), "#7");
     }
 
     #[test]
     fn a_link_is_taken_only_when_it_is_whole_and_outside_code() {
         let url = "https://github.com/acme/web/pull/398";
-        let pasted = |draft: &str, text: &str| link_at(draft, draft.chars().count(), Some(text)).map(|(at, raw, entry)| (at, raw, entry.pull, entry.number));
-        assert_eq!(pasted(url, url), Some((0, url.into(), true, 398)));
+        let pasted = |draft: &str, text: &str| link_at(draft, draft.chars().count(), Some(text), &[]).map(|(at, raw, entry)| (at, raw, entry.pull(), entry.label()));
+        assert_eq!(pasted(url, url), Some((0, url.into(), true, "#398".into())));
         let deep = "https://github.com/acme/web/issues/412#issuecomment-9";
-        assert_eq!(pasted(&format!("é see {deep}\n"), &format!("{deep}\n")), Some((6, deep.into(), false, 412)));
+        assert_eq!(pasted(&format!("é see {deep}\n"), &format!("{deep}\n")), Some((6, deep.into(), false, "#412".into())));
         let fenced = format!("```\n{url}");
         let inline = format!("run `gh pr view {url}");
         let command = format!("/review {url}");
@@ -770,9 +1028,9 @@ mod tests {
         for other in ["https://gitlab.com/acme/web/pull/3", "https://github.com/acme/web", "https://github.com/acme/web/pull/next"] {
             assert_eq!(pasted(other, other), None, "{other}");
         }
-        assert!(link_at(&format!("{url}x"), url.len(), Some(url)).is_none());
-        assert!(link_at(url, url.len(), None).is_none(), "a number still being typed stays text");
-        assert!(link_at(&format!("{url} "), url.len() + 1, None).is_some());
+        assert!(link_at(&format!("{url}x"), url.len(), Some(url), &[]).is_none());
+        assert!(link_at(url, url.len(), None, &[]).is_none(), "a number still being typed stays text");
+        assert!(link_at(&format!("{url} "), url.len() + 1, None, &[]).is_some());
     }
 
     #[test]
@@ -856,7 +1114,7 @@ mod tests {
     const PULL: &str = "https://github.com/acme/web/pull/398";
 
     fn found() -> Picked {
-        let from = crate::state::BranchFrom { name: "topic".into(), pull: Some(398), fork: false, url: PULL.into() };
+        let from = crate::state::BranchFrom { name: "topic".into(), pull: Some(398), fork: false, url: PULL.into(), ticket: String::new() };
         Picked { title: "Open settings".into(), block: github::block("pull", "#398 Open settings", "the description", 1_000), from, here: false }
     }
 
@@ -971,7 +1229,7 @@ mod tests {
         let core = dir.core();
         let project = core.open_project(dir.0.to_str().unwrap());
         let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
-        let from = crate::state::BranchFrom { name: "topic".into(), pull: Some(42), fork: false, url: "https://github.com/team/repo/pull/42".into() };
+        let from = crate::state::BranchFrom { name: "topic".into(), pull: Some(42), fork: false, url: "https://github.com/team/repo/pull/42".into(), ticket: String::new() };
         app.project = Some(project.clone());
         app.sync_draft();
         for here in [true, false] {
@@ -997,7 +1255,7 @@ mod tests {
         app.draft = "Mine.".into();
         let url = "https://github.com/team/repo/pull/42".to_string();
         let pull = crate::git::Pr { number: 42, url: url.clone(), head: "abc".into(), branch: "topic".into(), base: "main".into(), state: "OPEN".into(), ..Default::default() };
-        let from = crate::state::BranchFrom { name: "topic".into(), pull: Some(42), fork: false, url };
+        let from = crate::state::BranchFrom { name: "topic".into(), pull: Some(42), fork: false, url, ticket: String::new() };
         let told = Arc::new(Mutex::new(None));
         let heard = told.clone();
         let finding: Started = Box::new(move |id| *heard.lock().unwrap() = Some(id));

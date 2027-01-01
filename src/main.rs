@@ -1,5 +1,6 @@
 mod ui;
 mod agy;
+mod asked;
 mod chats;
 mod claude;
 mod codex;
@@ -20,16 +21,22 @@ mod mac;
 mod machine;
 mod mcp;
 mod memory;
+mod options;
 mod remote;
 mod gate;
 mod graph;
+mod search;
+mod keychain;
 mod skills;
 mod state;
 mod store;
 mod terminal;
 mod theme;
+mod tools;
+mod trackers;
 mod update;
 mod usage_log;
+mod viewed;
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -106,7 +113,8 @@ fn main() -> eframe::Result {
             let store = store::Store::open(dir.clone());
             let lock = store.lock()?;
             let started = std::time::SystemTime::now();
-            let core = core::Core::new(store, move || ctx.request_repaint_after(std::time::Duration::from_millis(33)));
+            let core = core::Core::new(store, move || ui::wake(&ctx));
+            ui::watch_quit(&cc.egui_ctx, &core);
             let cleanup = core.clone();
             std::thread::spawn(move || {
                 cleanup.reconcile_storage(started);

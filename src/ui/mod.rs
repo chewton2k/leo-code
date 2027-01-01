@@ -6,41 +6,54 @@ use crate::update::{self, Outcome};
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, Sense, Stroke, Ui};
 use egui_phosphor::regular as icon;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 mod agents;
 pub(crate) use agents::{activity as agent_activity, classify as agent_classify};
 mod avatar;
-pub(crate) use avatar::find as project_icon;
+mod beside;
+pub(crate) use avatar::{blocks_picture, find as project_icon};
 use avatar::{login_face, person};
 mod captains;
 mod carry;
 mod changes;
+mod chart;
 mod checks;
 mod opinion;
 mod compare;
 mod composer;
 mod details;
 mod diff;
+mod drafts;
+mod draw;
+mod drawing;
 mod environments;
 mod git_history;
 mod history;
+pub(crate) use drawing::diagram_svg;
 pub(crate) use history::past_matches;
 mod schedules;
 mod keys;
 mod import;
 mod issues;
+mod later;
 mod limits;
+mod lines;
 mod lists;
 mod spend;
 mod task;
 mod media;
 mod nav;
-pub(crate) use media::{PAGE_CAP as MEDIA_PAGE_CAP, file_refs as media_file_refs, resolve as media_resolve};
+pub(crate) use later::{DATED, date as short_date, evening, when as later_when};
+pub(crate) use media::{PAGE_CAP as MEDIA_PAGE_CAP, file_refs as media_file_refs, is_picture, resolve as media_resolve};
 mod palette;
 mod picker;
+mod peek;
+mod peers;
+mod pictures;
+mod popout;
 mod preview;
 mod pr_helper;
 mod remote_view;
@@ -50,16 +63,20 @@ mod shells;
 mod ship;
 mod activity;
 mod animals;
+mod anywhere;
 mod sections;
 mod selection;
 mod settings;
 mod setup;
 #[cfg(not(test))]
 pub(crate) use settings::check_signed_in;
+pub(crate) use spend::used_lines;
 mod side_chat;
 mod sidebar;
 mod overview;
 mod sky;
+mod spelling;
+mod suggest;
 pub(crate) use sky::{render as sky_render, scene as sky_scene};
 mod sprites;
 pub(crate) use sprites::web_art;
@@ -67,18 +84,24 @@ mod syntax;
 mod thread;
 pub(crate) use thread::code_fence;
 pub(crate) use thread::{JOB_CARD, even_pace_left, job_fix_prompt, job_helpers, job_verdict};
+mod tickets;
 mod toast;
+mod updates;
+mod tools;
 mod usage;
+mod visit;
 mod widgets;
 
 use agents::Overview;
 use keys::{Action, Bound, Keys, SHORTCUTS};
+use picker::Approve;
 use settings::*;
 use toast::{Toast, ToastAction, Tone};
 pub(crate) use widgets::tilde;
 pub use widgets::*;
 
 type Job<T> = Arc<Mutex<Option<T>>>;
+type Trial<T, E> = Option<(Arc<std::sync::atomic::AtomicBool>, Job<Result<T, E>>)>;
 type GitJob = (String, egui::Id, Option<String>, Job<Result<String, String>>);
 type Conflicts = Arc<Mutex<Option<(egui::Id, Vec<String>)>>>;
 
@@ -93,6 +116,11 @@ struct UpdateWatch {
     check: mpsc::SyncSender<bool>,
     results: mpsc::Receiver<UpdateState>,
     state: UpdateState,
+}
+
+enum Leaving {
+    Quit,
+    Restart(PathBuf),
 }
 
 #[derive(Default)]
@@ -144,6 +172,7 @@ pub struct App {
     seeded_choice: Option<(String, Option<composer::Choice>)>,
     seeded_worktree: Option<(String, bool)>,
     copy_picks: HashMap<String, bool>,
+    approval_picks: HashMap<String, bool>,
     own_choice: Option<composer::Choice>,
     /// ⌃O: thinking rows and expanded tool output. Per session, not a setting.
     details: bool,
@@ -153,6 +182,10 @@ pub struct App {
     draft_owner: Option<String>,
     /// Large pastes shown as chips in the draft, chip text to full text; expanded on send.
     pastes: HashMap<String, String>,
+    desk: drafts::Desk,
+    spell: spelling::Speller,
+    effort_pick: Option<(String, composer::Choice, Instant)>,
+    effort_note: Option<(egui::Id, &'static str, Instant)>,
     side_draft: String,
     side_drafts: HashMap<String, (String, HashMap<String, String>)>,
     side_draft_owner: Option<String>,
@@ -165,7 +198,8 @@ pub struct App {
     in_side_chat: bool,
     selection_bar: Option<selection::SelectionBar>,
     selection_press: Option<egui::Pos2>,
-    image_previews: HashMap<PathBuf, composer::ImagePreview>,
+    image_previews: HashMap<(PathBuf, u32), composer::ImagePreview>,
+    sketch: Option<draw::Sketch>,
     shown_files: HashMap<(String, PathBuf), media::Card>,
     media_viewer: Option<media::Viewer>,
     provider: Provider,
@@ -185,6 +219,7 @@ pub struct App {
     project_review: Option<(String, String)>,
     review_cli: HashMap<Provider, (Instant, String, bool)>,
     review_notes: Option<(String, String, Vec<diff::DiffNote>)>,
+    sound_job: Option<Job<Option<String>>>,
     settings_search: String,
     show_shortcuts: bool,
     /// Command palette: (query, selected row) while open.
@@ -193,6 +228,8 @@ pub struct App {
     palette_leaving: Option<palette::Palette>,
     import: Option<import::Import>,
     issues: Option<issues::Issues>,
+    tickets: tickets::Tickets,
+    tools: tools::Tools,
     /// Project -> the issue or pull request its next thread starts from.
     picked: HashMap<String, crate::github::Picked>,
     links: HashMap<String, issues::Link>,
@@ -202,13 +239,18 @@ pub struct App {
     default_seen: (String, String),
     row_fields: (bool, bool, bool),
     pinned_at: Option<(String, Instant)>,
+    jump: sidebar::Jump,
     settle_job: Option<Job<Vec<String>>>,
+    icon_job: Option<Job<Result<(), String>>>,
+    folder_drag: carry::FolderDrag,
     move_ask: Option<carry::MoveAsk>,
+    snoozing: later::Snoozing,
     move_job: Option<Job<Result<crate::core::moves::Moved, String>>>,
     /// Turn last viewed per thread this session; a finished turn beyond it is unread.
     seen_turn: std::collections::HashMap<String, u64>,
     toasts: Vec<Toast>,
     seen_busy: std::collections::HashSet<String>,
+    seen_going: HashSet<String>,
     seen_stopping: HashSet<String>,
     seen_waiting: std::collections::HashSet<String>,
     watch_sig: Option<(u64, usize, bool, bool)>,
@@ -222,6 +264,7 @@ pub struct App {
     active_at: Instant,
     agents_busy: bool,
     listed: Option<Arc<sidebar::SidebarList>>,
+    left_files: Option<(String, Job<Result<usize, ()>>)>,
     changes_job: Option<(String, Job<Result<crate::git::ChangeView, String>>)>,
     git_job: Option<GitJob>,
     review: diff::Review,
@@ -232,6 +275,7 @@ pub struct App {
     shipped: Option<ship::Shipped>,
     conflicts: Conflicts,
     second: Option<(Provider, String, String)>,
+    second_picks: Option<(String, crate::options::Picks)>,
     compare: Option<compare::Compare>,
     captain_form: Option<captains::Form>,
     review_page: Option<review::ReviewPage>,
@@ -242,14 +286,18 @@ pub struct App {
     providers: Option<ProviderChecks>,
     signed_in: [bool; Provider::ALL.len()],
     terminal_cmd: Option<String>,
+    terminal_text: Option<shells::Typed>,
     recheck_on_terminal_exit: bool,
     turned_on: [bool; Provider::ALL.len()],
     extras: overview::Extras,
     update_wanted: bool,
+    programs: updates::Updates,
     auth_shells: HashSet<u64>,
+    sign_in: composer::SignIn,
     recheck_providers_due: bool,
     first_run: thread::FirstRun,
     focus_composer: bool,
+    caret_at_end: bool,
     escape_text_edit: Option<egui::Id>,
     models_requested: bool,
     editor: changes::CodeEditor,
@@ -261,6 +309,7 @@ pub struct App {
     expanded: HashSet<String>,
     tools_open: bool,
     tools_hidden: bool,
+    visit: visit::Visit,
     tool_toggles: HashMap<String, bool>,
     compact_sidebar: bool,
     slots: Vec<carry::Slot>,
@@ -272,6 +321,7 @@ pub struct App {
     child_lines: HashMap<String, thread::ChildLine>,
     /// ⇧⌘F: the open find-in-thread bar.
     find: Option<thread::Find>,
+    find_next: Option<(String, String, String)>,
     prompt_step: Option<bool>,
     /// Active or recently finished workers of the focused lead that edited the same files.
     overlaps: Vec<thread::Overlap>,
@@ -291,6 +341,7 @@ pub struct App {
     git_history: git_history::GitHistory,
     repos: repos::Repos,
     quitting: bool,
+    leaving: Option<Leaving>,
     quit_shortcut: QuitShortcut,
     first_frame: bool,
     /// What the last frame showed, and the thread picked since then that is still loading.
@@ -311,11 +362,15 @@ pub struct App {
     diag: Diag,
     keys: Keys,
     recording: Option<Action>,
+    anywhere: anywhere::Anywhere,
     environments: environments::Panel,
     remote_ui: remote_view::RemoteUi,
     rebind_refused: Option<String>,
     rule_offers: HashMap<String, thread::RuleOffer>,
     nav: nav::Nav,
+    popout: Option<popout::Popout>,
+    beside: Option<beside::Beside>,
+    in_beside: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -410,7 +465,7 @@ impl App {
         let settings = st.settings.clone();
         let folds = st.folds.clone();
         let thread = st.threads.iter().rev().find(|t| {
-            t.parent.is_none() && !t.is_side_chat() && !t.archived && !t.settled && st.project(&t.project).is_some_and(|p| !p.archived)
+            t.parent.is_none() && !t.is_side_chat() && !t.archived && !t.settled && t.snooze.is_none() && !State::is_captain_lead(t) && st.place(t).is_some_and(|(_, closed)| !closed)
         });
         let project = thread.map(|t| t.project.clone()).or_else(|| st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone()));
         let thread = thread.map(|t| t.id.clone());
@@ -419,6 +474,7 @@ impl App {
         let mut app = App {
             keys: Keys::new(&settings.shortcuts),
             recording: None,
+            anywhere: anywhere::Anywhere::new(&settings.shortcuts),
             environments: Default::default(),
             remote_ui: Default::default(),
             rebind_refused: None,
@@ -435,11 +491,16 @@ impl App {
             seeded_choice: None,
             seeded_worktree: None,
             copy_picks: HashMap::new(),
+            approval_picks: HashMap::new(),
             own_choice: None,
             details: false,
             draft: String::new(),
             drafts: Default::default(),
             pastes: Default::default(),
+            desk: Default::default(),
+            spell: Default::default(),
+            effort_pick: None,
+            effort_note: None,
             side_draft: String::new(),
             side_drafts: Default::default(),
             side_draft_owner: None,
@@ -453,6 +514,7 @@ impl App {
             selection_bar: None,
             selection_press: None,
             image_previews: Default::default(),
+            sketch: None,
             shown_files: Default::default(),
             media_viewer: None,
             provider: settings.provider(),
@@ -473,18 +535,24 @@ impl App {
             project_review: None,
             review_cli: Default::default(),
             review_notes: None,
+            sound_job: None,
             settings_search: String::new(),
             show_shortcuts: false,
             palette: None,
             palette_leaving: None,
             import: None,
             issues: None,
+            tickets: Default::default(),
+            tools: Default::default(),
             picked: HashMap::new(),
             links: HashMap::new(),
             cloning: None,
             sidebar_hidden: false,
             settle_job: None,
+            icon_job: None,
+            folder_drag: Default::default(),
             move_ask: None,
+            snoozing: Default::default(),
             move_job: None,
             seen_turn,
             zoom: 1.0,
@@ -492,8 +560,10 @@ impl App {
             compact_sidebar: settings.compact_sidebar,
             slots: vec![],
             pinned_at: None,
+            jump: Default::default(),
             toasts: Vec::new(),
             seen_busy: Default::default(),
+            seen_going: Default::default(),
             seen_stopping: HashSet::new(),
             seen_waiting: Default::default(),
             watch_sig: None,
@@ -507,6 +577,7 @@ impl App {
             active_at: Instant::now(),
             agents_busy: false,
             listed: None,
+            left_files: None,
             changes_job: None,
             git_job: None,
             review: Default::default(),
@@ -517,6 +588,7 @@ impl App {
             shipped: None,
             conflicts: Default::default(),
             second: None,
+            second_picks: None,
             compare: None,
             captain_form: None,
             bar: None,
@@ -526,14 +598,18 @@ impl App {
             providers: Default::default(),
             signed_in: [false; Provider::ALL.len()],
             terminal_cmd: None,
+            terminal_text: None,
             recheck_on_terminal_exit: false,
             turned_on: [false; Provider::ALL.len()],
             extras: Default::default(),
             update_wanted: false,
+            programs: Default::default(),
             auth_shells: Default::default(),
+            sign_in: Default::default(),
             recheck_providers_due: false,
             first_run: Default::default(),
             focus_composer: true,
+            caret_at_end: false,
             escape_text_edit: None,
             models_requested: false,
             editor: Default::default(),
@@ -545,6 +621,7 @@ impl App {
             expanded: HashSet::new(),
             tools_open: settings.tools_open,
             tools_hidden: settings.tools_hidden,
+            visit: Default::default(),
             tool_toggles: folds,
             md: Default::default(),
             project_icons: HashMap::new(),
@@ -552,6 +629,7 @@ impl App {
             transcript_loads: HashMap::new(),
             child_lines: HashMap::new(),
             find: None,
+            find_next: None,
             prompt_step: None,
             overlaps: Vec::new(),
             shot_image: None,
@@ -569,6 +647,7 @@ impl App {
             git_history: Default::default(),
             repos: Default::default(),
             quitting: false,
+            leaving: None,
             quit_shortcut: QuitShortcut::default(),
             first_frame: true,
             viewed: None,
@@ -582,12 +661,16 @@ impl App {
             driver: crate::driver::Driver::from_env(),
             hot: Default::default(),
             diag: Default::default(),
+            popout: None,
+            beside: None,
+            in_beside: false,
         };
         match app.editor.restore_recovery(&app.core.store) {
             Ok(files) if !files.is_empty() => app.toast_as(Tone::Good, format!("Recovered editor drafts for {}", files.join(", "))),
             Ok(_) => {}
             Err(error) => app.toast_as(Tone::Bad, error),
         }
+        app.restore_drafts();
         app
     }
 
@@ -615,6 +698,7 @@ impl App {
     }
 
     fn open_thread(&mut self, project: String, thread: String) {
+        self.find_next = None;
         self.clear_remote();
         self.editor.expanded = false;
         self.shells.wants_focus = false;
@@ -725,17 +809,18 @@ impl App {
         self.core.lock().side_chat(source).map(|t| t.id.clone())
     }
 
-    fn on_screen(&self, id: &str, side: Option<&str>) -> bool {
-        self.thread_view_visible() && (self.thread.as_deref() == Some(id) || side == Some(id))
+    fn showing(&self, id: &str) -> bool {
+        self.popped(id) || self.thread_view_visible() && (self.thread.as_deref() == Some(id) || self.side_chat_on_screen().as_deref() == Some(id) || self.beside_on_screen() == Some(id))
     }
 
     fn clear_unread(&self, thread: &str) {
-        if self.core.lock().thread(thread).is_some_and(|t| t.unread) {
-            self.core.set_thread(thread, Thread::mark_read);
-        }
+        self.core.mark_seen(thread);
     }
 
     fn new_thread_on_show(&mut self) {
+        if self.bar.as_deref() == Some("") {
+            return self.ask_without_project();
+        }
         {
             let st = self.core.lock();
             let main = self.project.as_deref().map(|id| st.main_project(id));
@@ -751,13 +836,15 @@ impl App {
         self.clear_remote();
         self.editor.expanded = false;
         self.shells.wants_focus = false;
+        let none = self.no_project();
         let st = self.core.lock();
         if self.project.as_ref().is_some_and(|id| st.project(id).is_none_or(|p| p.archived)) {
-            self.project = st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone());
+            self.project = st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone()).or_else(|| none.then(String::new));
             self.drawer_shells.discard_shown();
         }
         drop(st);
         self.copy_picks.remove(self.project.as_deref().unwrap_or_default());
+        self.approval_picks.remove(self.project.as_deref().unwrap_or_default());
         self.unseed();
         self.show_agents = false;
         self.show_settings = false;
@@ -767,13 +854,50 @@ impl App {
         self.focus_composer = true;
     }
 
+    fn ask_without_project(&mut self) {
+        self.new_thread();
+        if self.project.as_deref() != Some("") {
+            self.project = Some(String::new());
+            self.drawer_shells.discard_shown();
+        }
+    }
+
+    fn no_project(&self) -> bool {
+        self.project.as_deref() == Some("") && self.thread.as_deref().is_none_or(|id| self.core.lock().thread(id).is_some_and(|t| t.captain.is_none()))
+    }
+
+    fn start_in(&mut self, id: String) {
+        self.sync_draft();
+        let from = self.project.clone().unwrap_or_default();
+        if from == id || self.thread.is_some() {
+            return;
+        }
+        let images = composer::take_images(Some(&from));
+        let (text, pastes) = (std::mem::take(&mut self.draft), std::mem::take(&mut self.pastes));
+        self.desk.forget(&from);
+        if id.is_empty() {
+            self.ask_without_project();
+        } else {
+            self.select_project(id.clone());
+            self.composing = true;
+        }
+        self.sync_draft();
+        images.into_iter().for_each(|path| composer::add_image(&id, path));
+        if self.draft.trim().is_empty() {
+            (self.draft, self.pastes) = (text, pastes);
+        } else if !text.trim().is_empty() {
+            self.draft = format!("{}\n\n{}", self.draft.trim_end(), composer::expand_pastes(&text, &pastes));
+        }
+        self.caret_at_end = true;
+    }
+
     fn draft_key(&self) -> Option<&str> {
         self.thread.as_deref().or(self.project.as_deref())
     }
 
     /// Drafts follow their thread or project.
     fn sync_draft(&mut self) {
-        if self.thread.is_none() && self.project.as_deref() == Some("") {
+        if self.thread.is_none() && !self.composing && self.project.as_deref() == Some("") {
             self.project = self.core.lock().projects.iter().find(|p| !p.archived).map(|p| p.id.clone());
         }
         self.seed_defaults();
@@ -851,11 +975,14 @@ impl App {
         self.preview.stop_pointing();
         self.draft.clear();
         self.pastes.clear();
+        if let Some(owner) = &self.draft_owner {
+            self.desk.forget(owner);
+        }
     }
 
     fn can_copy(&self) -> bool {
         let st = self.core.lock();
-        self.project.as_ref().and_then(|id| st.project(id)).is_none_or(|p| !p.holds_repos)
+        self.project.as_deref() != Some("") && self.project.as_ref().and_then(|id| st.project(id)).is_none_or(|p| !p.holds_repos)
     }
 
     fn page_open(&self) -> bool {
@@ -876,13 +1003,27 @@ impl App {
     }
 
     fn send(&mut self) {
+        self.send_at(None);
+    }
+
+    fn send_at(&mut self, when: Option<(i64, Option<Provider>)>) {
         if self.remote_open() {
             return;
         }
         self.sync_draft();
+        if let Some((at, _)) = when
+            && let Some(why) = self.later_blocked().or_else(|| (at <= crate::core::unix_now()).then_some("That time has passed. Pick another."))
+        {
+            self.toast_as(Tone::Warn, why);
+            return;
+        }
         if composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return;
         }
+        if self.draft_held() {
+            return;
+        }
+        self.settle_effort();
         if self.send_link(false) {
             return;
         }
@@ -943,22 +1084,35 @@ impl App {
         let id = match &self.thread {
             Some(t) => t.clone(),
             None => {
-                let t = self.core.new_thread(&project, self.provider, &self.model, None);
+                let t = if project.is_empty() { self.core.new_chat(self.provider, &self.model) } else { self.core.new_thread(&project, self.provider, &self.model, None) };
                 let effort = self.effort.clone();
+                self.core.use_last_options(&t);
                 self.core.edit(&t, |x| {
                     x.effort = Some(effort).filter(|e| !e.is_empty());
                     x.worktree_pending = self.worktree && copies;
                     if let Some(picked) = picked {
                         x.title = picked.title;
-                        x.harness.from = (x.worktree_pending || picked.here).then_some(picked.from);
+                        x.harness.from = (x.worktree_pending || picked.here || picked.from.pull.is_none()).then_some(picked.from);
                     }
                 });
+                if let Some(free) = self.approval_picks.remove(&project) {
+                    self.core.set_approvals(&t, Some(free));
+                }
                 self.thread = Some(t.clone());
                 t
             }
         };
-        self.core.send_with(&id, &text, images);
-        self.record_rule_offer(&id, &raw_text);
+        if let Some((at, reset_of)) = when {
+            let paths = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            if let Err(why) = self.core.send_later(&id, &text, paths, at, reset_of) {
+                images.into_iter().for_each(|path| composer::add_image(&id, path));
+                self.toast_as(Tone::Warn, why);
+                return;
+            }
+        } else {
+            self.core.send_with(&id, &text, images);
+            self.record_rule_offer(&id, &raw_text);
+        }
         self.clear_draft();
         self.focus_composer = true;
     }
@@ -1013,7 +1167,7 @@ impl App {
             return;
         }
         self.sync_draft();
-        if self.send_link(true) {
+        if self.draft_held() || self.send_link(true) {
             return;
         }
         if composer::has_images(self.draft_key()) || composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 || composer::is_leo_command(&self.draft) {
@@ -1028,6 +1182,7 @@ impl App {
         if !self.provider_enabled() {
             return;
         }
+        self.core.unsnooze(&id);
         match self.core.steer(&id, &text) {
             Ok(()) => {
                 self.record_rule_offer(&id, &text);
@@ -1041,8 +1196,12 @@ impl App {
     fn shortcuts(&mut self, ui: &Ui) -> bool {
         use egui::{KeyboardShortcut as K, Modifiers as M};
         let ctx = ui.ctx();
+        self.jump_keys(ctx);
         if let Some(action) = self.recording.filter(|_| self.records_shortcuts()) {
             self.record_shortcut(ctx, action);
+            return false;
+        }
+        if self.record_anywhere(ctx) {
             return false;
         }
         self.recording = None;
@@ -1095,7 +1254,7 @@ impl App {
             }
             return false;
         }
-        if self.remote_approval_shortcut(ui) || self.approval_shortcut(ui) {
+        if self.remote_approval_shortcut(ui) || self.beside_shortcut(ui) || self.approval_shortcut(ui) {
             return false;
         }
         if self.keys.consume(ctx, Action::Sidebar) {
@@ -1246,8 +1405,11 @@ impl App {
         let remaining = self.quit_shortcut.hold_remaining(now, held);
         if double_press || remaining == Some(Duration::ZERO) {
             self.quit_shortcut = QuitShortcut::default();
-            self.quitting = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if self.leaving.is_some() {
+                self.leave(ctx, Leaving::Quit);
+            } else {
+                self.ask_to_leave(ctx, Leaving::Quit);
+            }
         } else {
             if presses > 0 {
                 self.toast_quit_shortcut();
@@ -1265,24 +1427,20 @@ impl App {
         if let Some(opening) = self.opening.take() {
             self.show_view(opening.to);
         }
-        let Some(project) = &self.project else { return };
+        let Some(project) = self.project.clone() else { return };
+        let list = self.sidebar_list();
         let query = ui.data(|d| d.get_temp::<String>(egui::Id::new(sidebar::FILTER))).unwrap_or_default();
-        let st = self.core.lock();
-        let closed = st.project(project).is_some_and(|p| p.archived);
-        let scope: Vec<_> = st
-            .threads
-            .iter()
-            .rev()
-            .filter(|t| &t.project == project && (!query.is_empty() || !(closed || t.archived)))
-            .collect();
-        let visible = sidebar::matching_threads(&scope, &st.projects, &query);
-        let leads: Vec<_> = scope.iter().copied().filter(|t| t.parent.is_none() && !t.is_side_chat() && visible.contains(t.id.as_str())).collect();
-        let agents = sidebar::agent_counts(&st.threads);
-        let (settled, leads): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| query.is_empty() && t.settled);
-        let mut threads = sidebar::arrange(leads, st.settings.sidebar_sort, |t| agents.get(t.id.as_str()).is_some_and(|c| c.1 > 0), |t| self.thread_unread(t));
-        if ui.data(|d| d.get_temp::<bool>(egui::Id::new(sidebar::SETTLED))).unwrap_or(false) {
-            threads.extend(sidebar::settled_order(settled));
+        let sections = self.rows(&list, None, &query, &Default::default());
+        let none = self.no_project();
+        let mut threads = match sections.of(&project).filter(|_| none || !project.is_empty()) {
+            Some(section) => section.threads(),
+            None if none => vec![],
+            None => list.captains().into_iter().filter(|t| t.project == project).collect(),
+        };
+        if query.is_empty() && ui.data(|d| d.get_temp::<bool>(egui::Id::new(sidebar::SETTLED))).unwrap_or(false) {
+            threads.extend(list.settled().filter(|t| t.project == project));
         }
+        threads.retain(|t| t.snooze.is_none());
         let len = threads.len();
         if len == 0 {
             return;
@@ -1297,28 +1455,20 @@ impl App {
     }
 
     fn record_shortcut(&mut self, ctx: &egui::Context, action: Action) {
-        let pressed = ctx.input_mut(|i| {
-            let pressed = i.events.iter().find_map(|event| match event {
-                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
-                _ => None,
-            });
-            i.events.retain(|event| {
-                !matches!(event, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_))
-            });
-            pressed
-        });
-        match pressed {
-            Some((Key::Escape, modifiers)) if !modifiers.any() => {
+        match take_press(ctx) {
+            Some((Key::Escape, _, modifiers)) if !modifiers.any() => {
                 self.recording = None;
                 self.rebind_refused = None;
             }
-            Some((key, modifiers)) => self.rebind(action, keys::chord(modifiers, key)),
+            Some((key, _, modifiers)) => self.rebind(action, keys::chord(modifiers, key)),
             None => {}
         }
     }
 
     fn rebind(&mut self, action: Action, wanted: egui::KeyboardShortcut) {
-        self.rebind_refused = self.keys.refusal(action, wanted);
+        self.rebind_refused = self.keys.refusal(action, wanted).or_else(|| {
+            self.anywhere.user_of(wanted).map(|what| format!("{} is already used by \"{what}\".", keys::show(wanted)))
+        });
         if self.rebind_refused.is_some() {
             return;
         }
@@ -1358,7 +1508,7 @@ impl App {
                     .corner_radius(16)
                     .inner_margin(Margin { left: 28, right: 28, top: 0, bottom: 20 })
                     .show(ui, |ui| {
-                        ui.set_width((scrim_rect.width() - 56.0).clamp(280.0, 960.0));
+                        ui.set_width((scrim_rect.width() - 112.0).clamp(280.0, 960.0));
                         let header = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 60.0), Layout::left_to_right(Align::Center), |ui| {
                             ui.label(RichText::new("Shortcuts").font(medium(17.0)).color(p().text));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1402,6 +1552,7 @@ impl App {
                             });
                         };
                         let two_cols = ui.available_width() >= 600.0;
+                        slim_bar(ui);
                         egui::ScrollArea::vertical()
                             .id_salt("shortcut-keys-scroll")
                             .min_scrolled_height(max_h)
@@ -1562,6 +1713,12 @@ impl crate::driver::Host for App {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if raw.viewport_id != egui::ViewportId::ROOT {
+            let focused = main_focus(ctx);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(MAIN_FOCUS), focused));
+            return self.popout_input(ctx, raw);
+        }
+        self.take_popout_draft();
         // Taken here, once per frame: a discarded pass would otherwise hide the event from `screenshot`.
         if let Some(img) = raw.events.iter().find_map(|e| match e {
             egui::Event::Screenshot { image, .. } => Some(image.clone()),
@@ -1578,13 +1735,18 @@ impl eframe::App for App {
         }
         // egui may surrender text focus while processing Escape, before shortcuts run.
         self.escape_text_edit = if raw.events.iter().any(first_escape) {
-            focused_text_edit(ctx)
+            focused_text_edit(ctx).or_else(|| self.desk.focused_button(ctx))
         } else {
             None
         };
+        ctx.data_mut(|d| d.remove::<Option<egui::Id>>(egui::Id::new(MAIN_FOCUS)));
     }
 
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        drawing::collect(ctx);
+        if let Some(driver) = self.driver.as_mut().filter(|d| !d.done) {
+            driver.watch(frame.info().cpu_usage.unwrap_or_default());
+        }
         if ctx.input(|i| i.time_since_last_scroll()) < SCROLL_KEEPS_DRAWING {
             ctx.request_repaint();
         }
@@ -1612,12 +1774,11 @@ impl eframe::App for App {
                 self.update_wanted = false;
             }
             if let Some((version, bundle)) = ready {
-                if asked {
-                    self.restart_into(ctx, bundle);
-                } else {
+                if !asked {
                     self.toast_with_action(format!("Leo Code {version} is ready"), "Restart to update", ToastAction::Restart(bundle));
                 }
             } else if asked {
+                self.programs.leo_failed();
                 self.toast_as(Tone::Bad, "Could not install the update");
             }
         }
@@ -1634,25 +1795,45 @@ impl eframe::App for App {
         if self.driver.as_ref().is_some_and(|d| !d.done) {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        if ctx.data_mut(|d| d.remove_temp::<bool>(quit_asked())).is_some() {
+            self.ask_to_leave(ctx, Leaving::Quit);
+        }
         self.check_quit_shortcut(ctx);
         self.core.terminals.attach(ctx);
         self.reap_shells();
         if std::mem::take(&mut self.recheck_providers_due) {
             self.recheck_providers(ctx);
         }
+        self.follow_sign_in();
+        self.follow_updates(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            crate::mac::hide_app();
+            if self.has_popout() && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+                crate::mac::minimize();
+            } else {
+                crate::mac::hide_app();
+            }
         }
         self.open_clicked_notification(ctx);
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        self.follow_anywhere(ctx);
+        self.run_popout(ctx);
+        self.keep_loaded();
+        let (front, seen) = ctx.input(|i| (i.viewport().focused.unwrap_or(true), i.viewport().visible() != Some(false)));
+        let in_use = self.in_use(front);
+        let acted = self.acted_in_popout() | ctx.input(|i| !i.events.is_empty());
+        self.core.note_use(in_use, acted);
+        self.watch_visit(front);
+        let focused = in_use && seen;
         self.diag.frame(ctx.input(|i| i.unstable_dt));
         let pending = self.watch_agents(focused);
         self.watch_remote_alerts(focused);
-        crate::mac::set_badge(if pending > 0 && !focused { Some(pending.to_string()) } else { None }.as_deref());
+        crate::mac::set_badge(if pending > 0 && !in_use { Some(pending.to_string()) } else { None }.as_deref());
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if ui.input(|i| i.viewport().visible()) == Some(false) {
+            return;
+        }
         let started = Instant::now();
         self.hot.clear();
         self.preview.start_frame();
@@ -1678,6 +1859,7 @@ impl eframe::App for App {
             crate::theme::set_accent(&st.settings.accent);
             crate::theme::set_code_size(&st.settings.code_size);
             crate::theme::set_clock_24h(st.settings.clock_24h);
+            crate::theme::set_diff_blue(st.settings.diff_blue);
             self.tools_open = st.settings.tools_open;
             self.tools_hidden = st.settings.tools_hidden;
             self.compact_sidebar = st.settings.compact_sidebar;
@@ -1709,8 +1891,10 @@ impl eframe::App for App {
             self.review_page = None;
         }
         self.poll_keep();
+        self.poll_sound();
         self.sync_draft();
         let was_settings = self.show_settings;
+        self.sketch_ui(&ctx);
         let stop_shortcut = self.shortcuts(ui);
         self.palette_ui(&ctx);
         self.poll_cloning();
@@ -1720,6 +1904,7 @@ impl eframe::App for App {
         self.sidebar(ui);
         self.hold_view(&ctx);
         self.sync_draft();
+        let stop_shortcut = self.follow_beside(&ctx, stop_shortcut);
         let bare = self.on_page(Overview::History) || self.compare.is_some() || self.captain_form.is_some() || self.review_page.is_some();
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let sidebar_shown = ctx.animate_bool_responsive(egui::Id::new("sidebar").with("animation"), !self.sidebar_hidden);
@@ -1740,7 +1925,7 @@ impl eframe::App for App {
         self.settings_modal(&ctx);
         self.removal_modal(&ctx);
         self.usage_ui(&ctx);
-        for id in ["usage-window", "issues", "import-project", "schedule-form", "pair-device", "add-mac", "remove-mac", "allow-terminal", "remove-device", "keep-attempt", "keep-conflicts", "comment-pull", "post-pull", sidebar::REMOVE] {
+        for id in ["usage-window", "issues", "import-project", "schedule-form", "pair-device", "add-mac", "remove-mac", "allow-terminal", "remove-device", "keep-attempt", "keep-conflicts", "comment-pull", "post-pull", draw::THROW_AWAY, sidebar::REMOVE] {
             linger(&ctx, egui::Id::new(id));
         }
         if let Some(text) = self.diag.take_copy() {
@@ -1787,18 +1972,19 @@ impl eframe::App for App {
                 }
             } else {
                 let full = ui.max_rect();
-                let on_thread = self.thread.is_some() && !self.page_open();
                 // Once the side panel is closing, judge by the room it leaves, so the card slides in with it instead of popping in halfway.
                 self.side.fits = if self.show_changes { full.width() } else { room } >= details::CARD_NEEDS;
                 let card = !self.page_open() && self.side.fits && !self.show_changes && self.core.lock().settings.details_card;
                 if !self.page_open() {
                     let shown = ctx.animate_bool_responsive(egui::Id::new("overview-card").with("animation"), card);
                     let column = full.width() - details::CARD_WIDTH * shown;
-                    let reading = on_thread.then(|| (full.left() + column / 2.0, (column - 40.0).clamp(0.0, crate::theme::chat_width())));
+                    let reading = Some((full.left() + column / 2.0, (column - 40.0).clamp(0.0, crate::theme::chat_width())));
                     sky::paint(ui, full, &background, &background_strength, reading);
                 }
                 self.side.card = card;
+                let held = self.beside_active().then(|| beside::hold_keys(&ctx));
                 self.main(ui, stop_shortcut);
+                beside::give_back(&ctx, held);
             }
         }).response.rect;
         let overlay_slide = ctx.animate_bool_responsive(
@@ -1813,11 +1999,18 @@ impl eframe::App for App {
         }
         self.sidebar_toggle(ui);
         self.selection_bar_ui(&ctx);
+        self.terminal_bar_ui(&ctx);
         self.shortcuts_overlay(&ctx);
         self.draw_toasts(&ctx);
+        self.leave_dialog(&ctx);
+        linger(&ctx, egui::Id::new(LEAVE_DIALOG));
+        self.recording_dialog(&ctx);
         self.media_viewer_ui(&ctx);
+        drawing::big(&ctx);
         self.preview.settle(&ctx);
         self.navigate(&ctx, stage);
+        self.tick_drafts(&ctx);
+        self.tick_effort(&ctx);
         if self.draft_key() != self.draft_owner.as_deref() {
             ctx.request_repaint();
         }
@@ -1829,11 +2022,13 @@ impl eframe::App for App {
             let click_ctx = ctx.clone();
             crate::mac::watch_clicks(move || click_ctx.request_repaint_after(Duration::from_millis(50)));
             crate::mac::watch_page_keys();
+            crate::mac::accept_direct_text();
+            anywhere::watch(&ctx);
             let paste_ctx = ctx.clone();
             let data_dir = crate::store::Store::default_dir();
             crate::mac::watch_paste(move |pasted| {
                 let Some(owner) = paste_ctx.data(|d| d.get_temp::<String>(composer::draft_id())) else { return false };
-                if !paste_ctx.memory(|m| m.has_focus(composer::draft_id().with(&owner))) {
+                if main_focus(&paste_ctx) != Some(composer::draft_id().with(&owner)) {
                     return false;
                 }
                 match pasted {
@@ -1876,9 +2071,14 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.anywhere.release();
+        self.put_popout_away();
+        self.end_visit();
         self.stop_cloning();
         self.editor.flush_sync();
         self.save_editor_recovery();
+        self.save_drafts();
+        self.settle_effort();
         self.drawer_shells.clear();
         self.shells.clear();
         self.core.shutdown();
@@ -1921,9 +2121,70 @@ impl App {
     }
 
     fn restart_into(&mut self, ctx: &egui::Context, bundle: PathBuf) {
-        *self.restart.lock().unwrap() = Some(bundle);
+        self.ask_to_leave(ctx, Leaving::Restart(bundle));
+    }
+
+    fn ask_to_leave(&mut self, ctx: &egui::Context, how: Leaving) {
+        if crate::core::agents_at_work(&self.core.lock()) == 0 {
+            self.leave(ctx, how);
+        } else {
+            self.leaving = Some(how);
+            crate::mac::come_forward();
+            ctx.request_repaint();
+        }
+    }
+
+    fn leave(&mut self, ctx: &egui::Context, how: Leaving) {
+        if let Leaving::Restart(bundle) = how {
+            *self.restart.lock().unwrap() = Some(bundle);
+        }
+        self.leaving = None;
         self.quitting = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn leave_dialog(&mut self, ctx: &egui::Context) {
+        let Some(how) = &self.leaving else { return };
+        let (count, waiting) = {
+            let st = self.core.lock();
+            (crate::core::agents_at_work(&st), st.waiting_messages(crate::core::unix_now()))
+        };
+        if count == 0 {
+            self.leaving = None;
+            return;
+        }
+        let (title, they) = if count == 1 { ("1 agent is still working".to_string(), "It’ll") } else { (format!("{count} agents are still working"), "They’ll") };
+        let verb = if matches!(how, Leaving::Quit) { "Quit" } else { "Restart" };
+        let modal = dialog(ctx, egui::Id::new(LEAVE_DIALOG)).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 64.0).clamp(220.0, 380.0));
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+            ui.add(egui::Label::new(RichText::new(title).font(medium(16.0)).color(p().text)).wrap());
+            ui.add(egui::Label::new(RichText::new(format!("{they} stop if you {}.", verb.to_lowercase())).color(p().muted)).wrap());
+            if waiting > 0 {
+                let words = if waiting == 1 { "1 message is waiting to be sent.".to_string() } else { format!("{waiting} messages are waiting to be sent.") };
+                ui.add(egui::Label::new(RichText::new(words).color(p().muted)).wrap());
+            }
+            ui.add_space(15.0);
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
+                let stay = ui.add(primary_button("Keep working").min_size(egui::vec2(0.0, 32.0)));
+                let go = ui.add(secondary_button(verb).min_size(egui::vec2(0.0, 32.0)));
+                if !stay.has_focus() && !go.has_focus() {
+                    stay.request_focus();
+                }
+                self.hot.insert("leave-stay", stay.rect);
+                self.hot.insert("leave-go", go.rect);
+                (stay.clicked(), go.clicked())
+            })
+            .inner
+        });
+        let (stay, go) = modal.inner;
+        if go {
+            if let Some(how) = self.leaving.take() {
+                self.leave(ctx, how);
+            }
+        } else if stay || modal.should_close() {
+            self.leaving = None;
+        }
     }
 
     fn screenshot(&mut self, ctx: &egui::Context) {
@@ -1958,22 +2219,87 @@ impl App {
     }
 }
 
+fn take_press(ctx: &egui::Context) -> Option<(Key, Option<Key>, egui::Modifiers)> {
+    ctx.input_mut(|i| {
+        let pressed = i.events.iter().find_map(|event| match event {
+            egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } => Some((*key, *physical_key, *modifiers)),
+            _ => None,
+        });
+        i.events.retain(|event| {
+            !matches!(event, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_))
+        });
+        pressed
+    })
+}
+
 fn first_escape(event: &egui::Event) -> bool {
     matches!(event, egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, modifiers, .. } if !modifiers.any())
 }
 
+const MAIN_FOCUS: &str = "main-focus";
+
+fn main_focus(ctx: &egui::Context) -> Option<egui::Id> {
+    ctx.data(|d| d.get_temp::<Option<egui::Id>>(egui::Id::new(MAIN_FOCUS))).unwrap_or_else(|| ctx.memory(|m| m.focused()))
+}
+
 fn focused_text_edit(ctx: &egui::Context) -> Option<egui::Id> {
-    ctx.memory(|m| m.focused()).filter(|id| egui::TextEdit::load_state(ctx, *id).is_some())
+    main_focus(ctx).filter(|id| egui::TextEdit::load_state(ctx, *id).is_some())
 }
 
 pub(crate) const SOUNDS: [(&str, &str); 4] = [("Tink", "Subtle chime"), ("Glass", "Glass"), ("Ping", "Ping"), ("Pop", "Pop")];
 
-pub(super) fn play_sound(name: &str) {
-    let name = SOUNDS.iter().find(|(file, _)| *file == name).map_or(SOUNDS[0].0, |(file, _)| file);
-    let path = format!("/System/Library/Sounds/{name}.aiff");
-    if cfg!(all(target_os = "macos", not(test))) {
+const OWN_SOUND: &str = "custom";
+const SOUND_TYPES: [&str; 6] = ["aiff", "aif", "wav", "mp3", "m4a", "caf"];
+const SOUND_BYTES: u64 = 5 << 20;
+const SOUND_LIMIT: Duration = Duration::from_secs(10);
+
+pub(crate) fn sound_choices(settings: &Settings) -> Vec<(&'static str, &str)> {
+    let own = (!settings.sound_file.is_empty()).then_some((OWN_SOUND, settings.sound_file.as_str()));
+    SOUNDS.into_iter().chain(own).collect()
+}
+
+pub(crate) fn sound_label(settings: &Settings) -> &str {
+    sound_choices(settings).into_iter().find(|(id, _)| *id == settings.sound_name).map_or(SOUNDS[0].1, |(_, label)| label)
+}
+
+fn sound_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    SOUND_TYPES.into_iter().find(|known| ext.eq_ignore_ascii_case(known))
+}
+
+fn sound_path(settings: &Settings, data: &Path) -> PathBuf {
+    let own = sound_type(Path::new(&settings.sound_file)).filter(|_| settings.sound_name == OWN_SOUND).map(|ext| data.join("sounds").join(format!("alert.{ext}")));
+    own.filter(|path| path.is_file()).unwrap_or_else(|| {
+        let name = SOUNDS.iter().find(|(file, _)| *file == settings.sound_name).map_or(SOUNDS[0].0, |(file, _)| file);
+        format!("/System/Library/Sounds/{name}.aiff").into()
+    })
+}
+
+fn import_sound(store: &crate::store::Store, path: &Path) -> Option<String> {
+    use std::io::Read;
+    let ext = sound_type(path)?;
+    let name = path.file_name()?.to_str()?.to_string();
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(SOUND_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > SOUND_BYTES {
+        return None;
+    }
+    let (status, ..) = crate::env::run_capped(std::process::Command::new("/usr/bin/afinfo").arg(path), SOUND_LIMIT, 0).ok()?;
+    if !status.success() {
+        return None;
+    }
+    store.save_sound(ext, &bytes).ok()?;
+    Some(name)
+}
+
+pub(super) fn play_sound(settings: &Settings, data: &Path) {
+    let volume = settings.sound_volume.clamp(0.0, 1.0);
+    if volume > 0.0 && cfg!(all(target_os = "macos", not(test))) {
+        let (settings, data) = (settings.clone(), data.to_path_buf());
         std::thread::spawn(move || {
-            let _ = crate::env::run_capped(std::process::Command::new("afplay").arg(path), Duration::from_secs(10), 0);
+            let mut play = std::process::Command::new("afplay");
+            play.args(["-v", &volume.to_string()]).arg(sound_path(&settings, &data));
+            let _ = crate::env::run_capped(&mut play, SOUND_LIMIT, 0);
         });
     }
 }
@@ -1985,6 +2311,25 @@ fn alerts_on(settings: &Settings, status: Status) -> bool {
             Status::Failed => settings.notify_failed,
             _ => settings.notify_finished,
         }
+}
+
+const LEAVE_DIALOG: &str = "leave-agents";
+
+fn quit_asked() -> egui::Id {
+    egui::Id::new("quit-asked")
+}
+
+pub fn watch_quit(ctx: &egui::Context, core: &Arc<Core>) {
+    let (ctx, core) = (ctx.clone(), Arc::downgrade(core));
+    crate::mac::watch_quit(move || {
+        let works = core.upgrade().is_some_and(|core| crate::core::agents_at_work(&core.lock()) > 0);
+        if works {
+            crate::mac::come_forward();
+            ctx.data_mut(|d| d.insert_temp(quit_asked(), true));
+            ctx.request_repaint();
+        }
+        works
+    });
 }
 
 fn clicked_notification() -> egui::Id {
@@ -2004,7 +2349,7 @@ fn notify(thread: Option<&str>, title: &str, body: &str) {
         return;
     }
     let esc = |t: &str| t.replace('\\', "").replace('"', "'");
-    let script = format!("display notification \"{}\" with title \"leo\" subtitle \"{}\"", esc(body), esc(title));
+    let script = format!("display notification \"{}\" with title \"Leo\" subtitle \"{}\"", esc(body), esc(title));
     std::thread::spawn(move || {
         let _ = crate::env::run_capped(std::process::Command::new("osascript").args(["-e", &script]), Duration::from_secs(10), 0);
     });
@@ -2016,11 +2361,11 @@ impl App {
     }
 
     /// Notifications while leo is in the background, and keeping the Mac awake while agents work.
-    /// Returns the count of unanswered approvals so the Dock badge shares the same state lock.
+    /// Returns the count of unanswered approvals and unread answers so the Dock badge shares the same state lock.
     fn watch_agents(&mut self, focused: bool) -> usize {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let visible = self.thread_view_visible();
-        let (busy, waiting, stopping, names, settings, pending, sig) = {
+        let (busy, going, waiting, stopping, names, settings, pending, sig) = {
             let st = self.core.lock();
             let mut h = DefaultHasher::new();
             let mut busy_count = 0usize;
@@ -2035,18 +2380,21 @@ impl App {
                     rev_mix = rev_mix.wrapping_add(t.rev.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (t.status as u64));
                 }
             }
-            (st.settings.notify, st.settings.keep_awake, st.settings.remote, st.settings.stay_reachable, self.first_frame, self.thread.as_deref()).hash(&mut h);
+            (st.settings.notify, st.settings.keep_awake, st.settings.remote, st.settings.stay_reachable, self.first_frame, self.thread.as_deref(), self.core.revision()).hash(&mut h);
+            self.seen_turn.values().fold(0u64, |sum, turn| sum.wrapping_add(*turn)).hash(&mut h);
             let sig = (h.finish() ^ rev_mix, busy_count, focused, visible);
             if all_seen && busy_count == self.seen_busy.len() && self.watch_sig == Some(sig) {
                 let notify_enabled = st.settings.notify;
                 drop(st);
-                for text in self.core.take_usage_warnings() {
+                for (text, left) in self.core.take_usage_warnings() {
                     if notify_enabled && !focused {
                         notify(None, "Plan usage", &text);
                     }
-                    self.toast_usage(text);
+                    self.toast_usage(text, left);
                 }
                 self.show_settled_pulls();
+                self.show_woken(focused, notify_enabled);
+                self.show_cleanup_notes();
                 for (thread, text) in self.core.take_steer_notices() {
                     if self.thread.as_deref() == Some(thread.as_str()) {
                         self.toast_as(Tone::Warn, text);
@@ -2054,41 +2402,46 @@ impl App {
                 }
                 return self.last_pending;
             }
-            let pending = pending_approvals(&st);
             let busy: std::collections::HashSet<String> = st.threads.iter().filter(|t| t.busy()).map(|t| t.id.clone()).collect();
+            let held = crate::core::still_working(&st);
+            let unread = |t: &&Thread| self.thread_unread(t) && !t.busy() && !t.settled && t.snooze.is_none() && !t.is_worker() && !held.contains(t.id.as_str()) && crate::core::worth_telling(&st, t);
+            let pending = pending_approvals(&st) + st.threads.iter().filter(unread).count();
+            let going: HashSet<String> = busy.iter().cloned().chain(held.into_iter().map(str::to_owned)).collect();
             let waiting: std::collections::HashSet<String> =
                 st.threads.iter().filter(|t| t.status == Status::WaitingApproval).map(|t| t.id.clone()).collect();
             let stopping: HashSet<String> = st.threads.iter().filter(|t| t.status == Status::Stopping).map(|t| t.id.clone()).collect();
             // Busy threads plus the few that just stopped; hashing every thread id each frame cost more than the rest.
-            let just_stopped = self.seen_busy.iter().filter(|id| !busy.contains(*id)).filter_map(|id| st.thread(id));
+            let just_stopped = self.seen_going.iter().filter(|id| !busy.contains(*id)).filter_map(|id| st.thread(id));
             let names: std::collections::HashMap<_, _> = st
                 .threads
                 .iter()
                 .filter(|t| t.busy())
                 .chain(just_stopped)
                 .map(|t| {
-                    let stopped = t.items.last().is_some_and(|item| matches!(item.kind, Kind::Notice) && item.text == "Stopped");
-                    (t.id.clone(), (face(t).1, t.title.clone(), t.status, stopped, st.muted(t)))
+                    let stopped = t.last_own_item().is_some_and(|item| matches!(item.kind, Kind::Notice) && item.text == "Stopped");
+                    (t.id.clone(), (face(t).1, t.title.clone(), t.status, stopped, st.muted(t), crate::core::end_worth_telling(&st, t)))
                 })
                 .collect();
-            (busy, waiting, stopping, names, st.settings.clone(), pending, sig)
+            (busy, going, waiting, stopping, names, st.settings.clone(), pending, sig)
         };
         let (notify_enabled, keep_awake) = (settings.notify, settings.keep_awake);
-        let side = self.side_chat_on_screen();
-        for (id, (_, title, status, stopped, _)) in &names {
-            if *status != Status::Idle || !self.seen_busy.contains(id) || busy.contains(id) {
+        for (id, (_, title, status, stopped, _, tell)) in &names {
+            if !matches!(status, Status::Idle | Status::Failed) {
                 continue;
             }
             if *stopped || self.seen_stopping.contains(id) {
-                self.toast(format!("Stopped “{title}”"));
-            } else if !self.on_screen(id, side.as_deref()) {
-                self.toast_with_action(format!("“{title}” finished"), "Open", ToastAction::OpenThread(id.clone())).tone = if *status == Status::Failed { Tone::Bad } else { Tone::Good };
+                if self.seen_busy.contains(id) {
+                    self.toast(format!("Stopped “{title}”"));
+                }
+            } else if *tell && !going.contains(id) && !self.showing(id) {
+                let (ended, tone) = if *status == Status::Failed { ("stopped with an error", Tone::Bad) } else { ("finished", Tone::Good) };
+                self.toast_with_action(format!("“{title}” {ended}"), "Open", ToastAction::OpenThread(id.clone())).tone = tone;
             }
         }
         if focused && !self.first_frame {
             let asks: Vec<_> = waiting
                 .difference(&self.seen_waiting)
-                .filter(|id| !self.on_screen(id, side.as_deref()))
+                .filter(|id| !self.showing(id))
                 .filter_map(|id| names.get(id).map(|(_, title, ..)| (id.clone(), title.clone())))
                 .collect();
             for (id, title) in asks {
@@ -2097,16 +2450,16 @@ impl App {
         }
         if notify_enabled && !focused && !self.first_frame {
             let mut sound = false;
-            for id in self.seen_busy.difference(&busy) {
-                if let Some((name, title, status, _, false)) = names.get(id)
+            for id in self.seen_going.difference(&going).filter(|id| !self.seen_stopping.contains(*id) && !self.popped(id)) {
+                if let Some((name, title, status, _, _, true)) = names.get(id)
                     && alerts_on(&settings, *status)
                 {
                     notify(Some(id), title, &format!("{name} {}", if *status == Status::Failed { "stopped with an error" } else { "finished" }));
                     sound = true;
                 }
             }
-            for id in waiting.difference(&self.seen_waiting) {
-                if let Some((name, title, _, _, false)) = names.get(id)
+            for id in waiting.difference(&self.seen_waiting).filter(|id| !self.popped(id)) {
+                if let Some((name, title, _, _, false, _)) = names.get(id)
                     && alerts_on(&settings, Status::WaitingApproval)
                 {
                     notify(Some(id), title, &format!("{name} needs you"));
@@ -2114,16 +2467,18 @@ impl App {
                 }
             }
             if sound && settings.notify_sound {
-                play_sound(&settings.sound_name);
+                play_sound(&settings, self.core.store.dir());
             }
         }
-        for text in self.core.take_usage_warnings() {
+        for (text, left) in self.core.take_usage_warnings() {
             if notify_enabled && !focused {
                 notify(None, "Plan usage", &text);
             }
-            self.toast_usage(text);
+            self.toast_usage(text, left);
         }
         self.show_settled_pulls();
+        self.show_woken(focused, notify_enabled);
+        self.show_cleanup_notes();
         for (thread, text) in self.core.take_steer_notices() {
             if self.thread.as_deref() == Some(thread.as_str()) {
                 self.toast_as(Tone::Warn, text);
@@ -2143,11 +2498,24 @@ impl App {
             self.reachable = None;
         }
         self.seen_busy = busy;
+        self.seen_going = going;
         self.seen_stopping = stopping;
         self.seen_waiting = waiting;
         self.watch_sig = Some(sig);
         self.last_pending = pending;
         pending
+    }
+
+    fn poll_sound(&mut self) {
+        let Some(done) = self.sound_job.as_ref().and_then(|job| job.lock().unwrap().take()) else { return };
+        self.sound_job = None;
+        let Some(sound_file) = done else {
+            self.toast_as(Tone::Bad, "Leo can’t play this file");
+            return;
+        };
+        let settings = Settings { sound_name: OWN_SOUND.into(), sound_file, ..self.core.lock().settings.clone() };
+        play_sound(&settings, self.core.store.dir());
+        self.core.save_settings(settings);
     }
 
     fn watch_remote_alerts(&mut self, focused: bool) {
@@ -2203,7 +2571,7 @@ impl App {
             sound = true;
         }
         if sound && settings.notify_sound {
-            play_sound(&settings.sound_name);
+            play_sound(&settings, self.core.store.dir());
         }
     }
 }
@@ -2406,7 +2774,7 @@ mod tests {
         let current = app.core.new_thread(&project, Provider::Codex, "default", None);
         let other = app.core.new_thread(&project, Provider::Codex, "default", None);
         app.open_thread(project.clone(), current.clone());
-        app.seen_busy.extend([current, other.clone()]);
+        app.seen_going.extend([current, other.clone()]);
 
         app.watch_agents(false);
         assert_eq!(app.toasts.len(), 1);
@@ -2416,6 +2784,131 @@ mod tests {
         crate::theme::install(&ctx);
         let _ = ctx.run_ui(Default::default(), |_| app.draw_toasts(&ctx));
         assert!(app.toasts.is_empty());
+    }
+
+    #[test]
+    fn an_alert_sound_of_your_own_is_copied_checked_and_falls_back_when_gone() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.join("data"));
+        let bytes = std::fs::read("/System/Library/Sounds/Pop.aiff").unwrap();
+        let mut settings = Settings::default();
+        let normal = PathBuf::from("/System/Library/Sounds/Tink.aiff");
+        assert_eq!(sound_path(&settings, store.dir()), normal);
+
+        let good = dir.0.join("campus bell.AIFF");
+        std::fs::write(&good, &bytes).unwrap();
+        settings.sound_file = import_sound(&store, &good).unwrap();
+        settings.sound_name = OWN_SOUND.into();
+        let own = store.dir().join("sounds/alert.aiff");
+        assert_eq!((sound_path(&settings, store.dir()), sound_label(&settings)), (own.clone(), "campus bell.AIFF"));
+
+        let (text, large, other) = (dir.0.join("broken.mp3"), dir.0.join("large.aiff"), dir.0.join("notes.txt"));
+        std::fs::write(&text, "not a sound").unwrap();
+        std::fs::write(&large, [bytes.clone(), vec![0; SOUND_BYTES as usize]].concat()).unwrap();
+        std::fs::write(&other, &bytes).unwrap();
+        for bad in [text, large, other, dir.0.join("gone.wav")] {
+            assert_eq!(import_sound(&store, &bad), None, "{}", bad.display());
+        }
+        assert_eq!(std::fs::read(&own).unwrap(), bytes, "a refused file leaves the old one");
+
+        std::fs::remove_file(own).unwrap();
+        assert_eq!(sound_path(&settings, store.dir()), normal);
+        settings.sound_name = "../../secret".into();
+        assert_eq!(sound_path(&settings, store.dir()), normal);
+    }
+
+    fn watched_app(dir: &crate::core::tests::TestDir) -> (App, String) {
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.first_frame = false;
+        app.core.update(|st| st.settings.notify = false);
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        (app, project)
+    }
+
+    #[test]
+    fn a_task_tells_you_once_when_its_workers_and_measurement_are_done() {
+        let dir = crate::core::tests::TestDir::new();
+        let (mut app, project) = watched_app(&dir);
+        let lead = app.core.new_thread(&project, Provider::Claude, "default", None);
+        let workers = [(); 2].map(|_| app.core.new_thread(&project, Provider::Codex, "default", Some(&lead)));
+        let side = app.core.open_side_chat(&lead).unwrap();
+        for id in [&lead, &workers[0], &workers[1], &side] {
+            app.core.edit(id, |t| t.status = Status::Running);
+        }
+        let told = |app: &mut App| {
+            app.watch_agents(false);
+            std::mem::take(&mut app.toasts).into_iter().map(|t| t.text).collect::<Vec<_>>()
+        };
+        assert!(told(&mut app).is_empty());
+        app.core.edit(&lead, |t| (t.title, t.status, t.harness.awaiting) = ("Lead".into(), Status::Idle, workers.to_vec()));
+        app.core.edit(&workers[0], |t| t.status = Status::Idle);
+        app.core.edit(&side, |t| t.status = Status::Idle);
+        assert!(told(&mut app).is_empty());
+        app.core.edit(&workers[1], |t| t.status = Status::Idle);
+        assert_eq!(told(&mut app), ["“Lead” finished"]);
+
+        app.core.edit(&lead, |t| t.status = Status::Running);
+        assert!(told(&mut app).is_empty());
+        app.core.edit(&lead, |t| (t.status, t.harness.measuring) = (Status::Idle, true));
+        assert!(told(&mut app).is_empty());
+        app.core.edit(&lead, |t| t.harness.measuring = false);
+        assert_eq!(told(&mut app), ["“Lead” finished"]);
+
+        app.core.edit(&lead, |t| t.status = Status::Running);
+        told(&mut app);
+        app.core.edit(&lead, |t| {
+            (t.status, t.last_turn_stopped) = (Status::Idle, true);
+            t.items.push(Item::new(Kind::Notice, "Stopped"));
+        });
+        assert_eq!(told(&mut app), ["Stopped “Lead”"]);
+
+        app.core.edit(&lead, |t| (t.status, t.last_turn_stopped) = (Status::Running, false));
+        told(&mut app);
+        app.core.edit(&lead, |t| {
+            t.status = Status::Failed;
+            t.items.push(Item::new(Kind::Notice, "The connection closed"));
+        });
+        assert_eq!(told(&mut app), ["“Lead” stopped with an error"]);
+
+        app.core.edit(&workers[0], |t| (t.title, t.status) = ("Tests".into(), Status::WaitingApproval));
+        app.watch_agents(true);
+        assert_eq!(app.toasts.last().unwrap().text, "“Tests” needs you");
+    }
+
+    #[test]
+    fn the_dock_number_adds_unread_answers_to_open_approvals() {
+        let dir = crate::core::tests::TestDir::new();
+        let (mut app, project) = watched_app(&dir);
+        let [first, second, worker] = [(); 3].map(|_| app.core.new_thread(&project, Provider::Claude, "default", None));
+        app.core.edit(&worker, |t| t.parent = Some(first.clone()));
+        let finish = |app: &App, id: &str| app.core.edit(id, |t| (t.status, t.turn) = (Status::Idle, t.turn + 1));
+        assert_eq!(app.watch_agents(false), 0);
+        for id in [&first, &second, &worker] {
+            finish(&app, id);
+        }
+        assert_eq!(app.watch_agents(false), 2);
+
+        app.core.mark_seen(&first);
+        assert_eq!(app.watch_agents(false), 1, "read on the phone");
+        app.core.set_thread(&second, |t| t.muted = true);
+        assert_eq!(app.watch_agents(false), 0);
+        app.core.set_thread(&second, |t| t.muted = false);
+        app.seen_turn.insert(second.clone(), 1);
+        assert_eq!(app.watch_agents(false), 0, "read on the Mac");
+
+        finish(&app, &first);
+        app.core.edit(&first, |t| t.harness.measuring = true);
+        assert_eq!(app.watch_agents(false), 0);
+        app.core.edit(&first, |t| t.harness.measuring = false);
+        app.core.edit(&second, |t| {
+            t.status = Status::WaitingApproval;
+            t.items.push(Item::new(Kind::Approval { request: "r".into(), answer: None }, "Run"));
+        });
+        assert_eq!(app.watch_agents(false), 2);
+        app.core.set_thread(&second, |t| t.unread = true);
+        assert_eq!(app.watch_agents(false), 2);
     }
 
     #[test]
@@ -2735,6 +3228,67 @@ mod tests {
         });
         assert_eq!(app.draft, "unfinished");
         assert!(app.core.lock().thread(&id).unwrap().queue.is_empty());
+    }
+
+    #[test]
+    fn quitting_asks_first_only_while_agents_work() {
+        let dir = crate::core::tests::TestDir::new();
+        let (mut app, project) = watched_app(&dir);
+        let leads = [(); 2].map(|_| app.core.new_thread(&project, Provider::Claude, "default", None));
+        let worker = app.core.new_thread(&project, Provider::Codex, "default", Some(&leads[0]));
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let out = ctx.run_ui(input, |ui| {
+                app.check_quit_shortcut(ui.ctx());
+                app.leave_dialog(ui.ctx());
+            });
+            out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect::<Vec<_>>()
+        };
+        let set = |app: &App, id: &str, status| app.core.edit(id, |t| t.status = status);
+        let open = |app: &mut App, how| {
+            app.ask_to_leave(&ctx, how);
+            frame(app, vec![]);
+            frame(app, vec![])
+        };
+        let none = egui::Modifiers::NONE;
+
+        set(&app, &leads[0], Status::Running);
+        set(&app, &worker, Status::Running);
+        let words = open(&mut app, Leaving::Quit);
+        assert!(words.iter().any(|w| w == "1 agent is still working") && words.iter().any(|w| w == "It’ll stop if you quit."), "{words:?}");
+        set(&app, &leads[1], Status::WaitingApproval);
+        assert!(frame(&mut app, vec![]).iter().any(|w| w == "2 agents are still working"));
+        app.core.send_later(&leads[0], "and the docs", vec![], crate::core::unix_now() + 600, None).unwrap();
+        assert!(frame(&mut app, vec![]).iter().any(|w| w == "1 message is waiting to be sent."));
+        for stay in [Key::Enter, Key::Escape] {
+            open(&mut app, Leaving::Quit);
+            frame(&mut app, vec![key(stay, none)]);
+            assert!(app.leaving.is_none() && !app.quitting, "{stay:?}");
+        }
+
+        let words = open(&mut app, Leaving::Restart("/tmp/new.app".into()));
+        assert!(words.iter().any(|w| w == "Restart") && app.restart.lock().unwrap().is_none(), "{words:?}");
+        for id in [&leads[0], &leads[1], &worker] {
+            set(&app, id, Status::Idle);
+        }
+        frame(&mut app, vec![]);
+        assert!(app.leaving.is_none() && !app.quitting);
+
+        set(&app, &worker, Status::Running);
+        open(&mut app, Leaving::Quit);
+        let command = egui::Modifiers { command: true, mac_cmd: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..none };
+        let release = egui::Event::Key { key: Key::Q, physical_key: None, pressed: false, repeat: false, modifiers: command };
+        frame(&mut app, vec![key(Key::Q, command), release, key(Key::Q, command)]);
+        assert!(app.quitting);
+
+        app.quitting = false;
+        set(&app, &worker, Status::Idle);
+        app.ask_to_leave(&ctx, Leaving::Restart("/tmp/new.app".into()));
+        assert!(app.quitting && app.restart.lock().unwrap().is_some());
     }
 
     #[test]

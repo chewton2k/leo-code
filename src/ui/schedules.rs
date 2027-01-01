@@ -12,8 +12,8 @@ const WIDE: f32 = 680.0;
 const FORM_WIDTH: f32 = 580.0;
 const TEMPLATE_MIN_WIDTH: f32 = 172.0;
 const MOST_HOURS: u32 = 720;
-const DAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+pub(super) const DAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+pub(super) const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 struct Template {
     glyph: &'static str,
@@ -103,7 +103,7 @@ struct Card {
     busy: bool,
 }
 
-fn parse_time(text: &str) -> Option<(u8, u8)> {
+pub(super) fn parse_time(text: &str) -> Option<(u8, u8)> {
     let text = text.trim().to_lowercase();
     let (body, half) = match (text.strip_suffix("am"), text.strip_suffix("pm")) {
         (Some(body), _) => (body, Some(0)),
@@ -637,8 +637,10 @@ impl App {
                     ui.add(provider_logo(s.provider, 13.0));
                     ui.add(Label::new(RichText::new(&found.model).size(12.0).color(p().muted)).truncate());
                     ui.label(RichText::new("·").size(12.0).color(p().faint));
-                    ui.label(ico(icon::CLOCK).size(12.5).color(p().muted));
-                    ui.add(Label::new(RichText::new(cadence_label(s.cadence)).size(12.0).color(p().muted)).truncate());
+                    let mut words = egui::text::LayoutJob::default();
+                    words.append(icon::CLOCK, 0.0, egui::TextFormat { valign: Align::Center, ..egui::TextFormat::simple(icon_font(12.5), p().muted) });
+                    words.append(&cadence_label(s.cadence), 6.0, egui::TextFormat { valign: Align::Center, ..egui::TextFormat::simple(egui::FontId::proportional(12.0), p().muted) });
+                    ui.add(Label::new(words).truncate());
                     if let Some(next) = s.next_at.filter(|_| s.enabled && !matches!(s.cadence, Cadence::Once { .. })) {
                         ui.label(RichText::new("·").size(12.0).color(p().faint));
                         ui.add(Label::new(RichText::new(format!("Next {}", stamp(next))).size(12.0).color(p().faint)).truncate());
@@ -784,7 +786,8 @@ impl App {
             let mut threads: Vec<&Thread> = eligible(&st, &form.project).collect();
             threads.sort_by_key(|t| std::cmp::Reverse(t.last_active));
             let threads = threads.iter().map(|t| (t.id.clone(), t.title.clone(), shown_choice(&st, t))).collect();
-            let autonomous = st.over(&form.project, |o| o.autonomous).unwrap_or(st.settings.autonomous);
+            let target = form.target.as_deref().and_then(|id| st.thread(id));
+            let autonomous = target.map_or_else(|| !st.asks_first(&form.project), |t| st.autonomous(t));
             (Lists { projects, threads, branches }, autonomous)
         };
         if form.target.as_ref().is_some_and(|id| lists.threads.iter().all(|(t, ..)| t != id)) {
@@ -954,7 +957,7 @@ impl App {
             });
         });
         let note = if form.same_thread { "If that thread has moved to another provider, it keeps its own model." } else { "" };
-        form_row(ui, false, "Model", note, |ui| self.pick_for(ui, &mut form.choice, false));
+        form_row(ui, false, "Model", note, |ui| self.pick_for(ui, &mut form.choice, Approve::Hidden));
         form_row(ui, false, "Stop after", "A run still working after this long is stopped.", |ui| {
             let chosen = LIMITS.iter().find(|(most, _)| *most == form.max_minutes).map_or("Custom", |(_, label)| label);
             dropdown(ui, "Stop after", chosen, |ui| {
@@ -1036,7 +1039,7 @@ impl App {
     }
 }
 
-fn confirm(ctx: &egui::Context, id: &str, title: &str, body: &str, verb: &str, ink: Color32) -> Option<bool> {
+pub(super) fn confirm(ctx: &egui::Context, id: &str, title: &str, body: &str, verb: &str, ink: Color32) -> Option<bool> {
     let modal = dialog(ctx, egui::Id::new(id)).show(ctx, |ui| {
         ui.set_width(360.0);
         ui.spacing_mut().item_spacing.y = 10.0;

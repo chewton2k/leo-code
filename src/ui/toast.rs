@@ -38,19 +38,23 @@ pub(super) enum ToastAction {
     OpenRemoteThread { mac_id: String, thread_id: String },
     Restart(PathBuf), Unarchive(String),
     Unsettle(Vec<String>),
+    Unsnooze(String, bool),
+    PutLater(String, (String, crate::state::Later)),
+    Refile(crate::core::folders::Refile),
     UndoMove(Box<crate::core::moves::Moved>),
     OpenProject(String),
     ShowImport,
     Pull(String),
     UndoDiscard(Box<diff::Undo>),
+    Copy(String),
 }
 
 impl Toast {
     fn expires(&self) -> Option<Instant> {
-        if self.tone == Tone::Bad {
+        if self.tone == Tone::Bad && self.provider.is_none() {
             return None;
         }
-        Some(self.born + Duration::from_millis(if self.action.is_some() { 10_000 } else { 4_000 }))
+        Some(self.born + Duration::from_millis(if self.action.is_some() || self.provider.is_some() { 10_000 } else { 4_000 }))
     }
 
     fn done(&self, now: Instant, animate: bool) -> bool {
@@ -87,6 +91,22 @@ impl Toast {
     }
 }
 
+pub(super) fn decimal_size(bytes: u64) -> String {
+    if bytes >= 999_500_000 { format!("{:.1} GB", bytes as f64 / 1e9) } else { format!("{} MB", ((bytes as f64 / 1e6).round() as u64).max(1)) }
+}
+
+fn removed_text(copies: usize, bytes: u64, in_use: usize) -> String {
+    let words = if copies == 1 { "copy" } else { "copies" };
+    match (copies, in_use) {
+        (0, 1) => "This copy is in use.".into(),
+        (0, _) => "These copies are in use.".into(),
+        (_, 0) if bytes == 0 => format!("Removed {copies} {words}"),
+        (_, 0) => format!("Removed {copies} {words}, {}", decimal_size(bytes)),
+        (_, 1) => format!("Removed {copies} {words}. 1 is in use."),
+        _ => format!("Removed {copies} {words}. {in_use} are in use."),
+    }
+}
+
 impl App {
     pub(super) fn toast(&mut self, text: impl Into<String>) {
         self.toast_as(Tone::Info, text);
@@ -96,10 +116,10 @@ impl App {
         self.push_toast(Toast { tone, provider: None, text: text.into(), action: None, born: Instant::now(), leaving: None });
     }
 
-    pub(super) fn toast_usage(&mut self, text: String) {
+    pub(super) fn toast_usage(&mut self, text: String, left: f64) {
         let lower = text.to_lowercase();
         let provider = Provider::ALL.into_iter().find(|p| lower.starts_with(p.name()));
-        let tone = if text.contains(" 0% left") { Tone::Bad } else { Tone::Warn };
+        let tone = if left.round() <= 0.0 { Tone::Bad } else { Tone::Warn };
         self.push_toast(Toast { tone, provider, text, action: None, born: Instant::now(), leaving: None });
     }
 
@@ -107,6 +127,31 @@ impl App {
         for (thread, number) in self.core.take_settled_pulls() {
             self.refresh_side();
             self.toast_with_action(format!("Merged #{number}. Thread settled."), "Keep open", ToastAction::Unsettle(vec![thread])).tone = Tone::Good;
+        }
+    }
+
+    pub(super) fn show_cleanup_notes(&mut self) {
+        use crate::core::copies::{CHANGED, CleanupNote};
+        let (mut failed, mut kept, mut removed) = (vec![], false, vec![]);
+        for note in self.core.take_cleanup_notes() {
+            match note {
+                CleanupNote::Failed(why, output) => failed.push((why, output)),
+                CleanupNote::Kept => kept = true,
+                CleanupNote::Removed { copies, bytes, in_use } => removed.push((copies, bytes, in_use)),
+            }
+        }
+        if let Some((why, _)) = failed.first() {
+            let what = if why.starts_with("timed out") { "took too long" } else { "failed" };
+            let copies = if failed.len() > 1 { "copies were" } else { "copy was" };
+            let text = format!("Clean-up command {what}. The {copies} removed anyway.");
+            let error = failed.iter().map(|(why, output)| format!("{why}\n{output}").trim().to_string()).collect::<Vec<_>>().join("\n\n");
+            self.toast_with_action(text, "Copy error", ToastAction::Copy(error)).tone = Tone::Warn;
+        }
+        if kept {
+            self.toast_as(Tone::Warn, CHANGED);
+        }
+        for (copies, bytes, in_use) in removed {
+            self.toast(removed_text(copies, bytes, in_use));
         }
     }
 
@@ -141,11 +186,10 @@ impl App {
     pub(super) fn draw_toasts(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         let animate = ctx.global_style().animation_time > 0.0;
-        let side = self.side_chat_on_screen();
         let mut toasts = std::mem::take(&mut self.toasts);
         toasts.retain(|toast| {
             !toast.done(now, animate)
-                && !matches!(&toast.action, Some((_, ToastAction::OpenThread(id))) if self.on_screen(id, side.as_deref()))
+                && !matches!(&toast.action, Some((_, ToastAction::OpenThread(id))) if self.showing(id))
                 && !matches!(
                     &toast.action,
                     Some((_, ToastAction::OpenRemoteThread { mac_id, thread_id }))
@@ -158,24 +202,12 @@ impl App {
         }
 
         let content = ctx.content_rect();
-        let overlay = ctx.viewport_rect().width() < changes::OVERLAY_BELOW;
-        let remote_on = self.remote_open() && !self.page_open();
-        let (panel, overview, terminal) = {
-            let st = self.core.lock();
-            let local = !remote_on && !self.page_open();
-            let panel = if local && !self.editor.expanded && !overlay && self.show_changes { st.settings.changes_width.unwrap_or(360.0) } else { 0.0 };
-            let overview = if panel == 0.0 && !self.page_open() && self.side.card { details::CARD_WIDTH } else { 0.0 };
-            let terminal = if local && self.show_terminal { st.settings.terminal_height.unwrap_or(300.0) } else { 0.0 };
-            (panel, overview, terminal)
-        };
-        let commit_box = self.hot.get("commit-box").filter(|_| panel == 0.0);
-        let composer = commit_box.or(self.hot.get("composer")).copied();
-        let (max_width, right_offset, bottom_offset) = place(content, composer, panel, overview, terminal);
+        let max_width = (content.width() - 32.0).clamp(160.0, 340.0);
         let mut clicked = None;
         let mut dismissed = None;
         egui::Area::new(egui::Id::new("toasts"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::RIGHT_BOTTOM, [-right_offset, -bottom_offset])
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
             .constrain_to(content)
             .fade_in(false)
             .show(ctx, |ui| {
@@ -267,6 +299,12 @@ impl App {
                 }
                 Some((_, ToastAction::Restart(bundle))) => self.restart_into(ctx, bundle),
                 Some((_, ToastAction::Unsettle(ids))) => { for id in ids { self.core.set_settled(&id, false); } }
+                Some((_, ToastAction::Unsnooze(id, settled))) => {
+                    self.core.undo_snooze(&id, settled);
+                    self.pinned_at = Some((id, Instant::now()));
+                }
+                Some((_, ToastAction::PutLater(thread, later))) => self.core.put_later(&thread, later),
+                Some((_, ToastAction::Refile(undo))) => self.core.undo_refile(undo),
                 Some((_, ToastAction::UndoMove(moved))) => self.undo_move(&moved),
                 Some((_, ToastAction::Unarchive(id))) => self.core.set_archived(&id, false),
                 Some((_, ToastAction::OpenProject(id))) => self.select_project(id),
@@ -277,6 +315,7 @@ impl App {
                     self.toast_with_action(text, label, ToastAction::UndoDiscard(undo));
                 }
                 Some((_, ToastAction::UndoDiscard(_))) => {}
+                Some((_, ToastAction::Copy(text))) => ctx.copy_text(text),
                 None => {}
             }
             ctx.request_repaint();
@@ -309,22 +348,6 @@ fn wrapped(ui: &mut Ui, text: &str, font: egui::FontId, color: egui::Color32, ro
     ui.add(egui::Label::new(job))
 }
 
-/// Width and offsets from the bottom right: the empty margin beside the composer when a toast fits there, else above it.
-fn place(content: egui::Rect, composer: Option<egui::Rect>, panel: f32, card: f32, terminal: f32) -> (f32, f32, f32) {
-    let widest = (content.width() - 32.0).clamp(160.0, 340.0);
-    let highest = (content.height() - 120.0).max(16.0);
-    let edge = panel + 16.0;
-    let Some(composer) = composer else {
-        return (widest, edge, (terminal + 16.0).min(highest));
-    };
-    let margin = content.right() - edge - composer.right() - 12.0;
-    if margin >= 240.0 {
-        return (widest.min(margin), edge, (content.bottom() - composer.bottom() + 12.0).clamp(16.0, highest));
-    }
-    let beside_card = if content.width() - card >= widest + 32.0 { card } else { 0.0 };
-    (widest, edge + beside_card, (content.bottom() - composer.top() + 8.0).clamp(16.0, highest))
-}
-
 #[cfg(test)]
 impl App {
     pub(super) fn shown_toast(&self, part: &str) -> bool {
@@ -335,6 +358,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_copies_are_counted_in_words() {
+        let said = [(4, 3_170_000_000, 0), (1, 640_200_000, 0), (3, 1, 1), (0, 0, 1), (2, 0, 2)].map(|(copies, bytes, in_use)| removed_text(copies, bytes, in_use));
+        assert_eq!(said, ["Removed 4 copies, 3.2 GB", "Removed 1 copy, 640 MB", "Removed 3 copies. 1 is in use.", "This copy is in use.", "Removed 2 copies. 2 are in use."]);
+        assert_eq!([0, 999_400_000, 999_600_000].map(decimal_size), ["1 MB", "999 MB", "1.0 GB"]);
+    }
 
     #[test]
     fn action_extends_toast_lifetime_and_errors_stay() {
@@ -350,6 +380,8 @@ mod tests {
 
         toast.tone = Tone::Bad;
         assert!(toast.expires().is_none());
+        toast.provider = Some(Provider::Codex);
+        assert_eq!(toast.expires().unwrap() - born, Duration::from_secs(10), "a plan warning leaves; the sidebar keeps its dot");
     }
 
     #[test]
@@ -377,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn a_short_toast_sits_bottom_right_above_the_composer() {
+    fn a_toast_stays_in_the_bottom_right_corner_whatever_is_open() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
         let lock = store.lock().unwrap();
@@ -390,6 +422,7 @@ mod tests {
         let mut shown = Vec::new();
         for _ in 0..3 {
             app.hot.insert("composer", egui::Rect::from_min_max(egui::pos2(200.0, 600.0), egui::pos2(1000.0, 780.0)));
+            (app.show_changes, app.show_terminal) = (true, true);
             let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| app.draw_toasts(ui.ctx()));
             fn cards(shape: &egui::Shape, found: &mut Vec<egui::Rect>) {
                 match shape {
@@ -403,18 +436,6 @@ mod tests {
         }
         let card = shown[0];
         assert!(card.width() <= 340.0, "{card:?}");
-        assert!(card.right() > 1100.0 && card.bottom() <= 600.0 && card.bottom() > 570.0, "{card:?}");
-    }
-
-    #[test]
-    fn a_toast_uses_the_margin_beside_the_composer_and_goes_above_it_without_one() {
-        let content = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1440.0, 900.0));
-        let composer = |right| Some(egui::Rect::from_min_max(egui::pos2(300.0, 700.0), egui::pos2(right, 900.0)));
-        let (width, right, bottom) = place(content, composer(1140.0), 0.0, 260.0, 0.0);
-        assert!(content.right() - right - width >= 1140.0, "covers the composer: {width} {right}");
-        assert_eq!(bottom, 16.0);
-        let (_, _, bottom) = place(content, composer(1300.0), 0.0, 0.0, 0.0);
-        assert_eq!(bottom, 208.0);
-        assert_eq!(place(content, None, 0.0, 0.0, 300.0).2, 316.0);
+        assert!((card.right() - 1184.0).abs() < 2.0 && (card.bottom() - 764.0).abs() < 2.0, "{card:?}");
     }
 }

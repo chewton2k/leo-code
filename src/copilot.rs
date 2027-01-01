@@ -1,5 +1,7 @@
 use crate::core::{Core, TurnEnd, unix_now};
-use crate::state::{Item, Kind, Provider, QUESTION, Question, ShellCommand, State, Status, Step, StepStatus, Thread, thread_dir, truncate};
+use crate::github::one_line;
+use crate::options::{self, Choice, Extra, Offer};
+use crate::state::{Item, Kind, Provider, QUESTION, Question, ShellCommand, State, Status, Step, StepStatus, Thread, WallPlan, short_tokens, thread_dir, truncate};
 use copilot_sdk::{self as sdk, Client, ClientMode, CreateSessionOptions, ResumeSessionOptions, SessionId, session::Session};
 use serde_json::{Value, json};
 use std::{
@@ -19,9 +21,8 @@ use crate::usage_log::{Row, Tokens};
 pub const EXHAUSTED: &str = "Monthly Copilot usage limit reached";
 const UNATTENDED_HINT: &str = " To let it go on, turn on Unattended use under GitHub Copilot in Settings.";
 const WAIT: Duration = Duration::from_secs(30);
-const COMPACTED: &str = "Compacted the earlier conversation";
 const COMPACT_LIMIT: Duration = Duration::from_secs(600);
-const DENIED: &str = "Denied by leo's tool gate";
+const DENIED: &str = "leo blocked this: this task may only use files and commands inside its project. Use a full path there, or do the task another way.";
 const TOOLS: [&str; 7] = ["view", "skill", "edit", "create", "bash", "ask_user", "exit_plan_mode"];
 const OPEN_TOOLS: [&str; 5] = ["grep", "glob", "web_fetch", "web_search", "sql"];
 const LEO_RUN: &str = "leo-leo_run";
@@ -39,6 +40,16 @@ pub struct Account {
     vision: Vec<String>,
     tiers: Vec<String>,
     efforts: HashMap<String, Reasoning>,
+    contexts: HashMap<String, Contexts>,
+}
+
+const LONG: &str = "long_context";
+pub(crate) const ROUTED: &str = "copilot-route";
+
+struct Contexts {
+    usual: u64,
+    long: u64,
+    dearer: bool,
 }
 
 pub type Reasoning = (Vec<String>, Option<String>);
@@ -51,6 +62,36 @@ fn listed_reasoning(efforts: Option<Vec<String>>, default: Option<String>) -> Op
 
 pub fn reasoning<'a>(st: &'a State, model: &str) -> Option<&'a Reasoning> {
     st.copilot.as_ref()?.efforts.get(model.strip_prefix("copilot:").unwrap_or(model))
+}
+
+fn contexts(prices: &sdk::rpc::ModelBillingTokenPrices) -> Option<Contexts> {
+    let long = prices.long_context.as_ref()?;
+    let size = |tokens: Option<i64>| tokens.and_then(|n| u64::try_from(n).ok()).filter(|n| *n > 0);
+    let (usual, most) = (size(prices.max_prompt_tokens)?, size(long.max_prompt_tokens)?);
+    let same = (prices.input_price, prices.output_price, prices.cache_read_price, prices.cache_write_price, prices.cache_write1h_price)
+        == (long.input_price, long.output_price, long.cache_read_price, long.cache_write_price, long.cache_write1h_price);
+    (most > usual).then_some(Contexts { usual, long: most, dearer: !same })
+}
+
+pub fn offer(st: &State, model: &str) -> Offer {
+    let (listed, default) = reasoning(st, model).cloned().unwrap_or_default();
+    let window = st.copilot.as_ref().and_then(|a| a.contexts.get(model.strip_prefix("copilot:").unwrap_or(model)));
+    let extras = window.map(|w| {
+        let note = if w.dearer { "Reads more at once. Costs more per token." } else { "Reads more at once" };
+        Extra {
+            id: options::CONTEXT.into(),
+            label: "Context window".into(),
+            choices: vec![Choice::new("default", &short_tokens(w.usual), ""), Choice::new(LONG, &short_tokens(w.long), note)],
+            default: if w.dearer { "default" } else { LONG }.into(),
+            ..Default::default()
+        }
+    });
+    Offer { efforts: listed.iter().map(|id| Choice::level(id, "")).collect(), default: default.unwrap_or_default(), extras: extras.into_iter().collect() }
+}
+
+async fn set_context(session: &Session, model: &str, effort: Option<String>, context: &str) -> Result<(), String> {
+    let context_tier = Some(if context == LONG { sdk::types::ContextTier::LongContext } else { sdk::types::ContextTier::Default });
+    session.set_model(model, Some(sdk::types::SetModelOptions { reasoning_effort: effort, context_tier, ..Default::default() })).await.map_err(rpc("session.setModel"))
 }
 
 impl Account {
@@ -296,6 +337,7 @@ async fn account(client: &Client, session: &Session, login: String) -> Result<Ac
     let mut windows = HashMap::new();
     let mut vision = vec![];
     let mut efforts = HashMap::new();
+    let mut windows_offered = HashMap::new();
     for m in catalog.models {
         let id = m.id;
         if id.is_empty() || id.contains(['/', ':']) || m.policy.is_some_and(|p| p.state == Policy::Disabled) {
@@ -308,6 +350,9 @@ async fn account(client: &Client, session: &Session, login: String) -> Result<Ac
             vision.push(id.clone());
         }
         if id != "auto" {
+            if let Some(offered) = m.billing.and_then(|b| b.token_prices).as_ref().and_then(contexts) {
+                windows_offered.insert(id.clone(), offered);
+            }
             if let Some(listed) = listed_reasoning(m.supported_reasoning_efforts, m.default_reasoning_effort) {
                 efforts.insert(id.clone(), listed);
             }
@@ -328,7 +373,7 @@ async fn account(client: &Client, session: &Session, login: String) -> Result<Ac
             (0.0, 0, 0, Some(why))
         }
     };
-    Ok(Account { login, models, credits, reset, left, observed, paid, unverified, windows, vision, tiers, efforts })
+    Ok(Account { login, models, credits, reset, left, observed, paid, unverified, windows, vision, tiers, efforts, contexts: windows_offered })
 }
 
 async fn set_effort(session: &Session, effort: Option<String>) -> Result<(), String> {
@@ -367,6 +412,7 @@ fn remember(core: &Core, result: Result<Account, String>) -> bool {
     if let Ok(q) = &result
         && q.unverified.is_none()
     {
+        core.usage_warn("Copilot", "month", 100.0 - q.left, Some(q.reset));
         core.week_reading(Provider::Copilot, 100.0 - q.left, Some(q.reset));
     }
     core.update(|st| match result {
@@ -467,6 +513,12 @@ fn user_servers(found: &[sdk::rpc::DiscoveredMcpServer]) -> Vec<(String, sdk::Mc
         .collect()
 }
 
+fn shared_tools(host: &Host, found: &[sdk::rpc::DiscoveredMcpServer]) -> Vec<(String, sdk::McpServerConfig)> {
+    use sdk::session_events::McpServerSource as Source;
+    let theirs: Vec<String> = found.iter().filter(|s| matches!(s.source, Source::User | Source::Plugin)).map(|s| s.name.clone()).collect();
+    crate::tools::ready(&crate::tools::given(&host.core, &host.id), &theirs).iter().filter_map(crate::tools::Ready::copilot).collect()
+}
+
 async fn open(client: &Client, host: Option<Arc<Host>>, reader: Option<Arc<Reader>>, resume: Option<String>, cwd: &str, model: &str) -> Result<Session, String> {
     let custom = host.as_ref().is_some_and(|h| h.custom);
     let keep = host.as_ref().is_some_and(|h| h.keeps_servers());
@@ -475,7 +527,10 @@ async fn open(client: &Client, host: Option<Arc<Host>>, reader: Option<Arc<Reade
         request = request.include_configuration(true);
     }
     let found = client.rpc().mcp().discover_with_options(request).await.map_err(rpc("mcp.discover"))?;
-    let kept = if keep { user_servers(&found.servers) } else { vec![] };
+    let mut kept = if keep { user_servers(&found.servers) } else { vec![] };
+    if let Some(h) = &host {
+        kept.extend(shared_tools(h, &found.servers));
+    }
     let mut theirs: Vec<String> = vec!["github-mcp-server".into(), "github".into()];
     theirs.extend(found.servers.into_iter().map(|s| s.name).filter(|name| host.is_none() || name != "leo"));
     theirs.retain(|name| !kept.iter().any(|(k, _)| k == name));
@@ -632,7 +687,7 @@ fn action(name: &str, input: &Value, servers: &[String]) -> Option<(String, Valu
     Some((tool.into(), input))
 }
 
-fn sandbox(cwd: &str, tokens: &Path, walls: &[PathBuf], reach: &crate::state::Reach, fixing: bool, open: bool) -> Result<sdk::rpc::SandboxConfig, String> {
+fn sandbox(cwd: &str, tokens: &Path, walls: &[PathBuf], reach: &crate::state::Reach, fixing: bool, open: bool, temp: bool) -> Result<sdk::rpc::SandboxConfig, String> {
     let folder = gate::resolve(Path::new(cwd));
     let git: &[&str] = if open { &[".git/hooks", ".git/config"] } else { &[".git"] };
     let mut kept: Vec<_> = git.iter().chain(&[".claude", ".codex", ".agents", ".copilot", ".mcp.json"]).map(|name| folder.join(name)).collect();
@@ -650,6 +705,9 @@ fn sandbox(cwd: &str, tokens: &Path, walls: &[PathBuf], reach: &crate::state::Re
     }
     let mut hidden = vec![tokens.to_path_buf(), gate::resolve(tokens)];
     hidden.extend_from_slice(walls);
+    if open && temp {
+        writable.extend(crate::claude::TEMP_FOLDERS.map(PathBuf::from));
+    }
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         hidden.extend(crate::state::SECRETS.map(|name| home.join(name)));
         kept.extend([if open { ".cargo/bin" } else { ".cargo" }, ".cargo/config.toml", ".cargo/env", ".rustup"].map(|name| home.join(name)));
@@ -746,11 +804,12 @@ impl Host {
         let builtin = TOOLS.iter().chain(OPEN_TOOLS.iter().filter(|_| self.custom)).map(|tool| format!("builtin:{tool}"));
         let served = if self.servers().is_empty() { format!("mcp:{LEO_RUN}") } else { "mcp:*".into() };
         tools.available_tools = Some(builtin.chain([served]).collect());
-        let (walls, fixing) = {
+        let (plan, fixing) = {
             let st = self.core.lock();
-            st.thread(&self.id).map(|t| (st.walls(t, self.core.store.dir()), t.fixing())).unwrap_or_default()
+            st.thread(&self.id).map(|t| (st.wall_plan(t, self.core.store.dir()), t.fixing())).unzip()
         };
-        permissions.sandbox = Some(sandbox(cwd, endpoint.dir(), &walls, &self.core.reach(&self.id), fixing, self.custom)?);
+        let (walls, fixing) = (plan.map(WallPlan::find).unwrap_or_default(), fixing.unwrap_or_default());
+        permissions.sandbox = Some(sandbox(cwd, endpoint.dir(), &walls, &self.core.reach(&self.id), fixing, self.custom, !self.core.temp_closed())?);
         let _ = self.walls.set(walls);
         hooks.handlers = Some(self.clone());
         permissions.on_request = Some(self.clone());
@@ -761,7 +820,7 @@ impl Host {
         Ok(())
     }
 
-    async fn ask(&self, title: &str, detail: String, known: Option<ShellCommand>) -> Option<Answers> {
+    async fn ask(&self, title: &str, detail: String, diff: String, known: Option<ShellCommand>) -> Option<Answers> {
         if self.session.get().is_none() || !self.active() || !self.core.lock().may_ask(&self.id) {
             return None;
         }
@@ -774,7 +833,7 @@ impl Host {
                 return;
             }
             let mut i = Item::new(Kind::Approval { request, answer: None }, title);
-            i.detail = detail;
+            (i.detail, i.diff) = (detail, diff);
             if let Some(cmd) = known.filter(|_| t.can_remember_command()) {
                 t.context.pending_commands.insert(i.id.clone(), cmd);
             }
@@ -804,9 +863,13 @@ impl Host {
                     format!("Copilot blocked an unsupported or malformed action: {}", truncate(name, 80)),
                 ))
             });
-            return Err("leo does not support this tool or these arguments. Do it another way.".into());
+            let given = raw.as_object().map(|args| args.keys().map(String::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+            return Err(format!("leo cannot run {} with these arguments: {}. Leave out the unusual ones or use another tool.", truncate(name, 80), truncate(&given, 200)));
         };
         let tool = tool.as_str();
+        if tool == "AskUserQuestion" && !self.core.lock().may_ask(&self.id) {
+            return Err(crate::claude::NOBODY.into());
+        }
         let home = std::env::var_os("HOME").map(PathBuf::from);
         if matches!(tool, "Read" | "Write" | "Edit")
             && let (Some(session), Some(file), Some(home)) = (self.session.get(), field(&input, "file_path"), &home)
@@ -815,8 +878,11 @@ impl Host {
             return Ok(());
         }
         let walls = self.walls.get_or_init(|| {
-            let st = self.core.lock();
-            st.thread(&self.id).map(|t| st.walls(t, self.core.store.dir())).unwrap_or_default()
+            let plan = {
+                let st = self.core.lock();
+                st.thread(&self.id).map(|t| st.wall_plan(t, self.core.store.dir()))
+            };
+            plan.map(WallPlan::find).unwrap_or_default()
         });
         let (mut t, cwd) = {
             let st = self.core.lock();
@@ -890,7 +956,8 @@ impl Host {
             _ if tool.starts_with("mcp__") => truncate(&format!("{tool}\n{input}"), 8192),
             _ => crate::claude::tool_summary(tool, &input),
         };
-        match self.ask(&crate::claude::approval_title(tool), detail, known).await {
+        let diff = crate::asked::Edit::of_tool(tool, &input, &cwd, why).map_or_else(String::new, |edit| edit.saved());
+        match self.ask(&crate::claude::approval_title(tool), detail, diff, known).await {
             Some(_) => Ok(()),
             None => Err("This needed the person's approval and did not get it. Do the task another way, or ask in your reply.".into()),
         }
@@ -962,7 +1029,7 @@ impl UserInputHandler for Host {
         }
         let options = choices.unwrap_or_default().into_iter().map(|s| (s, String::new())).collect();
         let q = Question { id: "copilot".into(), question, options, multi: false };
-        let answer = self.ask(QUESTION, serde_json::to_string(&[&q]).ok()?, None).await?.into_iter().flatten().next()?;
+        let answer = self.ask(QUESTION, serde_json::to_string(&[&q]).ok()?, String::new(), None).await?.into_iter().flatten().next()?;
         let was_freeform = !q.options.iter().any(|(s, _)| s == &answer);
         (!was_freeform || allow_freeform != Some(false)).then_some(UserInputResponse { answer, was_freeform })
     }
@@ -1037,12 +1104,12 @@ impl Host {
         let mut questions = form(&schema);
         let Some(first) = questions.first_mut() else {
             source?;
-            return self.ask("Answer a tool", asked, None).await.map(|_| json!({}));
+            return self.ask("Answer a tool", asked, String::new(), None).await.map(|_| json!({}));
         };
         if !asked.trim().is_empty() && asked != first.question {
             first.question = format!("{asked}\n{}", first.question);
         }
-        let answers = self.ask(QUESTION, serde_json::to_string(&questions).ok()?, None).await?;
+        let answers = self.ask(QUESTION, serde_json::to_string(&questions).ok()?, String::new(), None).await?;
         filled(&schema, &questions, &answers, source.is_some())
     }
 }
@@ -1064,7 +1131,7 @@ impl ExitPlanModeHandler for Host {
             && self.core.lock().thread(&self.id).is_some_and(|t| !t.scout)
             && !plan.trim().is_empty()
             && data.actions.iter().any(|a| a == "interactive")
-            && self.ask("Leave plan mode?", plan, None).await.is_some();
+            && self.ask("Leave plan mode?", plan, String::new(), None).await.is_some();
         if approved {
             self.planning.store(false, Ordering::Release);
         }
@@ -1129,7 +1196,9 @@ fn event(store: &crate::store::Store, t: &mut Thread, servers: &[String], kind: 
             let model = field(d, "responseModel").filter(|s| *s != "auto").unwrap_or(required("model")?);
             if model != "auto" && !t.served_models.iter().any(|m| m == model) {
                 t.served_models.push(model.into());
-                t.items.push(Item::new(Kind::Notice, format!("Copilot used {model}")));
+                if t.harness.routed.as_deref() != Some(model) {
+                    t.items.push(Item::new(Kind::Notice, format!("Copilot used {model}")));
+                }
             }
             let count = |key: &str| d[key].as_u64().unwrap_or_default();
             let cache_read = count("cacheReadTokens");
@@ -1155,7 +1224,7 @@ fn event(store: &crate::store::Store, t: &mut Thread, servers: &[String], kind: 
         }
         "session.usage_info" => {
             t.context_window = d["tokenLimit"].as_u64().filter(|n| *n > 0).ok_or("Copilot session.usage_info missing tokenLimit")?;
-            t.context_tokens = d["currentTokens"].as_u64().ok_or("Copilot session.usage_info missing currentTokens")?;
+            t.measure_context(d["currentTokens"].as_u64().ok_or("Copilot session.usage_info missing currentTokens")?);
         }
         "tool.execution_start" => {
             let name = required("toolName")?;
@@ -1169,6 +1238,7 @@ fn event(store: &crate::store::Store, t: &mut Thread, servers: &[String], kind: 
                 i.diff = crate::claude::edit_diff(&name, &args);
                 i.id = required("toolCallId")?.into();
                 i.done = false;
+                i.running = crate::state::Running::now();
                 t.items.push(i);
             }
         }
@@ -1179,6 +1249,9 @@ fn event(store: &crate::store::Store, t: &mut Thread, servers: &[String], kind: 
                 i.detail.push_str(text);
                 let cut = i.detail.ceil_char_boundary(i.detail.len().saturating_sub(8192));
                 i.detail.drain(..cut);
+                if let Some(running) = &mut i.running {
+                    running.output = true;
+                }
             }
         }
         "tool.execution_complete" => {
@@ -1210,13 +1283,30 @@ fn event(store: &crate::store::Store, t: &mut Thread, servers: &[String], kind: 
             return Err("Copilot changed a pinned model without approval".into());
         }
         "session.compaction_complete" if d["success"] == true => {
-            t.reset_context();
-            t.items.push(Item::new(Kind::Notice, COMPACTED));
+            t.compacted(d["preCompactionTokens"].as_u64(), d["postCompactionTokens"].as_u64());
         }
         "session.auto_tier_switch_failed" => return Err(format!("Copilot Auto tier switch failed ({})", d["reason"])),
         _ => {}
     }
     Ok(())
+}
+
+fn route(e: &sdk::SessionEvent) -> Option<&str> {
+    let whole_chat = e.event_type == "session.auto_mode_resolved" && e.agent_id.is_none();
+    field(&e.data, "chosenModel").filter(|_| whole_chat)
+}
+
+fn show_route(t: &mut Thread, d: &Value, model: &str, name: &str) {
+    if t.model != "copilot:auto" || t.harness.routed.as_deref() == Some(model) {
+        return;
+    }
+    let (name, said) = (one_line(name, 60), one_line(field(d, "selectionReason").unwrap_or_default(), 200));
+    let named = [model, &name].iter().any(|word| said.to_lowercase().contains(&word.to_lowercase()));
+    let text = if said.is_empty() { format!("Routing to {name}") } else if named { said } else { format!("{said} · {name}") };
+    let mut i = Item::new(Kind::Notice, text);
+    i.detail = ROUTED.into();
+    t.items.push(i);
+    t.harness.routed = Some(model.into());
 }
 
 impl Host {
@@ -1230,12 +1320,10 @@ impl Host {
             return Err("Copilot could not compact".into());
         }
         self.core.edit_turn(&self.id, self.turn, |t| {
-            t.reset_context();
+            t.compacted(None, done.context_window.as_ref().map(|now| now.current_tokens.max(0) as u64));
             if let Some(now) = &done.context_window {
-                t.context_tokens = now.current_tokens.max(0) as u64;
                 t.context_window = now.token_limit.max(0) as u64;
             }
-            t.items.push(Item::new(Kind::Notice, COMPACTED));
         });
         let _ = timeout(Duration::from_secs(3), session.disconnect()).await;
         Ok(())
@@ -1284,6 +1372,7 @@ impl Host {
             let floor = if t.harness.self_started || t.harness.pokes > 0 { 10.0 } else { 5.0 };
             let admission = q.admit(t.interactive_turn == Some(self.turn) && !t.is_worker() && !t.harness.self_started, consent.as_deref(), floor);
             let effort = q.effort(model, t.run_effort().map(String::as_str), t.session.is_some());
+            let window = q.contexts.get(model).map(|w| (w.usual, w.long));
             remember(&self.core, Ok(q));
             admission?;
             if !verified {
@@ -1298,7 +1387,24 @@ impl Host {
                     return Err(format!("Copilot did not accept the Auto tier: {:?}", changed.status));
                 }
             }
-            set_effort(&session, effort).await?;
+            let context = window.and_then(|sizes| Some((sizes, self.core.lock().picks_for(t).remove(options::CONTEXT)?)));
+            let current = serde_json::to_value(&current.context_tier).ok().and_then(|tier| tier.as_str().map(String::from)).unwrap_or_else(|| "default".into());
+            match context {
+                Some(((usual, long), wanted)) => {
+                    let held = if wanted == current {
+                        set_effort(&session, effort).await?;
+                        wanted
+                    } else if let Err(why) = set_context(&session, model, effort.clone(), &wanted).await {
+                        self.core.notice(&self.id, format!("Copilot kept its usual context window: {why}"));
+                        set_effort(&session, effort).await?;
+                        current
+                    } else {
+                        wanted
+                    };
+                    self.core.edit_turn(&self.id, self.turn, |t| t.context_window = if held == LONG { long } else { usual });
+                }
+                None => set_effort(&session, effort).await?,
+            }
             Ok(session)
         };
         let session = timeout(WAIT, setup).await.map_err(|_| {
@@ -1310,7 +1416,7 @@ impl Host {
             return Err("Copilot turn cancelled before dispatch".into());
         }
         self.core.edit_turn(&self.id, self.turn, |t| {
-            t.session = Some(session.id().to_string());
+            t.hold_session(session.id().to_string(), crate::core::unix_now());
             t.copilot_account = Some(login.clone());
         });
         self.core.checkpoint(&self.id);
@@ -1359,7 +1465,7 @@ impl Host {
                 }
             };
             let d = &e.data;
-            if !seen.insert(e.id) {
+            if !seen.insert(e.id.clone()) {
                 continue;
             }
             if e.event_type == "session.idle" {
@@ -1396,9 +1502,16 @@ impl Host {
             {
                 self.core.apply_plan(&self.id, self.turn, |plan| *plan = steps(todos.rows));
             }
+            if let Some(model) = route(&e) {
+                let name = crate::state::model_label(&self.core.lock(), &format!("copilot:{model}")).trim_start_matches("copilot:").to_string();
+                self.core.edit_turn(&self.id, self.turn, |t| show_route(t, d, model, &name));
+            }
             let mut result = Ok(());
             if !self.core.edit_turn(&self.id, self.turn, |t| result = event(&self.core.store, t, self.servers(), &e.event_type, d)) {
                 return Err("Copilot turn expired".into());
+            }
+            if e.event_type == "tool.execution_complete" && let Some(call) = field(d, "toolCallId") {
+                self.core.note_pictures(&self.id, self.turn, call, d["result"]["content"].as_str().unwrap_or_default(), None);
             }
             if let Err(why) = &result
                 && e.event_type == "session.error"
@@ -1602,7 +1715,7 @@ impl Reader {
         let mut seen = HashSet::new();
         loop {
             let e = events.recv().await.map_err(|e| format!("Copilot event stream stopped: {e:?}"))?;
-            if !seen.insert(e.id) {
+            if !seen.insert(e.id.clone()) {
                 continue;
             }
             match e.event_type.as_str() {
@@ -1769,14 +1882,14 @@ pub(crate) mod tests {
         h.core.edit(&h.id, |t| t.walled = true);
         assert!(h.permit("view", &json!({"path": "notes"}), false).await);
         assert!(!h.permit("view", &theirs, false).await);
-        let config = serde_json::to_value(sandbox("/tmp", &other.0, &[other.0.join("wall")], &Default::default(), true, false).unwrap()).unwrap();
+        let config = serde_json::to_value(sandbox("/tmp", &other.0, &[other.0.join("wall")], &Default::default(), true, false, false).unwrap()).unwrap();
         assert!(config["userPolicy"]["filesystem"]["deniedPaths"].as_array().unwrap().contains(&json!(other.0.join("wall"))));
     }
 
     #[test]
     fn the_sandbox_closes_developer_folders_and_secrets() {
         let dir = TestDir::new();
-        let config = serde_json::to_value(sandbox(dir.0.to_str().unwrap(), &dir.0, &[], &Default::default(), false, false).unwrap()).unwrap();
+        let config = serde_json::to_value(sandbox(dir.0.to_str().unwrap(), &dir.0, &[], &Default::default(), false, false, false).unwrap()).unwrap();
         assert_eq!((&config["allowDevToolAccess"], &config["allowBypass"]), (&json!(false), &json!(false)));
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
         let listed = |key: &str, path: &str| config["userPolicy"]["filesystem"][key].as_array().unwrap().contains(&json!(home.join(path)));
@@ -1811,7 +1924,19 @@ pub(crate) mod tests {
             vision: vec![],
             tiers: vec![],
             efforts: HashMap::new(),
+            contexts: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn a_longer_context_is_the_default_only_when_it_costs_the_same() {
+        let prices = |long: f64| serde_json::from_value(json!({"inputPrice": 2.0, "outputPrice": 8.0, "maxPromptTokens": 128_000, "longContext": {"inputPrice": long, "outputPrice": 8.0, "maxPromptTokens": 1_000_000}})).unwrap();
+        for (price, default) in [(2.0, LONG), (4.0, "default")] {
+            let st = State { copilot: Some(Account { contexts: HashMap::from([("m".to_string(), contexts(&prices(price)).unwrap())]), ..quota() }), ..Default::default() };
+            let extra = offer(&st, "copilot:m").extras.remove(0);
+            assert_eq!((extra.default.as_str(), extra.choices[0].label.as_str(), extra.choices[1].label.as_str()), (default, "128K", "1.0M"));
+        }
+        assert!(contexts(&serde_json::from_value(json!({"maxPromptTokens": 128_000})).unwrap()).is_none());
     }
 
     #[test]
@@ -1929,6 +2054,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_nearly_used_allowance_warns_once_and_an_unverified_one_never() {
+        let dir = TestDir::new();
+        let core = dir.core();
+        let warned = |left: f64, unverified: Option<String>| {
+            assert!(remember(&core, Ok(Account { left, reset: 4_000_000_000, unverified, ..quota() })));
+            core.take_usage_warnings().into_iter().map(|(text, _)| text).collect::<Vec<_>>()
+        };
+        assert!(warned(50.0, None).is_empty());
+        assert!(warned(4.0, Some("no balance".into())).is_empty());
+        assert!(warned(4.0, None)[0].starts_with("Copilot plan has 4% left"));
+        assert!(warned(3.0, None).is_empty());
+    }
+
+    #[test]
     fn copilot_is_available_until_its_allowance_runs_low_or_resets() {
         let mut st = State { copilot: Some(quota()), ..Default::default() };
         assert!(!available(&st));
@@ -1995,10 +2134,52 @@ pub(crate) mod tests {
             assert!(t.item_mut("empty").is_none());
             assert!(event(&h.core.store, t, &[], "assistant.message", &json!({})).is_err());
             event(&h.core.store, t, &[], "session.compaction_complete", &json!({"success":false})).unwrap();
-            assert!(!t.items.iter().any(|i| i.text == COMPACTED));
+            assert!(!t.items.iter().any(|i| i.text == crate::state::COMPACTED));
             event(&h.core.store, t, &[], "session.compaction_complete", &json!({"success":true})).unwrap();
-            assert_eq!(t.items.last().unwrap().text, COMPACTED);
+            assert_eq!(t.items.last().unwrap().text, crate::state::COMPACTED);
+            event(&h.core.store, t, &[], "session.compaction_complete", &json!({"success":true,"preCompactionTokens":1_240_000,"postCompactionTokens":99_400})).unwrap();
+            assert_eq!((t.items.last().unwrap().text.as_str(), t.context_tokens), ("Context compacted 1.2M → 99K tokens", 99_400));
         });
+    }
+
+    #[test]
+    fn auto_says_where_it_routed_before_the_reply_and_only_when_that_changes() {
+        let h = host();
+        let sent = |kind: &str, agent: Value, data: Value| -> sdk::SessionEvent {
+            serde_json::from_value(json!({"id": "e", "timestamp": "2027-01-01T00:00:00Z", "parentId": null, "type": kind, "agentId": agent, "data": data})).unwrap()
+        };
+        let resolved = |data: Value| sent("session.auto_mode_resolved", Value::Null, data);
+        let luna = resolved(json!({"chosenModel": "gpt-6-luna", "selectionReason": " Routing task to gpt-6-luna\n"}));
+        assert_eq!(route(&luna), Some("gpt-6-luna"));
+        assert_eq!(route(&resolved(json!({}))), None);
+        assert_eq!(route(&sent("session.auto_mode_resolved", json!("helper"), luna.data.clone())), None, "a helper's own route is not the chat's");
+        assert_eq!(route(&sent("assistant.message", Value::Null, luna.data.clone())), None);
+        h.core.edit_turn(&h.id, h.turn, |t| {
+            let lines = |t: &Thread| t.items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.clone()).collect::<Vec<_>>();
+            let before = lines(t).len();
+            show_route(t, &luna.data, "gpt-6-luna", "GPT-6 Luna");
+            event(&h.core.store, t, &[], "assistant.message", &json!({"messageId": "m", "content": "Hi"})).unwrap();
+            event(&h.core.store, t, &[], "assistant.usage", &json!({"model": "auto", "responseModel": "gpt-6-luna"})).unwrap();
+            show_route(t, &luna.data, "gpt-6-luna", "GPT-6 Luna");
+            assert_eq!(lines(t)[before..], ["Routing task to gpt-6-luna"], "GitHub's own words, once");
+            let at = |t: &Thread, wanted: &str| t.items.iter().position(|i| i.text == wanted).unwrap();
+            assert!(at(t, "Routing task to gpt-6-luna") < at(t, "Hi"));
+            assert_eq!(t.served_models, ["gpt-6-luna"]);
+            show_route(t, &json!({}), "claude-opus-5.6", "Claude Opus 5.6");
+            event(&h.core.store, t, &[], "assistant.usage", &json!({"model": "auto", "responseModel": "gpt-5"})).unwrap();
+            show_route(t, &json!({"selectionReason": "Selected for\ncomplex reasoning"}), "gpt-6-luna", "GPT-6 Luna");
+            assert_eq!(lines(t)[before + 1..], ["Routing to Claude Opus 5.6", "Copilot used gpt-5", "Selected for complex reasoning · GPT-6 Luna"]);
+            show_route(t, &json!({"selectionReason": "x".repeat(900)}), "long", "Long");
+            assert!(!t.items.last().unwrap().text.contains('\n') && t.items.last().unwrap().text.chars().count() < 280);
+            let shown = t.items.len();
+            t.model = "copilot:gpt-5".into();
+            show_route(t, &json!({}), "gpt-5", "GPT-5");
+            assert_eq!(t.items.len(), shown, "a picked model is never announced");
+        });
+        h.core.edit(&h.id, |t| (t.status, t.model) = (Status::Idle, "copilot:auto".into()));
+        h.core.set_model(&h.id, Provider::Copilot, "copilot:gpt-5", None);
+        h.core.set_model(&h.id, Provider::Copilot, "copilot:auto", None);
+        assert_eq!(h.core.lock().thread(&h.id).unwrap().harness.routed, None, "coming back to Auto says it again");
     }
 
     #[test]
@@ -2183,7 +2364,7 @@ pub(crate) mod tests {
     fn only_ordinary_threads_get_the_network_and_your_servers() {
         let mut h = host();
         let dir = TestDir::new();
-        let base = |fixing, open| sandbox(dir.0.to_str().unwrap(), &dir.0, &[], &Default::default(), fixing, open).unwrap();
+        let base = |fixing, open| sandbox(dir.0.to_str().unwrap(), &dir.0, &[], &Default::default(), fixing, open, true).unwrap();
         let network = |config| serde_json::to_value(config).unwrap()["userPolicy"]["network"].clone();
         assert_eq!(network(base(false, true)), json!({"allowOutbound":true,"allowLocalNetwork":true}));
         assert_eq!(network(base(false, false)), json!({"allowOutbound":false,"allowLocalNetwork":false}));
@@ -2196,6 +2377,11 @@ pub(crate) mod tests {
             assert_eq!(paths(base(false, open), "readwritePaths").contains(".cargo/registry"), commits);
         }
         assert!(paths(base(false, true), "readonlyPaths").contains(&named(".git/hooks")));
+        let temp = |open, temp| {
+            let config = sandbox(dir.0.to_str().unwrap(), &dir.0, &[], &Default::default(), false, open, temp).unwrap();
+            paths(config, "readwritePaths").contains("\"/tmp\"")
+        };
+        assert_eq!((temp(true, true), temp(true, false), temp(false, true)), (true, false, false));
         let thread = |h: &Host| h.core.lock().thread(&h.id).unwrap().summary();
         assert!(unlocked(&h.core, &thread(&h)) && h.keeps_servers());
         h.core.edit(&h.id, |t| t.walled = true);
@@ -2230,13 +2416,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_tool_from_settings_joins_copilot_unless_copilot_has_its_own() {
+        let h = host();
+        let tool = |name: &str| crate::tools::Tool { id: name.into(), name: name.into(), command: "notes".into(), on: true, ..Default::default() };
+        h.core.update(|st| st.settings.tools = vec![tool("Linear"), tool("Notes")]);
+        let found: Vec<sdk::rpc::DiscoveredMcpServer> = serde_json::from_value(json!([
+            {"name":"linear","enabled":false,"source":"user"},
+            {"name":"notes","enabled":true,"source":"workspace"},
+        ]))
+        .unwrap();
+        let names = |h: &Host| shared_tools(h, &found).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert_eq!(names(&h), ["notes"]);
+        h.core.edit(&h.id, |t| t.walled = true);
+        assert!(names(&h).is_empty());
+    }
+
+    #[test]
     fn a_sibling_repo_opens_for_writing_but_not_its_hooks() {
         let dir = crate::core::tests::TestDir::new();
         let (core, _, [api, _]) = crate::core::tests::shop(&dir);
         let id = core.new_thread(&api, Provider::Copilot, "default", None);
         let web = dir.0.join("shop/web").canonicalize().unwrap();
         let own = dir.0.join("shop/api");
-        let files = |open| serde_json::to_value(sandbox(&own.to_string_lossy(), &dir.0.join("tokens"), &[], &core.reach(&id), false, open).unwrap()).unwrap()["userPolicy"]["filesystem"].clone();
+        let files = |open| serde_json::to_value(sandbox(&own.to_string_lossy(), &dir.0.join("tokens"), &[], &core.reach(&id), false, open, true).unwrap()).unwrap()["userPolicy"]["filesystem"].clone();
         let has = |files: &Value, list: &str, path: &Path| files[list].as_array().unwrap().contains(&json!(path));
         let open = files(true);
         assert!(has(&open, "readwritePaths", &web) && has(&open, "readonlyPaths", &web.join(".git/hooks")));
@@ -2356,6 +2558,7 @@ pub(crate) mod tests {
             assert_eq!((&thought.kind, thought.text.as_str(), thought.done), (&Kind::Thinking, "Looking", true));
             let shell = t.item_mut("b").unwrap();
             assert!(shell.detail.ends_with("last line") && shell.detail.len() <= 8192 && !shell.done);
+            assert!(shell.running.is_some_and(|running| running.output));
             assert_eq!(t.item_mut("e").unwrap().diff, "- one\n+ two");
             let mut on = |kind: &str, d: Value| event(&h.core.store, t, &[], kind, &d).unwrap();
             on("tool.execution_complete", json!({"toolCallId":"b","success":true,"result":{"content":"ok"}}));
@@ -2418,6 +2621,16 @@ pub(crate) mod tests {
             judged.await
         });
         (result, asked)
+    }
+
+    #[test]
+    fn a_question_nobody_can_answer_is_refused_with_what_to_do_instead() {
+        let h = host();
+        let question = || json!({"question": "Which database?"});
+        assert_eq!(approve(&h, "ask_user", question(), |_| ()), (Ok(()), false));
+        h.core.update(|st| st.settings.autonomous = true);
+        h.core.edit(&h.id, |t| t.parent = Some("lead".into()));
+        assert_eq!(approve(&h, "ask_user", question(), |_| ()), (Err(crate::claude::NOBODY.into()), false));
     }
 
     #[test]

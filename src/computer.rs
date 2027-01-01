@@ -96,6 +96,7 @@ mod imp {
         fn CGMainDisplayID() -> u32;
         fn CGDisplayBounds(display: u32) -> CGRect;
         fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
         fn CGEventCreateMouseEvent(source: *const c_void, kind: u32, at: CGPoint, button: u32) -> Event;
         fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> Event;
         fn CGEventCreateScrollWheelEvent2(source: *const c_void, units: u32, count: u32, wheel1: i32, wheel2: i32, wheel3: i32) -> Event;
@@ -160,6 +161,20 @@ mod imp {
         keyboard(code, true, flags, &[])?;
         std::thread::sleep(GAP);
         keyboard(code, false, flags, &[])
+    }
+
+    pub fn may_record() -> bool {
+        unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() }
+    }
+
+    pub fn window_picture(window: u32) -> Option<Vec<u8>> {
+        let path = std::env::temp_dir().join(format!("leo-window-{}.png", uuid::Uuid::new_v4()));
+        let mut capture = std::process::Command::new("/usr/sbin/screencapture");
+        capture.args(["-x", "-o", "-t", "png", "-l", &window.to_string()]).arg(&path);
+        let _ = crate::env::run_capped(&mut capture, Duration::from_secs(15), 0);
+        let bytes = std::fs::read(&path);
+        let _ = std::fs::remove_file(&path);
+        bytes.ok().filter(|bytes| png_size(bytes).is_some())
     }
 
     pub fn screenshot(dir: &Path) -> Result<Value, String> {
@@ -244,6 +259,12 @@ mod imp {
     use std::path::Path;
 
     const NO: &str = "computer use needs macOS";
+    pub fn may_record() -> bool {
+        false
+    }
+    pub fn window_picture(_: u32) -> Option<Vec<u8>> {
+        None
+    }
     pub fn screenshot(_: &Path) -> Result<Value, String> {
         let _ = super::SCREEN_PERMISSION;
         Err(NO.into())

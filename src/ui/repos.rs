@@ -245,6 +245,7 @@ impl App {
         let shown = repos.iter().find(|p| Some(&p.id) == shown.as_ref()).cloned();
         let label = shown.as_ref().map_or("All repos", |p| p.name.as_str()).to_string();
         let width = ui.painter().layout_no_wrap(label.clone(), medium(13.0), p().text).size().x.min(180.0) + if shown.is_some() { 64.0 } else { 40.0 };
+        let width = width.min(ui.available_width());
         ui.allocate_ui(egui::vec2(width, 30.0), |ui| {
             ui.painter().rect_filled(ui.max_rect(), 8, p().tint);
             let button = row_of(ui, 30.0, "Choose a repo", false, 0.0, |ui| {
@@ -297,7 +298,8 @@ impl App {
         ui.horizontal(|ui| {
             self.repo_picker(ui, true);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                refresh = icon_button(ui, icon::ARROWS_CLOCKWISE, "Refresh pull requests", false, self.repos.pulls_job.is_none()).on_hover_text("Refresh").clicked();
+                let idle = self.repos.pulls_job.is_none();
+                refresh = reloading(ui, icon::ARROWS_CLOCKWISE, !idle, |ui| icon_button(ui, icon::ARROWS_CLOCKWISE, "Refresh pull requests", false, idle)).on_hover_text("Refresh").clicked();
             });
         });
         ui.add_space(4.0);

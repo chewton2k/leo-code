@@ -536,7 +536,7 @@ impl App {
             true,
             |ui| label_with_note(ui, "Model", ""),
             |ui| {
-                    ui.add_enabled_ui(!busy, |ui| self.pick_for(ui, &mut form.choice, true)).response.on_disabled_hover_text("Change the model after this turn");
+                    ui.add_enabled_ui(!busy, |ui| self.pick_for(ui, &mut form.choice, Approve::Everywhere)).response.on_disabled_hover_text("Change the model after this turn");
                 },
         );
         setting(

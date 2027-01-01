@@ -367,7 +367,7 @@ fn file_row(ui: &mut Ui, file: &FileChange, height: f32, selected: bool) -> bool
                 None => ui.label(line_counts(file.added, file.removed)),
             };
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(&file.path).font(mono(12.0)).color(p().text)).truncate());
+                path_label(ui, &file.path, mono(12.0), p().text);
             });
         });
     })
@@ -1129,6 +1129,11 @@ impl GitHistory {
                 egui::ScrollArea::vertical().id_salt(("git-history-diff", &hash, &file.path)).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
                     if let Some(old) = &file.renamed_from {
                         quiet(ui, &format!("Renamed from {old}"));
+                    }
+                    let pair = self.dir.as_ref().and_then(|dir| pictures::pair(dir, &file.path, &file.blob, false)).filter(|_| file.lines.is_empty());
+                    if let Some(pair) = pair {
+                        pictures::show(ui, &pair, height);
+                        return;
                     }
                     match file.note.filter(|_| file.lines.is_empty()) {
                         Some(note) => quiet(ui, note),

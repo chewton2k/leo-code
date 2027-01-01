@@ -1,4 +1,5 @@
 use crate::core::{Core, TurnEnd, spawn, with_stderr};
+use crate::options::{self, Choice, Extra, Offer, Picks};
 use crate::state::*;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -28,11 +29,14 @@ struct ActiveTurn {
     early: Vec<Value>,
     /// fileChange item id -> the paths it edits, to judge its approval request by path.
     files: HashMap<String, Vec<String>>,
+    asked: HashMap<String, crate::asked::Edit>,
 }
+
+const TOOL_NOTICE: Duration = Duration::from_millis(500);
 
 const TIMED_OUT: &str = "Codex timed out answering ";
 
-type Opened = (Vec<std::path::PathBuf>, crate::state::Reach, bool);
+type Opened = (Vec<std::path::PathBuf>, crate::state::Reach, bool, Vec<crate::tools::Tool>);
 
 /// One shared `codex app-server` hosts every Codex thread.
 pub struct Server {
@@ -42,9 +46,10 @@ pub struct Server {
     pending: Mutex<HashMap<u64, Reply>>,
     turns: Mutex<HashMap<String, ActiveTurn>>,
     closed: AtomicBool,
-    /// codex threads loaded in this server process (resumed or started), with the walls, reach and fix each was opened for
+    /// codex threads loaded in this server process (resumed or started), with the walls, reach, fix and tools each was opened for
     loaded: Mutex<HashMap<String, Opened>>,
     restored_usage: Mutex<HashMap<String, [u64; 3]>>,
+    tool_starts: Mutex<HashMap<String, HashMap<String, bool>>>,
     shell_hook: OnceLock<Value>,
     models: OnceLock<HashMap<&'static str, String>>,
     pub(crate) pid: u32,
@@ -171,6 +176,7 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         closed: AtomicBool::new(false),
         loaded: Mutex::new(HashMap::new()),
         restored_usage: Default::default(),
+        tool_starts: Default::default(),
         shell_hook: OnceLock::new(),
         models: OnceLock::new(),
         pid,
@@ -232,17 +238,49 @@ fn refresh_models(core: &Core, server: &Server) {
         .filter_map(|m| Some((m["id"].as_str()?.to_string(), m["displayName"].as_str().or(m["id"].as_str())?.to_string())))
         .collect();
     if !listed.is_empty() {
-        let efforts = model_efforts(&models);
-        core.update(|st| (st.codex_models, st.codex_efforts) = (listed, efforts));
+        let offers = model_offers(&models);
+        core.update(|st| {
+            for (gone, _) in std::mem::replace(&mut st.codex_models, listed) {
+                st.offers.remove(&gone);
+            }
+            st.offers.extend(offers);
+        });
     }
 }
 
-fn model_efforts(models: &Value) -> HashMap<String, Vec<String>> {
-    let efforts = |m: &Value| -> Vec<String> {
-        m["supportedReasoningEfforts"].as_array().into_iter().flatten().filter_map(|e| Some(e["reasoningEffort"].as_str()?.to_string())).collect()
+fn model_offers(models: &Value) -> Vec<(String, Offer)> {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let offer = |m: &Value| {
+        let efforts: Vec<Choice> = list(&m["supportedReasoningEfforts"])
+            .iter()
+            .filter_map(|e| Some(Choice::level(e["reasoningEffort"].as_str()?, e["description"].as_str().unwrap_or_default())))
+            .collect();
+        let mut extras = vec![];
+        let mut tiers: Vec<Choice> =
+            list(&m["serviceTiers"]).iter().filter_map(|t| Some(Choice::new(t["id"].as_str()?, t["name"].as_str()?, t["description"].as_str().unwrap_or_default()))).collect();
+        if tiers.is_empty() {
+            tiers = list(&m["additionalSpeedTiers"]).iter().filter_map(Value::as_str).map(|id| Choice::level(id, "")).collect();
+        }
+        if !tiers.is_empty() {
+            let default = tiers.iter().find(|t| m["defaultServiceTier"] == t.id.as_str()).map_or("default", |t| &t.id).to_string();
+            let choices = std::iter::once(Choice::new("default", "Standard", "")).chain(tiers.into_iter().filter(|t| t.id != "default")).collect();
+            extras.push(Extra { id: options::SPEED.into(), label: "Speed".into(), choices, default, ..Default::default() });
+        }
+        let access: Vec<Choice> = list(&m["availableAccessPrograms"]["cyber"]).iter().filter_map(Value::as_str).map(|id| Choice::new(id, &access_label(id), "")).collect();
+        if let Some(first) = access.first() {
+            let default = access.iter().find(|c| c.id == "standard").unwrap_or(first).id.clone();
+            let note = "How much security work Codex will do. Your OpenAI account decides what is listed.".into();
+            extras.push(Extra { id: options::CYBER.into(), label: "Cyber access".into(), note, choices: access, default });
+        }
+        Offer { efforts, default: text(&m["defaultReasoningEffort"]), extras }
     };
-    let all = models["data"].as_array().into_iter().flatten();
-    all.filter_map(|m| Some((m["id"].as_str()?.to_string(), efforts(m)))).filter(|(_, efforts)| !efforts.is_empty()).collect()
+    list(&models["data"]).iter().filter(|m| m["supportedReasoningEfforts"].is_array()).filter_map(|m| Some((m["id"].as_str()?.to_string(), offer(m)))).collect()
+}
+
+fn access_label(id: &str) -> String {
+    let words = id.split(['_', '-']).filter(|word| !word.is_empty()).map(effort_label);
+    words.collect::<Vec<_>>().join(" ")
 }
 
 fn server_exited(core: &Arc<Core>, srv: &Arc<Server>, stderr: &Mutex<String>) {
@@ -392,6 +430,9 @@ fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user
     if t.model != "default" {
         p["model"] = json!(t.model);
     }
+    if let Some(effort) = t.run_effort() {
+        p["config"]["model_reasoning_effort"] = json!(effort);
+    }
     p
 }
 
@@ -425,28 +466,44 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
         (t.summary(), cwd)
     };
     let srv = ensure(core, true)?;
+    core.lock().fit_run_effort(&mut t);
     if !core.lock().thread(id).is_some_and(|t| t.active_turn(number)) {
         return Ok(None);
     }
-    let walls = core.lock().walls(&t, core.store.dir());
+    let plan = core.lock().wall_plan(&t, core.store.dir());
+    let walls = plan.find();
     let reach = core.reach(id);
-    let opened = (walls.clone(), reach.clone(), t.fixing());
+    let tools = crate::tools::given(core, id);
+    let names: Vec<String> = tools.iter().map(|tool| crate::tools::slug(&tool.name)).collect();
+    let opened = (walls.clone(), reach.clone(), t.fixing(), tools.clone());
     let live = t.session.as_ref().and_then(|sid| srv.loaded.lock().unwrap().get(sid).map(|seen| (sid.clone(), *seen == opened)));
     let borrowed = t.on_borrowed_session();
     if let Some((sid, true)) = &live
         && !borrowed
     {
+        await_tools(core, &srv, id, number, sid, &names, Duration::ZERO);
         core.checkpoint(id);
         return Ok(Some((srv, t, sid.clone(), None)));
     }
     let foreign = core.runs_foreign_code(id);
     let unused_servers = if keeps_out_servers(&t, foreign) { user_mcp_servers(&srv, &cwd)? } else { Vec::new() };
     let mut params = thread_params(&t, &cwd, core.mcp.get(), &unused_servers, &walls, &reach);
+    if !tools.is_empty()
+        && let Ok(theirs) = user_mcp_servers(&srv, &cwd)
+    {
+        for tool in crate::tools::ready(&tools, &theirs) {
+            params["config"]["mcp_servers"][&tool.name] = tool.codex();
+        }
+    }
     if foreign {
         params["config"]["features"]["multi_agent"] = json!(false);
         params["config"]["features"]["multi_agent_v2"] = json!(false);
         params["config"]["permissions"]["leo"]["filesystem"][SANDBOX_ANCHOR] = json!("none");
         distrust(&mut params, &cwd);
+    } else if !t.walled && !t.fixing() && !t.scout {
+        for cache in crate::claude::PACKAGE_CACHES {
+            params["config"]["permissions"]["leo"]["filesystem"][cache] = json!("write");
+        }
     }
     set_reply_style(&mut params, core.lock().settings.terse_replies, t.is_worker());
     if !t.scout
@@ -484,11 +541,12 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
         None => start(core, &srv, params)?,
     };
     srv.loaded.lock().unwrap().insert(codex_id.clone(), opened);
+    let opened_at = std::time::Instant::now();
     if !core.edit_turn(id, number, |t| {
         if t.session.as_deref() != Some(codex_id.as_str()) {
             t.usage.seen = srv.restored_usage.lock().unwrap().remove(&codex_id).unwrap_or_default();
         }
-        t.session = Some(codex_id.clone());
+        t.hold_session(codex_id.clone(), crate::core::unix_now());
     }) {
         return Ok(None);
     }
@@ -496,8 +554,24 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
     if t.fixing() && t.session.is_some() && srv.request("thread/memoryMode/set", json!({"threadId": codex_id, "mode": "disabled"}), Duration::from_secs(10)).is_err() {
         core.notice(id, "Codex could not keep this fix out of its memories. Turn Codex memories off if you use them.");
     }
+    await_tools(core, &srv, id, number, &codex_id, &names, TOOL_NOTICE.saturating_sub(opened_at.elapsed()));
     core.checkpoint(id);
     Ok(Some((srv, t, codex_id, fresh)))
+}
+
+fn await_tools(core: &Core, srv: &Server, id: &str, number: u64, session: &str, names: &[String], notice: Duration) {
+    let began = std::time::Instant::now();
+    while began.elapsed() < crate::tools::COMMAND_LIMIT && !srv.closed.load(Ordering::Relaxed) {
+        let waiting = {
+            let starts = srv.tool_starts.lock().unwrap();
+            let of = starts.get(session);
+            names.iter().any(|name| of.and_then(|of| of.get(name)).map_or(began.elapsed() < notice, |settled| !settled))
+        };
+        if !waiting || !core.lock().thread(id).is_some_and(|t| t.active_turn(number) && t.status != Status::Stopping) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Compact the thread's context and end the turn once Codex reports it done.
@@ -511,10 +585,7 @@ pub fn compact(core: &Arc<Core>, id: &str, number: u64) -> Result<(), String> {
     srv.compacting.lock().unwrap().remove(&codex_id);
     done?;
     // Codex does not report the new size; the next turn's usage sets it.
-    core.edit_turn(id, number, |t| {
-        t.reset_context();
-        t.items.push(Item::new(Kind::Notice, "Compacted the earlier conversation"));
-    });
+    core.edit_turn(id, number, |t| t.compacted(None, None));
     core.end_turn(id, number, TurnEnd::Completed(None));
     Ok(())
 }
@@ -522,7 +593,9 @@ pub fn compact(core: &Arc<Core>, id: &str, number: u64) -> Result<(), String> {
 /// Files named as `@path` or `@"path with spaces"` in `text` that exist under `cwd`, one prompt line. Claude expands these itself; Codex does not.
 fn mentioned_files(text: &str, cwd: &str) -> Option<String> {
     let mut found: Vec<String> = vec![];
-    let mut rest = text;
+    let own: Vec<&str> = text.lines().filter(|line| !line.starts_with("> ")).collect();
+    let own = own.join("\n");
+    let mut rest = own.as_str();
     let mut at_boundary = true;
     while !rest.is_empty() {
         if at_boundary && let Some(after) = rest.strip_prefix("@\"") {
@@ -608,13 +681,20 @@ pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str, images: &[Strin
         .and_then(|listed| skill_item(text, &listed));
     let prompt = mentioned_files(text, &cwd).map_or(text.to_string(), |files| format!("{text}\n\n{files}"));
     let prompt = if State::starts_fresh_captain(&t) { core.with_journal(id, prompt) } else { prompt };
-    submit_turn(core, &srv, id, number, &codex_id, turn_params(&t, &codex_id, turn_input(&prompt, skill, images), core.runs_foreign_code(id)))
+    let picks = core.lock().picks_for(&t);
+    submit_turn(core, &srv, id, number, &codex_id, turn_params(&t, &codex_id, turn_input(&prompt, skill, images), core.runs_foreign_code(id), &picks))
 }
 
-fn turn_params(t: &Thread, codex_id: &str, input: Value, foreign: bool) -> Value {
+fn turn_params(t: &Thread, codex_id: &str, input: Value, foreign: bool, picks: &Picks) -> Value {
     let mut turn = json!({"threadId": codex_id, "input": input, "approvalsReviewer": "user"});
     if let Some(e) = t.run_effort() {
         turn["effort"] = json!(e);
+    }
+    if let Some(tier) = picks.get(options::SPEED) {
+        turn["serviceTier"] = json!(tier);
+    }
+    if let Some(access) = picks.get(options::CYBER).filter(|_| !foreign && t.options.contains_key(options::CYBER)) {
+        turn["cyberAccessProgram"] = json!(access);
     }
     // A model picked mid-thread applies from this turn on, in the same session.
     if t.run_model() != "default" {
@@ -684,7 +764,7 @@ fn recover_start(core: &Arc<Core>, srv: &Arc<Server>, session: &str, request: u6
 
 fn thread_missing(e: &str) -> bool {
     let e = e.to_lowercase();
-    ["not found", "no such", "unknown thread"].iter().any(|k| e.contains(k))
+    ["not found", "no such", "unknown thread", "no rollout found"].iter().any(|k| e.contains(k))
 }
 
 /// Open a thread; a Codex that refuses leo's hook config gets the same request without it.
@@ -847,6 +927,10 @@ pub(crate) fn stop_shell(core: &Arc<Core>, id: &str, process: &str) {
     refresh_shells(core, id);
 }
 
+fn unfinished_command(t: &crate::state::Thread) -> Option<String> {
+    t.last_own_item().filter(|i| i.kind == Kind::Tool && !i.done).map(|i| i.id.clone())
+}
+
 fn runs_shells(srv: &Server) -> bool {
     let sessions: Vec<String> = srv.loaded.lock().unwrap().keys().cloned().collect();
     for session in sessions {
@@ -863,7 +947,8 @@ fn runs_shells(srv: &Server) -> bool {
 /// it and resumes each thread from its saved id.
 pub fn reap_idle(core: &Arc<Core>, idle: Duration) {
     let quiet = core.codex.lock().unwrap().clone().filter(|s| s.last_used.lock().unwrap().elapsed() >= idle);
-    let busy = |st: &State| st.threads.iter().any(|t| t.provider == Provider::Codex && t.busy());
+    let held = core.program_held(Provider::Codex);
+    let busy = |st: &State| !held && st.threads.iter().any(|t| t.provider == Provider::Codex && t.busy());
     let Some(quiet) = quiet.filter(|_| !busy(&core.lock())).filter(|s| !runs_shells(s)) else { return };
     let mut slot = core.codex.lock().unwrap();
     let state = core.lock();
@@ -886,6 +971,14 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
         && let Some(sid) = v["params"]["threadId"].as_str()
     {
         srv.loaded.lock().unwrap().remove(sid);
+        srv.tool_starts.lock().unwrap().remove(sid);
+    }
+    if v["method"] == "mcpServer/startupStatus/updated" {
+        if let (Some(sid), Some(name)) = (v["params"]["threadId"].as_str(), v["params"]["name"].as_str()) {
+            let settled = v["params"]["status"] != "starting";
+            srv.tool_starts.lock().unwrap().entry(sid.into()).or_default().insert(name.into(), settled);
+        }
+        return;
     }
     // Response to one of our requests.
     if v.get("method").is_none() {
@@ -946,7 +1039,7 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
         if !(v["method"] == "error" && v["params"]["willRetry"] == true) {
             core.alive(&id, number);
         }
-        note_files(srv, &id, number, v);
+        note_files(core, srv, &id, number, v);
         for ev in events(v) {
             apply(core, srv, &id, number, ev);
         }
@@ -1026,7 +1119,7 @@ fn drain_held(core: &Arc<Core>, srv: &Arc<Server>, request: u64, remote: &str) {
                 reject_request(srv, &v);
                 continue;
             }
-            note_files(srv, &id, number, &v);
+            note_files(core, srv, &id, number, &v);
             for ev in events(&v) {
                 apply(core, srv, &id, number, ev);
             }
@@ -1040,13 +1133,30 @@ fn drain_held(core: &Arc<Core>, srv: &Arc<Server>, request: u64, remote: &str) {
 }
 
 /// Remember the paths a fileChange item edits, so its approval request can be judged by path.
-fn note_files(srv: &Server, id: &str, number: u64, v: &Value) {
+fn note_files(core: &Core, srv: &Server, id: &str, number: u64, v: &Value) {
     let item = &v["params"]["item"];
-    if v["method"] == "item/started"
-        && item["type"] == "fileChange"
-        && let Some(turn) = srv.turns.lock().unwrap().values_mut().find(|t| t.leo_id == id && t.number == number)
-    {
-        turn.files.insert(item["id"].as_str().unwrap_or_default().into(), changed_path_list(item));
+    let started = v["method"] == "item/started";
+    if item["type"] != "fileChange" || !started && v["method"] != "item/completed" {
+        return;
+    }
+    let key = item["id"].as_str().unwrap_or_default().to_string();
+    let edit = started.then(|| {
+        let folder = {
+            let st = core.lock();
+            st.thread(id).map(|t| thread_dir(&st, t)).unwrap_or_default()
+        };
+        crate::asked::Edit::of_changes(&item["changes"], &folder)
+    });
+    let mut turns = srv.turns.lock().unwrap();
+    let Some(turn) = turns.values_mut().find(|t| t.leo_id == id && t.number == number) else { return };
+    match edit {
+        Some(edit) => {
+            turn.files.insert(key.clone(), changed_path_list(item));
+            turn.asked.insert(key, edit);
+        }
+        None => {
+            turn.asked.remove(&key);
+        }
     }
 }
 
@@ -1189,7 +1299,7 @@ fn rate_window(window: &Value) -> Option<Limits> {
 #[derive(Debug, PartialEq)]
 pub enum ApprovalKind {
     Command { cwd: Option<String>, actions: Vec<String>, typed: bool, escalates: bool },
-    FileChange { item: String, root: bool },
+    FileChange { item: String, root: Option<String> },
 }
 
 #[derive(Debug, PartialEq)]
@@ -1312,6 +1422,8 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 evs
             }
             "webSearch" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("Search {}", item["query"].as_str().unwrap_or("")) }],
+            "imageView" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("View {}", item["path"].as_str().unwrap_or("")) }],
+            "imageGeneration" => vec![Ev::Started { id, kind: Kind::Tool, text: "Create picture".into() }],
             "collabAgentToolCall" | "subAgentActivity" => helpers(item),
             _ => vec![],
         },
@@ -1333,6 +1445,12 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 let code = item["exitCode"].as_i64().map(|c| format!("exit {c}")).unwrap_or_default();
                 let mark = if item["status"] == "declined" { "[tool failed]\n" } else { "" };
                 vec![Ev::Completed { id, text: None, detail: Some(format!("{mark}{}", format!("{out}\n{code}").trim())) }]
+            }
+            "imageView" => vec![Ev::Completed { id, text: None, detail: None }],
+            "imageGeneration" => {
+                let text = item["savedPath"].as_str().map(|path| format!("Create {path}"));
+                let failed = text.is_none() || item["status"] == "failed";
+                vec![Ev::Completed { id, text, detail: failed.then(|| "[tool failed]\nNo picture was saved".into()) }]
             }
             "reasoning" => {
                 let summary = item["summary"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n");
@@ -1397,7 +1515,7 @@ pub fn events(v: &Value) -> Vec<Ev> {
         }],
         "item/fileChange/requestApproval" => vec![Ev::Approval {
             request: v["id"].to_string(),
-            kind: ApprovalKind::FileChange { item: p["itemId"].as_str().unwrap_or_default().into(), root: !p["grantRoot"].is_null() },
+            kind: ApprovalKind::FileChange { item: p["itemId"].as_str().unwrap_or_default().into(), root: p["grantRoot"].as_str().map_or_else(|| (!p["grantRoot"].is_null()).then(String::new), |root| Some(root.into())) },
             detail: p["reason"].as_str().unwrap_or("").into(),
         }],
         "item/tool/requestUserInput" => {
@@ -1440,7 +1558,7 @@ fn turn_error(e: &Value) -> Option<String> {
         "internalServerError" => "internal server error",
         "httpConnectionFailed" | "responseStreamConnectionFailed" | "responseStreamDisconnected" => "connection failed",
         "usageLimitExceeded" => "usage limit",
-        "unauthorized" => "unauthorized",
+        "unauthorized" => return Some(format!("Codex is signed out. Sign in, then send again: {msg}")),
         _ => return Some(msg.to_string()),
     };
     Some(if msg.to_lowercase().contains(label) { msg.to_string() } else { format!("{msg} ({label})") })
@@ -1498,12 +1616,16 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 let mut i = Item::new(kind, text);
                 i.id = item_id;
                 i.done = false;
+                i.running = crate::state::Running::now();
                 t.items.push(i);
             }
         }),
         Ev::Output { id: item_id, text } => core.edit_turn(id, number, |t| {
             if let Some(i) = t.item_mut(&item_id).filter(|i| !i.done) {
                 i.detail.push_str(&text);
+                if let Some(running) = &mut i.running {
+                    running.output = true;
+                }
                 if let Some(mut cut) = i.detail.len().checked_sub(8192).filter(|c| *c > 0) {
                     while !i.detail.is_char_boundary(cut) {
                         cut += 1;
@@ -1535,18 +1657,23 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 t.items.push(i);
             }
         }),
-        Ev::Completed { id: item_id, text, detail } => core.edit_turn(id, number, |t| {
-            if let Some(i) = t.item_mut(&item_id) {
-                if let Some(x) = text {
-                    i.text = x;
+        Ev::Completed { id: item_id, text, detail } => {
+            let output = detail.clone().unwrap_or_default();
+            let edited = core.edit_turn(id, number, |t| {
+                if let Some(i) = t.item_mut(&item_id) {
+                    if let Some(x) = text {
+                        i.text = x;
+                    }
+                    if let Some(d) = detail {
+                        i.detail = truncate(&d, 8192);
+                    }
+                    i.done = true;
                 }
-                if let Some(d) = detail {
-                    i.detail = truncate(&d, 8192);
-                }
-                i.done = true;
-            }
-        }),
-        Ev::Compacted => core.edit_turn(id, number, Thread::reset_context),
+            });
+            core.note_pictures(id, number, &item_id, &output, None);
+            edited
+        }
+        Ev::Compacted => core.edit_turn(id, number, |t| t.compacted(None, None)),
         Ev::Edited(paths) => {
             if !paths.is_empty() {
                 core.record_touched(id, number, &paths);
@@ -1560,7 +1687,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     t.context_window = w;
                 }
                 if let Some(tokens) = context {
-                    t.context_tokens = tokens;
+                    t.measure_context(tokens);
                 }
             });
             core.warn_context(id, number);
@@ -1569,7 +1696,13 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
         Ev::TurnDone { status, error, final_text } => {
             core.edit_turn(id, number, |t| t.usage.turns = t.usage.turns.saturating_add(1));
             let (owner, thread) = (core.clone(), id.to_string());
-            std::thread::spawn(move || refresh_shells(&owner, &thread));
+            let waited_on = (status == "interrupted").then(|| core.lock().thread(id).and_then(unfinished_command)).flatten();
+            std::thread::spawn(move || {
+                refresh_shells(&owner, &thread);
+                if let Some(shell) = shells(&owner, &thread).into_iter().find(|s| s.item_id.is_some() && s.item_id == waited_on) {
+                    stop_shell(&owner, &thread, &shell.id);
+                }
+            });
             let end = match status.as_str() {
                 "failed" => TurnEnd::Failed(error.unwrap_or_else(|| "Codex could not finish this turn".into())),
                 "interrupted" => TurnEnd::Stopped(final_text),
@@ -1594,12 +1727,14 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 core.log_event("approval", id, json!({"how": "scout"}));
                 core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, "Declined: this worker is read-only")));
                 answer(srv, &request, false);
+                explain_block(core, id, number, "needs more than this read-only task allows");
                 return;
             }
             let fixing = core.lock().thread(id).filter(|t| t.fixing()).map(Thread::summary);
             let mut contained = Verdict::Allow;
             let mut asked = Vec::new();
             let mut shell = None;
+            let mut change = None;
             let shell_asked = matches!(kind, ApprovalKind::Command { .. });
             let (title, detail, verdict, auto_rule) = match kind {
                 ApprovalKind::Command { cwd, actions, typed, escalates } => {
@@ -1637,8 +1772,10 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     ("Run a command", detail, verdict, "gate allow")
                 }
                 ApprovalKind::FileChange { item, root } => {
+                    let edit = srv.turns.lock().unwrap().values().find(|t| t.leo_id == id && t.number == number).and_then(|t| t.asked.get(&item).cloned());
+                    change = Some((edit.unwrap_or_default(), detail.clone(), root.clone()));
                     let files = srv.turns.lock().unwrap().values().find(|t| t.leo_id == id && t.number == number).and_then(|t| t.files.get(&item).cloned());
-                    let verdict = file_verdict(files.as_deref(), root, bounds);
+                    let verdict = file_verdict(files.as_deref(), root.is_some(), bounds);
                     if let Some(t) = &fixing {
                         let edited = |path: &String| crate::gate::fix_guard(t, "Edit", &json!({"file_path": path}), &project);
                         contained = files.iter().flatten().map(edited).fold(contained, Verdict::max);
@@ -1673,6 +1810,8 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 answer(srv, &request, true);
                 return;
             }
+            let Verdict::Ask(why) = verdict else { return };
+            let diff = change.map_or_else(String::new, |(edit, said, folder)| edit.because(why, &said, folder.as_deref()).saved());
             let mut presented = false;
             core.edit_turn(id, number, |t| {
                 if t.status == Status::Stopping {
@@ -1682,7 +1821,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 if let Some(cmd) = shell.filter(|_| t.can_remember_command()) {
                     t.context.pending_commands.insert(i.id.clone(), cmd);
                 }
-                i.detail = detail;
+                (i.detail, i.diff) = (detail, diff);
                 i.approval_generation = Some(srv.generation);
                 t.items.push(i);
                 t.status = Status::WaitingApproval;
@@ -1736,7 +1875,12 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
         }
         Ev::Question { request, asked } => {
             let mut presented = false;
-            if !asked.is_empty() && core.lock().may_ask(id) {
+            if !asked.is_empty() && !core.lock().may_ask(id) {
+                let nobody = vec![crate::claude::NOBODY.to_string()];
+                let _ = srv.write(&json!({"id": request, "result": question_response(&asked, &vec![nobody; asked.len()])}));
+                return;
+            }
+            if !asked.is_empty() {
                 core.edit_turn(id, number, |t| {
                     if t.status == Status::Stopping {
                         return;
@@ -1766,6 +1910,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                     && i.approval_generation == Some(srv.generation)
                 {
                     *answer = Some(false);
+                    i.diff.clear();
                 }
             }
             if !t.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. })) && t.status == Status::WaitingApproval {
@@ -1802,6 +1947,7 @@ mod tests {
         let quoted = format!("check @{}, and again @{}", serde_json::Value::String(spaced_file.to_string_lossy().into_owned()), serde_json::Value::String(spaced_file.to_string_lossy().into_owned()));
         assert_eq!(mentioned_files(&quoted, "/nowhere"), Some(format!("Files the user referenced: {}", spaced_file.display())));
         assert_eq!(mentioned_files("mail me@home.com", &root), None);
+        assert_eq!(mentioned_files("octopus says:\n> See @note.txt", &root), None);
         let listed = json!({"data": [{"cwd": "/p", "errors": [], "skills": [
             {"name": "off", "enabled": false, "path": "/s/off/SKILL.md"}, {"name": "x", "enabled": true, "path": "/s/x/SKILL.md"}]}]});
         assert_eq!(skill_item("/x do it", &listed), Some(skill));
@@ -1866,6 +2012,7 @@ mod tests {
             closed: AtomicBool::new(false),
             loaded: Mutex::new(HashMap::new()),
             restored_usage: Default::default(),
+        tool_starts: Default::default(),
             shell_hook: OnceLock::new(),
             models: OnceLock::new(),
             pid: 0,
@@ -1878,6 +2025,36 @@ mod tests {
 
     fn active(srv: &Server, session: &str, id: &str, number: u64, request: u64) {
         srv.turns.lock().unwrap().insert(session.into(), ActiveTurn { leo_id: id.into(), number, request, ..ActiveTurn::default() });
+    }
+
+    #[test]
+    fn a_first_message_waits_for_the_tools_codex_is_starting() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, _reader) = fake_server();
+        core.edit(&id, |t| (t.turn, t.status) = (1, Status::Running));
+        let told = |status: &str| dispatch(&core, &srv, &json!({"method": "mcpServer/startupStatus/updated", "params": {"threadId": "s", "name": "pantry", "status": status}}));
+        let names = ["pantry".to_string()];
+        let waited = |notice: u64| {
+            let began = std::time::Instant::now();
+            await_tools(&core, &srv, &id, 1, "s", &names, Duration::from_millis(notice));
+            began.elapsed()
+        };
+        assert!(waited(200) >= Duration::from_millis(200), "the notice may still be on its way");
+        told("starting");
+        std::thread::scope(|scope| {
+            let wait = scope.spawn(|| waited(0));
+            std::thread::sleep(Duration::from_millis(300));
+            told("ready");
+            assert!(wait.join().unwrap() >= Duration::from_millis(300));
+        });
+        assert!(waited(5_000) < Duration::from_secs(1));
+        told("starting");
+        told("failed");
+        assert!(waited(5_000) < Duration::from_secs(1));
+        told("starting");
+        core.edit(&id, |t| t.status = Status::Stopping);
+        assert!(waited(5_000) < Duration::from_secs(1), "a stop ends the wait");
     }
 
     #[test]
@@ -1923,6 +2100,91 @@ mod tests {
         let mut written = String::new();
         reader.read_to_string(&mut written).unwrap();
         assert!(written.is_empty());
+    }
+
+    #[test]
+    fn a_tool_from_settings_joins_codex_unless_codex_has_its_own() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let tool = |name: &str| crate::tools::Tool { id: name.into(), name: name.into(), url: "https://example.com/mcp".into(), on: true, ..Default::default() };
+        core.update(|st| st.settings.tools = vec![tool("Linear"), tool("Notes")]);
+        let (srv, reader) = fake_server();
+        srv.models.get_or_init(HashMap::new);
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        core.edit(&id, |t| (t.turn, t.status) = (1, Status::Running));
+        let (weak, replies) = (Arc::downgrade(&srv), core.clone());
+        let server = std::thread::spawn(move || {
+            for line in BufReader::new(reader).lines() {
+                let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let start = request["method"] == "thread/start";
+                let result = if start { json!({"thread": {"id": "new"}}) } else { json!({"config": {"mcp_servers": {"linear": {}}}}) };
+                dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": result}));
+                if start {
+                    return request["params"]["config"]["mcp_servers"].clone();
+                }
+            }
+            Value::Null
+        });
+        assert_eq!(open(&core, &id, 1).unwrap().unwrap().2, "new");
+        let sent = server.join().unwrap();
+        assert!(sent["linear"].is_null() && sent["notes"]["url"] == "https://example.com/mcp", "{sent}");
+        core.codex.lock().unwrap().take();
+    }
+
+    #[test]
+    fn only_an_ordinary_thread_may_fill_the_package_caches() {
+        for (walled, scout) in [(false, false), (true, false), (false, true)] {
+            let dir = TestDir::new();
+            let (core, id) = thread(&dir);
+            let (srv, reader) = fake_server();
+            srv.models.get_or_init(HashMap::new);
+            *core.codex.lock().unwrap() = Some(srv.clone());
+            core.edit(&id, |t| (t.turn, t.status, t.walled, t.scout) = (1, Status::Running, walled, scout));
+            let (weak, replies) = (Arc::downgrade(&srv), core.clone());
+            let server = std::thread::spawn(move || {
+                for line in BufReader::new(reader).lines() {
+                    let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                    dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": {"thread": {"id": "new"}, "config": {}}}));
+                    if request["method"] == "thread/start" {
+                        return request["params"]["config"]["permissions"]["leo"]["filesystem"]["~/.cache/uv"] == "write";
+                    }
+                }
+                false
+            });
+            open(&core, &id, 1).unwrap().unwrap();
+            assert_eq!(server.join().unwrap(), !walled && !scout);
+            core.codex.lock().unwrap().take();
+        }
+    }
+
+    #[test]
+    fn a_message_is_sent_with_the_speed_that_was_picked() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, reader) = fake_server();
+        srv.models.get_or_init(HashMap::new);
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        let listed = json!({"data": [{"id": "fast-one", "supportedReasoningEfforts": [{"reasoningEffort": "high"}], "serviceTiers": [{"id": "priority", "name": "Fast"}]}]});
+        core.update(|st| st.offers = model_offers(&listed).into_iter().collect());
+        core.edit(&id, |t| {
+            (t.turn, t.status, t.model, t.effort) = (1, Status::Running, "fast-one".into(), Some("ultra".into()));
+            t.options.insert(options::SPEED.into(), "priority".into());
+        });
+        let (weak, replies) = (Arc::downgrade(&srv), core.clone());
+        let server = std::thread::spawn(move || {
+            for line in BufReader::new(reader).lines() {
+                let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                if request["method"] == "turn/start" {
+                    dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": {"turn": {"id": "one"}}}));
+                    return json!([request["params"]["serviceTier"], request["params"]["effort"]]);
+                }
+                dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": {"thread": {"id": "new"}, "config": {}}}));
+            }
+            Value::Null
+        });
+        send(&core, &id, 1, "hi", &[]).unwrap();
+        assert_eq!(server.join().unwrap(), json!(["priority", "high"]), "a level the model never listed is not sent");
+        core.codex.lock().unwrap().take();
     }
 
     #[test]
@@ -2105,8 +2367,42 @@ mod tests {
             let st = core.lock();
             assert_eq!(st.efforts(Provider::Codex, "top-astra"), ["low", "medium"]);
             assert_eq!((st.fit_effort(Provider::Codex, "top-astra", "ultra").as_str(), st.fit_effort(Provider::Codex, "top-astra", "low").as_str()), ("medium", "low"));
-            assert_eq!(st.efforts(Provider::Codex, "old"), Provider::Codex.efforts());
-            assert_eq!(st.fit_effort(Provider::Codex, "old", "none"), "high");
+            assert!(st.efforts(Provider::Codex, "old").is_empty(), "a model that lists no levels shows none");
+            assert_eq!(st.fit_effort(Provider::Codex, "unlisted", "none"), "high");
+        });
+    }
+
+    #[test]
+    fn the_first_turn_waits_for_the_model_list_to_fit_its_level() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            (t.model, t.effort, t.session) = ("top-astra".into(), Some("ultra".into()), Some("s".into()));
+            (t.turn, t.status) = (1, Status::Running);
+        });
+        let (srv, reader) = fake_server();
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        let plan = {
+            let st = core.lock();
+            st.wall_plan(st.thread(&id).unwrap(), core.store.dir())
+        };
+        let walls = plan.find();
+        srv.loaded.lock().unwrap().insert("s".into(), (walls, core.reach(&id), false, crate::tools::given(&core, &id)));
+        let weak = Arc::downgrade(&srv);
+        std::thread::scope(|scope| {
+            let replies = scope.spawn(|| {
+                BufReader::new(reader).lines().for_each(|line| {
+                    let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                    assert_eq!(req["method"], "model/list");
+                    let models = json!({"data": [{"id": "top-astra", "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}]}]});
+                    dispatch(&core, &weak.upgrade().unwrap(), &json!({"id": req["id"], "result": models}));
+                });
+            });
+            let opened = open(&core, &id, 1).map(|session| session.unwrap().1.effort);
+            core.codex.lock().unwrap().take();
+            drop(srv);
+            replies.join().unwrap();
+            assert_eq!(opened.unwrap().as_deref(), Some("medium"));
         });
     }
 
@@ -2139,6 +2435,47 @@ mod tests {
     }
 
     #[test]
+    fn stopping_a_turn_ends_the_command_it_waited_on_and_leaves_the_dev_server() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, reader) = fake_server();
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        core.edit(&id, |t| {
+            t.session = Some("s".into());
+            t.status = Status::Stopping;
+            for id in ["dev", "tests"] {
+                t.items.push(Item { id: id.into(), done: false, ..Item::new(Kind::Tool, "Bash") });
+            }
+        });
+        let number = core.lock().thread(&id).unwrap().turn;
+        let (weak, replies) = (Arc::downgrade(&srv), core.clone());
+        let (ended, heard) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for line in BufReader::new(reader).lines() {
+                let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let result = match request["method"].as_str().unwrap() {
+                    "thread/backgroundTerminals/list" => json!({"data": [
+                        {"processId": "1", "command": "npm run dev", "itemId": "dev"},
+                        {"processId": "2", "command": "sleep 60", "itemId": "tests"},
+                    ]}),
+                    "thread/backgroundTerminals/terminate" => {
+                        ended.send(request["params"]["processId"].as_str().unwrap().to_string()).unwrap();
+                        json!({})
+                    }
+                    other => panic!("{other}"),
+                };
+                dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": result}));
+            }
+        });
+        apply(&core, &srv, &id, number, Ev::TurnDone { status: "interrupted".into(), error: None, final_text: None });
+        assert_eq!(heard.recv_timeout(Duration::from_secs(5)).unwrap(), "2");
+        assert!(heard.recv_timeout(Duration::from_millis(200)).is_err());
+        core.codex.lock().unwrap().take();
+        drop(srv);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn dispatch_warns_for_both_rate_windows_and_stores_the_binding_one() {
         let dir = TestDir::new();
         let (core, _) = thread(&dir);
@@ -2155,7 +2492,7 @@ mod tests {
         assert_eq!(crate::ui::plan_limits(&core.lock(), Provider::Codex).iter().map(|(label, remaining, _)| (label.as_str(), *remaining)).collect::<Vec<_>>(), [("5h", Some(10.0)), ("7d", Some(3.0))]);
         let warnings = core.take_usage_warnings();
         assert_eq!(warnings.len(), 2);
-        assert!(warnings[0].starts_with("Codex plan has 10% left") && warnings[1].starts_with("Codex plan has 3% left"));
+        assert!(warnings[0].0.starts_with("Codex plan has 10% left") && warnings[1].0.starts_with("Codex plan has 3% left"));
         dispatch(&core, &srv, &notice(primary, Value::Null));
         assert_eq!(core.lock().codex_limits, Some(Limits { used_percent: 90.0, window_mins: Some(300), resets_at: Some(now + 3600) }));
         assert!(core.take_usage_warnings().is_empty());
@@ -2291,6 +2628,8 @@ mod tests {
         assert!(crate::core::transient(&turn_error(&dropped).unwrap(), None));
         let limit = json!({"message": "You've hit your usage limit", "codexErrorInfo": "usageLimitExceeded"});
         assert_eq!(turn_error(&limit).as_deref(), Some("You've hit your usage limit"));
+        let refused = turn_error(&json!({"message": "Your session has ended", "codexErrorInfo": "unauthorized"})).unwrap();
+        assert!(crate::core::signed_out(&refused) && !crate::core::transient(&refused, None), "{refused}");
         assert_eq!(turn_error(&json!(null)), None);
         assert_eq!(events(&fatal), vec![Ev::Error("dead".into())]);
         let resolved = json!({"method": "serverRequest/resolved", "params": {"threadId": "c", "requestId": 7}});
@@ -2303,7 +2642,7 @@ mod tests {
             events(&plan),
             vec![Ev::Plan(vec![step("Inspect the parser", StepStatus::Done), step("Patch it", StepStatus::Active), step("Test", StepStatus::Pending)])]
         );
-        assert!(thread_missing("Thread not found: abc") && thread_missing("No such thread"));
+        assert!(thread_missing("Thread not found: abc") && thread_missing("No such thread") && thread_missing("no rollout found for thread id 01a2"));
         assert!(!thread_missing(&format!("{TIMED_OUT}thread/resume")));
     }
 
@@ -2327,6 +2666,31 @@ mod tests {
         let t = st.thread(&id).unwrap();
         assert_eq!((t.usage.input, t.usage.cached, t.usage.output), (100, 20, 30));
         assert_eq!((t.context_tokens, t.context_window), (33, 128_000));
+    }
+
+    #[test]
+    fn a_compaction_codex_starts_itself_shows_the_size_before_and_after() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, _reader) = fake_server();
+        bound_turn(&core, &srv, &id);
+        let used = |tokens: u64| {
+            json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "s", "turnId": "r", "tokenUsage": {
+                "total": {"totalTokens": tokens, "inputTokens": tokens, "cachedInputTokens": 0, "outputTokens": 0},
+                "last": {"totalTokens": tokens, "inputTokens": tokens, "cachedInputTokens": 0, "outputTokens": 0},
+                "modelContextWindow": 400_000,
+            }}})
+        };
+        let notices = |core: &Core| {
+            let st = core.lock();
+            st.thread(&id).unwrap().items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.clone()).collect::<Vec<_>>()
+        };
+        dispatch(&core, &srv, &used(377_000));
+        dispatch(&core, &srv, &json!({"method": "item/completed", "params": {"threadId": "s", "turnId": "r", "item": {"type": "contextCompaction", "id": "c"}}}));
+        assert_eq!(notices(&core), ["Context compacted"]);
+        dispatch(&core, &srv, &used(99_000));
+        dispatch(&core, &srv, &used(120_000));
+        assert_eq!(notices(&core), ["Context compacted 377K \u{2192} 99K tokens"]);
     }
 
     #[test]
@@ -2364,6 +2728,7 @@ mod tests {
             provider: Provider::Codex,
             model: "default".into(),
             effort: None,
+            options: Default::default(),
             auto: false,
             cwd: None,
             worktree_pending: false,
@@ -2372,16 +2737,20 @@ mod tests {
             status: Status::Idle,
             session: None,
             imported: None,
+            left: None,
             depth: 1,
             final_text: None,
             last_turn_stopped: false,
+            read_turn: 0,
+            read_to: None,
             turn_ms: 0,
             usage: Default::default(),
             turn: 0,
             archived: false,
+            later: vec![],
             queue: vec![],
             queue_images: vec![],
-            settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
+            settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
             muted: false,
             unread: false,
             last_active: 0,
@@ -2395,6 +2764,8 @@ mod tests {
             walled: false,
             captain: None,
             ask_push: false,
+            approvals: None,
+            sessions: vec![],
             routed_note: None,
             tried_providers: Vec::new(),
             overload: Default::default(),
@@ -2593,7 +2964,8 @@ mod tests {
         let (srv, reader) = fake_server();
         bound_turn(&core, &srv, &id);
         let written = replies(&core, srv, reader, std::slice::from_ref(&request));
-        assert!(written.contains(r#""id":5"#) && written.contains("-32601"), "{written}");
+        assert_eq!(written.matches("No one can answer questions here").count(), 2, "{written}");
+        assert!(written.contains(r#""id":5"#) && written.contains(r#""db":{"answers""#), "{written}");
         assert_eq!(core.lock().thread(&id).unwrap().status, Status::Running);
 
         core.edit(&id, |t| t.parent = None);
@@ -2662,6 +3034,18 @@ mod tests {
         ask["params"]["reason"] = json!("Update both files");
         let (_, _, card) = run(Some(edit_started(&["/tmp/src/a.rs", "/tmp/src/b.rs"])), ask);
         assert_eq!(card.as_deref(), Some("/tmp/src/a.rs\n/tmp/src/b.rs\nUpdate both files"));
+
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.settings.autonomous = false);
+        let (srv, reader) = fake_server();
+        bound_turn(&core, &srv, &id);
+        let mut started = edit_started(&["/tmp/.git/config"]);
+        started["params"]["item"]["changes"][0]["diff"] = json!("@@ -1 +1 @@\n-old\n+new\n");
+        let _ = replies(&core, srv, reader, &[started, edit_ask("f1", json!("/tmp/wide"))]);
+        let st = core.lock();
+        let asked = st.thread(&id).unwrap().items.iter().find_map(crate::asked::Edit::on).unwrap();
+        assert_eq!((asked.folder.as_str(), asked.files[0].lines.join("\n").as_str()), ("/tmp/wide", "@@ -1 +1 @@\n-old\n+new"));
     }
 
     #[test]
@@ -2734,7 +3118,7 @@ mod tests {
         assert!(denies, "without a denied path Codex runs what its allow rules name outside the sandbox");
         assert_eq!((&params["config"]["web_search"], &params["config"]["projects"]["/tmp"]["trust_level"]), (&json!("disabled"), &json!("untrusted")));
         plain.scout = true;
-        assert!(turn_params(&plain, "s", json!([]), false).get("sandboxPolicy").is_none(), "it would replace the profile and its denied paths");
+        assert!(turn_params(&plain, "s", json!([]), false, &Picks::new()).get("sandboxPolicy").is_none(), "it would replace the profile and its denied paths");
         let fix = thread_config(&plain, None, &user);
         assert_eq!((&fix["mcp_servers"]["github"]["enabled"], &fix["features"]["apps"], &fix["features"]["multi_agent"]), (&json!(false), &json!(false), &json!(false)));
         assert_eq!((&fix["features"]["memories"], &fix["memories"]["generate_memories"]), (&json!(false), &json!(false)));
@@ -2745,15 +3129,44 @@ mod tests {
     }
 
     #[test]
+    fn each_model_lists_its_own_levels_speeds_and_access() {
+        let listed = json!({"data": [
+            {"id": "astra", "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": ""}, {"reasoningEffort": "persistent", "description": "Keep working"}], "defaultReasoningEffort": "low",
+             "serviceTiers": [{"id": "priority", "name": "Fast", "description": "2x speed"}], "availableAccessPrograms": {"cyber": ["standard", "daybreak_blue"]}},
+            {"id": "plain", "supportedReasoningEfforts": [{"reasoningEffort": "high"}]},
+            {"id": "older", "supportedReasoningEfforts": [], "additionalSpeedTiers": ["fast"], "defaultServiceTier": "fast"},
+        ]});
+        let mut st = State { offers: model_offers(&listed).into_iter().collect(), ..Default::default() };
+        let astra = st.offer(Provider::Codex, "astra");
+        let labels = |choices: &[Choice]| choices.iter().map(|c| c.label.clone()).collect::<Vec<_>>();
+        assert_eq!((labels(&astra.efforts), astra.efforts[1].note.as_str()), (vec!["Low".to_string(), "Persistent".into()], "Keep working"));
+        assert_eq!((labels(&astra.extras[0].choices), labels(&astra.extras[1].choices)), (vec!["Standard".to_string(), "Fast".into()], vec!["Standard".to_string(), "Daybreak Blue".into()]));
+        assert!(st.offer(Provider::Codex, "plain").extras.is_empty());
+        let older = st.offer(Provider::Codex, "older");
+        assert_eq!((older.efforts.len(), labels(&older.extras[0].choices), older.extras[0].default.as_str()), (0, vec!["Standard".to_string(), "Fast".into()], "fast"));
+        let mut t: Thread = serde_json::from_value(json!({"id": "t", "project": "p", "title": "t", "provider": "codex", "model": "astra", "status": "Idle"})).unwrap();
+        let turn = |st: &State, t: &Thread| turn_params(t, "s", json!([]), false, &st.picks_for(t));
+        assert_eq!((&turn(&st, &t)["serviceTier"], turn(&st, &t).get("cyberAccessProgram")), (&json!("default"), None));
+        t.options = [("speed", "priority"), ("cyber", "daybreak_blue")].map(|(id, value)| (id.to_string(), value.to_string())).into();
+        assert_eq!((&turn(&st, &t)["serviceTier"], &turn(&st, &t)["cyberAccessProgram"]), (&json!("priority"), &json!("daybreak_blue")));
+        assert!(turn_params(&t, "s", json!([]), true, &st.picks_for(&t)).get("cyberAccessProgram").is_none(), "strangers' files never get it");
+        let mut fix = t.clone();
+        fix.harness.pull.fixing = Some(Default::default());
+        assert_eq!((&turn(&st, &fix)["serviceTier"], turn(&st, &fix).get("cyberAccessProgram")), (&json!("priority"), None));
+        st.offers.clear();
+        assert!(turn(&st, &t).get("serviceTier").is_none(), "nothing is asked of a model that does not list it");
+    }
+
+    #[test]
     fn scouts_ask_for_a_read_only_sandbox_per_turn_and_a_hung_server_is_retried() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         let mut t = core.lock().thread(&id).unwrap().summary();
         t.effort = Some("high".into());
-        assert_eq!(turn_params(&t, "s", json!([]), false), json!({"threadId": "s", "input": [], "effort": "high", "approvalsReviewer": "user"}));
+        assert_eq!(turn_params(&t, "s", json!([]), false, &Picks::new()), json!({"threadId": "s", "input": [], "effort": "high", "approvalsReviewer": "user"}));
         t.scout = true;
-        assert_eq!(turn_params(&t, "s", json!([]), false)["sandboxPolicy"], json!({"type": "readOnly"}));
-        assert!(turn_params(&t, "s", json!([]), true).get("sandboxPolicy").is_none(), "a fork's files keep the profile");
+        assert_eq!(turn_params(&t, "s", json!([]), false, &Picks::new())["sandboxPolicy"], json!({"type": "readOnly"}));
+        assert!(turn_params(&t, "s", json!([]), true, &Picks::new()).get("sandboxPolicy").is_none(), "a fork's files keep the profile");
         let hung = format!("{TIMED_OUT}thread/start");
         assert!(crate::core::transient(&hung, None) && !thread_missing(&hung));
     }
@@ -2873,6 +3286,17 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_codex_looked_at_or_made_gets_a_row_that_names_it() {
+        let item = |method: &str, item: Value| events(&json!({"method": method, "params": {"item": item}}));
+        let seen = json!({"type": "imageView", "id": "v", "path": "/w/a.png"});
+        assert_eq!(item("item/started", seen.clone()), vec![Ev::Started { id: "v".into(), kind: Kind::Tool, text: "View /w/a.png".into() }]);
+        assert_eq!(item("item/completed", seen), vec![Ev::Completed { id: "v".into(), text: None, detail: None }]);
+        let made = json!({"type": "imageGeneration", "id": "g", "status": "completed", "result": "aGVsbG8=", "savedPath": "/w/b.png"});
+        assert_eq!(item("item/started", made.clone()), vec![Ev::Started { id: "g".into(), kind: Kind::Tool, text: "Create picture".into() }]);
+        assert_eq!(item("item/completed", made), vec![Ev::Completed { id: "g".into(), text: Some("Create /w/b.png".into()), detail: None }], "no picture bytes are kept");
+    }
+
+    #[test]
     fn streamed_output_and_reasoning_are_replaced_when_the_item_completes() {
         let delta = |method: &str, item: &str, text: &str| json!({"method": method, "params": {"itemId": item, "delta": text}});
         assert_eq!(
@@ -2904,6 +3328,7 @@ mod tests {
             let st = core.lock();
             let items = &st.thread(&id).unwrap().items;
             assert!(items[0].detail.len() <= 8192 && items[0].detail.ends_with("éétail"));
+            assert!(items[0].running.is_some_and(|running| running.output));
             assert_eq!((items[1].kind.clone(), items[1].text.as_str(), items[1].done), (Kind::Thinking, "Plan", false));
         }
         run(json!({"method": "item/completed", "params": {"item": {"type": "commandExecution", "id": "c1", "aggregatedOutput": "final", "exitCode": 0}}}));

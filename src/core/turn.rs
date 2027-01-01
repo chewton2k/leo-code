@@ -5,6 +5,9 @@ impl Core {
         if self.change_turns.lock().unwrap().get(thread).is_some_and(|w| w.turn == turn && w.ending) {
             return;
         }
+        if matches!(end, TurnEnd::Failed(_) | TurnEnd::SendFailed(_)) && self.closing.load(Ordering::Acquire) {
+            return;
+        }
         if matches!(end, TurnEnd::SendFailed(_)) && self.retried.lock().unwrap().get(thread).is_some_and(|r| r.turn == turn && r.waiting) {
             return;
         }
@@ -587,6 +590,9 @@ impl Core {
                     } else {
                         let (text, images) = t.queue_take(0);
                         let scheduled = t.harness.runs.iter().any(|r| r.phase == RunPhase::Waiting && r.prompt == text);
+                        if scheduled && t.options.remove(crate::options::ULTRACODE).is_some() {
+                            self.kill_agent(thread);
+                        }
                         let from_captain = text.starts_with(super::JOB_PREFIX);
                         let why = self.auto_apply(t, auto_next);
                         let start = self.start_request(t, (&main, note), text, images);
@@ -619,11 +625,13 @@ impl Core {
                     t.handoff = Some(handoff(t, Some(&task)));
                     t.reset_context();
                     t.context_window = 0;
-                    t.items.push(Item::new(Kind::Notice, format!("{} hit its usage limit, so this task moved to {}", from.short_label(), next.short_label())));
+                    t.items.push(Item::new(Kind::Notice, format!("{}{LIMIT_MOVE}{}", from.short_label(), next.short_label())));
                     t.routed_note = Some(format!("{} hit its usage limit; moved to {}", from.short_label(), next.short_label()));
                     t.provider = next;
                     t.model = model;
                     t.effort = Some(effort);
+                    t.options.clear();
+                    t.harness.routed = None;
                     t.session = None;
                     let start = begin_turn_with(t, task, images);
                     self.log_turn_start(t, false);

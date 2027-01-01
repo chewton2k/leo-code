@@ -1,6 +1,8 @@
 use super::keys::Action;
 use super::*;
+use crate::search::{self, Hit};
 use egui::Modifiers as M;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Mode {
@@ -16,6 +18,7 @@ enum Group {
     Pulls,
     Issues,
     Threads,
+    Chats,
     Files,
     Actions,
     Start,
@@ -29,6 +32,7 @@ impl Group {
             Self::Pulls => Some("Pull requests"),
             Self::Issues => Some("Issues"),
             Self::Threads => Some("Threads"),
+            Self::Chats => Some(IN_CHATS),
             Self::Files => Some("Files"),
             Self::Actions => Some("Actions"),
             Self::Start => Some("Start"),
@@ -90,6 +94,7 @@ impl Entry {
 
 enum DisplayRow {
     Heading(&'static str),
+    Searching,
     Item(usize),
 }
 
@@ -99,6 +104,9 @@ const ROW_H: f32 = 36.0;
 const HEADER_H: f32 = 24.0;
 const ACTS_H: f32 = 42.0;
 const FILE_ROWS: usize = 6;
+const CHAT_ROWS: usize = 8;
+const CHAT_H: f32 = 52.0;
+const IN_CHATS: &str = "In chats";
 const ASK_CHARS: usize = 60;
 const SETTLE: f64 = 0.35;
 
@@ -113,12 +121,71 @@ pub(super) struct Palette {
     files: Option<Box<Palette>>,
     reads: u64,
     shifted: f64,
+    chats: Option<Chats>,
+    expanded: bool,
+}
+
+struct Chats {
+    query: String,
+    asked: Instant,
+    stop: Arc<AtomicBool>,
+    job: Option<Job<Vec<Hit>>>,
+    hits: Option<Vec<Hit>>,
+    all: bool,
+}
+
+impl Drop for Chats {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone)]
+struct ChatHit {
+    project: String,
+    thread: String,
+    item: String,
+    query: String,
+    line: [String; 3],
+    when: String,
+    note: String,
 }
 
 impl Palette {
     pub fn new(mode: Mode) -> Self {
         let files = (mode == Mode::Commands).then(|| Box::new(Palette::new(Mode::Files)));
-        Self { mode, query: String::new(), sel: 0, root: None, changed: Instant::now(), job: None, results: None, files, reads: 0, shifted: f64::NEG_INFINITY }
+        Self { mode, query: String::new(), sel: 0, root: None, changed: Instant::now(), job: None, results: None, files, reads: 0, shifted: f64::NEG_INFINITY, chats: None, expanded: false }
+    }
+
+    fn look_in_chats(&mut self, ctx: &egui::Context, core: &Arc<Core>) -> bool {
+        let query = self.query.trim();
+        if self.mode != Mode::Commands || query.chars().count() < search::LEAST {
+            self.chats = None;
+            return false;
+        }
+        if self.chats.as_ref().is_none_or(|chats| chats.query != query) {
+            self.chats = Some(Chats { query: query.to_owned(), asked: Instant::now(), stop: Arc::default(), job: None, hits: None, all: false });
+        }
+        let Some(chats) = self.chats.as_mut().filter(|chats| chats.hits.is_none()) else { return false };
+        if let Some(job) = &chats.job {
+            chats.hits = job.lock().unwrap_or_else(|e| e.into_inner()).take();
+            return chats.hits.is_some();
+        }
+        let delay = Duration::from_millis(120).saturating_sub(chats.asked.elapsed());
+        if delay.is_zero() {
+            let (core, query, stop) = (core.clone(), chats.query.clone(), chats.stop.clone());
+            chats.job = Some(spawn_job(ctx, move || {
+                let scope = search::Scope {
+                    allowed: |st, t| st.place(t).is_some_and(|(_, closed)| !closed),
+                    mask: None,
+                    stop: &|| stop.load(Ordering::Relaxed),
+                };
+                search::chats(&core, &query, &scope)
+            }));
+        } else {
+            ctx.request_repaint_after(delay);
+        }
+        false
     }
 
     fn search(&mut self, ctx: &egui::Context, root: Option<String>, edited: bool) -> &'static str {
@@ -173,6 +240,9 @@ fn file_entry(found: Entry) -> Entry {
 }
 
 fn short_ask(item: &Item) -> Option<String> {
+    if !item.diff.is_empty() {
+        return None;
+    }
     let ask = match (item.text.as_str(), item.detail.as_str()) {
         ("Run a command", command) if !command.is_empty() => format!("Run {command}"),
         (text, "") => text.to_string(),
@@ -183,7 +253,7 @@ fn short_ask(item: &Item) -> Option<String> {
 
 fn references(mode: Mode, root: &str, query: &str) -> Vec<Entry> {
     if mode == Mode::Files {
-        let files = crate::graph::files(root);
+        let files = crate::graph::every_file(root);
         return composer::matching_files(&files, &query.to_lowercase(), 32)
             .map(|path| {
                 let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
@@ -222,11 +292,14 @@ enum Cmd {
     Thread(String, String),
     RemoteThread(String, String),
     NewThread,
+    AskWithout,
+    SendLater,
     OpenProject,
     Settings,
     Changes,
     CodeEditor,
     CodeWorkspace,
+    FindInFiles,
     Terminal,
     Details,
     Waiting,
@@ -240,6 +313,57 @@ enum Cmd {
     OpenFile(String),
     Answer { thread: String, item: String, allow: bool },
     Draft(String),
+    Chat(Box<ChatHit>),
+    MoreChats,
+}
+
+fn entry_icon(ui: &mut Ui, icon: &EntryIcon) {
+    match icon {
+        EntryIcon::Thread { face, provider, captain } => {
+            if *captain && sprites::has(&face.0) {
+                let (slot, resp) = ui.allocate_exact_size(egui::vec2(28.0, 20.0), Sense::hover());
+                let rect = egui::Rect::from_min_size(slot.left_top() + egui::vec2(0.0, 1.0), egui::Vec2::splat(18.0));
+                sprites::paint(ui, rect, &face.0, sprites::Pose::Still);
+                resp.on_hover_text(format!("{} · Captain", face.1));
+            } else {
+                agent_mark(ui, face, *provider, None);
+            }
+        }
+        EntryIcon::Glyph(glyph) => {
+            ui.add_sized([28.0, 20.0], egui::Label::new(ico(glyph).size(15.0).color(p().muted)));
+        }
+        EntryIcon::Mark(glyph, color) => {
+            ui.add_sized([28.0, 20.0], egui::Label::new(ico(glyph).size(15.0).color(*color)));
+        }
+    }
+}
+
+fn chat_row(ui: &mut Ui, entry: &Entry, hit: &ChatHit, selected: bool) -> egui::Response {
+    let said = hit.line.concat();
+    let name = [entry.label.as_str(), &said, &hit.when, &hit.note].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ");
+    let response = row_of(ui, CHAT_H, &name, selected, 0.0, |ui| entry_icon(ui, &entry.icon));
+    let area = response.rect.shrink2(egui::vec2(8.0, 0.0));
+    let (upper, lower) = (area.center().y - 10.0, area.center().y + 10.0);
+    let small = egui::FontId::proportional(12.0);
+    let left = area.left() + 36.0;
+    let mut right = area.right();
+    for (words, y) in [(&hit.when, upper), (&hit.note, lower)] {
+        let side = ui.painter().text(egui::pos2(area.right(), y), egui::Align2::RIGHT_CENTER, words, small.clone(), p().faint);
+        right = right.min(side.left());
+    }
+    let room = (right - 12.0 - left).max(0.0);
+    let place = |mut job: egui::text::LayoutJob, y: f32| {
+        job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+        let galley = ui.painter().layout_job(job);
+        ui.painter().galley(egui::pos2(left, y - galley.size().y / 2.0), galley, p().text);
+    };
+    place(egui::text::LayoutJob::simple_singleline(entry.label.clone(), egui::TextStyle::Body.resolve(ui.style()), p().text), upper);
+    let mut line = egui::text::LayoutJob::default();
+    for (part, font, color) in [(0, egui::FontId::proportional(13.0), p().faint), (1, strong(13.0), p().text), (2, egui::FontId::proportional(13.0), p().faint)] {
+        line.append(&hit.line[part], 0.0, egui::TextFormat::simple(font, color));
+    }
+    place(line, lower);
+    response.on_hover_text(format!("{}  {said}", entry.label))
 }
 
 fn subsequence(hay: &str, needle: &str) -> bool {
@@ -260,8 +384,10 @@ impl App {
         let actions = [
             (Cmd::Search(Mode::Threads), icon::SWAP, "Switch thread", Some(Action::Threads)),
             (Cmd::NewThread, icon::PLUS, "New thread", Some(Action::NewThread)),
+            (Cmd::AskWithout, icon::CHAT_CIRCLE, "Ask without a project", None),
             (Cmd::Search(Mode::Files), icon::FILE, "Add file to draft", Some(Action::Files)),
             (Cmd::Search(Mode::Symbols), icon::BRACKETS_CURLY, "Add symbol to draft", Some(Action::Symbols)),
+            (Cmd::FindInFiles, icon::FILE_MAGNIFYING_GLASS, "Find in files…", None),
             (Cmd::Agents, icon::USERS_THREE, "Agents overview", Some(Action::Agents)),
             (Cmd::Page(Overview::History), icon::CLOCK_COUNTER_CLOCKWISE, "Thread history", None),
             (Cmd::Page(Overview::Pulls), icon::GIT_PULL_REQUEST, "Pull requests", Some(Action::Pulls)),
@@ -281,7 +407,7 @@ impl App {
         let local_only = |cmd: &Cmd| {
             matches!(
                 cmd,
-                Cmd::Search(Mode::Files | Mode::Symbols) | Cmd::Changes | Cmd::CodeEditor | Cmd::CodeWorkspace | Cmd::Terminal
+                Cmd::Search(Mode::Files | Mode::Symbols) | Cmd::Changes | Cmd::CodeEditor | Cmd::CodeWorkspace | Cmd::FindInFiles | Cmd::Terminal
             )
         };
         let st = self.core.lock();
@@ -348,6 +474,7 @@ impl App {
         recent.extend(remote_threads);
         let action_entries = actions
             .into_iter()
+            .chain((!remote_open && !self.draft_in_use().trim().is_empty()).then_some((Cmd::SendLater, icon::CLOCK, "Send later…", None)))
             .filter(|(cmd, _, label, _)| mode == Mode::Commands && !(remote_open && local_only(cmd)) && subsequence(label, query))
             .map(|(cmd, glyph, label, shortcut)| Entry {
                 cmd,
@@ -407,7 +534,7 @@ impl App {
 
     fn find_everything(&mut self, ctx: &egui::Context, palette: &mut Palette, edited: bool) {
         let reads = if palette.mode == Mode::Commands { self.refresh_open(ctx) } else { 0 };
-        let root = (!self.remote_open()).then(|| self.work_dir()).flatten();
+        let root = (!self.remote_open()).then(|| self.dir_in_use()).flatten();
         let mut arrived = false;
         if let Some(files) = palette.files.as_mut().filter(|_| !palette.query.trim().is_empty()) {
             let waiting = files.results.is_none();
@@ -415,19 +542,66 @@ impl App {
             files.search(ctx, root, edited);
             arrived = waiting && files.results.is_some();
         }
-        if !edited && !arrived && palette.reads == reads && palette.results.is_some() {
+        arrived |= palette.look_in_chats(ctx, &self.core);
+        let expanded = std::mem::take(&mut palette.expanded);
+        if !edited && !arrived && !expanded && palette.reads == reads && palette.results.is_some() {
             return;
         }
         let key = |e: &Entry| (e.group, e.label.clone(), e.detail.clone());
-        let kept = palette.results.iter().flatten().nth(palette.sel).filter(|_| !edited).map(key);
+        let kept = palette.results.iter().flatten().nth(palette.sel).filter(|e| !edited && !(arrived && e.group == Group::Start)).map(key);
         let mut rows = self.palette_items(palette.mode, &palette.query);
+        let at = rows.partition_point(|e| e.group < Group::Chats);
+        rows.splice(at..at, self.found_in_chats(palette));
         let at = rows.partition_point(|e| e.group < Group::Files);
-        rows.splice(at..at, palette.file_rows(self.code_dir() == self.work_dir()));
-        palette.sel = kept.and_then(|kept| rows.iter().position(|e| key(e) == kept)).unwrap_or(0);
+        rows.splice(at..at, palette.file_rows(self.code_dir() == self.dir_in_use()));
+        let same = if expanded { palette.sel } else { 0 };
+        palette.sel = kept.and_then(|kept| rows.iter().position(|e| key(e) == kept)).unwrap_or(same);
         if !edited && palette.results.is_some() {
             palette.shifted = ctx.input(|i| i.time);
         }
         (palette.results, palette.reads) = (Some(rows), reads);
+    }
+
+    fn found_in_chats(&self, palette: &Palette) -> Vec<Entry> {
+        let Some(chats) = &palette.chats else { return vec![] };
+        let hits = chats.hits.as_deref().unwrap_or_default();
+        let now = crate::core::unix_now();
+        let st = self.core.lock();
+        let mut rows: Vec<Entry> = hits.iter().take(if chats.all { search::MOST } else { CHAT_ROWS }).filter_map(|hit| {
+            let t = st.thread(&hit.thread)?;
+            let matches = (hit.count > 1).then(|| format!("{} matches", hit.count));
+            Some(Entry {
+                cmd: Cmd::Chat(Box::new(ChatHit {
+                    project: t.project.clone(),
+                    thread: hit.thread.clone(),
+                    item: hit.item.clone(),
+                    query: chats.query.clone(),
+                    line: hit.line.clone(),
+                    when: history::age(now, t.last_active),
+                    note: t.archived.then(|| "Archived".to_string()).into_iter().chain(matches).collect::<Vec<_>>().join(" · "),
+                })),
+                group: Group::Chats,
+                icon: EntryIcon::Thread { face: face(t), provider: t.provider, captain: State::persona(t).is_some() },
+                status: None,
+                label: t.title.clone(),
+                detail: hit.thread.clone(),
+                shortcut: None,
+                acts: vec![],
+            })
+        }).collect();
+        if !chats.all && hits.len() > CHAT_ROWS {
+            rows.push(Entry {
+                cmd: Cmd::MoreChats,
+                group: Group::Chats,
+                icon: EntryIcon::Glyph(icon::CARET_DOWN),
+                status: None,
+                label: "Show more".into(),
+                detail: String::new(),
+                shortcut: None,
+                acts: vec![],
+            });
+        }
+        rows
     }
 
     fn go_to_repo_of(&mut self, url: &str) {
@@ -435,6 +609,21 @@ impl App {
         if let Some(home) = self.list_home(url).filter(|home| self.project.as_ref() != Some(home) && self.git_project_id().as_ref() != Some(home) && self.repo_of(url).is_none()) {
             self.select_project(home);
         }
+    }
+
+    fn add_to_draft(&mut self, text: &str) {
+        if self.remote_open() {
+            return;
+        }
+        (self.compare, self.captain_form) = (None, None);
+        self.show_agents = false;
+        self.show_settings = false;
+        self.sync_draft();
+        if !self.draft.is_empty() && !self.draft.ends_with(char::is_whitespace) {
+            self.draft.push(' ');
+        }
+        self.draft.push_str(text);
+        self.focus_composer = true;
     }
 
     fn run_palette(&mut self, ctx: &egui::Context, cmd: Cmd) {
@@ -463,7 +652,7 @@ impl App {
             Cmd::Answer { thread, item, allow } => self.core.answer(&thread, &item, allow),
             Cmd::Draft(text) => {
                 self.new_thread_on_show();
-                self.run_palette(ctx, Cmd::Insert(text));
+                self.add_to_draft(&text);
             }
             Cmd::Search(mode) => {
                 if self.remote_open() && matches!(mode, Mode::Files | Mode::Symbols) {
@@ -472,31 +661,32 @@ impl App {
                 self.palette = Some(Palette::new(mode));
             }
             Cmd::Insert(text) => {
-                if self.remote_open() {
-                    return;
-                }
-                (self.compare, self.captain_form) = (None, None);
-                self.show_agents = false;
-                self.show_settings = false;
-                self.sync_draft();
-                if !self.draft.is_empty() && !self.draft.ends_with(char::is_whitespace) {
-                    self.draft.push(' ');
-                }
-                self.draft.push_str(&text);
-                self.focus_composer = true;
+                self.with_chat_in_use(|app| app.add_to_draft(&text));
             }
             Cmd::Thread(project, id) => {
                 self.open_thread(project, id);
             }
+            Cmd::Chat(hit) => {
+                let side = self.core.lock().thread(&hit.thread).is_some_and(Thread::is_side_chat);
+                self.open_thread(hit.project, hit.thread.clone());
+                if !side {
+                    self.focus_composer = false;
+                    self.find_next = Some((hit.thread, hit.query, hit.item));
+                }
+            }
+            Cmd::MoreChats => {}
             Cmd::RemoteThread(mac_id, id) => {
                 self.open_remote_thread(mac_id, id);
             }
             Cmd::NewThread => self.new_thread_on_show(),
+            Cmd::AskWithout => self.ask_without_project(),
+            Cmd::SendLater => self.snoozing.open_send = true,
             Cmd::Prompt(back) => {
                 if self.remote_open() {
                     self.remote_ui.prompt_step = (!self.show_settings && !self.page_open()).then_some(back);
                 } else {
-                    self.prompt_step = (!self.show_settings && !self.page_open()).then_some(back);
+                    let step = (!self.show_settings && !self.page_open()).then_some(back);
+                    self.with_chat_in_use(|app| app.prompt_step = step);
                 }
             }
             Cmd::OpenProject => self.open_project(),
@@ -522,6 +712,13 @@ impl App {
                 self.show_changes = true;
                 self.editor.tab = changes::RightTab::Code;
                 self.editor.expanded = true;
+            }
+            Cmd::FindInFiles => {
+                if self.remote_open() {
+                    return;
+                }
+                self.set_panel(true);
+                self.editor.find_in_files(ctx);
             }
             Cmd::Details => {
                 self.toggle_details();
@@ -550,7 +747,7 @@ impl App {
         let Some(mut palette) = self.palette.take().or_else(|| self.palette_leaving.take()) else { return };
         let hint = match palette.mode {
             Mode::Threads => "Find a thread, project or draft",
-            Mode::Commands => "Search threads, pull requests, issues and files",
+            Mode::Commands => "Search threads, chats and actions",
             Mode::Files => "Find a file to add to your draft",
             Mode::Symbols => "Find a symbol to add to your draft",
         };
@@ -610,7 +807,7 @@ impl App {
                             _ => "No matching commands or threads.",
                         }
                     } else {
-                        palette.search(ctx, self.work_dir(), edit.changed())
+                        palette.search(ctx, self.dir_in_use(), edit.changed())
                     };
                     let items = palette.results.as_deref().unwrap_or_default();
                     let mut sel = palette.sel;
@@ -621,7 +818,11 @@ impl App {
                     palette.sel = sel;
                     let mut display_rows = Vec::with_capacity(items.len() + 3);
                     let mut last_group = None;
+                    let mut searching = palette.chats.as_ref().is_some_and(|chats| chats.hits.is_none());
                     for (i, item) in items.iter().enumerate() {
+                        if item.group > Group::Chats && std::mem::take(&mut searching) {
+                            display_rows.extend([DisplayRow::Heading(IN_CHATS), DisplayRow::Searching]);
+                        }
                         if last_group != Some(item.group) {
                             last_group = Some(item.group);
                             if let Some(title) = item.group.heading() {
@@ -646,11 +847,13 @@ impl App {
                     let now = ctx.input(|i| i.time);
                     let settled = now - palette.shifted > SETTLE;
                     let offering = items.get(sel).is_some_and(Entry::offers);
+                    let row_h = |i: usize| if matches!(items[i].cmd, Cmd::Chat(_)) { CHAT_H } else { ROW_H };
                     let total_h = display_rows.iter().fold(0.0_f32, |acc, r| match r {
-                        DisplayRow::Heading(_) => acc + HEADER_H,
-                        DisplayRow::Item(i) => acc + ROW_H + if *i == sel && offering { ACTS_H + 1.0 } else { 0.0 },
+                        DisplayRow::Heading(_) | DisplayRow::Searching => acc + HEADER_H,
+                        DisplayRow::Item(i) => acc + row_h(*i) + if *i == sel && offering { ACTS_H + 1.0 } else { 0.0 },
                     });
                     let height = (total_h + display_rows.len().saturating_sub(1) as f32 * 1.0).min((window - top - PALETTE_REST).clamp(80.0, 380.0));
+                    slim_bar(ui);
                     let scroll = egui::ScrollArea::vertical().id_salt(heading).min_scrolled_height(height).max_height(height).auto_shrink([false, true]);
                     let scroll = if reset_scroll { scroll.vertical_scroll_offset(0.0) } else { scroll };
                     let moved = !up && !down && !enter && !edit.changed() && ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
@@ -658,29 +861,25 @@ impl App {
                     let uniform = display_rows.iter().all(|r| matches!(r, DisplayRow::Item(_)));
                     let draw_entry = |ui: &mut Ui, i: usize, sel: usize, hovered: &mut Option<usize>, pick: &mut Option<usize>, hot: &mut HashMap<&'static str, egui::Rect>| {
                         let entry = &items[i];
+                        if let Cmd::Chat(hit) = &entry.cmd {
+                            let r = chat_row(ui, entry, hit, i == sel);
+                            if i == 0 {
+                                hot.insert("palette-first", r.rect);
+                            }
+                            if moved && r.hovered() {
+                                *hovered = Some(i);
+                            }
+                            if r.clicked() {
+                                *pick = Some(i);
+                            }
+                            return true;
+                        }
                         let key_label = entry.shortcut.map(|a| self.keys.label(a));
                         let meta = entry.meta();
                         let asks = entry.group == Group::NeedsYou && entry.offers();
                         let mut whole = true;
                         let r = row_of(ui, ROW_H, &entry.label, i == sel, 0.0, |ui| {
-                            match &entry.icon {
-                                EntryIcon::Thread { face, provider, captain } => {
-                                    if *captain && sprites::has(&face.0) {
-                                        let (slot, resp) = ui.allocate_exact_size(egui::vec2(28.0, 20.0), Sense::hover());
-                                        let rect = egui::Rect::from_min_size(slot.left_top() + egui::vec2(0.0, 1.0), egui::Vec2::splat(18.0));
-                                        sprites::paint(ui, rect, &face.0, sprites::Pose::Still);
-                                        resp.on_hover_text(format!("{} · Captain", face.1));
-                                    } else {
-                                        agent_mark(ui, face, *provider, None);
-                                    }
-                                }
-                                EntryIcon::Glyph(glyph) => {
-                                    ui.add_sized([28.0, 20.0], egui::Label::new(ico(glyph).size(15.0).color(p().muted)));
-                                }
-                                EntryIcon::Mark(glyph, color) => {
-                                    ui.add_sized([28.0, 20.0], egui::Label::new(ico(glyph).size(15.0).color(*color)));
-                                }
-                            }
+                            entry_icon(ui, &entry.icon);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 if let Some(ref k) = key_label {
@@ -754,8 +953,19 @@ impl App {
                                         let color = if title == "Needs you" { p().warn } else { p().faint };
                                         ui.painter().text(pos, egui::Align2::LEFT_CENTER, title, medium(11.0), color);
                                     }
+                                    DisplayRow::Searching => {
+                                        let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEADER_H), Sense::hover());
+                                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Searching chats…"));
+                                        ui.painter().text(row.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, "Searching chats…", egui::FontId::proportional(13.0), p().muted);
+                                    }
                                     DisplayRow::Item(i) => {
-                                        let before = ui.cursor().top();
+                                        let slot = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), row_h(i)));
+                                        if i != sel && !ui.is_rect_visible(slot) {
+                                            ui.allocate_space(slot.size());
+                                            ui.skip_ahead_auto_ids(1);
+                                            continue;
+                                        }
+                                        let before = slot.top();
                                         let whole = draw_entry(ui, i, sel, &mut hovered, &mut pick, &mut self.hot);
                                         if i == sel && offering && whole {
                                             let size = egui::vec2(ui.available_width(), ACTS_H);
@@ -811,6 +1021,14 @@ impl App {
                         run = palette.results.as_ref().map(|rows| rows[i].cmd.clone());
                     }
                     run = pressed.or(run.take());
+                    if matches!(run, Some(Cmd::MoreChats)) {
+                        run = None;
+                        palette.expanded = true;
+                        if let Some(chats) = &mut palette.chats {
+                            chats.all = true;
+                        }
+                        ctx.request_repaint();
+                    }
                 });
             });
         if !open {
@@ -835,6 +1053,10 @@ impl App {
 impl App {
     pub(super) fn palette_labels_for_test(&self) -> Vec<String> {
         self.palette_items(Mode::Commands, "").into_iter().map(|entry| entry.label).collect()
+    }
+
+    pub(super) fn palette_insert_for_test(&mut self, text: &str) {
+        self.run_palette(&egui::Context::default(), Cmd::Insert(text.into()));
     }
 }
 
@@ -907,6 +1129,11 @@ mod tests {
 
     #[test]
     fn switcher_wraps_to_the_last_thread_and_scrolls_it_into_view() {
+        wraps_to_the_last(Group::Results);
+        wraps_to_the_last(Group::Threads);
+    }
+
+    fn wraps_to_the_last(group: Group) {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
         let lock = store.lock().unwrap();
@@ -914,7 +1141,7 @@ mod tests {
         let mut palette = Palette::new(Mode::Threads);
         palette.results = Some((0..500).map(|i| Entry {
             cmd: Cmd::Thread("p".into(), i.to_string()),
-            group: Group::Results,
+            group,
             icon: EntryIcon::Glyph(icon::CHAT_CIRCLE),
             status: None,
             label: format!("Item {i}"),
@@ -937,10 +1164,58 @@ mod tests {
         frame(0.2, None);
         for i in 3..10 { frame(i as f64 * 0.1, None); }
         let output = frame(1.0, None);
+        let rows = output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().starts_with("Item "))).count();
+        assert!((5..40).contains(&rows), "{rows}");
         assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Item 499" && s.clip_rect.contains(t.pos))));
         assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "500 of 500" && s.clip_rect.contains(t.pos))));
         frame(1.1, Some(Key::Enter));
         assert_eq!(app.thread.as_deref(), Some("499"));
+    }
+
+    #[test]
+    fn a_chat_result_opens_the_thread_with_find_on_its_message() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let ids: Vec<String> = (0..10).map(|n| {
+            let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+            app.core.edit(&id, |t| {
+                t.title = format!("Chat {n}");
+                t.last_active = n;
+                t.loaded = true;
+                t.items = vec![Item::new(Kind::User, "zebra first"), Item::new(Kind::Assistant, "the zebra again"), Item::new(Kind::Assistant, "done")];
+            });
+            id
+        }).collect();
+        app.open_thread(project, ids[0].clone());
+        let mut palette = Palette::new(Mode::Commands);
+        palette.query = "zebra".into();
+        let ctx = egui::Context::default();
+        let wait = Instant::now();
+        while palette.chats.as_ref().is_none_or(|chats| chats.hits.is_none()) {
+            assert!(wait.elapsed() < Duration::from_secs(10));
+            app.find_everything(&ctx, &mut palette, false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let chats = |palette: &Palette| palette.results.iter().flatten().filter(|e| e.group == Group::Chats).map(|e| e.label.clone()).collect::<Vec<_>>();
+        assert_eq!(chats(&palette).len(), CHAT_ROWS + 1);
+        assert_eq!(chats(&palette).last().unwrap(), "Show more");
+        palette.chats.as_mut().unwrap().all = true;
+        palette.expanded = true;
+        app.find_everything(&ctx, &mut palette, false);
+        assert_eq!(chats(&palette), (0..10).rev().map(|n| format!("Chat {n}")).collect::<Vec<_>>());
+        let Some(Cmd::Chat(hit)) = palette.results.iter().flatten().find(|e| e.group == Group::Chats).map(|e| e.cmd.clone()) else { panic!("no chat") };
+        assert_eq!((hit.thread.as_str(), hit.note.as_str()), (ids[9].as_str(), "2 matches"));
+        let wanted = app.core.lock().thread(&ids[9]).unwrap().items[1].id.clone();
+        app.run_palette(&ctx, Cmd::Chat(hit));
+        assert_eq!(app.thread.as_deref(), Some(ids[9].as_str()));
+        assert_eq!(app.find_next, Some((ids[9].clone(), "zebra".into(), wanted)));
+        let stop = palette.chats.as_ref().unwrap().stop.clone();
+        palette.query = "ze".into();
+        app.find_everything(&ctx, &mut palette, true);
+        assert!(palette.chats.is_none() && stop.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -1082,6 +1357,16 @@ mod tests {
         palette.reads = u64::MAX;
         app.find_everything(&ctx, &mut palette, false);
         assert_eq!(palette.results.as_ref().unwrap()[palette.sel].group, Group::Start);
+
+        let found = palette.files.as_mut().unwrap().results.take();
+        app.project = Some(project);
+        palette.query = "zzz".into();
+        app.find_everything(&ctx, &mut palette, true);
+        assert_eq!(palette.results.as_ref().unwrap()[palette.sel].group, Group::Start);
+        let files = palette.files.as_mut().unwrap();
+        files.job = Some((files.changed, Arc::new(Mutex::new(found))));
+        app.find_everything(&ctx, &mut palette, false);
+        assert_eq!(palette.results.as_ref().unwrap()[palette.sel].group, Group::Files);
 
         assert!(matches!(palette.file_rows(false)[..], [Entry { cmd: Cmd::Insert(_), group: Group::Files, .. }]));
         palette.files.as_mut().unwrap().results = None;

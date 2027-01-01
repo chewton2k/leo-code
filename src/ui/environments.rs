@@ -280,7 +280,7 @@ impl App {
                                     ui.add_space(10.0);
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
-                                        if ui.add_enabled(ready, action_button(icon::ARROW_COUNTER_CLOCKWISE, "Check status", p().text)).clicked()
+                                        if reloading(ui, icon::ARROW_COUNTER_CLOCKWISE, matches!(state, MacState::Checking), |ui| ui.add_enabled(ready, action_button(icon::ARROW_COUNTER_CLOCKWISE, "Check status", p().text))).clicked()
                                             && let Some(remote) = remote
                                         {
                                             self.environments.last_refresh = Some(Instant::now());
@@ -511,7 +511,7 @@ impl App {
         let https = remote.https_host().is_some();
         let unattended = {
             let state = core.lock();
-            state.settings.autonomous || state.projects.iter().any(|p| p.overrides.autonomous == Some(true))
+            state.settings.autonomous || state.projects.iter().any(|p| p.overrides.autonomous == Some(true)) || state.threads.iter().any(|t| state.freed(t))
         };
         let (mut kind, mut level, mut plain) = (pairing.kind, pairing.level, pairing.plain);
         let (mut cancel, mut renew, mut copied) = (false, false, false);
@@ -564,7 +564,7 @@ impl App {
                         let msg = if exhausted { "Too many wrong tries. Make a new code." } else { "This code expired." };
                         quiet(ui, msg, p().muted);
                         ui.add_space(6.0);
-                        renew = ui.add(action_button(icon::ARROW_COUNTER_CLOCKWISE, "New code", p().text)).clicked();
+                        renew = reloading(ui, icon::ARROW_COUNTER_CLOCKWISE, false, |ui| ui.add(action_button(icon::ARROW_COUNTER_CLOCKWISE, "New code", p().text))).clicked();
                         return;
                     }
                     match kind {

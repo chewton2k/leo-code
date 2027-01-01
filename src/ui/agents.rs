@@ -175,13 +175,13 @@ pub(crate) fn activity(t: &Thread) -> String {
     }
     let step = t.harness.plan.iter().find(|s| s.status == StepStatus::Active);
     let summary = match t.status {
-        Status::Failed => t.items.last().filter(|i| i.kind == Kind::Notice).map(|i| &i.text),
+        Status::Failed => t.last_own_item().filter(|i| i.kind == Kind::Notice).map(|i| &i.text),
         Status::WaitingApproval => t.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. })).map(|i| &i.text),
-        Status::Running => step.map(|s| &s.text).or_else(|| t.items.last().filter(|i| i.kind == Kind::Tool && !i.done).map(|i| &i.text)),
+        Status::Running => step.map(|s| &s.text).or_else(|| t.last_own_item().filter(|i| i.kind == Kind::Tool && !i.done).map(|i| &i.text)),
         Status::Idle if !t.last_turn_stopped && !t.harness.measuring => t.final_text.as_ref(),
         _ => None,
     };
-    summary.unwrap_or(&t.harness.task).chars().take(160).take_while(|&c| !matches!(c, '\n' | '\r')).collect()
+    summary.unwrap_or(&t.harness.task).chars().take(160).take_while(|&c| !matches!(c, '\n' | '\r')).filter(|&c| c != '`').collect()
 }
 
 fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow>; AgentGroup::ALL.len()] {
@@ -211,7 +211,7 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
         if t.context_tokens > 0 {
             detail.push_str(&format!(" · {}% context", t.context_percent()));
         }
-        let unread = t.unread || (group == AgentGroup::Finished && t.final_text.is_some() && t.turn > seen_turn.get(&t.id).copied().unwrap_or_default());
+        let unread = t.unread || (group == AgentGroup::Finished && t.final_text.is_some() && t.turn > seen_turn.get(&t.id).copied().unwrap_or_default().max(t.read_turn));
         let from = asking.unwrap_or(t);
         let approval = (from.status == Status::WaitingApproval).then(|| {
             from.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. })).map(|i| {
@@ -225,6 +225,7 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
                 }
             })
         }).flatten();
+        let label = if approval.as_ref().is_some_and(|a| a.is_question) { "Question" } else { label };
         let section = if captain.is_some() { AgentGroup::Captains } else { group };
         sections[section.index()].push(AgentRow {
             id: t.id.clone(),
@@ -654,7 +655,7 @@ mod tests {
             })).unwrap()
         };
         let projects = [("one", false), ("two", false), ("archive", true)].into_iter().map(|(name, archived)| Project {
-            id: name.into(), name: name.into(), path: "/tmp".into(), archived, setup: String::new(), muted: false, overrides: Default::default(), scripts: vec![], checks: Default::default(), parent: None, holds_repos: false, closed_with_main: false,
+            id: name.into(), name: name.into(), path: "/tmp".into(), archived, setup: String::new(), cleanup: String::new(), muted: false, overrides: Default::default(), scripts: vec![], checks: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default(), stack: None,
         }).collect();
         let mut st = State {
             projects,

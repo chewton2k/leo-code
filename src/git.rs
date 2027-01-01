@@ -1,18 +1,22 @@
 use crate::state::MergeMethod;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const DIFF_CAP: usize = 1 << 20;
-const READ_CAP: usize = 16 << 20;
+pub(crate) const READ_CAP: usize = 16 << 20;
 const PREVIEW_CAP: u64 = 64 * 1024;
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
-const CUT_NOTE: &str = "Diff too large to show in full. Whole-file actions include the changes not shown";
+pub(crate) const BINARY_NOTE: &str = "Binary file changed";
+pub(crate) const CUT_NOTE: &str = "Diff too large to show in full. Whole-file actions include the changes not shown";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileChange {
@@ -30,6 +34,173 @@ pub struct FileChange {
     pub hunks: Vec<Vec<u8>>,
     pub note: Option<&'static str>,
     pub header: Vec<String>,
+    pub digest: u64,
+    pub blob: String,
+    pub viewed: String,
+}
+
+impl FileChange {
+    pub fn by_blob(&mut self) {
+        let mut mark = DefaultHasher::new();
+        self.blob_key().hash(&mut mark);
+        self.digest = if self.blob.is_empty() { 0 } else { mark.finish() };
+    }
+
+    pub fn blob_key(&self) -> String {
+        let short = |id: &str| id.chars().take(7).collect::<String>();
+        match self.blob.split_once("..") {
+            Some((before, after)) => format!("{}..{}", short(before), short(after)),
+            None => self.blob.clone(),
+        }
+    }
+}
+
+pub(crate) fn versions(blob: &str) -> Option<[Option<&str>; 2]> {
+    let (before, after) = blob.split_once("..")?;
+    let id = |id: &str| (4..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit());
+    (id(before) && id(after)).then(|| [before, after].map(|id| Some(id).filter(|id| id.bytes().any(|b| b != b'0'))))
+}
+
+pub(crate) struct FileBytes {
+    pub size: u64,
+    pub bytes: Vec<u8>,
+}
+
+const PEEK: u64 = 256 * 1024;
+
+fn blob_bytes(cwd: &str, id: &str, most: u64) -> Option<FileBytes> {
+    let run = |args: &[&str], cap| {
+        let mut command = Command::new("git");
+        command.args(["--no-optional-locks", "-c", NO_HOOKS, "cat-file"]).args(args).env("GIT_TERMINAL_PROMPT", "0").env("GIT_NO_LAZY_FETCH", "1");
+        timed(command, cwd, "git cat-file", READ_TIMEOUT, Some(cap)).ok()
+    };
+    versions(&format!("{id}..{id}"))?;
+    let size: u64 = String::from_utf8(run(&["-s", id], 64)?).ok()?.trim().parse().ok()?;
+    let bytes = run(&["blob", id], if size > most { PEEK } else { size + 1 } as usize)?;
+    Some(FileBytes { size, bytes })
+}
+
+pub(crate) fn version_bytes(root: &str, path: &str, id: &str, disk: bool, most: u64) -> Option<FileBytes> {
+    disk.then(|| disk_bytes(&Path::new(root).join(path), most)).flatten().or_else(|| blob_bytes(root, id, most))
+}
+
+pub(crate) fn disk_bytes(path: &Path, most: u64) -> Option<FileBytes> {
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+    let meta = file.metadata().ok().filter(|meta| meta.is_file())?;
+    let size = meta.len();
+    let mut bytes = Vec::new();
+    file.take(if size > most { PEEK } else { most }).read_to_end(&mut bytes).ok()?;
+    Some(FileBytes { size, bytes })
+}
+
+fn line_mark(mark: &mut DefaultHasher, sign: u8, rest: &str) {
+    mark.write_u8(sign);
+    rest.hash(mark);
+}
+
+fn added_digest(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut mark = DefaultHasher::new();
+    line_mark(&mut mark, b'@', "");
+    for line in text.split_terminator('\n') {
+        line_mark(&mut mark, b'+', line);
+    }
+    if !text.ends_with('\n') {
+        line_mark(&mut mark, b'\\', "");
+    }
+    mark.finish()
+}
+
+static DISK_MARKS: Mutex<BTreeMap<String, (u64, String)>> = Mutex::new(BTreeMap::new());
+
+fn disk_mark(root: &str, file: &FileChange) -> String {
+    format!("{root}/{}/{}", file.path, file.seen)
+}
+
+fn remember_mark(root: &str, file: &FileChange) {
+    const MOST: usize = 4096;
+    let mut marks = DISK_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    if marks.len() >= MOST {
+        marks.clear();
+    }
+    marks.insert(disk_mark(root, file), (file.digest, file.blob.clone()));
+}
+
+fn mark_disk(root: &str, files: &mut [FileChange]) {
+    const AT_ONCE: usize = 500;
+    let mut ask = vec![];
+    for (at, f) in files.iter_mut().enumerate().filter(|(_, f)| f.digest == 0 && f.blob.is_empty() && !f.seen.is_empty()) {
+        if f.status == 'D' {
+            f.blob = "deleted".into();
+            continue;
+        }
+        if let Some((digest, blob)) = DISK_MARKS.lock().unwrap_or_else(|e| e.into_inner()).get(&disk_mark(root, f)).cloned() {
+            (f.digest, f.blob) = (digest, blob);
+            continue;
+        }
+        let path = Path::new(root).join(&f.path);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.is_symlink() {
+            f.digest = std::fs::read_link(&path).map_or(0, |to| added_digest(&to.to_string_lossy()));
+        } else if !meta.is_file() {
+            continue;
+        } else if meta.len() > READ_CAP as u64 {
+            f.blob = f.seen.clone();
+        } else if f.untracked && f.note.is_none() && meta.len() > 0 {
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            f.digest = added_digest(&String::from_utf8_lossy(&bytes));
+        } else if ask.len() < AT_ONCE {
+            ask.push(at);
+            continue;
+        } else {
+            continue;
+        }
+        remember_mark(root, f);
+    }
+    if ask.is_empty() {
+        return;
+    }
+    let mut args = vec!["hash-object", "--no-filters", "--"];
+    args.extend(ask.iter().map(|&at| files[at].path.as_str()));
+    let Ok(ids) = git_timed(root, &args, READ_TIMEOUT) else { return };
+    let ids: Vec<&str> = ids.lines().collect();
+    if ids.len() != ask.len() {
+        return;
+    }
+    for (at, id) in ask.into_iter().zip(ids) {
+        files[at].blob = blob_mark(&files[at], id);
+        remember_mark(root, &files[at]);
+    }
+}
+
+fn mark_index(root: &str, files: &mut [FileChange]) {
+    const AT_ONCE: usize = 500;
+    let missing = |f: &FileChange| f.digest == 0 && f.blob.is_empty();
+    for f in files.iter_mut().filter(|f| f.status == 'D' && missing(f)) {
+        f.blob = "deleted".into();
+    }
+    let paths: Vec<String> = files.iter().filter(|f| missing(f)).take(AT_ONCE).map(|f| f.path.clone()).collect();
+    if paths.is_empty() {
+        return;
+    }
+    let mut args = vec!["ls-files", "-s", "-z", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let Ok(found) = git_timed(root, &args, READ_TIMEOUT) else { return };
+    let ids: HashMap<&str, &str> = found.split_terminator('\0').filter_map(|entry| {
+        let (about, path) = entry.split_once('\t')?;
+        Some((path, about.split(' ').nth(1)?))
+    }).collect();
+    for f in files.iter_mut().filter(|f| missing(f)) {
+        if let Some(id) = ids.get(f.path.as_str()) {
+            f.blob = blob_mark(f, id);
+        }
+    }
+}
+
+fn blob_mark(file: &FileChange, after: &str) -> String {
+    format!("{}..{after}", if matches!(file.status, 'A' | '?') { "0000000" } else { "" })
 }
 
 #[derive(Default)]
@@ -266,6 +437,7 @@ pub fn changes(cwd: &str) -> Result<Vec<FileChange>, String> {
             f.lines = d.lines;
             f.nums = d.nums;
             f.header = d.header;
+            (f.digest, f.blob) = (d.digest, d.blob);
         } else if f.status == 'A' || f.status == '?' {
             preview_new(cwd, f);
         }
@@ -276,18 +448,21 @@ pub fn changes(cwd: &str) -> Result<Vec<FileChange>, String> {
 fn preview_new(cwd: &str, f: &mut FileChange) {
     f.status = 'A';
     let path = Path::new(cwd).join(&f.path);
-    if let Some(bytes) = preview_prefix(&path) {
+    if let Some((bytes, whole)) = preview_prefix(&path) {
         let text = std::str::from_utf8(&bytes).unwrap_or_default();
         f.lines = text.lines().take(400).map(|l| format!("+{l}")).collect();
         f.nums = (1..=f.lines.len()).map(|n| (0, n)).collect();
         // shortcut: count lines in the preview prefix, count the whole file if exact totals are needed.
         f.added = text.lines().count();
+        if whole {
+            f.digest = added_digest(&String::from_utf8_lossy(&bytes));
+        }
     } else if path.is_file() && !path.is_symlink() {
-        f.note = Some("Binary file changed");
+        f.note = Some(BINARY_NOTE);
     }
 }
 
-fn preview_prefix(path: &Path) -> Option<Vec<u8>> {
+fn preview_prefix(path: &Path) -> Option<(Vec<u8>, bool)> {
     let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() {
@@ -303,7 +478,7 @@ fn preview_prefix(path: &Path) -> Option<Vec<u8>> {
             bytes.truncate(e.valid_up_to());
         }
     }
-    (!bytes.contains(&0)).then_some(bytes)
+    (!bytes.contains(&0)).then_some((bytes, meta.len() <= PREVIEW_CAP))
 }
 
 pub fn parse_porcelain(s: &str) -> Vec<FileChange> {
@@ -359,15 +534,19 @@ fn patch_path(path: &str, prefix: &str) -> Option<String> {
 
 pub fn parse_diff(s: &str) -> Vec<FileChange> {
     let mut out: Vec<FileChange> = vec![];
+    let mut marks: Vec<DefaultHasher> = vec![];
     let (mut old, mut new, mut in_hunk) = (0, 0, false);
-    for line in s.lines() {
+    for raw in s.split_inclusive('\n') {
+        let whole = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = if whole.len() < raw.len() { whole.strip_suffix('\r').unwrap_or(whole) } else { raw };
         if let Some(rest) = line.strip_prefix("diff --git ") {
             let path = rest.rsplit(" b/").next().unwrap_or(rest).to_string();
             out.push(FileChange { status: 'M', path, ..Default::default() });
+            marks.push(DefaultHasher::new());
             in_hunk = false;
             continue;
         }
-        let Some(f) = out.last_mut() else { continue };
+        let (Some(f), Some(mark)) = (out.last_mut(), marks.last_mut()) else { continue };
         // Inside a hunk "--- x" is a removed line, so only skip file headers before the first hunk.
         if !in_hunk
             && let Some((path, prefix)) =
@@ -379,8 +558,23 @@ pub fn parse_diff(s: &str) -> Vec<FileChange> {
             continue;
         }
         if !in_hunk && ["new file mode ", "deleted file mode ", "old mode ", "new mode ", "rename from ", "copy from ", "Binary files ", "GIT binary patch"].iter().any(|s| line.starts_with(s)) {
+            if ["old mode ", "new mode ", "rename from ", "copy from "].iter().any(|s| line.starts_with(s)) {
+                line_mark(mark, b'!', line);
+            }
             f.header.push(line.to_string());
             continue;
+        }
+        if !in_hunk && let Some((before, after)) = line.strip_prefix("index ").and_then(|ids| ids.split(' ').next()?.split_once("..")) {
+            f.blob = format!("{before}..{after}");
+            continue;
+        }
+        if in_hunk || line.starts_with("@@") {
+            match whole.as_bytes().first() {
+                Some(b'@') => line_mark(mark, b'@', ""),
+                Some(b'\\') => line_mark(mark, b'\\', ""),
+                Some(&sign @ (b'+' | b'-' | b' ')) => line_mark(mark, sign, &whole[1..]),
+                _ => {}
+            }
         }
         if line.starts_with("@@") {
             let n = |sign: char| -> Option<usize> {
@@ -406,6 +600,10 @@ pub fn parse_diff(s: &str) -> Vec<FileChange> {
             old += 1;
             new += 1;
         }
+    }
+    let nothing = DefaultHasher::new().finish();
+    for (f, mark) in out.iter_mut().zip(marks) {
+        f.digest = Some(mark.finish()).filter(|&found| found != nothing).unwrap_or(0);
     }
     out
 }
@@ -549,7 +747,7 @@ fn fill(files: &mut [FileChange], patch: &[u8], cut: bool) {
         let gitlink = header.iter().any(|h| h.lines().any(|l| l.ends_with(" 160000")));
         let whole_file_only = parts.len() > 1 || f.renamed_from.is_some() || gitlink || marked("old mode ") || f.note.is_some();
         if marked("Binary files ") {
-            f.note = Some("Binary file changed");
+            f.note = Some(BINARY_NOTE);
         }
         if last.as_ref() == Some(&f.path) {
             f.note = Some(CUT_NOTE);
@@ -560,11 +758,16 @@ fn fill(files: &mut [FileChange], patch: &[u8], cut: bool) {
             let Some(parsed) = parse_diff(&String::from_utf8_lossy(&text)).pop() else { continue };
             f.added += parsed.added;
             f.removed += parsed.removed;
+            f.digest = if f.digest == 0 { parsed.digest } else { f.digest.rotate_left(5) ^ parsed.digest };
+            f.blob.push_str(&parsed.blob);
             f.lines.extend(parsed.lines);
             f.nums.extend(parsed.nums);
             f.hunks.extend(section.hunks.iter().map(|hunk| {
                 if !whole_file_only && whole_hunk(hunk) { hunk.clone() } else { Vec::new() }
             }));
+        }
+        if last.as_ref() == Some(&f.path) {
+            f.by_blob();
         }
     }
 }
@@ -639,9 +842,11 @@ fn split_index(root: &str) -> Result<(Vec<FileChange>, Vec<FileChange>), String>
             f.note = Some("Commit the changes inside the submodule first");
         }
     }
+    mark_disk(root, &mut unstaged);
     if !staged.is_empty() {
         let (patch, cut) = diff_bytes(root, &["--cached"], &[], READ_TIMEOUT)?;
         fill(&mut staged, &patch, cut);
+        mark_index(root, &mut staged);
     }
     Ok((staged, unstaged))
 }
@@ -663,7 +868,11 @@ pub fn seen(root: &str, path: &str, renamed_from: Option<&str>) -> String {
 
 pub fn review_view(cwd: &str, thread: Option<ChangeView>) -> Result<ChangeView, String> {
     let root = git_timed(cwd, &["rev-parse", "--show-toplevel"], READ_TIMEOUT)?.trim_end_matches('\n').to_owned();
-    let (staged, unstaged) = split_index(&root)?;
+    let (mut staged, mut unstaged) = split_index(&root)?;
+    let repo = repo_identity(&root);
+    for files in [&mut staged, &mut unstaged] {
+        crate::viewed::stamp(&repo, files);
+    }
     let index = if staged.is_empty() { String::new() } else { staged_mark(&root)? };
     let all_files = staged.iter().chain(&unstaged).map(|f| &f.path).collect::<HashSet<_>>().len();
     let Some(thread) = thread else {
@@ -673,6 +882,7 @@ pub fn review_view(cwd: &str, thread: Option<ChangeView>) -> Result<ChangeView, 
     let in_index: HashSet<_> = staged.iter().flat_map(|f| std::iter::once(&f.path).chain(&f.renamed_from)).collect();
     let mut live: HashMap<_, _> = unstaged.into_iter().map(|f| (f.path.clone(), f)).collect();
     let files = thread.files.into_iter().filter_map(|mut saved| {
+        crate::viewed::stamp(&repo, std::slice::from_mut(&mut saved));
         let current = thread.committable.contains(&saved.path);
         match live.remove(&saved.path) {
             Some(now) if current => Some(now),
@@ -778,6 +988,9 @@ pub fn review(target: &Target, action: Move) -> Result<Option<Discarded>, String
         _ => return Err(stale()),
     };
     if action == Move::Discard {
+        if *staged && !diff_bytes(root, &[], &paths, READ_TIMEOUT)?.0.is_empty() {
+            return Err(format!("{path} also has changes that are not staged. Unstage this one first, then discard it."));
+        }
         return reverse_change(root, path, patch, *staged, flags).map(Some);
     }
     apply_patch(root, &patch, flags).map_err(|e| format!("{path} could not be changed, so nothing was. {e}"))?;
@@ -801,7 +1014,7 @@ pub fn discard_file(root: &str, file: &FileChange) -> Result<String, String> {
         discard_new(root, path)?;
     } else {
         let paths: Vec<&str> = std::iter::once(path).chain(file.renamed_from.as_deref()).collect();
-        let (patch, cut) = diff_bytes(root, &[], &paths, READ_TIMEOUT)?;
+        let (patch, cut) = diff_bytes(root, &["--binary"], &paths, READ_TIMEOUT)?;
         if cut || patch.is_empty() {
             return Err(format!("{path} is too large to discard from here. Nothing was changed."));
         }
@@ -1078,6 +1291,86 @@ pub fn add_worktree_from(repo: &str, name: &str, prefix: &str, base: Option<&str
     Ok((path, branch))
 }
 
+const FETCH_LIMIT: Duration = Duration::from_secs(10);
+const FETCH_SHARED: Duration = Duration::from_secs(30);
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Start {
+    Main(String),
+    Folder,
+    Ahead(usize, String),
+    Offline,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fetched {
+    Done,
+    Gone,
+    Failed,
+}
+
+pub(crate) fn fresh_start(repo: &str) -> Start {
+    let read = |args: &[&str]| git_timed(repo, args, READ_TIMEOUT);
+    if head_commit(repo).is_none() || read(&["remote", "get-url", "origin"]).is_err() {
+        return Start::Folder;
+    }
+    let Some(main) = base_branch(repo).or_else(|| default_branch(repo)).filter(|name| plain_name(name)) else { return Start::Folder };
+    match fetch_main(repo, &main) {
+        Fetched::Done => {}
+        Fetched::Gone => return Start::Folder,
+        Fetched::Failed => return Start::Offline,
+    }
+    let Ok(tip) = read(&["rev-parse", "--verify", "-q", &format!("refs/remotes/origin/{main}^{{commit}}")]) else { return Start::Folder };
+    let tip = tip.trim().to_string();
+    match read(&["rev-list", "--count", "HEAD", "--not", &tip]).ok().and_then(|own| own.trim().parse().ok()) {
+        Some(0) => Start::Main(tip),
+        Some(own) => Start::Ahead(own, main),
+        None => Start::Folder,
+    }
+}
+
+fn fetch_main(repo: &str, main: &str) -> Fetched {
+    type Slot = Arc<Mutex<Option<(Instant, Fetched)>>>;
+    static SLOTS: LazyLock<Mutex<HashMap<(String, String), Slot>>> = LazyLock::new(Default::default);
+    let slot = SLOTS.lock().unwrap().entry((repo.to_string(), main.to_string())).or_default().clone();
+    let mut last = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, fetched)) = *last
+        && at.elapsed() < FETCH_SHARED
+    {
+        return fetched;
+    }
+    let mut command = Command::new("git");
+    command
+        .args(["-c", NO_HOOKS, "-c", "core.fsmonitor=false", "fetch", "--quiet", "--no-tags", "--recurse-submodules=no", "origin"])
+        .arg(format!("+refs/heads/{main}:refs/remotes/origin/{main}"))
+        .envs([("GIT_TERMINAL_PROMPT", "0"), ("GIT_ASKPASS", "/usr/bin/false"), ("SSH_ASKPASS_REQUIRE", "never"), ("LC_ALL", "C")]);
+    let fetched = match timed(command, repo, "git fetch", FETCH_LIMIT, None) {
+        Ok(_) => Fetched::Done,
+        Err(why) if why.contains("couldn't find remote ref") => Fetched::Gone,
+        Err(_) => Fetched::Failed,
+    };
+    *last = Some((Instant::now(), fetched));
+    fetched
+}
+
+fn origin_main(repo: &str) -> Option<String> {
+    let known = |name: &str| git_timed(repo, &["rev-parse", "--verify", "-q", &format!("refs/remotes/origin/{name}^{{commit}}")], READ_TIMEOUT).ok();
+    let tip = match base_branch(repo) {
+        Some(name) => known(&name),
+        None => known("main").or_else(|| known("master")),
+    };
+    tip.map(|tip| tip.trim().to_string())
+}
+
+fn left_at(repo: &str, head: &str, deadline: Instant) -> Result<(String, String), String> {
+    let base = |from: &str| git_timed(repo, &["merge-base", from, head], left(deadline)).map(|s| s.trim().to_string());
+    let folder = base("HEAD")?;
+    let main = origin_main(repo)
+        .and_then(|tip| base(&tip).ok())
+        .filter(|main| git_timed(repo, &["merge-base", "--is-ancestor", &folder, main], left(deadline)).is_ok());
+    Ok((folder.clone(), main.unwrap_or(folder)))
+}
+
 /// Where leo keeps a pull request that comes from a fork, by number.
 pub const FORK_BRANCH: &str = "leo/pr-";
 pub const FROM_FORK: &str = "This pull request comes from a fork, so leo can't push to it";
@@ -1093,7 +1386,7 @@ pub fn free_name(repo: &str, name: &str, prefix: &str, spare: &str) -> String {
 }
 
 /// The remote that reads from (`(fetch)`) or pushes to (`(push)`) the repository behind a pull request link.
-fn remote_of(repo: &str, pull: &str, way: &str) -> Result<String, String> {
+pub(crate) fn remote_of(repo: &str, pull: &str, way: &str) -> Result<String, String> {
     let wanted = crate::github::repo_of(pull).ok_or("unreadable pull request link")?;
     let remotes = git_timed(repo, &["remote", "-v"], READ_TIMEOUT)?;
     let listed: Vec<_> = remotes.lines().filter_map(|l| {
@@ -1160,6 +1453,11 @@ pub fn repo_url(cwd: &str) -> Option<String> {
         let url = rest.split(' ').next()?;
         canonical_repo_url(url)
     })
+}
+
+pub fn repo_identity(cwd: &str) -> String {
+    let local = || git_timed(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"], READ_TIMEOUT).ok();
+    repo_url(cwd).map(|url| url.to_lowercase()).or_else(local).unwrap_or_else(|| cwd.to_owned())
 }
 
 pub fn repos_in(folder: &str) -> Vec<String> {
@@ -1472,14 +1770,6 @@ pub fn catch_up(repo: &str, dir: &str, pr: &Pr) -> Result<(), String> {
     read(&["merge", "--ff-only", "--no-overwrite-ignore", &pr.head]).map(drop)
 }
 
-/// The command that pushes `made`, a commit from `commit_fix`, for the person to run.
-/// It runs no hooks: the project can keep them in a folder the fix could have written.
-pub fn push_command(repo: &str, pr: &Pr, made: &str) -> Result<String, String> {
-    let remote = remote_of(repo, &pr.url, "(push)")?;
-    let [repo, remote, what] = [repo, &remote, &format!("{made}:refs/heads/{}", pr.branch)].map(crate::compact::quote);
-    Ok(format!("git -C {repo} -c core.hooksPath=/dev/null push --recurse-submodules=no {remote} {what}"))
-}
-
 /// A project can keep its hooks in a tracked folder, and then a pull request brings its own.
 const NO_HOOKS: &str = "core.hooksPath=/dev/null";
 
@@ -1551,16 +1841,20 @@ fn record_branch(repo: &str, path: &str, branch: &str) -> Result<(), String> {
 
 /// Holds, inside a worktree's Git folder, the setup command it was last set up with.
 pub(crate) const SET_UP: &str = "leo-setup";
+const MAY_CLEAN_UP: &str = "leo-clean-up";
+const GUARDED: &str = "leo-guarded";
 /// Lists, inside a worktree's Git folder, the local files leo copied into it.
 const COPIED: &str = "leo-copied";
 
 /// Where the project folder sits inside one of its worktrees: a project can be a subfolder of its repository.
 pub(crate) fn in_worktree(repo: &str, worktree: &Path) -> Result<PathBuf, String> {
     let prefix = git(repo, &["rev-parse", "--show-prefix"])?;
-    Ok(match prefix.trim_end_matches(['\n', '/']) {
-        "" => worktree.to_path_buf(),
-        sub => worktree.join(sub),
-    })
+    let root = worktree.canonicalize().map_err(|e| format!("worktree path: {e}"))?;
+    let folder = root.join(prefix.trim_end_matches(['\n', '/'])).canonicalize().map_err(|e| format!("project folder: {e}"))?;
+    if !folder.starts_with(&root) || !folder.is_dir() || folder.to_str().is_none() {
+        return Err("The project folder must be inside the worktree".into());
+    }
+    Ok(folder)
 }
 
 /// Size and modification time, so a copy leo made can be told from one edited since.
@@ -1658,30 +1952,108 @@ fn managed_branch(repo: &str, path: &str) -> Option<String> {
         .then(|| format!("leo/{name}"))
 }
 
+fn guard_mark(repo: &str, path: &str) -> Result<PathBuf, String> {
+    let common = git_timed(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"], READ_TIMEOUT)?;
+    let name = Path::new(path).file_name().ok_or("worktree path")?;
+    Ok(Path::new(common.trim_end_matches('\n')).join(GUARDED).join(name))
+}
+
+pub(crate) fn never_clean_up(repo: &str, path: &str) {
+    if let Ok(mark) = guard_mark(repo, path) {
+        let _ = mark.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(mark, "");
+    }
+    if let Ok(dir) = worktree_git_dir(repo, path) {
+        let _ = std::fs::remove_file(dir.join(MAY_CLEAN_UP));
+    }
+}
+
+pub(crate) fn allow_clean_up(repo: &str, path: &str) {
+    if let (Ok(mark), Ok(dir)) = (guard_mark(repo, path), worktree_git_dir(repo, path))
+        && !mark.exists()
+    {
+        let _ = std::fs::write(dir.join(MAY_CLEAN_UP), "");
+    }
+}
+
+pub(crate) fn may_clean_up(repo: &str, path: &str) -> bool {
+    managed_worktree(repo, path).is_some_and(|branch| !branch.starts_with(FORK_BRANCH))
+        && guard_mark(repo, path).is_ok_and(|mark| !mark.exists())
+        && worktree_git_dir(repo, path).is_ok_and(|dir| dir.join(MAY_CLEAN_UP).exists())
+}
+
+pub(crate) fn untouched_since(repo: &str, path: &str, head: &str) -> bool {
+    let Ok(dir) = worktree_git_dir(repo, path) else { return false };
+    let read = |args: &[&str]| git_timed_at(path, args, READ_TIMEOUT, Some(&dir), None);
+    read(&["rev-parse", "HEAD"]).is_ok_and(|now| now.trim_end() == head) && read(&["status", "--porcelain", "--untracked-files=all"]).is_ok_and(|out| out.is_empty())
+}
+
 pub(crate) fn clean_worktree_head(repo: &str, path: &str) -> Option<String> {
+    finished_head(repo, path, None, false)
+}
+
+const UNDER_WAY: [&str; 7] = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"];
+
+pub(crate) fn finished_head(repo: &str, path: &str, merged: Option<&str>, builds_go: bool) -> Option<String> {
     let branch = managed_worktree(repo, path)?;
     let dir = worktree_git_dir(repo, path).ok()?;
     let read = |args: &[&str]| git_timed_at(path, args, READ_TIMEOUT, Some(&dir), None).ok();
+    let head = read(&["rev-parse", "HEAD"])?.trim_end().to_owned();
+    let (dirty, ahead) = worktree_counts(repo, path).ok()?;
+    let ignored: String = read(&["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?
+        .split_inclusive('\0')
+        .filter(|path| !builds_go || !["target/", "node_modules/"].iter().any(|folder| path.starts_with(folder)))
+        .collect();
     if read(&["symbolic-ref", "--short", "HEAD"])?.trim_end() != branch
-        || worktree_counts(repo, path).ok()? != (0, 0)
-        || !only_copies(&dir, Path::new(path), &read(&["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?)
+        || UNDER_WAY.iter().any(|name| dir.join(name).exists())
+        || dirty > 0
+        || ahead > 0 && merged != Some(head.as_str())
+        || !only_copies(&dir, Path::new(path), &ignored)
         || read(&["ls-files", "-v"])?.lines().any(|line| !line.starts_with("H "))
     {
         return None;
     }
-    Some(read(&["rev-parse", "HEAD"])?.trim_end().to_owned())
+    Some(head)
 }
 
 pub(crate) fn remove_clean_worktree(repo: &str, path: &str, head: &str) -> Result<(), String> {
+    remove_finished_worktree(repo, path, head, None)
+}
+
+pub(crate) fn remove_finished_worktree(repo: &str, path: &str, head: &str, merged: Option<&str>) -> Result<(), String> {
     let branch = managed_worktree(repo, path).ok_or("Not a leo worktree")?;
-    if clean_worktree_head(repo, path).as_deref() != Some(head) {
+    if finished_head(repo, path, merged, false).as_deref() != Some(head) {
         return Err("Worktree changed during cleanup".into());
     }
     git(repo, &["worktree", "remove", "--", path])?;
-    if git(repo, &["rev-parse", "--verify", &format!("refs/heads/{branch}")]).is_ok_and(|oid| oid.trim_end() == head) {
-        let _ = git(repo, &["branch", "-d", "--", &branch]);
+    let kept_by = |base: &str| git_timed(repo, &["merge-base", "--is-ancestor", head, base], READ_TIMEOUT).is_ok();
+    if kept_by("HEAD") || origin_main(repo).is_some_and(|main| kept_by(&main)) {
+        delete_finished_branch(repo, &branch, head);
     }
     Ok(())
+}
+
+fn delete_finished_branch(repo: &str, branch: &str, head: &str) {
+    let Ok(common) = git(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) else { return };
+    let common = Path::new(common.trim_end_matches('\n'));
+    let busy = |dir: &Path| ["rebase-merge", "rebase-apply", "BISECT_LOG"].iter().any(|name| !matches!(dir.join(name).try_exists(), Ok(false)));
+    if busy(common) {
+        return;
+    }
+    match std::fs::read_dir(common.join("worktrees")) {
+        Ok(mut dirs) => {
+            if !dirs.all(|dir| dir.is_ok_and(|dir| !busy(&dir.path()))) {
+                return;
+            }
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return,
+        _ => {}
+    }
+    let reference = format!("refs/heads/{branch}");
+    let usage = git(repo, &["for-each-ref", "--format=%(worktreepath)%(symref)", &reference]);
+    if usage.as_deref() == Ok("\n") && git(repo, &["update-ref", "--no-deref", "-d", &reference, head]).is_ok() {
+        let _ = git(repo, &["config", "--local", "--remove-section", &format!("branch.{branch}")]);
+    }
 }
 
 pub(crate) fn restore_worktree(repo: &str, path: &str, head: &str, branch: &str) -> Result<(), String> {
@@ -1783,14 +2155,17 @@ pub(crate) fn has_commits(path: &str) -> bool {
         .is_some_and(|git| git.is_file() || ["logs/HEAD", "packed-refs", "reftable"].iter().any(|made| git.join(made).exists()))
 }
 
-/// (uncommitted paths incl. untracked, commits not reachable from the repo's HEAD) in a worktree.
+/// (uncommitted paths incl. untracked, commits not reachable from the repo's HEAD or origin's main branch) in a worktree.
 pub fn worktree_counts(repo: &str, path: &str) -> Result<(usize, usize), String> {
     let git_dir = worktree_git_dir(repo, path)?;
     let dirty = git_timed_at(path, &["status", "--porcelain", "--untracked-files=all"], READ_TIMEOUT, Some(&git_dir), None)?.lines().count();
     let base = git_timed(repo, &["rev-parse", "HEAD"], READ_TIMEOUT)?;
-    let ahead = git_timed_at(path, &["rev-list", "--count", &format!("{}..HEAD", base.trim())], READ_TIMEOUT, Some(&git_dir), None)?;
+    let landed: Vec<String> = std::iter::once(base.trim().to_string()).chain(origin_main(repo)).collect();
+    let mut args = vec!["rev-list", "--count", "HEAD", "--not"];
+    args.extend(landed.iter().map(String::as_str));
+    let ahead = git_timed_at(path, &args, READ_TIMEOUT, Some(&git_dir), None)?;
     let ahead = ahead.trim().parse().map_err(|_| format!("unreadable commit count {ahead:?}"))?;
-    Ok((dirty, if ahead > 0 && landed_as_copy(path, &git_dir, base.trim()) { 0 } else { ahead }))
+    Ok((dirty, if ahead > 0 && landed.iter().any(|base| landed_as_copy(path, &git_dir, base)) { 0 } else { ahead }))
 }
 
 fn landed_as_copy(path: &str, git_dir: &Path, base: &str) -> bool {
@@ -2178,7 +2553,7 @@ fn lines_since(cwd: &str, base: &str) -> Result<RepoState, String> {
     }
     let new = git_timed(cwd, &["ls-files", "--others", "--exclude-standard", "-z"], READ_TIMEOUT)?;
     for path in new.split('\0').filter(|p| !p.is_empty()) {
-        let bytes = preview_prefix(&Path::new(cwd).join(path)).unwrap_or_default();
+        let (bytes, _) = preview_prefix(&Path::new(cwd).join(path)).unwrap_or_default();
         state.added += String::from_utf8_lossy(&bytes).lines().count();
         state.changed_at = state.changed_at.max(changed_at(path));
         state.files.push((path.into(), 'A'));
@@ -2265,8 +2640,13 @@ fn split_snap(snap: &str) -> (&str, Option<i64>) {
 pub fn changed_since(cwd: &str, snap: &str) -> Result<Vec<FileChange>, String> {
     let deadline = Instant::now() + ACTION_TIMEOUT;
     let (root, _index, now) = current(cwd, snap, deadline)?;
-    let (patch, _) = diff_bytes(&root, &[split_snap(snap).0, &now], &[], left(deadline))?;
-    Ok(parse_diff(&String::from_utf8_lossy(&patch)))
+    let (patch, cut) = diff_bytes(&root, &[split_snap(snap).0, &now], &[], left(deadline))?;
+    let mut files = parse_diff(&String::from_utf8_lossy(&patch));
+    if cut {
+        files.last_mut().into_iter().for_each(FileChange::by_blob);
+    }
+    crate::viewed::stamp(&repo_identity(&root), &mut files);
+    Ok(files)
 }
 
 pub fn edited_paths(cwd: &str, before: &str, after: &str, limit: Duration) -> Result<Vec<String>, String> {
@@ -2325,13 +2705,21 @@ pub fn thread_changes(
         let names = git_timed(cwd, &args, left(deadline))?;
         let mut args = vec!["diff", "--no-renames", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", before, after, "--"];
         args.extend(paths);
-        let mut diffs: HashMap<_, _> = parse_diff(&git_timed(cwd, &args, left(deadline))?).into_iter().map(|f| (f.path.clone(), f)).collect();
+        let text = git_timed(cwd, &args, left(deadline))?;
+        let mut parsed = parse_diff(&text);
+        if text.len() > DIFF_CAP / 2 {
+            parsed.last_mut().into_iter().for_each(FileChange::by_blob);
+        }
+        let mut diffs: HashMap<_, _> = parsed.into_iter().map(|f| (f.path.clone(), f)).collect();
         let mut entries = names.split_terminator('\0');
         let mut check = Vec::new();
         while let (Some(status), Some(path)) = (entries.next(), entries.next()) {
             let status = status.chars().next().unwrap_or('M');
             let mut file = diffs.remove(path).unwrap_or_else(|| FileChange { status, path: path.to_string(), ..Default::default() });
             file.status = status;
+            if file.digest == 0 && file.blob.is_empty() {
+                file.blob = after.to_owned();
+            }
             files.push(file);
             if pending.contains(path) {
                 if live.as_deref() == Some(after) || (status == 'D'
@@ -2485,9 +2873,9 @@ pub fn uncommitted_count(cwd: &str) -> Result<usize, String> {
 pub fn worktree_changes(repo: &str, path: &str) -> Result<Vec<FileChange>, String> {
     let deadline = Instant::now() + READ_TIMEOUT;
     let head = git_timed(path, &["rev-parse", "HEAD"], left(deadline))?;
-    let base = git_timed(repo, &["merge-base", "HEAD", head.trim()], left(deadline))?;
+    let (_, base) = left_at(repo, head.trim(), deadline)?;
     let tree = snapshot(path, left(deadline))?;
-    let base = base.trim();
+    let base = base.as_str();
     let counts = git_timed(path, &["diff", "--no-renames", "--numstat", "-z", base, &tree], left(deadline))?;
     let args = ["diff", "--no-renames", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base, &tree];
     let patch = git_timed(path, &args, left(deadline))?;
@@ -2566,6 +2954,108 @@ fn git_answer(root: &str, args: &[&str], limit: Duration) -> Result<(bool, Strin
     }
 }
 
+const GREP_FILE: usize = 20;
+const GREP_ALL: usize = 500;
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Hit {
+    pub(crate) path: String,
+    pub(crate) line: usize,
+    pub(crate) text: String,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Found {
+    pub(crate) hits: Vec<Hit>,
+    pub(crate) more: bool,
+}
+
+impl Found {
+    fn add(&mut self, hit: Hit) {
+        let in_file = self.hits.iter().rev().take_while(|had| had.path == hit.path).count();
+        if in_file == GREP_FILE || self.hits.len() == GREP_ALL {
+            self.more = true;
+        } else {
+            self.hits.push(hit);
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.more && self.hits.len() == GREP_ALL
+    }
+}
+
+pub(crate) fn grep(root: &str, words: &str, limit: Duration, stop: &AtomicBool) -> Found {
+    let mut command = Command::new("git");
+    command
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", NO_HOOKS, "-c", "grep.fallbackToNoIndex=false", "grep", "-n", "-I", "-z"])
+        .args(["--fixed-strings", "--ignore-case", "--untracked", "--no-recurse-submodules", "--no-textconv", "--no-color", "--no-column", "--no-full-name"])
+        .args(["--no-heading", "--no-break", "-e", words])
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("PATH", crate::env::login_path());
+    match crate::env::run_until(&mut command, limit, READ_CAP, stop) {
+        Ok((None, bytes)) => Found { more: true, ..grep_hits(&bytes) },
+        Ok((Some(status), bytes)) if matches!(status.code(), Some(0 | 1)) => grep_hits(&bytes),
+        _ => grep_files(root, words, limit, stop),
+    }
+}
+
+fn grep_hits(mut rest: &[u8]) -> Found {
+    let mut found = Found::default();
+    while let Some((hit, after)) = grep_hit(rest)
+        && !found.full()
+    {
+        found.add(hit);
+        rest = after;
+    }
+    found
+}
+
+fn grep_hit(bytes: &[u8]) -> Option<(Hit, &[u8])> {
+    let name = bytes.iter().position(|&b| b == 0)?;
+    let numbered = &bytes[name + 1..];
+    let digits = numbered.iter().take_while(|b| b.is_ascii_digit()).count();
+    let line = std::str::from_utf8(&numbered[..digits]).ok()?.parse().ok()?;
+    let text = numbered.get(digits + 1..)?;
+    let end = text.iter().position(|&b| b == b'\n')?;
+    let lossy = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    Some((Hit { path: lossy(&bytes[..name]), line, text: lossy(&text[..end]) }, &text[end + 1..]))
+}
+
+fn grep_files(root: &str, words: &str, limit: Duration, stop: &AtomicBool) -> Found {
+    let (mut found, words, end) = (Found::default(), words.to_lowercase(), Instant::now() + limit);
+    let Ok(base) = Path::new(root).canonicalize() else { return found };
+    for path in crate::graph::list(&base).0 {
+        if stop.load(Ordering::Relaxed) || Instant::now() >= end {
+            found.more = true;
+            break;
+        }
+        let Some(text) = crate::graph::read_inside(&base, &path, READ_CAP as u64).filter(|text| !text.contains('\0')) else { continue };
+        for (at, line) in text.lines().enumerate().filter(|(_, line)| line.to_lowercase().contains(&words)) {
+            found.add(Hit { path: path.clone(), line: at + 1, text: line.to_owned() });
+        }
+        if found.full() {
+            break;
+        }
+    }
+    found
+}
+
+pub(crate) fn around(text: &str, words: &str) -> (String, Option<std::ops::Range<usize>>) {
+    let text = text.trim();
+    let (lower, words) = (text.to_lowercase(), words.to_lowercase());
+    let word = lower.find(&words).filter(|_| lower.len() == text.len()).map(|at| at..at + words.len()).filter(|word| text.get(word.clone()).is_some());
+    let before = word.as_ref().map_or(0, |word| text[..word.start].chars().count());
+    let skip = if before > 30 { before - 18 } else { 0 };
+    let cut = text.char_indices().nth(skip).map_or(0, |(at, _)| at);
+    let mut out = String::from(if skip > 0 { "…" } else { "" });
+    let lead = out.len();
+    out.extend(text[cut..].chars().take(200));
+    let word = word.map(|word| word.start - cut + lead..(word.end - cut + lead).min(out.len()));
+    (out, word)
+}
+
 struct Merge {
     tree: String,
     clean: bool,
@@ -2616,7 +3106,7 @@ fn three_trees(root: &str, worktree: &str, thread: &str, deadline: Instant) -> R
         Ok(agreed) => agreed,
         Err(_) => {
             let head = run(worktree, &["rev-parse", "HEAD"])?;
-            let fork = run(root, &["merge-base", "HEAD", &head])?;
+            let (_, fork) = left_at(root, &head, deadline)?;
             run(root, &["rev-parse", &format!("{fork}^{{tree}}")])?
         }
     };
@@ -2687,14 +3177,26 @@ pub fn bring(root: &str, worktree: &str, thread: &str) -> Result<Brought, String
     Ok(Brought::Files(changed.len()))
 }
 
+const BEHIND: &str = "These changes build on newer commits that your folder does not have. Pull them into your folder, then bring the changes again.";
+
 /// Merge the project folder's work into the worktree, conflict markers included, for its agent to resolve.
 /// Returns the conflicted paths.
 pub fn merge_into_worktree(root: &str, worktree: &str, thread: &str) -> Result<Vec<String>, String> {
     let deadline = Instant::now() + ACTION_TIMEOUT;
-    let (base, folder, work) = three_trees(root, worktree, thread, deadline)?;
+    let (base, mut folder, work) = three_trees(root, worktree, thread, deadline)?;
+    let head = git_timed(worktree, &["rev-parse", "HEAD"], left(deadline))?;
+    let (left_folder, left_main) = left_at(root, head.trim(), deadline)?;
+    let behind = left_folder != left_main;
+    if behind {
+        let level = merge_trees(root, &format!("{left_folder}^{{tree}}"), &folder, &format!("{left_main}^{{tree}}"), deadline)?;
+        if !level.clean {
+            return Err(BEHIND.into());
+        }
+        folder = level.tree;
+    }
     let merge = merge_trees(root, &base, &folder, &work, deadline)?;
     if merge.clean {
-        return Ok(vec![]);
+        return if behind { Err(BEHIND.into()) } else { Ok(vec![]) };
     }
     let text = marked(root, &merge.tree, &merge.conflicts, deadline)?;
     if text.is_empty() || text.len() < merge.conflicts.len() {
@@ -2934,7 +3436,7 @@ pub(crate) mod pull_worktree_tests {
         run(&seed, &["commit", "-q", "--allow-empty", "-m", "fix"]);
         run(&seed, &["push", "-q", &bare, "HEAD:fix/uploads", "HEAD:refs/pull/42/head"]);
         let fix = run(&seed, &["rev-parse", "HEAD"]);
-        let from = |name: &str, fork| BranchFrom { name: name.into(), pull: Some(42), fork, url: "https://github.com/orbit/web/pull/42".into() };
+        let from = |name: &str, fork| BranchFrom { name: name.into(), pull: Some(42), fork, url: "https://github.com/orbit/web/pull/42".into(), ticket: String::new() };
 
         let pr = Pr { base: "main".into(), url: from("", false).url, ..Default::default() };
         run(&seed, &["push", "-q", &bare, "HEAD~1:refs/heads/next"]);
@@ -3234,6 +3736,71 @@ mod tests {
         path
     }
 
+    fn places(found: &Found) -> Vec<(&str, usize, &str)> {
+        found.hits.iter().map(|hit| (hit.path.as_str(), hit.line, hit.text.as_str())).collect()
+    }
+
+    #[test]
+    fn words_are_found_as_plain_text_and_ignored_files_are_skipped() {
+        let dir = TestDir::new();
+        let path = repo(&dir);
+        let cwd = path.to_str().unwrap();
+        for (key, value) in [("grep.column", "true"), ("grep.lineNumber", "false"), ("grep.fullName", "true"), ("grep.patternType", "perl"), ("color.ui", "always"), ("grep.heading", "true")] {
+            git(cwd, &["config", "--local", key, value]).unwrap();
+        }
+        std::fs::create_dir(path.join("sub dir")).unwrap();
+        std::fs::write(path.join(".gitignore"), "hidden.txt\n").unwrap();
+        std::fs::write(path.join("a.txt"), "one\nrun --HELP now\n\"$(x) `id` a.c\nabc\n").unwrap();
+        std::fs::write(path.join("sub dir/b:1.txt"), "x --help").unwrap();
+        std::fs::write(path.join("hidden.txt"), "--help\n").unwrap();
+        std::fs::write(path.join("data.bin"), b"--help\0\n").unwrap();
+        git(cwd, &["add", "a.txt"]).unwrap();
+        let look = |root: &str, words: &str| grep(root, words, READ_TIMEOUT, &AtomicBool::new(false));
+
+        let found = look(cwd, "--help");
+        assert_eq!((places(&found), found.more), (vec![("a.txt", 2, "run --HELP now"), ("sub dir/b:1.txt", 1, "x --help")], false));
+        assert_eq!(places(&look(cwd, "\"$(x) `id`")), [("a.txt", 3, "\"$(x) `id` a.c")]);
+        assert_eq!(places(&look(cwd, "a.c")), [("a.txt", 3, "\"$(x) `id` a.c")], "a dot is a dot");
+        assert_eq!(places(&look(path.join("sub dir").to_str().unwrap(), "--help")), [("b:1.txt", 1, "x --help")]);
+        assert_eq!(look(cwd, "--no-index"), Found::default());
+    }
+
+    #[test]
+    fn a_folder_without_git_is_searched_too() {
+        let dir = TestDir::new();
+        let root = dir.0.join("plain");
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::write(root.join("a.md"), "first\nRun --Help\n").unwrap();
+        std::fs::write(root.join("node_modules/b.js"), "--help\n").unwrap();
+        std::fs::write(dir.0.join("outside.md"), "--help\n").unwrap();
+        std::os::unix::fs::symlink(dir.0.join("outside.md"), root.join("link.md")).unwrap();
+        let found = grep_files(root.to_str().unwrap(), "--help", READ_TIMEOUT, &AtomicBool::new(false));
+        assert_eq!((places(&found), found.more), (vec![("a.md", 2, "Run --Help")], false));
+        let stopped = grep_files(root.to_str().unwrap(), "--help", READ_TIMEOUT, &AtomicBool::new(true));
+        assert_eq!(stopped, Found { hits: vec![], more: true });
+    }
+
+    #[test]
+    fn a_search_stops_at_its_limits_and_says_there_is_more() {
+        let lines = |file: usize, count: usize| (1..=count).map(|n| format!("f{file}\0{n}\0word\n")).collect::<String>();
+        let found = grep_hits(format!("{}{}", lines(1, 21), lines(2, 3)).as_bytes());
+        assert_eq!((found.hits.len(), found.more, found.hits[20].path.as_str()), (23, true, "f2"));
+        let exact = grep_hits((0..25).map(|file| lines(file, 20)).collect::<String>().as_bytes());
+        assert_eq!((exact.hits.len(), exact.more), (500, false));
+        let over = grep_hits((0..26).map(|file| lines(file, 20)).collect::<String>().as_bytes());
+        assert_eq!((over.hits.len(), over.more), (500, true));
+        assert_eq!(places(&grep_hits(b"old\x0012:text\ncut\x003\x00half")), [("old", 12, "text")]);
+    }
+
+    #[test]
+    fn a_long_line_is_cut_around_the_word() {
+        assert_eq!(around("\t let Word = 1;", "word"), ("let Word = 1;".into(), Some(4..8)));
+        let (text, word) = around(&format!("{}é needle {}", "a".repeat(90), "b".repeat(900)), "NEEDLE");
+        assert_eq!((text.chars().count(), &text[word.unwrap()]), (201, "needle"));
+        assert!(text.starts_with("…a"));
+        assert_eq!(around("İ word", "word"), ("İ word".into(), None));
+    }
+
     #[cfg(unix)]
     #[test]
     fn linked_instruction_folders_and_devices_outside_the_repository_are_not_read() {
@@ -3441,7 +4008,7 @@ mod tests {
         let first = view();
         let listed = |files: &[FileChange]| files.iter().map(|f| (f.status, f.path.clone(), f.hunks.len(), f.note)).collect::<Vec<_>>();
         assert_eq!(listed(&first.staged), [('R', "new name.txt".into(), 0, None)]);
-        assert_eq!(listed(&first.files), [('M', "b.bin".into(), 0, Some("Binary file changed")), ('A', "new file.sh".into(), 0, None)]);
+        assert_eq!(listed(&first.files), [('M', "b.bin".into(), 0, Some(BINARY_NOTE)), ('A', "new file.sh".into(), 0, None)]);
 
         let undo = review(&whole_file(&first, "new file.sh", false), Move::Discard).unwrap().unwrap();
         assert!(!dir.join("new file.sh").exists());
@@ -3487,6 +4054,109 @@ mod tests {
         let view = review_view(&cwd, None).unwrap();
         let offered: Vec<_> = view.files.iter().map(|f| (f.path.as_str(), f.hunks.iter().filter(|h| !h.is_empty()).count(), f.note)).collect();
         assert_eq!(offered, [("a.txt", 1, None), ("big.txt", 0, Some(CUT_NOTE)), ("z.txt", 0, Some(CUT_NOTE))]);
+    }
+
+    #[test]
+    fn a_viewed_key_follows_the_change_from_new_to_staged_to_committed() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("a.txt", b"one\ntwo\n")]);
+        let long = "line\n".repeat(900);
+        let picture = b"\x89PNG\0\x01".as_slice();
+        for (name, bytes) in [("a.txt", b"one\nTWO\n".as_slice()), ("crlf.txt", b"a\r\nb"), ("empty.txt", b""), ("long.txt", long.as_bytes()), ("pic.png", picture)] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let keys = |files: &[FileChange]| files.iter().map(|f| (f.path.clone(), f.viewed.clone())).collect::<BTreeMap<_, _>>();
+        let new = keys(&review_view(&cwd, None).unwrap().files);
+        assert_eq!(new.len(), 5);
+        assert!(new.values().all(|key| key.len() == 16), "{new:?}");
+        git(&cwd, &["add", "-A"]).unwrap();
+        let view = review_view(&cwd, None).unwrap();
+        assert_eq!(keys(&view.staged), new);
+        git(&cwd, &["commit", "-qm", "all"]).unwrap();
+        let mut pull = parse_diff(&git(&cwd, &["diff", "HEAD~1", "HEAD", "-U3", "--src-prefix=a/", "--dst-prefix=b/"]).unwrap());
+        crate::viewed::stamp(&repo_identity(&cwd), &mut pull);
+        assert_eq!(keys(&pull), new);
+    }
+
+    #[test]
+    fn a_viewed_key_changes_with_any_byte_and_not_with_line_numbers() {
+        let key = |diff: &str| {
+            let mut files = parse_diff(diff);
+            crate::viewed::stamp("repo", &mut files);
+            files.remove(0).viewed
+        };
+        let diff = |at: usize, line: &str, end: &str| format!("diff --git a/x b/x\nindex 1111111..2222222 100644\n--- a/x\n+++ b/x\n@@ -{at},2 +{at},2 @@ fn a()\n ctx\n-old\n+{line}\n{end}");
+        let first = key(&diff(4, "new", ""));
+        assert_eq!(first, key(&diff(90, "new", "")));
+        for other in [diff(4, "  new", ""), diff(4, "new ", ""), diff(4, "new\r", ""), diff(4, "new", "\\ No newline at end of file\n")] {
+            assert_ne!(first, key(&other), "{other}");
+        }
+        let binary = |id: &str| key(&format!("diff --git a/p.png b/p.png\nindex 1111111..{id} 100644\nBinary files a/p.png and b/p.png differ\n"));
+        assert_ne!(binary("2222222"), binary("3333333"));
+        assert_eq!(key("diff --git a/p.png b/p.png\nBinary files a/p.png and b/p.png differ\n"), "", "an unknown change cannot be ticked");
+    }
+
+    #[test]
+    fn both_versions_of_a_picture_are_read_from_where_they_live() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("a.png", b"\x89PNG\0one\nend"), ("gone.png", b"\x89PNG\0gone")]);
+        let read = |f: &FileChange, disk| {
+            let [before, after] = versions(&f.blob).unwrap();
+            [(before, false), (after, disk)].map(|(id, disk)| id.map(|id| version_bytes(&cwd, &f.path, id, disk, 1 << 20).unwrap().bytes))
+        };
+        std::fs::write(dir.join("a.png"), b"\x89PNG\0staged").unwrap();
+        git(&cwd, &["add", "-A"]).unwrap();
+        std::fs::write(dir.join("a.png"), b"\x89PNG\0disk").unwrap();
+        std::fs::write(dir.join("new.png"), b"\x89PNG\0new").unwrap();
+        std::fs::remove_file(dir.join("gone.png")).unwrap();
+        let view = review_view(&cwd, None).unwrap();
+        let some = |bytes: &[u8]| Some(bytes.to_vec());
+        assert_eq!(read(&view.staged[0], false), [some(b"\x89PNG\0one\nend"), some(b"\x89PNG\0staged")]);
+        let paths: Vec<_> = view.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a.png", "gone.png", "new.png"]);
+        assert_eq!(read(&view.files[0], true), [some(b"\x89PNG\0staged"), some(b"\x89PNG\0disk")]);
+        assert_eq!(read(&view.files[1], true), [some(b"\x89PNG\0gone"), None]);
+        assert_eq!(read(&view.files[2], true), [None, some(b"\x89PNG\0new")]);
+
+        let id = versions(&view.staged[0].blob).unwrap()[0].unwrap();
+        let large = version_bytes(&cwd, "a.png", id, false, 4).unwrap();
+        assert_eq!(large.size, 12, "a version over the limit still tells its size");
+        assert!(version_bytes(&cwd, "a.png", "1234567", false, 1 << 20).is_none());
+        assert!(version_bytes(&cwd, "a.png", "--textconv", false, 1 << 20).is_none());
+        std::fs::remove_file(dir.join("new.png")).unwrap();
+        std::os::unix::fs::symlink(dir.join("a.png"), dir.join("new.png")).unwrap();
+        assert!(version_bytes(&cwd, "new.png", "1234567", true, 1 << 20).is_none(), "a link is not followed");
+    }
+
+    #[test]
+    fn a_change_past_the_size_cap_still_gets_a_new_viewed_key() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("big.txt", b"b\n"), ("z.txt", b"z\n")]);
+        let big = "x\n".repeat(700_000);
+        let write = |end: &str| {
+            std::fs::write(dir.join("big.txt"), format!("{big}{end}\n")).unwrap();
+            std::fs::write(dir.join("z.txt"), format!("{end}\n")).unwrap();
+        };
+        let keys = |staged: bool| {
+            let view = review_view(&cwd, None).unwrap();
+            let files = if staged { view.staged } else { view.files };
+            files.into_iter().map(|f| f.viewed).collect::<Vec<_>>()
+        };
+        for staged in [false, true] {
+            let shown = |end: &str| {
+                write(end);
+                if staged {
+                    git(&cwd, &["add", "-A"]).unwrap();
+                }
+                keys(staged)
+            };
+            let (before, after) = (shown("first"), shown("other"));
+            assert!(before.len() == 2 && before.iter().all(|key| !key.is_empty()), "{before:?}");
+            assert!(before[0] != after[0] && before[1] != after[1]);
+        }
     }
 
     #[test]
@@ -3645,6 +4315,22 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_picture_is_discarded_from_the_phone_and_can_be_recovered() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("my pic.png", b"\x89PNG\0before"), ("a.txt", b"a\n")]);
+        std::fs::write(dir.join("my pic.png"), b"\x89PNG\0after").unwrap();
+        std::fs::write(dir.join("a.txt"), "edited\n").unwrap();
+        let view = review_view(&cwd, None).unwrap();
+        let file = view.files.iter().find(|f| f.path == "my pic.png").unwrap();
+        let saved = discard_file(&view.root, file).unwrap();
+        assert_eq!(std::fs::read(dir.join("my pic.png")).unwrap(), b"\x89PNG\0before");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "edited\n");
+        git(&cwd, &["restore", &format!("--source={saved}"), "--", "my pic.png"]).unwrap();
+        assert_eq!(std::fs::read(dir.join("my pic.png")).unwrap(), b"\x89PNG\0after");
+    }
+
+    #[test]
     fn whitespace_config_cannot_let_a_stale_patch_apply() {
         let temp = TestDir::new();
         let dir = repo(&temp);
@@ -3743,6 +4429,152 @@ mod tests {
         assert_eq!(worktree_counts(root, &tree), Ok((0, 0)));
         std::fs::write(Path::new(&tree).join("two.txt"), "3").unwrap();
         assert_eq!(worktree_counts(root, &tree), Ok((1, 0)));
+    }
+
+    fn published(temp: &TestDir) -> (PathBuf, PathBuf) {
+        let dir = repo(temp);
+        let root = dir.to_str().unwrap();
+        committed(&dir, &[("a.txt", b"one\ntwo\nthree\nfour\nfive\n")]);
+        git(root, &["branch", "-M", "main"]).unwrap();
+        let (origin, other) = (dir.with_file_name("origin.git"), dir.with_file_name("other"));
+        git(root, &["clone", "-q", "--bare", ".", origin.to_str().unwrap()]).unwrap();
+        git(root, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+        git(root, &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]).unwrap();
+        for (key, value) in [("user.name", "o"), ("user.email", "o@o"), ("commit.gpgSign", "false"), ("core.hooksPath", "/dev/null")] {
+            git(other.to_str().unwrap(), &["config", "--local", key, value]).unwrap();
+        }
+        (dir, other)
+    }
+
+    fn published_work(other: &Path, files: &[(&str, &[u8])]) -> String {
+        let cwd = committed(other, files);
+        git(&cwd, &["push", "-q", "origin", "HEAD:main"]).unwrap();
+        head_commit(&cwd).unwrap()
+    }
+
+    #[test]
+    fn a_copy_from_the_latest_main_counts_and_brings_back_only_its_own_work() {
+        let temp = TestDir::new();
+        let (dir, other) = published(&temp);
+        let root = dir.to_str().unwrap();
+        let before = head_commit(root);
+        let tip = published_work(&other, &[("team.txt", b"team\n")]);
+        assert_eq!(fresh_start(root), Start::Main(tip.clone()));
+        assert_eq!((head_commit(root), git(root, &["status", "--porcelain"])), (before, Ok(String::new())), "the folder does not move");
+
+        let (tree, branch) = add_worktree_from(root, "fox-1", "leo/", Some(&tip), true).unwrap();
+        assert!(Path::new(&tree).join("team.txt").exists());
+        assert_eq!(worktree_counts(root, &tree), Ok((0, 0)));
+        std::fs::write(Path::new(&tree).join("own.txt"), "own\n").unwrap();
+        let listed: Vec<String> = worktree_changes(root, &tree).unwrap().into_iter().map(|f| f.path).collect();
+        assert_eq!(listed, ["own.txt"]);
+        assert_eq!(bring(root, &tree, "t"), Ok(Brought::Files(1)));
+        assert!(dir.join("own.txt").exists() && !dir.join("team.txt").exists());
+
+        git(&tree, &["add", "."]).unwrap();
+        git(&tree, &["commit", "-qm", "own"]).unwrap();
+        git(&tree, &["push", "-q", "origin", "HEAD:refs/heads/topic"]).unwrap();
+        git(root, &["fetch", "-q", "origin"]).unwrap();
+        assert!(has_branch(root, &branch) && git(root, &["rev-parse", "--verify", "refs/remotes/origin/topic"]).is_ok());
+        assert_eq!(worktree_counts(root, &tree), Ok((0, 1)), "pushed is not merged");
+        assert_eq!(clean_worktree_head(root, &tree), None);
+        git(&tree, &["push", "-q", "origin", "HEAD:main"]).unwrap();
+        assert_eq!(worktree_counts(root, &tree), Ok((0, 0)));
+        let head = clean_worktree_head(root, &tree).unwrap();
+        remove_clean_worktree(root, &tree, &head).unwrap();
+        assert!(!Path::new(&tree).exists() && !has_branch(root, &branch));
+    }
+
+    #[test]
+    fn a_squash_merge_on_the_latest_main_counts_as_landed_before_the_folder_pulls_it() {
+        let temp = TestDir::new();
+        let (dir, other) = published(&temp);
+        let root = dir.to_str().unwrap();
+        let (tree, _) = add_worktree(root, "fox-1", "leo/").unwrap();
+        committed(Path::new(&tree), &[("own.txt", b"own\n")]);
+        assert_eq!(worktree_counts(root, &tree), Ok((0, 1)));
+        published_work(&other, &[("own.txt", b"own\n"), ("team.txt", b"team\n")]);
+        git(root, &["fetch", "-q", "origin"]).unwrap();
+        assert_eq!(worktree_counts(root, &tree), Ok((0, 0)));
+        committed(Path::new(&tree), &[("later.txt", b"later\n")]);
+        assert_eq!(worktree_counts(root, &tree), Ok((0, 2)));
+        assert_eq!(clean_worktree_head(root, &tree), None);
+    }
+
+    #[test]
+    fn a_new_copy_keeps_to_the_folder_when_main_cannot_stand_in_for_it() {
+        let alone = TestDir::new();
+        let lone = repo(&alone);
+        assert_eq!(fresh_start(lone.to_str().unwrap()), Start::Folder, "no commits");
+        initial_commit(lone.to_str().unwrap());
+        assert_eq!(fresh_start(lone.to_str().unwrap()), Start::Folder, "no remote");
+
+        let temp = TestDir::new();
+        let (dir, other) = published(&temp);
+        let root = dir.to_str().unwrap();
+        let tip = published_work(&other, &[("team.txt", b"1")]);
+        assert_eq!(fresh_start(root), Start::Main(tip.clone()));
+        published_work(&other, &[("team.txt", b"2")]);
+        assert_eq!(fresh_start(root), Start::Main(tip), "one fetch serves copies made together");
+        initial_commit(root);
+        initial_commit(root);
+        assert_eq!(fresh_start(root), Start::Ahead(2, "main".into()));
+
+        let gone = TestDir::new();
+        let (dir, _) = published(&gone);
+        let root = dir.to_str().unwrap();
+        git(root, &["fetch", "-q", "origin"]).unwrap();
+        std::fs::remove_dir_all(dir.with_file_name("origin.git")).unwrap();
+        assert_eq!(fresh_start(root), Start::Offline);
+    }
+
+    #[test]
+    fn a_clash_with_a_folder_behind_main_never_undoes_the_teams_work_in_the_copy() {
+        let temp = TestDir::new();
+        let (dir, other) = published(&temp);
+        let root = dir.to_str().unwrap();
+        let text = |first: &str, last: &str| format!("{first}\ntwo\nthree\nfour\n{last}\n");
+        let tip = published_work(&other, &[("team.txt", b"team\n"), ("a.txt", text("team", "five").as_bytes())]);
+        assert_eq!(fresh_start(root), Start::Main(tip.clone()));
+        let (tree, _) = add_worktree_from(root, "fox-1", "leo/", Some(&tip), true).unwrap();
+        let copy = Path::new(&tree);
+        std::fs::write(dir.join("a.txt"), text("one", "mine")).unwrap();
+        std::fs::write(copy.join("a.txt"), text("team", "agent")).unwrap();
+        assert_eq!(bring(root, &tree, "t"), Ok(Brought::Conflicts(vec!["a.txt".into()])));
+        assert_eq!(merge_into_worktree(root, &tree, "t"), Ok(vec!["a.txt".into()]));
+        assert!(copy.join("team.txt").exists());
+        assert!(std::fs::read_to_string(copy.join("a.txt")).unwrap().starts_with("team\n"));
+        std::fs::write(copy.join("a.txt"), text("team", "both")).unwrap();
+        assert_eq!(bring(root, &tree, "t"), Ok(Brought::Files(1)));
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), text("one", "both"));
+        assert!(!dir.join("team.txt").exists());
+
+        std::fs::write(copy.join("a.txt"), text("agent", "both")).unwrap();
+        assert_eq!(bring(root, &tree, "t"), Ok(Brought::Conflicts(vec!["a.txt".into()])));
+        assert_eq!(merge_into_worktree(root, &tree, "t"), Err(BEHIND.into()));
+        assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), text("agent", "both"));
+    }
+
+    #[test]
+    fn branch_cleanup_keeps_a_new_tip_and_a_branch_in_use() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let root = dir.to_str().unwrap();
+        initial_commit(root);
+        let (tree, branch) = add_worktree(root, "fox", "leo/").unwrap();
+        let old = head_commit(&tree).unwrap();
+        delete_finished_branch(root, &branch, &old);
+        assert!(has_branch(root, &branch));
+        initial_commit(&tree);
+        let new = head_commit(&tree).unwrap();
+        remove_worktree(root, &tree).unwrap();
+        git(root, &["config", "branch.leo/fox.remote", "origin"]).unwrap();
+        delete_finished_branch(root, &branch, &old);
+        assert_eq!(git(root, &["rev-parse", &branch]).unwrap().trim(), new);
+        assert!(git(root, &["config", "branch.leo/fox.remote"]).is_ok());
+        delete_finished_branch(root, &branch, &new);
+        assert!(!has_branch(root, &branch));
+        assert!(git(root, &["config", "branch.leo/fox.remote"]).is_err());
     }
 
     #[test]

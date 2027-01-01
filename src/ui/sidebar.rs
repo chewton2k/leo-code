@@ -3,10 +3,11 @@ use super::*;
 
 pub(super) const FILTER: &str = "sidebar-filter";
 pub(super) const SETTLED: &str = "sidebar-settled";
+const SNOOZED: &str = "sidebar-snoozed";
 const RENAME: &str = "sidebar-rename";
 pub(super) const DELETE: &str = "sidebar-delete";
-const COLLAPSED: &str = "sidebar-collapsed";
 const PROJECT_RENAME: &str = "sidebar-project-rename";
+const FOLDER_RENAME: &str = "sidebar-folder-rename";
 pub(super) const REMOVE: &str = "sidebar-remove-project";
 pub(super) const FILTER_EDIT: &str = "sidebar-filter-edit";
 /// Below this height the menu scrolls with the threads and usage takes one line, or no thread would fit.
@@ -16,27 +17,113 @@ const SETTLED_HEIGHT: f32 = 34.0;
 pub(super) struct SidebarList {
     revision: u64,
     pub(super) projects: Vec<Project>,
+    none: Project,
     pub(super) threads: Vec<Thread>,
+    pub(super) folders: Vec<Folder>,
     index: HashMap<String, usize>,
     settled: Vec<usize>,
+    snoozed: Vec<usize>,
     agents: HashMap<String, (usize, usize)>,
 }
 
 impl SidebarList {
-    fn main_of<'a>(&'a self, id: &'a str) -> &'a str {
+    pub(super) fn main_of<'a>(&'a self, id: &'a str) -> &'a str {
         let find = |id: &str| self.projects.iter().find(|p| p.id == id);
         let parent = find(id).and_then(|p| p.parent.as_deref()).and_then(find);
         parent.filter(|main| main.holds_repos && !main.archived).map_or(id, |main| &main.id)
     }
 
-    fn get(&self, id: &str) -> Option<&Thread> {
+    pub(super) fn get(&self, id: &str) -> Option<&Thread> {
         self.index.get(id).map(|&at| &self.threads[at])
+    }
+
+    fn folder_of(&self, t: &Thread) -> Option<&Folder> {
+        self.folders.iter().find(|f| t.folder.as_ref() == Some(&f.id) && f.project == t.project)
+    }
+
+    pub(super) fn home(&self, t: &Thread) -> Option<&Folder> {
+        self.folder_of(t).filter(|_| !t.pinned || t.snooze.is_some())
+    }
+
+    fn lead<'a>(&'a self, id: &str) -> Option<&'a Thread> {
+        std::iter::successors(self.get(id), |t| self.get(t.parent.as_deref()?)).last()
     }
 
     pub(super) fn agents(&self, lead: &str) -> (usize, usize) {
         self.agents.get(lead).copied().unwrap_or_default()
     }
+
+    pub(super) fn settled(&self) -> impl Iterator<Item = &Thread> {
+        self.settled.iter().map(|&i| &self.threads[i])
+    }
+
+    fn snoozed(&self) -> impl Iterator<Item = &Thread> {
+        self.snoozed.iter().map(|&i| &self.threads[i])
+    }
+
+    fn asleep(&self, t: &Thread) -> bool {
+        std::iter::successors(Some(t), |x| self.get(x.parent.as_deref()?)).any(|x| x.snooze.is_some())
+    }
+
+    pub(super) fn captains(&self) -> Vec<&Thread> {
+        let mut captains: Vec<&Thread> = self.threads.iter().filter(|t| standing(t) && !t.archived).collect();
+        captains.sort_by_key(|t| !t.captain.as_ref().is_some_and(|c| c.chief));
+        captains
+    }
 }
+
+fn standing(t: &Thread) -> bool {
+    t.captain.as_ref().is_some_and(|c| c.home.is_none())
+}
+
+struct Group<'a> {
+    folder: &'a Folder,
+    open: bool,
+    all: Vec<&'a Thread>,
+    rows: Vec<&'a Thread>,
+}
+
+pub(super) struct Section<'a> {
+    pub(super) project: &'a Project,
+    inside: bool,
+    folded: bool,
+    had_threads: bool,
+    pinned: Vec<&'a Thread>,
+    folders: Vec<Group<'a>>,
+    loose: Vec<&'a Thread>,
+    repos: Vec<Section<'a>>,
+}
+
+impl<'a> Section<'a> {
+    pub(super) fn threads(&self) -> Vec<&'a Thread> {
+        self.pinned.iter().chain(self.folders.iter().flat_map(|g| &g.rows)).chain(&self.loose).copied().collect()
+    }
+}
+
+pub(super) struct Sections<'a> {
+    pub(super) list: Vec<Section<'a>>,
+    matches: usize,
+}
+
+impl<'a> Sections<'a> {
+    fn open(&self) -> Vec<&'a Thread> {
+        let parts = self.list.iter().filter(|s| !s.folded).flat_map(|s| std::iter::once(s).chain(s.repos.iter().filter(|repo| !repo.folded)));
+        parts.flat_map(Section::threads).collect()
+    }
+
+    pub(super) fn of(&self, project: &str) -> Option<&Section<'a>> {
+        self.list.iter().flat_map(|s| std::iter::once(s).chain(&s.repos)).find(|s| s.project.id == project)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Jump {
+    rows: Vec<String>,
+    since: Option<f64>,
+    shown: bool,
+}
+
+const JUMP_AFTER: f64 = 0.3;
 
 type Slot = Arc<Mutex<Option<Result<(), String>>>>;
 type Run = Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
@@ -64,7 +151,7 @@ fn dismiss_guarded_modal(ctx: &egui::Context, id: egui::Id) -> bool {
 
 /// Confirm, run the git-backed check off the UI thread, and offer "Delete anyway" if it refuses.
 /// None while open, Some(true) once done, Some(false) when cancelled.
-fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, verb: &str, run: Run) -> Option<bool> {
+fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, verb: &str, enabled: bool, run: Run) -> Option<bool> {
     let key = id.with("phase");
     let mut phase = ctx.data(|data| data.get_temp::<Phase>(key)).unwrap_or(Phase::Ask);
     let landed = match &phase {
@@ -82,7 +169,9 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, ver
         let shown = id.with("shown");
         let frame = ctx.cumulative_frame_nr();
         let was_open = ctx.data(|data| data.get_temp::<u64>(shown)).is_some_and(|last| last + 1 == frame);
-        ctx.data_mut(|data| data.insert_temp(shown, frame));
+        if enabled {
+            ctx.data_mut(|data| data.insert_temp(shown, frame));
+        }
         if !was_open && let Some(focused) = ctx.memory(|m| m.focused()) {
             ctx.memory_mut(|m| m.surrender_focus(focused));
         }
@@ -104,7 +193,7 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, ver
                 return (false, false);
             }
             let asking = matches!(phase, Phase::Ask);
-            let enter = asking && was_open && ctx.memory(|m| m.focused()).is_none() && ctx.input_mut(|i| {
+            let enter = enabled && asking && was_open && ctx.memory(|m| m.focused()).is_none() && ctx.input_mut(|i| {
                 let fresh = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, .. }));
                 fresh && i.consume_key(egui::Modifiers::NONE, Key::Enter)
             });
@@ -112,7 +201,7 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, ver
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let (label, key) = if asking { (verb, "↵") } else { ("Delete anyway", "") };
-                let go = dialog_button(ui, label, key, true).clicked() || enter;
+                let go = ui.add_enabled_ui(enabled, |ui| dialog_button(ui, label, key, true)).inner.clicked() || enter;
                 let cancel = dialog_button(ui, "Cancel", "esc", false).clicked();
                 (cancel, go)
             })
@@ -178,9 +267,9 @@ impl App {
             1 => "Its thread, schedules, and saved memory".into(),
             n => format!("Its {n} threads, schedules, and saved memory"),
         };
-        let title = format!("Remove “{name}” from leo?");
-        let body = format!("{history} are removed from leo.{inside} The folder on disk stays.");
-        if let Some(done) = guarded_modal(ctx, id, &title, &body, "Remove", run) {
+        let title = format!("Remove “{name}” from Leo?");
+        let body = format!("{history} are removed from Leo.{inside} The folder on disk stays.");
+        if let Some(done) = guarded_modal(ctx, id, &title, &body, "Remove", true, run) {
             ctx.data_mut(|data| data.remove::<String>(id));
             if done {
                 self.forget(Some(&project));
@@ -275,11 +364,11 @@ pub(super) fn settled_order(mut leads: Vec<&Thread>) -> Vec<&Thread> {
     arrange(leads, SidebarSort::Created, |_| false, |_| false)
 }
 
-fn worktree_branch(st: &State, t: &Thread) -> Option<String> {
+pub(super) fn worktree_branch(st: &State, t: &Thread) -> Option<String> {
     t.cwd.as_deref().filter(|cwd| cwd.contains("/.leo/worktrees/")).map(|cwd| st.branch_of(cwd))
 }
 
-fn working_time(elapsed: Duration) -> (String, Duration) {
+pub(super) fn working_time(elapsed: Duration) -> (String, Duration) {
     let secs = elapsed.as_secs();
     let (unit, suffix) = match secs {
         0..60 => (1, "s"),
@@ -336,7 +425,7 @@ pub(super) fn thread_card(ui: &mut Ui, face: &(String, String), provider: Provid
             let Some(words) = words.filter(|_| ui.available_width() > 44.0) else { continue };
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(ico(glyph).size(11.0).color(p().faint));
-            ui.add(egui::Label::new(RichText::new(words).size(11.5).color(p().faint)).truncate().selectable(false)).on_hover_text(words);
+            ui.add(egui::Label::new(RichText::new(words).size(11.5).color(p().faint)).truncate().show_tooltip_when_elided(false).selectable(false));
         }
     });
 }
@@ -376,12 +465,7 @@ fn glide(ui: &mut Ui, id: &str, held: bool, cell: impl FnOnce(&mut Ui) -> egui::
 }
 
 fn bar_dot(ui: &Ui, cell: egui::Rect, news: News) {
-    let color = match news {
-        News::None => return,
-        News::Unread => p().text,
-        News::Working => p().running,
-        News::NeedsYou => p().warn,
-    };
+    let Some(color) = news.color() else { return };
     let at = cell.right_top() + egui::vec2(-7.0, 7.0);
     ui.painter().circle_filled(at, 6.0, p().ground);
     ui.painter().circle_filled(at, 4.0, color);
@@ -397,6 +481,15 @@ enum News {
 }
 
 impl News {
+    fn color(self) -> Option<Color32> {
+        match self {
+            Self::None => None,
+            Self::Unread => Some(p().text),
+            Self::Working => Some(p().running),
+            Self::NeedsYou => Some(p().warn),
+        }
+    }
+
     fn words(self) -> &'static str {
         match self {
             Self::None => "",
@@ -405,6 +498,16 @@ impl News {
             Self::NeedsYou => " · Needs you",
         }
     }
+}
+
+fn start_rename(ctx: &egui::Context, key: &str, id: &str, name: String) {
+    let rename = egui::Id::new(key);
+    let mut field = egui::text_edit::TextEditState::default();
+    let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(name.chars().count()));
+    field.cursor.set_char_range(Some(all));
+    field.store(ctx, rename.with(id));
+    ctx.data_mut(|data| data.insert_temp(rename, (id.to_string(), name)));
+    ctx.memory_mut(|memory| memory.request_focus(rename.with(id)));
 }
 
 fn sidebar_divider(ui: &mut Ui) {
@@ -419,6 +522,7 @@ impl App {
                 || data.get_temp::<String>(egui::Id::new(REMOVE)).is_some()
                 || data.get_temp::<(String, String)>(egui::Id::new(RENAME)).is_some()
                 || data.get_temp::<(String, String)>(egui::Id::new(PROJECT_RENAME)).is_some()
+                || data.get_temp::<(String, String)>(egui::Id::new(FOLDER_RENAME)).is_some()
                 || data.get_temp::<String>(egui::Id::new(FILTER)).is_some_and(|filter| !filter.is_empty())
         }) || ctx.memory(|memory| memory.has_focus(egui::Id::new(FILTER_EDIT)))
     }
@@ -437,7 +541,7 @@ impl App {
         });
     }
 
-    fn sidebar_list(&mut self) -> Arc<SidebarList> {
+    pub(super) fn sidebar_list(&mut self) -> Arc<SidebarList> {
         if let Some(list) = self.listed.as_ref().filter(|list| list.revision == self.core.revision()) {
             return list.clone();
         }
@@ -451,18 +555,67 @@ impl App {
             }).collect();
             let index: HashMap<_, _> = threads.iter().enumerate().map(|(at, t)| (t.id.clone(), at)).collect();
             let agents = agent_counts(&threads).into_iter().map(|(id, counts)| (id.to_string(), counts)).collect();
-            let settled = settled_order(threads.iter().filter(|t| {
-                t.settled && !t.archived && t.parent.is_none() && !t.is_side_chat() && !State::is_captain_lead(t)
-                    && st.project(&t.project).is_some_and(|p| !p.archived)
-            }).collect()).iter().map(|t| index[&t.id]).collect();
-            Arc::new(SidebarList { revision: self.core.revision(), projects: st.projects.clone(), threads, index, agents, settled })
+            let lead = |t: &&Thread| {
+                !t.archived && t.parent.is_none() && !t.is_side_chat() && !State::is_captain_lead(t) && !(t.project.is_empty() && t.walled)
+                    && st.place(t).is_some_and(|(_, closed)| !closed)
+            };
+            let settled = settled_order(threads.iter().filter(|t| t.settled && lead(t)).collect()).iter().map(|t| index[&t.id]).collect();
+            let mut snoozed: Vec<&Thread> = threads.iter().filter(|t| !t.settled && t.snooze.is_some() && lead(t)).collect();
+            snoozed.sort_by_key(|t| (t.snooze.map(|s| s.until), t.pair.clone()));
+            let snoozed = snoozed.iter().map(|t| index[&t.id]).collect();
+            Arc::new(SidebarList { revision: self.core.revision(), projects: st.projects.clone(), none: Project::none(), folders: st.folders.clone(), threads, index, agents, settled, snoozed })
         };
         self.listed = Some(list.clone());
         list
     }
 
     pub(super) fn thread_unread(&self, t: &Thread) -> bool {
-        t.unread || (!t.busy() && t.status != Status::Cancelled && t.turn > self.seen_turn.get(&t.id).copied().unwrap_or_default())
+        t.unread || (!t.busy() && t.status != Status::Cancelled && t.turn > self.seen_turn.get(&t.id).copied().unwrap_or_default().max(t.read_turn))
+    }
+
+    pub(super) fn jump_keys(&mut self, ctx: &egui::Context) {
+        let blocked = ctx.memory(|m| m.top_modal_layer().is_some_and(|top| top.id != egui::Id::new("settings")))
+            || (self.recording.is_some() || self.anywhere.recording.is_some()) && self.records_shortcuts()
+            || self.show_shortcuts || self.palette.is_some() || self.import.is_some() || self.issues.is_some()
+            || egui::Popup::is_any_open(ctx) || composer::menu_open(ctx);
+        if blocked || !ctx.input(|i| i.focused) {
+            (self.jump.since, self.jump.shown) = (None, false);
+            return;
+        }
+        let bare = |m: egui::Modifiers| m.command && !m.shift && !m.alt && !(m.ctrl && cfg!(target_os = "macos"));
+        let (now, held, digit, other) = ctx.input_mut(|i| {
+            let mut digit = None;
+            i.events.retain(|event| {
+                let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = event else { return true };
+                let Some(at) = picker::KEYS.iter().position(|k| k == key).filter(|_| bare(*modifiers)) else { return true };
+                if !repeat {
+                    digit = Some(at);
+                }
+                false
+            });
+            let other = i.events.iter().any(|event| matches!(event, egui::Event::Key { pressed: true, .. }));
+            (i.time, bare(i.modifiers), digit, other)
+        });
+        if let Some(at) = digit {
+            if self.sidebar_hidden && self.jump.rows.is_empty() {
+                let list = self.sidebar_list();
+                let folded = self.core.lock().folded.clone();
+                self.jump.rows = self.rows(&list, self.bar.as_deref(), "", &folded).open().iter().take(9).map(|t| t.id.clone()).collect();
+            }
+            if let Some(id) = self.jump.rows.get(at).cloned() {
+                self.reveal_thread(id);
+            }
+        }
+        if !held {
+            (self.jump.since, self.jump.shown) = (None, false);
+            return;
+        }
+        let since = self.jump.since.filter(|_| !other).unwrap_or(now);
+        let left = JUMP_AFTER - (now - since);
+        (self.jump.since, self.jump.shown) = (Some(since), left <= 0.0);
+        if left > 0.0 {
+            ctx.request_repaint_after(Duration::from_secs_f64(left));
+        }
     }
 
     fn view_menu(&mut self, ui: &mut Ui) {
@@ -511,7 +664,9 @@ impl App {
             }
         }
         self.take_move();
+        self.take_icon();
         self.move_card(ui);
+        self.snooze_card(ui);
         let listed = self.sidebar_list();
         self.follow_project(&listed);
         let open = !self.sidebar_hidden;
@@ -538,11 +693,14 @@ impl App {
                 let short = ui.max_rect().height() < SHORT_WINDOW;
                 let whole = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), (ui.available_height() - 52.0).max(0.0)));
                 let bar = whole.with_max_x(whole.left() + BAR_CELL);
-                self.project_bar(&mut ui.new_child(egui::UiBuilder::new().id_salt("project-bar").max_rect(bar)), &listed);
+                let renamed = self.project_bar(&mut ui.new_child(egui::UiBuilder::new().id_salt("project-bar").max_rect(bar)), &listed);
                 ui.painter().vline(bar.right() + 5.0, whole.y_range(), Stroke::new(1.0, p().line));
                 ui.advance_cursor_after_rect(whole);
                 let panel = &mut ui.new_child(egui::UiBuilder::new().id_salt("project-panel").max_rect(whole.with_min_x(whole.left() + BAR)));
                 self.project_panel(panel, &listed, short);
+                if let Some(id) = renamed {
+                    self.rename_project_row(ui.ctx(), &id);
+                }
                 ui.add_space(4.0);
                 let (divider, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), Sense::hover());
                 ui.painter().hline(divider.x_range(), divider.center().y, Stroke::new(1.0, p().line));
@@ -576,10 +734,11 @@ impl App {
     }
 
     fn project_panel(&mut self, ui: &mut Ui, listed: &SidebarList, short: bool) {
-        let room = ui.available_height();
+        let mut room = ui.available_height();
         let filtering = ui.data(|d| d.get_temp::<String>(egui::Id::new(FILTER))).is_some_and(|q| !q.is_empty());
-        let settled: Vec<&Thread> = listed.settled.iter().map(|&i| &listed.threads[i]).filter(|t| self.bar.as_deref().is_none_or(|bar| listed.main_of(&t.project) == bar)).collect();
-        let show_settled = !filtering && !settled.is_empty() && !(self.remote_ui.this_mac_collapsed && self.has_linked_macs());
+        let show_folds = !filtering && !(self.remote_ui.this_mac_collapsed && self.has_linked_macs());
+        let here = |t: &&Thread| show_folds && self.bar.as_deref().is_none_or(|bar| listed.main_of(&t.project) == bar);
+        let (snoozed, settled): (Vec<&Thread>, Vec<&Thread>) = (listed.snoozed().filter(here).collect(), listed.settled().filter(here).collect());
         if let Some(t) = self.thread.as_deref().and_then(|id| listed.get(id))
             && t.cwd.is_some() && t.cwd == self.side.dir
             && listed.projects.iter().any(|p| p.id == t.project && Some(&p.path) != t.cwd.as_ref())
@@ -588,26 +747,36 @@ impl App {
             let merged = match pr.state.as_str() { "MERGED" => Some(true), "OPEN" => Some(false), _ => None };
             ui.data_mut(|d| d.insert_temp(egui::Id::new(("thread-pull", &t.id)), (pr.number, merged)));
         }
-        let id = egui::Id::new(SETTLED);
-        let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-        let progress = disclosure_openness(ui.ctx(), id, open);
         let stride = SETTLED_HEIGHT + ui.spacing().item_spacing.y;
-        let rows = ((room - 390.0) / stride).floor().clamp(1.0, 6.0);
-        let height = rows.min(settled.len() as f32) * stride * progress;
-        let room = if show_settled { (room - 36.0 - height).max(0.0) } else { room };
+        let mut folds = vec![];
+        for (key, name, threads) in [(SNOOZED, "Snoozed", snoozed), (SETTLED, "Settled", settled)] {
+            if threads.is_empty() {
+                continue;
+            }
+            let id = egui::Id::new(key);
+            let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+            let progress = disclosure_openness(ui.ctx(), id, open);
+            let rows = ((room - 390.0) / stride).floor().clamp(1.0, 6.0);
+            let height = rows.min(threads.len() as f32) * stride * progress;
+            room = (room - 36.0 - height).max(0.0);
+            folds.push((id, name, threads, open, progress, height));
+        }
         if short {
-            egui::ScrollArea::vertical().id_salt("sidebar-short").max_height(room).auto_shrink(false).show(ui, |ui| self.sidebar_body(ui, None));
+            ui.scope(|ui| {
+                slim_bar(ui);
+                egui::ScrollArea::vertical().id_salt("sidebar-short").max_height(room).auto_shrink(false).show(ui, |ui| self.sidebar_body(ui, None));
+            });
         } else {
             let end = ui.cursor().top() + room;
             self.sidebar_body(ui, Some(end));
         }
-        if show_settled {
-            let header = row_of(ui, 32.0, "Settled", false, 0.0, |ui| {
-                ui.label(RichText::new("Settled").font(medium(13.0)).color(p().muted));
+        for (id, name, threads, open, progress, height) in folds {
+            let header = row_of(ui, 32.0, name, false, 0.0, |ui| {
+                ui.label(RichText::new(name).font(medium(13.0)).color(p().muted));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(14.0), Sense::hover());
                     disclosure_caret(ui, rect, progress * 2.0 - 1.0, p().muted, 13.0);
-                    ui.label(RichText::new(settled.len().to_string()).size(12.0).color(p().muted));
+                    ui.label(RichText::new(threads.len().to_string()).size(12.0).color(p().muted));
                 });
             });
             if header.clicked() {
@@ -615,11 +784,10 @@ impl App {
             }
             if height > 4.0 {
                 ui.scope(|ui| {
-                    ui.spacing_mut().scroll.floating = false;
-                    ui.spacing_mut().scroll.bar_width = 5.0;
+                    slim_bar(ui);
                     ui.multiply_opacity(progress);
-                    egui::ScrollArea::vertical().id_salt(SETTLED).min_scrolled_height(0.0).max_height(height - 4.0)
-                        .auto_shrink(false).show(ui, |ui| self.thread_rows(ui, &settled, listed));
+                    egui::ScrollArea::vertical().id_salt(id).min_scrolled_height(0.0).max_height(height - 4.0)
+                        .auto_shrink(false).show(ui, |ui| self.thread_rows(ui, &threads, listed));
                 });
             }
         }
@@ -634,23 +802,47 @@ impl App {
 
     fn follow_project(&mut self, list: &SidebarList) {
         let saved = self.core.lock().settings.sidebar_project.clone();
-        self.bar = saved.filter(|id| list.main_of(id) == id && list.projects.iter().any(|p| p.id == *id && !p.archived));
+        self.bar = saved.filter(|id| id.is_empty() || list.main_of(id) == id && list.projects.iter().any(|p| p.id == *id && !p.archived));
         let now = (self.project.clone(), self.thread.clone());
         let same = self.bar_follows.0 == now.0 && (now.1.is_none() || self.bar_follows.1 == now.1);
         self.bar_follows = now;
         if same {
             return;
         }
-        let main = self.project.as_deref().filter(|id| list.projects.iter().any(|p| p.id == *id && !p.archived)).map(|id| list.main_of(id));
+        if self.thread.is_some()
+            && let Some(id) = self.project.as_deref()
+        {
+            let mut folded = self.core.lock().folded.clone();
+            if folded.remove(id) | folded.remove(list.main_of(id)) {
+                self.core.set_folded(folded);
+            }
+        }
+        if let Some(lead) = self.thread.as_deref().and_then(|id| list.lead(id))
+            && !lead.settled && lead.snooze.is_none()
+            && let Some(folder) = list.home(lead).filter(|f| f.closed)
+        {
+            self.core.close_folder(&folder.id, false);
+        }
+        let none = self.no_project();
+        let main = self.project.as_deref().filter(|id| none || list.projects.iter().any(|p| p.id == *id && !p.archived)).map(|id| list.main_of(id));
         if self.bar.is_some() && main.is_some() && self.bar.as_deref() != main {
             self.show_project(main.map(str::to_owned));
         }
     }
 
+    pub(super) fn uncover(&self, list: &SidebarList, t: &Thread) {
+        let mut folded = self.core.lock().folded.clone();
+        if folded.remove(&t.project) | folded.remove(list.main_of(&t.project)) {
+            self.core.set_folded(folded);
+        }
+        if let Some(folder) = list.home(t).filter(|f| f.closed && !t.pinned) {
+            self.core.close_folder(&folder.id, false);
+        }
+    }
+
     fn news(&self, list: &SidebarList) -> HashMap<String, News> {
-        let standing = |t: &Thread| t.captain.as_ref().is_some_and(|c| c.home.is_none());
         let mut news: HashMap<String, News> = HashMap::new();
-        for t in list.threads.iter().filter(|t| !t.archived && !t.is_side_chat()) {
+        for t in list.threads.iter().filter(|t| !t.archived && !t.is_side_chat() && !list.asleep(t)) {
             let state = match t.status {
                 Status::WaitingApproval => News::NeedsYou,
                 _ if t.busy() => News::Working,
@@ -658,7 +850,7 @@ impl App {
                 _ => continue,
             };
             let crew = standing(t) || t.parent.as_deref().and_then(|id| list.get(id)).is_some_and(standing);
-            let place = if crew { "" } else { list.main_of(&t.project) };
+            let place = if crew { "" } else if t.project.is_empty() { NO_PROJECT } else { list.main_of(&t.project) };
             let seen = news.entry(place.to_string()).or_default();
             if state > *seen {
                 *seen = state;
@@ -667,16 +859,37 @@ impl App {
         news
     }
 
-    fn project_bar(&mut self, ui: &mut Ui, list: &SidebarList) {
+    fn folder_news(&self, list: &SidebarList, threads: &[&Thread]) -> News {
+        threads.iter().fold(News::None, |seen, t| {
+            let (working, waiting) = list.agents(&t.id);
+            let state = match t.status {
+                Status::WaitingApproval => News::NeedsYou,
+                _ if waiting > 0 => News::NeedsYou,
+                _ if t.busy() || working > 0 => News::Working,
+                _ if !t.muted && self.thread_unread(t) => News::Unread,
+                _ => News::None,
+            };
+            if state > seen { state } else { seen }
+        })
+    }
+
+    fn section_news(&self, list: &SidebarList, section: &Section) -> News {
+        let own: Vec<&Thread> = section.pinned.iter().chain(section.folders.iter().flat_map(|g| &g.all)).chain(&section.loose).copied().collect();
+        section.repos.iter().map(|repo| self.section_news(list, repo)).fold(self.folder_news(list, &own), |seen, news| if news > seen { news } else { seen })
+    }
+
+    fn project_bar(&mut self, ui: &mut Ui, list: &SidebarList) -> Option<String> {
+        let mut renamed = None;
         ui.spacing_mut().item_spacing.y = 4.0;
         let news = self.news(list);
         let of = |id: &str| news.get(id).copied().unwrap_or_default();
         let all = bar_cell(ui, "All projects", self.bar.is_none());
         let ink = if self.bar.is_none() || all.hovered() { p().text } else { p().muted };
         ui.painter().text(all.rect.center(), egui::Align2::CENTER_CENTER, icon::SQUARES_FOUR, icon_font(19.0), ink);
-        bar_dot(ui, all.rect, of(""));
+        let crew = of("");
+        bar_dot(ui, all.rect, crew);
         self.hot.insert("bar-all", all.rect);
-        if all.on_hover_text(format!("All projects{}", of("").words().replace(" · ", " · Captains: "))).clicked() {
+        if all.on_hover_text(format!("All projects{}", crew.words().replace(" · ", " · Captains: "))).clicked() {
             self.show_project(None);
         }
         let (rule, _) = ui.allocate_exact_size(egui::vec2(BAR_CELL, 5.0), Sense::hover());
@@ -704,7 +917,18 @@ impl App {
                     self.show_project(Some(proj.id.clone()));
                 }
                 if rename {
-                    self.rename_project_row(ui.ctx(), &proj.id);
+                    renamed = Some(proj.id.clone());
+                }
+            }
+            let on = self.bar.as_deref() == Some("");
+            if on || list.threads.iter().any(|t| t.project.is_empty() && !t.archived && !t.settled && !t.walled && !t.is_side_chat() && !standing(t)) {
+                let cell = bar_cell(ui, NO_PROJECT, on);
+                let mark = egui::Rect::from_center_size(cell.rect.center(), egui::Vec2::splat(22.0));
+                self.project_badge(&mut ui.new_child(egui::UiBuilder::new().max_rect(mark)), &list.none, 22.0, Sense::hover());
+                bar_dot(ui, cell.rect, of(NO_PROJECT));
+                self.hot.insert("bar-none", cell.rect);
+                if cell.on_hover_text(format!("{NO_PROJECT}{}", of(NO_PROJECT).words())).clicked() {
+                    self.show_project(Some(String::new()));
                 }
             }
             self.drop_held(ui, &slots, list, &mut HashSet::new(), true);
@@ -715,35 +939,7 @@ impl App {
         if add.on_hover_text("Open project").clicked() {
             self.open_project();
         }
-    }
-
-    fn update_button(&mut self, ui: &mut Ui) {
-        let Some(watch) = &self.updates else { return };
-        let (version, bundle) = match &watch.state {
-            UpdateState::Checked(Ok(Outcome::Ready(version, bundle))) => (version.clone(), Some(bundle.clone())),
-            UpdateState::Checked(Ok(Outcome::Available(version))) => (version.clone(), None),
-            UpdateState::Checking if self.update_wanted => (String::new(), None),
-            _ => return,
-        };
-        let waiting = self.update_wanted;
-        let text = RichText::new(if waiting { "Updating…" } else { "Update" }).size(12.0).color(p().text);
-        let hint = if waiting { "Downloading the update".to_string() } else { format!("Install Leo Code {version} and restart") };
-        let button = ui.add_enabled(!waiting, egui::Button::new((ico(icon::DOWNLOAD_SIMPLE).size(13.0).color(p().text), text)));
-        self.hot.insert("update", button.rect);
-        if !button.on_hover_text(&hint).on_disabled_hover_text(&hint).clicked() {
-            return;
-        }
-        match bundle {
-            Some(bundle) => self.restart_into(ui.ctx(), bundle),
-            None => {
-                if let Some(watch) = &mut self.updates
-                    && watch.check.try_send(true).is_ok()
-                {
-                    self.update_wanted = true;
-                    watch.state = UpdateState::Checking;
-                }
-            }
-        }
+        renamed
     }
 
     fn sidebar_menu(&mut self, ui: &mut Ui) {
@@ -826,6 +1022,7 @@ impl App {
                 || ui.data_mut(|data| {
                     data.remove_temp::<(String, String)>(rename_id).is_some()
                         || data.remove_temp::<(String, String)>(egui::Id::new(PROJECT_RENAME)).is_some()
+                        || data.remove_temp::<(String, String)>(egui::Id::new(FOLDER_RENAME)).is_some()
                 });
             if !handled {
                 filter.clear();
@@ -854,22 +1051,15 @@ impl App {
             ui.data_mut(|data| data.remove::<(String, String)>(rename_id));
         }
         let listed = self.sidebar_list();
-        let (projects, threads) = (&listed.projects, &listed.threads);
-        let closed: HashSet<&str> = projects.iter().filter(|p| p.archived).map(|p| p.id.as_str()).collect();
+        let threads = &listed.threads;
         let filtering = !filter.is_empty();
-        let scope: Vec<_> = threads.iter().filter(|t| filtering || !(t.archived || closed.contains(t.project.as_str()))).collect();
-        let within = |id: &str| self.bar.as_deref().is_none_or(|bar| listed.main_of(id) == bar);
-        let shown_projects: Vec<_> = projects.iter().filter(|proj| (filtering || !proj.archived) && within(&proj.id)).collect();
-        let standing = |t: &Thread| t.captain.as_ref().is_some_and(|c| c.home.is_none());
-        let is_captain: HashSet<&str> = threads.iter().filter(|t| standing(t)).map(|t| t.id.as_str()).collect();
-        let captains: Vec<&Thread> = scope.iter().copied().filter(|t| standing(t)).collect();
-        let scope: Vec<&Thread> = scope.into_iter().filter(|t| within(&t.project) && !t.is_side_chat() && !is_captain.contains(t.id.as_str()) && !t.parent.as_deref().is_some_and(|p| is_captain.contains(p))).collect();
-        let visible = matching_threads(&scope, projects, &filter);
-        let query = filter.to_lowercase();
+        let saved = self.core.lock().folded.clone();
+        let mut collapsed = saved.clone();
+        let sections = self.rows(&listed, self.bar.as_deref(), &filter, &collapsed);
         if filtering {
             let remote_hits = if self.bar.is_none() && self.has_linked_macs() { self.remote_palette_threads(&filter).len() } else { 0 };
-            let total = visible.len() + remote_hits;
-            let hit = total > 0 || shown_projects.iter().any(|proj| proj.name.to_lowercase().contains(&query));
+            let total = sections.matches + remote_hits;
+            let hit = total > 0 || !sections.list.is_empty();
             let text = match total {
                 _ if !hit => "No matches".to_string(),
                 1 => "1 match".to_string(),
@@ -889,36 +1079,32 @@ impl App {
             let st = self.core.lock();
             self.row_fields = (st.settings.row_status, st.settings.row_plan, st.settings.row_branch);
         }
-        let collapsed_id = egui::Id::new(COLLAPSED);
-        let mut collapsed = ui.data(|data| data.get_temp::<HashSet<String>>(collapsed_id)).unwrap_or_default();
         let one = self.bar.is_some();
         let has_remote_macs = !one && self.has_linked_macs();
         let mut list = |ui: &mut Ui| {
             let show_local = if has_remote_macs { self.this_mac_header(ui) } else { true };
             self.slots.clear();
+            self.snoozing.open_row = None;
+            if self.jump.since.is_none() && !self.sidebar_hidden {
+                self.jump.rows.clear();
+            }
             if show_local {
-                if !filtering && !one {
-                    self.captain_rows(ui, &captains, threads);
+                if !filtering {
+                    self.captain_rows(ui, &listed.captains(), threads);
                     ui.add_space(6.0);
                 }
-                let hit = |proj: &Project| {
-                    !filtering || proj.name.to_lowercase().contains(&query)
-                        || scope.iter().any(|t| t.project == proj.id && visible.contains(t.id.as_str()))
-                };
-                let main_of = |proj: &Project| shown_projects.iter().find(|main| main.holds_repos && proj.parent.as_ref() == Some(&main.id)).copied();
-                let mut first = true;
-                for proj in shown_projects.iter().copied().filter(|proj| main_of(proj).is_none()) {
-                    let named = filtering && proj.name.to_lowercase().contains(&query);
-                    let repos: Vec<&Project> = shown_projects.iter().copied().filter(|repo| proj.holds_repos && repo.parent.as_ref() == Some(&proj.id) && (named || hit(repo))).collect();
-                    if hit(proj) || !repos.is_empty() {
-                        if !std::mem::take(&mut first) {
-                            ui.add_space(8.0);
-                        }
-                        self.project_section(ui, proj, Some(&repos), &scope, &listed, &visible, filtering, &mut collapsed);
+                if !filtering && !one && sections.list.len() > 1 {
+                    self.projects_heading(ui, &sections.list, &mut collapsed);
+                }
+                for (i, section) in sections.list.iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(8.0);
                     }
+                    self.project_section(ui, section, &listed, filtering, &mut collapsed);
                 }
                 let slots = std::mem::take(&mut self.slots);
                 self.drop_held(ui, &slots, &listed, &mut collapsed, false);
+                self.drop_folders(ui, &slots, &listed, &mut collapsed);
                 self.slots = slots;
             }
             if has_remote_macs {
@@ -927,7 +1113,10 @@ impl App {
         };
         match end {
             Some(end) => {
-                egui::ScrollArea::vertical().id_salt("projects").max_height((end - ui.cursor().top()).max(0.0)).auto_shrink(false).show(ui, list);
+                ui.scope(|ui| {
+                    slim_bar(ui);
+                    egui::ScrollArea::vertical().id_salt("projects").max_height((end - ui.cursor().top()).max(0.0)).auto_shrink(false).show(ui, list);
+                });
             }
             None => {
                 ui.scope(|ui| {
@@ -936,9 +1125,17 @@ impl App {
                 });
             }
         }
-        ui.data_mut(|data| data.insert_temp(collapsed_id, collapsed));
+        if collapsed != saved {
+            self.core.set_folded(collapsed);
+        }
         if let Some(id) = ui.data(|data| data.get_temp::<String>(delete_id)) {
             if let Some(t) = threads.iter().find(|t| t.id == id) {
+                let outside = t.project.is_empty() && t.captain.is_none();
+                if outside && self.left_files.as_ref().is_none_or(|(of, ..)| *of != id) {
+                    let home = self.core.store.chat_home(&id);
+                    self.left_files = Some((id.clone(), spawn_job(ui.ctx(), move || crate::core::moves::try_count_files(&home).map_err(|_| ()))));
+                }
+                let files = self.left_files.as_ref().filter(|(of, _)| *of == id).and_then(|(_, job)| *job.lock().unwrap_or_else(|e| e.into_inner()));
                 let body = {
                     let st = self.core.lock();
                     let family = st.family_ids(&id);
@@ -953,13 +1150,23 @@ impl App {
                         (false, 1) => "The chat and its worker are removed.".into(),
                         (false, n) => format!("The chat and its {n} workers are removed."),
                     };
-                    let kept = if has_worktree { "The project folder and merged commits stay." } else { "The files it changed stay." };
+                    let kept = if outside {
+                        match files {
+                            None => "Counting its files…".into(),
+                            Some(Err(())) => "Couldn't count its files. Cancel and try again.".into(),
+                            Some(Ok(0)) => "This can't be undone.".to_string(),
+                            Some(Ok(1)) => "Its 1 file is deleted too.".into(),
+                            Some(Ok(n)) => format!("Its {} are deleted too.", crate::core::moves::files_word(n)),
+                        }
+                    } else if has_worktree { "The project folder and merged commits stay.".into() } else { "The files it changed stay.".into() };
                     format!("{removed} {kept}")
                 };
                 let (core, tid) = (self.core.clone(), id.clone());
                 let run: Run = Arc::new(move |anyway| if anyway { core.delete_anyway(&tid); Ok(()) } else { core.delete(&tid) });
                 let title = format!("Delete “{}”?", t.title);
-                if let Some(done) = guarded_modal(ui.ctx(), delete_id, &title, &body, "Delete", run) {
+                let ready = !outside || matches!(files, Some(Ok(_)));
+                if let Some(done) = guarded_modal(ui.ctx(), delete_id, &title, &body, "Delete", ready, run) {
+                    self.left_files = None;
                     ui.data_mut(|data| data.remove::<String>(delete_id));
                     if done {
                         self.forget(None);
@@ -970,26 +1177,91 @@ impl App {
                 ui.data_mut(|data| data.remove::<Phase>(delete_id.with("phase")));
                 self.forget(None);
             }
+        } else {
+            self.left_files = None;
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn project_section(
-        &mut self,
-        ui: &mut Ui,
-        proj: &Project,
-        repos: Option<&[&Project]>,
-        threads: &[&Thread],
-        list: &SidebarList,
-        visible: &HashSet<&str>,
-        filtering: bool,
-        collapsed: &mut HashSet<String>,
-    ) {
-        let project_threads: Vec<_> = threads.iter().copied().filter(|t| t.project == proj.id).collect();
+    pub(super) fn rows<'a>(&self, list: &'a SidebarList, bar: Option<&str>, query: &str, folded: &HashSet<String>) -> Sections<'a> {
+        let query = query.to_lowercase();
+        let filtering = !query.is_empty();
+        let sort = self.core.lock().settings.sidebar_sort;
+        let closed: HashSet<&str> = list.projects.iter().filter(|p| p.archived).map(|p| p.id.as_str()).collect();
+        let captains: HashSet<&str> = list.threads.iter().filter(|t| standing(t)).map(|t| t.id.as_str()).collect();
+        let within = |id: &str| bar.is_none_or(|bar| list.main_of(id) == bar);
+        let scope: Vec<&'a Thread> = list.threads.iter().filter(|t| {
+            (filtering || !(t.archived || closed.contains(t.project.as_str()))) && within(&t.project) && !t.is_side_chat()
+                && !captains.contains(t.id.as_str()) && !t.parent.as_deref().is_some_and(|lead| captains.contains(lead))
+        }).collect();
+        let mut visible = matching_threads(&scope, &list.projects, &query);
+        let called = |f: &Folder| filtering && f.name.to_lowercase().contains(&query);
+        visible.extend(scope.iter().filter(|t| t.parent.is_none() && list.folder_of(t).is_some_and(called)).map(|t| t.id.as_str()));
+        let open = self.picked_thread().and_then(|id| list.lead(id)).map(|t| t.id.as_str());
+        let shown: Vec<&'a Project> = list.projects.iter().filter(|p| (filtering || !p.archived) && within(&p.id)).collect();
+        let named = |p: &Project| filtering && p.name.to_lowercase().contains(&query);
+        let hit = |p: &Project| !filtering || named(p) || list.folders.iter().any(|f| f.project == p.id && called(f)) || scope.iter().any(|t| t.project == p.id && visible.contains(t.id.as_str()));
+        let held = |p: &Project| shown.iter().any(|main| main.holds_repos && p.parent.as_ref() == Some(&main.id));
+        let section = |project: &'a Project, inside: bool, repos: Vec<Section<'a>>| {
+            let mut leads: Vec<&'a Thread> = scope.iter().copied().filter(|t| t.project == project.id && !(t.project.is_empty() && t.walled) && t.parent.is_none() && visible.contains(t.id.as_str())).rev().collect();
+            let had_threads = !leads.is_empty();
+            leads.retain(|t| filtering || !t.settled && t.snooze.is_none());
+            let leads = arrange(leads, sort, |t| list.agents(&t.id).1 > 0, |t| self.thread_unread(t));
+            let (pinned, rest): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| t.pinned && t.snooze.is_none());
+            let mut folders: Vec<Group<'a>> = list.folders.iter().filter(|f| f.project == project.id)
+                .map(|folder| Group { folder, open: filtering || !folder.closed, all: vec![], rows: vec![] }).collect();
+            let mut loose = vec![];
+            for t in rest {
+                let home = list.home(t).map(|f| f.id.as_str());
+                match folders.iter_mut().find(|g| home == Some(g.folder.id.as_str())) {
+                    Some(group) => group.all.push(t),
+                    None => loose.push(t),
+                }
+            }
+            folders.retain(|g| !filtering || !g.all.is_empty() || called(g.folder));
+            for group in &mut folders {
+                group.rows = group.all.iter().copied().filter(|t| group.open || open == Some(t.id.as_str())).collect();
+            }
+            Section { project, inside, folded: !filtering && folded.contains(&project.id), had_threads, pinned, folders, loose, repos }
+        };
+        let mut sections: Vec<_> = shown.iter().copied().filter(|p| !held(p)).filter_map(|main| {
+            let repos: Vec<_> = shown.iter().copied()
+                .filter(|repo| main.holds_repos && repo.parent.as_ref() == Some(&main.id) && (named(main) || hit(repo)))
+                .map(|repo| section(repo, true, vec![])).collect();
+            (hit(main) || !repos.is_empty()).then(|| section(main, false, repos))
+        }).collect();
+        if bar.is_none_or(str::is_empty) {
+            sections.extend(Some(section(&list.none, false, vec![])).filter(|none| bar.is_some() || !none.threads().is_empty()));
+        }
+        Sections { list: sections, matches: visible.len() }
+    }
+
+    fn projects_heading(&mut self, ui: &mut Ui, sections: &[Section], collapsed: &mut HashSet<String>) {
+        let all = sections.iter().all(|s| s.folded);
+        let (glyph, label) = if all { (icon::ARROWS_OUT_LINE_VERTICAL, "Open all") } else { (icon::ARROWS_IN_LINE_VERTICAL, "Fold all") };
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Projects").size(12.0).color(p().faint));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let button = toggle_button(ui, glyph, label, "", false);
+                self.hot.insert("fold-all", button.rect);
+                if button.clicked() {
+                    for section in sections {
+                        if all {
+                            collapsed.remove(&section.project.id);
+                        } else {
+                            collapsed.insert(section.project.id.clone());
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn project_section(&mut self, ui: &mut Ui, section: &Section, list: &SidebarList, filtering: bool, collapsed: &mut HashSet<String>) {
+        let (proj, inside, folded) = (section.project, section.inside, section.folded);
+        let none = proj.id.is_empty();
         let selected_project = self.project.as_deref() == Some(&proj.id);
-        let inside = repos.is_none();
         let barred = !inside && self.bar.is_none();
-        let folded = !filtering && collapsed.contains(&proj.id);
         let project_rename_id = egui::Id::new(PROJECT_RENAME);
         let project_edit_id = project_rename_id.with(&proj.id);
         let mut draft = ui
@@ -999,8 +1271,9 @@ impl App {
         let here = selected_project && self.thread.is_none() && !self.page_open() && !self.show_settings;
         let mut header = None;
         let mut settle = false;
-        let can_settle = !proj.archived && list.threads.iter().any(|t| t.project == proj.id && !t.settled && !t.kept && t.can_fold() && !self.thread_unread(t));
-        let hidden_threads = if folded { project_threads.iter().filter(|t| t.parent.is_none() && !t.settled && !t.is_side_chat()).count() } else { 0 };
+        let can_settle = !proj.archived && list.threads.iter().any(|t| t.project == proj.id && !(none && t.walled) && !t.settled && t.snooze.is_none() && !t.kept && t.can_fold() && !self.thread_unread(t));
+        let hidden_threads = if folded { section.pinned.len() + section.folders.iter().map(|g| g.all.len()).sum::<usize>() + section.loose.len() } else { 0 };
+        let news = if folded { self.section_news(list, section) } else { News::None };
         let fold_id = egui::Id::new(("project-fold", &proj.id));
         let openness = disclosure_openness(ui.ctx(), fold_id, !folded);
         let held = Held::Project(proj.id.clone());
@@ -1010,7 +1283,7 @@ impl App {
         }
         let slot = self.slots.len();
         let height = if self.compact_sidebar { 26.0 } else { 32.0 };
-        let mut draw = |ui: &mut Ui| row_of(ui, height, &proj.name, here, 0.0, |ui| {
+        let mut draw = |ui: &mut Ui| row_of(ui, height, &format!("{}{}", proj.name, news.words()), here, 0.0, |ui| {
             ui.spacing_mut().interact_size.y = 20.0;
             ui.spacing_mut().item_spacing.x = 4.0;
             let badge = self.project_icon(ui, proj, if inside { 16.0 } else { 18.0 });
@@ -1025,7 +1298,7 @@ impl App {
                         .desired_width(f32::INFINITY),
                 ))
             } else {
-                let reserve = 51.0 + if can_settle { 26.0 } else { 0.0 } + if hidden_threads > 0 { 24.0 } else { 0.0 };
+                let reserve = 51.0 + if can_settle { 26.0 } else { 0.0 } + if hidden_threads > 0 { 24.0 } else { 0.0 } + if news == News::None { 0.0 } else { 12.0 };
                 let size = egui::vec2((ui.available_width() - reserve).max(0.0), 24.0);
                 ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                     ui.set_min_size(size);
@@ -1048,6 +1321,10 @@ impl App {
                         }
                     }
                 });
+                if let Some(color) = news.color() {
+                    let (at, _) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), Sense::hover());
+                    ui.painter().circle_filled(at.center(), 4.0, color);
+                }
                 if hidden_threads > 0 {
                     ui.add_sized([20.0, 20.0], egui::Label::new(RichText::new(hidden_threads.to_string()).size(12.0).color(p().faint)));
                 }
@@ -1059,7 +1336,10 @@ impl App {
                 }
                 None
             };
-            let more = draft.is_none().then(|| {
+            if none {
+                ui.allocate_space(egui::vec2(23.0, 20.0));
+            }
+            let more = (draft.is_none() && !none).then(|| {
                 let button = ui.add_sized([23.0, 20.0], egui::Button::new(ico(icon::DOTS_THREE).color(p().muted.gamma_multiply(quiet))).frame(false));
                 button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Project actions"));
                 button.on_hover_text("Project actions")
@@ -1076,16 +1356,18 @@ impl App {
         let row = if barred { header_bar(ui, draw) } else { draw(ui) };
         let Some((caret, badge, label, more)) = header else { return };
         ui.set_opacity(opacity);
-        let within = proj.parent.clone().filter(|_| inside).unwrap_or_default();
+        let within = if none { NO_PROJECT.into() } else { proj.parent.clone().filter(|_| inside).unwrap_or_default() };
         self.slots.push(carry::Slot { held: held.clone(), within, rect: row.rect, head: row.rect });
-        if draft.is_none() && !filtering {
+        if draft.is_none() && !filtering && !none {
             self.hold(&row, held);
         }
         if settle {
             let (core, project) = (self.core.clone(), proj.id.clone());
             self.settle_job = Some(spawn_job(ui.ctx(), move || core.settle_finished(Some(&project))));
         }
-        if badge.clicked() && !proj.archived {
+        if none && (badge.clicked() || row.clicked()) {
+            self.ask_without_project();
+        } else if badge.clicked() && !proj.archived {
             self.select_project(proj.id.clone());
         }
         if caret.as_ref().is_some_and(egui::Response::clicked) && !collapsed.remove(&proj.id) {
@@ -1119,14 +1401,9 @@ impl App {
         let proj_open = filtering || !collapsed.contains(&proj.id);
         disclosure_body(ui, fold_id, proj_open, |ui| {
             let archived_leads = list.threads.iter().filter(|t| t.project == proj.id && t.parent.is_none() && !t.is_side_chat() && t.archived).count();
-            let mut leads: Vec<_> = project_threads.into_iter().filter(|t| t.parent.is_none() && !t.is_side_chat() && visible.contains(t.id.as_str())).rev().collect();
-            let had_threads = !leads.is_empty();
-            leads.retain(|t| filtering || !t.settled);
-            let sort = self.core.lock().settings.sidebar_sort;
-            let leads = arrange(leads, sort, |t| list.agents(&t.id).1 > 0, |t| self.thread_unread(t));
-            let bare = !had_threads && (inside || repos.is_some_and(|repos| !repos.is_empty()));
-            if leads.is_empty() && !bare {
-                let empty_msg = if had_threads {
+            let bare = !section.had_threads && (inside || !section.repos.is_empty());
+            if section.pinned.is_empty() && section.folders.is_empty() && section.loose.is_empty() && !bare {
+                let empty_msg = if section.had_threads {
                     "No active threads".to_string()
                 } else if archived_leads > 0 && !filtering {
                     format!("No active threads · {archived_leads} in History")
@@ -1138,22 +1415,27 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(empty_msg).color(p().faint)).truncate());
                 });
             }
-            let (pinned, recent): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| t.pinned);
-            if !pinned.is_empty() {
+            if !section.pinned.is_empty() {
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 22.0), Layout::left_to_right(Align::Center), |ui| {
                     ui.add_space(8.0);
                     ui.label(ico(icon::PUSH_PIN).size(12.0).color(p().faint));
                     ui.label(RichText::new("Pinned").size(11.5).color(p().faint));
                 });
-                self.thread_rows(ui, &pinned, list);
-                if !recent.is_empty() {
+                self.thread_rows(ui, &section.pinned, list);
+                if !section.folders.is_empty() || !section.loose.is_empty() {
                     let (gap, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), Sense::hover());
                     ui.painter().hline(gap.shrink2(egui::vec2(8.0, 0.0)).x_range(), gap.center().y, Stroke::new(1.0, p().line));
                 }
             }
-            self.thread_rows(ui, &recent, list);
-            for repo in repos.unwrap_or_default() {
-                self.project_section(ui, repo, None, threads, list, visible, filtering, collapsed);
+            for group in &section.folders {
+                self.folder_group(ui, group, list, filtering);
+            }
+            if !section.folders.is_empty() && !section.loose.is_empty() {
+                ui.add_space(5.0);
+            }
+            self.thread_rows(ui, &section.loose, list);
+            for repo in &section.repos {
+                self.project_section(ui, repo, list, filtering, collapsed);
             }
         });
         let bottom = ui.min_rect().bottom();
@@ -1164,13 +1446,170 @@ impl App {
 
     pub(super) fn rename_project_row(&self, ctx: &egui::Context, id: &str) {
         let Some(name) = self.core.lock().project(id).map(|p| p.name.clone()) else { return };
-        let rename = egui::Id::new(PROJECT_RENAME);
-        let mut field = egui::text_edit::TextEditState::default();
-        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(name.chars().count()));
-        field.cursor.set_char_range(Some(all));
-        field.store(ctx, rename.with(id));
-        ctx.data_mut(|data| data.insert_temp(rename, (id.to_string(), name)));
-        ctx.memory_mut(|memory| memory.request_focus(rename.with(id)));
+        start_rename(ctx, PROJECT_RENAME, id, name);
+    }
+
+    fn rename_folder_row(&self, ctx: &egui::Context, id: &str) {
+        let Some(name) = self.core.lock().folder(id).map(|f| f.name.clone()) else { return };
+        start_rename(ctx, FOLDER_RENAME, id, name);
+    }
+
+    fn start_folder(&mut self, ctx: &egui::Context, project: &str, thread: Option<&str>) {
+        let Some(id) = self.core.new_folder(project, thread) else { return };
+        let list = self.sidebar_list();
+        let main = list.main_of(project);
+        let mut folded = self.core.lock().folded.clone();
+        if folded.remove(project) | folded.remove(main) {
+            self.core.set_folded(folded);
+        }
+        if self.bar.as_deref().is_some_and(|bar| bar != main) {
+            self.show_project(Some(main.to_string()));
+        }
+        ctx.data_mut(|data| data.remove::<String>(egui::Id::new(FILTER)));
+        self.rename_folder_row(ctx, &id);
+    }
+
+    fn folder_group(&mut self, ui: &mut Ui, group: &Group, list: &SidebarList, filtering: bool) {
+        let folder = group.folder;
+        let fold_id = egui::Id::new(("folder-fold", &folder.id));
+        let openness = disclosure_openness(ui.ctx(), fold_id.with("caret"), group.open);
+        let rename_id = egui::Id::new(FOLDER_RENAME);
+        let edit_id = rename_id.with(&folder.id);
+        let mut draft = ui.data(|data| data.get_temp::<(String, String)>(rename_id)).filter(|(id, _)| id == &folder.id).map(|(_, name)| name);
+        let renaming = draft.is_some();
+        let news = if group.open { News::None } else { self.folder_news(list, &group.all) };
+        let held = Held::Folder(folder.id.clone());
+        let opacity = ui.opacity();
+        if Self::holding(ui.ctx(), &held) {
+            ui.multiply_opacity(0.4);
+        }
+        let height = if self.compact_sidebar { 26.0 } else { 32.0 };
+        let mut edit = None;
+        let row = row_of(ui, height, &format!("{}{}", folder.name, news.words()), false, 0.0, |ui| {
+            ui.spacing_mut().interact_size.y = 20.0;
+            let (space, _) = ui.allocate_exact_size(egui::vec2(12.0, 16.0), Sense::hover());
+            disclosure_caret(ui, space, openness, p().faint, 12.0);
+            ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::FOLDER_SIMPLE).color(p().faint)));
+            if let Some(name) = &mut draft {
+                edit = Some(ui.add(egui::TextEdit::singleline(name).id(edit_id).desired_width(f32::INFINITY)));
+                return;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(group.all.len().to_string()).size(12.0).color(p().faint));
+                if let Some(color) = news.color() {
+                    let (at, _) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), Sense::hover());
+                    ui.painter().circle_filled(at.center(), 4.0, color);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&folder.name).color(p().muted)).truncate().selectable(false));
+                });
+            });
+        });
+        ui.set_opacity(opacity);
+        if renaming && !ui.is_rect_visible(row.rect) {
+            ui.scroll_to_rect(row.rect, None);
+        }
+        let slot = self.slots.len();
+        self.slots.push(carry::Slot { held: held.clone(), within: format!("{}/folders", folder.project), rect: row.rect, head: row.rect });
+        if !renaming && !filtering {
+            self.hold(&row, held);
+        }
+        if let Some((edit, name)) = edit.zip(draft) {
+            if edit.lost_focus() {
+                self.core.rename_folder(&folder.id, &name);
+                ui.data_mut(|data| data.remove::<(String, String)>(rename_id));
+            } else if edit.changed() {
+                ui.data_mut(|data| data.insert_temp(rename_id, (folder.id.clone(), name)));
+            }
+        } else if row.clicked() && !filtering {
+            self.core.close_folder(&folder.id, group.open);
+        }
+        row.context_menu(|ui| {
+            menu_rows(ui);
+            ui.set_width(204.0);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            if menu_item(ui, icon::PENCIL_SIMPLE, "Rename", "", p().text).clicked() {
+                self.rename_folder_row(ui.ctx(), &folder.id);
+                ui.close();
+            }
+            let settle = ui.add_enabled_ui(self.settle_job.is_none(), |ui| menu_item(ui, icon::CHECK, "Settle finished", "", p().text)).inner;
+            if settle.clicked() {
+                let (core, project, id) = (self.core.clone(), folder.project.clone(), folder.id.clone());
+                self.settle_job = Some(spawn_job(ui.ctx(), move || core.settle_folder(&project, &id)));
+                ui.close();
+            }
+            ui.separator();
+            if menu_item(ui, icon::X, "Remove folder", "", p().text).clicked() {
+                if let Some(undo) = self.core.remove_folder(&folder.id) {
+                    self.toast_with_action(format!("Removed {}", folder.name), "Undo", ToastAction::Refile(undo));
+                }
+                ui.close();
+            }
+        });
+        let rows = if group.open || group.rows.is_empty() { &group.all } else { &group.rows };
+        disclosure_body(ui, fold_id, group.open || !group.rows.is_empty(), |ui| {
+            if rows.is_empty() {
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.add_space(24.0);
+                    ui.add(egui::Label::new(RichText::new("No threads").color(p().faint)).truncate());
+                });
+            }
+            self.thread_rows(ui, rows, list);
+        });
+        let bottom = ui.min_rect().bottom();
+        if let Some(slot) = self.slots.get_mut(slot) {
+            slot.rect.max.y = bottom.max(slot.head.bottom());
+        }
+    }
+
+    pub(super) fn file_thread(&mut self, t: &Thread, folder: Option<&str>) {
+        let (new, old) = {
+            let st = self.core.lock();
+            let name = |f: Option<&Folder>| f.map(|f| f.name.clone()).unwrap_or_default();
+            (name(folder.and_then(|id| st.folder(id))), name(st.folder_of(t)))
+        };
+        let Some(undo) = self.core.file_thread(&t.id, folder) else { return };
+        let text = match (folder.is_some(), t.pinned) {
+            (true, true) => format!("Goes to {new} when unpinned"),
+            (true, false) => format!("Added to {new}"),
+            (false, true) => "Took out of the folder".to_string(),
+            (false, false) => format!("Took out of {old}"),
+        };
+        self.toast_with_action(text, "Undo", ToastAction::Refile(undo));
+    }
+
+    fn folder_menu(&mut self, ui: &mut Ui, t: &Thread, list: &SidebarList) {
+        if t.settled || t.snooze.is_some() || t.archived || !self.core.lock().fileable(t) {
+            return;
+        }
+        let own = list.folder_of(t).map(|f| f.id.as_str());
+        let (mut picked, mut make) = (None, false);
+        let more = submenu_button(icon::FOLDER_SIMPLE, "Move to folder");
+        more.ui(ui, |ui| {
+            menu_rows(ui);
+            ui.set_width(204.0);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for folder in list.folders.iter().filter(|f| f.project == t.project) {
+                    if menu_choice(ui, Some(ico(icon::FOLDER_SIMPLE).size(14.0).into()), &folder.name, "", own == Some(folder.id.as_str())).clicked() {
+                        picked = Some(Some(folder.id.as_str()));
+                    }
+                }
+            });
+            if menu_choice(ui, Some(ico(icon::MINUS).size(14.0).into()), "No folder", "", own.is_none()).clicked() {
+                picked = Some(None);
+            }
+            ui.separator();
+            make = menu_item(ui, icon::FOLDER_PLUS, "New folder…", "", p().text).clicked();
+        });
+        if make || picked.is_some() {
+            egui::Popup::close_all(ui.ctx());
+        }
+        if make {
+            self.start_folder(ui.ctx(), &t.project, Some(&t.id));
+        } else if let Some(folder) = picked {
+            self.file_thread(t, folder);
+        }
     }
 
     fn project_menu(&mut self, ui: &mut Ui, proj: &Project) -> bool {
@@ -1180,6 +1619,10 @@ impl App {
         ui.spacing_mut().item_spacing.y = 1.0;
         if !proj.archived && menu_item(ui, icon::PLUS, "New thread", "", p().text).clicked() {
             self.select_project(proj.id.clone());
+            ui.close();
+        }
+        if !proj.archived && menu_item(ui, icon::FOLDER_PLUS, "New folder", "", p().text).clicked() {
+            self.start_folder(ui.ctx(), &proj.id, None);
             ui.close();
         }
         if menu_item(ui, icon::PENCIL_SIMPLE, "Rename", "", p().text).clicked() {
@@ -1229,7 +1672,7 @@ impl App {
             }
             ui.close();
         }
-        if menu_item(ui, icon::TRASH, "Remove from leo…", "", p().danger).clicked() {
+        if menu_item(ui, icon::TRASH, "Remove from Leo…", "", p().danger).clicked() {
             ui.data_mut(|data| data.insert_temp(egui::Id::new(REMOVE), proj.id.clone()));
             ui.close();
         }
@@ -1246,7 +1689,7 @@ impl App {
             });
             let paired = t.pair.is_some() && rows.iter().any(|x| x.id != t.id && x.pair == t.pair);
             if paired && (i == 0 || rows[i - 1].pair != t.pair) {
-                self.pair_row(ui, t);
+                self.pair_row(ui, t, if list.home(t).is_some() && !t.settled && t.snooze.is_none() { 16.0 } else { 0.0 });
             }
             self.thread_row(ui, t, list, paired, leave_scope, i);
         }
@@ -1261,12 +1704,12 @@ impl App {
         if self.compact_sidebar { 25.0 } else { CARD_ROW }
     }
 
-    fn pair_row(&mut self, ui: &mut Ui, t: &Thread) {
+    fn pair_row(&mut self, ui: &mut Ui, t: &Thread, indent: f32) {
         let Some(pair) = t.pair.clone() else { return };
         let selected = !self.show_agents && self.compare.as_ref().is_some_and(|c| c.pair == pair);
         let color = if selected { p().text } else { p().muted };
         let height = if self.compact_sidebar { 25.0 } else { 32.0 };
-        let resp = row_of(ui, height, &format!("Compare: {}", t.title), selected, 0.0, |ui| {
+        let resp = row_of(ui, height, &format!("Compare: {}", t.title), selected, indent, |ui| {
             ui.add_sized([10.0, 16.0], egui::Label::new(ico(icon::GIT_FORK).size(13.0).color(p().faint)));
             ui.add(egui::Label::new(RichText::new(&t.title).color(color)).truncate());
         });
@@ -1282,13 +1725,14 @@ impl App {
         let mut draft = ui.data(|data| data.get_temp::<(String, String)>(rename_id)).filter(|(id, _)| id == &t.id).map(|(_, title)| title);
         let renaming = draft.is_some();
         let filtering = ui.data(|d| d.get_temp::<String>(egui::Id::new(FILTER))).is_some_and(|q| !q.is_empty());
-        let settled = t.settled && !filtering;
+        let away = (t.settled || t.snooze.is_some()) && !filtering;
         let (show_status, show_plan, show_branch) = self.row_fields;
-        let card = !settled && !self.compact_sidebar;
+        let card = !away && !self.compact_sidebar;
+        let folder = list.home(t).filter(|_| !away);
         let running = show_status && matches!(t.status, Status::Running | Status::Stopping) && !t.archived;
-        let height = if settled { SETTLED_HEIGHT } else { self.thread_row_height() };
+        let height = if away { SETTLED_HEIGHT } else { self.thread_row_height() };
         let slot = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), height));
-        if settled {
+        if away {
             let key = egui::Id::new(SETTLED).with("reveal");
             if ui.data(|d| d.get_temp::<String>(key)).as_ref() == Some(&t.id) {
                 ui.scroll_to_rect(slot, None);
@@ -1296,9 +1740,14 @@ impl App {
             }
         }
         let held = Held::Thread(t.id.clone());
-        if !settled && !paired {
-            self.slots.push(carry::Slot { held: held.clone(), within: format!("{}/{}", t.project, t.pinned), rect: slot, head: slot });
+        if !away && !paired {
+            let within = folder.map_or_else(|| format!("{}/{}", t.project, t.pinned), |f| format!("{}/f/{}", t.project, f.id));
+            self.slots.push(carry::Slot { held: held.clone(), within, rect: slot, head: slot });
         }
+        if !away && t.snooze.is_none() && self.jump.since.is_none() && !self.sidebar_hidden && self.jump.rows.len() < picker::KEYS.len() && ui.clip_rect().expand(4.0).contains_rect(slot) {
+            self.jump.rows.push(t.id.clone());
+        }
+        let number = self.jump.rows.iter().position(|id| self.jump.shown && !away && *id == t.id);
         if draft.is_none()
             && !ui.is_rect_visible(slot)
             && !ui.memory(|m| m.has_focus(ui.next_auto_id()))
@@ -1319,10 +1768,11 @@ impl App {
         let mut edit = None;
         let mut archive = false;
         let mut fold = false;
+        let mut wake = false;
         let mut over_action = false;
         let unread = !t.archived && (t.unread || (!selected && self.thread_unread(t)));
-        let project = list.projects.iter().find(|p| p.id == t.project);
-        let pull = if !t.settled && !t.archived && t.status == Status::Idle {
+        let project = list.projects.iter().find(|p| p.id == t.project).or_else(|| t.project.is_empty().then_some(&list.none));
+        let pull = if !t.settled && t.snooze.is_none() && !t.archived && t.status == Status::Idle {
             row_pull(t, ui.data(|d| d.get_temp(egui::Id::new(("thread-pull", &t.id)))))
         } else { None };
         let quiet = (running && card).then(|| {
@@ -1338,7 +1788,7 @@ impl App {
             _ => None,
         };
         let shown_word = word.filter(|_| t.status == Status::WaitingApproval || show_status);
-        let color = if t.archived || t.settled {
+        let color = if t.archived || t.settled || t.snooze.is_some() {
             p().faint
         } else if selected || unread {
             p().text
@@ -1354,6 +1804,7 @@ impl App {
         }
         let now = crate::core::unix_now();
         let age_text = match (pull, shown_word) {
+            _ if t.snooze.is_some() => crate::core::snooze::short_label(now, t.snooze.map_or(now, |s| s.until)),
             _ if card && t.busy() => "now".to_string(),
             _ if card => compact_age(now, t.last_active),
             (Some((n, _)), _) => format!("PR #{n}"),
@@ -1374,8 +1825,8 @@ impl App {
                 let word = match t.status {
                     _ if !show_status => return None,
                     _ if t.archived => "Archived",
-                    Status::Cancelled => "Stopped",
-                    _ if t.turn == 0 => "New",
+                    _ if t.status == Status::Cancelled || t.last_turn_stopped => "Stopped",
+                    _ if t.turn == 0 => if t.imported.is_some() { "Imported" } else { "New" },
                     _ if t.harness.pull.merge && pull.is_some_and(|(_, merged)| !merged) => return Some(("Merging".into(), p().faint)),
                     _ => "Done",
                 };
@@ -1386,8 +1837,11 @@ impl App {
             if renaming {
                 return;
             }
-            let min_slot = if t.archived || t.settled { 52.0 } else { 28.0 };
-            let slot_w = if !card && (pull.is_some() || shown_word.is_some()) {
+            if let Some(at) = number {
+                return kbd_styled(ui, &format!("⌘{}", at + 1), p().selected(), p().line, p().text);
+            }
+            let min_slot = if t.archived || t.settled || t.snooze.is_some() { 52.0 } else { 28.0 };
+            let slot_w = if !card && (pull.is_some() || shown_word.is_some() || t.snooze.is_some()) {
                 ui.painter().layout_no_wrap(age_text.clone(), medium(12.0), p().text).size().x.max(min_slot)
             } else if card { ui.painter().layout_no_wrap(age_text.clone(), egui::FontId::proportional(12.0), p().text).size().x.max(20.0) } else { min_slot };
             let can_fold = t.can_fold() && working + waiting == 0;
@@ -1403,9 +1857,9 @@ impl App {
                         ui.label(RichText::new(&age_text).size(11.5).color(p().faint));
                     } else if let Some((_, merged)) = pull {
                         ui.label(RichText::new(&age_text).font(medium(12.0)).color(if merged { p().merged } else { p().good }));
-                    } else if let Some((word, color)) = shown_word {
+                    } else if let Some((word, color)) = shown_word.filter(|_| t.snooze.is_none()) {
                         ui.label(RichText::new(word).font(medium(12.0)).color(color)).on_hover_text(compact_age(now, t.last_active));
-                    } else if settled {
+                    } else if away {
                         if dim { ui.multiply_opacity(0.49); }
                         ui.label(RichText::new(&age_text).size(12.0).color(p().muted));
                     } else if !age_text.is_empty() {
@@ -1420,27 +1874,34 @@ impl App {
                         over_action |= button.contains_pointer();
                         button.on_hover_text(label).clicked()
                     };
-                    if t.archived || t.settled || !can_fold {
+                    if t.archived || t.settled || t.snooze.is_some() || !can_fold {
                         archive = action(ui, icon::ARCHIVE, if t.archived { "Unarchive" } else { "Archive" });
                     }
                     if t.settled {
                         fold = action(ui, icon::ARROW_COUNTER_CLOCKWISE, "Unsettle");
+                    } else if t.snooze.is_some() {
+                        wake = action(ui, icon::ALARM, "Wake now");
                     } else if can_fold {
                         fold = action(ui, icon::CHECK, "Settle now");
                     }
                 },
             );
         };
+        let later = t.later.first().map(|later| later::when(&self.core.lock(), t, later, now));
         let marks = |ui: &mut Ui| {
-            if unread && !settled {
+            if let Some((words, held)) = &later {
+                let tip = if *held { words.clone() } else { format!("Waiting message: {words}") };
+                ui.label(ico(icon::CLOCK).size(12.0).color(p().faint)).on_hover_text(tip);
+            }
+            if unread && !away {
                 let (at, seen) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), Sense::hover());
                 ui.painter().circle_filled(at.center(), 4.0, p().agent);
                 seen.on_hover_text("Unread");
             }
-            if !settled && t.muted {
+            if !away && t.muted {
                 ui.label(ico(icon::BELL_SLASH).size(12.0).color(p().faint)).on_hover_text("Notifications muted");
             }
-            if !settled && t.pinned && (!card || filtering) {
+            if !away && t.pinned && (!card || filtering) {
                 ui.label(ico(icon::PUSH_PIN).size(12.0).color(p().faint)).on_hover_text("Pinned");
             }
         };
@@ -1451,7 +1912,7 @@ impl App {
                     ui.label(ico(glyph).size(12.0).color(color));
                 }
             }
-            if let Some((done, total)) = t.harness.progress().filter(|(done, total)| !settled && show_plan && (t.busy() || done < total)) {
+            if let Some((done, total)) = t.harness.progress().filter(|(done, total)| !away && show_plan && (t.busy() || done < total)) {
                 ui.label(RichText::new(format!("{done}/{total}")).size(12.0).color(p().faint)).on_hover_text("Plan steps done");
             }
         };
@@ -1462,12 +1923,12 @@ impl App {
                     return;
                 }
                 if dim { ui.multiply_opacity(0.68); }
-                let title = RichText::new(model.as_deref().unwrap_or(&t.title)).color(if settled { p().text } else { color });
+                let title = RichText::new(model.as_deref().unwrap_or(&t.title)).color(if away { p().text } else { color });
                 let title = if card { title.font(if unread { medium(13.0) } else { reading(13.0) }) } else if unread { title.font(medium(egui::TextStyle::Body.resolve(ui.style()).size)) } else { title };
-                title_rect = Some(ui.add(egui::Label::new(title).truncate()).rect);
+                title_rect = Some(ui.add(egui::Label::new(title).truncate().show_tooltip_when_elided(false)).rect);
             });
         };
-        let resp = row_of(ui, height, &t.title, selected, if paired { 16.0 } else { 0.0 }, |ui| {
+        let resp = row_of(ui, height, &t.title, selected, if paired { 16.0 } else { 0.0 } + if folder.is_some() { 16.0 } else { 0.0 }, |ui| {
             if !renaming && !ui.is_rect_visible(ui.max_rect()) {
                 return;
             }
@@ -1488,8 +1949,8 @@ impl App {
                     counts(ui);
                 });
             }
-            let dim = settled && !selected && !hovered;
-            if settled {
+            let dim = away && !selected && !hovered;
+            if away {
                 if let Some(project) = project {
                     ui.scope(|ui| {
                         if dim { ui.multiply_opacity(0.49); }
@@ -1507,7 +1968,7 @@ impl App {
                 }
             }
             ui.scope(|ui| {
-                if dim || !settled && (t.archived || t.settled) {
+                if dim || !away && (t.archived || t.settled || t.snooze.is_some()) {
                     ui.multiply_opacity(0.5);
                 }
                 agent_mark(ui, &face(t), t.provider, None);
@@ -1516,21 +1977,21 @@ impl App {
                 end_slot(ui, hovered, dim);
                 marks(ui);
                 counts(ui);
-                if let Some(branch) = branch.as_ref().filter(|_| !settled && ui.available_width() >= 140.0) {
+                if let Some(branch) = branch.as_ref().filter(|_| !away && ui.available_width() >= 140.0) {
                     let size = egui::vec2((ui.available_width() * 0.4).min(96.0), 20.0);
                     ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(branch).font(mono(11.0)).color(p().faint)).truncate()).on_hover_text(branch);
+                        ui.add(egui::Label::new(RichText::new(branch).font(mono(11.0)).color(p().faint)).truncate().show_tooltip_when_elided(false));
                     });
                 }
                 name(ui, dim);
             });
         });
         ui.set_opacity(opacity);
-        if !settled && !paired && !renaming && !filtering {
+        if !away && !paired && !renaming && !filtering {
             self.hold(&resp, held);
         }
-        if settled && !over_action && draft.is_none() && let Some(project) = project {
-            resp.clone().on_hover_text_at_pointer(&project.name);
+        if !over_action && draft.is_none() {
+            self.peek_thread(&resp, t, project);
         }
         if let Some((edit, title)) = edit.zip(draft) {
             if edit.lost_focus() {
@@ -1541,6 +2002,9 @@ impl App {
             } else if edit.changed() {
                 ui.data_mut(|data| data.insert_temp(rename_id, (t.id.clone(), title)));
             }
+        }
+        if self.beside_on_screen() == Some(t.id.as_str()) {
+            ui.painter().rect_stroke(resp.rect, 8, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
         }
         let mut rename =
             resp.double_clicked() && resp.interact_pointer_pos().is_some_and(|pos| title_rect.is_some_and(|rect| rect.contains(pos)));
@@ -1556,7 +2020,7 @@ impl App {
                 ui.ctx().copy_text(t.title.clone());
                 ui.close();
             }
-            if menu_item(ui, icon::PUSH_PIN, if t.pinned { "Unpin" } else { "Pin to top" }, "", p().text).clicked() {
+            if t.snooze.is_none() && menu_item(ui, icon::PUSH_PIN, if t.pinned { "Unpin" } else { "Pin to top" }, "", p().text).clicked() {
                 self.pinned_at = Some((t.id.clone(), Instant::now()));
                 let pinned = !t.pinned;
                 for id in pair_ids(t, &list.threads) {
@@ -1568,10 +2032,11 @@ impl App {
             if menu_item(ui, eye_icon, unread_label, "", p().text).clicked() {
                 if unread {
                     self.seen_turn.insert(t.id.clone(), t.turn);
+                    self.core.mark_seen(&t.id);
                 } else {
                     self.seen_turn.remove(&t.id);
+                    self.core.set_thread(&t.id, |t| t.unread = true);
                 }
-                self.core.set_thread(&t.id, |t| if unread { t.mark_read() } else { t.unread = true });
                 ui.close();
             }
             let (bell_icon, mute_label) = if t.muted { (icon::BELL, "Unmute notifications") } else { (icon::BELL_SLASH, "Mute notifications") };
@@ -1579,7 +2044,17 @@ impl App {
                 self.core.set_thread(&t.id, |t| t.muted = !t.muted);
                 ui.close();
             }
-            if !t.settled && !t.busy() && working + waiting == 0 {
+            if beside::can_open(t) && menu_item(ui, icon::SQUARE_SPLIT_HORIZONTAL, "Open beside", "", p().text).clicked() {
+                self.open_beside(&t.id);
+                ui.close();
+            }
+            if popout::can_pop(t) && menu_item(ui, icon::PICTURE_IN_PICTURE, "Pop out", "", p().text).clicked() {
+                self.pop_out(ui.ctx(), &t.id);
+                ui.close();
+            }
+            self.folder_menu(ui, t, list);
+            self.snooze_menu(ui, t, Some((leave_scope, row_idx, height)));
+            if !t.settled && t.snooze.is_none() && !t.busy() && working + waiting == 0 {
                 self.move_menu(ui, t);
             }
             ui.separator();
@@ -1597,11 +2072,20 @@ impl App {
                 ui.close();
             }
         });
-        if fold {
+        if selected {
+            self.snoozing.open_row = Some((leave_scope, row_idx, height));
+        }
+        if wake {
+            self.wake_thread(&t.id);
+            self.uncover(list, t);
+            mark_leaving(ui.ctx(), leave_scope, row_idx, t.title.clone(), height);
+        } else if fold {
             if self.core.set_settled(&t.id, !t.settled) {
                 mark_leaving(ui.ctx(), leave_scope, row_idx, t.title.clone(), height);
                 if !t.settled {
                     self.toast_with_action(format!("Settled “{}”", t.title), "Undo", ToastAction::Unsettle(vec![t.id.clone()]));
+                } else {
+                    self.uncover(list, t);
                 }
             }
         } else if archive {
@@ -1610,14 +2094,18 @@ impl App {
             }
             self.core.set_archived(&t.id, !t.archived);
             if !t.archived {
-                self.toast_with_action(format!("Archived “{}”", t.title), "Undo", ToastAction::Unarchive(t.id.clone()));
+                let held = match t.later.len() {
+                    0 => String::new(),
+                    1 => ". Its waiting message is held".into(),
+                    n => format!(". Its {n} waiting messages are held"),
+                };
+                self.toast_with_action(format!("Archived “{}”{held}", t.title), "Undo", ToastAction::Unarchive(t.id.clone()));
             }
         } else if resp.clicked() {
             self.open_thread(t.project.clone(), t.id.clone());
         }
         if rename {
-            ui.data_mut(|data| data.insert_temp(rename_id, (t.id.clone(), t.title.clone())));
-            ui.memory_mut(|memory| memory.request_focus(edit_id));
+            start_rename(ui.ctx(), RENAME, &t.id, t.title.clone());
         }
     }
 }
@@ -1813,6 +2301,384 @@ mod tests {
         assert_eq!(order, [10, 30, 20]);
     }
 
+    struct Stage {
+        app: App,
+        core: Arc<Core>,
+        ctx: egui::Context,
+        time: f64,
+        step: f64,
+        dir: Arc<crate::core::tests::TestDir>,
+    }
+
+    impl Stage {
+        fn new() -> Self {
+            let dir = crate::core::tests::TestDir::new();
+            let store = crate::store::Store::open(dir.0.join("data"));
+            let lock = store.lock().unwrap();
+            let core = Core::new(store, || {});
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            Self { app: App::new(core.clone(), lock, Default::default()), core, ctx, time: 0.0, step: 0.4, dir }
+        }
+
+        fn project(&self, name: &str) -> String {
+            let path = self.dir.0.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            self.core.open_project(&path.to_string_lossy())
+        }
+
+        fn thread(&self, project: &str, title: &str) -> String {
+            let id = self.core.new_thread(project, Provider::Claude, "default", None);
+            self.core.rename(&id, title);
+            id
+        }
+
+        fn frame(&mut self, modifiers: egui::Modifiers, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+            self.time += self.step;
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 1400.0)));
+            let input = egui::RawInput { screen_rect, time: Some(self.time), modifiers, events, ..Default::default() };
+            let app = &mut self.app;
+            let output = self.ctx.run_ui(input, |ui| {
+                app.shortcuts(ui);
+                app.sidebar(ui);
+            });
+            output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos + t.galley.size() / 2.0)),
+                _ => None,
+            }).collect()
+        }
+
+        fn rest(&mut self) -> Vec<(String, egui::Pos2)> {
+            (0..3).for_each(|_| drop(self.frame(Default::default(), vec![])));
+            self.frame(Default::default(), vec![])
+        }
+
+        fn titles(&mut self) -> Vec<String> {
+            let known: HashSet<String> = self.core.lock().threads.iter().map(|t| t.title.clone()).collect();
+            let mut shown = self.rest();
+            shown.retain(|(text, _)| known.contains(text));
+            shown.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+            shown.into_iter().map(|(text, _)| text).collect()
+        }
+    }
+
+    fn place_of(shown: &[(String, egui::Pos2)], text: &str) -> egui::Pos2 {
+        shown.iter().find(|(s, _)| s == text).unwrap_or_else(|| panic!("{text}: {shown:?}")).1
+    }
+
+    #[test]
+    fn threads_without_a_project_get_a_group_only_when_there_are_some() {
+        let mut stage = Stage::new();
+        let project = stage.project("campus");
+        stage.thread(&project, "Campus work");
+        let group = |stage: &mut Stage| stage.rest().iter().any(|(text, _)| text == NO_PROJECT);
+        assert!(!group(&mut stage));
+        let captain = stage.thread("", "A walled job");
+        stage.core.edit(&captain, |t| t.walled = true);
+        assert!(!group(&mut stage), "a captain's job is not a question");
+        let id = stage.core.new_chat(Provider::Claude, "default");
+        stage.core.rename(&id, "Why is the sky blue");
+        assert!(group(&mut stage));
+        assert!(stage.titles().contains(&"Why is the sky blue".to_string()));
+        stage.app.show_project(Some(project));
+        assert!(!group(&mut stage), "a single project shows only its own threads");
+        stage.app.show_project(Some(String::new()));
+        assert_eq!(stage.titles(), ["Why is the sky blue"], "the No project folder shows only its own threads");
+        stage.app.new_thread_on_show();
+        assert!(stage.app.no_project(), "a new thread starts where the list is");
+        stage.core.set_settled(&id, true);
+        assert!(group(&mut stage), "the open folder stays when it is empty");
+    }
+
+    #[test]
+    fn a_draft_follows_the_picked_project_and_back() {
+        let mut stage = Stage::new();
+        let project = stage.project("campus");
+        stage.app.project = Some(project.clone());
+        stage.app.new_thread();
+        stage.app.sync_draft();
+        stage.app.draft = "why is the sky blue".into();
+        stage.app.start_in(String::new());
+        assert_eq!((stage.app.project.as_deref(), stage.app.draft.as_str()), (Some(""), "why is the sky blue"));
+        assert!(stage.app.no_project() && !stage.app.can_copy());
+        stage.app.sync_draft();
+        assert_eq!(stage.app.project.as_deref(), Some(""), "the choice stays while writing");
+        stage.app.start_in(project.clone());
+        assert_eq!((stage.app.project.as_ref(), stage.app.draft.as_str()), (Some(&project), "why is the sky blue"));
+        stage.app.ask_without_project();
+        stage.app.sync_draft();
+        assert_eq!(stage.app.draft, "", "the text moved, it was not copied");
+        stage.app.new_thread();
+        assert_eq!(stage.app.project, Some(project), "a plain new thread goes back to a project");
+    }
+
+    #[test]
+    fn the_drawing_and_the_next_thread_keys_follow_one_order() {
+        let mut stage = Stage::new();
+        let project = stage.project("campus");
+        let ids: Vec<String> = ["One", "Two", "Three", "Four"].iter().map(|title| stage.thread(&project, title)).collect();
+        stage.core.set_thread(&ids[0], |t| t.pinned = true);
+        assert!(stage.core.set_settled(&ids[2], true));
+        let want = ["One", "Four", "Two"];
+        assert_eq!(stage.titles(), want);
+        let list = stage.app.sidebar_list();
+        let sections = stage.app.rows(&list, None, "", &Default::default());
+        assert_eq!(sections.of(&project).unwrap().threads().iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), want);
+        (stage.app.project, stage.app.thread) = (Some(project), Some(ids[0].clone()));
+        let (app, mut walked) = (&mut stage.app, vec![]);
+        let _ = stage.ctx.run_ui(Default::default(), |ui| {
+            walked.clear();
+            for _ in 0..3 {
+                app.cycle_thread(ui, false);
+                walked.push(app.thread.clone().unwrap());
+            }
+        });
+        assert_eq!(walked, [ids[3].clone(), ids[1].clone(), ids[0].clone()]);
+    }
+
+    #[test]
+    fn holding_command_numbers_the_rows_and_a_digit_opens_the_numbered_one() {
+        let mut stage = Stage::new();
+        let (campus, notes) = (stage.project("campus"), stage.project("notes"));
+        let ids: Vec<String> = ["One", "Two"].iter().map(|title| stage.thread(&campus, title)).collect();
+        let read = stage.thread(&notes, "Read");
+        stage.rest();
+        let cmd = egui::Modifiers::COMMAND;
+        let digit = |key| [true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: cmd }).to_vec();
+        let caps = |shown: &[(String, egui::Pos2)]| shown.iter().filter(|(text, _)| text.starts_with('⌘') && text.ends_with(|c: char| c.is_ascii_digit())).cloned().collect::<Vec<_>>();
+        assert!(caps(&stage.frame(cmd, vec![])).is_empty(), "a quick ⌘ shows nothing");
+        let shown = stage.frame(cmd, vec![]);
+        let numbers = caps(&shown);
+        assert_eq!(numbers.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), ["⌘1", "⌘2", "⌘3"]);
+        for ((_, at), title) in numbers.iter().zip(["Two", "One", "Read"]) {
+            assert!((at.y - place_of(&shown, title).y).abs() < 6.0, "{title}");
+        }
+        stage.core.set_thread(&ids[0], |t| t.pinned = true);
+        stage.frame(cmd, digit(Key::Num3));
+        assert_eq!(stage.app.thread.as_ref(), Some(&read));
+        stage.frame(cmd, digit(Key::Num1));
+        assert_eq!(stage.app.thread.as_ref(), Some(&ids[1]), "the order waits until ⌘ is let go");
+        assert!(caps(&stage.rest()).is_empty());
+        stage.frame(cmd, digit(Key::Num1));
+        assert_eq!(stage.app.thread.as_ref(), Some(&ids[0]), "a quick press needs no numbers");
+
+        stage.app.show_shortcuts = true;
+        stage.frame(cmd, digit(Key::Num3));
+        assert_eq!(stage.app.thread.as_ref(), Some(&ids[0]));
+        stage.app.show_shortcuts = false;
+        egui::Popup::open_id(&stage.ctx, egui::Id::new("model-menu"));
+        stage.frame(cmd, digit(Key::Num3));
+        assert_eq!(stage.app.thread.as_ref(), Some(&ids[0]), "an open menu keeps its own numbers");
+    }
+
+    #[test]
+    fn one_click_folds_every_project_and_a_restart_keeps_them_folded() {
+        let mut stage = Stage::new();
+        let (campus, notes) = (stage.project("campus"), stage.project("notes"));
+        let id = stage.thread(&campus, "One");
+        stage.thread(&notes, "Two");
+        assert_eq!(stage.titles().len(), 2);
+        let click = |stage: &mut Stage| {
+            let at = stage.app.hot["fold-all"].center();
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            stage.frame(Default::default(), vec![egui::Event::PointerMoved(at), button(true)]);
+            stage.frame(Default::default(), vec![button(false)]);
+        };
+        stage.core.set_folded([notes.clone()].into());
+        click(&mut stage);
+        assert!(stage.titles().is_empty(), "a mixed list folds");
+        let saved = serde_json::to_string(&*stage.core.lock()).unwrap();
+        let again: State = serde_json::from_str(&saved).unwrap();
+        assert_eq!(again.folded, [campus.clone(), notes.clone()].into());
+
+        stage.app.open_thread(campus, id);
+        assert_eq!(stage.titles(), ["One"], "opening a thread opens its project");
+        click(&mut stage);
+        assert!(stage.titles().is_empty(), "the open thread's project folds too");
+        click(&mut stage);
+        assert_eq!(stage.titles().len(), 2);
+    }
+
+    #[test]
+    fn a_folded_project_marks_what_needs_you_inside_it() {
+        let mut stage = Stage::new();
+        let (campus, notes) = (stage.project("campus"), stage.project("notes"));
+        let id = stage.thread(&campus, "One");
+        stage.thread(&notes, "Two");
+        let folder = stage.core.new_folder(&campus, Some(&id)).unwrap();
+        stage.core.close_folder(&folder, true);
+        stage.core.set_folded([campus.clone(), notes.clone()].into());
+        let marks = |stage: &mut Stage, color: Color32| {
+            stage.rest();
+            let app = &mut stage.app;
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 1400.0))), ..Default::default() };
+            let output = stage.ctx.run_ui(input, |ui| app.sidebar(ui));
+            output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.center.x > BAR && c.fill == color)).count()
+        };
+        assert_eq!(marks(&mut stage, p().warn), 0);
+        stage.core.edit(&id, |t| t.status = Status::WaitingApproval);
+        assert_eq!(marks(&mut stage, p().warn), 1);
+        stage.core.edit(&id, |t| t.status = Status::Running);
+        assert_eq!((marks(&mut stage, p().warn), marks(&mut stage, p().running)), (0, 1));
+        stage.core.update(|st| {
+            for project in &mut st.projects {
+                project.holds_repos = project.id == notes;
+                project.parent = (project.id == campus).then(|| notes.clone());
+            }
+        });
+        assert_eq!(marks(&mut stage, p().running), 1, "a repo's threads count for its project");
+    }
+
+    #[test]
+    fn a_thread_brought_back_is_in_sight_in_a_folded_project() {
+        for snoozed in [false, true] {
+            let mut stage = Stage::new();
+            let project = stage.project("campus");
+            let id = stage.thread(&project, "One");
+            let folder = stage.core.new_folder(&project, Some(&id)).unwrap();
+            stage.core.close_folder(&folder, true);
+            stage.core.set_folded([project].into());
+            if snoozed {
+                assert!(stage.core.snooze(&id, crate::core::unix_now() + 3600));
+            } else {
+                assert!(stage.core.set_settled(&id, true));
+            }
+            stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new(if snoozed { SNOOZED } else { SETTLED }), true));
+            let row = place_of(&stage.rest(), "One");
+            stage.step = 1.0 / 60.0;
+            for _ in 0..15 {
+                stage.frame(Default::default(), vec![egui::Event::PointerMoved(row)]);
+            }
+            let shown = stage.frame(Default::default(), vec![egui::Event::PointerMoved(row)]);
+            let at = place_of(&shown, if snoozed { icon::ALARM } else { icon::ARROW_COUNTER_CLOCKWISE });
+            stage.frame(Default::default(), vec![egui::Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                stage.frame(Default::default(), vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+            }
+            stage.step = 0.4;
+            let list = stage.app.sidebar_list();
+            let back = list.get(&id).unwrap();
+            assert!(!back.settled && back.snooze.is_none());
+            assert_eq!(stage.titles(), ["One"], "snoozed: {snoozed}");
+        }
+    }
+
+    #[test]
+    fn a_moved_thread_opens_the_folded_project_it_lands_in() {
+        let mut stage = Stage::new();
+        let (campus, notes) = (stage.project("campus"), stage.project("notes"));
+        let id = stage.thread(&campus, "One");
+        stage.core.set_folded([notes.clone()].into());
+        let moved = stage.core.move_thread(&id, &notes);
+        assert!(moved.is_ok());
+        stage.app.move_job = Some(Arc::new(Mutex::new(Some(moved))));
+        stage.app.take_move();
+        assert_eq!(stage.titles(), ["One"]);
+    }
+
+    #[test]
+    fn a_snoozed_thread_waits_in_its_own_list_and_returns_to_its_place() {
+        let mut stage = Stage::new();
+        let project = stage.project("campus");
+        let ids: Vec<String> = ["One", "Two", "Three"].iter().map(|title| stage.thread(&project, title)).collect();
+        stage.core.set_thread(&ids[1], |t| (t.pinned, t.unread) = (true, true));
+        assert_eq!(stage.titles(), ["Two", "Three", "One"]);
+        let now = crate::core::unix_now();
+        assert!(stage.core.snooze(&ids[1], now + 7200) && stage.core.snooze(&ids[2], now + 3600));
+        assert_eq!(stage.titles(), ["One"]);
+        place_of(&stage.rest(), "Snoozed");
+        let list = stage.app.sidebar_list();
+        assert!(stage.app.news(&list).is_empty());
+        stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new(SNOOZED), true));
+        assert_eq!(stage.titles(), ["One", "Three", "Two"], "the next one due is first, and each is drawn once");
+        let shown = stage.rest();
+        place_of(&shown, &crate::core::snooze::short_label(now, now + 3600));
+        assert_eq!(stage.app.jump.rows, [ids[0].clone()]);
+
+        stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new(FILTER), "two".to_string()));
+        assert_eq!(stage.titles(), ["Two"]);
+        assert!(stage.app.jump.rows.is_empty());
+        stage.ctx.data_mut(|d| d.remove::<String>(egui::Id::new(FILTER)));
+
+        stage.core.wake_due(now + 7200, false);
+        assert_eq!(stage.titles(), ["Two", "Three", "One"]);
+    }
+
+    #[test]
+    fn a_thread_in_a_folder_is_drawn_once_and_pins_snoozes_and_settling_come_first() {
+        let mut stage = Stage::new();
+        let project = stage.project("campus");
+        let ids: Vec<String> = ["One", "Two", "Three", "Four"].iter().map(|title| stage.thread(&project, title)).collect();
+        assert_eq!(stage.titles(), ["Four", "Three", "Two", "One"]);
+        let later = stage.core.new_folder(&project, None).unwrap();
+        stage.core.rename_folder(&later, "Later ideas");
+        place_of(&stage.rest(), "No threads");
+        for id in &ids[..2] {
+            stage.core.file_thread(id, Some(&later)).unwrap();
+        }
+        let inside = ["Two", "One", "Four", "Three"];
+        assert_eq!(stage.titles(), inside);
+        let walk = |stage: &mut Stage| {
+            let list = stage.app.sidebar_list();
+            stage.app.rows(&list, None, "", &Default::default()).of(&project).unwrap().threads().iter().map(|t| t.title.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(walk(&mut stage), inside);
+
+        stage.core.set_thread(&ids[0], |t| t.pinned = true);
+        assert_eq!(stage.titles(), ["One", "Two", "Four", "Three"]);
+        stage.core.set_thread(&ids[0], |t| t.pinned = false);
+        let now = crate::core::unix_now();
+        assert!(stage.core.snooze(&ids[0], now + 3600));
+        assert_eq!(stage.titles(), ["Two", "Four", "Three"]);
+        assert!(stage.core.unsnooze(&ids[0]) && stage.core.set_settled(&ids[0], true));
+        assert_eq!(stage.titles(), ["Two", "Four", "Three"]);
+        stage.core.set_settled(&ids[0], false);
+        assert_eq!(stage.titles(), inside, "each returns to its folder");
+
+        stage.app.open_thread(project.clone(), ids[1].clone());
+        stage.rest();
+        stage.core.close_folder(&later, true);
+        assert_eq!(stage.titles(), ["Two", "Four", "Three"], "the open thread stays in sight");
+        assert_eq!((walk(&mut stage).len(), stage.app.jump.rows.len()), (3, 3));
+        stage.app.open_thread(project.clone(), ids[3].clone());
+        assert_eq!(stage.titles(), ["Four", "Three"]);
+        stage.app.open_thread(project.clone(), ids[0].clone());
+        assert_eq!(stage.titles(), inside, "opening a thread opens its folder");
+
+        stage.core.close_folder(&later, true);
+        for (filter, want) in [("later", vec!["Two", "One"]), ("two", vec!["Two"]), ("four", vec!["Four"])] {
+            stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new(FILTER), filter.to_string()));
+            assert_eq!(stage.titles(), want, "{filter}");
+            assert_eq!(stage.rest().iter().any(|(text, _)| text == "Later ideas"), filter != "four", "{filter}");
+        }
+        assert!(stage.core.lock().folder(&later).unwrap().closed, "filtering leaves the folder as it was");
+        stage.ctx.data_mut(|d| d.remove::<String>(egui::Id::new(FILTER)));
+
+        stage.core.remove_folder(&later);
+        assert_eq!(stage.titles(), ["Four", "Three", "Two", "One"]);
+    }
+
+    #[test]
+    fn a_new_folder_waits_for_its_name_and_a_click_folds_it() {
+        let mut stage = Stage::new();
+        let project = stage.project("campus");
+        let id = stage.thread(&project, "One");
+        stage.rest();
+        let ctx = stage.ctx.clone();
+        stage.app.start_folder(&ctx, &project, Some(&id));
+        stage.frame(Default::default(), vec![]);
+        stage.frame(Default::default(), vec![egui::Event::Text("Later".into())]);
+        stage.frame(Default::default(), vec![egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        let shown = stage.rest();
+        let at = place_of(&shown, "Later");
+        assert!(at.y < place_of(&shown, "One").y);
+        for pressed in [true, false] {
+            stage.frame(Default::default(), vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+        assert!(stage.titles().is_empty());
+        assert!(stage.core.lock().folders[0].closed);
+    }
+
     #[test]
     fn cycling_threads_skips_collapsed_settled_rows() {
         let dir = crate::core::tests::TestDir::new();
@@ -1953,8 +2819,11 @@ mod tests {
         let mut time = 0.0;
         let mut frame = |app: &mut App, events: Vec<egui::Event>| {
             time += 0.4;
-            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 900.0)));
-            let output = ctx.run_ui(egui::RawInput { screen_rect, time: Some(time), events, ..Default::default() }, |ui| app.sidebar(ui));
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0)));
+            let output = ctx.run_ui(egui::RawInput { screen_rect, time: Some(time), events, ..Default::default() }, |ui| {
+                let column = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 900.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| app.sidebar(ui));
+            });
             output.shapes.iter().filter_map(|s| match &s.shape {
                 egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos + t.galley.size() / 2.0)),
                 _ => None,
@@ -2093,11 +2962,33 @@ mod tests {
         ];
         let threads = threads.each_ref();
         assert_eq!(matching_threads(&threads, &[], "bUiLd"), HashSet::from(["root", "worker", "nested"]));
-        let project = Project { id: "p".into(), name: "Acme".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false };
+        let project = Project { id: "p".into(), name: "Acme".into(), path: "/tmp".into(), archived: false, setup: String::new(), cleanup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default(), stack: None };
         assert_eq!(matching_threads(&threads, &[project], "acm").len(), 4);
     }
 
 
+
+    #[test]
+    fn deleting_a_chat_waits_for_its_file_count() {
+        let mut stage = Stage::new();
+        let id = stage.core.new_chat(Provider::Claude, "default");
+        let delete = egui::Id::new(DELETE);
+        let count = Job::default();
+        stage.app.left_files = Some((id.clone(), count.clone()));
+        stage.ctx.data_mut(|d| d.insert_temp(delete, id.clone()));
+        let enter = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        for (result, words) in [(None, "Counting"), (Some(Err(())), "Couldn't count")] {
+            *count.lock().unwrap() = result;
+            assert!(stage.rest().iter().any(|(text, _)| text.contains(words)));
+            stage.frame(Default::default(), vec![enter(true)]);
+            assert!(matches!(stage.ctx.data(|d| d.get_temp::<Phase>(delete.with("phase"))), Some(Phase::Ask)));
+            stage.frame(Default::default(), vec![enter(false)]);
+        }
+        *count.lock().unwrap() = Some(Ok(2));
+        assert!(stage.rest().iter().any(|(text, _)| text.contains("2 files are deleted too")));
+        assert!(dismiss_guarded_modal(&stage.ctx, delete));
+        assert!(stage.core.lock().thread(&id).is_some());
+    }
 
     #[test]
     fn enter_confirms_a_delete_only_after_the_dialog_is_up_and_never_forces_it() {
@@ -2112,7 +3003,7 @@ mod tests {
         let enter = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
         let frame = |events: Vec<egui::Event>| {
             let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                guarded_modal(ui.ctx(), egui::Id::new("confirm"), "Delete?", "Body", "Delete", run.clone());
+                guarded_modal(ui.ctx(), egui::Id::new("confirm"), "Delete?", "Body", "Delete", true, run.clone());
             });
         };
         frame(vec![enter(true)]);
@@ -2172,6 +3063,18 @@ mod tests {
         assert_eq!(follow(&mut app, &web, Some(&ask)), Some(main.clone()), "the chosen project follows an opened thread");
         app.show_project(Some(solo.clone()));
         assert_eq!(follow(&mut app, &web, Some(&ask)), Some(solo.clone()), "looking at another project is not undone");
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for _ in 0..3 {
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 900.0)));
+            app.hot.clear();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| app.sidebar(ui));
+            out.textures_delta.clear();
+        }
+        assert!(app.bar.is_some() && app.hot.contains_key("new-captain"), "captains show in every project");
+        assert_eq!(follow(&mut app, "", Some(&captain)), Some(solo.clone()), "opening a captain keeps the project on show");
+        follow(&mut app, &web, Some(&ask));
+        app.show_project(Some(solo.clone()));
         app.new_thread();
         assert_eq!(app.project.as_deref(), Some(web.as_str()), "work started from a repo's own page stays in that repo");
         app.new_thread_on_show();

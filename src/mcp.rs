@@ -7,7 +7,7 @@ use crate::core::{Core, JOB_PREFIX, TurnStart, sealed, setup_failure, transient,
 use crate::computer;
 use crate::graph;
 use crate::state::*;
-use rquickjs::{Context, Function, Runtime};
+use rquickjs::{Context, Function, Promise, Runtime};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -90,10 +90,14 @@ impl Endpoint {
     }
 
     /// Write this thread's Claude MCP config (leo) to a 0600 file and return its path.
-    pub fn claude_config_file(&self, thread: &str) -> Result<std::path::PathBuf, String> {
+    pub fn claude_config_file(&self, thread: &str, tools: &[crate::tools::Ready]) -> Result<std::path::PathBuf, String> {
         let leo = json!({"type": "http", "url": self.url(), "headers": self.fresh_headers(thread), "timeout": RUN_LIMIT.as_millis() as u64 + 300_000});
         let path = self.dir.join(format!("{thread}.json"));
-        write_private(&self.dir, &path, &claude_mcp_json(leo))?;
+        let mut config = claude_mcp_json(leo);
+        for tool in tools {
+            config["mcpServers"][&tool.name] = tool.claude();
+        }
+        write_private(&self.dir, &path, &config)?;
         Ok(path)
     }
 
@@ -225,10 +229,10 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
             "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "leo", "version": env!("CARGO_PKG_VERSION")},
-            "instructions": if core.lock().thread(thread).is_some_and(Thread::is_worker) {
-                "Use leo_run for project queries and context usage."
-            } else {
-                "Use leo_run to hand self-contained subtasks to worker agents in parallel; one script can delegate, wait and summarize."
+            "instructions": match core.lock().thread(thread) {
+                Some(t) if t.is_worker() => "Use leo_run for project queries and context usage.",
+                Some(t) if is_home(t) => "Use leo_run to run tasks in projects with leo.captains and to keep your memory.",
+                _ => "Use leo_run to hand self-contained subtasks to worker agents in parallel; one script can delegate, wait and summarize.",
             },
         })),
         "ping" => Ok(json!({})),
@@ -238,15 +242,21 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
             let auto = t.is_some_and(|t| t.auto);
             let mut settings = st.settings.clone();
             settings.task_routing |= auto;
-            let mut tool = tool_definition(&settings, t.is_some_and(Thread::is_worker));
+            let home = t.is_some_and(is_home);
+            let mut tool = tool_definition(&settings, home || t.is_some_and(Thread::is_worker));
+            if home && let Some(api) = tool["description"].as_str() {
+                tool["description"] = api.replace(REPORT_API, "").into();
+                tool["_meta"]["anthropic/alwaysLoad"] = true.into();
+            }
             // Auto's main agent runs a mid model, so hard work has to be able to go above it.
             if auto && let Some(api) = tool["description"].as_str() {
                 tool["description"] = api.replace(TIER_CAP, "Tier large may run a stronger model than yours: give it the hard work.").into();
             }
             let captain_api = t.and_then(|t| if is_chief(t) { Some(CHIEF_API) } else { is_home(t).then_some(HOME_API) });
             let journal_api = t.filter(|t| State::is_captain_lead(t)).map(|_| JOURNAL_API);
-            let project_api = t.filter(|t| in_group(&st, t) && !crate::core::from_fork(&st, thread)).map(|_| PROJECT_API);
-            for extra in captain_api.into_iter().chain(journal_api).chain(project_api) {
+            let project_api = t.filter(|t| in_group(&st, t) && st.holds_repos(st.main_project(&t.project)) && !crate::core::from_fork(&st, thread)).map(|_| PROJECT_API);
+            let peers_api = t.filter(|t| crate::core::peers::meets(&st, t) && !crate::core::from_fork(&st, thread)).map(|_| if project_api.is_some() { SEND_API } else { PEERS_API });
+            for extra in captain_api.into_iter().chain(journal_api).chain(project_api).chain(peers_api) {
                 if let Some(api) = tool["description"].as_str() {
                     tool["description"] = format!("{api}\n\n{extra}").into();
                 }
@@ -255,7 +265,12 @@ pub fn handle(core: &Arc<Core>, thread: &str, msg: &Value) -> Option<Value> {
         }
         "tools/call" if msg["params"]["name"] == "leo_run" => {
             let code = msg["params"]["arguments"]["code"].as_str().unwrap_or_default();
-            Ok(match run(core, thread, code) {
+            let ran = if code.trim().is_empty() {
+                Err("leo_run needs code: a JavaScript function body, such as `return leo.map()`.".into())
+            } else {
+                run(core, thread, code)
+            };
+            Ok(match ran {
                 Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
                 Err(e) => json!({"content": [{"type": "text", "text": e}], "isError": true}),
             })
@@ -294,7 +309,7 @@ declare function print(...values: unknown[]): void;"#;
 const CONTEXT_API: &str = r#"  /** Consider collapsing only once usage reaches 85%; originals stay retrievable with leo.context.get(tag). */
   context: {
     usage(): { tokens: number; window: number; percent: number };
-    events(from?: number | string, to?: number | string): { tag: string; kind: string; chars: number; preview: string }[]; // inclusive, up to 200 events
+    events(from?: number | string, to?: number | string): { tag: string; kind: string; chars: number; preview: string }[]; // inclusive, max 200; -9: last 9
     collapse(from: number | string, to: number | string, summary: string): string; // returns "from..to"; after this call returns, leo restarts the turn with your summary
     get(tag: string): string; // original event or inclusive range, up to 20,000 characters
   };
@@ -315,9 +330,9 @@ const WORKER_CONTROL_API: &str = r#"  status(id: string): Result;
    *  own git worktree and branch (see branch on its Result), for parallel edits;
    *  you merge their branches with git. scout: true makes a read-only
    *  worker (no edits, shell limited to ls, cat, rg, grep, head, tail, wc, find, git status/log/diff/show).
-   *  profile: "name" applies a preset from Settings > Agents. connectors: true adds the user's MCP servers.
+   *  {profile_hint}connectors: true adds the user's MCP servers.
    *  {provider_hint} */
-  delegate(o: { task: string;{tier_option} key?: string; isolate?: boolean; scout?: boolean; pack?: boolean; profile?: string; connectors?: boolean{provider_option} }): string;
+  delegate(o: { task: string;{tier_option} key?: string; isolate?: boolean; scout?: boolean; pack?: boolean;{profile_option} connectors?: boolean{provider_option} }): string;
   /** Block until the worker finishes, reports (see reports on its Result; wait again for the rest), needs a newly reported approval, or `seconds` pass.
    *  The default is 600 seconds, limited by the remaining tool deadline.
    *  With {format: "json"}, json holds the worker's final text parsed as JSON when it parses. */
@@ -338,11 +353,11 @@ const REPORT_API: &str = r#"  /** Tell your lead something to act on before you 
   report(text: string): void;
 "#;
 
-const COMPUTER_API: &str = r#"  /** Use this Mac (Settings > Agents > Let agents use this Mac). screenshot() saves a PNG of the main display; look at it with your image tool (Read or view_image).
+const COMPUTER_API: &str = r#"  /** Use this Mac (Settings > Agents > Let agents use this Mac). screenshot() saves a PNG of the main display; look at it with Read, view_image, read_file or view.
    *  x, y are screen points from the top-left: screenshot pixels / scale. scroll is in lines, positive dy scrolls down. key takes "cmd+shift+t", "return", "escape", "tab", "up", "a". */
   computer: { screenshot(): { path: string; width: number; height: number; scale: number }; click(x: number, y: number, o?: { button?: "left" | "right"; double?: boolean }): void; move(x: number, y: number): void; scroll(dx: number, dy: number): void; type(text: string): void; key(combo: string): void };"#;
 
-const WORKER_RESULT_API: &str = r#"type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; reports?: string[]; diff_stat?: string; added_lines?: number; removed_lines?: number; added_symbols?: string[]; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated" | "learned"; tier_capped?: { asked: string; ran: string }; model_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
+const WORKER_RESULT_API: &str = r#"type Result = { id: string; name: string; status: "running" | "waiting_approval" | "stopping" | "done" | "failed" | "cancelled"; final: string | null; needs?: string; retryable: boolean; branch?: string; dirty?: boolean; ahead?: number; json?: unknown; touched: string[]; overlaps: { path: string; with: string }[]; reports?: string[]; diff_stat?: string; added_lines?: number; removed_lines?: number; added_symbols?: string[]; pack_files?: string[]; tier_source?: "explicit" | "suggested" | "escalated" | "learned"; tier_capped?: { asked: string; ran: string }; model_capped?: { asked: string; ran: string }; predicted_overlap?: { path: string; with: string }[]; suggestion?: string; plan?: { done: number; total: number }; confidence?: number[]; spike?: boolean };
 // confidence and spike: the worker's `confidence: N` trail and whether it jumped without a check; a first value under 60 adds "verify" to suggestion.
 // plan (workers that keep a todo plan): steps done of total; a finished worker with open steps may have quit early.
 // dirty and ahead (isolated workers that finished): uncommitted changes in the worktree, and commits not yet in the project's HEAD.
@@ -357,7 +372,7 @@ leo.captains: {
   /** Give a captain (id, name, or "me" for yourself) a task. project is required when its project is null or it is you, and must be one the user named in their last message. State the objective, scope and acceptance check. At most 8 per user message. Publishing from these tasks asks the user. size picks the model for a project task, never above your own: small for lookups, test runs and small edits; medium for ordinary changes; large (your own model) for reviews, debugging and design. */
   send(id: string, task: string, project?: string, size?: "small" | "medium" | "large"): string;
   /** Block until that captain's task is idle, needs the user, or `seconds` pass. last is the task's report. */
-  wait(id: string, seconds?: number, project?: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
+  wait(id: string, seconds?: number, project?: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null; needs?: string };
   /** Stop a task you sent that is still running, when the user asks or it is no longer needed. */
   stop(id: string, project?: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
   /** Suggest a new captain. Only this call records the suggestion: writing it in your reply does nothing. Nothing is created until the user clicks it in their Captains list. */
@@ -370,7 +385,7 @@ leo.captains: {
   /** Run a task in a project. project must be one the user named in their last message; if several are open and they named none, ask. State the objective, scope and acceptance check. At most 8 per user message. Publishing from these tasks asks the user. size picks the model, never above your own: small for lookups, test runs and small edits; medium for ordinary changes; large (your own model) for reviews, debugging and design. */
   send(id: "me", task: string, project: string, size?: "small" | "medium" | "large"): string;
   /** Block until that task is idle, needs the user, or `seconds` pass. last is the task's report. */
-  wait(id: "me", seconds: number, project: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
+  wait(id: "me", seconds: number, project: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null; needs?: string };
   /** Stop a task you sent that is still running, when the user asks or it is no longer needed. */
   stop(id: "me", project: string): { status: "idle" | "working" | "needs_user" | "failed"; last: string | null };
 };"#;
@@ -395,11 +410,16 @@ const PROJECT_API: &str = r#"This project holds several Git repositories, so you
 };
 delegate also takes repo: "name", which runs the worker in that repository; with isolate: true it gets its own branch there."#;
 
+const SEND_API: &str = "leo.project.send(id: string, text: string): string gives a thread's agent one note.";
+
+const PEERS_API: &str = "leo.project: this project's other threads. threads(): { id, title, status, branch, touched }[]; read(id): also asked, answer, folder; send(id, text): string gives its agent one note.";
+
 const CHIEF_SENDS: usize = 8;
 const LIST_REPORT: usize = 1500;
 const WAIT_REPORT: usize = 12_000;
 const ASKED: &str = "Asked ";
 const JOB_CARD: &str = "job · ";
+const NEEDS_CHARS: usize = 300;
 const PROPOSALS: usize = 4;
 const GROUP_THREADS: usize = 40;
 
@@ -455,6 +475,14 @@ fn jobs_of(st: &State, home: &str) -> Vec<Value> {
         .collect()
 }
 
+fn needs(t: &Thread) -> Option<String> {
+    let pending = t.items.iter().rev().filter(|_| t.status == Status::WaitingApproval && !t.fixing());
+    let asked = pending.into_iter().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. }))?;
+    let detail = asked.questions().map(|all| all.into_iter().map(|q| q.question).collect::<Vec<_>>().join(" ")).unwrap_or_else(|| asked.detail.clone());
+    let what: String = format!("{}: {detail}", asked.text).chars().take(NEEDS_CHARS).collect();
+    Some(format!("Only the user can answer this, in leo. Tell them, and end your turn if nothing else is left. {what}"))
+}
+
 fn captain_state(t: &Thread, most: usize) -> Value {
     let status = if t.status == Status::WaitingApproval {
         "needs_user"
@@ -471,7 +499,11 @@ fn captain_state(t: &Thread, most: usize) -> Value {
         Some((end, _)) => format!("{}\n… cut: {} more characters", &s[..end], s[end..].chars().count()),
         None => s.to_string(),
     });
-    json!({"status": status, "last": last})
+    let mut state = json!({"status": status, "last": last});
+    if let Some(needs) = needs(t) {
+        state["needs"] = needs.into();
+    }
+    state
 }
 
 fn one_line<'a>(v: &'a Value, key: &str, max: usize) -> Result<&'a str, String> {
@@ -483,11 +515,11 @@ fn one_line<'a>(v: &'a Value, key: &str, max: usize) -> Result<&'a str, String> 
 }
 
 fn in_group(st: &State, t: &Thread) -> bool {
-    !t.walled && !t.fixing() && st.holds_repos(st.main_project(&t.project))
+    !t.walled && !t.fixing() && !t.scout && (st.holds_repos(st.main_project(&t.project)) || crate::core::peers::meets(st, t))
 }
 
 fn project_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
-    let alone = "this thread's project is a single repository";
+    let alone = "this thread works apart from the project's other threads";
     if core.runs_foreign_code(thread) {
         return Err("this thread runs code from a fork, so it stays apart from the other threads".into());
     }
@@ -502,14 +534,14 @@ fn project_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
         let t = st.thread(thread).filter(|t| in_group(&st, t)).ok_or(alone)?;
         let main = st.main_project(&t.project).to_string();
         let listed: Vec<String> = st.threads.iter()
-            .filter(|o| o.id != thread && t.parent.as_deref() != Some(&o.id) && !o.archived && o.parent.is_none() && !o.is_side_chat() && in_group(&st, o) && st.main_project(&o.project) == main)
+            .filter(|o| o.id != thread && (t.pair.is_none() || o.pair != t.pair) && t.parent.as_deref() != Some(&o.id) && !o.archived && o.parent.is_none() && !o.is_side_chat() && in_group(&st, o) && st.main_project(&o.project) == main)
             .map(|o| o.id.clone()).collect();
         (main, listed)
     };
     let row = |st: &State, t: &Thread| {
         let repo = st.project(&t.project).map(|p| p.name.clone());
         let touched: Vec<_> = t.touched_paths.iter().take(TOUCHED_CAP).collect();
-        json!({"id": t.id, "title": t.title, "repo": repo, "status": state(t), "branch": st.own_worktree(t).map(|cwd| st.branch_of(cwd)), "touched": touched})
+        json!({"id": t.id, "title": crate::memory::hide_secrets(&t.title, "[hidden]", &|_| false), "repo": repo, "status": state(t), "branch": st.own_worktree(t).map(|cwd| st.branch_of(cwd)), "touched": touched})
     };
     match v["op"].as_str().unwrap_or_default() {
         "repos" => {
@@ -537,11 +569,12 @@ fn project_call(core: &Core, thread: &str, v: &Value) -> Result<Value, String> {
             let t = st.thread(id).filter(|t| in_group(&st, t)).ok_or("that thread is gone")?;
             let asked = t.items.iter().rev().find(|i| i.kind == Kind::User && i.detail.is_empty()).map(|i| crate::state::truncate(&crate::github::shown(&i.text), 2000));
             let mut out = row(&st, t);
-            out["asked"] = json!(asked);
-            out["answer"] = json!(t.final_text.as_deref().map(|text| crate::state::truncate(text, 6000)));
+            out["asked"] = json!(asked.map(|text| crate::remote::masked(&[], &text)));
+            out["answer"] = json!(t.final_text.as_deref().map(|text| crate::remote::masked(&[], &crate::state::truncate(text, 6000))));
             out["folder"] = thread_dir(&st, t).into();
             Ok(out)
         }
+        "send" => core.message_peer(thread, v["id"].as_str().unwrap_or_default(), v["text"].as_str().unwrap_or_default()).map(Value::from),
         _ => Err("unknown project operation".into()),
     }
 }
@@ -765,7 +798,13 @@ pub(crate) fn tool_definition(settings: &Settings, worker: bool) -> Value {
    *  task is mostly the same as a failed or spiked worker's (tier_source: "escalated"). Workers never run above your own model (tier_capped on the Result
    *  says when leo lowered one); one scout at a time may go one tier higher, as an advisor for review or research."#, r#" tier?: "small" | "medium" | "large";"#)
     } else {
-        ("Workers inherit your provider, model and effort. Profiles can supply instructions and read-only access. Verify each result.", "")
+        ("Workers inherit your provider, model and effort. Verify each result.", "")
+    };
+    let profiles: Vec<String> = settings.profiles.iter().map(|p| format!("{:?}", p.name)).collect();
+    let (profile_option, profile_hint) = if profiles.is_empty() {
+        (String::new(), "")
+    } else {
+        (format!(" profile?: {};", profiles.join(" | ")), "profile applies a preset from Settings > Agents (instructions, read-only access). ")
     };
     let context = if settings.agent_context {
         CONTEXT_API
@@ -781,14 +820,16 @@ pub(crate) fn tool_definition(settings: &Settings, worker: bool) -> Value {
         .replace("{provider_option}", &option)
         .replace("{provider_hint}", hint)
         .replace("{routing}", routing)
-        .replace("{tier_option}", tier_option);
+        .replace("{tier_option}", tier_option)
+        .replace("{profile_hint}", profile_hint)
+        .replace("{profile_option}", &profile_option);
     let (lead, example) = if worker {
         ("Query this project or check context usage. ", "")
     } else {
         (
             "Skip delegation for trivial or single-step tasks. Favor read-heavy delegation over parallel writes. For long jobs, delegate \
              and return the ids, then wait in a later call. Filter and merge results in JavaScript. Check each result's overlaps \
-             before merging workers that edited files. Once you have verified a lasting decision or failure, save it with leo.memory.put. ",
+             before merging workers that edited files. Variables do not last between calls, so return ids. Once you have verified a lasting decision or failure, save it with leo.memory.put. ",
             "\n\nExample:\nconst ids = [\"src/a.rs\", \"src/b.rs\"].map(f => leo.delegate({ task: `List TODOs in ${f} as file:line. Read only that file. The lead will compare the list to rg -n TODO.` }));\n\
              const rs = leo.waitAll(ids);\nreturn rs.map(r => [r.status === \"done\" ? r.final : `${r.id}: ${r.status}`, ...(r.reports ?? [])].join(\"\\n\")).join(\"\\n\");",
         )
@@ -1058,6 +1099,7 @@ fn check_line(task: &str) -> Option<&str> {
     task.lines().map(str::trim).map(|l| l.strip_prefix("- ").unwrap_or(l)).find(|l| {
         ["acceptance:", "check:"].iter().any(|p| l.get(..p.len()).is_some_and(|head| head.eq_ignore_ascii_case(p)))
     })
+    .or_else(|| task[task.find("Acceptance: ")?..].lines().next())
 }
 
 /// What leo adds to a worker's first message besides the pack: its check, and how to report confidence.
@@ -1160,7 +1202,7 @@ fn apply_profile(profile: Option<&Profile>, provider: Option<Provider>, scout: O
 fn find_profile(profiles: &[Profile], name: &str) -> Result<Profile, String> {
     profiles.iter().find(|p| p.name == name).cloned().ok_or_else(|| {
         let names: Vec<_> = profiles.iter().map(|p| p.name.as_str()).collect();
-        format!("unknown profile {name:?}; profiles: {}", if names.is_empty() { "none defined".into() } else { names.join(", ") })
+        format!("unknown profile {name:?}; {}", if names.is_empty() { "none are defined, so leave profile out".into() } else { format!("profiles: {}", names.join(", ")) })
     })
 }
 
@@ -1273,7 +1315,7 @@ fn size_job(core: &Arc<Core>, captain: &str, hand: &str, size: &str, deadline: I
             return Err("that project is still on a smaller task; wait for it, then send this one".into());
         }
     }
-    core.set_model(hand, provider, &model, effort.as_deref());
+    core.set_plain_model(hand, provider, &model, effort.as_deref());
     Ok(())
 }
 
@@ -1294,10 +1336,10 @@ fn delegate(
     deadline: Instant,
 ) -> Result<(String, Vec<String>, Option<TurnStart>), HostError> {
     if task.trim().is_empty() {
-        return Err("task is empty".to_string().into());
+        return Err("task is empty: call leo.delegate({ task: \"what to do, where, and how to check it\" })".to_string().into());
     }
     if task.trim().chars().count() < MIN_TASK {
-        return Err("Task too short to run unattended: say what to change, where, and how to check it.".to_string().into());
+        return Err(format!("Task too short to run unattended: say what to change, where, and how to check it, in at least {MIN_TASK} characters.").into());
     }
     // A side question is read-only, so its workers are too.
     let scout = scout || core.lock().thread(parent).is_some_and(|p| p.scout);
@@ -1408,7 +1450,7 @@ fn delegate(
             }
             // Isolated workers cannot collide with a shared-tree one, so only shared-tree siblings count.
             let siblings: Vec<(String, String)> =
-                st.children(parent).filter(|c| c.busy() && c.project == project_id && st.own_worktree(c).is_none()).map(|c| (c.id.clone(), c.name.clone())).collect();
+                st.children(parent).filter(|c| c.busy() && !c.scout && c.project == project_id && st.own_worktree(c).is_none()).map(|c| (c.id.clone(), c.name.clone())).collect();
             let auto = p.auto;
             let routing = st.settings.task_routing || auto;
             let busy_models: Vec<_> = st.children(parent).filter(|c| routing && c.busy()).map(|c| (c.provider, c.model.clone())).collect();
@@ -1433,6 +1475,13 @@ fn delegate(
         let routed_profile = profile.filter(|p| !fixed && profile_provider(p).is_none_or(|w| w == prov));
         let allowed = |p: Provider, m: &str| {
             lead.is_none_or(|rank| model_rank(core, p, m).is_some_and(|worker| worker <= rank + usize::from(advisor)))
+        };
+        let (model, effort) = match prov {
+            Provider::Agy if !allowed(prov, &model) => {
+                let small = crate::agy::model_for("small", &core.lock().agy_models);
+                if allowed(prov, &small) { (small, effort) } else { (model, effort) }
+            }
+            _ => (model, effort),
         };
         let profile_model = routed_profile.and_then(|p| p.model.as_deref());
         let profile_capped = profile_model.is_some_and(|m| !allowed(prov, m));
@@ -1487,7 +1536,7 @@ fn delegate(
             let packs = coordination.packs.lock().unwrap();
             siblings.into_iter().filter_map(|(id, name)| Some((name, packs.get(&id)?.clone()))).collect()
         };
-        let overlap = if isolate || found.is_empty() { vec![] } else { predict_overlap(&named, &found, &others) };
+        let overlap = if isolate || scout || found.is_empty() { vec![] } else { predict_overlap(&named, &found, &others) };
         let child = core.new_thread(&project, prov, &model, Some(parent));
         let (shared, ask_push, fixing) = core.lock().thread(parent).map_or((None, false, None), |p| (p.cwd.clone(), p.ask_push, p.harness.pull.fixing.clone()));
         core.edit(&child, |t| {
@@ -1606,6 +1655,9 @@ fn result_of(st: &State, id: &str, cap: usize, json: bool) -> Value {
     }
     out["touched"] = json!(touched);
     out["overlaps"] = json!(overlaps(st, t));
+    if let Some(needs) = needs(t).filter(|_| !sealed) {
+        out["needs"] = needs.into();
+    }
     if let Some((done, total)) = t.harness.progress() {
         out["plan"] = json!({"done": done, "total": total});
     }
@@ -1649,7 +1701,12 @@ fn graph_limit(v: &Value) -> usize {
 fn owned_child(core: &Core, parent: &str, id: &str) -> Result<(), String> {
     let st = core.lock();
     let mine = std::iter::successors(st.thread(id), |t| st.thread(t.parent.as_deref()?)).skip(1).any(|t| t.id == parent);
-    if mine { Ok(()) } else { Err(format!("{id} is not one of your workers")) }
+    if mine {
+        return Ok(());
+    }
+    let yours: Vec<_> = st.children(parent).map(|t| format!("{} ({})", t.id, t.name)).collect();
+    let known = if yours.is_empty() { "you have none".into() } else { format!("the latest are {}", yours[yours.len().saturating_sub(10)..].join(", ")) };
+    Err(format!("{id} is not one of your workers; {known}"))
 }
 
 fn wait_timeout(seconds: f64, remaining: Duration) -> Duration {
@@ -1835,22 +1892,23 @@ fn add_worktree_state(core: &Core, results: &mut [Value]) {
     }
 }
 
-fn push_log(logs: &Mutex<Vec<String>>, text: &str) {
+fn push_log(logs: &Mutex<Vec<String>>, cap: usize, text: &str) {
     // The QuickJS heap limit does not cover stored print output.
     let mut logs = logs.lock().unwrap();
     let used: usize = logs.iter().map(|line| line.len() + 1).sum();
-    if used < RETURN_CAP {
-        logs.push(text[..text.floor_char_boundary((RETURN_CAP - used - 1).min(text.len()))].to_string());
+    let room = (cap + 4).saturating_sub(used);
+    if room > 0 {
+        logs.push(text[..text.floor_char_boundary(room.min(text.len()))].to_string());
     }
 }
 
-fn cap_return(mut text: String) -> String {
-    if text.len() > RETURN_CAP {
-        let marker = format!("\n… truncated {} bytes", text.len());
-        let end = text.floor_char_boundary(RETURN_CAP - marker.len());
+fn cap_return(mut text: String, cap: usize) -> String {
+    if text.len() > cap {
+        let marker = |bytes: usize| format!("\n… truncated {bytes} bytes; return less, or filter and slice it in the script");
+        let end = text.floor_char_boundary(cap - marker(text.len()).len());
         let omitted = text.len() - end;
         text.truncate(end);
-        text.push_str(&format!("\n… truncated {omitted} bytes"));
+        text.push_str(&marker(omitted));
     }
     text
 }
@@ -1883,8 +1941,12 @@ fn context_call(core: &Core, thread: &str, turn: Option<u64>, v: &Value) -> Resu
     match op {
         "usage" => Ok(json!({"tokens": t.context_tokens, "window": t.effective_context_window(), "percent": t.context_percent()})),
         "events" => {
-            let from = v.get("from").map(event_index).transpose()?.unwrap_or(t.context.start).max(t.context.start);
-            let to = v.get("to").map(event_index).transpose()?.unwrap_or(usize::MAX);
+            let index = |v: &Value| match v.as_i64() {
+                Some(back @ ..0) => Ok(t.items.len().saturating_sub(back.unsigned_abs() as usize)),
+                _ => event_index(v),
+            };
+            let from = v.get("from").map(index).transpose()?.unwrap_or(t.context.start).max(t.context.start);
+            let to = v.get("to").map(index).transpose()?.unwrap_or(usize::MAX);
             let hidden = under_fix(t);
             let rows: Vec<_> = t.items.iter().enumerate().skip(from).filter(|(i, _)| !hidden[*i]).take(200).take_while(|(i, _)| *i <= to)
                 .map(|(i, item)| json!({"tag": i.to_string(), "kind": item.role(), "chars": item.context_text().count(),
@@ -2075,6 +2137,7 @@ fn run_with(
     let return_cap = Rc::new(Cell::new(RETURN_CAP));
     let collapsed = Rc::new(Cell::new(false));
     let owed: Rc<std::cell::RefCell<Option<String>>> = Rc::default();
+    let started: Rc<std::cell::RefCell<Vec<String>>> = Rc::default();
     let turn = core.lock().thread(thread).map(|t| t.turn);
     ctx.with(|ctx| {
         let g = ctx.globals();
@@ -2135,7 +2198,7 @@ fn run_with(
         )?;
         let (c, t) = (core.clone(), thread.to_string());
         let shared = coordination.clone();
-        let l = logs.clone();
+        let (l, cap, begun) = (logs.clone(), return_cap.clone(), started.clone());
         g.set(
             "__delegate",
             host(Box::new(move |v| {
@@ -2148,7 +2211,11 @@ fn run_with(
                     Some("agy") => Some(Provider::Agy),
                     Some("copilot") => Some(Provider::Copilot),
                     None => None,
-                    Some(p) => return Err(format!("unknown provider {p:?}").into()),
+                    Some(p) => {
+                        let st = c.lock();
+                        let enabled: Vec<_> = Provider::ALL.into_iter().filter(|&p| st.settings.prefs(p).enabled).map(Provider::name).collect();
+                        return Err(format!("unknown provider {p:?}; use one of: {}", enabled.join(", ")).into());
+                    }
                 };
                 let tier = match v.get("tier") {
                     None => None,
@@ -2171,14 +2238,15 @@ fn run_with(
                         t.connectors = !t.walled && !t.fixing();
                     });
                     if late {
-                        push_log(&l, "connectors: this worker started without them and gets them only after it has been idle a while. For tools now, delegate with a new key.");
+                        push_log(&l, cap.get(), "connectors: this worker started without them and gets them only after it has been idle a while. For tools now, delegate with a new key.");
                     }
                 }
                 if let Some(start) = start {
+                    begun.borrow_mut().push(id.clone());
                     launch(&c, &id, start);
                 }
                 for text in notices {
-                    push_log(&l, &text);
+                    push_log(&l, cap.get(), &text);
                 }
                 Ok(Value::from(id))
             })),
@@ -2191,7 +2259,7 @@ fn run_with(
                 let ids = v["ids"]
                     .as_array()
                     .and_then(|ids| ids.iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<Vec<_>>>())
-                    .ok_or_else(|| "worker ids must be strings".to_string())?;
+                    .ok_or_else(|| "leo.wait takes one worker id and leo.waitAll a list of them, each a string".to_string())?;
                 let out = Value::from(wait_ids(&c, &coordination, &t, &ids, v["seconds"].as_f64().unwrap_or(0.0), deadline, v["format"] == "json")?);
                 if ids.len() == 1 {
                     cap.set(cap.get().max(out.to_string().len()));
@@ -2291,9 +2359,13 @@ fn run_with(
                 Ok(json!(graph::dupes(&r()?, min).iter().map(|d| json!({"a": symbol_json(&d.a), "b": symbol_json(&d.b), "score": pct(d.score), "tokens": d.tokens})).collect::<Vec<_>>()))
             })),
         )?;
-        let r = root.clone();
-        g.set("__map", host(Box::new(move |v| Ok(json!(graph::repo_map(&r()?, v.as_u64().map_or(4000, |b| b.clamp(500, 12000) as usize)))))))?;
-        let l = logs.clone();
+        let (r, cap) = (root.clone(), return_cap.clone());
+        g.set("__map", host(Box::new(move |v| {
+            let map = json!(graph::repo_map(&r()?, v.as_u64().map_or(4000, |b| b.clamp(500, 12000) as usize)));
+            cap.set(cap.get().max(map.to_string().len()));
+            Ok(map)
+        })))?;
+        let (l, cap) = (logs.clone(), return_cap.clone());
         g.set(
             "__refs",
             host(Box::new(move |v| {
@@ -2301,10 +2373,10 @@ fn run_with(
                 let (hits, left_out, cut, more) = graph::refs_truncated(&root()?, name, graph_limit(&v));
                 if left_out > 0 {
                     let plus = if more { "+" } else { "" };
-                    push_log(&l, &format!("leo.refs({name:?}): {left_out}{plus} more matches not shown (limit {}, max 100).", hits.len()));
+                    push_log(&l, cap.get(), &format!("leo.refs({name:?}): {left_out}{plus} more matches not shown (limit {}, max 100).", hits.len()));
                 }
                 if cut {
-                    push_log(&l, "leo.refs reached the scan byte limit. Some files were skipped.");
+                    push_log(&l, cap.get(), "leo.refs reached the scan byte limit. Some files were skipped.");
                 }
                 Ok(json!(hits.iter().map(|h| json!({"path": h.path, "line": h.line, "text": h.text})).collect::<Vec<_>>()))
             })),
@@ -2323,23 +2395,35 @@ fn run_with(
         })))?;
         let (c, t) = (core.clone(), thread.to_string());
         g.set("__computer", host(Box::new(move |v| Ok(computer_call(&c, &t, &v)?))))?;
-        let l = logs.clone();
-        g.set("__print", Function::new(ctx.clone(), move |s: String| push_log(&l, &s)))?;
+        let (l, cap) = (logs.clone(), return_cap.clone());
+        g.set("__print", Function::new(ctx.clone(), move |s: String| push_log(&l, cap.get(), &s)))?;
         ctx.eval::<(), _>(PRELUDE)
     })
     .map_err(|e: rquickjs::Error| e.to_string())?;
-    let wrapped = format!("JSON.stringify((function(){{\n{code}\n}})()) ?? \"undefined\"");
-    let out = ctx.with(|ctx| match ctx.eval::<String, _>(wrapped) {
-        Ok(s) => Ok(s),
-        Err(rquickjs::Error::Exception) => {
-            let e = ctx.catch();
-            let msg = e
-                .as_exception()
-                .map(|x| format!("{}\n{}", x.message().unwrap_or_default(), x.stack().unwrap_or_default()))
-                .unwrap_or_else(|| format!("{e:?}"));
-            Err(format!("Error: {}", msg.trim()))
+    let wrapped = format!("(async function(){{\n{code}\n}})().then(__result)");
+    let out = ctx.with(|ctx| {
+        let ran = ctx.eval::<Promise, _>(wrapped).and_then(|done| done.finish::<String>()).and_then(|text| match ctx.drain_jobs() {
+            Ok(()) => Ok(text),
+            Err(job) => Err(ctx.throw(job.into_value(&ctx)?)),
+        });
+        match ran {
+            Ok(s) => Ok(s),
+            Err(rquickjs::Error::WouldBlock) => Err("Error: the script awaits something that never settles. leo methods return directly, and there are no timers.".into()),
+            Err(rquickjs::Error::Exception) => {
+                let e = ctx.catch();
+                let msg = e
+                    .as_exception()
+                    .map(|x| format!("{}\n{}", x.message().unwrap_or_default(), x.stack().unwrap_or_default()))
+                    .unwrap_or_else(|| format!("{e:?}"));
+                let late = if Instant::now() > deadline {
+                    format!("\nOne call may run for {} seconds. Start workers and return their ids, then wait in later calls.", limit.as_secs())
+                } else {
+                    String::new()
+                };
+                Err(format!("Error: {}{late}", msg.trim()))
+            }
+            Err(e) => Err(format!("Error: {e}")),
         }
-        Err(e) => Err(format!("Error: {e}")),
     });
     let printed = logs.lock().unwrap().join("\n");
     let note = if collapsed.get() {
@@ -2347,14 +2431,26 @@ fn run_with(
     } else {
         ""
     };
+    let started = started.take();
+    let unnamed = !started.iter().all(|id| printed.contains(id)) && !matches!(&out, Ok(v) if !v.is_empty());
+    let lost = if unnamed {
+        format!("\n\nThis script started these workers, and they keep running: {}. Wait for them with leo.waitAll; do not start them again.", started.join(", "))
+    } else {
+        String::new()
+    };
     let text = match out {
         Ok(v) => {
             let v = serde_json::from_str::<Value>(&v).ok().and_then(|x| x.as_str().map(str::to_string)).unwrap_or(v);
-            if printed.is_empty() { v } else { format!("{printed}\n{v}") }
+            match (printed.is_empty(), v.is_empty()) {
+                (true, true) => "undefined: the script returned nothing. Use `return` or print() to see a value.".into(),
+                (true, false) => v,
+                (false, true) => printed,
+                (false, false) => format!("{printed}\n{v}"),
+            }
         }
-        Err(e) => return Err(cap_return(if printed.is_empty() { e } else { format!("{printed}\n{e}") }) + note),
+        Err(e) => return Err(cap_return(if printed.is_empty() { e } else { format!("{printed}\n{e}") }, RETURN_CAP) + note + &lost),
     };
-    Ok((if text.len() <= return_cap.get() { text } else { cap_return(text) }) + note + &owed.take().unwrap_or_default())
+    Ok(cap_return(text, return_cap.get()) + note + &lost + &owed.take().unwrap_or_default())
 }
 
 fn summary_request(due: &Value) -> Option<String> {
@@ -2366,42 +2462,50 @@ fn summary_request(due: &Value) -> Option<String> {
 const PRELUDE: &str = r#"
 const __call = (f, a) => { const r = JSON.parse(f(JSON.stringify(a === undefined ? null : a))); if ('err' in r) throw Object.assign(new Error(r.err), { retryable: r.retryable }); return r.ok; };
 const __opts = (s, o) => (s !== null && typeof s === 'object' ? { seconds: s.seconds, format: s.format } : { seconds: s, format: o && o.format });
-const leo = Object.freeze({
-  context: Object.freeze({
+const __text = (what, v) => { if (typeof v !== 'string' || !v.trim()) throw new TypeError(`${what} must be a string`); return v; };
+const __api = (name, o) => new Proxy(Object.freeze(o), {
+  get: (t, k) => {
+    if (k in t || typeof k !== 'string' || k === 'then' || k === 'toJSON') return t[k];
+    throw new TypeError(`${name}.${k} does not exist; ${name} has ${Object.keys(t).join(', ')}`);
+  },
+});
+const leo = __api('leo', {
+  context: __api('leo.context', {
     usage: () => __call(__context, { op: 'usage' }),
     events: (from, to) => __call(__context, { op: 'events', from, to }),
     collapse: (from, to, summary) => __call(__context, { op: 'collapse', from, to, summary }),
     get: (tag) => __call(__context, { op: 'get', tag }),
   }),
-  captains: Object.freeze({
+  captains: __api('leo.captains', {
     list: () => __call(__captains, { op: 'list' }),
     send: (id, task, project, size) => __call(__captains, { op: 'send', id, task, project, size }),
     wait: (id, seconds, project) => __call(__captains, { op: 'wait', id, seconds, project }),
     stop: (id, project) => __call(__captains, { op: 'stop', id, project }),
     propose: (o) => __call(__captains, { ...o, op: 'propose' }),
   }),
-  project: Object.freeze({
+  project: __api('leo.project', {
     repos: () => __call(__project, { op: 'repos' }),
     threads: () => __call(__project, { op: 'threads' }),
     read: (id) => __call(__project, { op: 'read', id }),
+    send: (id, text) => __call(__project, { op: 'send', id, text }),
   }),
-  delegate: (o) => __call(__delegate, o),
+  delegate: (o, more) => __call(__delegate, typeof o === 'string' ? { ...more, task: o } : o),
   wait: (id, seconds, o) => __call(__wait, { ids: [id], ...__opts(seconds, o) })[0],
-  waitAll: (ids, seconds, o) => __call(__wait, { ids, ...__opts(seconds, o) }),
+  waitAll: (ids, seconds, o) => __call(__wait, { ids: [].concat(ids), ...__opts(seconds, o) }),
   status: (id) => __call(__status, id),
   report: (a, passed) => { __call(__report, passed === undefined ? a : { id: a, passed }); },
   send: (id, text) => { __call(__send, { id, text }); },
   cancel: (id) => { __call(__cancel, id); },
   goal: (id) => __call(__goal, id),
-  outline: (path) => __call(__outline, path),
-  symbols: (query, limit) => __call(__symbols, { query, limit }),
-  similar: (o) => __call(__similar, o ?? {}),
+  outline: (path) => __call(__outline, __text('path', path)),
+  symbols: (query, limit) => __call(__symbols, { query: __text('query', query), limit }),
+  similar: (o) => __call(__similar, typeof o === 'string' ? { text: o } : o ?? {}),
   dupes: (o) => __call(__dupes, o ?? {}),
-  refs: (name, limit) => __call(__refs, { name, limit }),
+  refs: (name, limit) => __call(__refs, { name: __text('name', name), limit }),
   map: (budget) => __call(__map, budget ?? 4000),
-  memory: Object.freeze({
-    put: (key, value, o) => __call(__memory, { op: 'put', key, value, namespace: o && o.namespace, tags: o && o.tags, pin: o && o.pin }),
-    get: (key, namespace) => __call(__memory, { op: 'get', key, namespace }),
+  memory: __api('leo.memory', {
+    put: (key, value, o) => __call(__memory, { op: 'put', key, value: typeof value === 'string' ? value : JSON.stringify(value), namespace: o && o.namespace, tags: o && o.tags, pin: o && o.pin }),
+    get: (key, namespace) => __call(__memory, { op: 'get', key: __text('key', key), namespace }),
     search: (query, o) => __call(__memory, { op: 'search', query, namespace: o && o.namespace, limit: o && o.limit }),
     list: (namespace, limit) => __call(__memory, { op: 'list', namespace, limit }),
     delete: (key, namespace) => __call(__memory, { op: 'delete', key, namespace }),
@@ -2412,7 +2516,7 @@ const leo = Object.freeze({
     zoom: (span) => __call(__memory, { op: 'zoom', span }),
     log: () => __call(__memory, { op: 'log' }),
   }),
-  computer: Object.freeze({
+  computer: __api('leo.computer', {
     screenshot: () => __call(__computer, { action: 'screenshot' }),
     click: (x, y, o) => { __call(__computer, { action: 'click', x, y, button: o && o.button, double: o && o.double }); },
     move: (x, y) => { __call(__computer, { action: 'move', x, y }); },
@@ -2421,7 +2525,12 @@ const leo = Object.freeze({
     key: (combo) => { __call(__computer, { action: 'key', combo }); },
   }),
 });
-const print = (...xs) => __print(xs.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' '));
+const __show = (x) => typeof x === 'string' ? x : x instanceof Error ? String(x) : JSON.stringify(x) ?? String(x);
+const __same = (s) => { try { return JSON.stringify(JSON.parse(s)); } catch { return s; } };
+let __last;
+const print = (...xs) => { const line = xs.map(__show).join(' '); __last = __same(line); __print(line); };
+const console = Object.freeze({ log: print, info: print, warn: print, error: print, debug: print });
+const __result = (v) => v === undefined || __same(__show(v)) === __last ? '' : JSON.stringify(v) ?? '';
 "#;
 
 #[cfg(test)]
@@ -2453,7 +2562,7 @@ mod tests {
         let read = call(&own, json!({"op": "read", "id": other})).unwrap();
         assert_eq!((&read["asked"], &read["answer"], &read["repo"]), (&json!("Fix the cart"), &json!("Totals fixed"), &json!("web")));
         assert!(call(&own, json!({"op": "read", "id": outside})).is_err());
-        assert!(call(&outside, json!({"op": "threads"})).is_err());
+        assert!(ids(&outside).is_empty());
 
         let repo = |id: &str, name: &str| {
             let st = core.lock();
@@ -2472,6 +2581,41 @@ mod tests {
         core.edit(&whole, |t| t.walled = true);
         assert!(call(&whole, json!({"op": "threads"})).is_err());
         assert_eq!(repo(&whole, "web"), Some(web));
+    }
+
+    #[test]
+    fn a_project_with_one_repo_lists_reads_and_messages_its_other_threads() {
+        let dir = TestDir::new();
+        let (core, own) = crate::core::tests::thread(&dir);
+        let project = core.lock().thread(&own).unwrap().project.clone();
+        let new = || core.new_thread(&project, Provider::Claude, "default", None);
+        let (other, scout) = (new(), new());
+        core.edit(&scout, |t| t.scout = true);
+        core.edit(&other, |t| {
+            (t.title, t.final_text) = ("Cart ghp_abcdefghijklmnop".into(), Some("Done, key ghp_abcdefghijklmnop".into()));
+            t.touched_paths = vec!["src/cart.rs".into()];
+        });
+        let script = format!("const [t, ...rest] = leo.project.threads(); return [rest.length, t.id === '{other}', t.title, t.touched[0], leo.project.read(t.id).answer, leo.project.send(t.id, 'Use total_for()')].join('|')");
+        let out = run(&core, &own, &script).unwrap();
+        assert!(out.starts_with("0|true|Cart [hidden]|src/cart.rs|[redacted: looks like a secret]|kept"), "{out}");
+        assert!(core.lock().thread(&other).unwrap().items.last().unwrap().text.ends_with("> Use total_for()"));
+        assert!(run(&core, &scout, "return leo.project.threads()").unwrap_err().contains("apart"));
+        assert!(run(&core, &own, &format!("return leo.project.read('{scout}')")).is_err());
+    }
+
+    #[test]
+    fn only_threads_that_may_talk_are_told_how() {
+        let dir = TestDir::new();
+        let (core, main, _) = crate::core::tests::shop(&dir);
+        let new = |project: &str| core.new_thread(project, Provider::Claude, "default", None);
+        let (several, single) = (new(&main), new(&core.open_project("/tmp")));
+        let text = |id: &str| handle(&core, id, &json!({"id": 1, "method": "tools/list"})).unwrap()["result"]["tools"][0]["description"].as_str().unwrap().to_string();
+        assert!(text(&several).contains(PROJECT_API) && text(&several).contains(SEND_API) && !text(&several).contains(PEERS_API));
+        assert!(text(&single).contains(PEERS_API) && !text(&single).contains(PROJECT_API));
+        for id in [&several, &single] {
+            core.edit(id, |t| t.walled = true);
+            assert!(!text(id).contains(SEND_API) && !text(id).contains(PEERS_API));
+        }
     }
 
     #[test]
@@ -2599,7 +2743,9 @@ mod tests {
     }
 
     fn parent(core: &Arc<Core>, depth: u8) -> String {
-        let p = core.open_project("/tmp");
+        let folder = core.store.dir().join("project");
+        std::fs::create_dir_all(&folder).unwrap();
+        let p = core.open_project(&folder.to_string_lossy());
         let t = core.new_thread(&p, Provider::Claude, "default", None);
         core.edit(&t, |th| th.depth = depth);
         t
@@ -2755,6 +2901,8 @@ mod tests {
         assert_eq!(events[0]["chars"], 20_006);
         assert_eq!(events[0]["preview"].as_str().unwrap().chars().count(), 120);
         assert_eq!(run(&c, &worker, "return leo.context.events('3', 4).map(e => e.tag).join()").unwrap(), "3,4");
+        assert_eq!(run(&c, &worker, "return leo.context.events(-2).map(e => e.tag).join()").unwrap(), "205,206");
+        assert_eq!(run(&c, &worker, "return leo.context.events(-999).length").unwrap(), "200");
         assert_eq!(run(&c, &worker, "return leo.context.get('0')").unwrap(), "archived request");
         assert_eq!(run(&c, &worker, "return leo.context.get('1')").unwrap().chars().count(), 20_000);
         assert_eq!(run(&c, &worker, "return leo.context.get('2..3')").unwrap(), "reply\nreply");
@@ -3224,8 +3372,9 @@ mod tests {
         let printed = run(&c, &lead, "for (let i = 0; i < 100; i++) print('é'.repeat(1000)); return 'tail'").unwrap();
         assert!(printed.starts_with('é') && printed.len() <= RETURN_CAP && printed.contains("truncated"));
         let logs = Mutex::new(vec![]);
-        push_log(&logs, &"x".repeat(RETURN_CAP + 1));
-        assert_eq!(logs.lock().unwrap()[0].len(), RETURN_CAP - 1);
+        push_log(&logs, RETURN_CAP, &"x".repeat(RETURN_CAP * 2));
+        push_log(&logs, RETURN_CAP, "more");
+        assert_eq!(logs.lock().unwrap().iter().map(String::len).collect::<Vec<_>>(), [RETURN_CAP + 4]);
     }
 
     #[test]
@@ -3384,6 +3533,7 @@ mod tests {
         assert_eq!(check_line("Fix it.\nAcceptance: cargo test passes"), Some("Acceptance: cargo test passes"));
         assert_eq!(check_line("Fix it.\n  - check: the build is green"), Some("check: the build is green"));
         assert_eq!(check_line("- ACCEPTANCE: ok"), Some("ACCEPTANCE: ok"));
+        assert_eq!(check_line("List the tests. Acceptance: one line each.\nBe brief."), Some("Acceptance: one line each."));
         for task in ["Please check: nothing", "Checkpoint: x", "acceptance criteria are vague", "éé: x", ""] {
             assert_eq!(check_line(task), None, "{task}");
         }
@@ -3441,7 +3591,7 @@ mod tests {
         let refused = format!("try {{ leo.send('{theirs}', 'hi') }} catch (e) {{ return e.message }}");
         assert!(run(&c, &lead, &refused).unwrap().contains("not one of your workers"));
         assert!(run(&c, &lead, "try { leo.send('gone', 'hi') } catch (e) { return e.message }").unwrap().contains("not one of your workers"));
-        assert_eq!(run(&c, &lead, &format!("leo.send('{mine}', 'also check b.rs')")).unwrap(), "undefined");
+        assert_eq!(run(&c, &lead, &format!("leo.send('{mine}', 'also check b.rs')")).unwrap(), "undefined: the script returned nothing. Use `return` or print() to see a value.");
         assert_eq!(c.lock().thread(&mine).unwrap().items[0].text, "Codex is turned off in Settings", "an idle worker takes a normal send");
         assert!(c.lock().thread(&theirs).unwrap().items.is_empty());
     }
@@ -3457,7 +3607,7 @@ mod tests {
         let (c, _dir) = core();
         let dir = TestDir::new();
         start(&c, dir.0.clone()).unwrap();
-        let text = || std::fs::read_to_string(c.mcp.get().unwrap().claude_config_file("w").unwrap()).unwrap();
+        let text = || std::fs::read_to_string(c.mcp.get().unwrap().claude_config_file("w", &[]).unwrap()).unwrap();
         let lead: Value = serde_json::from_str(&text()).unwrap();
         assert_eq!(lead["mcpServers"]["leo"]["timeout"], json!(1_800_000));
         let first = lead["mcpServers"]["leo"]["headers"]["Authorization"].as_str().unwrap().to_string();
@@ -3602,6 +3752,114 @@ mod tests {
         assert!(e.contains("boom"), "{e}");
         let big = run(&c, &t, "return 'x'.repeat(10000)").unwrap();
         assert!(big.len() <= RETURN_CAP && big.contains("truncated"));
+    }
+
+    #[test]
+    fn code_mode_runs_async_code_and_shows_a_value_once() {
+        let (c, _dir) = core();
+        let t = parent(&c, 0);
+        let shown = |code: &str| run(&c, &t, code).unwrap();
+        assert_eq!(shown("return await Promise.all([1, 2].map(async n => n + 1))"), "[2,3]");
+        assert_eq!(shown("async function main() { await null; print('later') } main()"), "later");
+        assert_eq!(shown("const r = {a: 1}; console.log(JSON.stringify(r, null, 2)); return r"), "{\n  \"a\": 1\n}");
+        assert_eq!(shown("print(1); print(2); return 1"), "1\n2\n1");
+        assert_eq!(shown("try { null.x } catch (e) { print(e) }"), "TypeError: cannot read property 'x' of null");
+        assert!(shown("leo.memory.stats()").starts_with("undefined: the script returned nothing"));
+        assert!(run(&c, &t, "await null; throw new Error('boom')").unwrap_err().contains("boom"));
+        assert!(run(&c, &t, "await new Promise(() => {})").unwrap_err().contains("never settles"));
+        let late = run_with(&c, &t, "await null; while (true) {}", Duration::from_millis(100), |_, _, _| {}).unwrap_err();
+        assert!(late.contains("interrupted") && late.contains("wait in later calls"), "{late}");
+    }
+
+    #[test]
+    fn a_wrong_call_says_what_to_call_instead() {
+        let (c, _dir) = core();
+        let t = parent(&c, 0);
+        for (code, hint) in [
+            ("leo.repoMap()", "leo.repoMap does not exist; leo has context,"),
+            ("leo.memory.save('k', 'v')", "leo.memory.save does not exist; leo.memory has put, get"),
+            ("leo.outline({path: 'a.rs'})", "path must be a string"),
+            ("leo.symbols()", "query must be a string"),
+            ("leo.refs(['a'])", "name must be a string"),
+            ("leo.delegate('')", "task is empty: call leo.delegate({ task:"),
+            ("leo.delegate({task: T, provider: 'gemini'})", "use one of: claude, codex"),
+            ("leo.delegate({task: T, profile: 'small'})", "none are defined, so leave profile out"),
+            ("leo.wait(['a', 'b'])", "leo.waitAll a list"),
+            ("leo.wait('a')", "not one of your workers; you have none"),
+        ] {
+            let why = run(&c, &t, code).unwrap_err();
+            assert!(why.contains(hint), "{code}: {why}");
+        }
+        let kept = run(&c, &t, "leo.memory.put('ports', {web: 3000}); return leo.memory.get('ports').value").unwrap();
+        assert_eq!(kept, r#"{"web":3000}"#);
+        let call = |arguments: Value| handle(&c, &t, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "leo_run", "arguments": arguments}})).unwrap()["result"].clone();
+        let empty = call(json!({"script": "return 1"}));
+        assert!(empty["isError"] == true && empty["content"][0]["text"].as_str().unwrap().starts_with("leo_run needs code"), "{empty}");
+        assert_eq!(call(json!({"code": "return 1"}))["content"][0]["text"], "1");
+    }
+
+    #[test]
+    fn a_script_that_fails_or_returns_nothing_names_the_workers_it_started() {
+        let (c, _dir) = core();
+        let t = parent(&c, 0);
+        let newest = || c.lock().children(&t).last().unwrap().id.clone();
+        let why = run_briefly(&c, &t, "leo.delegate(T); throw new Error('boom')").unwrap_err();
+        assert!(why.contains("boom") && why.contains(&newest()) && why.contains("do not start them again"), "{why}");
+        let silent = run_briefly(&c, &t, "leo.delegate({task: T})").unwrap();
+        assert!(silent.contains(&newest()), "{silent}");
+        assert_eq!(run_briefly(&c, &t, "return leo.delegate({task: T})").unwrap(), newest());
+        let lost = run_briefly(&c, &t, "return leo.status('gone')").unwrap_err();
+        assert!(lost.contains(&newest()), "{lost}");
+    }
+
+    #[test]
+    fn read_only_workers_on_one_file_are_not_told_to_isolate() {
+        let (c, _dir) = core();
+        let repo = repo(&[("a.rs", "fn one() {}\n")]);
+        let advice = |scout: bool| {
+            let lead = lead_in(&c, &repo);
+            let code = format!("return [1, 2].map(n => leo.delegate({{task: 'List each function in a.rs with its line number. Acceptance: one line for each function. ' + n, scout: {scout}}})).map(id => leo.status(id).suggestion ?? null)");
+            run_briefly(&c, &lead, &code).unwrap()
+        };
+        assert!(advice(true).ends_with("[null,null]"));
+        assert!(advice(false).ends_with(r#"[null,"isolate: true"]"#));
+    }
+
+    #[test]
+    fn a_map_longer_than_the_usual_cap_arrives_whole() {
+        let (c, _dir) = core();
+        let files: Vec<_> = (0..400).map(|n| (format!("handlers/request_number_{n}.rs"), format!("fn handle_request_number_{n}() {{}}\n"))).collect();
+        let repo = repo(&files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect::<Vec<_>>());
+        let lead = lead_in(&c, &repo);
+        for code in ["return leo.map(9000)", "print(leo.map(9000))"] {
+            let map = run(&c, &lead, code).unwrap();
+            assert!(map.len() > 8000 && map.ends_with("more files"), "{code}: {} bytes", map.len());
+        }
+    }
+
+    #[test]
+    fn a_captains_home_page_is_not_offered_the_worker_calls_it_cannot_make() {
+        let (c, _dir) = core();
+        let home = c.new_captain("", Provider::Claude, "default", None, Captain { name: "Pinch".into(), ..Default::default() });
+        let listed = |id: &str| handle(&c, id, &json!({"id": 1, "method": "tools/list"})).unwrap()["result"]["tools"][0].clone();
+        let (page, lead) = (listed(&home), listed(&parent(&c, 0)));
+        let (page_api, lead_api) = (page["description"].as_str().unwrap(), lead["description"].as_str().unwrap());
+        for call in ["delegate(o:", "waitAll(", "report(", "type Result ="] {
+            assert!(!page_api.contains(call) && lead_api.contains(call), "{call}");
+        }
+        assert!(page_api.contains("leo.captains: {") && page_api.contains("note(text: string)"));
+        assert_eq!(page["_meta"]["anthropic/alwaysLoad"], true);
+        let err = run(&c, &home, "leo.delegate({task: T})").unwrap_err();
+        assert!(err.contains("leo.captains.send('me', task, project)"), "{err}");
+        assert!(run(&c, &home, "leo.memory.note('x'.repeat(300))").unwrap_err().contains("this has 300"));
+    }
+
+    #[test]
+    fn profiles_are_offered_only_once_there_are_some() {
+        let api = |settings: &Settings| tool_definition(settings, false)["description"].as_str().unwrap().to_string();
+        assert!(!api(&Settings::default()).contains("profile"));
+        let named = Settings { profiles: vec![Profile { name: "reviewer".into(), ..Default::default() }], ..Default::default() };
+        assert!(api(&named).contains(r#"profile?: "reviewer";"#));
     }
 
     #[test]
@@ -4013,6 +4271,24 @@ mod tests {
     }
 
     #[test]
+    fn a_sonnet_leads_medium_antigravity_worker_steps_down_to_an_allowed_model() {
+        let (c, _dir) = core();
+        let lead = parent(&c, 0);
+        c.edit(&lead, |t| (t.provider, t.model) = (Provider::Claude, "claude-sonnet-5-6".into()));
+        let listed = ["gemini-helium", "gemini-4-hydrogen"].map(|m| (m.to_string(), m.to_string()));
+        c.update(|st| (st.settings.task_routing, st.settings.agy.enabled, st.agy_models) = (true, true, listed.to_vec()));
+        let made = |tier: &str| {
+            let code = format!("return leo.delegate({{task: '{TASK}', provider: 'agy', tier: '{tier}', pack: false}})");
+            let child = run_with(&c, &lead, &code, RUN_LIMIT, |_, _, _| {}).unwrap();
+            let st = c.lock();
+            let t = st.thread(&child).unwrap();
+            (t.provider, t.model.clone())
+        };
+        assert_eq!(made("medium"), (Provider::Agy, "gemini-4-hydrogen".into()));
+        assert_eq!(made("small"), (Provider::Agy, "gemini-4-hydrogen".into()));
+    }
+
+    #[test]
     fn a_fix_keeps_its_workers_behind_the_same_guard() {
         let (c, _dir) = core();
         let lead = parent(&c, 0);
@@ -4113,7 +4389,7 @@ mod tests {
         let t = parent(&c, 0);
         let script = "try { leo.delegate({task: 'fix the bug'}) } catch (e) { return [e.message, e.retryable] }";
         let err: Value = serde_json::from_str(&run(&c, &t, script).unwrap()).unwrap();
-        assert_eq!(err, json!(["Task too short to run unattended: say what to change, where, and how to check it.", false]));
+        assert_eq!(err, json!(["Task too short to run unattended: say what to change, where, and how to check it, in at least 80 characters.", false]));
         assert_eq!(c.lock().threads.len(), 1, "no worker was created");
     }
 
@@ -4363,6 +4639,22 @@ mod tests {
         let started = Instant::now();
         let first = run(&c, &t, &format!("return leo.waitAll({ids}, 2).map(r => r.status).join(',')")).unwrap();
         assert_eq!(first, "waiting_approval,running");
+        let asks = |c: &Arc<Core>| run(c, &t, &format!("return leo.status('{child}').needs ?? 'nothing'")).unwrap();
+        assert!(asks(&c).contains("Only the user can answer this") && asks(&c).contains("Check this"));
+        c.edit(&child, |t| {
+            let mut question = Item::new(Kind::Approval { request: "q".into(), answer: None }, crate::state::QUESTION);
+            question.detail = r#"[{"id":"1","question":"Which colour?","options":[["Red",""]],"multi":false}]"#.into();
+            t.items.push(question);
+        });
+        assert!(asks(&c).ends_with("Question: Which colour?"), "{}", asks(&c));
+        c.edit(&child, |t| {
+            t.items.pop();
+            t.harness.pull.fixing = Some(Default::default());
+        });
+        assert_eq!(asks(&c), "nothing");
+        c.edit(&child, |t| t.harness.pull.fixing = None);
+        assert_eq!(captain_state(c.lock().thread(&other).unwrap(), 9).get("needs"), None);
+        assert!(captain_state(c.lock().thread(&child).unwrap(), 9)["needs"].as_str().unwrap().contains("Check this"));
         assert!(started.elapsed() < Duration::from_secs(2));
         let (c2, id) = (c.clone(), child.clone());
         let finish = std::thread::spawn(move || {
@@ -4379,7 +4671,7 @@ mod tests {
         let (c, _dir) = core();
         let dir = TestDir::new();
         start(&c, dir.0.clone()).unwrap();
-        let path = c.mcp.get().unwrap().claude_config_file("t1").unwrap();
+        let path = c.mcp.get().unwrap().claude_config_file("t1", &[]).unwrap();
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777, 0o700);

@@ -218,7 +218,7 @@ fn body(ui: &mut Ui, lines: &[Line], files: &[FileChange]) {
                     ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p().line));
                     ui.painter().text(rect.left_top() + egui::vec2(4.0, 9.0), egui::Align2::LEFT_TOP, n, egui::FontId::proportional(12.0), p().faint);
                     let row = ui.new_child(egui::UiBuilder::new().id_salt(path).max_rect(rect.shrink2(egui::vec2(4.0, 8.0))).layout(Layout::left_to_right(Align::Min)));
-                    review::file_line(row, 14.0, path, about, counts);
+                    review::file_line(row, 14.0, path, &about.replace('`', ""), counts, p().text);
                     continue;
                 }
                 (0.0, n.as_str(), text)

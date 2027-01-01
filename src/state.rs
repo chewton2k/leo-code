@@ -95,33 +95,93 @@ pub fn model_label(st: &State, id: &str) -> String {
         .unwrap_or_else(|| if id == "default" { "Default".into() } else { id.to_string() })
 }
 
+pub struct WallPlan {
+    closed: bool,
+    walled: bool,
+    data: std::path::PathBuf,
+    dir: String,
+    project: Option<std::path::PathBuf>,
+    others: Vec<std::path::PathBuf>,
+}
+
+impl WallPlan {
+    pub fn find(self) -> Vec<std::path::PathBuf> {
+        if !self.closed {
+            return vec![];
+        }
+        let real = |path: std::path::PathBuf| path.canonicalize().unwrap_or(path);
+        let data = self.data.as_path();
+        let own = real(self.dir.clone().into());
+        let user = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        if !self.walled {
+            let copied = self.project.as_ref().map(|p| crate::git::copied_files(&p.to_string_lossy(), &self.dir)).unwrap_or_default();
+            return private_paths(data, &own, copied);
+        }
+        let mut keep = vec![own.clone()];
+        if let Some(project) = self.project {
+            keep.push(real(project));
+            keep.extend(git_common_dir(&own).map(real));
+        }
+        let projects: Vec<_> = self.others.into_iter().map(real).collect();
+        let homes: Vec<_> = ["captains", CHATS].iter().filter_map(|kind| std::fs::read_dir(data.with_extension(kind)).ok()).flatten().flatten().map(|e| real(e.path())).collect();
+        let history = user.iter().flat_map(|home| {
+            [".codex/sessions", ".codex/archived_sessions", ".codex/history.jsonl", ".claude/history.jsonl", ".gemini", ".copilot/session-state"].map(|name| home.join(name))
+        });
+        let transcripts = user.iter().flat_map(|home| {
+            let others: Vec<String> = projects.iter().chain(&homes).filter(|p| !keep.contains(p)).map(|p| transcript_slug(p)).collect();
+            let mine: Vec<String> = keep.iter().map(|p| transcript_slug(p)).collect();
+            std::fs::read_dir(home.join(".claude/projects")).into_iter().flatten().flatten().filter(move |entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let of = |slugs: &[String]| slugs.iter().any(|s| name == *s || name.strip_prefix(s.as_str()).is_some_and(|rest| rest.starts_with('-')));
+                of(&others) && !mine.contains(&name)
+            }).map(|entry| entry.path())
+        });
+        let mut walls = vec![];
+        for wall in projects.iter().chain(&homes).cloned().chain([data.to_path_buf(), data.with_extension(CHATS)]).chain(history).chain(transcripts).map(real) {
+            carve(wall, &keep, &mut walls);
+        }
+        walls.sort();
+        walls.dedup();
+        walls
+    }
+}
+
 impl State {
     pub fn efforts(&self, provider: Provider, model: &str) -> Vec<String> {
-        match provider {
-            Provider::Copilot => crate::copilot::reasoning(self, model).map(|r| r.0.clone()).unwrap_or_default(),
-            Provider::Codex if self.codex_efforts.contains_key(model) => self.codex_efforts[model].clone(),
-            _ => provider.efforts().iter().map(|e| e.to_string()).collect(),
-        }
+        self.offer(provider, model).efforts.into_iter().map(|e| e.id).collect()
     }
 
     pub fn fit_effort(&self, provider: Provider, model: &str, effort: &str) -> String {
         let unread = provider == Provider::Copilot && self.copilot.is_none();
-        if unread || self.efforts(provider, model).iter().any(|e| e == effort) {
+        let offer = self.offer(provider, model);
+        let has = |id: &str| offer.efforts.iter().any(|e| e.id == id);
+        if unread || has(effort) {
             return effort.into();
         }
-        match provider {
-            Provider::Copilot => crate::copilot::reasoning(self, model).and_then(|r| r.1.clone()).unwrap_or_default(),
-            _ => {
-                let listed = self.efforts(provider, model);
-                listed.iter().find(|e| *e == "high").or(listed.last()).cloned().unwrap_or_default()
-            }
+        if provider == Provider::Copilot || !has("high") && has(&offer.default) {
+            return offer.default;
         }
+        if has("high") { "high".into() } else { offer.efforts.last().map(|e| e.id.clone()).unwrap_or_default() }
+    }
+}
+
+pub const COMPACTED: &str = "Context compacted";
+
+pub fn compacted_notice(text: &str) -> bool {
+    text.starts_with(COMPACTED) || text == "Compacted the earlier conversation" || text.starts_with("Compacted ") && text.ends_with(" tokens")
+}
+
+pub fn short_tokens(n: u64) -> String {
+    match n {
+        0..1000 => n.to_string(),
+        1000..999_500 => format!("{}K", (n + 500) / 1000),
+        _ => format!("{:.1}M", n as f64 / 1e6),
     }
 }
 
 pub fn effort_label(effort: &str) -> String {
     match effort {
-        "xhigh" => "XHigh".into(),
+        "xhigh" => "Extra High".into(),
         e => {
             let mut rest = e.chars();
             rest.next().into_iter().flat_map(char::to_uppercase).collect::<String>() + rest.as_str()
@@ -211,7 +271,56 @@ pub struct Item {
     /// Which model Auto sent this message to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<Dispatch>,
+    #[serde(skip)]
+    pub(crate) running: Option<Running>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Picture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<Peer>,
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Peer {
+    pub thread: String,
+    pub art: String,
+    pub who: String,
+    pub what: PeerNote,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PeerNote {
+    Changed { files: Vec<String>, folder: PeerFolder, live: bool },
+    Said(String),
+    Told(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PeerFolder {
+    Shared,
+    TheirCopy,
+    OwnCopy,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Picture {
+    pub path: String,
+    #[serde(default)]
+    pub time: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Running {
+    pub since: std::time::Instant,
+    pub output: bool,
+}
+
+impl Running {
+    pub(crate) fn now() -> Option<Self> {
+        Some(Running { since: std::time::Instant::now(), output: false })
+    }
+}
+
+pub(crate) const SLOW_COMMAND: u64 = 2;
 
 /// The model id that means "Leo picks": new threads and the picker take it in place of a real one.
 pub const AUTO: &str = "auto";
@@ -257,7 +366,7 @@ impl Question {
     /// One "- question: answers" line per answered question.
     pub fn summary(asked: &[Question], answers: &[Vec<String>]) -> String {
         let lines = asked.iter().zip(answers).filter(|(_, a)| !a.is_empty());
-        lines.map(|(q, a)| format!("- {}: {}", q.question, a.join(", "))).collect::<Vec<_>>().join("\n")
+        lines.map(|(q, a)| format!("- {}{} {}", q.question, if q.question.ends_with('?') { "" } else { ":" }, a.join(", "))).collect::<Vec<_>>().join("\n")
     }
 }
 
@@ -315,7 +424,19 @@ impl Item {
             snapshot: None,
             diff: String::new(),
             dispatch: None,
+            running: None,
+            pictures: vec![],
+            peer: None,
         }
+    }
+
+    pub(crate) fn is_command(&self) -> bool {
+        self.kind == Kind::Tool && matches!(self.text.split(' ').next(), Some("$" | "Bash"))
+    }
+
+    pub(crate) fn slow_secs(&self) -> Option<u64> {
+        let running = self.running.filter(|_| !self.done && self.is_command())?;
+        Some(running.since.elapsed().as_secs()).filter(|secs| *secs >= SLOW_COMMAND)
     }
 }
 
@@ -330,6 +451,8 @@ pub struct Project {
     /// Shell command run once in each new worktree. Set in leo, never read from the repository.
     #[serde(default)]
     pub setup: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cleanup: String,
     #[serde(default)]
     pub scripts: Vec<String>,
     #[serde(default, skip_serializing_if = "Checks::is_off")]
@@ -344,13 +467,105 @@ pub struct Project {
     pub holds_repos: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed_with_main: bool,
+    #[serde(default, skip_serializing_if = "Icon::is_automatic")]
+    pub icon: Icon,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Folder {
+    pub id: String,
+    pub project: String,
+    pub name: String,
+    pub closed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Later {
+    pub id: String,
+    pub text: String,
+    pub images: Vec<String>,
+    pub at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_of: Option<Provider>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Snooze {
+    pub until: i64,
+    pub failed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Icon {
+    pub letters: String,
+    pub tint: Option<u8>,
+    pub picture: u64,
+}
+
+impl Icon {
+    pub fn is_automatic(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn is_tile(&self) -> bool {
+        self.picture == 0 && !self.is_automatic()
+    }
+}
+
+pub const ICON_TINTS: u8 = 5;
+pub const STACKS: usize = 21;
+
+pub fn project_letters(name: &str) -> String {
+    let mut words: Vec<String> = vec![];
+    for part in name.split(|c: char| c.is_whitespace() || "-_.".contains(c)) {
+        let mut word = String::new();
+        for c in part.chars().filter(|c| c.is_alphanumeric()) {
+            if c.is_uppercase() && word.ends_with(char::is_lowercase) {
+                words.push(std::mem::take(&mut word));
+            }
+            word.push(c);
+        }
+        words.push(word);
+    }
+    words.retain(|word| !word.is_empty());
+    let letters: String = match &words[..] {
+        [] => return "?".into(),
+        [word] => word.chars().take(2).collect(),
+        [first, second, ..] => first.chars().take(1).chain(second.chars().take(1)).collect(),
+    };
+    letters.to_uppercase().chars().take(2).collect()
+}
+
+pub fn project_tint(id: &str) -> u8 {
+    (id.bytes().fold(0u32, |hash, byte| hash.wrapping_mul(31).wrapping_add(u32::from(byte))) % u32::from(ICON_TINTS)) as u8
 }
 
 pub const COMBINED: &str = "project-groups";
+pub const CHATS: &str = "chats";
+pub const NO_PROJECT: &str = "No project";
 
 impl Project {
+    pub fn none() -> Self {
+        Self { name: NO_PROJECT.into(), ..Self::default() }
+    }
+
     pub fn combined(&self) -> bool {
         self.holds_repos && std::path::Path::new(&self.path).parent().and_then(|dir| dir.extension()).is_some_and(|kind| kind == COMBINED)
+    }
+
+    pub fn tile(&self) -> (String, u8) {
+        let letters = if self.icon.letters.is_empty() { project_letters(&self.name) } else { self.icon.letters.clone() };
+        (letters, self.icon.tint.filter(|tint| *tint < ICON_TINTS).unwrap_or_else(|| project_tint(&self.id)))
+    }
+
+    pub fn blocks(&self) -> Option<usize> {
+        (self.holds_repos && self.icon.is_automatic()).then(|| self.stack.map_or(0, usize::from) % STACKS)
     }
 
     pub fn leave(&mut self, main: &Project) {
@@ -412,6 +627,10 @@ pub struct Overrides {
     pub worktree: Option<bool>,
     #[serde(deserialize_with = "kept_branch_prefix")]
     pub branch_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_rules: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fresh: Option<bool>,
 }
 
 fn kept_branch_prefix<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Option<String>, D::Error> {
@@ -420,7 +639,7 @@ fn kept_branch_prefix<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Opt
 
 impl Overrides {
     pub fn count(&self) -> usize {
-        [self.model.is_some(), self.autonomous.is_some(), self.worktree.is_some(), self.branch_prefix.is_some()]
+        [self.model.is_some(), self.autonomous.is_some(), self.worktree.is_some(), self.branch_prefix.is_some(), self.write_rules.is_some(), self.fresh.is_some()]
             .into_iter()
             .filter(|set| *set)
             .count()
@@ -436,6 +655,8 @@ impl Overrides {
             autonomous: self.autonomous.or(main.autonomous),
             worktree: self.worktree.or(main.worktree),
             branch_prefix: self.branch_prefix.clone().or_else(|| main.branch_prefix.clone()),
+            write_rules: self.write_rules.clone().or_else(|| main.write_rules.clone()),
+            fresh: self.fresh.or(main.fresh),
         }
     }
 }
@@ -459,6 +680,8 @@ pub fn branch_prefix(raw: &str) -> Result<Option<String>, &'static str> {
     Ok(Some(format!("{body}/")).filter(|prefix| prefix != BRANCH_PREFIX))
 }
 
+const SESSIONS_KEPT: usize = 50;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Usage {
     /// Input tokens excluding cache reads.
@@ -474,6 +697,10 @@ pub struct Usage {
 }
 
 impl Usage {
+    pub fn tokens(&self) -> u64 {
+        self.input.saturating_add(self.cached).saturating_add(self.output)
+    }
+
     /// Fold in a cumulative Codex report: only the growth since the last one is added, so a replaced
     /// session (totals start over) or a Claude stretch on the same thread is neither lost nor counted twice.
     pub fn add_cumulative(&mut self, now: [u64; 3]) {
@@ -501,6 +728,8 @@ pub struct AgentContext {
     pub collapses: Vec<Collapse>,
     #[serde(skip)]
     pub rebuilding: usize,
+    #[serde(skip)]
+    pub compacted_from: u64,
     #[serde(skip)]
     pub warned: bool,
     #[serde(skip)]
@@ -607,6 +836,10 @@ pub struct Harness {
     pub from: Option<BranchFrom>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<TurnChanged>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hinted: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -624,6 +857,8 @@ pub struct BranchFrom {
     pub pull: Option<u64>,
     pub fork: bool,
     pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ticket: String,
 }
 
 /// A fix leo asked for: the turn it began with.
@@ -716,6 +951,19 @@ pub struct Captain {
     pub home: Option<String>,
 }
 
+/// The session a thread left for another provider, kept until the next message in case it comes back.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Left {
+    pub provider: Provider,
+    pub turn: u64,
+    pub session: Option<String>,
+    pub handoff: Option<String>,
+    pub context: AgentContext,
+    pub context_tokens: u64,
+    pub context_window: u64,
+    pub notice: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Thread {
     #[serde(default)]
@@ -735,6 +983,8 @@ pub struct Thread {
     pub model: String,
     #[serde(default)]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub options: crate::options::Picks,
     /// The person chose Auto: `provider` and `model` are what it is using now.
     #[serde(default)]
     pub auto: bool,
@@ -761,6 +1011,10 @@ pub struct Thread {
     pub final_text: Option<String>,
     #[serde(default)]
     pub last_turn_stopped: bool,
+    #[serde(skip)]
+    pub read_turn: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_to: Option<String>,
     #[serde(default)]
     pub turn_ms: u64,
     #[serde(default)]
@@ -772,6 +1026,10 @@ pub struct Thread {
     pub archived: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze: Option<Snooze>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     #[serde(default)]
     pub asked_at: i64,
     #[serde(default)]
@@ -788,6 +1046,8 @@ pub struct Thread {
     pub muted: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later: Vec<Later>,
     /// Messages typed while the thread was busy, sent in order when the turn ends.
     #[serde(default)]
     pub queue: Vec<String>,
@@ -822,6 +1082,10 @@ pub struct Thread {
     pub captain: Option<Captain>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ask_push: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<(String, i64)>,
     /// Why this worker moved to another provider, shown on its card.
     #[serde(default)]
     pub routed_note: Option<String>,
@@ -838,6 +1102,8 @@ pub struct Thread {
     /// Local summary of the earlier conversation, prefixed to the next prompt after a provider or session change.
     #[serde(default)]
     pub handoff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<Left>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited: Option<String>,
     #[serde(default)]
@@ -987,10 +1253,34 @@ impl Thread {
     }
 
     pub(crate) fn reset_context(&mut self) {
+        self.left = None;
         self.context.start = self.items.len();
         self.context.collapses.clear();
         self.context.rebuilding = 0;
         self.context_tokens = 0;
+    }
+
+    pub(crate) fn compacted(&mut self, before: Option<u64>, after: Option<u64>) {
+        let before = before.unwrap_or(self.context_tokens);
+        self.reset_context();
+        self.items.push(Item::new(Kind::Notice, COMPACTED));
+        self.context.compacted_from = before;
+        if let Some(after) = after {
+            self.measure_context(after);
+        }
+    }
+
+    pub(crate) fn measure_context(&mut self, tokens: u64) {
+        self.context_tokens = tokens;
+        if tokens == 0 {
+            return;
+        }
+        let before = std::mem::take(&mut self.context.compacted_from);
+        if before > tokens
+            && let Some(row) = self.items.iter_mut().rev().find(|i| i.kind == Kind::Notice && i.text == COMPACTED)
+        {
+            row.text = format!("{COMPACTED} {} → {} tokens", short_tokens(before), short_tokens(tokens));
+        }
     }
 
     /// Queue a message with its images, keeping `queue_images` aligned with `queue`.
@@ -1007,6 +1297,9 @@ impl Thread {
     pub fn queue_take(&mut self, at: usize) -> (String, Vec<String>) {
         let images = if at < self.queue_images.len() { self.queue_images.remove(at) } else { vec![] };
         (self.queue.remove(at), images)
+    }
+    pub fn last_own_item(&self) -> Option<&Item> {
+        self.items.iter().rev().find(|i| i.peer.is_none())
     }
     pub fn item_mut(&mut self, id: &str) -> Option<&mut Item> {
         self.items.iter_mut().rev().find(|i| i.id == id)
@@ -1038,6 +1331,32 @@ impl Thread {
         !self.is_worker() && (self.walled || self.fixing() || self.captain.is_some())
     }
 
+    pub fn hold_session(&mut self, id: String, now: i64) {
+        if !self.sessions.iter().any(|(known, _)| *known == id) {
+            let since = if self.session.as_ref() == Some(&id) && self.imported.is_none() { 0 } else { now - 5 };
+            self.sessions.push((id.clone(), since));
+            let extra = self.sessions.len().saturating_sub(SESSIONS_KEPT);
+            self.sessions.drain(..extra);
+        }
+        self.session = Some(id);
+    }
+
+    pub fn logged_sessions(&self) -> Vec<(String, i64)> {
+        match &self.session {
+            Some(id) if self.sessions.is_empty() && self.imported.is_none() => vec![(id.clone(), 0)],
+            _ => self.sessions.clone(),
+        }
+    }
+
+    pub fn closes(&self) -> Option<String> {
+        let from = self.harness.from.as_ref().filter(|from| from.pull.is_none() && from.ticket.is_empty())?;
+        crate::draft::fixes(&from.url).map(|_| from.url.clone())
+    }
+
+    pub fn on_fork(&self) -> bool {
+        self.harness.from.as_ref().is_some_and(|from| from.fork) || self.cwd.as_deref().is_some_and(|cwd| cwd.contains("/.leo/worktrees/pr-"))
+    }
+
     pub fn is_worker(&self) -> bool {
         self.parent.is_some()
     }
@@ -1067,6 +1386,10 @@ impl Thread {
     pub(crate) fn active_turn(&self, turn: u64) -> bool {
         self.turn == turn && self.busy()
     }
+    pub(crate) fn add_later(&mut self, later: Later) {
+        let at = self.later.partition_point(|l| l.at <= later.at);
+        self.later.insert(at, later);
+    }
     /// Makes `out` equal to this thread, copying again only the items that differ. The UI keeps a copy of the
     /// open thread and refreshes it on every streamed delta, when usually just the last item changed.
     pub fn copy_into(&mut self, out: &mut Thread) {
@@ -1093,7 +1416,7 @@ impl Thread {
     }
 
     pub fn run_effort(&self) -> Option<&String> {
-        self.overload.backup.as_ref().map(|(_, effort)| effort).or(self.effort.as_ref())
+        self.overload.backup.as_ref().map(|(_, effort)| effort).or(self.effort.as_ref()).filter(|effort| !effort.is_empty())
     }
 
     /// The summary without touched paths, for lists drawn every frame.
@@ -1110,6 +1433,7 @@ impl Thread {
             provider: self.provider,
             model: self.model.clone(),
             effort: self.effort.clone(),
+            options: self.options.clone(),
             auto: self.auto,
             cwd: self.cwd.clone(),
             worktree_pending: self.worktree_pending,
@@ -1121,11 +1445,15 @@ impl Thread {
             depth: self.depth,
             final_text: None,
             last_turn_stopped: self.last_turn_stopped,
+            read_turn: self.read_turn,
+            read_to: self.read_to.clone(),
             turn_ms: self.turn_ms,
             usage: self.usage.clone(),
             turn: self.turn,
             archived: self.archived,
             settled: self.settled,
+            snooze: self.snooze,
+            folder: self.folder.clone(),
             asked_at: self.asked_at,
             kept: self.kept,
             settled_pull: self.settled_pull,
@@ -1134,6 +1462,7 @@ impl Thread {
             place: self.place,
             muted: self.muted,
             unread: self.unread,
+            later: self.later.clone(),
             queue: self.queue.clone(),
             queue_images: self.queue_images.clone(),
             last_active: self.last_active,
@@ -1147,12 +1476,15 @@ impl Thread {
             walled: self.walled,
             captain: self.captain.clone(),
             ask_push: self.ask_push,
+            approvals: self.approvals,
+            sessions: self.sessions.clone(),
             routed_note: self.routed_note.clone(),
             tried_providers: Vec::new(),
             overload: self.overload.clone(),
             resume_at: self.resume_at,
             resume_text: None,
             handoff: None,
+            left: None,
             inherited: None,
             recall: None, project_note: None, rebrief: None,
             pair: self.pair.clone(),
@@ -1315,6 +1647,10 @@ pub struct State {
     pub settings: Settings,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub folds: std::collections::HashMap<String, bool>,
+    #[serde(default, skip_serializing_if = "std::collections::HashSet::is_empty")]
+    pub folded: std::collections::HashSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<Folder>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schedules: Vec<Schedule>,
     /// Codex models as (id, display name), from the app-server's `model/list`; kept so the
@@ -1322,7 +1658,7 @@ pub struct State {
     #[serde(default)]
     pub codex_models: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
-    pub codex_efforts: std::collections::HashMap<String, Vec<String>>,
+    pub offers: std::collections::HashMap<String, crate::options::Offer>,
     #[serde(default)]
     pub agy_models: Vec<(String, String)>,
     #[serde(skip)]
@@ -1360,6 +1696,8 @@ pub struct Settings {
     /// Model and effort a new thread starts with.
     pub model: String,
     pub effort: String,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_options: std::collections::BTreeMap<String, crate::options::Picks>,
     /// "system", "light" or "dark".
     pub theme: String,
     pub background: String,
@@ -1368,6 +1706,7 @@ pub struct Settings {
     pub compact_sidebar: bool,
     pub tools_open: bool,
     pub tools_hidden: bool,
+    pub open_at_last: bool,
     pub code_size: String,
     pub sidebar_usage: bool,
     pub clock_24h: bool,
@@ -1378,6 +1717,7 @@ pub struct Settings {
     pub task_collapsed: bool,
     pub pr_provider: Option<Provider>,
     pub reduce_motion: bool,
+    pub swipe_back: bool,
     pub remote: bool,
     pub stay_reachable: bool,
     /// System notification when an agent finishes or needs you while leo is in the background.
@@ -1387,8 +1727,13 @@ pub struct Settings {
     pub notify_failed: bool,
     pub notify_sound: bool,
     pub sound_name: String,
+    pub sound_file: String,
+    pub sound_volume: f32,
+    pub phone_quiet: bool,
     pub send_on_enter: bool,
     pub steer_mid_turn: bool,
+    pub check_spelling: bool,
+    pub suggest_next: bool,
     pub ui_zoom: f32,
     pub transcript_font: String,
     pub transcript_size: f32,
@@ -1405,6 +1750,8 @@ pub struct Settings {
     pub sidebar_width: Option<f32>,
     pub changes_width: Option<f32>,
     pub terminal_height: Option<f32>,
+    pub popout_pos: Option<(f32, f32)>,
+    pub popout_pinned: bool,
     pub auto_clear_build_files: bool,
     /// Ask agents of both providers for short replies.
     pub terse_replies: bool,
@@ -1440,13 +1787,23 @@ pub struct Settings {
     /// Named worker presets for `leo.delegate({profile})`.
     pub profiles: Vec<Profile>,
     pub favorite_models: Vec<String>,
+    pub hidden_models: Vec<(Provider, String)>,
+    pub limits_used: bool,
     pub shortcuts: std::collections::BTreeMap<String, String>,
     pub diff_split: bool,
     pub diff_wrap: bool,
+    pub diff_blue: bool,
+    pub diff_spacing: bool,
     pub separate_copy: bool,
+    pub fresh_copies: bool,
     pub merge_method: MergeMethod,
     pub pr_template: bool,
+    pub write_rules: String,
     pub agents_board: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trackers: Vec<crate::trackers::Tracker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<crate::tools::Tool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1515,6 +1872,7 @@ impl Default for Settings {
         Settings {
             model: "claude-opus-5-6".into(),
             effort: "high".into(),
+            model_options: Default::default(),
             theme: "system".into(),
             background: "constellation".into(),
             background_strength: "normal".into(),
@@ -1522,6 +1880,7 @@ impl Default for Settings {
             compact_sidebar: false,
             tools_open: false,
             tools_hidden: false,
+            open_at_last: false,
             code_size: "medium".into(),
             sidebar_usage: true,
             clock_24h: false,
@@ -1532,6 +1891,7 @@ impl Default for Settings {
             task_collapsed: false,
             pr_provider: None,
             reduce_motion: false,
+            swipe_back: true,
             remote: false,
             stay_reachable: true,
             notify: true,
@@ -1540,8 +1900,13 @@ impl Default for Settings {
             notify_failed: true,
             notify_sound: false,
             sound_name: "Tink".into(),
+            sound_file: String::new(),
+            sound_volume: 1.0,
+            phone_quiet: true,
             send_on_enter: false,
             steer_mid_turn: false,
+            check_spelling: true,
+            suggest_next: false,
             ui_zoom: 1.0,
             transcript_font: "inter".into(),
             transcript_size: 14.0,
@@ -1557,6 +1922,8 @@ impl Default for Settings {
             sidebar_width: None,
             changes_width: None,
             terminal_height: None,
+            popout_pos: None,
+            popout_pinned: true,
             auto_clear_build_files: true,
             terse_replies: true,
             auto_continue: true,
@@ -1579,13 +1946,21 @@ impl Default for Settings {
             max_procs: 10,
             autonomous: true,
             favorite_models: Vec::new(),
+            hidden_models: Vec::new(),
+            limits_used: false,
             shortcuts: Default::default(),
             diff_split: false,
             diff_wrap: false,
+            diff_blue: false,
+            diff_spacing: false,
             separate_copy: false,
+            fresh_copies: true,
             merge_method: MergeMethod::default(),
             pr_template: true,
+            write_rules: String::new(),
             agents_board: false,
+            trackers: vec![],
+            tools: vec![],
             profiles: vec![],
         }
     }
@@ -1650,6 +2025,20 @@ impl Settings {
         }
         self.normalized_order().into_iter().find(|&p| self.prefs(p).enabled).unwrap_or(inferred)
     }
+    pub fn hidden(&self, provider: Provider, model: &str) -> bool {
+        self.hidden_models.iter().any(|(by, id)| *by == provider && id == model)
+    }
+    pub fn hide_model(&mut self, provider: Provider, model: &str, hide: bool) {
+        self.hidden_models.retain(|(by, id)| *by != provider || id != model);
+        if hide {
+            self.hidden_models.push((provider, model.to_string()));
+            self.favorite_models.retain(|id| id != model);
+        }
+    }
+    pub fn left_out(&self, provider: Provider, model: &str) -> bool {
+        let default = self.model == model && self.model_provider() == provider || self.prefs(provider).model == model;
+        self.hidden(provider, model) && !default
+    }
     pub fn prefs(&self, provider: Provider) -> &ProviderPrefs {
         match provider {
             Provider::Claude => &self.claude,
@@ -1676,7 +2065,15 @@ pub struct Limits {
     pub resets_at: Option<i64>,
 }
 
-pub const SHOW_FILES: &str = "Your replies are read in a desktop app that draws pictures and HTML mockups inline. To show one, save a .png or .jpg, or one self-contained .html file that needs no scripts or remote files, then put ![name](/absolute/path.png) or [name](/absolute/path.html) alone on its own line.";
+pub const SHOW_FILES: &str = "Your replies are read in a desktop app that draws pictures and HTML mockups inline. To show one, save a .png or .jpg, or one self-contained .html file that needs no scripts or remote files, then put ![name](/absolute/path.png) or [name](/absolute/path.html) alone on its own line. \
+Numbers you compare, split up or follow over time are easier to read as a chart than as a table or HTML page. The app draws this block:
+```chart
+title: Lines per file
+type: bar
+orders.py: 1,200 | most of it is tests
+README.md: 300
+```
+Use `type: split` for parts of a total and `type: line` for change over time. For several values per row add `series: App, Tests` and write `Jan: 900, 400`. The app also draws ```mermaid blocks. Use both only in replies, never in files or pull requests.";
 
 pub fn system_hints(terse: bool, worker: bool) -> Option<String> {
     let hints: Vec<&str> = [terse.then_some(TERSE_REPLIES), (!worker).then_some(SHOW_FILES)].into_iter().flatten().collect();
@@ -1685,6 +2082,24 @@ pub fn system_hints(terse: bool, worker: bool) -> Option<String> {
 
 pub fn remaining_percent(used: f64) -> f64 {
     100.0 - used.clamp(0.0, 100.0)
+}
+
+pub fn limit_figure(left: f64, used: bool) -> (f64, &'static str) {
+    let left = left.clamp(0.0, 100.0).round();
+    if used { (100.0 - left, "used") } else { (left, "left") }
+}
+
+pub fn limit_words(left: f64, used: bool) -> String {
+    let (figure, word) = limit_figure(left, used);
+    format!("{figure:.0}% {word}")
+}
+
+pub fn limit_says(left: f64, used: bool) -> String {
+    format!("{} {}", if used { "is" } else { "has" }, limit_words(left, used))
+}
+
+pub fn limit_fill(left: f64, used: bool) -> f64 {
+    if used { 100.0 - left } else { left }
 }
 
 /// Longest `final_text` kept in memory and in `state.json`.
@@ -1748,8 +2163,49 @@ impl State {
             .unwrap_or_else(|| self.settings.separate_copy && self.project(project).is_some_and(|p| crate::git::has_commits(&p.path)))
     }
 
+    pub fn fresh_copies(&self, project: &str) -> bool {
+        self.over(project, |o| o.fresh).unwrap_or(self.settings.fresh_copies)
+    }
+
     pub fn autonomous(&self, t: &Thread) -> bool {
-        !t.walled && self.project(&t.project).is_some() && !self.asks_first(&t.project)
+        !t.walled && self.project(&t.project).is_some() && !self.told_to_ask(t) && (!self.asks_first(&t.project) || self.freed(t))
+    }
+
+    pub fn told_to_ask(&self, t: &Thread) -> bool {
+        let lead = |t: &&Thread| self.thread(t.parent.as_deref()?);
+        std::iter::successors(Some(t), lead).take(self.threads.len() + 1).any(|t| t.approvals == Some(false))
+    }
+
+    pub fn freed(&self, t: &Thread) -> bool {
+        t.approvals == Some(true) && !self.project_asks(&t.project) && self.own_rules(t).is_none()
+    }
+
+    pub fn project_asks(&self, project: &str) -> bool {
+        self.over(project, |o| o.autonomous) == Some(false)
+    }
+
+    pub fn own_rules(&self, t: &Thread) -> Option<&'static str> {
+        let above = |t: &&Thread| self.thread(t.parent.as_deref().or(t.side_of.as_deref())?);
+        let any = |is: fn(&Thread) -> bool| std::iter::successors(Some(t), above).take(self.threads.len() + 1).any(is);
+        type Rule = (fn(&Thread) -> bool, &'static str);
+        let rules: [Rule; 7] = [
+            (|t| t.walled, "This thread always asks"),
+            (|t| t.project.is_empty(), "A thread without a project always asks"),
+            (|t| t.captain.is_some(), "Not for a captain"),
+            (Thread::fixing, "Not while it fixes a pull request"),
+            (Thread::on_fork, "Not for code from a fork"),
+            (|t| t.scout, "Not for a read-only thread"),
+            (Thread::is_worker, "A worker keeps its own rules"),
+        ];
+        rules.into_iter().find(|(is, _)| any(*is)).map(|(_, why)| why)
+    }
+
+    pub fn approval_word(&self, t: &Thread) -> Option<&'static str> {
+        match t.approvals {
+            Some(false) if !t.walled => Some("Asks first"),
+            Some(true) if self.freed(t) => Some("Runs freely"),
+            _ => None,
+        }
     }
 
     pub fn asks_first(&self, project: &str) -> bool {
@@ -1769,6 +2225,10 @@ impl State {
         self.over(project, |o| o.branch_prefix.as_deref()).unwrap_or(BRANCH_PREFIX)
     }
 
+    pub fn write_rules(&self, project: &str) -> &str {
+        self.over(project, |o| o.write_rules.as_deref()).unwrap_or(&self.settings.write_rules).trim()
+    }
+
     pub fn branch_of(&self, worktree: &str) -> String {
         let root = worktree.split_once("/.leo/worktrees/").map(|(repo, rest)| {
             let name = rest.split('/').next().unwrap_or(rest);
@@ -1784,6 +2244,12 @@ impl State {
     pub fn works_on(&self, t: &Thread, branch: &str) -> bool {
         !t.worktree_pending && !t.is_side_chat()
             && t.cwd.as_deref().is_some_and(|cwd| (cwd.contains("/.leo/worktrees/") || self.worktree_branches.contains_key(cwd)) && self.branch_of(cwd) == branch)
+    }
+
+    pub fn used_tokens(&self, thread: &str) -> [u64; 2] {
+        let all = self.usage_with_workers(thread).tokens();
+        let own = self.thread(thread).map_or(0, |t| t.usage.tokens());
+        [own, all.saturating_sub(own)]
     }
 
     /// A thread's usage plus every worker below it.
@@ -1835,6 +2301,18 @@ impl State {
         let main = repo.parent.as_deref().and_then(|id| self.project(id));
         main.is_some_and(|main| !std::path::Path::new(&repo.path).starts_with(&main.path))
     }
+    pub fn give_stacks(&mut self) {
+        let mut used = [0; STACKS];
+        for stack in self.projects.iter().filter_map(|p| p.stack) {
+            used[usize::from(stack) % STACKS] += 1;
+        }
+        for p in self.projects.iter_mut().filter(|p| p.holds_repos && p.stack.is_none()) {
+            let next = (0..STACKS).min_by_key(|stack| used[*stack]).unwrap_or_default();
+            used[next] += 1;
+            p.stack = Some(next as u8);
+        }
+    }
+
     pub fn holds_repos(&self, id: &str) -> bool {
         self.project(id).is_some_and(|p| p.holds_repos)
     }
@@ -1898,47 +2376,25 @@ impl State {
     pub fn place(&self, t: &Thread) -> Option<(&str, bool)> {
         match self.project(&t.project) {
             Some(p) => Some((p.name.as_str(), p.archived)),
-            None => (t.project.is_empty() && t.captain.is_some()).then_some(("Captain", false)),
+            None => t.project.is_empty().then_some((if t.captain.is_some() { "Captain" } else { NO_PROJECT }, false)),
         }
     }
 
     pub fn walls(&self, t: &Thread, data: &std::path::Path) -> Vec<std::path::PathBuf> {
-        if !t.walled && !t.fixing() {
-            return vec![];
+        self.wall_plan(t, data).find()
+    }
+
+    pub fn wall_plan(&self, t: &Thread, data: &std::path::Path) -> WallPlan {
+        let closed = t.walled || t.fixing();
+        let path = |p: &Project| std::path::PathBuf::from(&p.path);
+        WallPlan {
+            closed,
+            walled: t.walled,
+            data: data.to_path_buf(),
+            dir: if closed { thread_dir(self, t) } else { String::new() },
+            project: self.project(&t.project).filter(|_| closed).map(path),
+            others: self.projects.iter().filter(|p| t.walled && p.id != t.project && p.parent.as_deref() != Some(t.project.as_str())).map(path).collect(),
         }
-        let real = |path: std::path::PathBuf| path.canonicalize().unwrap_or(path);
-        let own = real(thread_dir(self, t).into());
-        let user = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        if !t.walled {
-            let copied = self.project(&t.project).map(|p| crate::git::copied_files(&p.path, &thread_dir(self, t))).unwrap_or_default();
-            return private_paths(data, &own, copied);
-        }
-        let mut keep = vec![own.clone()];
-        if let Some(p) = self.project(&t.project) {
-            keep.push(real(p.path.clone().into()));
-            keep.extend(git_common_dir(&own).map(real));
-        }
-        let projects: Vec<_> = self.projects.iter().filter(|p| p.id != t.project && p.parent.as_deref() != Some(t.project.as_str())).map(|p| real(p.path.clone().into())).collect();
-        let homes: Vec<_> = std::fs::read_dir(data.with_extension("captains")).into_iter().flatten().flatten().map(|e| real(e.path())).collect();
-        let history = user.iter().flat_map(|home| {
-            [".codex/sessions", ".codex/archived_sessions", ".codex/history.jsonl", ".claude/history.jsonl", ".gemini", ".copilot/session-state"].map(|name| home.join(name))
-        });
-        let transcripts = user.iter().flat_map(|home| {
-            let others: Vec<String> = projects.iter().chain(&homes).filter(|p| !keep.contains(p)).map(|p| transcript_slug(p)).collect();
-            let mine: Vec<String> = keep.iter().map(|p| transcript_slug(p)).collect();
-            std::fs::read_dir(home.join(".claude/projects")).into_iter().flatten().flatten().filter(move |entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let of = |slugs: &[String]| slugs.iter().any(|s| name == *s || name.strip_prefix(s.as_str()).is_some_and(|rest| rest.starts_with('-')));
-                of(&others) && !mine.contains(&name)
-            }).map(|entry| entry.path())
-        });
-        let mut walls = vec![];
-        for wall in projects.iter().chain(&homes).cloned().chain([data.to_path_buf()]).chain(history).chain(transcripts).map(real) {
-            carve(wall, &keep, &mut walls);
-        }
-        walls.sort();
-        walls.dedup();
-        walls
     }
     pub fn children(&self, id: &str) -> impl Iterator<Item = &Thread> {
         self.threads.iter().filter(move |t| t.parent.as_deref() == Some(id))
@@ -2034,7 +2490,7 @@ pub(crate) fn private_paths(data: &std::path::Path, own: &std::path::Path, more:
     let secrets = user.iter().flat_map(|home| SECRETS.map(|name| home.join(name)));
     let keep = [own.to_path_buf()];
     let mut walls = vec![];
-    for wall in secrets.chain([data.to_path_buf()]).chain(more).filter(|p| p.exists()) {
+    for wall in secrets.chain([data.to_path_buf(), data.with_extension(CHATS)]).chain(more).filter(|p| p.exists()) {
         carve(wall.canonicalize().unwrap_or(wall), &keep, &mut walls);
     }
     walls
@@ -2230,8 +2686,57 @@ pub fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn only_a_github_issue_is_closed_by_its_pull_request() {
+        let core = crate::core::tests::TestDir::new().core();
+        let id = core.new_thread("", crate::state::Provider::Claude, "default", None);
+        let closes = |url: &str, pull, ticket: &str| {
+            core.edit(&id, |t| t.harness.from = Some(BranchFrom { name: "x".into(), pull, fork: false, url: url.into(), ticket: ticket.into() }));
+            core.lock().thread(&id).unwrap().closes()
+        };
+        assert_eq!(closes("https://github.com/a/b/issues/31", None, "").as_deref(), Some("https://github.com/a/b/issues/31"));
+        assert_eq!(closes("https://github.com/a/b/pull/31", Some(31), ""), None);
+        assert_eq!(closes("https://linear.app/a/issue/ENG-31", None, "ENG-31"), None);
+    }
+
+    #[test]
+    fn projects_of_several_repos_get_their_own_blocks_until_every_stack_is_used() {
+        let main = |id: usize| Project { id: id.to_string(), holds_repos: true, ..Default::default() };
+        let mut st = State { projects: (0..STACKS).map(main).collect(), ..Default::default() };
+        st.projects[4].stack = Some(0);
+        st.projects.push(Project { id: "plain".into(), ..Default::default() });
+        st.give_stacks();
+        let given: std::collections::HashSet<_> = st.projects.iter().filter_map(Project::blocks).collect();
+        assert_eq!((given.len(), st.projects[4].blocks(), st.projects[STACKS].blocks()), (STACKS, Some(0), None));
+        let before: Vec<_> = st.projects.iter().map(|p| p.stack).collect();
+        st.projects.remove(7);
+        st.projects.push(main(99));
+        st.give_stacks();
+        assert_eq!(st.projects.last().unwrap().stack, before[7], "the stack that was freed is given again");
+        st.projects.push(main(100));
+        st.give_stacks();
+        assert!(st.projects.last().unwrap().stack.is_some());
+        st.projects[0].icon.letters = "AB".into();
+        assert_eq!(st.projects[0].blocks(), None, "a chosen icon wins");
+    }
+
+    #[test]
+    fn a_project_tile_takes_two_letters_from_its_name() {
+        for (name, letters) in [
+            ("leo-code", "LC"), ("campus", "CA"), ("courseNotes", "CN"), ("my_big.app", "MB"), ("HTTPServer", "HT"), ("x", "X"),
+            ("Charlton's app", "CA"), ("  - ", "?"), ("straße", "ST"), ("2048 game", "2G"),
+        ] {
+            assert_eq!(project_letters(name), letters, "{name}");
+        }
+        let mut project = Project { id: "p1".into(), name: "leo-code".into(), ..Default::default() };
+        assert_eq!(project.tile(), ("LC".into(), project_tint("p1")));
+        assert!(!serde_json::to_string(&project).unwrap().contains("icon"), "an automatic icon leaves the file as it was");
+        project.icon = Icon { letters: "Z".into(), tint: Some(200), picture: 0 };
+        assert_eq!(project.tile(), ("Z".into(), project_tint("p1")), "a color this version does not know falls back");
+    }
+
+    #[test]
     fn effort_labels_accept_any_saved_text() {
-        for (effort, label) in [("high", "High"), ("xhigh", "XHigh"), ("", ""), ("élevé", "Élevé")] {
+        for (effort, label) in [("high", "High"), ("xhigh", "Extra High"), ("", ""), ("élevé", "Élevé")] {
             assert_eq!(super::effort_label(effort), label);
         }
     }
@@ -2257,6 +2762,82 @@ mod tests {
         }
         assert_eq!(t.helpers.len(), super::HELPERS_KEPT);
         assert!(t.helpers.iter().all(|h| h.status == HelperStatus::Running), "finished groups make room first");
+    }
+
+    #[test]
+    fn a_thread_may_ask_more_than_the_default_but_only_an_ordinary_one_may_ask_less() {
+        use super::{Overrides, State, Thread};
+        let project = |id: &str| serde_json::from_value(serde_json::json!({"id": id, "name": id, "path": "/tmp"})).unwrap();
+        let thread = |id: &str, parent: Option<&str>| -> Thread {
+            serde_json::from_value(serde_json::json!({"id": id, "project": "p", "parent": parent, "title": id, "provider": "claude", "model": "default", "status": "Idle"})).unwrap()
+        };
+        let mut st = State { projects: vec![project("p"), project("asks")], ..Default::default() };
+        st.threads = vec![thread("own", None), thread("worker", Some("own")), thread("below", Some("worker"))];
+        type Kind = (&'static str, fn(&mut Thread));
+        let kinds: [Kind; 5] = [
+            ("walled", |t| t.walled = true),
+            ("captain", |t| t.captain = Some(Default::default())),
+            ("fixing", |t| t.harness.pull.fixing = Some(Default::default())),
+            ("fork", |t| t.harness.from = Some(super::BranchFrom { name: "x".into(), pull: Some(1), fork: true, url: String::new(), ticket: String::new() })),
+            ("scout", |t| t.scout = true),
+        ];
+        for (id, set) in kinds {
+            let mut t = thread(id, None);
+            set(&mut t);
+            st.threads.push(t);
+            let mut side = thread(&format!("{id}-side"), None);
+            side.side_of = Some(id.into());
+            st.threads.push(side);
+        }
+        let all: Vec<String> = st.threads.iter().map(|t| t.id.clone()).collect();
+        let runs = |st: &State, id: &str| st.autonomous(st.thread(id).unwrap());
+        for global in [true, false] {
+            st.settings.autonomous = global;
+            let before: Vec<bool> = all.iter().map(|id| runs(&st, id)).collect();
+            st.threads.iter_mut().for_each(|t| t.approvals = Some(true));
+            for (id, was) in all.iter().zip(before) {
+                assert_eq!(runs(&st, id), was || id == "own", "{id} with the default at {global}");
+            }
+            st.threads.iter_mut().for_each(|t| t.approvals = Some(false));
+            assert!(all.iter().all(|id| !runs(&st, id) && st.runs_free(id).is_none()), "every thread can be told to ask");
+            st.threads.iter_mut().for_each(|t| t.approvals = None);
+        }
+        st.settings.autonomous = true;
+        st.threads[0].approvals = Some(false);
+        assert!(!runs(&st, "worker") && !runs(&st, "below") && st.may_ask("below"), "a worker asks when its lead does");
+
+        st.settings.autonomous = false;
+        st.threads[0].approvals = Some(true);
+        assert!(runs(&st, "own") && !runs(&st, "worker"));
+        assert_eq!(st.approval_word(&st.threads[0]), Some("Runs freely"));
+        st.projects[0].overrides = Overrides { autonomous: Some(false), ..Default::default() };
+        assert!(!runs(&st, "own") && st.approval_word(&st.threads[0]).is_none(), "a project that asks first always wins");
+        st.projects[0].overrides = Overrides::default();
+        st.threads[0].parent = Some("own".into());
+        assert!(!runs(&st, "own"), "a thread that leads itself ends the search");
+
+        let saved = serde_json::to_value(thread("plain", None)).unwrap();
+        assert!(saved.get("approvals").is_none());
+        assert_eq!(serde_json::from_value::<Thread>(saved).unwrap().approvals, None);
+    }
+
+    #[test]
+    fn a_thread_remembers_each_session_it_held_and_since_when() {
+        let json = serde_json::json!({"id": "t", "project": "p", "title": "t", "provider": "claude", "model": "default", "status": "Idle", "session": "old"});
+        let mut t: super::Thread = serde_json::from_value(json).unwrap();
+        assert_eq!(t.logged_sessions(), [("old".to_string(), 0)], "a thread saved before this build");
+        t.hold_session("old".into(), 100);
+        t.session = None;
+        t.hold_session("new".into(), 200);
+        t.hold_session("new".into(), 300);
+        assert_eq!(t.logged_sessions(), [("old".to_string(), 0), ("new".to_string(), 195)]);
+        assert_eq!(t.session.as_deref(), Some("new"));
+        (t.session, t.imported, t.sessions) = (Some("chat".into()), Some("chat".into()), vec![]);
+        assert!(t.logged_sessions().is_empty(), "a terminal chat's own past is not this thread's");
+        for n in 0..60 {
+            t.hold_session(n.to_string(), n);
+        }
+        assert_eq!((t.sessions.len(), t.sessions[0].0.as_str()), (50, "10"));
     }
 
     #[test]
@@ -2344,7 +2925,7 @@ mod tests {
         t.items = (0..n).map(|i| Item {
             id: i.to_string(), kind: if i % 2 == 0 { Kind::User } else { Kind::Assistant },
             text: format!("Reply {i}.\n\n- one `x_{i}`\n- two\n\n```rust\nfn f{i}() {{}}\n```"), detail: "d".repeat(200), done: true,
-            attachments: vec![], approval_generation: None, promoted_turn: None, snapshot: None, dispatch: None, diff: String::new(),
+            attachments: vec![], approval_generation: None, promoted_turn: None, snapshot: None, dispatch: None, diff: String::new(), pictures: vec![], running: None, peer: None,
         }).collect();
         t
     }
@@ -2400,6 +2981,7 @@ mod tests {
             provider: Provider::Codex,
             model: "default".into(),
             effort: None,
+            options: Default::default(),
             auto: false,
             cwd: None,
             worktree_pending: false,
@@ -2408,16 +2990,20 @@ mod tests {
             status,
             session: None,
             imported: None,
+            left: None,
             depth: 0,
             final_text: None,
             last_turn_stopped: false,
+            read_turn: 0,
+            read_to: None,
             turn_ms: 0,
             usage: Default::default(),
             turn: 0,
             archived,
+            later: vec![],
             queue: vec![],
             queue_images: vec![],
-            settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
+            settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
             muted: false,
             unread: false,
             last_active: 0,
@@ -2431,6 +3017,8 @@ mod tests {
             walled: false,
             captain: None,
             ask_push: false,
+            approvals: None,
+            sessions: vec![],
             routed_note: None,
             tried_providers: Vec::new(),
             overload: Default::default(),
@@ -2479,13 +3067,13 @@ mod tests {
             name: id.into(),
             path: "/tmp".into(),
             archived,
-            setup: String::new(),
+            setup: String::new(), cleanup: String::new(),
             scripts: vec![],
             checks: Default::default(),
             muted: false,
             overrides: Default::default(),
             parent: None,
-            holds_repos: false, closed_with_main: false,
+            holds_repos: false, closed_with_main: false, icon: Default::default(), stack: None,
         };
         let mut st = State { projects: vec![project("a", false), project("b", false), project("closed", true)], ..Default::default() };
         st.threads.push(stub_thread("1", "a", NAMES[0].into(), Status::Idle, true));
@@ -2532,6 +3120,7 @@ mod tests {
                 provider: Provider::Codex,
                 model: "default".into(),
                 effort: None,
+                options: Default::default(),
                 auto: false,
                 cwd: None,
                 worktree_pending: false,
@@ -2540,16 +3129,20 @@ mod tests {
                 status: Status::Idle,
                 session: None,
                 imported: None,
+                left: None,
                 depth: 0,
                 final_text: None,
                 last_turn_stopped: false,
+                read_turn: 0,
+                read_to: None,
                 turn_ms: 0,
                 usage: Usage { input: n, claude_cache_writes: n - 1, cached: n * 2, output: n * 3, turns: 1, ..Default::default() },
                 turn: 0,
                 archived: false,
+                later: vec![],
                 queue: vec![],
                 queue_images: vec![],
-                settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
+                settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
                 muted: false,
                 unread: false,
                 last_active: 0,
@@ -2563,6 +3156,8 @@ mod tests {
                 walled: false,
                 captain: None,
                 ask_push: false,
+                approvals: None,
+                sessions: vec![],
                 routed_note: None,
                 tried_providers: Vec::new(),
                 overload: Default::default(),

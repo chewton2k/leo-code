@@ -4,10 +4,12 @@ use crate::core::auto_reviewer;
 use crate::store::{EditorDraft, Store};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 const MAX_EDIT_BYTES: u64 = 1 << 20;
 const TREE_INDENT: f32 = 12.0;
+const SEARCH_PAUSE: Duration = Duration::from_millis(150);
 const EDITOR_GUTTER_GAP: f32 = 12.0;
 const EDITOR_CONTENT_MARGIN: Margin = Margin::symmetric(12, 10);
 
@@ -27,6 +29,7 @@ fn editor_frame() -> Frame {
 
 const LARGE_EDIT_BYTES: usize = 200 * 1024;
 const MASTER_DETAIL: f32 = 720.0;
+const COUNTS_MIN: f32 = 220.0;
 pub(super) const OVERLAY_BELOW: f32 = 900.0;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(450);
 const AUTOSAVE_FOLLOWUP: Duration = Duration::from_millis(250);
@@ -85,6 +88,7 @@ fn file_mark(name: &str) -> (&'static str, Color32) {
 const TAB_WIDTH: f32 = 44.0;
 const TAB_SNUG: f32 = 30.0;
 const TAB_MIN: f32 = 24.0;
+const BESIDE_TITLE: f32 = 176.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileSig {
@@ -140,12 +144,17 @@ pub(super) enum RightTab {
     Agents,
     Pulls,
     SideChat,
+    Beside,
 }
 
 impl RightTab {
     #[cfg(test)]
     const SURFACES: [Self; 9] =
         [Self::SideChat, Self::Agents, Self::Overview, Self::Code, Self::Changes, Self::GitHistory, Self::Pulls, Self::Terminal, Self::Preview];
+
+    fn of_project(self) -> bool {
+        matches!(self, Self::Changes | Self::GitHistory | Self::Pulls | Self::SideChat)
+    }
 
     fn describe(self) -> (&'static str, &'static str, &'static str) {
         match self {
@@ -159,6 +168,7 @@ impl RightTab {
             Self::Agents => ("Agents", icon::ROBOT, "tab-agents"),
             Self::Pulls => ("Pull requests", icon::GIT_PULL_REQUEST, "tab-pulls"),
             Self::SideChat => ("Side chat", icon::CHAT_CIRCLE, "tab-side-chat"),
+            Self::Beside => ("Chat beside", icon::CHATS, "tab-beside"),
         }
     }
 }
@@ -166,6 +176,7 @@ impl RightTab {
 type ReloadJob = (String, String, Job<Result<LoadedFile, String>>);
 
 type TreeRow = (usize, bool, String, String);
+const TREE_ROWS: usize = 5_000;
 
 struct Tree {
     drafts: Vec<String>,
@@ -174,13 +185,82 @@ struct Tree {
     rows: Arc<Vec<TreeRow>>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct Hit {
+    path: String,
+    line: usize,
+    text: String,
+    mark: Option<std::ops::Range<usize>>,
+    large: bool,
+}
+
+type Hits = (Vec<Hit>, bool);
+
+struct Search {
+    root: String,
+    words: String,
+    due: Instant,
+    stop: Arc<AtomicBool>,
+    job: Option<Job<Hits>>,
+    found: Option<Arc<Hits>>,
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn find_hits(root: &str, words: &str, stop: &AtomicBool) -> Hits {
+    let found = crate::git::grep(root, words, crate::git::READ_TIMEOUT, stop);
+    let large = |path: &str| std::fs::symlink_metadata(std::path::Path::new(root).join(path)).is_ok_and(|meta| meta.len() > MAX_EDIT_BYTES);
+    let hits = found.hits.into_iter().map(|hit| {
+        let (text, mark) = crate::git::around(&hit.text, words);
+        Hit { large: large(&hit.path), path: hit.path, line: hit.line, text, mark }
+    });
+    (hits.collect(), found.more)
+}
+
+fn word_near(text: &str, line: usize, words: &str) -> std::ops::Range<usize> {
+    let (mut seen, mut at) = (0_usize, 1_usize);
+    let found = super::syntax::find_matches(text, words).into_iter().map(|(start, end)| {
+        at += text[seen..start].matches('\n').count();
+        seen = start;
+        (at.abs_diff(line), start, end)
+    }).min_by_key(|found| found.0);
+    let (start, end) = found.map_or_else(|| {
+        let start: usize = text.split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum();
+        (start, start)
+    }, |(_, start, end)| (start, end));
+    let chars = |at: usize| text[..at].chars().count();
+    chars(start)..chars(end)
+}
+
+fn marked(text: &str, mark: Option<std::ops::Range<usize>>, font: egui::FontId, color: Color32) -> egui::text::LayoutJob {
+    let plain = egui::text::TextFormat::simple(font, color);
+    let mark = mark.filter(|mark| text.get(mark.clone()).is_some()).unwrap_or(0..0);
+    let lit = egui::text::TextFormat { color: p().text, background: p().find_highlight(false).0, ..plain.clone() };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&text[..mark.start], 0.0, plain.clone());
+    job.append(&text[mark.clone()], 0.0, lit);
+    job.append(&text[mark.end..], 0.0, plain);
+    job
+}
+
+fn faint_folder(ui: &mut Ui, path: &str) {
+    if let Some((folder, _)) = path.rsplit_once('/') {
+        ui.add(egui::Label::new(RichText::new(folder).size(13.0).color(p().faint)).truncate());
+    }
+}
+
 /// State for the right-hand panel (Overview metadata, git Changes, and visual Code editor).
 #[derive(Default)]
 pub(super) struct CodeEditor {
     pub(super) tab: RightTab,
-    opened: Vec<RightTab>,
+    pub(super) opened: Vec<RightTab>,
     pub(super) expanded: bool,
     tree_hidden: bool,
+    files_hidden: bool,
     wrap: bool,
     root: Option<String>,
     pub(super) branch: Option<String>,
@@ -191,6 +271,10 @@ pub(super) struct CodeEditor {
     files_loaded: bool,
     files_job: Option<(String, Job<Vec<String>>)>,
     filter: String,
+    filter_focus: bool,
+    search: Option<Search>,
+    picked: usize,
+    jump: Option<(String, usize, String)>,
     collapsed_dirs: HashSet<String>,
     /// Dropped whenever `files` changes; the rest of its key is compared each frame.
     tree: Option<Tree>,
@@ -221,9 +305,10 @@ pub(super) struct CodeEditor {
     lines_dirty: bool,
     find_open: bool,
     find_focus: bool,
+    find_scroll: bool,
     find_query: String,
     find_idx: usize,
-    cached_find_key: (String, usize),
+    cached_find_key: (String, usize, bool),
     cached_matches: Vec<(usize, usize)>,
     cursor_pos: (usize, usize),
 }
@@ -268,7 +353,7 @@ impl CodeEditor {
                 collapsed: &HashSet<String>,
                 out: &mut Vec<TreeRow>,
             ) {
-                if out.len() >= 600 {
+                if out.len() >= TREE_ROWS {
                     return;
                 }
                 let Some((dirs, mut files)) = children.remove(dir) else { return };
@@ -284,11 +369,49 @@ impl CodeEditor {
                 }
             }
             walk("", 0, &mut children, &self.collapsed_dirs, &mut rows);
+            rows.truncate(TREE_ROWS);
         }
         let rows = Arc::new(rows);
         let drafts = drafts.into_iter().map(str::to_string).collect();
         self.tree = Some(Tree { drafts, query, collapsed: self.collapsed_dirs.clone(), rows: rows.clone() });
         rows
+    }
+
+    fn look(&mut self, ctx: &egui::Context) -> Option<Arc<Hits>> {
+        let words = self.filter.trim();
+        let Some(root) = self.root.as_ref().filter(|_| words.chars().count() >= 3) else {
+            self.search = None;
+            return None;
+        };
+        if self.search.as_ref().is_none_or(|search| search.words != words || search.root != *root) {
+            let due = Instant::now() + SEARCH_PAUSE;
+            self.search = Some(Search { root: root.clone(), words: words.to_owned(), due, stop: Arc::default(), job: None, found: None });
+        }
+        let search = self.search.as_mut()?;
+        if let Some(hits) = search.job.as_ref().and_then(details::take) {
+            (search.job, search.found) = (None, Some(Arc::new(hits)));
+        } else if search.job.is_none() && search.found.is_none() {
+            let left = search.due.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let (root, words, stop) = (search.root.clone(), search.words.clone(), search.stop.clone());
+                search.job = Some(spawn_job(ctx, move || find_hits(&root, &words, &stop)));
+            } else {
+                ctx.request_repaint_after(left);
+            }
+        }
+        search.found.clone()
+    }
+
+    pub(super) fn find_in_files(&mut self, ctx: &egui::Context) {
+        self.tab = RightTab::Code;
+        if !self.expanded && self.open_path.is_some() {
+            self.stash_draft();
+            self.flush_current(ctx, false);
+            (self.open_path, self.load_job, self.note) = (None, None, None);
+            (self.load_error, self.find_open) = (false, false);
+        }
+        (self.tree_hidden, self.filter_focus) = (false, true);
+        self.filter.clear();
     }
 
     pub(super) fn open_find(&mut self) {
@@ -297,15 +420,16 @@ impl CodeEditor {
     }
 
     fn ensure_matches(&mut self) {
-        if self.cached_find_key.0 == self.find_query && self.cached_find_key.1 == self.buffer_rev {
+        if self.cached_find_key.0 == self.find_query && (self.cached_find_key.1, self.cached_find_key.2) == (self.buffer_rev, self.find_open) {
             return;
         }
+        self.find_scroll |= self.cached_find_key.0 != self.find_query;
         self.cached_matches = if self.find_open && !self.find_query.trim().is_empty() {
             super::syntax::find_matches(&self.buffer, &self.find_query)
         } else {
             Vec::new()
         };
-        self.cached_find_key = (self.find_query.clone(), self.buffer_rev);
+        self.cached_find_key = (self.find_query.clone(), self.buffer_rev, self.find_open);
         if self.cached_matches.is_empty() || self.find_idx >= self.cached_matches.len() {
             self.find_idx = 0;
         }
@@ -318,9 +442,17 @@ impl CodeEditor {
             return;
         }
         self.find_idx = if forward { (self.find_idx + 1) % n } else { (self.find_idx + n - 1) % n };
+        self.find_scroll = true;
     }
+
     pub(super) fn is_dirty(&self) -> bool {
         self.open_path.is_some() && self.load_job.is_none() && !self.load_error && self.buffer != self.saved
+    }
+
+    pub(super) fn unsaved_roots(&self) -> Vec<PathBuf> {
+        let open = self.root.as_ref().filter(|_| self.is_dirty());
+        let waiting = self.pending_writes.iter().map(|write| &write.root).chain(self.save_job.iter().map(|job| &job.root));
+        self.drafts.keys().map(|(root, _)| root).chain(open).chain(waiting).map(PathBuf::from).collect()
     }
 
     pub(super) fn has_attention(&self) -> bool {
@@ -793,6 +925,7 @@ impl App {
         self.editor.tab = RightTab::Code;
         let root = self.code_dir();
         self.editor.reset_root(ctx, root.clone());
+        self.editor.jump = None;
         let Some(root) = root else { return };
         if self.editor.root.as_deref() == Some(root.as_str()) && self.editor.open_path.as_deref() == Some(rel.as_str()) {
             return;
@@ -834,6 +967,26 @@ impl App {
         self.editor.load_job = Some((rel.clone(), spawn_job(ctx, move || read_editable_file(&root, &rel))));
     }
 
+    fn open_hit(&mut self, ctx: &egui::Context, hit: Hit) {
+        if !hit.large {
+            let words = self.editor.filter.trim().to_owned();
+            self.open_in_editor(ctx, hit.path.clone());
+            self.editor.jump = Some((hit.path, hit.line, words));
+            return;
+        }
+        let Some(root) = self.editor.root.clone() else { return };
+        let app = self.editors().first().copied();
+        self.toast(app.map_or("Large file. Shown in Finder".to_owned(), |app| format!("Large file. Opens in {}", details::editor_name(app))));
+        std::thread::spawn(move || {
+            let Ok(path) = resolve_inside(&root, &hit.path) else { return };
+            let path = path.to_string_lossy().into_owned();
+            match app {
+                Some(app) => details::open_in(Some(app), path),
+                None => reveal_in_finder(path),
+            }
+        });
+    }
+
     /// Cached current git branch for the focused thread/project; never blocks the UI thread.
     pub(super) fn poll_branch(&mut self, ctx: &egui::Context) -> Option<&str> {
         let dir = self.git_dir();
@@ -870,7 +1023,7 @@ impl App {
     fn refresh_editor_files(&mut self, ctx: &egui::Context) {
         let Some(root) = self.editor.root.clone() else { return };
         if self.editor.files_job.is_none() {
-            self.editor.files_job = Some((root.clone(), spawn_job(ctx, move || crate::graph::files(&root))));
+            self.editor.files_job = Some((root.clone(), spawn_job(ctx, move || crate::graph::every_file(&root))));
         }
     }
 
@@ -1087,27 +1240,67 @@ impl App {
         if let Some(Ok(v)) = &self.changes {
             git_status.extend(v.staged.iter().chain(&v.files).map(|f| (self.in_code_dir(&f.path), f.status)));
         }
+        let field = egui::Id::new("code-files-filter");
+        if self.escape_text_edit == Some(field) && !self.editor.filter.is_empty() {
+            self.editor.filter.clear();
+            self.editor.filter_focus = true;
+        }
+        let typing = !self.editor.filter.trim().is_empty() && ctx.memory(|m| m.has_focus(field));
+        let [up, down, enter] = [Key::ArrowUp, Key::ArrowDown, Key::Enter].map(|key| typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)));
         Frame::new().inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let pad = ((28.0 - ui.text_style_height(&egui::TextStyle::Body)) / 2.0).round() as i8;
-                ui.add(
+                let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.editor.filter)
-                        .hint_text("Filter files…")
+                        .id(field)
+                        .hint_text("Find files or words…")
                         .background_color(p().tint)
-                        .margin(Margin::symmetric(12, pad))
+                        .margin(Margin { left: 12, right: 32, top: pad, bottom: pad })
                         .desired_width((ui.available_width() - 28.0).max(80.0)),
                 );
-                let refresh = ui.add_enabled(self.editor.files_job.is_none(), egui::Button::new(ico(icon::ARROW_CLOCKWISE).color(p().muted)).frame(false));
+                self.hot.insert("files-filter", edit.rect);
+                if std::mem::take(&mut self.editor.filter_focus) {
+                    edit.request_focus();
+                }
+                if edit.changed() {
+                    self.editor.picked = 0;
+                }
+                if !self.editor.filter.is_empty() {
+                    let at = egui::Rect::from_center_size(edit.rect.right_center() - egui::vec2(16.0, 0.0), egui::Vec2::splat(20.0));
+                    if close_button(&mut ui.new_child(egui::UiBuilder::new().id_salt("files-filter-clear").max_rect(at)), "Clear", false, 20.0).on_hover_text("Clear").clicked() {
+                        self.editor.filter.clear();
+                        edit.request_focus();
+                    }
+                }
+                let busy = self.editor.files_job.is_some();
+                let refresh = reloading(ui, icon::ARROW_CLOCKWISE, busy, |ui| ui.add_enabled(!busy, egui::Button::new(ico(icon::ARROW_CLOCKWISE).color(p().muted)).frame(false)));
                 if refresh.on_hover_text("Refresh file list").clicked() {
+                    self.editor.search = None;
                     self.refresh_editor_files(ctx);
                 }
             });
         });
         let rows = self.editor.tree_rows();
+        let words = self.editor.filter.trim().to_lowercase();
+        let found = self.editor.look(ctx);
+        let looking = self.editor.search.is_some() && found.is_none();
+        let (hits, more) = found.as_ref().map_or((&[][..], false), |found| (&found.0[..], found.1));
+        let last = (rows.len() + hits.len()).saturating_sub(1);
+        self.editor.picked = (self.editor.picked.min(last) + usize::from(down)).saturating_sub(usize::from(up)).min(last);
+        let picked = (!words.is_empty()).then_some(self.editor.picked);
+        let mut open = picked.filter(|_| enter && self.editor.root.is_some()).and_then(|at| at.checked_sub(rows.len())).and_then(|at| hits.get(at)).cloned();
+        if enter && let Some((_, false, path, _)) = picked.and_then(|at| rows.get(at)) {
+            pick = Some(path.clone());
+        }
         let mut toggle_dir = None;
-        egui::ScrollArea::vertical().id_salt("code-explorer-tree").min_scrolled_height(0.0).auto_shrink(false).content_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
+        let note = |ui: &mut Ui, words: &str| {
+            Frame::new().inner_margin(Margin { left: 8, right: 8, top: 12, bottom: 12 }).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(words).size(13.0).color(p().muted)).wrap());
+            });
+        };
+        egui::ScrollArea::vertical().id_salt(if words.is_empty() { "code-explorer-tree" } else { "code-explorer-found" }).min_scrolled_height(0.0).auto_shrink(false).content_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            if rows.is_empty() {
+            if rows.is_empty() && (words.is_empty() || self.editor.files_job.is_some() && hits.is_empty()) {
                 if self.editor.files_job.is_some() {
                     let skeleton = Skeleton::new(ui, ui.id().with("editor-files-loading"));
                     for (depth, directory, fraction) in [(0, true, 0.46), (1, true, 0.52), (2, false, 0.64), (1, false, 0.52), (0, false, 0.45)] {
@@ -1122,10 +1315,8 @@ impl App {
                 } else {
                     let msg = if self.editor.root.is_none() {
                         "Open a project to browse files"
-                    } else if self.editor.filter.is_empty() {
-                        "No files found"
                     } else {
-                        "No matching files"
+                        "No files found"
                     };
                     Frame::new().inner_margin(12).show(ui, |ui| {
                         empty_state(ui, icon::FOLDER_OPEN, msg, "", None);
@@ -1133,8 +1324,13 @@ impl App {
                 }
             }
             let mut recorded_first_file = false;
-            for &(depth, is_dir, ref full, ref name) in rows.iter() {
-                let active = !is_dir && self.editor.open_path.as_deref() == Some(full.as_str());
+            for (at, &(depth, is_dir, ref full, ref name)) in rows.iter().enumerate() {
+                let active = picked.map_or_else(|| !is_dir && self.editor.open_path.as_deref() == Some(full.as_str()), |picked| picked == at);
+                let size = egui::vec2(ui.available_width(), ROW_HEIGHT);
+                if !active && !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size).expand(ROW_HEIGHT)) {
+                    ui.allocate_space(size);
+                    continue;
+                }
                 let indent = (depth as f32) * TREE_INDENT;
                 let resp = row(ui, full, active, 8.0 + indent, |ui| {
                     if is_dir {
@@ -1148,7 +1344,14 @@ impl App {
                     } else {
                         let (glyph, color) = file_mark(name);
                         ui.label(ico(glyph).size(14.0).color(color));
-                        ui.add(egui::Label::new(RichText::new(name).color(if active { p().text } else { p().muted })).truncate());
+                        let ink = if active { p().text } else { p().muted };
+                        if words.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(name).color(ink)).truncate());
+                        } else {
+                            let lower = name.to_lowercase();
+                            let mark = lower.find(&words).filter(|_| lower.len() == name.len()).map(|at| at..at + words.len());
+                            ui.add(egui::Label::new(marked(name, mark, egui::TextStyle::Body.resolve(ui.style()), ink)).truncate());
+                        }
                         if let Some(&st) = git_status.get(full) {
                             let color = match st {
                                 'A' | '?' => p().good,
@@ -1157,10 +1360,18 @@ impl App {
                             };
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(RichText::new(st.to_string()).font(mono(11.0)).color(color));
+                                if !words.is_empty() {
+                                    faint_folder(ui, full);
+                                }
                             });
+                        } else if !words.is_empty() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| faint_folder(ui, full));
                         }
                     }
                 });
+                if active && (up || down) {
+                    resp.scroll_to_me(None);
+                }
                 if !is_dir && !recorded_first_file {
                     recorded_first_file = true;
                     self.hot.insert("code-first-file", resp.rect);
@@ -1173,7 +1384,70 @@ impl App {
                     }
                 }
             }
+            if words.is_empty() {
+                if rows.len() >= TREE_ROWS {
+                    note(ui, "More files aren't shown. Search to find them.");
+                }
+                return;
+            }
+            let digits = hits.iter().map(|hit| hit.line).max().unwrap_or(0).to_string().len();
+            let gutter = ui.fonts_mut(|f| f.glyph_width(&code_mono(12.0), '0')) * digits as f32;
+            let mut shown = "";
+            for (at, hit) in hits.iter().enumerate() {
+                if at == 0 {
+                    Frame::new().inner_margin(Margin { left: 8, right: 8, top: 12, bottom: 4 }).show(ui, |ui| ui.label(tag("In files")));
+                }
+                if shown != hit.path {
+                    shown = &hit.path;
+                    let name = shown.rsplit('/').next().unwrap_or(shown);
+                    let size = egui::vec2(ui.available_width(), ROW_HEIGHT);
+                    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_min_size(size);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_space(8.0);
+                        let (glyph, color) = file_mark(name);
+                        ui.label(ico(glyph).size(14.0).color(color));
+                        ui.add(egui::Label::new(RichText::new(name).color(p().text)).truncate());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(8.0);
+                            faint_folder(ui, shown);
+                        });
+                    });
+                }
+                let active = picked == Some(rows.len() + at);
+                let label = format!("{}, line {}: {}", hit.path, hit.line, hit.text);
+                let resp = row_of(ui, 28.0, &label, active, 0.0, |ui| {
+                    let (number, _) = ui.allocate_exact_size(egui::vec2(gutter, 28.0), Sense::hover());
+                    ui.painter().text(number.right_center(), egui::Align2::RIGHT_CENTER, hit.line, code_mono(12.0), p().faint);
+                    ui.add(egui::Label::new(marked(&hit.text, hit.mark.clone(), code_mono(12.0), p().muted)).truncate());
+                });
+                if at == 0 {
+                    self.hot.insert("files-hit", resp.rect);
+                }
+                if active && (up || down) {
+                    resp.scroll_to_me(None);
+                }
+                if resp.clicked() {
+                    open = Some(hit.clone());
+                }
+            }
+            let words = if looking {
+                "Searching…"
+            } else if more && hits.is_empty() {
+                "Search took too long. Type more to narrow."
+            } else if more {
+                "More matches. Type more to narrow."
+            } else if hits.is_empty() && rows.is_empty() && self.editor.files_job.is_none() {
+                "No matches"
+            } else {
+                return;
+            };
+            note(ui, words);
         });
+        if let Some(hit) = open {
+            self.open_hit(ctx, hit);
+            return;
+        }
         if let Some(dir) = toggle_dir {
             if !self.editor.collapsed_dirs.remove(&dir) {
                 self.editor.collapsed_dirs.insert(dir);
@@ -1256,11 +1530,12 @@ impl App {
                         resp.request_focus();
                         self.editor.find_focus = false;
                     }
-                    if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                         close_find = true;
                     }
-                    if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         step = Some(!ui.input(|i| i.modifiers.shift));
+                        resp.request_focus();
                     }
                     let count_txt = if self.editor.find_query.trim().is_empty() {
                         String::new()
@@ -1285,9 +1560,7 @@ impl App {
                 self.editor.step_find(forward);
             }
             if close_find {
-                self.editor.cursor_pos = (1, 1);
-        self.editor.find_open = false;
-                self.editor.cached_matches.clear();
+                self.editor.find_open = false;
             }
         }
         if conflict {
@@ -1377,8 +1650,8 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if expanded && !files.is_empty() {
-                                ui.label(RichText::new(format!("−{removed}")).font(mono(11.0)).color(p().bad));
-                                ui.label(RichText::new(format!("+{added}")).font(mono(11.0)).color(p().good));
+                                ui.label(RichText::new(format!("−{removed}")).font(mono(11.0)).color(p().removed()));
+                                ui.label(RichText::new(format!("+{added}")).font(mono(11.0)).color(p().added()));
                             }
                             if expanded && let Some(branch) = &branch {
                                 ui.label(RichText::new(branch).font(mono(11.0)).color(p().faint));
@@ -1410,7 +1683,7 @@ impl App {
                         ui.add_space(EDITOR_GUTTER_GAP);
                         let line_x = column.right() + EDITOR_GUTTER_GAP / 2.0;
                         let width = if wrap { ui.available_width() } else { f32::INFINITY };
-                        let output = egui::TextEdit::multiline(&mut self.editor.buffer)
+                        let mut output = egui::TextEdit::multiline(&mut self.editor.buffer)
                             .code_editor()
                             .font(code_mono(12.5))
                             .layouter(&mut layouter)
@@ -1431,7 +1704,7 @@ impl App {
                                 let at = egui::pos2(column.right(), top);
                                 ui.painter().text(at, egui::Align2::RIGHT_TOP, number, code_mono(12.5), p().faint);
                                 if expanded && changed_lines.contains(&number) {
-                                    ui.painter().vline(line_x, top..=top + placed.row.size.y, Stroke::new(3.0, p().good));
+                                    ui.painter().vline(line_x, top..=top + placed.row.size.y, Stroke::new(3.0, p().added()));
                                 }
                             }
                             starts_line = placed.ends_with_newline;
@@ -1451,6 +1724,24 @@ impl App {
                         }
                         if let Some(cr) = output.cursor_range {
                             self.editor.cursor_pos = super::syntax::cursor_line_col(&self.editor.buffer, cr.primary.index.into());
+                        }
+                        if std::mem::take(&mut self.editor.find_scroll)
+                            && let Some(before) = self.editor.cached_matches.get(self.editor.find_idx).and_then(|&(start, _)| self.editor.buffer.get(..start))
+                        {
+                            let start = egui::text::CCursor::new(before.chars().count());
+                            ui.scroll_to_rect(output.galley.pos_from_cursor(start).translate(output.galley_pos.to_vec2()), Some(Align::Center));
+                        }
+                        if !ui.input(|i| i.key_down(Key::Enter))
+                            && let Some((_, line, words)) = self.editor.jump.take_if(|jump| jump.0 == open_path)
+                        {
+                            let word = word_near(&self.editor.buffer, line, &words);
+                            let [start, end] = [word.start, word.end].map(egui::text::CCursor::new);
+                            let at = output.galley.pos_from_cursor(start).translate(output.galley_pos.to_vec2());
+                            output.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(start, end)));
+                            output.state.store(ui.ctx(), output.response.id);
+                            output.response.request_focus();
+                            ui.scroll_to_rect(at, Some(Align::Center));
+                            ui.ctx().request_repaint();
                         }
                     });
                 });
@@ -1586,12 +1877,17 @@ impl App {
     }
     /// The focused thread's own directory (an isolated worker's worktree), else the project path.
     pub(super) fn work_dir(&self) -> Option<String> {
-        let st = self.core.lock();
         if let Some(id) = &self.thread {
-            let t = st.thread(id)?;
-            return (!t.worktree_pending).then(|| thread_dir(&st, t)).filter(|dir| !dir.is_empty());
+            return self.dir_of_thread(id);
         }
+        let st = self.core.lock();
         self.project.as_ref().and_then(|id| st.project(id)).map(|p| p.path.clone())
+    }
+
+    pub(super) fn dir_of_thread(&self, id: &str) -> Option<String> {
+        let st = self.core.lock();
+        let t = st.thread(id)?;
+        (!t.worktree_pending).then(|| thread_dir(&st, t)).filter(|dir| !dir.is_empty())
     }
 
     pub(super) fn folder_on(&self, branch: &str) -> Option<String> {
@@ -1652,7 +1948,7 @@ impl App {
         if self.side.card || self.show_changes {
             self.poll_repos(ctx);
         }
-        let path = self.git_dir();
+        let path = self.git_dir().filter(|_| !self.no_project());
         let owner = self.git_owner();
         if path != self.git_project || owner != self.git_thread {
             let previous = notes_id(&self.git_project, &self.git_thread).with("commit");
@@ -1760,7 +2056,14 @@ impl App {
             let scope = notes_id(&self.git_project, &self.git_thread).with("all-changes");
             let all = ctx.data(|d| d.get_temp::<bool>(scope)).unwrap_or(false);
             let (cwd, thread, core) = (path.clone(), self.git_thread.clone().filter(|_| !all), self.core.clone());
+            let project = self.git_project_id();
             self.changes_job = Some((path, spawn_job(ctx, move || {
+                if !Path::new(&cwd).is_dir() {
+                    return Err("This folder is missing. Changes show once it is back.".into());
+                }
+                if let Some(project) = project {
+                    core.load_viewed(&project);
+                }
                 if let Some(id) = thread {
                     core.ensure_loaded(&id);
                     let (trees, base, paths) = {
@@ -1908,6 +2211,11 @@ impl App {
     }
 
     fn tab_title(&self, ui: &Ui, surface: RightTab) -> std::sync::Arc<egui::Galley> {
+        if let Some((title, _)) = self.beside_tab().filter(|_| surface == RightTab::Beside) {
+            let mut job = egui::text::LayoutJob::simple_singleline(title, medium(12.5), p().text);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(BESIDE_TITLE);
+            return ui.painter().layout_job(job);
+        }
         let label = match surface {
             RightTab::GitHistory => "Git",
             RightTab::SideChat => "Chat",
@@ -1935,8 +2243,12 @@ impl App {
                 let others = self.editor.opened.iter().filter(|&&open| open != self.editor.tab).count().max(1) as f32;
                 let spare = strip - (self.tabs_width(ui, 0.0));
                 let narrow = (spare / others).floor().clamp(TAB_MIN, TAB_WIDTH);
-                for &surface in &self.editor.opened {
+                let outside = self.no_project();
+                let beside = self.beside_tab();
+                for &surface in self.editor.opened.iter().filter(|surface| !outside || !surface.of_project()) {
                     let (name, glyph, hot) = surface.describe();
+                    let beside = beside.as_ref().filter(|_| surface == RightTab::Beside);
+                    let name = beside.map_or(name, |(title, _)| title.as_str());
                     let selected = self.editor.tab == surface;
                     let attention = surface == RightTab::Code && self.editor.has_attention();
                     let title = selected.then(|| self.tab_title(ui, surface));
@@ -1958,7 +2270,11 @@ impl App {
                     }
                     let ink = if attention { p().danger } else if selected { p().text } else { p().muted };
                     let centre = if selected { body.left_center() + egui::vec2(16.0, 0.0) } else { rect.center() };
-                    ui.painter().text(centre, egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(15.0), ink);
+                    if let Some((_, art)) = beside.filter(|(_, art)| sprites::has(art)) {
+                        sprites::paint(ui, egui::Rect::from_center_size(centre, egui::Vec2::splat(16.0)), art, sprites::Pose::Still);
+                    } else {
+                        ui.painter().text(centre, egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(15.0), ink);
+                    }
                     if let Some(title) = title {
                         let at = egui::pos2(centre.x + 14.0, centre.y - title.size().y / 2.0);
                         ui.painter().galley(at, title, p().text);
@@ -2002,6 +2318,9 @@ impl App {
             }
         });
         if let Some(surface) = close {
+            if surface == RightTab::Beside {
+                self.beside = None;
+            }
             self.close_surface(surface);
             if self.editor.opened.is_empty() {
                 self.set_panel(false);
@@ -2024,6 +2343,7 @@ impl App {
             ("Code", &[RightTab::Code, RightTab::Changes, RightTab::GitHistory, RightTab::Pulls]),
             ("Tools", &[RightTab::Terminal, RightTab::Preview]),
         ];
+        let outside = self.no_project();
         let height: f32 = GROUPS.iter().map(|(_, surfaces)| HEADING + ROW * surfaces.len() as f32).sum::<f32>() + GAP * (GROUPS.len() - 1) as f32;
         let font = egui::TextStyle::Body.resolve(ui.style());
         let widest = GROUPS
@@ -2046,7 +2366,7 @@ impl App {
                     ui.label(RichText::new(*group).font(medium(11.5)).color(p().faint));
                 });
                 ui.add_space(2.0);
-                for &surface in *surfaces {
+                for &surface in surfaces.iter().filter(|surface| !outside || !surface.of_project()) {
                     let (name, glyph, hot) = surface.describe();
                     let response = row_of(ui, ROW, name, false, indent, |ui| {
                         ui.label(ico(glyph).size(17.0).color(p().muted));
@@ -2069,7 +2389,7 @@ impl App {
     }
 
     pub(super) fn changes_content(&mut self, ui: &mut Ui) {
-        let tab = self.editor.tab;
+        let tab = if self.editor.tab.of_project() && self.no_project() { RightTab::Launcher } else { self.editor.tab };
         if tab != RightTab::Launcher && !self.editor.opened.contains(&tab) {
             self.editor.opened.push(tab);
         }
@@ -2111,7 +2431,7 @@ impl App {
                 self.surface_bar(ui);
             }
         });
-        match self.editor.tab {
+        match tab {
             RightTab::Overview => {
                 self.overview_content(ui, true);
                 self.changes = changes;
@@ -2145,6 +2465,11 @@ impl App {
             RightTab::SideChat => {
                 self.changes = changes;
                 self.side_chat_content(ui);
+                return;
+            }
+            RightTab::Beside => {
+                self.changes = changes;
+                self.beside_content(ui);
                 return;
             }
             RightTab::Agents | RightTab::Pulls => {
@@ -2192,7 +2517,9 @@ impl App {
             !loaded || if *side { staged } else { files }.iter().any(|f| f.path == *path)
         });
         if wide && selected.is_none() && loaded {
-            let first = staged.first().map(|f| (true, f)).or_else(|| files.first().map(|f| (false, f)));
+            let rows = || staged.iter().map(|f| (true, f)).chain(files.iter().map(|f| (false, f)));
+            let ticks = self.ticks();
+            let first = rows().find(|(_, f)| !ticks.contains_key(&f.viewed)).or_else(|| rows().next());
             selected = first.map(|(side, f)| (side, f.path.clone()));
         }
         let listing = wide || selected.is_none();
@@ -2200,6 +2527,7 @@ impl App {
             self.review.confirm = None;
             self.review.error = None;
             self.changes = changes;
+            self.changes_job = None;
             self.refresh_changes(ui.ctx());
             ui.label(tag("Checking for changes…"));
             return;
@@ -2225,7 +2553,10 @@ impl App {
 
         let mut open_editor_path = None;
         let mut asked = None;
-        if wide {
+        let opened = selected.clone();
+        let reading = opened.as_ref().and_then(|(side, path)| if *side { staged } else { files }.iter().find(|f| f.path == *path)).map(|f| f.viewed.clone());
+        let unread = reading.filter(|key| !key.is_empty() && !self.ticks().contains_key(key));
+        if wide && !self.editor.files_hidden {
             egui::Panel::left("changes-list")
                 .resizable(true)
                 .default_size(260.0)
@@ -2241,6 +2572,9 @@ impl App {
         if let Some((side, path)) = selected.clone().filter(|_| wide || !listing)
             && let Some(file) = if side { staged } else { files }.iter().find(|f| f.path == path)
         {
+            if self.reading(ui) && diff::reading_key(ui, egui::Key::V) {
+                self.tick(&file.viewed, !self.ticks().contains_key(&file.viewed));
+            }
             let back = self.diff_header(ui, file, wide, &mut open_editor_path);
             if back {
                 selected = None;
@@ -2248,7 +2582,7 @@ impl App {
             }
             egui::ScrollArea::vertical().id_salt(("change-detail", chosen, side, &path)).min_scrolled_height(0.0).auto_shrink(false).show(ui, |ui| {
                 Frame::new().inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
-                    self.file_review(ui, file, side, store, &mut asked);
+                    self.file_review(ui, &view.root, file, side, store, &mut asked);
                 });
             });
         } else {
@@ -2288,6 +2622,15 @@ impl App {
                 });
             });
         }
+        if selected == opened && unread.is_some_and(|key| self.ticks().contains_key(&key)) {
+            selected = self.next_unread(view, selected, wide);
+        }
+        if selected.is_none() {
+            lines::Reader::close(ui, open_lines(store));
+        }
+        if selected != opened {
+            self.review.error = None;
+        }
         if loaded || selected.is_some() {
             ui.data_mut(|d| {
                 if let Some(selected) = selected {
@@ -2305,6 +2648,32 @@ impl App {
             let path = self.in_code_dir(&path);
             self.open_in_editor(ui.ctx(), path);
         }
+    }
+
+    pub(super) fn ticks(&self) -> Arc<crate::viewed::Ticks> {
+        self.git_project_id().map(|id| self.core.viewed(&id)).unwrap_or_default()
+    }
+
+    fn tick(&self, key: &str, on: bool) {
+        if let Some(id) = self.git_project_id() {
+            self.core.set_viewed(&id, key, on);
+        }
+    }
+
+    pub(super) fn reading(&self, ui: &Ui) -> bool {
+        !self.terminal_focused() && self.palette.is_none() && !self.show_shortcuts
+            && !self.show_settings && self.usage_window.is_none() && ui.memory(|m| m.top_modal_layer().is_none())
+    }
+
+    fn next_unread(&self, view: &crate::git::ChangeView, from: Option<(bool, String)>, wide: bool) -> Option<(bool, String)> {
+        if !wide {
+            return None;
+        }
+        let ticks = self.ticks();
+        let rows: Vec<_> = view.staged.iter().map(|f| (true, f)).chain(view.files.iter().map(|f| (false, f))).collect();
+        let at = rows.iter().position(|(side, f)| from.as_ref().is_some_and(|(s, path)| s == side && *path == f.path)).unwrap_or(0);
+        let next = rows.iter().cycle().skip(at + 1).take(rows.len()).find(|(_, f)| !f.viewed.is_empty() && !ticks.contains_key(&f.viewed));
+        next.map(|(side, f)| (*side, f.path.clone())).or(from)
     }
 
     fn header_buttons(&mut self, ui: &mut Ui) {
@@ -2327,42 +2696,82 @@ impl App {
         }
     }
 
+    fn spacing_button(&mut self, ui: &mut Ui) {
+        let hidden = self.core.lock().settings.diff_spacing;
+        let tip = if hidden { "Show spacing changes" } else { "Hide spacing changes" };
+        let spacing = toggle_button(ui, icon::PARAGRAPH, tip, "", hidden);
+        self.hot.insert("diff-spacing", spacing.rect);
+        if spacing.clicked() {
+            self.core.update(|st| st.settings.diff_spacing = !hidden);
+        }
+    }
+
+    fn line_switches(&mut self, ui: &mut Ui) {
+        let (mut hidden, mut wrap) = {
+            let st = self.core.lock();
+            (st.settings.diff_spacing, st.settings.diff_wrap)
+        };
+        let spacing = menu_switch(ui, "Ignore spacing", &mut hidden).inner.0;
+        let wrapped = menu_switch(ui, "Wrap long lines", &mut wrap).inner.0;
+        if spacing || wrapped {
+            self.core.update(|st| (st.settings.diff_spacing, st.settings.diff_wrap) = (hidden, wrap));
+            ui.close();
+        }
+    }
+
     fn changes_summary(&mut self, ui: &mut Ui, view: &crate::git::ChangeView, folders: &BTreeSet<&str>, store: egui::Id, all: bool) -> bool {
         let mut scope = all;
         let split = self.core.lock().settings.diff_split;
         let whole = ui.available_width();
-        let idle = self.changes_job.is_none() && self.git_job.is_none() && !self.review.busy();
+        let idle = self.git_job.is_none() && !self.review.busy();
         Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    let refresh = ui.add_enabled_ui(idle, |ui| toggle_button(ui, icon::ARROW_CLOCKWISE, "Refresh changes", "", false)).inner;
+                    let refresh = reloading(ui, icon::ARROW_CLOCKWISE, self.changes_job.is_some(), |ui| ui.add_enabled_ui(idle, |ui| toggle_button(ui, icon::ARROW_CLOCKWISE, "Refresh changes", "", false)).inner);
                     if refresh.clicked() {
                         self.refresh_changes(ui.ctx());
                     }
-                    if !folders.is_empty() {
-                        let folded_all = folders.iter().all(|dir| folded(ui, store, dir));
-                        let (glyph, tip) = if folded_all { (icon::ARROWS_OUT_LINE_VERTICAL, "Expand folders") } else { (icon::ARROWS_IN_LINE_VERTICAL, "Collapse folders") };
-                        if toggle_button(ui, glyph, tip, "", false).clicked() {
-                            for dir in folders {
-                                ui.data_mut(|d| d.insert_temp(store.with(("folder", *dir)), !folded_all));
+                    let folded_all = folders.iter().all(|dir| folded(ui, store, dir));
+                    let (fold_glyph, fold_tip) = if folded_all { (icon::ARROWS_OUT_LINE_VERTICAL, "Expand folders") } else { (icon::ARROWS_IN_LINE_VERTICAL, "Collapse folders") };
+                    let split_tip = if split { "Unified diff" } else { "Split diff" };
+                    let (mut fold, mut swap) = (false, false);
+                    if whole < 360.0 {
+                        let more = toggle_button(ui, icon::DOTS_THREE, "View options", "", false);
+                        self.hot.insert("diff-view", more.rect);
+                        egui::Popup::menu(&more).show(|ui| {
+                            menu_list(ui);
+                            fold = !folders.is_empty() && menu_item(ui, fold_glyph, fold_tip, "", p().text).clicked();
+                            swap = menu_item(ui, icon::COLUMNS, split_tip, "", p().text).clicked();
+                            if fold || swap {
+                                ui.close();
                             }
+                            self.line_switches(ui);
+                        });
+                    } else {
+                        fold = !folders.is_empty() && toggle_button(ui, fold_glyph, fold_tip, "", false).clicked();
+                        let layout = toggle_button(ui, icon::COLUMNS, split_tip, "", split);
+                        self.hot.insert(if split { "diff-unified" } else { "diff-split" }, layout.rect);
+                        swap = layout.clicked();
+                        self.spacing_button(ui);
+                        self.wrap_button(ui);
+                    }
+                    if fold {
+                        for dir in folders {
+                            ui.data_mut(|d| d.insert_temp(store.with(("folder", *dir)), !folded_all));
                         }
                     }
-                    let tip = if split { "Unified diff" } else { "Split diff" };
-                    let layout = toggle_button(ui, icon::COLUMNS, tip, "", split);
-                    self.hot.insert(if split { "diff-unified" } else { "diff-split" }, layout.rect);
-                    if layout.clicked() {
+                    if swap {
                         self.core.update(|st| st.settings.diff_split = !split);
                         if !split && whole < diff::SPLIT_EXPANDS_BELOW {
                             self.editor.expanded = true;
                         }
                     }
-                    self.wrap_button(ui);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         if self.git_thread.is_some() {
                             let label = format!("All · {}", view.all_files);
-                            ui.add_enabled_ui(idle, |ui| segmented(ui, &mut scope, &[(false, "This thread"), (true, label.as_str())], Some("Change scope")));
+                            let switch = ui.add_enabled_ui(idle, |ui| segmented(ui, &mut scope, &[(false, "This thread"), (true, label.as_str())], Some("Change scope")));
+                            self.hot.insert("changes-scope", switch.response.rect);
                         } else {
                             ui.label(tag(&format!("All · {}", view.all_files)));
                         }
@@ -2382,28 +2791,60 @@ impl App {
         let mut back = false;
         Frame::new().inner_margin(Margin::symmetric(12, 2)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                if !wide {
+                if wide {
+                    let tip = if self.editor.files_hidden { "Show files" } else { "Hide files" };
+                    let toggle = toggle_button(ui, icon::SIDEBAR_SIMPLE, tip, "", false);
+                    self.hot.insert("diff-files", toggle.rect);
+                    if toggle.clicked() {
+                        self.editor.files_hidden = !self.editor.files_hidden;
+                    }
+                } else {
                     let response = toggle_button(ui, icon::ARROW_LEFT, "Back to changes", "", false);
                     self.hot.insert("diff-back", response.rect);
                     back = response.clicked();
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if ui.add_enabled_ui(file.status != 'D', |ui| toggle_button(ui, icon::ARROW_SQUARE_OUT, "Open in editor", "", false)).inner.clicked() {
+                    ui.spacing_mut().item_spacing.x = if wide { 4.0 } else { 0.0 };
+                    if !file.viewed.is_empty() {
+                        let on = self.ticks().contains_key(&file.viewed);
+                        let mark = viewed_box(ui, on, &file.path, "Viewed (V)");
+                        self.hot.insert("viewed-open", mark.rect);
+                        if mark.clicked() {
+                            self.tick(&file.viewed, !on);
+                        }
+                    }
+                    let on_disk = file.status != 'D';
+                    let (mut open, mut copy) = (false, false);
+                    if wide {
+                        open = ui.add_enabled_ui(on_disk, |ui| toggle_button(ui, icon::ARROW_SQUARE_OUT, "Open in editor", "", false)).inner.clicked();
+                        copy = toggle_button(ui, icon::COPY, "Copy path", "", false).clicked();
+                    } else {
+                        let more = toggle_button(ui, icon::DOTS_THREE, "File options", "", false);
+                        self.hot.insert("diff-file", more.rect);
+                        egui::Popup::menu(&more).show(|ui| {
+                            menu_list(ui);
+                            open = ui.add_enabled_ui(on_disk, |ui| menu_item(ui, icon::ARROW_SQUARE_OUT, "Open in editor", "", p().text)).inner.clicked();
+                            copy = menu_item(ui, icon::COPY, "Copy path", "", p().text).clicked();
+                            if open || copy {
+                                ui.close();
+                            }
+                            if !file.lines.is_empty() {
+                                self.line_switches(ui);
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                    if open {
                         *editor = Some(file.path.clone());
                     }
-                    if toggle_button(ui, icon::COPY, "Copy path", "", false).clicked() {
+                    if copy {
                         ui.ctx().copy_text(file.path.clone());
                         self.toast_as(Tone::Good, "Copied path");
                     }
-                    if !wide {
-                        self.wrap_button(ui);
-                        ui.add_space(4.0);
-                    }
                     ui.label(line_counts(file.added, file.removed));
+                    ui.add_space(4.0);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&file.path).font(mono(12.0)).color(p().text)).truncate())
-                            .on_hover_text(&file.path);
+                        path_label(ui, &file.path, mono(12.0), p().text);
                     });
                 });
             });
@@ -2414,7 +2855,7 @@ impl App {
     fn review_error(&mut self, ui: &mut Ui, store: egui::Id) {
         let Some((_, error)) = self.review.error.clone().filter(|(owner, _)| *owner == store) else { return };
         Frame::new().outer_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
-            error_state_with(ui, "Review failed", &error, |ui| {
+            error_state_with(ui, "That didn't work", &error, |ui| {
                 if icon_pill_button(ui, icon::ARROWS_CLOCKWISE, "Refresh diff", "Refresh diff").clicked() {
                     self.review.error = None;
                     self.refresh_changes(ui.ctx());
@@ -2436,6 +2877,14 @@ impl App {
         asked: &mut Option<(bool, String, diff::Ask)>,
     ) {
         ui.spacing_mut().item_spacing.y = 0.0;
+        let ticks = self.ticks();
+        let keys: Vec<_> = view.staged.iter().chain(&view.files).map(|f| &f.viewed).filter(|key| !key.is_empty()).collect();
+        if !keys.is_empty() {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(8.0);
+                ui.label(viewed_count(keys.iter().filter(|key| ticks.contains_key(**key)).count(), keys.len()));
+            });
+        }
         if view.staged.is_empty() {
             return self.file_rows(ui, &view.files, false, store, selected, open_editor, asked);
         }
@@ -2489,6 +2938,7 @@ impl App {
                 None => groups.push((dir, vec![f])),
             }
         }
+        let ticks = self.ticks();
         ui.push_id(staged, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (dir, group) in &groups {
@@ -2517,15 +2967,21 @@ impl App {
                     let mut hunks = self.hunk_controls(staged, (false, false), false);
                     let focus = ui.id().with(("row-actions", &f.path));
                     let mut focused = false;
+                    let viewed = ticks.contains_key(&f.viewed);
+                    let mut mark = None;
                     let resp = row(ui, &f.path, current, if dir.is_empty() { 0.0 } else { 16.0 }, |ui| {
                         ui.style_mut().interaction.selectable_labels = false;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if f.removed > 0 {
-                                ui.label(tag(&format!("−{}", f.removed)).color(p().bad));
+                            if !f.viewed.is_empty() {
+                                mark = Some(viewed_box(ui, viewed, &f.path, "Viewed"));
                             }
-                            if f.added > 0 {
-                                ui.label(tag(&format!("+{}", f.added)).color(p().good));
+                            let counts = ui.available_width() >= COUNTS_MIN;
+                            if f.removed > 0 && counts {
+                                ui.label(tag(&format!("−{}", f.removed)).color(p().removed()));
+                            }
+                            if f.added > 0 && counts {
+                                ui.label(tag(&format!("+{}", f.added)).color(p().added()));
                             }
                             if f.live {
                                 let shown = ui.rect_contains_pointer(ui.max_rect().expand2(egui::vec2(8.0, 0.0))) || ui.data(|d| d.get_temp::<bool>(focus)).unwrap_or(false);
@@ -2537,7 +2993,7 @@ impl App {
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.label(RichText::new(f.status.to_string()).font(mono(12.0)).color(status_color(f.status)));
                                 let filename = &f.path[f.path.rfind('/').map_or(0, |i| i + 1)..];
-                                ui.add(egui::Label::new(RichText::new(filename).color(p().text)).truncate().show_tooltip_when_elided(false))
+                                ui.add(egui::Label::new(RichText::new(filename).color(if viewed { p().faint } else { p().text })).truncate().show_tooltip_when_elided(false))
                                     .on_hover_text(&f.path);
                             });
                         });
@@ -2550,6 +3006,12 @@ impl App {
                         *asked = Some((staged, f.path.clone(), ask));
                     }
                     self.hot.entry(if staged { "staged-file" } else { "changed-file" }).or_insert(resp.rect);
+                    if let Some(mark) = mark {
+                        self.hot.entry("viewed-file").or_insert(mark.rect);
+                        if mark.clicked() {
+                            self.tick(&f.viewed, !viewed);
+                        }
+                    }
                     let root = self.git_dir();
                     resp.context_menu(|ui| {
                         menu_list(ui);
@@ -2584,19 +3046,35 @@ impl App {
             navigate,
             ready: !self.review.busy() && !self.review.outdated && self.git_job.is_none(),
             review: &self.review,
+            reader: None,
             asked: None,
             hot: &mut self.hot,
         }
     }
 
-    fn file_review(&mut self, ui: &mut Ui, file: &FileChange, staged: bool, store: egui::Id, asked: &mut Option<(bool, String, diff::Ask)>) {
-        let layout = {
+    fn file_review(&mut self, ui: &mut Ui, root: &str, file: &FileChange, staged: bool, store: egui::Id, asked: &mut Option<(bool, String, diff::Ask)>) {
+        let (layout, quiet) = {
             let st = self.core.lock();
-            (st.settings.diff_split, st.settings.diff_wrap)
+            ((st.settings.diff_split, st.settings.diff_wrap), st.settings.diff_spacing)
         };
-        let navigate = !self.terminal_focused() && self.palette.is_none() && !self.show_shortcuts
-            && !self.show_settings && self.usage_window.is_none() && ui.memory(|m| m.top_modal_layer().is_none());
+        if let Some(pair) = pictures::pair(root, &file.path, &file.blob, file.live && !staged).filter(|_| file.lines.is_empty()) {
+            if let Some(note) = file.note.filter(|note| *note != crate::git::BINARY_NOTE) {
+                ui.add(egui::Label::new(tag(note)).wrap());
+            }
+            pictures::show(ui, &pair, ui.clip_rect().height() - 16.0);
+            return;
+        }
+        let reader = lines::Reader::open(ui, open_lines(store), file.into(), lines::Source::of(root, file, file.live && !staged), quiet);
+        if reader.moved {
+            self.refresh_changes(ui.ctx());
+        }
+        if quiet && lines::spacing_matters(&file.path) {
+            ui.add(egui::Label::new(RichText::new("Spacing matters in this file").size(12.5).color(p().warn)).wrap());
+            ui.add_space(6.0);
+        }
+        let navigate = self.reading(ui);
         let mut hunks = self.hunk_controls(staged, layout, navigate);
+        hunks.reader = Some(&reader);
         diff::diff_body(ui, file, store, true, Some(&mut hunks));
         if let Some(ask) = hunks.asked {
             *asked = Some((staged, file.path.clone(), ask));
@@ -2622,8 +3100,17 @@ impl App {
         }
         let list = if staged { &view.staged } else { &view.files };
         let Some(file) = list.iter().find(|f| f.path == path) else { return };
+        let spacing = if !self.core.lock().settings.diff_spacing {
+            0
+        } else if let Some(hunk) = &hunk {
+            let text = String::from_utf8_lossy(hunk);
+            lines::spacing_changes(&text.lines().filter(|line| !line.starts_with('\\')).map(str::to_owned).collect::<Vec<_>>())
+        } else {
+            lines::spacing_changes(&file.lines)
+        };
         let request = diff::Request {
             action,
+            spacing,
             thread: self.git_thread.clone().filter(|_| view.committable.contains(&path)),
             target: crate::git::Target { root: view.root.clone(), renamed_from: file.renamed_from.clone(), seen: file.seen.clone(), path, staged, hunk },
             owner: notes_id(&self.git_project, &self.git_thread),
@@ -2663,7 +3150,17 @@ impl App {
                 let (by, running, why) = self.opinion_from(&reviewer, view);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = if running { "Reviewing…" } else { "Review" };
-                    let review = ui.add(egui::Button::new((ico(icon::EYE).color(p().muted), RichText::new(label).color(p().muted), ico(icon::CARET_DOWN).size(12.0).color(p().faint))).frame_when_inactive(false));
+                    let mut face = egui::Atoms::new(ico(icon::EYE).color(p().muted));
+                    let roomy = ui.available_width() >= 120.0;
+                    if roomy {
+                        face.push_right(RichText::new(label).color(p().muted));
+                    }
+                    face.push_right(ico(icon::CARET_DOWN).size(12.0).color(p().faint));
+                    let mut review = ui.add(egui::Button::new(face).frame_when_inactive(false));
+                    review.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+                    if !roomy {
+                        review = review.on_hover_text(label);
+                    }
                     self.hot.insert("review-menu", review.rect);
                     egui::Popup::menu(&review).show(|ui| {
                         menu_list(ui);
@@ -2743,6 +3240,10 @@ impl App {
         expanded
     }
 
+    pub(super) fn closes(&self) -> Option<String> {
+        self.core.lock().thread(self.git_thread.as_ref()?)?.closes()
+    }
+
     /// The provider that writes this thread's drafts: its own, when it can.
     pub(super) fn drafter(&self) -> Option<Provider> {
         let st = self.core.lock();
@@ -2753,11 +3254,11 @@ impl App {
     pub(super) fn start_draft(&mut self, ctx: &egui::Context, owner: egui::Id, diff: Option<String>) {
         let (Some(provider), Some(cwd), None) = (self.drafter(), self.git_project.clone(), &self.draft_job) else { return };
         self.draft_error = None;
-        let (core, for_pull) = (self.core.clone(), diff.is_none());
+        let (core, for_pull, project, issue) = (self.core.clone(), diff.is_none(), self.git_project_id().unwrap_or_default(), self.closes());
         self.draft_job = Some((owner, for_pull, spawn_job(ctx, move || {
             let text = match &diff {
-                Some(diff) => crate::draft::commit(&core, provider, diff).map(|title| (title, String::new())),
-                None => crate::draft::pull(&core, provider, &cwd),
+                Some(diff) => crate::draft::commit(&core, provider, &project, &cwd, diff).map(|title| (title, String::new())),
+                None => crate::draft::pull(&core, provider, &project, &cwd).map(|(title, body)| (title, crate::draft::closing(body, issue.as_deref(), &cwd))),
             };
             let what = provider.short_label();
             text.map_err(|why| {
@@ -3093,7 +3594,6 @@ impl App {
                 self.git_result(ui, store);
             },
         );
-        self.hot.insert("commit-box", footer.response.rect);
         if (footer.response.rect.bottom() - available.bottom()).abs() > 0.5 {
             ui.ctx().request_discard("Changes footer height changed");
         }
@@ -3114,13 +3614,17 @@ impl App {
             return true;
         }
         let Some(project) = self.project.clone() else { return false };
+        let composer = reuse && self.thread.is_none();
+        let provider = if composer { self.provider } else { provider };
         if !self.core.lock().settings.prefs(provider).enabled {
             self.toast_as(Tone::Warn, "Enable the review provider in Settings first.");
             return false;
         }
         let (model, effort) = {
             let st = self.core.lock();
-            if let Some(t) = self.thread.as_ref().and_then(|id| st.thread(id)).filter(|t| t.provider == provider) {
+            if composer {
+                (self.model.clone(), Some(self.effort.clone()).filter(|effort| !effort.is_empty()))
+            } else if let Some(t) = self.thread.as_ref().and_then(|id| st.thread(id)).filter(|t| t.provider == provider) {
                 (t.model.clone(), t.effort.clone())
             } else if st.settings.model == AUTO {
                 ("default".into(), None)
@@ -3129,6 +3633,9 @@ impl App {
             }
         };
         let id = self.core.new_thread(&project, provider, &model, None);
+        if composer {
+            self.core.use_last_options(&id);
+        }
         self.core.edit(&id, |t| t.effort = effort);
         // An explicit cwd makes the thread own the worktree and delete it with the thread.
         let project_path = self.project_path();
@@ -3199,11 +3706,15 @@ pub(super) fn notes_id(project: &Option<String>, thread: &Option<String>) -> egu
 /// Text and background colours of a unified-diff line.
 pub(super) fn diff_colors(line: &str) -> (Color32, Color32) {
     match line.as_bytes().first() {
-        Some(b'+') => (p().text, p().good.gamma_multiply(0.16)),
-        Some(b'-') => (p().text, p().bad.gamma_multiply(0.16)),
+        Some(b'+') => (p().text, p().added().gamma_multiply(0.16)),
+        Some(b'-') => (p().text, p().removed().gamma_multiply(0.16)),
         Some(b'@') => (p().faint, Color32::TRANSPARENT),
         _ => (p().muted, Color32::TRANSPARENT),
     }
+}
+
+fn open_lines(store: egui::Id) -> egui::Id {
+    store.with("open-lines")
 }
 
 fn folder(path: &str) -> &str {
@@ -3392,6 +3903,87 @@ mod tests {
     }
 
     #[test]
+    fn a_found_word_is_the_one_nearest_its_line() {
+        let text = "é word\nx\na Word word\n\nword";
+        assert_eq!(word_near(text, 3, "word"), 11..15);
+        assert_eq!(word_near(text, 1, "word"), 2..6);
+        assert_eq!(word_near(text, 99, "word"), text.chars().count() - 4..text.chars().count());
+        assert_eq!(word_near(text, 2, "gone"), 7..7);
+        assert_eq!(word_near("", 9, "gone"), 0..0);
+    }
+
+    #[test]
+    fn words_in_files_open_at_their_line_and_escape_brings_the_tree_back() {
+        let dir = crate::core::tests::TestDir::new();
+        let root = dir.0.join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("needle.md"), "nothing\n").unwrap();
+        std::fs::write(root.join("src/deep.rs"), format!("{}let a = Needle;\n", "fill\n".repeat(200))).unwrap();
+        std::fs::write(root.join("big.txt"), format!("needle\n{}", "x\n".repeat(600_000))).unwrap();
+        let store = Store::open(dir.0.join("data"));
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&root.to_string_lossy());
+        app.select_project(project);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 700.0));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            app.hot.remove("files-hit");
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| app.code_content(ui));
+        };
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let until = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !done(app) {
+                assert!(Instant::now() < end, "the files view never got there");
+                std::thread::sleep(Duration::from_millis(5));
+                frame(app, vec![]);
+            }
+        };
+
+        app.editor.find_in_files(&ctx);
+        frame(&mut app, vec![]);
+        until(&mut app, &|app| app.editor.files_loaded);
+        frame(&mut app, vec![egui::Event::Text("ne".into())]);
+        assert!(app.editor.search.is_none(), "two letters only look at names");
+        frame(&mut app, vec![egui::Event::Text("e".into())]);
+        let old = app.editor.search.as_ref().unwrap().stop.clone();
+        frame(&mut app, vec![egui::Event::Text("dle".into())]);
+        assert!(old.load(Ordering::Relaxed), "typing on ends the old search");
+        until(&mut app, &|app| app.editor.search.as_ref().is_some_and(|search| search.found.is_some()));
+        let found = app.editor.search.as_ref().unwrap().found.clone().unwrap();
+        let places: Vec<_> = found.0.iter().map(|hit| (hit.path.as_str(), hit.line, hit.large)).collect();
+        assert_eq!((places, found.1), (vec![("big.txt", 1, true), ("src/deep.rs", 201, false)], false));
+
+        frame(&mut app, vec![]);
+        assert!(app.hot.contains_key("files-hit"));
+        for _ in 0..5 {
+            frame(&mut app, vec![key(Key::ArrowDown, true), key(Key::ArrowDown, false)]);
+        }
+        frame(&mut app, vec![key(Key::Enter, true)]);
+        assert_eq!(app.editor.open_path.as_deref(), Some("src/deep.rs"));
+        until(&mut app, &|app| app.editor.load_job.is_none() && !app.editor.buffer.is_empty());
+        frame(&mut app, vec![]);
+        assert!(app.editor.jump.is_some(), "a held Return never types over the selected word");
+        frame(&mut app, vec![key(Key::Enter, false)]);
+        frame(&mut app, vec![]);
+        assert!(app.editor.jump.is_none());
+        assert_eq!(app.editor.cursor_pos, (201, 15));
+        assert!(!app.editor.is_dirty());
+
+        app.editor.find_in_files(&ctx);
+        assert!(app.editor.open_path.is_none() && app.editor.filter.is_empty());
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("needle".into())]);
+        assert_eq!(app.editor.filter, "needle");
+        app.escape_text_edit = Some(egui::Id::new("code-files-filter"));
+        frame(&mut app, vec![]);
+        assert!(app.editor.filter.is_empty() && app.editor.search.is_none());
+    }
+
+    #[test]
     fn kept_tree_rows_follow_files_folds_filter_and_drafts() {
         let mut editor = CodeEditor { files: vec!["b.rs".into(), "src/z.rs".into(), "src/a/x.rs".into()], ..Default::default() };
         let paths = |editor: &mut CodeEditor| editor.tree_rows().iter().map(|row| row.2.clone()).collect::<Vec<_>>();
@@ -3470,6 +4062,17 @@ mod tests {
         app.core.edit(&whole, |t| t.status = Status::Running);
         app.note_activity(&ctx);
         assert!(app.agents_busy, "a thread in the main project can edit the shown repo");
+    }
+
+    #[test]
+    fn find_shows_its_matches_again_when_it_is_opened_again() {
+        let mut editor = CodeEditor { buffer: "one two one".into(), find_query: "one".into(), ..Default::default() };
+        let mut matches = |open| {
+            editor.find_open = open;
+            editor.ensure_matches();
+            editor.cached_matches.len()
+        };
+        assert_eq!([true, false, true].map(&mut matches), [2, 0, 2]);
     }
 
     #[test]
@@ -3836,6 +4439,7 @@ END
         let saved = app.core.lock().thread(&id).unwrap().change_trees["a.txt"].1.clone();
         assert_eq!(saved, kept, "Undo must not record an edit made outside the thread as the thread's");
 
+        app.toasts.clear();
         app.commit_msg = "staged only".into();
         settle(&mut app);
         assert_eq!(app.changes.as_ref().map(|v| v.as_ref().unwrap().staged.len()), Some(1));
@@ -3854,6 +4458,16 @@ END
         assert_eq!(run(&["log", "-1", "--format=%s"]), "staged only\n");
         assert_eq!(run(&["show", "HEAD:a.txt"]), text("first", "line 18"));
         assert_eq!(disk(), text("first", "line 18").replace("line 9\n", "mine\n"));
+
+        app.changes_job = Some((cwd.into(), Default::default()));
+        let all = app.hot["changes-scope"].right_center() - egui::vec2(14.0, 0.0);
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton { pos: all, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            frame(&mut app, vec![egui::Event::PointerMoved(all), button]);
+        }
+        let scope = notes_id(&app.git_project, &app.git_thread).with("all-changes");
+        assert_eq!(ctx.data(|d| d.get_temp::<bool>(scope)), Some(true), "a background refresh must not swallow the click");
+        settle(&mut app);
     }
 
     #[test]
@@ -4021,6 +4635,53 @@ END
         click(&mut app, "undo-discard");
         settle(&mut app);
         assert_eq!(std::fs::read_to_string(&untracked).unwrap(), "fresh\n");
+    }
+
+    #[test]
+    fn a_tick_follows_the_diff_and_opens_the_next_file_only_in_full_view() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        app.project = Some(project.clone());
+        app.git_project = Some(dir.0.to_string_lossy().into_owned());
+        let file = |path: &str, viewed: &str| FileChange { path: path.into(), status: 'M', added: 1, viewed: viewed.into(), ..Default::default() };
+        let (a, b, c) = ("00000000000000aa", "00000000000000bb", "00000000000000cc");
+        let view = crate::git::ChangeView { files: vec![file("a.rs", a), file("b.rs", b), file("c.rs", c), file("sub", "")], all_files: 4, ..Default::default() };
+        app.tick(a, true);
+        app.tick(b, true);
+        let at = |path: &str| Some((false, path.to_string()));
+        assert_eq!(app.next_unread(&view, at("a.rs"), true), at("c.rs"));
+        assert_eq!(app.next_unread(&view, at("a.rs"), false), None, "the narrow panel goes back to the list");
+        app.tick(c, true);
+        assert_eq!(app.next_unread(&view, at("c.rs"), true), at("c.rs"));
+        app.tick(a, false);
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 400.0));
+        let draw = |app: &mut App, events| {
+            app.hot.clear();
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                app.changes_list(ui, &view, egui::Id::new("list"), &mut None, &mut None, &mut None);
+            });
+            out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        draw(&mut app, vec![]);
+        assert!(draw(&mut app, vec![]).iter().any(|text| text == "2 of 3 viewed"));
+        assert!(screen.contains_rect(app.hot["viewed-file"]));
+        let pos = app.hot["viewed-file"].center();
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            draw(&mut app, vec![egui::Event::PointerMoved(pos), button]);
+        }
+        assert!(app.core.viewed(&project).contains_key(a));
+        assert!(draw(&mut app, vec![]).iter().any(|text| text == "All viewed"));
     }
 
     #[test]

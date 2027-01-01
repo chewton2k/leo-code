@@ -100,7 +100,8 @@ fn cpu_ticks() -> [u32; 4] {
 }
 
 fn disk(dir: &str) -> (u64, u64) {
-    let Ok(path) = CString::new(dir) else { return (0, 0) };
+    let there = std::path::Path::new(dir).ancestors().find(|path| path.exists()).unwrap_or("/".as_ref());
+    let Ok(path) = CString::new(there.as_os_str().as_encoded_bytes()) else { return (0, 0) };
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
         return (0, 0);
@@ -134,7 +135,7 @@ fn memory() -> (u64, u64) {
     (0, 0)
 }
 
-pub fn local_servers(dir: &str) -> Vec<u16> {
+fn listeners() -> (String, String) {
     let lsof = |args: &[&str]| {
         let mut command = std::process::Command::new("/usr/sbin/lsof");
         command.args(args);
@@ -142,10 +143,16 @@ pub fn local_servers(dir: &str) -> Vec<u16> {
     };
     let listening = lsof(&["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"]);
     let ids: Vec<&str> = listening.lines().filter_map(|l| l.strip_prefix('p')).collect();
-    if ids.is_empty() {
-        return vec![];
-    }
-    let folders = lsof(&["-a", "-d", "cwd", "-Fpn", "-p", &ids.join(",")]);
+    let folders = if ids.is_empty() { String::new() } else { lsof(&["-a", "-d", "cwd", "-Fpn", "-p", &ids.join(",")]) };
+    (listening, folders)
+}
+
+pub fn server_folders() -> Vec<std::path::PathBuf> {
+    listeners().1.lines().filter_map(|line| line.strip_prefix('n')).map(Into::into).collect()
+}
+
+pub fn local_servers(dir: &str) -> Vec<u16> {
+    let (listening, folders) = listeners();
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.into());
     served(&listening, &folders, &dir)
 }
@@ -183,6 +190,11 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_folder_that_is_gone_shows_the_disk_it_was_on() {
+        assert!(disk("/gone-for-leo/app").1 > 0);
+    }
 
     #[test]
     fn history_keeps_half_an_hour() {

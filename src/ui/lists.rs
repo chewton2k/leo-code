@@ -4,6 +4,7 @@ use crate::github::{self, Entry, Found, Listed, Shelf};
 use std::collections::BTreeSet;
 
 const EVERY: Duration = Duration::from_secs(60);
+const AFTER_FAILURE: Duration = Duration::from_secs(8);
 const WIDTH: f32 = 980.0;
 const SPLIT: f32 = 900.0;
 const WORDS: f32 = 640.0;
@@ -277,8 +278,8 @@ fn paint_row(ui: &mut Ui, row: &Listed, mark: Option<&Mark>, sort: Sort, now: i6
             ends[line] -= gap;
         };
         if row.pull {
-            before(0, cut(ui, &format!("−{}", row.removed), mono(12.0), p().bad, 90.0), 6.0);
-            before(0, cut(ui, &format!("+{}", row.added), mono(12.0), p().good, 90.0), 14.0);
+            before(0, cut(ui, &format!("−{}", row.removed), mono(12.0), p().removed(), 90.0), 6.0);
+            before(0, cut(ui, &format!("+{}", row.added), mono(12.0), p().added(), 90.0), 14.0);
         } else if row.comments > 0 {
             before(0, cut(ui, &row.comments.to_string(), medium(12.0), p().muted, 60.0), 4.0);
             before(0, cut(ui, icon::CHAT_CIRCLE, icon_font(14.0), p().faint, 20.0), 14.0);
@@ -347,6 +348,10 @@ impl App {
         self.refresh_shelf(ctx, pull, shelf, forced);
     }
 
+    pub(super) fn relist_pulls(&mut self) {
+        self.lists.pages[1].shelves.iter_mut().for_each(|shelf| shelf.at = None);
+    }
+
     pub(super) fn refresh_open(&mut self, ctx: &egui::Context) -> u64 {
         for pull in [true, false] {
             self.refresh_shelf(ctx, pull, Shelf::Open, false);
@@ -374,7 +379,7 @@ impl App {
         let page = &mut self.lists.pages[usize::from(pull)];
         for fetch in &mut page.shelves {
             let Some((homes, result)) = fetch.job.as_ref().and_then(details::take) else { continue };
-            fetch.job = None;
+            (fetch.job, fetch.at) = (None, fetch.at.map(|_| Instant::now()));
             self.lists.reads += 1;
             self.lists.homes = homes;
             match result {
@@ -386,7 +391,8 @@ impl App {
         if fetch.job.is_some() || !(forced || ctx.input(|i| i.focused)) {
             return;
         }
-        let wait = fetch.at.filter(|_| !forced && fetch.projects == projects).map_or(Duration::ZERO, |at| EVERY.saturating_sub(at.elapsed()));
+        let every = if fetch.error.is_some() { AFTER_FAILURE } else { EVERY };
+        let wait = fetch.at.filter(|_| !forced && fetch.projects == projects).map_or(Duration::ZERO, |at| every.saturating_sub(at.elapsed()));
         if !wait.is_zero() {
             ctx.request_repaint_after(wait);
             return;
@@ -411,7 +417,7 @@ impl App {
                 let home = self.lists.homes.iter().find(|(id, _)| *id == t.project);
                 home.zip(sidebar::row_pull(t, seen)).map(|((_, url), (number, _))| format!("{url}/pull/{number}"))
             } else {
-                t.harness.from.as_ref().filter(|from| from.pull.is_none()).map(|from| from.url.clone())
+                t.harness.from.as_ref().filter(|from| from.pull.is_none() && from.ticket.is_empty()).map(|from| from.url.clone())
             };
             if let Some(url) = url {
                 marks.insert(url.to_lowercase(), (face(t), t.provider, t.title.clone()));
@@ -437,7 +443,7 @@ impl App {
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), TOOL), Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let idle = fetch.job.is_none();
-            refresh = ui.add_enabled_ui(idle, |ui| tool(ui, icon::ARROWS_CLOCKWISE, None, if idle { "Refresh" } else { "Refreshing" }, false)).inner.clicked();
+            refresh = reloading(ui, icon::ARROWS_CLOCKWISE, !idle, |ui| ui.add_enabled_ui(idle, |ui| tool(ui, icon::ARROWS_CLOCKWISE, None, if idle { "Refresh" } else { "Refreshing" }, false)).inner).clicked();
 
             let short = page.repo.as_deref().map_or("All", |name| name.rsplit('/').next().unwrap_or(name));
             let short = github::one_line(short, 18);
@@ -624,6 +630,7 @@ impl App {
             }
             return;
         };
+        let narrowed = page.view != View::Open || page.repo.is_some() || !page.picked.is_empty() || !page.query.trim().is_empty();
         let (terms, sort) = (terms(&page.query), page.sort);
         let mut rows: Vec<&Listed> = found.rows.iter()
             .filter(|row| self.lists.homes.iter().any(|(_, home)| github::same_repo(home, &row.pr.url)))
@@ -695,7 +702,7 @@ impl App {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.add_space(PAD);
-                    ui.label(RichText::new(format!("No {what} under these filters.")).color(p().muted));
+                    ui.label(RichText::new(if narrowed { format!("No {what} under these filters.") } else { format!("No open {what}.") }).color(p().muted));
                 });
             }
             if unlisted > 0 {
@@ -803,6 +810,24 @@ pub(super) mod tests {
         let ctx = egui::Context::default();
         assert_eq!(app.refresh_open(&ctx), 0);
         assert!(app.lists.pages.iter().all(|page| page.shelves.iter().all(|fetch| fetch.job.is_none())));
+    }
+
+    #[test]
+    fn a_refresh_asked_for_during_a_read_is_still_due_after_it() {
+        let dir = crate::core::tests::TestDir::new();
+        let (mut app, _project) = seeded(&dir);
+        for asked in [false, true] {
+            let fetch = &mut app.lists.pages[1].shelves[0];
+            fetch.at = Some(Instant::now());
+            fetch.job = Some(std::sync::Arc::new(std::sync::Mutex::new(Some((vec![], Ok(Found::default()))))));
+            if asked {
+                app.relist_pulls();
+            }
+            app.refresh_shelf(&egui::Context::default(), true, Shelf::Merged, false);
+            let fetch = &app.lists.pages[1].shelves[0];
+            assert!(fetch.job.is_none());
+            assert_eq!(fetch.at.is_none(), asked);
+        }
     }
 
     #[test]

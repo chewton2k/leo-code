@@ -87,8 +87,8 @@ struct Listing {
 }
 
 /// Leo's own data and the walled captain homes, which no imported thread may work in.
-fn private(data: &Path) -> [PathBuf; 3] {
-    [data.with_extension("captains"), data.with_extension(crate::state::COMBINED), data.to_path_buf()]
+fn private(data: &Path) -> [PathBuf; 4] {
+    [data.with_extension("captains"), data.with_extension(crate::state::CHATS), data.with_extension(crate::state::COMBINED), data.to_path_buf()]
 }
 
 fn foot(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
@@ -455,6 +455,40 @@ impl App {
             Some(real) => self.add_project(&real),
             None => self.toast_as(Tone::Warn, format!("Could not open {}", short_name(folder))),
         }
+    }
+
+    pub(super) fn open_dropped(&mut self, folders: &[PathBuf], mut beside: Option<(String, bool)>) -> Option<String> {
+        let held = private(self.core.store.dir());
+        let (mut added, mut last) = (vec![], None);
+        for folder in folders {
+            let Some(real) = std::fs::canonicalize(folder).ok().filter(|real| real.is_dir() && !chats::within(real, &held)) else {
+                self.toast_as(Tone::Warn, format!("Could not open {}", short_name(folder)));
+                continue;
+            };
+            let known = self.project_paths();
+            let listed = same_project(&real, &known).is_some_and(|path| self.core.lock().projects.iter().any(|p| p.path == path && !p.archived));
+            let id = self.register_project(&real);
+            self.core.set_project_archived(&id, false);
+            if !listed {
+                if let Some((by, after)) = &beside {
+                    self.core.move_project(&id, by, *after);
+                }
+                beside = Some((id.clone(), true));
+                added.push(short_name(&real));
+            }
+            last = Some(id);
+        }
+        match &added[..] {
+            [] => {}
+            [name] => self.toast_as(Tone::Good, format!("Added {name}")),
+            names => self.toast_as(Tone::Good, format!("Added {} projects", names.len())),
+        }
+        let id = last?;
+        if self.bar.is_some() {
+            self.show_project(None);
+        }
+        self.select_project(id.clone());
+        Some(id)
     }
 
     fn add_main_project(&mut self, path: &Path) {
@@ -968,7 +1002,7 @@ impl App {
                                 let top = rect.center().y - total_h * 0.5;
                                 if glyph.is_empty() {
                                     let size = egui::Vec2::splat(20.0);
-                                    avatar::cubes(ui.painter(), egui::Rect::from_center_size(egui::pos2(rect.center().x, top + icon_h * 0.5), size));
+                                    avatar::blocks(ui.painter(), egui::Rect::from_center_size(egui::pos2(rect.center().x, top + icon_h * 0.5), size), 0);
                                 } else {
                                     ui.painter().galley(egui::pos2(rect.center().x - icon_g.size().x * 0.5, top), icon_g, icon_color);
                                 }
@@ -1107,7 +1141,7 @@ impl App {
                                 let response = row_of(ui, 48.0, &title, selected, 0.0, |ui| {
                                     let (mark, _) = ui.allocate_exact_size(egui::Vec2::splat(24.0), Sense::hover());
                                     if holds {
-                                        avatar::cubes(ui.painter(), mark.shrink(1.0));
+                                        avatar::blocks(ui.painter(), mark.shrink(1.0), 0);
                                     } else {
                                         ui.painter().text(mark.center(), egui::Align2::CENTER_CENTER, icon::FOLDER_SIMPLE, icon_font(18.0), p().muted);
                                     }

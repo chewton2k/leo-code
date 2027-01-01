@@ -35,18 +35,20 @@ pub(super) struct Find {
     pub(super) at: usize,
     pub(super) focused: bool,
     current: Option<(String, usize)>,
+    wanted: Option<String>,
 }
 
 const FIND_EDIT: &str = "thread-find-edit";
 /// Temp data: (item id, frames spent scrolling) while a match is being scrolled to.
-const FIND_JUMP: &str = "thread-find-jump";
+pub(super) const FIND_JUMP: &str = "thread-find-jump";
 const READING: &str = "thread-reading";
-const SCROLL_SHIFT: &str = "transcript-scroll-shift";
+pub(super) const SCROLL_SHIFT: &str = "transcript-scroll-shift";
 /// Temp data: true from opening a thread until its first frame has settled.
 const SETTLING: &str = "transcript-settling";
-const SCROLL_STUCK: &str = "transcript-stuck-to-end";
+const OPEN_AT_LAST: &str = "transcript-open-at-last";
+pub(super) const SCROLL_STUCK: &str = "transcript-stuck-to-end";
 /// Temp data: (item id, time) of the match to flash.
-const FIND_HIT: &str = "thread-find-hit";
+pub(super) const FIND_HIT: &str = "thread-find-hit";
 pub(super) const FIND_FLASH: f64 = 1.5;
 const HIGHLIGHT_CAP: usize = 20_000;
 #[cfg(test)]
@@ -84,7 +86,7 @@ pub(super) fn transcript_area(
     let resized = height != Some(scroll.content_size.y);
     if resized {
         ui.data_mut(|d| d.insert_temp(size_id, scroll.content_size.y));
-        ui.ctx().request_repaint();
+        repaint_in(ui.ctx(), Duration::from_millis(1));
     }
     (scroll, resized)
 }
@@ -236,7 +238,15 @@ impl Find {
                 let hits = find_matches(shown.iter().map(|i| i.text.as_str()), &self.query);
                 let (enter, up, down) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
                 let mut step = None;
+                let settling = ui.data(|d| d.get_temp(egui::Id::new(SETTLING)).unwrap_or(false));
                 if edit.changed() {
+                    self.wanted = None;
+                } else if self.wanted.is_some() && !shown.is_empty() {
+                    ui.ctx().request_repaint();
+                }
+                if let Some(id) = self.wanted.take_if(|_| !shown.is_empty() && !settling) {
+                    step = hits.iter().rposition(|&(hit, _)| shown[hit].id == id);
+                } else if edit.changed() {
                     step = Some(0);
                 } else if edit.lost_focus() && enter {
                     edit.request_focus();
@@ -410,7 +420,8 @@ impl App {
     pub(super) fn main(&mut self, ui: &mut Ui, stop_shortcut: bool) {
         let notice = self.core.lock().notice.clone();
         if let Some(text) = notice {
-            card(p().raised).shadow(lift()).outer_margin(12).show(
+            let right = under_toggles(ui).max(12.0) as i8;
+            card(p().raised).shadow(lift()).outer_margin(Margin { left: 12, right, top: 12, bottom: 12 }).show(
                 ui,
                 |ui| {
                     ui.horizontal(|ui| {
@@ -448,6 +459,7 @@ impl App {
         if self.thread.is_some() {
             self.composing = false;
         }
+        self.watch_visit(ui.input(|i| i.viewport().focused.unwrap_or(true)));
         if self.shown != self.thread {
             // A different transcript: drop caches that belonged to the old one.
             self.md = Default::default();
@@ -457,13 +469,20 @@ impl App {
             if let Some(id) = &self.thread {
                 self.clear_unread(id);
             }
+            let at_last = self.core.lock().settings.open_at_last;
             // Items already on screen when a thread opens do not fade in.
             let now = ui.input(|i| i.time);
             ui.data_mut(|d| {
                 d.insert_temp(egui::Id::new("arrive-open"), now);
                 d.insert_temp(egui::Id::new(SETTLING), true);
+                let fresh = d.get_temp::<egui::Vec2>(egui::Id::new(("transcript-scroll-offset", self.thread.as_deref().unwrap_or_default()))).is_none();
+                let found = d.get_temp::<(String, u8)>(egui::Id::new(FIND_JUMP)).is_some();
+                d.insert_temp(egui::Id::new(OPEN_AT_LAST), at_last && fresh && !found);
             });
             self.core.set_focus(self.thread.as_deref());
+        }
+        if let Some((_, query, item)) = self.find_next.take_if(|next| self.thread.as_ref() == Some(&next.0)) {
+            self.find = Some(Find { query, wanted: Some(item), ..Default::default() });
         }
         self.transcript_loads.retain(|_, slot| slot.lock().unwrap().is_none());
         if let Some(id) = self.thread.clone() {
@@ -486,6 +505,13 @@ impl App {
                 _ => {}
             }
         }
+        self.begin_visit();
+        if let Some((_, t)) = self.focused.as_ref().filter(|(_, t)| t.loaded)
+            && ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(OPEN_AT_LAST))) == Some(true)
+            && let Some(id) = super::visit::opening_message(&self.core.lock(), t)
+        {
+            ui.data_mut(|d| d.insert_temp(egui::Id::new(FIND_JUMP), (id.to_owned(), 0u8)));
+        }
         // Taken for the frame so drawing can borrow `self` mutably; put back below.
         let mut focused = self.focused.take();
         let thread = focused.as_ref().map(|(_, t)| t);
@@ -499,21 +525,29 @@ impl App {
         let thread = focused.as_ref().map(|(_, t)| t);
         let available = ui.available_rect_before_wrap();
         let covered = right - available.right();
-        if let Some(t) = thread.filter(|t| t.settled && !t.archived) {
+        if let Some(t) = thread.filter(|t| (t.settled || t.snooze.is_some()) && !t.archived) {
+            let (glyph, text, verb) = match t.snooze {
+                Some(snooze) => (icon::CLOCK, format!("Snoozed until {}", crate::core::snooze::long_label(crate::core::unix_now(), snooze.until)), "Wake"),
+                None => (icon::CHECK, "Settled · Sending a message also brings this thread back.".to_string(), "Unsettle"),
+            };
             ui.add_space(24.0);
             column_beside(ui, covered, |ui| {
                 card(p().tint).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(ico(icon::CHECK).color(p().muted));
+                        ui.label(ico(glyph).color(p().muted));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let button = ui.add(primary_button("Unsettle").min_size(egui::vec2(78.0, 32.0)));
+                            let button = ui.add(primary_button(verb).min_size(egui::vec2(78.0, 32.0)));
                             self.hot.insert("unsettle", button.rect);
                             if button.clicked() {
-                                self.core.set_settled(&t.id, false);
+                                if t.snooze.is_some() {
+                                    self.wake_thread(&t.id);
+                                } else {
+                                    self.core.set_settled(&t.id, false);
+                                }
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(egui::Label::new(RichText::new("Settled · Sending a message also brings this thread back.").font(medium(14.0)).color(p().muted)).wrap());
+                                ui.add(egui::Label::new(RichText::new(&text).font(medium(14.0)).color(p().muted)).wrap());
                             });
                         });
                     });
@@ -608,8 +642,8 @@ impl App {
         }
         // The first frame of a thread is drawn again until its end holds still, so it is never seen on its way there.
         if thread.is_some_and(|t| t.loaded) && ui.data(|d| d.get_temp(egui::Id::new(SETTLING)).unwrap_or(false)) {
-            if resized {
-                ui.ctx().request_discard("a thread opens at its end");
+            if resized || ui.data(|d| d.get_temp::<(String, u8)>(egui::Id::new(FIND_JUMP))).is_some() {
+                ui.ctx().request_discard("a thread opens where it will stay");
             }
             if !ui.ctx().will_discard() {
                 ui.data_mut(|d| d.remove::<bool>(egui::Id::new(SETTLING)));
@@ -797,6 +831,15 @@ impl App {
                     clicked = Some(FirstRunEffect::OpenProject);
                 }
                 ui.add_space(8.0);
+                let ask = ui.add(egui::Button::new(RichText::new("Ask without a project").color(p().muted)).frame_when_inactive(false).corner_radius(8).min_size(egui::vec2(0.0, 30.0)));
+                if ask.gained_focus() {
+                    ask.scroll_to_me(None);
+                }
+                self.hot.insert("first-run-ask", ask.rect);
+                if ask.clicked() {
+                    clicked = Some(FirstRunEffect::Ask);
+                }
+                ui.add_space(8.0);
                 ui.label(RichText::new("A folder, a Git URL or a past terminal chat").size(12.0).color(p().faint));
                 ui.add_space(24.0);
             });
@@ -812,6 +855,13 @@ impl App {
     fn close_sign_in(&mut self) {
         let shells = std::mem::take(&mut self.auth_shells);
         self.drawer_shells.discard(&shells);
+    }
+
+    pub(super) fn stop_sign_in(&mut self) {
+        self.terminal_cmd = None;
+        self.recheck_on_terminal_exit = false;
+        self.close_sign_in();
+        self.hide_terminal_drawer();
     }
 
     fn run_first_run(&mut self, ctx: &egui::Context, effect: FirstRunEffect) {
@@ -834,13 +884,11 @@ impl App {
             FirstRunEffect::GitHubInstall => ctx.open_url(egui::OpenUrl::new_tab("https://cli.github.com")),
             FirstRunEffect::Stop => {
                 self.first_run.waiting = None;
-                self.terminal_cmd = None;
-                self.recheck_on_terminal_exit = false;
-                self.close_sign_in();
-                self.hide_terminal_drawer();
+                self.stop_sign_in();
             }
             FirstRunEffect::Settings => self.open_providers(),
             FirstRunEffect::OpenProject => self.open_project(),
+            FirstRunEffect::Ask => self.ask_without_project(),
         }
     }
 
@@ -968,7 +1016,9 @@ impl App {
         let home = std::env::var("HOME").unwrap_or_default();
         let shown = tilde(&full_path, &home);
         let captain = self.focused_captain();
+        let outside = self.no_project();
         let is_new_thread = self.thread.is_none();
+        let continues = self.thread.as_deref().is_some_and(|id| self.core.lock().thread(id).is_some_and(|t| t.inherited.is_some()));
         let uncommitted = if is_new_thread && !full_path.is_empty() {
             self.uncommitted.count(ui.ctx(), &full_path).filter(|&n| n > 0)
         } else {
@@ -1001,6 +1051,16 @@ impl App {
                 }
                 ui.add_space(24.0);
                 self.captain_starters(ui);
+                return;
+            }
+            if continues {
+                ui.label(RichText::new("What next?").font(medium(22.0)).color(p().text));
+                ui.add_space(4.0);
+                ui.label(RichText::new("The agent already knows the earlier chat this continues from.").color(p().muted));
+                return;
+            }
+            if outside {
+                ui.label(RichText::new("What do you want to know?").font(medium(22.0)).color(p().text));
                 return;
             }
             if is_new_thread && !project_name.is_empty() {
@@ -1127,7 +1187,7 @@ impl App {
         });
     }
 
-    fn rule_offer_card(&mut self, ui: &mut Ui, thread: Option<&Thread>) {
+    pub(super) fn rule_offer_card(&mut self, ui: &mut Ui, thread: Option<&Thread>) {
         let Some(t) = thread else { return };
         if t.is_worker() || t.walled || t.fixing() || t.project.is_empty() {
             return;
@@ -1412,6 +1472,7 @@ impl App {
                         let state_info = t.map(|t| {
                             let state = match t.status {
                                 _ if t.settled && !t.archived => "Settled",
+                                _ if t.snooze.is_some() => "Snoozed",
                                 Status::WaitingApproval => "Needs you",
                                 Status::Running => "Working",
                                 Status::Stopping => "Stopping",
@@ -1690,10 +1751,20 @@ impl App {
                             ui.close();
                         }
                     }
+                    ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                        egui::containers::menu::menu_style(ui.style_mut());
+                        menu_rows(ui);
+                        if popout::can_pop(t) && menu_item(ui, icon::PICTURE_IN_PICTURE, "Pop out", "", p().text).clicked() {
+                            self.pop_out(ui.ctx(), &t.id);
+                            ui.close();
+                        }
+                        let place = self.snoozing.open_row;
+                        self.snooze_menu(ui, t, place);
+                    });
                 });
                 ui.separator();
                 if let Some(branch) = self.poll_branch(ui.ctx()).map(str::to_owned)
-                    && ui.add(egui::Button::new((ico(icon::GIT_BRANCH).color(p().muted), tag(&branch))).truncate().frame(false)).on_hover_text("Open Overview").clicked()
+                    && ui.add(egui::Button::new((ico(icon::GIT_BRANCH).color(p().muted), tag(&branch).atom_shrink(true))).truncate().frame(false)).on_hover_text("Open Overview").clicked()
                 {
                     self.show_changes = true;
                     self.editor.tab = super::changes::RightTab::Overview;
@@ -1701,7 +1772,7 @@ impl App {
                 }
                 if let Some(pr) = self.branch_pr().filter(|_| !self.picks_repo()) {
                     let label = format!("#{} {}", pr.number, crate::github::one_line(&pr.title, 80));
-                    if ui.add(egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(p().link), tag(&label))).truncate().frame(false)).on_hover_text("Open pull request").clicked() {
+                    if ui.add(egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(p().link), tag(&label).atom_shrink(true))).truncate().frame(false)).on_hover_text("Open pull request").clicked() {
                         self.open_pull(pr.url);
                         ui.close();
                     }
@@ -1722,7 +1793,8 @@ impl App {
                 for o in &self.overlaps {
                     ui.label(tag(&format!("{} and {}: {}", o.a.1, o.b.1, o.paths.join(", "))).color(p().bad));
                 }
-                plan_rows(ui, limits);
+                let used = self.core.lock().settings.limits_used;
+                plan_rows(ui, limits, used);
                 if t.effective_context_window() > 0 {
                     ui.separator();
                     let (bar, _) = usage_row(ui, "Context", &format!("{} / {}", compact(t.context_tokens), compact(t.effective_context_window())));
@@ -1736,9 +1808,9 @@ impl App {
                 }
                 ui.label(RichText::new("Billed").color(p().text));
                 ui.add(egui::Label::new(tag(&format!(
-                    "{} input · {} cached{}\n{} output · {} turns including workers",
+                    "{} input · {} cached{}\n{} output · {} turn{} including workers",
                     compact(usage.input), compact(usage.cached),
-                    self.core.last_cache_pct(&t.id).map_or_else(String::new, |n| format!(" (last turn {n}%)")), compact(usage.output), usage.turns
+                    self.core.last_cache_pct(&t.id).map_or_else(String::new, |n| format!(" (last turn {n}%)")), compact(usage.output), usage.turns, if usage.turns == 1 { "" } else { "s" }
                 ))).wrap());
             });
     }
@@ -1784,8 +1856,16 @@ impl App {
         }).collect();
         let anchor = flash.as_ref().filter(|(_, at)| now - at < FIND_FLASH).and_then(|(id, _)| shown.iter().position(|i| &i.id == id));
         let replies = last_replies(&t.items, t.busy());
+        let left_off = self.left_off(t).and_then(|after| Some((after.to_owned(), self.first_new(t, after)?.to_owned())))
+            .filter(|(_, new)| failure != Some(new.as_str()));
+        let starts_new = |id: &str| left_off.as_ref().is_some_and(|(_, new)| new == id);
+        let opening = ui.data(|d| d.get_temp::<bool>(egui::Id::new(SETTLING))).unwrap_or(false);
+        let animation = if opening { egui::style::ScrollAnimation::none() } else { ui.style().scroll_animation };
         let newest = replies.first().copied();
-        for run in shown.chunk_by(|left, right| matches!((&left.kind, &right.kind), (Kind::Tool, Kind::Tool) | (Kind::Check { .. }, Kind::Review { .. })) || (flat(left) && flat(right))) {
+        let live = (t.status == Status::Running).then(|| t.items.iter().rev().find(|i| i.slow_secs().is_some()).map(|i| i.id.as_str())).flatten();
+        let own_words = !t.walled && !t.fixing() && !crate::core::from_fork(&self.core.lock(), &t.id);
+        let mut prompted: Option<&Item> = None;
+        for run in shown.chunk_by(|left, right| !starts_new(&right.id) && (matches!((&left.kind, &right.kind), (Kind::Tool, Kind::Tool) | (Kind::Check { .. }, Kind::Review { .. })) || (flat(left) && flat(right)))) {
             let item = run[0];
             checks::GoalSetup::observe(&mut goal, item);
             let first = index;
@@ -1807,12 +1887,15 @@ impl App {
                     _ => {}
                 }
             }
+            if item.kind == Kind::User {
+                prompted = Some(item);
+            }
             let target = jump.as_ref().is_some_and(|(id, _)| run.iter().any(|i| &i.id == id));
             // Half a screen of measured rows on each side keeps scrolling steady; a full screen laid out 3 screens a frame.
             let margin = view.height() * 0.5;
             if top + estimate < view.top() - margin || top > view.bottom() + margin {
                 if target {
-                    ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(view.left(), top), egui::vec2(1.0, 1.0)), Some(Align::TOP));
+                    ui.scroll_to_rect_animation(egui::Rect::from_min_size(egui::pos2(view.left(), top), egui::vec2(1.0, 1.0)), Some(Align::TOP), animation);
                 }
                 skipped += estimate;
                 continue;
@@ -1832,11 +1915,14 @@ impl App {
             }
             let transcript = &mut *ui;
             let ui = &mut row;
+            if let Some((after, _)) = left_off.as_ref().filter(|_| starts_new(&item.id)) {
+                super::visit::new_line(ui, t, after);
+            }
             match &item.kind {
                 Kind::User if item.detail == crate::core::AUTO_DETAIL => {
                     let ink = arrive(ui, item, p().muted, old);
                     let line = item.text.strip_prefix("[leo] ").unwrap_or(&item.text).lines().next().unwrap_or_default();
-                    ui.add(egui::Label::new(RichText::new(format!("leo: {line}")).color(ink)).truncate());
+                    ui.add(egui::Label::new(RichText::new(format!("Leo: {line}")).color(ink)).truncate());
                 }
                 Kind::User => {
                     let width = prompt_width(ui);
@@ -1870,7 +1956,7 @@ impl App {
                                     }
                                     if rich {
                                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, writing(14.0));
-                                        markdown(ui, &mut self.md, &item.id, &hard_breaks(&item.text), ink, hovered);
+                                        markdown_typed(ui, &mut self.md, &item.id, &hard_breaks(&item.text), ink, hovered);
                                     } else if !item.text.is_empty() {
                                         ui.add(egui::Label::new(galley));
                                     }
@@ -1931,6 +2017,8 @@ impl App {
                     let hovered = ui.data(|d| d.get_temp::<egui::Rect>(rect_id)).is_some_and(|r| ui.rect_contains_pointer(r));
                     let last_reply = replies.contains(&item.id.as_str());
                     let (mut quote, mut fork) = (false, false);
+                    let mut shell = (own_words && !prompted.is_some_and(|prompt| crate::github::has_data(&prompt.text)))
+                        .then(|| ShellAsk { folder: self.terminal_path(), command: None });
                     let message = ui.scope(|ui| {
                         ui.set_max_width(width);
                         // The agents speak in the serif, as Felix does in leo notes.
@@ -1944,7 +2032,8 @@ impl App {
                         for (n, part) in parts.into_iter().enumerate() {
                             match part {
                                 super::media::Part::Text(text) => {
-                                    ui.scope(|ui| markdown(ui, &mut self.md, &format!("{}:{n}", item.id), text, ink, hovered));
+                                    let asks = Asks { shell: shell.as_mut(), ..Default::default() };
+                                    ui.scope(|ui| markdown_asking(ui, &mut self.md, &format!("{}:{n}", item.id), text, ink, hovered, asks));
                                 }
                                 super::media::Part::File { name, target } => {
                                     self.file_card(ui, &item.id, name, &super::media::resolve(target, &cwd), t.busy(), &gallery);
@@ -1975,6 +2064,13 @@ impl App {
                         }
                     });
                     ui.data_mut(|d| d.insert_temp(rect_id, message.response.rect));
+                    if let Some(command) = shell.and_then(|shell| shell.command) {
+                        if self.core.runs_foreign_code(&t.id) {
+                            self.toast("Commands from a fork are not put in your terminal");
+                        } else {
+                            self.type_in_terminal(command);
+                        }
+                    }
                     if !self.in_side_chat && !hidden {
                         msg_rects.push(message.response.rect);
                     }
@@ -2010,7 +2106,8 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     if run.len() < 3 {
                         for (k, item) in run.iter().enumerate() {
-                            self.tool_row(ui, t.provider, item, first + k < known, None);
+                            self.tool_row(ui, t.provider, item, first + k < known, None, live);
+                            self.picture_strip(ui, run, Some(&item.id));
                         }
                     } else {
                         let key = format!("tools:{}", item.id);
@@ -2054,10 +2151,17 @@ impl App {
                                 ui.set_width(ui.available_width());
                                 ui.spacing_mut().item_spacing.y = 5.0;
                                 for (k, item) in run.iter().enumerate() {
-                                    self.tool_row(ui, t.provider, item, first + k < known, Some(verb_width));
+                                    self.tool_row(ui, t.provider, item, first + k < known, Some(verb_width), live);
+                                    self.picture_strip(ui, run, Some(&item.id));
                                 }
                             });
                         });
+                        if !open && openness <= 0.0 {
+                            self.picture_strip(ui, run, None);
+                            for item in run.iter().filter(|i| live.is_some() && i.slow_secs().is_some()) {
+                                self.tool_row(ui, t.provider, item, true, None, live);
+                            }
+                        }
                     }
                 }
                 Kind::Thinking => {
@@ -2071,6 +2175,11 @@ impl App {
                 Kind::Approval { answer, .. } => {
                     self.approval(ui, t, item, *answer);
                 }
+                Kind::Notice if item.peer.is_some() => self.peer_row(ui, item, old),
+                Kind::Notice if item.detail == crate::copilot::ROUTED => {
+                    let ink = arrive(ui, item, p().muted, old);
+                    ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
+                }
                 Kind::Notice if item.text.starts_with("Note:") => {
                     let ink = arrive(ui, item, p().muted, old);
                     ui.horizontal_top(|ui| {
@@ -2083,7 +2192,7 @@ impl App {
                     let summary = if undone { "Files restored. The conversation is unchanged." } else { "Redo complete. Files are back to their pre-undo state." };
                     ui.add(egui::Label::new(RichText::new(summary).color(p().muted)).wrap());
                     ui.horizontal_wrapped(|ui| {
-                        if undone && !item.detail.is_empty() && t.items.last().is_some_and(|l| l.id == item.id) && self.core.can_undo(&t.id) {
+                        if undone && !item.detail.is_empty() && t.last_own_item().is_some_and(|l| l.id == item.id) && self.core.can_undo(&t.id) {
                             self.redo_button(ui, &t.id, &item.id);
                         }
                         if ui.small_button("Copy recovery details").on_hover_text(&item.text).clicked() {
@@ -2119,16 +2228,27 @@ impl App {
                         });
                     }
                 }
+                Kind::Notice if item.text.ends_with(crate::core::moves::LEFT_BEHIND) && !item.detail.is_empty() => {
+                    let ink = arrive(ui, item, p().muted, old);
+                    ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
+                    if ui.add(secondary_button("Show in Finder")).on_hover_text(&item.detail).clicked() {
+                        details::open_in(None, item.detail.clone());
+                    }
+                }
                 Kind::Notice if model_switch_notice(&item.text) => {
                     let ink = arrive(ui, item, p().faint, old);
                     switch_divider(ui, &item.text, ink);
+                }
+                Kind::Notice if crate::state::compacted_notice(&item.text) => {
+                    let ink = arrive(ui, item, p().muted, old);
+                    compacted_row(ui, &item.text, ink);
                 }
                 Kind::Notice if failure == Some(item.id.as_str()) => {}
                 Kind::Notice if checks::goal_row(ui, &item.text, goal) => {}
                 Kind::Notice => {
                     let ink = arrive(ui, item, p().muted, old);
                     ui.horizontal_top(|ui| {
-                        if t.status == Status::Failed {
+                        if t.status == Status::Failed && composer::failure_notice(t).is_some_and(|last| last.id == item.id) {
                             ui.label(ico(icon::WARNING_CIRCLE).color(p().bad));
                         }
                         ui.add(egui::Label::new(RichText::new(&item.text).color(ink)).wrap());
@@ -2177,7 +2297,7 @@ impl App {
             if target {
                 let y = matched.map_or(top, |rect| rect.top());
                 landed |= (y - view.top()).abs() <= 2.0;
-                ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(view.left(), y), egui::vec2(1.0, 1.0)), Some(Align::TOP));
+                ui.scroll_to_rect_animation(egui::Rect::from_min_size(egui::pos2(view.left(), y), egui::vec2(1.0, 1.0)), Some(Align::TOP), animation);
             }
             if !hidden && find.is_none() && let Some((_, at)) = flash.as_ref().filter(|(id, _)| run.iter().any(|i| &i.id == id)) {
                 let fade = ((now - at) / FIND_FLASH) as f32;
@@ -2192,7 +2312,7 @@ impl App {
                 shifted |= !hidden && (height - estimate).abs() > 0.5;
             }
             if (height - estimate).abs() > 0.5 {
-                ui.ctx().request_repaint();
+                repaint_in(ui.ctx(), Duration::from_millis(1));
             }
             rows.measure(&item.id, height);
         }
@@ -2404,7 +2524,7 @@ impl App {
         if !self.draft.starts_with(text.as_str()) {
             self.draft = if self.draft.trim().is_empty() { text.to_string() } else { format!("{text}\n\n{}", self.draft) };
         }
-        self.focus_composer = true;
+        (self.focus_composer, self.caret_at_end) = (true, true);
     }
 
     pub(super) fn toggle_expanded(&mut self, key: &str, clicked: bool) -> bool {
@@ -2552,7 +2672,7 @@ impl App {
         }
     }
 
-    fn tool_row(&mut self, ui: &mut Ui, provider: Provider, item: &Item, old: bool, table_verb: Option<f32>) {
+    fn tool_row(&mut self, ui: &mut Ui, provider: Provider, item: &Item, old: bool, table_verb: Option<f32>, newest: Option<&str>) {
         let key = format!("tool:{}", item.id);
         let failed = item.failed(provider);
         let default_open = self.details || self.tools_open;
@@ -2573,8 +2693,9 @@ impl App {
         let arg_color = if is_edit && table_verb.is_some() && !failed { p().link } else if ink == p().muted { p().faint } else { ink };
         let arg_text = RichText::new(arg_str).font(mono(if table_verb.is_some() { 12.5 } else { 13.5 })).color(arg_color);
         let glyph = tool_icon(&item.text);
+        let time = newest.and(item.slow_secs()).map(elapsed);
         let resp = if let Some(verb_w) = table_verb {
-            let result = tool_result(provider, item);
+            let result = time.map(|time| (time, Some(p().running), false)).or_else(|| tool_result(provider, item));
             let show_result = result.is_some() && ui.available_width() > verb_w + 140.0;
             let row = ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -2605,7 +2726,11 @@ impl App {
             let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
             let lead = |part: RichText| part.atom_align(if open { egui::Align2::LEFT_TOP } else { egui::Align2::LEFT_CENTER });
             let button = egui::Button::new((lead(ico(caret).color(p().faint)), lead(ico(glyph).color(color)), lead(verb_text), arg_text.atom_shrink(true))).frame(false);
-            ui.add(if open { button.wrap() } else { button.truncate() })
+            let button = if open { button.wrap() } else { button.truncate() };
+            ui.add(match time {
+                Some(time) => running_time(ui, button, time, open),
+                None => button,
+            })
         };
         if glyph == icon::TERMINAL && ui.clip_rect().contains(resp.rect.center()) {
             self.hot.entry(if open { "command-open" } else { "command-closed" }).or_insert(resp.rect);
@@ -2638,7 +2763,16 @@ impl App {
                 }
             });
         }
-        if open && item.diff.is_empty() && output.is_empty() {
+        if !open && newest == Some(item.id.as_str()) && item.slow_secs().is_some() {
+            live_output(ui, item);
+        }
+        let silent = matches!(provider, Provider::Claude | Provider::Agy) && !item.done && item.is_command() && item.running.is_some_and(|running| !running.output);
+        if open && silent {
+            Frame::new().fill(p().code_bg).corner_radius(10).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(format!("{} sends output when the command finishes", provider.spoken())).color(p().muted)).wrap());
+            });
+        } else if open && item.diff.is_empty() && output.is_empty() {
             if ui.button("Copy tool call").clicked() {
                 ui.ctx().copy_text(item.text.clone());
             }
@@ -2903,7 +3037,7 @@ impl App {
                 blot(ui, 12.0, p().running);
             }
             let secs = start.elapsed().as_secs();
-            let mut parts = vec![step.clone(), if secs < 60 { format!("{secs}s") } else { format!("{}m {:02}s", secs / 60, secs % 60) }];
+            let mut parts = vec![step.clone(), elapsed(secs)];
             // What else the turn is waiting on, so a long quiet step never reads as a hang.
             let workers = {
                 let st = self.core.lock();
@@ -2995,99 +3129,26 @@ impl App {
             self.question_card(ui, item, answer);
             return false;
         }
-        let waiting = answer.is_none();
-        let frame = approval_frame(waiting);
-        let max_height = (ui.available_height() * 0.28).clamp(52.0, 166.0);
-        let mut whole = true;
-        frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
-            let (reason, command) = split_reason(&item.detail);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(ico(if waiting { icon::WARNING } else { icon::SHIELD_CHECK }).color(if waiting { p().warn } else { p().muted }));
-                let who = if t.is_worker() { format!("{} ({})", face(t).1, t.provider.short_label()) } else { t.provider.short_label().to_string() };
-                let title = match (waiting, item.text.as_str()) {
-                    (true, "Run a command") => format!("{who} wants to run a command"),
-                    (true, text) if t.is_worker() => format!("{who}: {text}"),
-                    (true, text) if !text.ends_with('?') => format!("{text}?"),
-                    _ => item.text.clone(),
-                };
-                ui.add(egui::Label::new(RichText::new(title).font(medium(14.0)).color(p().text)).wrap());
-            });
-            let body = |ui: &mut Ui| {
-                if let Some(reason) = reason {
-                    ui.add(egui::Label::new(RichText::new(reason).size(12.5).color(p().muted)).wrap());
-                }
-                if !command.is_empty() {
-                    let fill = if waiting { p().code_bg } else { p().page };
-                    Frame::new().fill(fill).corner_radius(8).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(RichText::new(command).font(code_mono(13.0)).color(p().text)).wrap());
-                    });
-                }
-            };
-            if waiting {
-                let shown = egui::ScrollArea::vertical().id_salt(&item.id).max_height(max_height).min_scrolled_height(0.0).show(ui, body);
-                whole = shown.state.offset.y + shown.inner_rect.height() >= shown.content_size.y - 1.0;
-                if !whole {
-                    ui.label(tag("Scroll to read it all"));
-                }
-            } else {
-                body(ui);
-            }
-            match answer {
-                None => {
-                    let keys = !self.in_side_chat
-                        && !self.links.contains_key(&t.id)
-                        && self.draft.is_empty()
-                        && !composer::has_images(self.draft_key())
-                        && !composer::menu_open(ui.ctx())
-                        && !egui::Popup::is_any_open(ui.ctx());
-                    let remember = (t.can_remember_command() && t.context.pending_commands.contains_key(&item.id)).then(|| self.core.clone());
-                    let narrow = ui.available_width() < 340.0;
-                    let always = |ui: &mut Ui| {
-                        let Some(core) = &remember else { return };
-                        let button = egui::Button::new(RichText::new("Always allow here").size(13.0).color(p().muted)).frame_when_inactive(false);
-                        if ui.add(button).on_hover_text("Allow this exact command in this thread, in the same folder and sandbox, until Leo quits").clicked() {
-                            let (core, thread, id) = (core.clone(), t.id.clone(), item.id.clone());
-                            std::thread::spawn(move || core.allow_here(&thread, &id));
-                        }
-                    };
-                    ui.horizontal(|ui| {
-                        if !narrow {
-                            always(ui);
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let allow = ui.add(primary_button(if keys && whole { "Allow   ⌘↵" } else { "Allow" }));
-                            self.hot.entry("allow").or_insert(allow.rect);
-                            if allow.clicked() {
-                                self.core.answer(&t.id, &item.id, true);
-                            }
-                            if ui.add(secondary_button(if keys { "Deny   esc" } else { "Deny" })).clicked() {
-                                self.core.answer(&t.id, &item.id, false);
-                            }
-                        });
-                    });
-                    if narrow {
-                        always(ui);
-                    }
-                }
-                Some(a) => {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(ico(if a { icon::CHECK } else { icon::X }).color(p().muted));
-                        ui.label(RichText::new(if a { "Allowed" } else { "Denied" }).color(p().muted));
-                    });
-                }
-            }
-        });
+        let keys = answer.is_none()
+            && !self.in_side_chat
+            && self.in_beside == self.beside_active()
+            && !self.links.contains_key(&t.id)
+            && self.draft.is_empty()
+            && !composer::has_images(self.draft_key())
+            && !composer::menu_open(ui.ctx())
+            && !egui::Popup::is_any_open(ui.ctx());
+        let room = ui.available_height() * 0.28;
+        let (whole, allow) = approval_card(ui, &self.core, t, item, answer, keys, room);
+        if let Some(allow) = allow {
+            self.hot.entry("allow").or_insert(allow);
+        }
         whole
     }
 
-    pub(super) fn pending_approval(&mut self, ctx: &egui::Context, thread: &str) -> Option<(String, String, String)> {
+    pub(super) fn pending_approval(&mut self, ctx: &egui::Context, thread: &str) -> Option<(String, String, String, Option<Arc<crate::asked::Edit>>)> {
         self.load_transcript(ctx, thread);
         self.core.lock().thread(thread).and_then(|w| {
-            w.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. }) && i.text != QUESTION).map(|i| (i.id.clone(), i.text.clone(), i.detail.clone()))
+            w.items.iter().rev().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. }) && i.text != QUESTION).map(|i| (i.id.clone(), i.text.clone(), i.detail.clone(), asked_edit(ctx, i)))
         })
     }
 
@@ -3363,7 +3424,7 @@ impl App {
         }
         let text = job_fix_prompt(project, title, verdict);
         self.draft = if self.draft.trim().is_empty() { text } else { format!("{}\n\n{text}", self.draft) };
-        self.focus_composer = true;
+        (self.focus_composer, self.caret_at_end) = (true, true);
     }
 }
 
@@ -3382,7 +3443,7 @@ pub(crate) struct JobHelper {
     pub(crate) status: &'static str,
 }
 
-fn last_replies(items: &[Item], busy: bool) -> Vec<&str> {
+pub(super) fn last_replies(items: &[Item], busy: bool) -> Vec<&str> {
     let mut open = !busy;
     let mut last = Vec::new();
     for item in items.iter().rev() {
@@ -3638,7 +3699,7 @@ impl Overlap {
     }
 }
 
-fn overlaps(st: &State, lead: &str) -> Vec<Overlap> {
+pub(super) fn overlaps(st: &State, lead: &str) -> Vec<Overlap> {
     let recent = crate::core::unix_now() - 600;
     let kids: Vec<_> = st.children(lead)
         .filter(|c| !c.touched_paths.is_empty() && (c.busy() || c.last_active >= recent))
@@ -3657,7 +3718,7 @@ fn overlaps(st: &State, lead: &str) -> Vec<Overlap> {
 }
 
 /// Faint copy icon at the top right of a message, shown on hover and for 1.2 s as a check after a click.
-fn copy_button(ui: &mut Ui, text: &str, area: egui::Rect, label: &str, id: egui::Id) {
+pub(super) fn copy_button(ui: &mut Ui, text: &str, area: egui::Rect, label: &str, id: egui::Id) {
     let now = ui.input(|i| i.time);
     let copied = ui.data(|d| d.get_temp::<f64>(id)).filter(|at| now - at < 1.2);
     let size = 28.0;
@@ -3681,9 +3742,63 @@ fn copy_button(ui: &mut Ui, text: &str, area: egui::Rect, label: &str, id: egui:
     }
 }
 
+#[derive(Default)]
+pub(super) struct Asks<'a> {
+    tick: Option<&'a mut Option<usize>>,
+    shell: Option<&'a mut ShellAsk>,
+    typed: bool,
+}
+
+struct ShellAsk {
+    folder: Option<String>,
+    command: Option<String>,
+}
+
+impl ShellAsk {
+    fn folder_exists(&self, ui: &Ui) -> bool {
+        let Some(folder) = &self.folder else { return false };
+        let id = egui::Id::new(("shell-folder", folder));
+        let now = ui.input(|i| i.time);
+        if let Some((at, found)) = ui.data(|d| d.get_temp::<(f64, bool)>(id)) && now - at < 2.0 {
+            return found;
+        }
+        let found = std::path::Path::new(folder).is_dir();
+        ui.data_mut(|d| d.insert_temp(id, (now, found)));
+        found
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn corner_button(ui: &Ui, area: egui::Rect, right: &mut f32, glyph: &str, label: &str, words: bool, enabled: bool, id: egui::Id) -> egui::Response {
+    let ink = if enabled { p().muted } else { p().faint };
+    let words = words.then(|| ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), ink))
+        .filter(|words| *right - area.left() > words.size().x + 42.0);
+    let width = words.as_ref().map_or(28.0, |words| words.size().x + 42.0);
+    let rect = egui::Rect::from_min_size(egui::pos2(*right - width, area.top()), egui::vec2(width, 28.0));
+    *right = rect.left() - 2.0;
+    let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if resp.has_focus() || ui.rect_contains_pointer(area) {
+        ui.painter().rect_filled(rect, 6, p().code_bg);
+        if enabled && (resp.hovered() || resp.has_focus()) {
+            ui.painter().rect_filled(rect, 6, p().soft());
+        }
+        match words {
+            Some(words) => {
+                ui.painter().text(rect.left_center() + egui::vec2(18.0, 0.0), egui::Align2::CENTER_CENTER, glyph, icon_font(15.0), ink);
+                ui.painter().galley(egui::pos2(rect.left() + 32.0, rect.center().y - words.size().y / 2.0), words, ink);
+            }
+            None => {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, icon_font(16.0), ink);
+            }
+        }
+    }
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
 enum MarkdownBlock<'a> {
     Text(&'a str),
-    Code(&'a str, &'a str),
+    Code(&'a str, &'a str, bool),
     Table(Vec<Vec<&'a str>>),
 }
 
@@ -3718,8 +3833,24 @@ fn table_paragraph(line: &str) -> bool {
         })
 }
 
-fn markdown_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
-    if !text.contains('|') && !text.contains("```") && !text.contains("~~~") {
+fn formula_at(text: &str) -> Option<(&str, usize, bool)> {
+    let (open, close) = [("$$", "$$"), ("\\[", "\\]")].into_iter().find(|(open, _)| text.starts_with(*open))?;
+    let body = &text[open.len()..];
+    let end = body.match_indices('\n').map(|(at, _)| at).find(|at| body[at + 1..].lines().next().is_none_or(|line| line.trim().is_empty())).unwrap_or(body.len());
+    let body = &body[..end];
+    let Some(at) = body.find(close) else {
+        let alone = body.lines().next().is_none_or(|line| line.trim().is_empty());
+        let growing = alone && text[open.len() + end..].trim().is_empty() && !body.trim().is_empty();
+        return growing.then(|| (body.trim(), text.len(), false));
+    };
+    let after = &body[at + close.len()..];
+    let line = after.find('\n').map_or(after.len(), |at| at + 1);
+    let source = body[..at].trim();
+    (!source.is_empty() && after[..line].trim().is_empty()).then(|| (source, open.len() + at + close.len() + line, true))
+}
+
+fn markdown_blocks(text: &str, formulas: bool) -> Vec<MarkdownBlock<'_>> {
+    if ["|", "```", "~~~", "$$", "\\["].iter().all(|mark| !text.contains(mark)) {
         return vec![MarkdownBlock::Text(text)];
     }
     let mut offset = 0;
@@ -3750,9 +3881,18 @@ fn markdown_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
                 }
                 let code = &text[body..end];
                 let lang = trimmed.trim_start_matches(['`', '~']).split([' ', ',', '{', '\r', '\n']).find(|word| !word.is_empty()).unwrap_or_default();
-                blocks.push(MarkdownBlock::Code(lang, code.strip_suffix("\r\n").or_else(|| code.strip_suffix('\n')).unwrap_or(code)));
+                blocks.push(MarkdownBlock::Code(lang, code.strip_suffix("\r\n").or_else(|| code.strip_suffix('\n')).unwrap_or(code), fence.is_none()));
                 rest = lines.peek().map_or(text.len(), |&(start, _)| start);
             }
+            continue;
+        }
+        if formulas && indent == 0 && let Some((source, after, closed)) = formula_at(&text[start..]) {
+            if !text[rest..start].trim().is_empty() {
+                blocks.push(MarkdownBlock::Text(&text[rest..start]));
+            }
+            blocks.push(MarkdownBlock::Code("math", source, closed));
+            rest = start + after;
+            while lines.next_if(|&(at, _)| at < rest).is_some() {}
             continue;
         }
         if indent != 0 || trimmed.starts_with('\t') || !table_paragraph(line) {
@@ -3795,15 +3935,15 @@ fn markdown_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
     blocks
 }
 
-fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, text: &str, width: f32, mut tick: Option<&mut Option<usize>>) {
+fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, text: &str, width: f32, mut asks: Asks<'_>) {
     let mut boxes = 0;
-    for (index, block) in markdown_blocks(text).into_iter().enumerate() {
+    for (index, block) in markdown_blocks(text, !asks.typed).into_iter().enumerate() {
         match block {
             MarkdownBlock::Text(text) => {
                 egui::ScrollArea::horizontal().id_salt(("markdown", index)).min_scrolled_width(0.0).show(ui, |ui| {
                     ui.set_max_width(width);
-                    let viewer = egui_commonmark::CommonMarkViewer::new();
-                    let Some(clicked) = tick.as_deref_mut() else {
+                    let viewer = egui_commonmark::CommonMarkViewer::new().link_icon(link_icon);
+                    let Some(clicked) = asks.tick.as_deref_mut() else {
                         viewer.show(ui, cache, &github_links(text));
                         return;
                     };
@@ -3822,8 +3962,20 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                     boxes += before.len();
                 });
             }
-            MarkdownBlock::Code(lang, code) => {
+            MarkdownBlock::Code(mark, code, closed) => {
                 let id = ui.make_persistent_id(("copy-code", index));
+                if mark == "chart" && closed && !asks.typed && let Some(chart) = super::chart::parse(code) {
+                    ui.add_space(6.0);
+                    super::chart::show(ui, &chart, code, id);
+                    ui.add_space(14.0);
+                    continue;
+                }
+                let subject = drawing::subject(mark).filter(|_| closed && !asks.typed && !code.trim().is_empty());
+                let (again, note) = match subject.map(|subject| drawing::show(ui, subject, code, id)) {
+                    Some(drawing::Shown::Drawn) => continue,
+                    Some(drawing::Shown::Code { again, note }) => (again, note),
+                    None => (false, ""),
+                };
                 Frame::new().fill(p().code_bg).stroke(Stroke::new(1.0, p().line)).corner_radius(9)
                     .inner_margin(Margin { left: 12, right: 6, top: 6, bottom: 6 }).show(ui, |ui| {
                         let available = ui.available_width();
@@ -3833,7 +3985,7 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                         ui.set_min_height(28.0);
                         ui.add_space(5.0);
                         let font = code_mono(egui::TextStyle::Monospace.resolve(ui.style()).size);
-                        let lang = super::syntax::detect(lang);
+                        let lang = super::syntax::detect(mark);
                         let text = if lang == super::syntax::Lang::Plain || code.len() > HIGHLIGHT_CAP {
                             egui::WidgetText::from(RichText::new(code).font(font).color(p().text))
                         } else {
@@ -3841,69 +3993,135 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                         };
                         ui.add(egui::Label::new(text).selectable(true).wrap());
                         let area = egui::Rect::from_min_size(start, egui::vec2(available, ui.min_rect().height()));
-                        copy_button(ui, code, area, "Copy code", id);
+                        let command = asks.shell.as_deref_mut().filter(|_| closed).and_then(|shell| Some((shell, crate::terminal::command_in(mark, code)?)));
+                        let odd = matches!(&command, Some((_, Err(_))));
+                        copy_button(ui, code, area, if odd { "Copy code. Has hidden characters" } else { "Copy code" }, id);
+                        if again {
+                            let mut right = area.right() - 30.0;
+                            drawing::show_again(ui, area, &mut right, id);
+                        }
+                        if let Some((shell, Ok(command))) = command {
+                            let missing = ui.rect_contains_pointer(area) && !shell.folder_exists(ui);
+                            let tip = if missing { "Folder is missing" } else { "Open in terminal" };
+                            let mut right = area.right() - 30.0;
+                            let button = corner_button(ui, area, &mut right, icon::TERMINAL, "Open in terminal", true, !missing, id.with("terminal"));
+                            if button.on_hover_text(tip).clicked() {
+                                shell.command = Some(command);
+                            }
+                        }
                         ui.set_width(available);
                     });
+                if !note.is_empty() {
+                    ui.add_space(-6.0);
+                    ui.label(RichText::new(note).size(13.0).color(p().faint));
+                }
             }
             MarkdownBlock::Table(rows) => {
-                ui.push_id(("table", index), |ui| markdown_table(ui, cache, &rows, width));
+                egui::ScrollArea::horizontal().id_salt(("table", index)).min_scrolled_width(0.0).show(ui, |ui| {
+                    ui.push_id(index, |ui| markdown_table(ui, cache, &rows, width));
+                });
             }
         }
     }
 }
 
+fn fit_columns(natural: &[f32], width: f32) -> Vec<f32> {
+    let mut left = width;
+    let mut order: Vec<usize> = (0..natural.len()).collect();
+    order.sort_by(|a, b| natural[*a].total_cmp(&natural[*b]));
+    let mut fitted = natural.to_vec();
+    for (done, column) in order.into_iter().enumerate() {
+        fitted[column] = natural[column].min((left / (natural.len() - done) as f32).max(TABLE_MIN));
+        left -= fitted[column];
+    }
+    fitted
+}
+
+fn bare_cell(cell: &str) -> String {
+    let mut out = String::new();
+    let mut rest = cell;
+    while let Some(at) = rest.find("](") {
+        let (Some(open), Some(close)) = (rest[..at].rfind('['), rest[at..].find(')')) else { break };
+        out.push_str(&rest[..open]);
+        out.push_str(&rest[open + 1..at]);
+        rest = &rest[at + close + 1..];
+    }
+    out.push_str(rest);
+    out.replace("**", "").replace('`', "")
+}
+
+const TABLE_PAD: egui::Vec2 = egui::vec2(12.0, 8.0);
+const TABLE_MIN: f32 = 72.0;
+
 fn markdown_table(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, rows: &[Vec<&str>], width: f32) {
     let columns = rows[0].len();
     let id = ui.id().with("columns");
-    let equal = 1.0 / columns as f32;
+    let size = egui::TextStyle::Body.resolve(ui.style()).size;
+    let natural: Vec<f32> = (0..columns).map(|column| {
+        let widest = rows.iter().enumerate().filter_map(|(row, cells)| {
+            let cell = bare_cell(cells.get(column)?);
+            let font = if row == 0 || cells[column].contains("**") { strong(size) } else { egui::TextStyle::Body.resolve(ui.style()) };
+            Some(ui.painter().layout_no_wrap(cell, font, p().text).size().x)
+        }).fold(0.0, f32::max);
+        (widest * 1.05 + TABLE_PAD.x * 2.0 + 6.0).ceil().max(44.0)
+    }).collect();
     let mut widths = ui.data(|d| d.get_temp::<Vec<f32>>(id))
-        .filter(|widths| widths.len() == columns)
-        .unwrap_or_else(|| vec![equal; columns]);
+        .filter(|widths| widths.len() == columns && widths.iter().sum::<f32>() <= width + 1.0)
+        .unwrap_or_else(|| fit_columns(&natural, width));
+    let total: f32 = widths.iter().sum();
     let start = ui.next_widget_position();
-    let padding = (width * equal * 0.12).min(6.0);
     let mut edges = vec![start.x];
-    for fraction in widths.iter().take(columns - 1) {
-        edges.push(edges.last().copied().unwrap_or(start.x) + width * fraction);
+    for column in &widths {
+        edges.push(edges.last().copied().unwrap_or(start.x) + column);
     }
-    edges.push(start.x + width);
     ui.spacing_mut().item_spacing.y = 0.0;
+    let head = ui.painter().add(egui::Shape::Noop);
     for (row, cells) in rows.iter().enumerate() {
         let y = ui.next_widget_position().y;
         let mut height = ui.text_style_height(&egui::TextStyle::Body);
         for (column, cell) in cells.iter().take(columns).enumerate() {
-            let left = edges[column] + padding;
-            let right = (edges[column + 1] - padding).max(left);
-            let rect = egui::Rect::from_min_max(egui::pos2(left, y + 4.0), egui::pos2(right, y + 4.0));
+            let left = edges[column] + TABLE_PAD.x;
+            let right = (edges[column + 1] - TABLE_PAD.x).max(left);
+            let rect = egui::Rect::from_min_max(egui::pos2(left, y + TABLE_PAD.y), egui::pos2(right, y + TABLE_PAD.y));
             let mut cell_ui = ui.new_child(egui::UiBuilder::new().id_salt((row, column)).max_rect(rect).layout(Layout::top_down(Align::Min)));
             let clip = ui.clip_rect();
             cell_ui.set_clip_rect(egui::Rect::from_min_max(egui::pos2(left, clip.top()), egui::pos2(right, clip.bottom())).intersect(clip));
             cell_ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             if !cell.is_empty() {
-                egui_commonmark::CommonMarkViewer::new().show(&mut cell_ui, cache, &format!("&#8203;{}", github_links(cell)));
+                let bold = if row == 0 && !cell.contains('*') { "**" } else { "" };
+                egui_commonmark::CommonMarkViewer::new().link_icon(link_icon).show(&mut cell_ui, cache, &format!("&#8203;{bold}{}{bold}", github_links(cell)));
             }
             height = height.max(cell_ui.min_rect().height());
         }
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height + 8.0), Sense::hover());
-        ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(if row == 0 { 2.0 } else { 1.0 }, p().line));
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(total, height + TABLE_PAD.y * 2.0), Sense::hover());
+        if row == 0 {
+            let round = if rows.len() > 1 { egui::CornerRadius { nw: 10, ne: 10, ..egui::CornerRadius::ZERO } } else { 10.into() };
+            ui.painter().set(head, egui::Shape::rect_filled(rect, round, p().code_bg));
+        }
+        if row + 1 < rows.len() {
+            ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, p().line));
+        }
     }
     let bottom = ui.next_widget_position().y;
+    let whole = egui::Rect::from_min_max(start, egui::pos2(start.x + total, bottom));
+    ui.painter().rect_stroke(whole, 10, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
     for (column, &x) in edges.iter().enumerate().skip(1).take(columns - 1) {
         let top = egui::pos2(x, start.y);
         let end = egui::pos2(x, bottom);
-        let handle = egui::Rect::from_min_max(top, end).expand2(egui::vec2(padding.min(3.0), 0.0));
+        let handle = egui::Rect::from_min_max(top, end).expand2(egui::vec2(3.0, 0.0));
         let response = ui.interact(handle, id.with(column), Sense::click_and_drag()).on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::DragValue, response.enabled(), format!("Resize table column {column}")));
-        let ink = if response.hovered() || response.dragged() || response.has_focus() { p().muted } else { p().line };
-        ui.painter().line_segment([top, end], Stroke::new(1.0, ink));
+        if response.hovered() || response.dragged() || response.has_focus() {
+            ui.painter().line_segment([top, end], Stroke::new(1.0, p().muted));
+        }
         let keyboard = if response.has_focus() {
             ui.input(|i| (u8::from(i.key_pressed(egui::Key::ArrowRight)) as f32 - u8::from(i.key_pressed(egui::Key::ArrowLeft)) as f32) * 8.0)
         } else {
             0.0
         };
         let delta = response.drag_delta().x + keyboard;
-        if delta != 0.0 && width > 0.0 {
-            let min = equal * 0.5;
-            let change = (delta / width).clamp((min - widths[column - 1]).min(0.0), (widths[column] - min).max(0.0));
+        if delta != 0.0 {
+            let change = delta.clamp((44.0 - widths[column - 1]).min(0.0), (widths[column] - 44.0).max(0.0));
             widths[column - 1] += change;
             widths[column] -= change;
             ui.data_mut(|d| d.insert_temp(id, widths.clone()));
@@ -3958,7 +4176,7 @@ impl RowHeights {
     }
 }
 
-fn arrive(ui: &Ui, item: &Item, to: Color32, old: bool) -> Color32 {
+pub(super) fn arrive(ui: &Ui, item: &Item, to: Color32, old: bool) -> Color32 {
     if ui.style().animation_time == 0.0 {
         return to;
     }
@@ -3983,11 +4201,17 @@ fn tool_path(text: &str) -> Option<String> {
 
 pub(super) fn model_switch_notice(text: &str) -> bool {
     matches!(text.strip_prefix("Continuing with "), Some("Claude" | "Codex" | "Antigravity" | "GitHub Copilot"))
-        || text.strip_prefix("Next turn uses ").is_some_and(|settings| settings.contains(" · "))
         || text.split_once(" hit its usage limit, so this task moved to ").is_some_and(|(from, to)| {
             Provider::ALL.iter().any(|p| p.short_label() == from)
                 && Provider::ALL.iter().any(|p| p.short_label() == to)
         })
+}
+
+pub(super) fn compacted_row(ui: &mut Ui, text: &str, ink: Color32) {
+    ui.horizontal_top(|ui| {
+        ui.label(ico(icon::ARROWS_IN_SIMPLE).color(ink));
+        ui.add(egui::Label::new(RichText::new(text).color(ink)).wrap());
+    });
 }
 
 fn switch_divider(ui: &mut Ui, text: &str, ink: Color32) {
@@ -4072,6 +4296,7 @@ enum FirstRunEffect {
     Stop,
     Settings,
     OpenProject,
+    Ask,
 }
 
 impl FirstRunEffect {
@@ -4202,6 +4427,199 @@ fn home_summary(running: usize, needs: usize) -> String {
     line
 }
 
+pub(super) fn asked_edit(ctx: &egui::Context, item: &Item) -> Option<Arc<crate::asked::Edit>> {
+    if item.diff.is_empty() {
+        return None;
+    }
+    let (id, size) = (egui::Id::new(("asked-edit", &item.id)), item.diff.len());
+    let known = ctx.data(|d| d.get_temp::<(usize, Option<Arc<crate::asked::Edit>>)>(id)).filter(|(of, _)| *of == size);
+    known.map_or_else(|| {
+        let edit = crate::asked::Edit::on(item).map(Arc::new);
+        ctx.data_mut(|d| d.insert_temp(id, (size, edit.clone())));
+        edit
+    }, |(_, edit)| edit)
+}
+
+pub(super) fn approval_card(ui: &mut Ui, core: &Arc<Core>, t: &Thread, item: &Item, answer: Option<bool>, keys: bool, room: f32) -> (bool, Option<egui::Rect>) {
+    let waiting = answer.is_none();
+    let frame = approval_frame(waiting);
+    let edit = asked_edit(ui.ctx(), item);
+    let max_height = room.clamp(52.0, if edit.is_some() { 212.0 } else { 166.0 });
+    let mut shown_allow = None;
+    let mut whole = true;
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 8.0;
+        let (reason, command) = if edit.is_some() { (None, "") } else { split_reason(&item.detail) };
+        let asks = edit.as_ref().map_or_else(|| item.text.clone(), |edit| edit.title());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(ico(if waiting { icon::WARNING } else { icon::SHIELD_CHECK }).color(if waiting { p().warn } else { p().muted }));
+            let who = if t.is_worker() { format!("{} ({})", face(t).1, t.provider.short_label()) } else { t.provider.short_label().to_string() };
+            let title = match (waiting, asks.as_str()) {
+                (true, "Run a command") => format!("{who} wants to run a command"),
+                (true, text) if t.is_worker() => format!("{who}: {text}"),
+                (true, text) if !text.ends_with('?') => format!("{text}?"),
+                _ => item.text.clone(),
+            };
+            ui.add(egui::Label::new(RichText::new(title).font(medium(14.0)).color(p().text)).wrap());
+        });
+        if let Some(edit) = &edit {
+            edit_reason(ui, edit);
+        }
+        let body = |ui: &mut Ui| {
+            if let Some(edit) = &edit {
+                edit_lines(ui, &item.id, edit);
+            }
+            if let Some(reason) = reason {
+                ui.add(egui::Label::new(RichText::new(reason).size(12.5).color(p().muted)).wrap());
+            }
+            if !command.is_empty() {
+                let fill = if waiting { p().code_bg } else { p().page };
+                Frame::new().fill(fill).corner_radius(8).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(command).font(code_mono(13.0)).color(p().text)).wrap());
+                });
+            }
+        };
+        if waiting {
+            let shown = egui::ScrollArea::vertical().id_salt(&item.id).max_height(max_height).min_scrolled_height(0.0).show(ui, body);
+            whole = shown.state.offset.y + shown.inner_rect.height() >= shown.content_size.y - 1.0;
+            if let Some(edit) = &edit {
+                let read = egui::Id::new(("asked-read", &item.id));
+                if whole {
+                    ui.data_mut(|d| d.insert_temp(read, true));
+                }
+                whole = ui.data(|d| d.get_temp::<bool>(read)).unwrap_or(false);
+                if !whole {
+                    ui.label(tag("Scroll to read it all"));
+                }
+                whole &= edit.more == 0;
+            } else if !whole {
+                ui.label(tag("Scroll to read it all"));
+            }
+        } else {
+            body(ui);
+        }
+        match answer {
+            None => {
+                let remember = (t.can_remember_command() && t.context.pending_commands.contains_key(&item.id)).then(|| core.clone());
+                let narrow = ui.available_width() < 340.0;
+                let always = |ui: &mut Ui| {
+                    let Some(core) = &remember else { return };
+                    let button = egui::Button::new(RichText::new("Always allow here").size(13.0).color(p().muted)).frame_when_inactive(false);
+                    if ui.add(button).on_hover_text("Allow this exact command in this thread, in the same folder and sandbox, until Leo quits").clicked() {
+                        let (core, thread, id) = (core.clone(), t.id.clone(), item.id.clone());
+                        std::thread::spawn(move || core.allow_here(&thread, &id));
+                    }
+                };
+                ui.horizontal(|ui| {
+                    if !narrow {
+                        always(ui);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let allow = ui.add(primary_button(if keys && whole { "Allow   ⌘↵" } else { "Allow" }));
+                        shown_allow = Some(allow.rect);
+                        if allow.clicked() {
+                            core.answer(&t.id, &item.id, true);
+                        }
+                        if ui.add(secondary_button(if keys { "Deny   esc" } else { "Deny" })).clicked() {
+                            core.answer(&t.id, &item.id, false);
+                        }
+                    });
+                });
+                if narrow {
+                    always(ui);
+                }
+            }
+            Some(a) => {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(ico(if a { icon::CHECK } else { icon::X }).color(p().muted));
+                    ui.label(RichText::new(if a { "Allowed" } else { "Denied" }).color(p().muted));
+                });
+            }
+        }
+    });
+    (whole, shown_allow)
+}
+
+pub(super) fn edit_reason(ui: &mut Ui, edit: &crate::asked::Edit) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new(&edit.reason).size(12.5).color(p().muted));
+        if !edit.folder.is_empty() {
+            ui.label(RichText::new(format!("Also allows more edits in {}", edit.folder)).size(12.5).color(p().warn));
+        }
+    });
+}
+
+pub(super) fn edit_lines(ui: &mut Ui, item: &str, edit: &crate::asked::Edit) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for (at, file) in edit.files.iter().enumerate() {
+            if at > 0 {
+                ui.add_space(10.0);
+            }
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if file.removed > 0 {
+                    ui.label(RichText::new(format!("−{}", super::spend::grouped(file.removed as u64))).font(mono(12.5)).color(p().removed()));
+                }
+                if file.added > 0 {
+                    ui.label(RichText::new(format!("+{}", super::spend::grouped(file.added as u64))).font(mono(12.5)).color(p().added()));
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&file.path).font(mono(12.5)).color(p().text)).truncate()).on_hover_text(&file.path);
+                });
+            });
+            if !file.note.is_empty() {
+                ui.add(egui::Label::new(RichText::new(&file.note).size(12.5).color(p().muted)).wrap());
+            }
+            if !file.lines.is_empty() {
+                Frame::new().fill(p().code_bg).corner_radius(8).inner_margin(Margin::symmetric(0, 5)).show(ui, |ui| changed_rows(ui, egui::Id::new(("asked-rows", item, at)), &file.lines));
+            }
+        }
+        if edit.more > 0 {
+            let (n, s) = (super::spend::grouped(edit.more as u64), if edit.more == 1 { "" } else { "s" });
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("{n} more line{s} not shown")).size(12.5).color(p().warn));
+        }
+    });
+}
+
+fn changed_rows(ui: &mut Ui, id: egui::Id, lines: &[String]) {
+    const INSET: f32 = 10.0;
+    let (width, font) = (ui.available_width(), code_mono(13.0));
+    let lay = |ui: &Ui, line: &str| {
+        let text = line.get(1..).filter(|_| !line.starts_with('@')).map_or_else(|| line.to_string(), |rest| format!("{} {rest}", &line[..1]));
+        let job = egui::text::LayoutJob::simple(text, font.clone(), super::changes::diff_colors(line).0, width - INSET * 2.0);
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    let key = (width.to_bits(), font.size.to_bits(), lines.len());
+    let known = ui.data(|d| d.get_temp::<((u32, u32, usize), Arc<Vec<f32>>)>(id)).filter(|(of, _)| *of == key);
+    let tops = known.map(|(_, tops)| tops).unwrap_or_else(|| {
+        let mut tops = vec![0.0];
+        for line in lines {
+            tops.push(tops[tops.len() - 1] + lay(ui, line).size().y + 2.0);
+        }
+        let tops = Arc::new(tops);
+        ui.data_mut(|d| d.insert_temp(id, (key, tops.clone())));
+        tops
+    });
+    let (area, _) = ui.allocate_exact_size(egui::vec2(width, tops[lines.len()]), Sense::hover());
+    let clip = ui.clip_rect();
+    let first = tops.partition_point(|top| area.top() + top <= clip.top()).saturating_sub(1);
+    for at in first..lines.len() {
+        let row = egui::Rect::from_min_max(egui::pos2(area.left(), area.top() + tops[at]), egui::pos2(area.right(), area.top() + tops[at + 1]));
+        if row.top() > clip.bottom() {
+            break;
+        }
+        ui.painter().rect_filled(row, 0, super::changes::diff_colors(&lines[at]).1);
+        let galley = lay(ui, &lines[at]);
+        ui.new_child(egui::UiBuilder::new().max_rect(row.shrink2(egui::vec2(INSET, 1.0))).id_salt((id, at))).add(egui::Label::new(galley));
+    }
+}
+
 /// Why an approval is needed, which leads its detail on a line of its own, and what it is for.
 pub(super) fn split_reason(detail: &str) -> (Option<&str>, &str) {
     match detail.split_once('\n') {
@@ -4210,7 +4628,7 @@ pub(super) fn split_reason(detail: &str) -> (Option<&str>, &str) {
     }
 }
 
-fn working_step(summary: &str) -> String {
+pub(super) fn working_step(summary: &str) -> String {
     let (tool, argument) = summary.split_once(' ').unwrap_or((summary, ""));
     let verb = match tool {
         "Read" | "NotebookRead" => "Reading",
@@ -4224,6 +4642,52 @@ fn working_step(summary: &str) -> String {
         _ => return format!("Calling {summary}"),
     };
     if argument.is_empty() { verb.into() } else { format!("{verb} {argument}") }
+}
+
+pub(super) fn elapsed(secs: u64) -> String {
+    if secs < 60 { format!("{secs}s") } else { format!("{}m {:02}s", secs / 60, secs % 60) }
+}
+
+pub(super) fn running_time<'a>(ui: &Ui, button: egui::Button<'a>, time: String, open: bool) -> egui::Button<'a> {
+    let align = if open { egui::Align2::RIGHT_TOP } else { egui::Align2::RIGHT_CENTER };
+    button.right_text(RichText::new(time).size(13.0).color(p().running).atom_align(align)).min_size(egui::vec2(ui.available_width(), 0.0))
+}
+
+const LIVE_LINES: usize = 3;
+const LIVE_LINE: f32 = 19.0;
+const LIVE_EVERY: f64 = 0.25;
+pub(super) const UNDER_ROW: f32 = 40.0;
+
+pub(super) fn live_output(ui: &mut Ui, item: &Item) {
+    if !item.running.is_some_and(|running| running.output) {
+        return;
+    }
+    let fresh = crate::compact::last_lines(&item.detail, LIVE_LINES);
+    if fresh.is_empty() {
+        return;
+    }
+    let id = ui.make_persistent_id(("live-output", &item.id));
+    let now = ui.input(|i| i.time);
+    let lines = match ui.data(|d| d.get_temp::<(f64, Vec<String>)>(id)) {
+        Some((at, shown)) if shown != fresh && now - at < LIVE_EVERY => {
+            ui.ctx().request_repaint_after(Duration::from_secs_f64(LIVE_EVERY - (now - at)));
+            shown
+        }
+        Some((_, shown)) if shown == fresh => shown,
+        _ => {
+            ui.data_mut(|d| d.insert_temp(id, (now, fresh.clone())));
+            fresh
+        }
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), LIVE_LINE * LIVE_LINES as f32 + 4.0), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, lines.join("\n")));
+    for (row, line) in lines.iter().enumerate() {
+        let mut job = egui::text::LayoutJob::simple_singleline(line.clone(), code_mono(12.5), p().faint);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - UNDER_ROW).max(0.0));
+        let galley = ui.painter().layout_job(job);
+        let top = rect.top() + 2.0 + LIVE_LINE * row as f32;
+        ui.painter().galley(egui::pos2(rect.left() + UNDER_ROW, top + (LIVE_LINE - galley.size().y) / 2.0), galley, p().faint);
+    }
 }
 
 /// One line for a folded run of tool rows, e.g. "Read 4 files, edited 2, ran 3 commands, 1 failed".
@@ -4273,7 +4737,7 @@ fn tool_result(provider: Provider, item: &Item) -> Option<(String, Option<Color3
             if add == 0 && del == 0 {
                 None
             } else if del == 0 {
-                Some((format!("+{add}"), Some(p().good), false))
+                Some((format!("+{add}"), Some(p().added()), false))
             } else {
                 Some((format!("+{add} −{del}"), Some(p().muted), false))
             }
@@ -4313,15 +4777,15 @@ pub(super) fn usage_row(ui: &mut Ui, name: &str, value: &str) -> (egui::Rect, eg
     (bar, response)
 }
 
-pub(super) fn plan_rows(ui: &mut Ui, limits: Vec<(String, Option<f64>, Option<i64>)>) {
+pub(super) fn plan_rows(ui: &mut Ui, limits: Vec<(String, Option<f64>, Option<i64>)>, used: bool) {
     let now = crate::core::unix_now();
     for (window, remaining, reset) in limits {
-        let value = remaining.map_or_else(|| "Unknown".to_string(), |n| format!("{n:.0}% left"));
+        let value = remaining.map_or_else(|| "Unknown".to_string(), |n| limit_words(n, used));
         let (bar, response) = usage_row(ui, plan_label(&window), &value);
         if let Some(remaining) = remaining {
-            plan_bar(ui, bar, remaining);
+            plan_bar(ui, bar, remaining, used);
             if let Some(even) = even_pace_left(&window, reset, now) {
-                let x = bar.left() + bar.width() * (even / 100.0) as f32;
+                let x = bar.left() + bar.width() * (limit_fill(even, used) / 100.0) as f32;
                 ui.painter().vline(x, bar.center().y - 5.0..=bar.center().y + 5.0, Stroke::new(1.0, p().text));
             }
         }
@@ -4349,10 +4813,18 @@ pub(crate) fn even_pace_left(window: &str, reset: Option<i64>, now: i64) -> Opti
 }
 
 pub(super) fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool) {
-    markdown_ticking(ui, cache, id, text, ink, hovered, None);
+    markdown_asking(ui, cache, id, text, ink, hovered, Asks::default());
 }
 
 pub(super) fn markdown_ticking(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool, tick: Option<&mut Option<usize>>) {
+    markdown_asking(ui, cache, id, text, ink, hovered, Asks { tick, ..Default::default() });
+}
+
+pub(super) fn markdown_typed(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool) {
+    markdown_asking(ui, cache, id, text, ink, hovered, Asks { typed: true, ..Default::default() });
+}
+
+fn markdown_asking(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool, asks: Asks<'_>) {
     let width = ui.available_width();
     ui.visuals_mut().widgets.inactive.fg_stroke.color = if hovered { p().faint } else { Color32::TRANSPARENT };
     // Markdown rows must be text height, or list bullets sit above their line.
@@ -4369,10 +4841,11 @@ pub(super) fn markdown_ticking(ui: &mut Ui, cache: &mut egui_commonmark::CommonM
     ui.style_mut().text_styles.insert(egui::TextStyle::Heading, medium(heading));
     ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, prose_code(body - 2.0));
     let chips = ui.painter().add(egui::Shape::Noop);
-    ui.push_id(id, |ui| markdown_content(ui, cache, text, (width - 32.0).max(0.0), tick));
+    ui.push_id(id, |ui| markdown_content(ui, cache, text, (width - 32.0).max(0.0), asks));
     pad_code(ui, chips);
 }
 
+const CLAUDE_MARK: &str = "\u{f8a0}";
 const CHIP_MARK: Color32 = Color32::from_black_alpha(1);
 
 fn pad_code(ui: &Ui, slot: egui::layers::ShapeIdx) {
@@ -4386,7 +4859,8 @@ fn code_chips(clipped: &egui::epaint::ClippedShape) -> Vec<egui::Shape> {
     let egui::Shape::Text(text) = &clipped.shape else { return Vec::new() };
     if text.fallback_color == p().link {
         return text.galley.rows.iter().filter_map(|row| {
-            let area = row.glyphs.iter().fold(egui::Rect::NOTHING, |area, glyph| area.union(glyph.logical_rect()));
+            let words = row.glyphs.iter().skip_while(|glyph| glyph.chr == ' ' || ('\u{e000}'..='\u{f8ff}').contains(&glyph.chr));
+            let area = words.fold(egui::Rect::NOTHING, |area, glyph| area.union(glyph.logical_rect()));
             let area = area.translate(text.pos.to_vec2() + row.pos.to_vec2()).intersect(clipped.clip_rect);
             area.is_positive().then(|| egui::Shape::hline(area.x_range(), area.bottom() - 1.5, Stroke::new(1.0, p().faint)))
         }).collect();
@@ -4405,12 +4879,58 @@ fn code_chips(clipped: &egui::epaint::ClippedShape) -> Vec<egui::Shape> {
     chips
 }
 
+fn link_icon(url: &str) -> Option<RichText> {
+    let (glyph, color) = match link_site(url)? {
+        Site::GitHub => (icon::GITHUB_LOGO, p().text),
+        Site::Claude => (CLAUDE_MARK, provider_color(Provider::Claude)),
+        Site::Web => (icon::GLOBE, p().muted),
+    };
+    Some(RichText::new(glyph).family(egui::FontFamily::Name("icons".into())).color(color))
+}
+
+#[derive(Debug, PartialEq)]
+enum Site {
+    GitHub,
+    Claude,
+    Web,
+}
+
+fn link_site(url: &str) -> Option<Site> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+    Some(match host.as_str() {
+        "github.com" => Site::GitHub,
+        "claude.ai" | "claude.com" => Site::Claude,
+        _ if !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') => Site::Web,
+        _ if host.ends_with(".github.com") => Site::GitHub,
+        _ if host.ends_with(".claude.com") => Site::Claude,
+        _ => Site::Web,
+    })
+}
+
+fn address_end(text: &str) -> usize {
+    let mut open = vec![];
+    let end = text.char_indices().find(|&(at, c)| match c {
+        '(' => {
+            open.push(at);
+            false
+        }
+        ')' => open.pop().is_none(),
+        _ => c.is_whitespace() || "[]<>\"'".contains(c),
+    });
+    let end = end.map_or(text.len(), |(at, _)| at);
+    open.first().copied().unwrap_or(end)
+}
+
 fn github_links(text: &str) -> std::borrow::Cow<'_, str> {
     const HOST: &str = "https://github.com/";
-    if !text.contains(HOST) {
+    let next = |text: &str| [text.find("https://"), text.find("http://")].into_iter().flatten().min();
+    if next(text).is_none() {
         return text.into();
     }
-    let logo = icon::GITHUB_LOGO;
     let mut out = String::with_capacity(text.len() + 64);
     for (index, part) in text.split('`').enumerate() {
         if index > 0 {
@@ -4421,13 +4941,14 @@ fn github_links(text: &str) -> std::borrow::Cow<'_, str> {
             continue;
         }
         let mut rest = part;
-        while let Some(at) = rest.find(HOST) {
+        while let Some(at) = next(rest) {
             out.push_str(&rest[..at]);
             let tail = &rest[at..];
-            let end = tail.find(|c: char| c.is_whitespace() || "()[]<>\"'".contains(c)).unwrap_or(tail.len());
-            let url = tail[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_']);
+            let url = tail[..address_end(tail)].trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_']);
             rest = &tail[url.len()..];
-            let mut path = url[HOST.len()..].split(['/', '#']);
+            let named = out.ends_with("](") || out.ends_with('[') || out.ends_with(|c: char| c.is_alphanumeric() || "=\"'".contains(c));
+            let site = url.split_once("://").is_some_and(|(_, host)| host.starts_with(|c: char| c.is_alphanumeric()));
+            let mut path = url.strip_prefix(HOST).unwrap_or_default().split(['/', '#']);
             let (owner, repo, kind) = (path.next(), path.next(), path.next());
             let number = path.next().filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
             if keeps_its_url(&out) {
@@ -4435,22 +4956,20 @@ fn github_links(text: &str) -> std::borrow::Cow<'_, str> {
                 continue;
             }
             let (Some(owner), Some(repo), Some("pull" | "issues"), Some(number)) = (owner, repo, kind, number) else {
-                out.push_str(url);
+                let line = &out[out.rfind('\n').map_or(0, |at| at + 1)..];
+                let label = line.rfind('[').is_some_and(|open| !line[open..].contains(']')) && rest.lines().next().is_some_and(|rest| rest.contains("]("));
+                let bare = site && !named && !label && !out.ends_with('<');
+                out.push_str(&if bare { format!("<{url}>") } else { url.to_owned() });
                 continue;
             };
-            if out.ends_with("](") {
-                if let Some(label) = out.rfind('[') {
-                    out.insert_str(label + 1, &format!("{logo} "));
-                }
-                out.push_str(url);
-            } else if out.ends_with('[') {
+            if named {
                 out.push_str(url);
             } else {
                 if out.ends_with('<') && rest.starts_with('>') {
                     out.pop();
                     rest = &rest[1..];
                 }
-                out.push_str(&format!("[{logo} {owner}/{repo}#{number}]({url})"));
+                out.push_str(&format!("[{owner}/{repo}#{number}]({url})"));
             }
         }
         out.push_str(rest);
@@ -4527,7 +5046,6 @@ mod tests {
             "Continuing with Claude",
             "Continuing with Codex",
             "Continuing with Antigravity",
-            "Next turn uses sonnet · default effort",
             "Claude hit its usage limit, so this task moved to AGY",
         ] {
             assert!(model_switch_notice(notice), "{notice}");
@@ -4540,7 +5058,7 @@ mod tests {
         })).unwrap();
         thread.items = vec![
             Item::new(Kind::Notice, "Provider disconnected"),
-            Item::new(Kind::Notice, "Next turn uses sonnet · default effort"),
+            Item::new(Kind::Notice, "Continuing with Codex"),
         ];
         let _ = egui::Context::default().run_ui(Default::default(), |ui| {
             assert_eq!(composer::shown_failure(ui, &thread).map(|i| i.text.as_str()), Some("Provider disconnected"));
@@ -4594,16 +5112,92 @@ mod tests {
     }
 
     #[test]
-    fn github_pull_links_get_the_logo_and_code_is_left_alone() {
-        let logo = icon::GITHUB_LOGO;
+    fn only_a_sites_exact_host_gets_its_mark() {
+        for url in ["https://github.com/o/r", "HTTPS://GitHub.com", "http://docs.github.com/en?x=1"] {
+            assert_eq!(link_site(url), Some(Site::GitHub), "{url}");
+        }
+        for url in ["https://claude.ai/public/artifacts/1", "https://claude.com", "https://docs.claude.com/#a"] {
+            assert_eq!(link_site(url), Some(Site::Claude), "{url}");
+        }
+        for url in [
+            "https://github.com.evil.io/o/r",
+            "https://github.com@evil.io",
+            "https://evil.io\\@github.com",
+            "https://evil.io\\.github.com",
+            "https://evil.io%2f.github.com",
+            "https://evilgithub.com",
+            "https://someone.github.io",
+            "https://x.claude.ai",
+            "http://localhost:3000",
+        ] {
+            assert_eq!(link_site(url), Some(Site::Web), "{url}");
+        }
+        for url in ["src/main.rs", "mailto:a@github.com", "#part", "file://github.com/a", ""] {
+            assert_eq!(link_site(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn replies_keep_one_item_per_line() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        let output = ctx.run_ui(Default::default(), |ui| markdown(ui, &mut cache, "reply", "one\ntwo", p().text, false));
+        let mut shapes: Vec<&egui::Shape> = output.shapes.iter().map(|s| &s.shape).collect();
+        let mut at = HashMap::new();
+        while let Some(shape) = shapes.pop() {
+            match shape {
+                egui::Shape::Vec(more) => shapes.extend(more),
+                egui::Shape::Text(text) => {
+                    at.insert(text.galley.text().trim().to_string(), text.visual_bounding_rect());
+                }
+                _ => {}
+            }
+        }
+        assert!(at["two"].top() >= at["one"].bottom(), "{at:?}");
+    }
+
+    #[test]
+    fn replies_mark_links_but_not_code_or_pictures() {
+        let shown = |text: &str| {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut cache = egui_commonmark::CommonMarkCache::default();
+            let mut found = String::new();
+            for _ in 0..2 {
+                let output = ctx.run_ui(Default::default(), |ui| markdown(ui, &mut cache, "reply", text, p().text, false));
+                found.clear();
+                let mut shapes: Vec<&egui::Shape> = output.shapes.iter().map(|s| &s.shape).collect();
+                while let Some(shape) = shapes.pop() {
+                    match shape {
+                        egui::Shape::Vec(more) => shapes.extend(more),
+                        egui::Shape::Text(text) => found.push_str(text.galley.text()),
+                        _ => {}
+                    }
+                }
+            }
+            [CLAUDE_MARK, icon::GITHUB_LOGO, icon::GLOBE].map(|mark| found.matches(mark).count())
+        };
+        assert_eq!(shown("[a](https://claude.ai/x) [b](https://github.com/o/r) [c][1]\n\n[1]: https://example.com"), [1, 1, 1]);
+        assert_eq!(shown("`[a](https://claude.ai/x)` [b](src/a.rs)\n\n```\n[c](https://github.com/o)\n```"), [0, 0, 0]);
+    }
+
+    #[test]
+    fn github_pull_links_get_short_names_and_code_is_left_alone() {
         let url = "https://github.com/o/r/pull/19";
-        assert_eq!(github_links(&format!("See {url}.")), format!("See [{logo} o/r#19]({url})."));
-        assert_eq!(github_links(&format!("<{url}>")), format!("[{logo} o/r#19]({url})"));
-        assert_eq!(github_links(&format!("[the fix]({url})")), format!("[{logo} the fix]({url})"));
-        assert_eq!(github_links(&format!("[{url}]({url})")), format!("[{logo} {url}]({url})"));
+        assert_eq!(github_links(&format!("See {url}.")), format!("See [o/r#19]({url})."));
+        assert_eq!(github_links(&format!("<{url}>")), format!("[o/r#19]({url})"));
+        assert_eq!(github_links(&format!("[the fix]({url})")), format!("[the fix]({url})"));
+        assert_eq!(github_links(&format!("[{url}]({url})")), format!("[{url}]({url})"));
+        assert_eq!(github_links("Open https://example.com/a?b=1&c=(2), or http://localhost:3000."), "Open <https://example.com/a?b=1&c=(2)>, or <http://localhost:3000>.");
+        assert_eq!(github_links("(see https://a.org/Rust_(language)) or https://a.org/x(y z"), "(see <https://a.org/Rust_(language)>) or <https://a.org/x>(y z");
+        assert_eq!(github_links("**https://github.com/o/r/tree/main**"), "**<https://github.com/o/r/tree/main>**");
         for same in [
             "`https://github.com/o/r/pull/19`",
-            "https://github.com/o/r/tree/main",
+            "[docs](https://example.com) and [https://example.com](https://example.com)",
+            "[see https://example.com for more](https://example.com)",
+            "<https://example.com> and <a href=\"https://example.com\">",
+            "https:// is a scheme",
             "plain text",
             "[1]: https://github.com/o/r/pull/19",
             "    curl https://github.com/o/r/pull/19",
@@ -4635,13 +5229,45 @@ mod tests {
     }
 
     #[test]
+    fn formulas_stand_alone_and_prices_stay_text() {
+        let split = |text: &str| -> Vec<(bool, String)> {
+            markdown_blocks(text, true).iter().map(|block| match block {
+                MarkdownBlock::Code("math", source, closed) => (*closed, source.to_string()),
+                MarkdownBlock::Code(_, source, _) => (false, format!("code:{source}")),
+                MarkdownBlock::Text(text) => (false, format!("text:{}", text.trim())),
+                MarkdownBlock::Table(_) => (false, "table".into()),
+            }).collect()
+        };
+        let own = |text: &str| (false, format!("text:{text}"));
+        let formula = |text: &str| (true, text.to_string());
+        assert_eq!(split("Rank:\n$$\nS = \\frac{v}{m}\n$$\nwhere"), [own("Rank:"), formula("S = \\frac{v}{m}"), own("where")]);
+        assert_eq!(split("$$x$$\n\\[y\\]"), [formula("x"), formula("y")]);
+        assert_eq!(split("\\[\na \\\\\nb\n\\]"), [formula("a \\\\\nb")]);
+        assert_eq!(split("$$\nx ="), [(false, "x =".to_string())]);
+        assert_eq!(split("```\n$$\nx\n$$\n```"), [(false, "code:$$\nx\n$$".to_string())]);
+        for text in ["It costs $5 and $10", "Set $HOME", "$$x$$ is the score", "$$\n\nx\n$$", "$$$ a lot", "\\[1\\] Smith", "$$"] {
+            assert_eq!(split(text), [own(text)], "{text}");
+        }
+        assert!(matches!(markdown_blocks("$$x$$", false).as_slice(), [MarkdownBlock::Text("$$x$$")]));
+    }
+
+    #[test]
+    fn short_table_columns_keep_their_width_and_long_ones_share_the_rest() {
+        assert_eq!(fit_columns(&[80.0, 120.0], 600.0), [80.0, 120.0]);
+        assert_eq!(fit_columns(&[80.0, 900.0, 700.0], 600.0), [80.0, 260.0, 260.0]);
+        assert!(fit_columns(&[400.0; 10], 300.0).iter().all(|&width| width == TABLE_MIN));
+        assert_eq!(bare_cell("**Bold** `code` and [a link](https://example.com/a)"), "Bold code and a link");
+        assert_eq!(bare_cell("](["), "]([");
+    }
+
+    #[test]
     fn splits_pipe_tables_without_splitting_fenced_code() {
         let code = "Intro\n\n````md\n```\n| fake |\n| --- |\n````\n\n";
         let first = "| **Name** | `Value` |\n| :--- | ---: |\n| a\\|b | [link](https://example.com) |\n";
         let second = "| Only |\n| --- |\nText row\n";
         let text = format!("{code}{first}\nBetween\n\n{second}\nAfter");
-        let blocks = markdown_blocks(&text);
-        let [MarkdownBlock::Text(before), MarkdownBlock::Code(_, body), MarkdownBlock::Table(first), MarkdownBlock::Text(between),
+        let blocks = markdown_blocks(&text, true);
+        let [MarkdownBlock::Text(before), MarkdownBlock::Code(_, body, true), MarkdownBlock::Table(first), MarkdownBlock::Text(between),
             MarkdownBlock::Table(second), MarkdownBlock::Text(after)] = blocks.as_slice() else {
             panic!("expected alternating text and tables");
         };
@@ -4653,7 +5279,7 @@ mod tests {
         assert_eq!(second[0], ["Only"]);
         assert_eq!(second[1], ["Text row"]);
         assert_eq!(after.trim(), "After");
-        assert!(matches!(markdown_blocks("| A | B |\n| --- |").as_slice(), [MarkdownBlock::Text(_)]));
+        assert!(matches!(markdown_blocks("| A | B |\n| --- |", true).as_slice(), [MarkdownBlock::Text(_)]));
     }
 
     #[test]
@@ -4799,7 +5425,7 @@ mod tests {
         app.details = true;
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(320.0);
-            app.tool_row(ui, thread.provider, &thread.items[0], true, None);
+            app.tool_row(ui, thread.provider, &thread.items[0], true, None, None);
         });
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(t) if t.galley.text() == &command[2..] && !t.galley.elided
@@ -4917,6 +5543,43 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_command_shows_its_time_and_last_lines_until_it_ends() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Codex, "default", None);
+        let mut thread = app.core.lock().thread(&id).unwrap().clone();
+        thread.status = Status::Running;
+        let step = |secs: u64, output: bool| {
+            let mut item = Item::new(Kind::Tool, "$ npm run rank");
+            item.done = false;
+            let since = Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
+            item.running = Some(crate::state::Running { since, output });
+            item.detail = "one\ntwo\nthree\nfour\n".into();
+            item
+        };
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut shown = |thread: &Thread| {
+            let output = ctx.run_ui(Default::default(), |ui| app.transcript(ui, thread));
+            let texts = |needle: &str| output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == needle));
+            ["1m 12s", "one", "two", "three", "four"].map(texts)
+        };
+        thread.items = vec![step(72, true)];
+        assert_eq!(shown(&thread), [true, false, true, true, true]);
+        thread.items = vec![step(72, false)];
+        assert_eq!(shown(&thread), [true, false, false, false, false]);
+        thread.items = vec![step(0, true)];
+        assert_eq!(shown(&thread), [false; 5]);
+        thread.items = vec![Item::new(Kind::Tool, "Read a.rs"), Item::new(Kind::Tool, "Read b.rs"), step(72, true)];
+        assert_eq!(shown(&thread), [true, false, true, true, true], "shown under a folded group");
+        thread.items[2].done = true;
+        assert_eq!(shown(&thread), [false; 5]);
+    }
+
+    #[test]
     fn expanded_diff_reveals_lines_after_the_preview() {
         let dir = crate::core::tests::TestDir::new();
         let store = crate::store::Store::open(dir.0.clone());
@@ -4928,7 +5591,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         for expected in [false, true, false] {
-            let output = ctx.run_ui(Default::default(), |ui| app.tool_row(ui, Provider::Claude, &tool, true, None));
+            let output = ctx.run_ui(Default::default(), |ui| app.tool_row(ui, Provider::Claude, &tool, true, None, None));
             assert_eq!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "+last")), expected);
             app.toggle_expanded(&format!("tool-diff:{}", tool.id), true);
         }
@@ -5240,6 +5903,44 @@ mod tests {
         }
         step(&mut app, Some(true), 1, 2.0);
         assert_eq!(step(&mut app, Some(true), 1, 0.0).0.as_ref(), Some(&asks[1]), "a second press before the scroll settles still advances");
+    }
+
+    #[test]
+    fn a_chat_found_by_its_words_opens_on_that_message() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&dir.0.to_string_lossy());
+        let id = app.core.new_thread(&project, Provider::Claude, "default", None);
+        app.core.edit(&id, |t| {
+            for n in 0..30 {
+                t.items.push(Item::new(Kind::Assistant, if n == 4 || n == 9 { "a zebra".to_string() } else { "words\n\n".repeat(20) }));
+            }
+        });
+        let wanted = app.core.lock().thread(&id).unwrap().items[9].id.clone();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let frames = |app: &mut App, from: u32| {
+            for n in from..from + 60 {
+                let input = egui::RawInput { time: Some(f64::from(n) / 60.0), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0))), ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| app.main(ui, false));
+                });
+            }
+        };
+        let landed = |app: &App| {
+            let find = app.find.as_ref().unwrap();
+            (find.query.clone(), find.at, find.wanted.clone(), ctx.data(|d| d.get_temp::<(String, f64)>(egui::Id::new(FIND_HIT))).map(|(id, _)| id))
+        };
+        app.open_thread(project, id.clone());
+        app.find_next = Some((id.clone(), "zebra".into(), wanted.clone()));
+        frames(&mut app, 0);
+        assert_eq!(landed(&app), ("zebra".into(), 1, None, Some(wanted)));
+        app.find_next = Some((id, "zebra".into(), "rewound".into()));
+        frames(&mut app, 60);
+        assert_eq!(landed(&app).1, 0);
+        assert!(landed(&app).2.is_none());
     }
 
     #[test]
@@ -5652,7 +6353,9 @@ mod tests {
         let mut app = App::new(core, lock, Default::default());
         app.project = Some(project);
         let blank = app.core.new_thread(app.project.as_ref().unwrap(), Provider::Claude, "default", None);
-        for (thread, height) in [(None, 450.0), (Some(blank), 330.0)] {
+        let forked = app.core.new_thread(app.project.as_ref().unwrap(), Provider::Claude, "default", None);
+        app.core.update(|st| st.thread_mut(&forked).unwrap().inherited = Some("Requests so far".into()));
+        for (thread, height, says) in [(None, 450.0, "What should we build"), (Some(blank), 330.0, ""), (Some(forked), 450.0, "What next?")] {
             app.thread = thread;
             app.sync_draft();
             let ctx = egui::Context::default();
@@ -5666,7 +6369,7 @@ mod tests {
             }
             let shows = |text: &str| out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
                 if t.galley.text().starts_with(text) && s.clip_rect.contains_rect(t.visual_bounding_rect())));
-            assert!(height < 400.0 || shows("What should we build"));
+            assert!(says.is_empty() || shows(says), "{says}");
             assert!(!shows("Jump to latest"));
         }
     }
@@ -5714,7 +6417,7 @@ mod tests {
         assert_eq!(app.thread.as_deref(), Some(source.as_str()), "a side chat never opens as a thread of its own");
         assert!(app.editor.tab == changes::RightTab::SideChat && app.show_changes);
         assert_eq!(app.side_chat_on_screen().as_deref(), Some(side.as_str()));
-        assert!(app.on_screen(&side, Some(&side)));
+        assert!(app.showing(&side));
         app.editor.tab = changes::RightTab::Changes;
         assert!(app.side_chat_on_screen().is_none());
 
@@ -6062,6 +6765,20 @@ mod tests {
 
         first_run_click(&mut app, &ctx, size, "first-run-open");
         assert!(app.import.is_some());
+    }
+
+    #[test]
+    fn first_run_can_ask_without_a_project() {
+        let dir = crate::core::tests::TestDir::new();
+        let mut app = first_run_app(&dir);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let size = egui::vec2(940.0, 900.0);
+        first_run_frame(&mut app, &ctx, size, vec![]);
+        first_run_click(&mut app, &ctx, size, "first-run-ask");
+        assert!(app.project.as_deref() == Some("") && app.composing);
+        first_run_frame(&mut app, &ctx, size, vec![]);
+        assert!(app.hot.contains_key("project-picker") && app.no_project());
     }
 
     #[test]

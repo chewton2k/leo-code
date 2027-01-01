@@ -5,6 +5,8 @@ on:
     secrets:
       LEO_UPDATE_KEY:
         required: true
+      LEO_SIGN_CERT:
+        required: true
   workflow_dispatch:
 
 permissions:
@@ -17,6 +19,7 @@ concurrency:
 env:
   TARGET: aarch64-apple-darwin
   ASSET: leo-aarch64-apple-darwin.app.tar.gz
+  SIGN_CERT_SHA1: 998CA1F5BC16127B8C2D7E0E92609D15DDA54A8B
 
 jobs:
   release:
@@ -57,6 +60,26 @@ jobs:
             exit 1
           fi
           echo "LEO_OPENSSL=$openssl" >> "$GITHUB_ENV"
+      - name: Load the app signing certificate
+        if: steps.plan.outputs.version != ''
+        env:
+          LEO_SIGN_CERT: ${{ secrets.LEO_SIGN_CERT }}
+        run: |
+          umask 077
+          keychain="$RUNNER_TEMP/leo-sign.keychain-db"
+          password=$(openssl rand -hex 24)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$LEO_SIGN_CERT" | base64 --decode > "$RUNNER_TEMP/leo-sign.p12"
+          security import "$RUNNER_TEMP/leo-sign.p12" -k "$keychain" -P leo -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/leo-sign.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          if ! security find-identity -p codesigning "$keychain" | grep -q "$SIGN_CERT_SHA1"; then
+            echo '::error::LEO_SIGN_CERT does not hold the certificate named by SIGN_CERT_SHA1.'
+            exit 1
+          fi
+          echo "LEO_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
       - id: bump
         name: Push the version bump
         if: steps.plan.outputs.version != ''
@@ -114,7 +137,7 @@ jobs:
           scripts/build-tailnet.sh
           scripts/bundle-macos.sh "target/$TARGET/release/leo-code"
           test -x "target/Leo Code.app/Contents/MacOS/leo-tailnet"
-          codesign --force --deep --sign - "target/Leo Code.app"
+          codesign --force --deep --sign "$SIGN_CERT_SHA1" --keychain "$LEO_KEYCHAIN" "target/Leo Code.app"
           codesign --verify --deep --strict "target/Leo Code.app"
           tar -czf "dist/$ASSET" -C target "Leo Code.app"
           cp scripts/install.sh dist/install.sh
@@ -122,7 +145,7 @@ jobs:
         if: steps.bump.outputs.sha != ''
         run: |
           LEO_APPLICATIONS_DIR="$RUNNER_TEMP/Applications" LEO_INSTALL_ARCHIVE="dist/$ASSET" sh dist/install.sh
-          codesign --verify --deep --strict "$RUNNER_TEMP/Applications/Leo Code.app"
+          codesign --verify --deep --strict -R="identifier \"$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$RUNNER_TEMP/Applications/Leo Code.app/Contents/Info.plist")\" and certificate leaf = H\"$SIGN_CERT_SHA1\"" "$RUNNER_TEMP/Applications/Leo Code.app"
       - name: Smoke test the installed app
         if: steps.bump.outputs.sha != ''
         run: python3 scripts/smoke-macos.py "$RUNNER_TEMP/Applications/Leo Code.app"
@@ -137,9 +160,11 @@ jobs:
           "$LEO_OPENSSL" pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/leo-update-key.pem" \
             -in "dist/$ASSET" -out "$RUNNER_TEMP/leo-update.sig"
           python3 scripts/desktop-release.py manifest "$VERSION" "$ASSET" "$RUNNER_TEMP/leo-update.sig"
-      - name: Remove the updater signing key
+      - name: Remove the signing keys
         if: always()
-        run: rm -f "$RUNNER_TEMP/leo-update-key.pem" "$RUNNER_TEMP/leo-update.sig"
+        run: |
+          rm -f "$RUNNER_TEMP/leo-update-key.pem" "$RUNNER_TEMP/leo-update.sig" "$RUNNER_TEMP/leo-sign.p12"
+          security delete-keychain "$RUNNER_TEMP/leo-sign.keychain-db" 2> /dev/null || true
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3
         if: steps.bump.outputs.sha != ''
         with:

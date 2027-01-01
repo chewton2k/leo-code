@@ -74,3 +74,4 @@ jobs:
     uses: ./.github/workflows/release.yml
     secrets:
       LEO_UPDATE_KEY: ${{ secrets.LEO_UPDATE_KEY }}
+      LEO_SIGN_CERT: ${{ secrets.LEO_SIGN_CERT }}

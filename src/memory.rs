@@ -4,6 +4,7 @@
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -165,8 +166,9 @@ fn parse_span(text: &str, notes: usize) -> Result<(usize, usize), String> {
 
 fn one_line(text: &str) -> Result<String, String> {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.is_empty() || text.chars().count() > NOTE_CHARS {
-        return Err(format!("write one line of 1 to {NOTE_CHARS} characters"));
+    let length = text.chars().count();
+    if !(1..=NOTE_CHARS).contains(&length) {
+        return Err(format!("write one line of 1 to {NOTE_CHARS} characters; this has {length}"));
     }
     if looks_secret(&text) {
         return Err("refused to store content that looks like a secret or private key".into());
@@ -400,33 +402,111 @@ pub fn normalize_namespace(ns: Option<&str>) -> Result<&'static str, String> {
 
 /// Reject values carrying high-confidence secret patterns so credentials never persist in memory.
 pub fn looks_secret(text: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "-----BEGIN RSA PRIVATE KEY-----",
-        "-----BEGIN OPENSSH PRIVATE KEY-----",
-        "-----BEGIN EC PRIVATE KEY-----",
-        "-----BEGIN PRIVATE KEY-----",
-        "-----BEGIN PGP PRIVATE KEY-----",
-        "AKIA",
-        "ghp_",
-        "gho_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "AIza",
-        "sk-ant-",
-        "sk-proj-",
-    ];
-    if PREFIXES.iter().any(|p| text.contains(p)) {
+    if private_key_marker(text, "-----BEGIN ") || SECRET_STARTS.into_iter().any(|start| start != "sk-" && text.contains(start)) {
         return true;
     }
-    // Generic `sk-...` tokens (OpenAI/Anthropic-style, at least 24 chars after prefix).
-    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_')).any(|tok| {
-        tok.strip_prefix("sk-")
-            .is_some_and(|rest| rest.len() >= 24 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+        .any(|token| token.trim_start_matches('-').strip_prefix("sk-").is_some_and(|rest| rest.len() >= 24))
+}
+
+pub(crate) fn private_key_marker(text: &str, marker: &str) -> bool {
+    text.contains(marker) && (text.contains("PRIVATE KEY-----") || text.contains("PRIVATE KEY BLOCK-----"))
+}
+
+const SECRET_STARTS: [&str; 19] = [
+    "sk-ant-", "sk-proj-", "sk_live_", "rk_live_", "ghp_", "gho_", "ghs_", "ghr_", "ghu_", "github_pat_", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "AIza",
+    "AKIA", "sk-svcacct-", "sk-",
+];
+
+fn secret_start(token: &str) -> Option<&'static str> {
+    SECRET_STARTS.into_iter().find(|start| token.starts_with(start)).filter(|start| {
+        let rest = &token[start.len()..];
+        if *start == "sk-" { rest.len() >= 24 && rest.bytes().any(|b| b.is_ascii_digit()) } else { rest.len() >= 16 }
     })
+}
+
+pub fn find_secrets(text: &str) -> Vec<Range<usize>> {
+    let mut found: Vec<Range<usize>> = Vec::new();
+    let mut from = 0;
+    while let Some(at) = text[from..].find("-----BEGIN ").map(|at| from + at) {
+        from = at + 11;
+        let Some(head) = text[from..].find("-----").map(|end| from + end) else { break };
+        if text[from..head].contains('\n') || !(text[from..head].ends_with("PRIVATE KEY") || text[from..head].ends_with("PRIVATE KEY BLOCK")) {
+            continue;
+        }
+        let body = head + 5;
+        let close = text[body..].find("-----END ").and_then(|end| {
+            let tail = body + end + 9;
+            text[tail..].find("-----").map(|close| tail + close + 5)
+        });
+        let end = close.unwrap_or_else(|| text[body..].find("\n\n").map_or(text.len(), |gap| body + gap));
+        let mut runs = text[body..end].split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/' | '=')).filter(|run| !run.is_empty());
+        let long = |run: &str| run.len() >= 16;
+        if if close.is_some() { runs.any(long) } else { runs.next().is_some_and(long) } {
+            found.push(at..end);
+            from = end;
+        }
+    }
+    let blocks = found.len();
+    let mut start = 0;
+    for token in text.split_inclusive(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_')) {
+        let bare = token.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'));
+        let whole = start..start + bare.len();
+        start += token.len();
+        if secret_start(bare).is_some() && !found[..blocks].iter().any(|block| block.contains(&whole.start)) {
+            found.push(whole);
+        }
+    }
+    found.sort_by_key(|range| range.start);
+    found
+}
+
+pub fn secret_label(secret: &str) -> String {
+    secret_start(secret).map_or_else(|| "PRIVATE KEY ••••".into(), |start| format!("{}••••", start.replace('_', "-")))
+}
+
+pub fn hide_secrets(text: &str, mark: &str, kept: &impl Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for range in find_secrets(text) {
+        if !kept(&text[range.clone()]) {
+            out.push_str(&text[at..range.start]);
+            out.push_str(mark);
+            at = range.end;
+        }
+    }
+    out + &text[at..]
+}
+
+pub fn strip_secrets(text: &str, pastes: &HashMap<String, String>, mark: &str, kept: impl Fn(&str) -> bool) -> (String, HashMap<String, String>) {
+    let mut text = text.to_string();
+    let mut clean: HashMap<String, String> = HashMap::new();
+    let mut names: Vec<&String> = pastes.keys().collect();
+    names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    for name in names {
+        let full = &pastes[name];
+        let hidden = hide_secrets(full, mark, &kept);
+        if hidden == *full {
+            clean.insert(name.clone(), hidden);
+            continue;
+        }
+        let mut shown = name.clone();
+        for secret in find_secrets(full).into_iter().map(|range| &full[range]).filter(|secret| !kept(secret)) {
+            let head: String = secret.chars().take(8).collect();
+            if let Some(at) = shown.find(&head) {
+                let same: usize = shown[at..].chars().zip(secret.chars()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum();
+                shown.replace_range(at..at + same, mark);
+            }
+        }
+        let numbered = |n: usize| match shown.strip_suffix(']').filter(|_| shown.starts_with("[Pasted ")) {
+            Some(open) => format!("{open} #{n}]"),
+            None => format!("{shown} #{n}"),
+        };
+        let fresh = (2..).map(numbered).find(|name| !pastes.contains_key(name) && !clean.contains_key(name)).unwrap_or_default();
+        text = text.replace(name.as_str(), &fresh);
+        clean.insert(fresh, hidden);
+    }
+    (hide_secrets(&text, mark, &kept), clean)
 }
 
 fn clip_chars(s: &str, max: usize) -> String {
@@ -1275,6 +1355,45 @@ mod tests {
 
     fn store(dir: &TestDir) -> Store {
         Store::open(std::path::PathBuf::from(dir.file("scratch", b"")).with_file_name("data"))
+    }
+
+    #[test]
+    fn a_key_needs_its_start_and_enough_after_it() {
+        let tail = "x7Qm2LpV9aTn4RkW8sYd";
+        for start in SECRET_STARTS {
+            let key = format!("{start}{tail}{tail}");
+            let text = format!("é API_KEY={key}, then more");
+            assert!(looks_secret(&text) && looks_secret(&format!("-{key}")), "{start}");
+            assert_eq!(find_secrets(&text).into_iter().map(|r| &text[r]).collect::<Vec<_>>(), [key.as_str()]);
+            assert_eq!(hide_secrets(&text, "[key removed]", &|_| false), "é API_KEY=[key removed], then more");
+        }
+        let block = format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{tail}\nghp_{tail}\n-----END OPENSSH PRIVATE KEY-----");
+        assert_eq!(hide_secrets(&format!("a\n{block}\nb"), "-", &|_| false), "a\n-\nb");
+        assert_eq!(hide_secrets(&format!("-----BEGIN PRIVATE KEY-----\n{tail}\n\nrest"), "-", &|_| false), "-\n\nrest");
+        for plain in [
+            "9f2c41d7be03a58c6614f0e2", "123e4567-e89b-12d3-a456-426614174000", "ghp_ tokens", "AKIA", "risk-management-plan-for-2026-and-later",
+            "-----BEGIN PUBLIC KEY-----", "a -----BEGIN PRIVATE KEY----- line starts one", "",
+        ] {
+            assert!(find_secrets(plain).is_empty(), "{plain}");
+        }
+        assert_eq!(secret_label(&format!("sk_live_{tail}")), "sk-live-••••");
+    }
+
+    #[test]
+    fn keys_leave_the_text_its_chips_and_their_names() {
+        let key = "ghp_x7Qm2LpV9aTn4RkW8sYd";
+        let pastes: HashMap<String, String> = [
+            ("[Pasted 42 lines]".to_string(), format!("A={key}\nB=1")),
+            ("\" T=ghp_x7Qm2LpV9a…".to_string(), format!("> T={key}")),
+            ("[Pasted 9 lines]".to_string(), "plain".to_string()),
+        ].into();
+        let text = format!("[Pasted 42 lines] \" T=ghp_x7Qm2LpV9a… [Pasted 9 lines] {key}");
+        let (clean, chips) = strip_secrets(&text, &pastes, "[gone]", |_| false);
+        assert_eq!(clean, "[Pasted 42 lines #2] \" T=[gone]… #2 [Pasted 9 lines] [gone]");
+        assert_eq!(chips["[Pasted 42 lines #2]"], "A=[gone]\nB=1");
+        assert_eq!(chips["\" T=[gone]… #2"], "> T=[gone]");
+        assert_eq!(chips["[Pasted 9 lines]"], "plain");
+        assert_eq!(strip_secrets(&text, &pastes, "[gone]", |secret| secret == key), (text.clone(), pastes));
     }
 
     #[test]
