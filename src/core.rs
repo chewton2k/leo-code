@@ -145,6 +145,16 @@ pub(crate) fn still_working(st: &State) -> HashSet<&str> {
     .collect()
 }
 
+pub(crate) fn agents_at_work(st: &State) -> usize {
+    let held = still_working(st);
+    st.threads.iter()
+        .filter(|t| t.busy() || held.contains(t.id.as_str()))
+        .filter_map(|t| std::iter::successors(Some(t), |t| st.thread(t.parent.as_deref()?)).last())
+        .map(|lead| lead.id.as_str())
+        .collect::<HashSet<_>>()
+        .len()
+}
+
 pub(crate) fn ended_by_person(t: &Thread) -> bool {
     t.last_turn_stopped || t.items.last().is_some_and(|i| i.kind == Kind::Notice && i.text == MEASUREMENT_CANCELLED)
 }

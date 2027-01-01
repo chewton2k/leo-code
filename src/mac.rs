@@ -59,6 +59,61 @@ mod imp {
         }
     }
 
+    type AskToQuit = Box<dyn Fn() -> bool + Send + Sync>;
+
+    static ASK_TO_QUIT: std::sync::OnceLock<AskToQuit> = std::sync::OnceLock::new();
+
+    pub fn watch_quit(ask: impl Fn() -> bool + Send + Sync + 'static) {
+        use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+        type ShouldTerminate = extern "C" fn(&AnyObject, Sel, *mut AnyObject) -> usize;
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        if ASK_TO_QUIT.set(Box::new(ask)).is_err() {
+            return;
+        }
+        let app = NSApplication::sharedApplication(mtm);
+        unsafe {
+            let Some(delegate) = app.delegate() else { return };
+            let class: &AnyClass = objc2::msg_send![&*delegate, class];
+            let imp = std::mem::transmute::<ShouldTerminate, Imp>(should_terminate);
+            let class = std::ptr::from_ref(class).cast_mut().cast();
+            objc2::ffi::class_addMethod(class, objc2::sel!(applicationShouldTerminate:).as_ptr(), Some(imp), c"Q@:@".as_ptr());
+            app.setDelegate(None);
+            app.setDelegate(Some(&delegate));
+        }
+    }
+
+    extern "C" fn should_terminate(_: &objc2::runtime::AnyObject, _: objc2::runtime::Sel, _: *mut objc2::runtime::AnyObject) -> usize {
+        let stays = !mac_is_closing() && ASK_TO_QUIT.get().is_some_and(|ask| ask());
+        usize::from(!stays)
+    }
+
+    fn mac_is_closing() -> bool {
+        use objc2::rc::Retained;
+        use objc2::runtime::AnyObject;
+        use objc2::{class, msg_send_id};
+        let reason = u32::from_be_bytes(*b"why?");
+        unsafe {
+            let manager: Retained<AnyObject> = msg_send_id![class!(NSAppleEventManager), sharedAppleEventManager];
+            let event: Option<Retained<AnyObject>> = msg_send_id![&*manager, currentAppleEvent];
+            let Some(event) = event else { return false };
+            let attribute: Option<Retained<AnyObject>> = msg_send_id![&*event, attributeDescriptorForKeyword: reason];
+            let param: Option<Retained<AnyObject>> = msg_send_id![&*event, paramDescriptorForKeyword: reason];
+            attribute.or(param).is_some()
+        }
+    }
+
+    pub fn come_forward() {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let app = NSApplication::sharedApplication(mtm);
+        unsafe { app.unhide(None) };
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        if let Some(window) = unsafe { app.windows().firstObject() } {
+            unsafe { window.deminiaturize(None) };
+            window.makeKeyAndOrderFront(None);
+        }
+    }
+
     /// Cmd+V that egui cannot see: a file copied in Finder or an image on the pasteboard. `on`
     /// returns true when it took the paste, and then the key press stops here.
     pub fn watch_paste(on: impl Fn(super::Pasted) -> bool + 'static) {
@@ -535,6 +590,8 @@ mod imp {
         None
     }
     pub fn clear_native_quit_shortcut() {}
+    pub fn watch_quit(_: impl Fn() -> bool + Send + Sync + 'static) {}
+    pub fn come_forward() {}
     pub fn watch_paste(_: impl Fn(super::Pasted) -> bool + 'static) {}
     pub fn watch_clicks(_: impl Fn() + 'static) {}
     pub fn watch_page_keys() {}

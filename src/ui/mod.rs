@@ -96,6 +96,11 @@ struct UpdateWatch {
     state: UpdateState,
 }
 
+enum Leaving {
+    Quit,
+    Restart(PathBuf),
+}
+
 #[derive(Default)]
 struct QuitShortcut {
     last_press: Option<Instant>,
@@ -295,6 +300,7 @@ pub struct App {
     git_history: git_history::GitHistory,
     repos: repos::Repos,
     quitting: bool,
+    leaving: Option<Leaving>,
     quit_shortcut: QuitShortcut,
     first_frame: bool,
     /// What the last frame showed, and the thread picked since then that is still loading.
@@ -576,6 +582,7 @@ impl App {
             git_history: Default::default(),
             repos: Default::default(),
             quitting: false,
+            leaving: None,
             quit_shortcut: QuitShortcut::default(),
             first_frame: true,
             viewed: None,
@@ -1251,8 +1258,11 @@ impl App {
         let remaining = self.quit_shortcut.hold_remaining(now, held);
         if double_press || remaining == Some(Duration::ZERO) {
             self.quit_shortcut = QuitShortcut::default();
-            self.quitting = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if self.leaving.is_some() {
+                self.leave(ctx, Leaving::Quit);
+            } else {
+                self.ask_to_leave(ctx, Leaving::Quit);
+            }
         } else {
             if presses > 0 {
                 self.toast_quit_shortcut();
@@ -1639,6 +1649,9 @@ impl eframe::App for App {
         if self.driver.as_ref().is_some_and(|d| !d.done) {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        if ctx.data_mut(|d| d.remove_temp::<bool>(quit_asked())).is_some() {
+            self.ask_to_leave(ctx, Leaving::Quit);
+        }
         self.check_quit_shortcut(ctx);
         self.core.terminals.attach(ctx);
         self.reap_shells();
@@ -1823,6 +1836,8 @@ impl eframe::App for App {
         self.selection_bar_ui(&ctx);
         self.shortcuts_overlay(&ctx);
         self.draw_toasts(&ctx);
+        self.leave_dialog(&ctx);
+        linger(&ctx, egui::Id::new(LEAVE_DIALOG));
         self.media_viewer_ui(&ctx);
         self.preview.settle(&ctx);
         self.navigate(&ctx, stage);
@@ -1930,9 +1945,63 @@ impl App {
     }
 
     fn restart_into(&mut self, ctx: &egui::Context, bundle: PathBuf) {
-        *self.restart.lock().unwrap() = Some(bundle);
+        self.ask_to_leave(ctx, Leaving::Restart(bundle));
+    }
+
+    fn ask_to_leave(&mut self, ctx: &egui::Context, how: Leaving) {
+        if crate::core::agents_at_work(&self.core.lock()) == 0 {
+            self.leave(ctx, how);
+        } else {
+            self.leaving = Some(how);
+            crate::mac::come_forward();
+            ctx.request_repaint();
+        }
+    }
+
+    fn leave(&mut self, ctx: &egui::Context, how: Leaving) {
+        if let Leaving::Restart(bundle) = how {
+            *self.restart.lock().unwrap() = Some(bundle);
+        }
+        self.leaving = None;
         self.quitting = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn leave_dialog(&mut self, ctx: &egui::Context) {
+        let Some(how) = &self.leaving else { return };
+        let count = crate::core::agents_at_work(&self.core.lock());
+        if count == 0 {
+            self.leaving = None;
+            return;
+        }
+        let (title, they) = if count == 1 { ("1 agent is still working".to_string(), "It’ll") } else { (format!("{count} agents are still working"), "They’ll") };
+        let verb = if matches!(how, Leaving::Quit) { "Quit" } else { "Restart" };
+        let modal = dialog(ctx, egui::Id::new(LEAVE_DIALOG)).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 64.0).clamp(220.0, 380.0));
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+            ui.add(egui::Label::new(RichText::new(title).font(medium(16.0)).color(p().text)).wrap());
+            ui.add(egui::Label::new(RichText::new(format!("{they} stop if you {}.", verb.to_lowercase())).color(p().muted)).wrap());
+            ui.add_space(15.0);
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
+                let stay = ui.add(primary_button("Keep working").min_size(egui::vec2(0.0, 32.0)));
+                let go = ui.add(secondary_button(verb).min_size(egui::vec2(0.0, 32.0)));
+                if !stay.has_focus() && !go.has_focus() {
+                    stay.request_focus();
+                }
+                self.hot.insert("leave-stay", stay.rect);
+                self.hot.insert("leave-go", go.rect);
+                (stay.clicked(), go.clicked())
+            })
+            .inner
+        });
+        let (stay, go) = modal.inner;
+        if go {
+            if let Some(how) = self.leaving.take() {
+                self.leave(ctx, how);
+            }
+        } else if stay || modal.should_close() {
+            self.leaving = None;
+        }
     }
 
     fn screenshot(&mut self, ctx: &egui::Context) {
@@ -2040,6 +2109,25 @@ fn alerts_on(settings: &Settings, status: Status) -> bool {
             Status::Failed => settings.notify_failed,
             _ => settings.notify_finished,
         }
+}
+
+const LEAVE_DIALOG: &str = "leave-agents";
+
+fn quit_asked() -> egui::Id {
+    egui::Id::new("quit-asked")
+}
+
+pub fn watch_quit(ctx: &egui::Context, core: &Arc<Core>) {
+    let (ctx, core) = (ctx.clone(), Arc::downgrade(core));
+    crate::mac::watch_quit(move || {
+        let works = core.upgrade().is_some_and(|core| crate::core::agents_at_work(&core.lock()) > 0);
+        if works {
+            crate::mac::come_forward();
+            ctx.data_mut(|d| d.insert_temp(quit_asked(), true));
+            ctx.request_repaint();
+        }
+        works
+    });
 }
 
 fn clicked_notification() -> egui::Id {
@@ -2925,6 +3013,64 @@ mod tests {
         });
         assert_eq!(app.draft, "unfinished");
         assert!(app.core.lock().thread(&id).unwrap().queue.is_empty());
+    }
+
+    #[test]
+    fn quitting_asks_first_only_while_agents_work() {
+        let dir = crate::core::tests::TestDir::new();
+        let (mut app, project) = watched_app(&dir);
+        let leads = [(); 2].map(|_| app.core.new_thread(&project, Provider::Claude, "default", None));
+        let worker = app.core.new_thread(&project, Provider::Codex, "default", Some(&leads[0]));
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let out = ctx.run_ui(input, |ui| {
+                app.check_quit_shortcut(ui.ctx());
+                app.leave_dialog(ui.ctx());
+            });
+            out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect::<Vec<_>>()
+        };
+        let set = |app: &App, id: &str, status| app.core.edit(id, |t| t.status = status);
+        let open = |app: &mut App, how| {
+            app.ask_to_leave(&ctx, how);
+            frame(app, vec![]);
+            frame(app, vec![])
+        };
+        let none = egui::Modifiers::NONE;
+
+        set(&app, &leads[0], Status::Running);
+        set(&app, &worker, Status::Running);
+        let words = open(&mut app, Leaving::Quit);
+        assert!(words.iter().any(|w| w == "1 agent is still working") && words.iter().any(|w| w == "It’ll stop if you quit."), "{words:?}");
+        set(&app, &leads[1], Status::WaitingApproval);
+        assert!(frame(&mut app, vec![]).iter().any(|w| w == "2 agents are still working"));
+        for stay in [Key::Enter, Key::Escape] {
+            open(&mut app, Leaving::Quit);
+            frame(&mut app, vec![key(stay, none)]);
+            assert!(app.leaving.is_none() && !app.quitting, "{stay:?}");
+        }
+
+        let words = open(&mut app, Leaving::Restart("/tmp/new.app".into()));
+        assert!(words.iter().any(|w| w == "Restart") && app.restart.lock().unwrap().is_none(), "{words:?}");
+        for id in [&leads[0], &leads[1], &worker] {
+            set(&app, id, Status::Idle);
+        }
+        frame(&mut app, vec![]);
+        assert!(app.leaving.is_none() && !app.quitting);
+
+        set(&app, &worker, Status::Running);
+        open(&mut app, Leaving::Quit);
+        let command = egui::Modifiers { command: true, mac_cmd: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..none };
+        frame(&mut app, vec![key(Key::Q, command), key(Key::Q, command)]);
+        assert!(app.quitting);
+
+        app.quitting = false;
+        set(&app, &worker, Status::Idle);
+        app.ask_to_leave(&ctx, Leaving::Restart("/tmp/new.app".into()));
+        assert!(app.quitting && app.restart.lock().unwrap().is_some());
     }
 
     #[test]
