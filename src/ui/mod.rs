@@ -1710,6 +1710,8 @@ impl crate::driver::Host for App {
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if raw.viewport_id != egui::ViewportId::ROOT {
+            let focused = main_focus(ctx);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(MAIN_FOCUS), focused));
             return self.popout_input(ctx, raw);
         }
         self.take_popout_draft();
@@ -1733,6 +1735,7 @@ impl eframe::App for App {
         } else {
             None
         };
+        ctx.data_mut(|d| d.remove::<Option<egui::Id>>(egui::Id::new(MAIN_FOCUS)));
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -2022,7 +2025,7 @@ impl eframe::App for App {
             let data_dir = crate::store::Store::default_dir();
             crate::mac::watch_paste(move |pasted| {
                 let Some(owner) = paste_ctx.data(|d| d.get_temp::<String>(composer::draft_id())) else { return false };
-                if !paste_ctx.memory(|m| m.has_focus(composer::draft_id().with(&owner))) {
+                if main_focus(&paste_ctx) != Some(composer::draft_id().with(&owner)) {
                     return false;
                 }
                 match pasted {
@@ -2230,8 +2233,14 @@ fn first_escape(event: &egui::Event) -> bool {
     matches!(event, egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, modifiers, .. } if !modifiers.any())
 }
 
+const MAIN_FOCUS: &str = "main-focus";
+
+fn main_focus(ctx: &egui::Context) -> Option<egui::Id> {
+    ctx.data(|d| d.get_temp::<Option<egui::Id>>(egui::Id::new(MAIN_FOCUS))).unwrap_or_else(|| ctx.memory(|m| m.focused()))
+}
+
 fn focused_text_edit(ctx: &egui::Context) -> Option<egui::Id> {
-    ctx.memory(|m| m.focused()).filter(|id| egui::TextEdit::load_state(ctx, *id).is_some())
+    main_focus(ctx).filter(|id| egui::TextEdit::load_state(ctx, *id).is_some())
 }
 
 pub(crate) const SOUNDS: [(&str, &str); 4] = [("Tink", "Subtle chime"), ("Glass", "Glass"), ("Ping", "Ping"), ("Pop", "Pop")];
