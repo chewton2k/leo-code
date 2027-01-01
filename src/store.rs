@@ -406,6 +406,17 @@ impl Store {
         }
     }
 
+    pub fn save_sound(&self, ext: &str, bytes: &[u8]) -> Result<(), String> {
+        let dir = self.dir.join("sounds");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("alert.{ext}"));
+        atomic_write(&path, bytes)?;
+        for old in fs::read_dir(&dir).into_iter().flatten().flatten().filter(|old| old.path() != path) {
+            let _ = fs::remove_file(old.path());
+        }
+        Ok(())
+    }
+
     pub fn save_attachment(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
         Self::save_attachment_as(dir, bytes, "png")
     }

@@ -361,6 +361,8 @@ mod imp {
         }
     }
 
+    const UN_BANNER: usize = 1 << 4;
+
     #[link(name = "UserNotifications", kind = "framework")]
     unsafe extern "C" {}
 
@@ -392,6 +394,19 @@ mod imp {
                     (self.ivars())(thread.to_string());
                 }
                 done.call(());
+            }
+
+            #[method(userNotificationCenter:willPresentNotification:withCompletionHandler:)]
+            unsafe fn arriving(&self, _center: &objc2::runtime::AnyObject, notification: &objc2::runtime::AnyObject, show: &block2::Block<dyn Fn(usize)>) {
+                use objc2::rc::Retained;
+                use objc2::runtime::AnyObject;
+                use objc2::msg_send_id;
+                let id: Retained<NSString> = unsafe {
+                    let request: Retained<AnyObject> = msg_send_id![notification, request];
+                    msg_send_id![&*request, identifier]
+                };
+                let test = id.to_string().split_once('/').is_some_and(|(thread, _)| thread == super::TEST_ALERT);
+                show.call((if test { UN_BANNER } else { 0 },));
             }
         }
     );
@@ -542,6 +557,8 @@ mod imp {
 fn stays_in_the_page(scheme: &str) -> bool {
     ["http", "https", "about", "data", "blob", "file"].iter().any(|allowed| scheme.eq_ignore_ascii_case(allowed))
 }
+
+pub const TEST_ALERT: &str = "test-alert";
 
 /// What a Cmd+V carried that egui does not deliver.
 pub enum Pasted {

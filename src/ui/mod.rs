@@ -6,7 +6,7 @@ use crate::update::{self, Outcome};
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, Sense, Stroke, Ui};
 use egui_phosphor::regular as icon;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -185,6 +185,7 @@ pub struct App {
     project_review: Option<(String, String)>,
     review_cli: HashMap<Provider, (Instant, String, bool)>,
     review_notes: Option<(String, String, Vec<diff::DiffNote>)>,
+    sound_job: Option<Job<Option<String>>>,
     settings_search: String,
     show_shortcuts: bool,
     /// Command palette: (query, selected row) while open.
@@ -474,6 +475,7 @@ impl App {
             project_review: None,
             review_cli: Default::default(),
             review_notes: None,
+            sound_job: None,
             settings_search: String::new(),
             show_shortcuts: false,
             palette: None,
@@ -1710,6 +1712,7 @@ impl eframe::App for App {
             self.review_page = None;
         }
         self.poll_keep();
+        self.poll_sound();
         self.sync_draft();
         let was_settings = self.show_settings;
         let stop_shortcut = self.shortcuts(ui);
@@ -1969,12 +1972,58 @@ fn focused_text_edit(ctx: &egui::Context) -> Option<egui::Id> {
 
 pub(crate) const SOUNDS: [(&str, &str); 4] = [("Tink", "Subtle chime"), ("Glass", "Glass"), ("Ping", "Ping"), ("Pop", "Pop")];
 
-pub(super) fn play_sound(name: &str) {
-    let name = SOUNDS.iter().find(|(file, _)| *file == name).map_or(SOUNDS[0].0, |(file, _)| file);
-    let path = format!("/System/Library/Sounds/{name}.aiff");
-    if cfg!(all(target_os = "macos", not(test))) {
+const OWN_SOUND: &str = "custom";
+const SOUND_TYPES: [&str; 6] = ["aiff", "aif", "wav", "mp3", "m4a", "caf"];
+const SOUND_BYTES: u64 = 5 << 20;
+const SOUND_LIMIT: Duration = Duration::from_secs(10);
+
+pub(crate) fn sound_choices(settings: &Settings) -> Vec<(&'static str, &str)> {
+    let own = (!settings.sound_file.is_empty()).then_some((OWN_SOUND, settings.sound_file.as_str()));
+    SOUNDS.into_iter().chain(own).collect()
+}
+
+pub(crate) fn sound_label(settings: &Settings) -> &str {
+    sound_choices(settings).into_iter().find(|(id, _)| *id == settings.sound_name).map_or(SOUNDS[0].1, |(_, label)| label)
+}
+
+fn sound_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    SOUND_TYPES.into_iter().find(|known| ext.eq_ignore_ascii_case(known))
+}
+
+fn sound_path(settings: &Settings, data: &Path) -> PathBuf {
+    let own = sound_type(Path::new(&settings.sound_file)).filter(|_| settings.sound_name == OWN_SOUND).map(|ext| data.join("sounds").join(format!("alert.{ext}")));
+    own.filter(|path| path.is_file()).unwrap_or_else(|| {
+        let name = SOUNDS.iter().find(|(file, _)| *file == settings.sound_name).map_or(SOUNDS[0].0, |(file, _)| file);
+        format!("/System/Library/Sounds/{name}.aiff").into()
+    })
+}
+
+fn import_sound(store: &crate::store::Store, path: &Path) -> Option<String> {
+    use std::io::Read;
+    let ext = sound_type(path)?;
+    let name = path.file_name()?.to_str()?.to_string();
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(SOUND_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > SOUND_BYTES {
+        return None;
+    }
+    let (status, ..) = crate::env::run_capped(std::process::Command::new("/usr/bin/afinfo").arg(path), SOUND_LIMIT, 0).ok()?;
+    if !status.success() {
+        return None;
+    }
+    store.save_sound(ext, &bytes).ok()?;
+    Some(name)
+}
+
+pub(super) fn play_sound(settings: &Settings, data: &Path) {
+    let volume = settings.sound_volume.clamp(0.0, 1.0);
+    if volume > 0.0 && cfg!(all(target_os = "macos", not(test))) {
+        let (settings, data) = (settings.clone(), data.to_path_buf());
         std::thread::spawn(move || {
-            let _ = crate::env::run_capped(std::process::Command::new("afplay").arg(path), Duration::from_secs(10), 0);
+            let mut play = std::process::Command::new("afplay");
+            play.args(["-v", &volume.to_string()]).arg(sound_path(&settings, &data));
+            let _ = crate::env::run_capped(&mut play, SOUND_LIMIT, 0);
         });
     }
 }
@@ -2120,7 +2169,7 @@ impl App {
                 }
             }
             if sound && settings.notify_sound {
-                play_sound(&settings.sound_name);
+                play_sound(&settings, self.core.store.dir());
             }
         }
         for text in self.core.take_usage_warnings() {
@@ -2155,6 +2204,18 @@ impl App {
         self.watch_sig = Some(sig);
         self.last_pending = pending;
         pending
+    }
+
+    fn poll_sound(&mut self) {
+        let Some(done) = self.sound_job.as_ref().and_then(|job| job.lock().unwrap().take()) else { return };
+        self.sound_job = None;
+        let Some(sound_file) = done else {
+            self.toast_as(Tone::Bad, "Leo can’t play this file");
+            return;
+        };
+        let settings = Settings { sound_name: OWN_SOUND.into(), sound_file, ..self.core.lock().settings.clone() };
+        play_sound(&settings, self.core.store.dir());
+        self.core.save_settings(settings);
     }
 
     fn watch_remote_alerts(&mut self, focused: bool) {
@@ -2210,7 +2271,7 @@ impl App {
             sound = true;
         }
         if sound && settings.notify_sound {
-            play_sound(&settings.sound_name);
+            play_sound(&settings, self.core.store.dir());
         }
     }
 }
@@ -2423,6 +2484,37 @@ mod tests {
         crate::theme::install(&ctx);
         let _ = ctx.run_ui(Default::default(), |_| app.draw_toasts(&ctx));
         assert!(app.toasts.is_empty());
+    }
+
+    #[test]
+    fn an_alert_sound_of_your_own_is_copied_checked_and_falls_back_when_gone() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.join("data"));
+        let bytes = std::fs::read("/System/Library/Sounds/Pop.aiff").unwrap();
+        let mut settings = Settings::default();
+        let normal = PathBuf::from("/System/Library/Sounds/Tink.aiff");
+        assert_eq!(sound_path(&settings, store.dir()), normal);
+
+        let good = dir.0.join("campus bell.AIFF");
+        std::fs::write(&good, &bytes).unwrap();
+        settings.sound_file = import_sound(&store, &good).unwrap();
+        settings.sound_name = OWN_SOUND.into();
+        let own = store.dir().join("sounds/alert.aiff");
+        assert_eq!((sound_path(&settings, store.dir()), sound_label(&settings)), (own.clone(), "campus bell.AIFF"));
+
+        let (text, large, other) = (dir.0.join("broken.mp3"), dir.0.join("large.aiff"), dir.0.join("notes.txt"));
+        std::fs::write(&text, "not a sound").unwrap();
+        std::fs::write(&large, [bytes.clone(), vec![0; SOUND_BYTES as usize]].concat()).unwrap();
+        std::fs::write(&other, &bytes).unwrap();
+        for bad in [text, large, other, dir.0.join("gone.wav")] {
+            assert_eq!(import_sound(&store, &bad), None, "{}", bad.display());
+        }
+        assert_eq!(std::fs::read(&own).unwrap(), bytes, "a refused file leaves the old one");
+
+        std::fs::remove_file(own).unwrap();
+        assert_eq!(sound_path(&settings, store.dir()), normal);
+        settings.sound_name = "../../secret".into();
+        assert_eq!(sound_path(&settings, store.dir()), normal);
     }
 
     fn watched_app(dir: &crate::core::tests::TestDir) -> (App, String) {

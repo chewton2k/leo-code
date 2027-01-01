@@ -114,11 +114,11 @@ fn groups(state: &State, facts: &Facts) -> Value {
         choice("steer_mid_turn", "While agent is working", "", vec![(json!(false), "Queue"), (json!(true), "Steer")]),
     ];
 
-    let sound = crate::ui::SOUNDS.iter().find(|(file, _)| *file == settings.sound_name).map_or(crate::ui::SOUNDS[0].1, |(_, label)| label);
+    let sound = crate::ui::sound_label(settings);
     let notifications = vec![
         toggle("notify", "Notify me", "Banners on your Mac while Leo Code is in the background"),
         toggle("notify_sound", "Play sound", "A macOS tone with each banner"),
-        choice("sound_name", "Sound", "", crate::ui::SOUNDS.iter().map(|&(file, label)| (json!(file), label)).collect()),
+        choice("sound_name", "Sound", "", crate::ui::sound_choices(settings).into_iter().map(|(file, label)| (json!(file), label)).collect()),
         toggle("notify_finished", "Agent finishes", "A turn ended with a reply ready"),
         toggle("notify_approval", "Needs approval", "An agent paused for you"),
         toggle("notify_failed", "Agent fails", "An error, crash, or limit"),

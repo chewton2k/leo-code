@@ -6730,6 +6730,7 @@ mod tests {
             ("ui_zoom", json!(3.0)),
             ("transcript_font", json!("comic")),
             ("sound_name", json!("../../secret")),
+            ("sound_name", json!("custom")),
             ("settle_days", json!(2)),
             ("sidebar_sort", json!("Random")),
             ("notify", json!("yes")),

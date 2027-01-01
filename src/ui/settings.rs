@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 const SETTINGS_TABS: [(&str, &str, &str, &str); 9] = [
     (icon::SLIDERS_HORIZONTAL, "General", "tab-general", "model effort new threads reply style plan auto continue sending send enter queue steer separate copy worktree folder pull request merge squash rebase template"),
     (icon::PLUG, "Providers", "tab-providers", "claude codex antigravity sign in out cli path model effort priority limit auto-switch overload backup model wait"),
-    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound phone quiet finished approval fails awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs"),
+    (icon::TREE_STRUCTURE, "Agents", "tab-agents", "workers notify notifications sound volume alert file phone quiet finished approval fails awake idle usage cache context approvals permissions profiles storage build files memory computer routing advanced lead recent runs"),
     (icon::KEYBOARD, "Shortcuts", "tab-shortcuts", "keyboard keybindings keys"),
     (icon::INFO, "About", "tab-about", "version update data folder diagnostics"),
     (icon::PALETTE, "Appearance", "tab-appearance", "theme dark light system background sky bamboo mountain lake planet lighthouse deep sea none strength subtle bright accent color blue green violet amber rose compact sidebar settle finished threads rows comfortable tools activity folded open hidden code terminal text size plan usage clock time 12 24 hour reduce motion zoom scale transcript font size chat width reading"),
@@ -239,12 +239,22 @@ fn choice_setting<T: PartialEq + Clone>(ui: &mut Ui, first: bool, label: &str, n
     }
 }
 
+fn shortened(name: &str) -> String {
+    if name.chars().count() <= 20 { name.to_string() } else { name.chars().take(19).chain(['…']).collect() }
+}
+
 fn zoom_slider(ui: &mut Ui, zoom: &mut f32) {
-    let id = ui.id().with("zoom-slider");
+    ui.spacing_mut().item_spacing.x = 10.0;
+    let shown = percent_slider(ui, "Everything", zoom, 80.0..=150.0).0;
+    ui.add_sized([44.0, 20.0], egui::Label::new(RichText::new(format!("{shown:.0}%")).color(p().muted)));
+}
+
+fn percent_slider(ui: &mut Ui, name: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) -> (f32, bool) {
+    let id = ui.id().with(("percent-slider", name));
     let pass = ui.ctx().cumulative_pass_nr();
     let held = ui.data(|d| d.get_temp::<(f32, u64)>(id)).filter(|(_, at)| at + 1 >= pass).map(|(percent, _)| percent);
-    let mut percent = held.unwrap_or(*zoom * 100.0).round().clamp(80.0, 150.0);
-    ui.spacing_mut().item_spacing.x = 10.0;
+    let (low, high) = (*range.start(), *range.end());
+    let mut percent = held.unwrap_or(*value * 100.0).round().clamp(low, high);
     let resp = ui
         .scope(|ui| {
             ui.spacing_mut().slider_width = 180.0;
@@ -252,26 +262,28 @@ fn zoom_slider(ui: &mut Ui, zoom: &mut f32) {
             let visuals = ui.visuals_mut();
             visuals.selection.bg_fill = p().muted;
             visuals.widgets.inactive.bg_fill = p().tint;
-            ui.add(egui::Slider::new(&mut percent, 80.0..=150.0).step_by(5.0).show_value(false).trailing_fill(true))
+            ui.add(egui::Slider::new(&mut percent, range).step_by(5.0).show_value(false).trailing_fill(true))
         })
         .inner;
+    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(percent), name));
     let inset = resp.rect.height() / 2.5;
-    let x = egui::lerp(resp.rect.left() + inset..=resp.rect.right() - inset, (percent - 80.0) / 70.0);
+    let x = egui::lerp(resp.rect.left() + inset..=resp.rect.right() - inset, (percent - low) / (high - low));
     let knob = egui::pos2(x, resp.rect.center().y);
     ui.painter().circle_filled(knob, 8.0, p().text);
     if resp.has_focus() {
         ui.painter().circle_stroke(knob, 11.0, Stroke::new(2.0, p().text));
     }
-    let shown = if held.is_some() || resp.changed() { percent } else { *zoom * 100.0 };
-    ui.add_sized([44.0, 20.0], egui::Label::new(RichText::new(format!("{shown:.0}%")).color(p().muted)));
+    let moved = held.is_some() || resp.changed();
+    let shown = if moved { percent } else { *value * 100.0 };
     if resp.dragged() {
         ui.data_mut(|d| d.insert_temp(id, (percent, pass)));
     } else {
         ui.data_mut(|d| d.remove::<(f32, u64)>(id));
-        if held.is_some() || resp.changed() {
-            *zoom = percent / 100.0;
+        if moved {
+            *value = percent / 100.0;
         }
     }
+    (shown, moved && !resp.dragged())
 }
 
 fn text_size_box(ui: &mut Ui, size: &mut f32) {
@@ -1436,7 +1448,8 @@ impl App {
     }
 
     fn notification_settings(&mut self, ui: &mut Ui, next: &mut crate::state::Settings) {
-        let mut test = false;
+        let (mut preview, mut hear, mut pick, mut test) = (false, false, false, false);
+        let picking = self.sound_job.is_some();
         section(ui, "Notifications", |ui| {
             switch_setting(ui, true, "Notify me", "System banners while Leo Code is in the background", &mut next.notify, DEFAULTS.notify);
             if next.notify && crate::mac::notifications_denied() {
@@ -1488,21 +1501,59 @@ impl App {
                     |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            choice(ui, &mut next.sound_name, &SOUNDS.map(|(file, label)| (file.to_string(), label)));
-                            test = tip_icon_button(ui, icon::SPEAKER_HIGH, "Preview sound", true).clicked();
+                            let options: Vec<(String, String)> = sound_choices(next).into_iter().map(|(id, label)| (id.to_string(), shortened(label))).collect();
+                            let options: Vec<(String, &str)> = options.iter().map(|(id, label)| (id.clone(), label.as_str())).collect();
+                            hear = choice(ui, &mut next.sound_name, &options);
+                            pick = if next.sound_file.is_empty() {
+                                ui.add_enabled(!picking, egui::Button::new("Choose file…")).clicked()
+                            } else {
+                                tip_icon_button(ui, icon::FOLDER_OPEN, &format!("Choose another file. Now: {}", next.sound_file), !picking).clicked()
+                            };
+                            preview = tip_icon_button(ui, icon::SPEAKER_HIGH, "Preview sound", true).clicked();
                         });
                     },
                 );
                 if reset {
                     next.sound_name = DEFAULTS.sound_name.clone();
                 }
+                let (changed, mut reset) = (next.sound_volume != DEFAULTS.sound_volume, false);
+                setting_choice(
+                    ui,
+                    false,
+                    |ui| reset = reset_label(ui, "Volume", "", changed),
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.label(ico(icon::SPEAKER_LOW).color(p().muted));
+                            hear |= percent_slider(ui, "Volume", &mut next.sound_volume, 0.0..=100.0).1;
+                            ui.label(ico(icon::SPEAKER_HIGH).color(p().muted));
+                        });
+                    },
+                );
+                if reset {
+                    next.sound_volume = DEFAULTS.sound_volume;
+                }
+                setting(ui, false, |ui| label_with_note(ui, "Try it", ""), |ui| test = ui.button("Test").clicked());
             });
             switch_setting(ui, false, "Quiet my phone while I use Leo here", "Alerts reach your phone after 2 minutes away", &mut next.phone_quiet, DEFAULTS.phone_quiet);
         });
-        if test {
-            play_sound(&next.sound_name);
-            let label = SOUNDS.iter().find(|(file, _)| *file == next.sound_name).map_or(SOUNDS[0].1, |(_, label)| label);
-            self.toast(format!("Sound preview: {label}"));
+        if preview {
+            self.toast(format!("Sound preview: {}", sound_label(next)));
+        }
+        let denied = test && crate::mac::notifications_denied();
+        if denied {
+            self.toast_as(Tone::Warn, "macOS notifications are off for Leo Code.");
+        } else if test {
+            notify(Some(crate::mac::TEST_ALERT), "Test alert", "This is how alerts look");
+        }
+        if preview || hear || test && !denied && next.notify_sound {
+            play_sound(next, self.core.store.dir());
+        }
+        if pick
+            && let Some(path) = rfd::FileDialog::new().set_title("Choose a sound").add_filter("Sounds", &SOUND_TYPES).pick_file()
+        {
+            let core = self.core.clone();
+            self.sound_job = Some(spawn_job(ui.ctx(), move || import_sound(&core.store, &path)));
         }
     }
 
