@@ -37,6 +37,14 @@ impl Provider {
             Provider::Copilot => "Copilot",
         }
     }
+    pub fn spoken(self) -> &'static str {
+        match self {
+            Provider::Claude => "Claude",
+            Provider::Codex => "Codex",
+            Provider::Agy => "Antigravity",
+            Provider::Copilot => "GitHub Copilot",
+        }
+    }
     /// Effort levels each CLI accepts (`claude --effort`, Codex `reasoningEffort`, `agy --effort`).
     pub fn efforts(self) -> &'static [&'static str] {
         match self {
@@ -627,6 +635,23 @@ pub struct Fixing {
     pub from: Option<String>,
     /// Merge when ready was on, and was switched off until leo knows whether the fix changes anything.
     pub merge: bool,
+    pub checks: bool,
+    pub comments: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Made {
+    pub commit: String,
+    pub checks: bool,
+    pub comments: Vec<u64>,
+    pub files: usize,
+}
+
+impl Made {
+    pub fn fixes(&self) -> usize {
+        (usize::from(self.checks) + self.comments.len()).max(1)
+    }
 }
 
 /// What the person asked leo to do about pull request `number` of this thread.
@@ -646,6 +671,7 @@ pub struct PullWatch {
     /// The pull request's commit leo last committed a fix on; automatic fixing waits there until it is pushed.
     pub committed: String,
     pub fixed_turns: Vec<u64>,
+    pub made: Option<Made>,
 }
 
 impl PullWatch {

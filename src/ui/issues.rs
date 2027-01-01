@@ -42,6 +42,71 @@ pub(super) struct Ask {
     pub(super) fixing: Option<Box<dyn FnOnce(String) + Send>>,
 }
 
+pub(super) struct Link {
+    entry: Entry,
+    dir: String,
+    raw: String,
+    at: usize,
+    after: String,
+    read: Option<Job<Result<Picked, String>>>,
+    got: Option<Picked>,
+    waiting: Option<(String, bool)>,
+}
+
+fn read_link(ctx: &egui::Context, dir: &str, entry: &Entry) -> Job<Result<Picked, String>> {
+    if cfg!(test) {
+        return Job::default();
+    }
+    let (dir, entry) = (dir.to_string(), entry.clone());
+    spawn_job(ctx, move || {
+        if !trusted_host(&entry.url, || crate::git::repo_url(&dir)) {
+            return Err("That link is on another GitHub server than this project, so Leo cannot read it.".into());
+        }
+        github::pick(&dir, &entry)
+    })
+}
+
+fn trusted_host(url: &str, home: impl FnOnce() -> Option<String>) -> bool {
+    let Some((host, ..)) = github::repo_of(url) else { return false };
+    host.eq_ignore_ascii_case("github.com") || home().is_some_and(|home| github::repo_of(&home).is_some_and(|(own, ..)| own.eq_ignore_ascii_case(host)))
+}
+
+fn link_at(draft: &str, cursor: usize, pasted: Option<&str>) -> Option<(usize, String, Entry)> {
+    let end = draft.char_indices().nth(cursor).map_or(draft.len(), |(i, _)| i);
+    let (before, after) = draft.split_at(end);
+    let words = before.trim_end();
+    let raw = words.rsplit(char::is_whitespace).next()?;
+    let whole = match pasted {
+        Some(text) => text.trim() == raw && after.chars().next().is_none_or(char::is_whitespace),
+        None => words.len() < before.len(),
+    };
+    let lead = &words[..words.len() - raw.len()];
+    let in_code = lead.matches("```").count() % 2 == 1 || lead.rsplit('\n').next()?.matches('`').count() % 2 == 1;
+    if !whole || in_code || draft.trim_start().starts_with('/') {
+        return None;
+    }
+    let url = raw.replacen("http://", "https://", 1);
+    let entry = github::pasted(&url, &url)?.ok()?;
+    let (host, ..) = github::repo_of(&entry.url)?;
+    (host.contains("github") || host.ends_with(".ghe.com")).then(|| (lead.chars().count(), raw.to_string(), entry))
+}
+
+fn link_requests(pull: bool) -> [(&'static str, &'static str, &'static str); 3] {
+    if pull {
+        [
+            (icon::SPARKLE, "Explain", "Explain what this pull request changes and why. Don't change any files."),
+            (icon::EYE, "Review", "Review this pull request and list what should change before it merges. Don't change any files."),
+            (icon::LIGHTNING, "Fix", "Fix what keeps this pull request from merging."),
+        ]
+    } else {
+        [
+            (icon::SPARKLE, "Explain", "Explain this issue and what likely causes it. Don't change any files."),
+            (icon::LIST_CHECKS, "Plan", "Plan how to solve this issue. Don't change any files yet."),
+            (icon::LIGHTNING, "Fix", starter(false)),
+        ]
+    }
+}
+
 fn take<T>(job: &Job<T>) -> Option<T> {
     job.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
@@ -168,7 +233,14 @@ impl App {
         if here {
             let dir = self.core.lock().project(project).map(|p| p.path.clone()).unwrap_or_default();
             let thread = id.clone();
-            self.core.fix_pull_finding(&id, &dir, &ask.pull, &ask.request, move || started(thread));
+            if ask.request.is_empty() {
+                self.core.fix_pull(&id, &dir, &ask.pull, true);
+            } else {
+                self.core.fix_pull_finding(&id, &dir, &ask.pull, &ask.request, move || started(thread));
+            }
+        } else if ask.request.is_empty() {
+            let dir = self.core.lock().project(project).map(|p| p.path.clone()).unwrap_or_default();
+            self.core.fix_pull_in_new_copy(&id, &dir, &ask.pull);
         } else {
             self.core.fix_in_new_copy(&id, &ask.pull, &ask.request);
             started(id);
@@ -187,6 +259,162 @@ impl App {
             if self.draft == starter(pull) {
                 self.draft.clear();
             }
+        }
+    }
+
+    pub(super) fn take_link(&mut self, ui: &Ui, t: Option<&Thread>, edit_id: egui::Id) {
+        let Some(t) = t.filter(|t| !t.walled && !t.fixing() && !self.links.contains_key(&t.id) && self.draft_owner.as_ref() == Some(&t.id)) else { return };
+        let Some(dir) = self.core.lock().project(&t.project).map(|p| p.path.clone()) else { return };
+        let pasted = ui.input(|i| i.events.iter().find_map(|e| if let egui::Event::Paste(text) = e { Some(text.clone()) } else { None }));
+        let end = self.cursor(ui.ctx(), edit_id);
+        let Some((at, raw, entry)) = link_at(&self.draft, end, pasted.as_deref()) else { return };
+        if pasted.is_none() && ui.data(|d| d.get_temp::<String>(edit_id.with("plain-link"))).as_ref() == Some(&raw) {
+            return;
+        }
+        self.splice(ui.ctx(), edit_id, at, end, "");
+        let read = Some(read_link(ui.ctx(), &dir, &entry));
+        self.links.insert(t.id.clone(), Link { entry, dir, raw, at, after: self.draft.clone(), read, got: None, waiting: None });
+    }
+
+    fn drop_link(&mut self, ctx: &egui::Context, id: &str, edit_id: egui::Id) {
+        let Some(link) = self.links.remove(id) else { return };
+        let count = self.draft.chars().count();
+        let at = if self.draft == link.after { link.at.min(count) } else { count };
+        let gap = |c: Option<char>| if c.is_none_or(char::is_whitespace) { "" } else { " " };
+        let text = format!("{}{}{}", gap(self.draft.chars().take(at).last()), link.raw, gap(self.draft.chars().nth(at)));
+        ctx.data_mut(|d| d.insert_temp(edit_id.with("plain-link"), link.raw));
+        self.splice(ctx, edit_id, at, at, &text);
+    }
+
+    pub(super) fn link_row(&mut self, ui: &mut Ui, t: Option<&Thread>, edit_id: egui::Id) -> bool {
+        let Some((id, link)) = t.and_then(|t| Some((t.id.as_str(), self.links.get(&t.id)?))) else { return false };
+        let undo = self.draft == link.after && ui.memory(|m| m.has_focus(edit_id))
+            && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::COMMAND, Key::Z));
+        let (pull, waiting) = (link.entry.pull, link.waiting.is_some());
+        let title = link.got.as_ref().map_or_else(|| link.entry.title.split('#').next().unwrap_or_default(), |got| got.title.as_str());
+        let ink = if link.got.as_ref().is_some_and(|got| got.block.contains("\nState: OPEN\n")) { p().good } else { p().muted };
+        let (mut dropped, mut ask) = (undo, None);
+        Frame::new().fill(p().tint).corner_radius(10).inner_margin(Margin { left: 12, right: 6, top: 0, bottom: 0 }).show(ui, |ui| {
+            let size = egui::vec2(ui.available_width(), 40.0);
+            ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                ui.set_min_size(size);
+                dropped |= icon_button(ui, icon::X, "Remove link", false, true).on_hover_text("Remove link").clicked();
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if waiting {
+                        blot(ui, 17.0, p().running);
+                    } else {
+                        ui.label(ico(if pull { icon::GIT_PULL_REQUEST } else { icon::RADIO_BUTTON }).size(17.0).color(ink));
+                    }
+                    let number = ui.painter().layout_no_wrap(format!("#{}", link.entry.number), egui::FontId::proportional(13.0), p().faint);
+                    let room = (ui.available_width() - number.size().x - 8.0).max(0.0);
+                    ui.scope(|ui| {
+                        ui.set_max_width(room);
+                        ui.add(egui::Label::new(RichText::new(title).color(p().text)).truncate()).on_hover_text(&link.entry.url);
+                    });
+                    ui.label(number);
+                });
+            });
+        });
+        ui.add_space(4.0);
+        ui.add_enabled_ui(!waiting, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(7.0, 7.0);
+                for (glyph, name, request) in link_requests(pull) {
+                    if icon_pill_button(ui, glyph, name, name).clicked() {
+                        ask = Some(request);
+                    }
+                }
+            });
+        });
+        ui.add_space(6.0);
+        if dropped {
+            self.drop_link(ui.ctx(), id, edit_id);
+            return false;
+        }
+        if let Some(request) = ask {
+            let typed = composer::expand_pastes(self.draft.trim(), &self.pastes);
+            let text = if typed.is_empty() { request.to_string() } else { format!("{request}\n\n{typed}") };
+            self.ask_link(id, text, false);
+        }
+        true
+    }
+
+    pub(super) fn send_link(&mut self, steer: bool) -> bool {
+        let Some(id) = self.thread.clone().filter(|id| self.links.contains_key(id)) else { return false };
+        if composer::is_leo_command(&self.draft) {
+            return false;
+        }
+        let text = composer::expand_pastes(self.draft.trim(), &self.pastes);
+        if !text.is_empty() || composer::has_images(Some(&id)) {
+            self.ask_link(&id, text, steer);
+        }
+        true
+    }
+
+    fn ask_link(&mut self, id: &str, text: String, steer: bool) {
+        if composer::PASTING.load(std::sync::atomic::Ordering::SeqCst) > 0 || self.transcript_unloaded(id) || !self.provider_enabled() {
+            return;
+        }
+        if let Some(link) = self.links.get_mut(id) {
+            link.waiting = Some((text, steer));
+        }
+    }
+
+    pub(super) fn poll_links(&mut self, ctx: &egui::Context) {
+        let (mut ready, mut failed) = (vec![], vec![]);
+        for (id, link) in &mut self.links {
+            if let Some(result) = link.read.as_ref().and_then(take) {
+                link.read = None;
+                match result {
+                    Ok(picked) => link.got = Some(picked),
+                    Err(why) => failed.extend(link.waiting.take().map(|_| why)),
+                }
+            }
+            if link.waiting.is_some() && link.got.is_some() {
+                ready.push(id.clone());
+            } else if link.waiting.is_some() && link.read.is_none() {
+                link.read = Some(read_link(ctx, &link.dir, &link.entry));
+            }
+        }
+        for why in failed {
+            self.toast_as(Tone::Bad, why);
+        }
+        for id in ready {
+            self.deliver_link(&id);
+        }
+    }
+
+    fn deliver_link(&mut self, id: &str) {
+        let Some(link) = self.links.get_mut(id) else { return };
+        let (Some(picked), Some((text, steer))) = (&link.got, link.waiting.take()) else { return };
+        let message = format!("{}\n\n{text}", picked.block);
+        let fixing = match self.core.lock().thread(id) {
+            Some(t) => t.fixing(),
+            None => {
+                self.links.remove(id);
+                return;
+            }
+        };
+        let images = composer::take_images(Some(id));
+        if steer && !fixing && images.is_empty() {
+            if let Err(why) = self.core.steer(id, &message) {
+                self.toast_as(Tone::Bad, why);
+                return;
+            }
+        } else {
+            self.core.send_with(id, &message, images);
+        }
+        self.record_rule_offer(id, &text);
+        self.links.remove(id);
+        let owner = Some(id.to_string());
+        if self.draft_owner == owner {
+            if text.ends_with(&composer::expand_pastes(self.draft.trim(), &self.pastes)) {
+                self.clear_draft();
+            }
+            self.focus_composer = true;
+        } else if self.drafts.get(&owner).is_some_and(|(draft, pastes)| text.ends_with(&composer::expand_pastes(draft.trim(), pastes))) {
+            self.drafts.remove(&owner);
         }
     }
 
@@ -495,6 +723,179 @@ mod tests {
     }
 
     #[test]
+    fn a_link_is_taken_only_when_it_is_whole_and_outside_code() {
+        let url = "https://github.com/acme/web/pull/398";
+        let pasted = |draft: &str, text: &str| link_at(draft, draft.chars().count(), Some(text)).map(|(at, raw, entry)| (at, raw, entry.pull, entry.number));
+        assert_eq!(pasted(url, url), Some((0, url.into(), true, 398)));
+        let deep = "https://github.com/acme/web/issues/412#issuecomment-9";
+        assert_eq!(pasted(&format!("é see {deep}\n"), &format!("{deep}\n")), Some((6, deep.into(), false, 412)));
+        let fenced = format!("```\n{url}");
+        let inline = format!("run `gh pr view {url}");
+        let command = format!("/review {url}");
+        let glued = format!("see:{url}");
+        for draft in [&fenced, &inline, &command, &glued] {
+            assert_eq!(pasted(draft, url), None, "{draft}");
+        }
+        assert_eq!(pasted(&format!("log {url}"), &format!("log {url}")), None);
+        for other in ["https://gitlab.com/acme/web/pull/3", "https://github.com/acme/web", "https://github.com/acme/web/pull/next"] {
+            assert_eq!(pasted(other, other), None, "{other}");
+        }
+        assert!(link_at(&format!("{url}x"), url.len(), Some(url)).is_none());
+        assert!(link_at(url, url.len(), None).is_none(), "a number still being typed stays text");
+        assert!(link_at(&format!("{url} "), url.len() + 1, None).is_some());
+    }
+
+    #[test]
+    fn a_link_is_read_only_from_github_or_the_servers_this_project_uses() {
+        let home = |url: &str| { let url = url.to_string(); move || Some(url) };
+        assert!(trusted_host("https://github.com/acme/web/pull/1", || None));
+        assert!(trusted_host("https://github.acme.com/a/b/pull/1", home("https://GitHub.acme.com/a/c")));
+        assert!(!trusted_host("https://evil-github.com/a/b/pull/1", home("https://github.com/a/b")));
+        assert!(!trusted_host("https://evil-github.com/a/b/pull/1", || None));
+    }
+
+    struct Chat {
+        app: App,
+        ctx: egui::Context,
+        threads: [String; 2],
+        project: String,
+        _dir: Arc<crate::core::tests::TestDir>,
+    }
+
+    impl Chat {
+        fn new() -> Self {
+            let dir = crate::core::tests::TestDir::new();
+            let core = dir.core();
+            let project = core.open_project(dir.0.to_str().unwrap());
+            let threads = [(); 2].map(|_| core.new_thread(&project, Provider::Claude, "default", None));
+            for id in &threads {
+                core.edit(id, |t| t.status = Status::Running);
+            }
+            let app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut b = Self { app, ctx, threads, project, _dir: dir };
+            b.show(0);
+            b
+        }
+
+        fn show(&mut self, n: usize) {
+            self.app.open_thread(self.project.clone(), self.threads[n].clone());
+            self.frame(vec![]);
+            self.frame(vec![]);
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+            let thread = self.app.thread.as_deref().and_then(|id| self.app.core.lock().thread(id).cloned());
+            let app = &mut self.app;
+            let mut out = self.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                app.sync_draft();
+                app.composer(ui, thread.as_ref(), false);
+            });
+            out.textures_delta.clear();
+        }
+
+        fn paste(&mut self, text: &str) {
+            self.frame(vec![egui::Event::Paste(text.into())]);
+        }
+
+        fn edit_id(&self) -> egui::Id {
+            composer::draft_id().with(self.app.thread.as_ref().unwrap())
+        }
+
+        fn read(&mut self, n: usize, result: Result<Picked, String>) {
+            self.app.links.get_mut(&self.threads[n]).unwrap().read = Some(Arc::new(Mutex::new(Some(result))));
+            let ctx = self.ctx.clone();
+            self.app.poll_links(&ctx);
+        }
+
+        fn queue(&self, n: usize) -> Vec<String> {
+            self.app.core.lock().thread(&self.threads[n]).unwrap().queue.clone()
+        }
+    }
+
+    const PULL: &str = "https://github.com/acme/web/pull/398";
+
+    fn found() -> Picked {
+        let from = crate::state::BranchFrom { name: "topic".into(), pull: Some(398), fork: false, url: PULL.into() };
+        Picked { title: "Open settings".into(), block: github::block("pull", "#398 Open settings", "the description", 1_000), from, here: false }
+    }
+
+    #[test]
+    fn a_pasted_link_becomes_a_chip_that_stays_with_its_thread() {
+        let mut b = Chat::new();
+        b.paste(PULL);
+        assert!(b.app.draft.is_empty() && b.app.links.contains_key(&b.threads[0]));
+        b.show(1);
+        assert!(b.app.draft.is_empty() && !b.app.links.contains_key(&b.threads[1]));
+        b.show(0);
+        let (ctx, id, edit) = (b.ctx.clone(), b.threads[0].clone(), b.edit_id());
+        b.app.drop_link(&ctx, &id, edit);
+        assert_eq!((b.app.draft.as_str(), b.app.links.len()), (PULL, 0));
+        b.frame(vec![]);
+        b.frame(vec![egui::Event::Text(" ".into())]);
+        assert!(b.app.links.is_empty(), "a link given back stays text: {}", b.app.draft);
+    }
+
+    #[test]
+    fn undo_right_after_a_paste_gives_the_plain_link_back() {
+        let mut b = Chat::new();
+        b.paste(PULL);
+        b.frame(vec![]);
+        let modifiers = egui::Modifiers::COMMAND;
+        b.frame(vec![egui::Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers }]);
+        assert_eq!((b.app.draft.as_str(), b.app.links.len()), (PULL, 0));
+    }
+
+    #[test]
+    fn a_walled_or_fixing_thread_keeps_the_plain_link() {
+        for walled in [true, false] {
+            let mut b = Chat::new();
+            b.app.core.edit(&b.threads[0], |t| {
+                t.walled = walled;
+                t.harness.pull.fixing = (!walled).then(Default::default);
+            });
+            b.paste(PULL);
+            assert_eq!((b.app.draft.as_str(), b.app.links.len()), (PULL, 0), "walled: {walled}");
+        }
+    }
+
+    #[test]
+    fn a_message_waits_for_its_link_and_goes_to_the_thread_it_was_written_in() {
+        let mut b = Chat::new();
+        b.paste(PULL);
+        b.app.draft = "Is this safe?".into();
+        b.app.send();
+        assert!(b.queue(0).is_empty() && b.app.draft == "Is this safe?");
+        b.read(0, Err("GitHub is not reachable.".into()));
+        assert!(b.queue(0).is_empty() && b.app.draft == "Is this safe?" && b.app.links.contains_key(&b.threads[0]));
+        assert_eq!(b.app.toasts.len(), 1);
+        b.app.send();
+        b.show(1);
+        b.app.draft = "Other words".into();
+        b.read(0, Ok(found()));
+        let sent = b.queue(0);
+        assert_eq!(sent.len(), 1);
+        assert!(github::has_data(&sent[0]) && sent[0].contains("the description") && sent[0].ends_with("Is this safe?"), "{}", sent[0]);
+        assert!(b.queue(1).is_empty() && b.app.links.is_empty() && b.app.draft == "Other words");
+        b.show(0);
+        assert!(b.app.draft.is_empty());
+    }
+
+    #[test]
+    fn words_typed_while_the_link_loads_are_kept() {
+        let mut b = Chat::new();
+        b.paste(PULL);
+        let id = b.threads[0].clone();
+        b.app.ask_link(&id, link_requests(true)[1].2.into(), false);
+        b.app.draft = "Also check the tests".into();
+        b.read(0, Ok(found()));
+        assert!(b.queue(0)[0].ends_with(link_requests(true)[1].2));
+        assert_eq!(b.app.draft, "Also check the tests");
+    }
+
+    #[test]
     fn a_branch_already_open_in_the_folder_is_worked_on_there() {
         let dir = crate::core::tests::TestDir::new();
         let core = dir.core();
@@ -537,7 +938,7 @@ mod tests {
         let st = core.lock();
         let [fix, resolve] = &st.threads[..] else { panic!("{} threads", st.threads.len()) };
         assert_eq!(told.lock().unwrap().as_ref(), Some(&fix.id));
-        let guard = crate::state::Fixing { turn: 1, from: Some("abc".into()), merge: false };
+        let guard = crate::state::Fixing { turn: 1, from: Some("abc".into()), ..Default::default() };
         assert_eq!((fix.project.as_str(), fix.harness.pull.number, fix.harness.pull.fixing.as_ref()), (own.as_str(), 42, Some(&guard)));
         assert!(!resolve.fixing() && resolve.project == own && app.thread.as_ref() == Some(&resolve.id));
         for t in [fix, resolve] {

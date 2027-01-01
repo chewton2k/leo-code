@@ -183,8 +183,8 @@ impl App {
         match (work, result) {
             (Work::Review(request), Ok((discarded, tree))) => {
                 if let Some(discarded) = discarded {
-                    let text = format!("Discarded {}", request.what());
-                    self.toast_with_action(text, "Undo", toast::ToastAction::UndoDiscard(Box::new(Undo { request, discarded, tree })));
+                    let text = format!("Undid {}", request.what());
+                    self.toast_with_action(text, "Put back", toast::ToastAction::UndoDiscard(Box::new(Undo { request, discarded, tree })));
                 } else {
                     let done = if request.action == Move::Stage { "Staged" } else { "Unstaged" };
                     self.toast_as(toast::Tone::Good, format!("{done} {}", request.what()));
@@ -590,26 +590,29 @@ fn confirm_strip(ui: &mut Ui, id: egui::Id, open: bool, question: &str, action: 
     });
 }
 
-pub(super) fn file_actions(ui: &mut Ui, file: &FileChange, hunks: &mut Hunks) {
+pub(super) fn file_actions(ui: &mut Ui, file: &FileChange, hunks: &mut Hunks) -> bool {
+    let mut focused = false;
     let (glyph, label, action, name) = if hunks.staged {
-        (icon::MINUS, "Unstage file", Move::Unstage, "unstage-file")
+        (icon::MINUS, "Leave out of the commit", Move::Unstage, "unstage-file")
     } else {
-        (icon::PLUS, "Stage file", Move::Stage, "stage-file")
+        (icon::PLUS, "Include in the commit", Move::Stage, "stage-file")
     };
     if !hunks.staged {
         let can_discard = file.renamed_from.is_none();
-        let discard = ui.add_enabled_ui(hunks.ready && can_discard, |ui| toggle_button(ui, icon::ARROW_COUNTER_CLOCKWISE, "Discard file", "", false)).inner
+        let discard = ui.add_enabled_ui(hunks.ready && can_discard, |ui| toggle_button(ui, icon::ARROW_COUNTER_CLOCKWISE, "Undo changes to this file", "", false)).inner
             .on_disabled_hover_text(if can_discard { "Waiting for Git" } else { "Whole-file discard is unavailable for renames" });
         hunks.mark("discard-file", &discard);
         if discard.clicked() {
-            hunks.asked = Some(Ask::Confirm(None));
+            hunks.asked = Some(if file.untracked { Ask::Confirm(None) } else { Ask::Run(Move::Discard, None) });
         }
+        focused |= discard.has_focus();
     }
     let stage = ui.add_enabled_ui(hunks.ready, |ui| toggle_button(ui, glyph, label, "", false)).inner;
     hunks.mark(name, &stage);
     if stage.clicked() {
         hunks.asked = Some(Ask::Run(action, None));
     }
+    focused | stage.has_focus()
 }
 
 pub(super) fn file_confirmation(ui: &mut Ui, file: &FileChange, hunks: &mut Hunks) {

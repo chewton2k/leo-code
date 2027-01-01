@@ -39,6 +39,18 @@ enum Way {
 
 const JOIN: f32 = 0.25;
 
+pub(super) struct MoveAsk {
+    thread: String,
+    project: String,
+    at: egui::Pos2,
+    shown: bool,
+}
+
+fn over(slots: &[Slot], at: egui::Pos2, bar: bool) -> Option<&Slot> {
+    let projects = slots.iter().filter(|s| matches!(s.held, Held::Project(_)));
+    projects.filter(|s| s.rect.y_range().contains(at.y) && (!bar || s.rect.contains(at))).min_by(|a, b| a.rect.height().total_cmp(&b.rect.height()))
+}
+
 fn level<'a>(slots: &'a [Slot], within: &'a str, project: bool) -> impl Iterator<Item = (usize, &'a Slot)> {
     slots.iter().enumerate().filter(move |(_, s)| s.within == within && matches!(s.held, Held::Project(_)) == project)
 }
@@ -74,7 +86,7 @@ impl App {
         }
     }
 
-    pub(super) fn drop_held(&mut self, ui: &mut Ui, slots: Vec<Slot>, list: &SidebarList, collapsed: &mut HashSet<String>, bar: bool) {
+    pub(super) fn drop_held(&mut self, ui: &mut Ui, slots: &[Slot], list: &SidebarList, collapsed: &mut HashSet<String>, bar: bool) {
         let Some(held) = DragAndDrop::payload::<Held>(ui.ctx()) else { return };
         let Some(at) = ui.input(|i| i.pointer.interact_pos()) else { return };
         let edge = if bar { ui.max_rect().right() + 6.0 } else { ui.max_rect().left() - 6.0 };
@@ -96,7 +108,27 @@ impl App {
             ui.scroll_with_delta(egui::vec2(0.0, pull * 6.0));
             ui.ctx().request_repaint();
         }
-        let found = (bar || clip.x_range().contains(at.x)).then(|| landing(&slots, &held, at.y, joins, leaves)).flatten();
+        if let Held::Thread(id) = &*held
+            && (bar || clip.contains(at))
+            && let Some(target) = over(slots, at, bar)
+            && let Some(to) = project(target.held.id())
+            && { let st = self.core.lock(); st.thread(id).is_some_and(|t| st.movable(t) && st.takes_threads(t, &to.id)) }
+        {
+            let block = self.core.move_block(id, &to.id);
+            let hint = block.clone().unwrap_or_else(|| format!("Move to {}", to.name));
+            if block.is_none() {
+                ui.painter().with_clip_rect(clip).rect_stroke(target.rect, 8, Stroke::new(1.5, p().text), egui::StrokeKind::Inside);
+            }
+            self.held_card(ui.ctx(), &held, list, at, Some(hint));
+            if ui.input(|i| i.pointer.any_released()) {
+                DragAndDrop::clear_payload(ui.ctx());
+                if block.is_none() {
+                    self.ask_move(ui.ctx(), id, &to.id, at);
+                }
+            }
+            return;
+        }
+        let found = (bar || clip.x_range().contains(at.x)).then(|| landing(slots, &held, at.y, joins, leaves)).flatten();
         let mut hint = None;
         if let Some(Landing { slot, way }) = &found {
             let target = &slots[*slot];
@@ -146,6 +178,142 @@ impl App {
                 }
                 self.core.move_project(id, target.held.id(), way == Way::After);
             }
+        }
+    }
+
+    fn ask_move(&mut self, ctx: &egui::Context, thread: &str, project: &str, at: egui::Pos2) {
+        if self.move_job.is_some() {
+            return;
+        }
+        if self.core.lock().thread(thread).is_some_and(|t| t.turn == 0) {
+            self.start_move(ctx, thread, project);
+        } else {
+            self.move_ask = Some(MoveAsk { thread: thread.into(), project: project.into(), at, shown: false });
+        }
+        ctx.request_repaint();
+    }
+
+    fn start_move(&mut self, ctx: &egui::Context, thread: &str, project: &str) {
+        let (core, thread, project) = (self.core.clone(), thread.to_string(), project.to_string());
+        self.move_job = Some(spawn_job(ctx, move || core.move_thread(&thread, &project)));
+    }
+
+    pub(super) fn take_move(&mut self) {
+        let Some(result) = self.move_job.as_ref().and_then(details::take) else { return };
+        self.move_job = None;
+        match result {
+            Ok(moved) => {
+                self.follow_move(moved.thread(), moved.project());
+                let name = self.core.lock().project(moved.project()).map(|p| p.name.clone()).unwrap_or_default();
+                self.toast_with_action(format!("Moved to {name}"), "Undo", ToastAction::UndoMove(Box::new(moved)));
+            }
+            Err(error) => self.toast_as(Tone::Bad, error),
+        }
+    }
+
+    pub(super) fn undo_move(&mut self, moved: &crate::core::moves::Moved) {
+        match self.core.undo_move(moved) {
+            Ok(project) => self.follow_move(moved.thread(), &project),
+            Err(error) => self.toast_as(Tone::Bad, error),
+        }
+    }
+
+    fn follow_move(&mut self, thread: &str, project: &str) {
+        if self.thread.as_deref() == Some(thread) {
+            self.project = Some(project.to_string());
+            self.refresh_side();
+        }
+    }
+
+    pub(super) fn move_menu(&mut self, ui: &mut Ui, t: &Thread) {
+        let others: Vec<(String, String)> = {
+            let st = self.core.lock();
+            if !st.movable(t) {
+                return;
+            }
+            st.projects.iter().filter(|p| st.takes_threads(t, &p.id)).map(|p| (p.id.clone(), p.name.clone())).collect()
+        };
+        let at = ui.min_rect().left_bottom();
+        let mut picked = None;
+        match &others[..] {
+            [] => return,
+            [(id, name)] => {
+                if menu_item(ui, icon::ARROW_RIGHT, &format!("Move to {name}"), "", p().text).clicked() {
+                    picked = Some(id.clone());
+                }
+            }
+            _ => {
+                let more = egui::containers::menu::SubMenuButton::from_button(egui::Button::new((ico(icon::ARROW_RIGHT).size(14.0), "Move to")).right_text(ico(icon::CARET_RIGHT).size(12.0)));
+                more.ui(ui, |ui| {
+                    menu_rows(ui);
+                    ui.set_width(200.0);
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        for (id, name) in &others {
+                            if row_of(ui, 32.0, name, false, 0.0, |ui| {
+                                ui.add(egui::Label::new(RichText::new(name).color(p().text)).truncate().selectable(false));
+                            }).clicked() {
+                                picked = Some(id.clone());
+                            }
+                        }
+                    });
+                });
+            }
+        }
+        if let Some(project) = picked {
+            egui::Popup::close_all(ui.ctx());
+            self.ask_move(ui.ctx(), &t.id, &project, at);
+        }
+    }
+
+    pub(super) fn move_card(&mut self, ui: &Ui) {
+        let Some(ask) = &mut self.move_ask else { return };
+        let (ctx, id) = (ui.ctx().clone(), egui::Id::new("move-thread"));
+        if !std::mem::replace(&mut ask.shown, true) {
+            egui::Popup::open_id(&ctx, id);
+        }
+        let (thread, project, at) = (ask.thread.clone(), ask.project.clone(), ask.at);
+        let words = {
+            let st = self.core.lock();
+            st.thread(&thread).and_then(|t| {
+                let (from, to) = (&st.project(&t.project)?.name, &st.project(&project)?.name);
+                Some((format!("Move to {to}?"), format!("{} continues there with a summary. Files it changed stay in {from}.", t.provider.spoken())))
+            })
+        };
+        let Some((title, body)) = words else {
+            self.move_ask = None;
+            return;
+        };
+        let mut answer = None;
+        let shown = egui::Popup::new(id, ctx.clone(), at, ui.layer_id())
+            .open_memory(None)
+            .frame(Frame::popup(&ctx.global_style()).inner_margin(16))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(290.0);
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.add(egui::Label::new(RichText::new(title).font(medium(15.0)).color(p().text)).truncate());
+                ui.add(egui::Label::new(RichText::new(body).size(13.0).color(p().muted)).wrap());
+                ui.add_space(6.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let go = ui.add(primary_button("Move"));
+                    self.hot.insert("move-confirm", go.rect);
+                    if go.clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.add(secondary_button("Cancel")).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if answer.is_some() {
+            egui::Popup::close_id(&ctx, id);
+        }
+        if shown.is_none() || answer.is_some() {
+            self.move_ask = None;
+        }
+        if answer == Some(true) {
+            self.start_move(&ctx, &thread, &project);
         }
     }
 
@@ -237,6 +405,78 @@ mod tests {
         assert_eq!(at(&slots, &api, 150.0, false, true), to("b", Way::After));
         assert_eq!(at(&slots, &api, 5.0, false, true), to("a", Way::Before));
         assert_eq!(at(&slots, &api, 150.0, false, false), None, "a repo in its project's folder stays there");
+    }
+
+    #[test]
+    fn a_thread_held_over_a_project_picks_the_innermost_one() {
+        let project = |id: &str| Held::Project(id.into());
+        let slots = [
+            slot(project("main"), "", 0.0, 200.0),
+            slot(project("api"), "main", 40.0, 120.0),
+            slot(Held::Thread("one".into()), "api", 70.0, 100.0),
+            slot(project("notes"), "", 220.0, 300.0),
+        ];
+        let id = |x: f32, y: f32, bar: bool| over(&slots, egui::pos2(x, y), bar).map(|s| s.held.id());
+        assert_eq!((id(50.0, 85.0, false), id(50.0, 20.0, false), id(50.0, 290.0, false)), (Some("api"), Some("main"), Some("notes")));
+        assert_eq!((id(50.0, 210.0, false), id(400.0, 290.0, true), id(400.0, 290.0, false)), (None, None, Some("notes")));
+    }
+
+    #[test]
+    fn dropping_a_thread_on_another_project_asks_then_moves_it_and_undo_brings_it_back() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let open = |app: &App, name: &str| {
+            let path = dir.0.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            app.core.open_project(path.to_str().unwrap())
+        };
+        let (campus, notes) = (open(&app, "campus"), open(&app, "notes"));
+        let id = app.core.new_thread(&campus, Provider::Codex, "default", None);
+        app.core.edit(&id, |t| {
+            (t.turn, t.title) = (1, "Open settings".into());
+            t.items.push(crate::state::Item::new(crate::state::Kind::User, "Open settings"));
+        });
+        app.open_thread(campus.clone(), id.clone());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.05;
+            let screen = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0)));
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: screen, time: Some(time), events, ..Default::default() }, |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(296.0, 900.0))), |ui| app.sidebar(ui));
+            });
+        };
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for _ in 0..4 {
+            frame(&mut app, vec![]);
+        }
+        let place = |app: &App, held: Held| app.slots.iter().find(|s| s.held == held).unwrap().head.center();
+        let (from, onto) = (place(&app, Held::Thread(id.clone())), place(&app, Held::Project(notes.clone())));
+        frame(&mut app, vec![egui::Event::PointerMoved(from), button(from, true)]);
+        for step in 1..=8 {
+            frame(&mut app, vec![egui::Event::PointerMoved(from.lerp(onto, step as f32 / 8.0))]);
+        }
+        frame(&mut app, vec![button(onto, false)]);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert!(app.move_ask.is_some());
+        assert_eq!(app.core.lock().thread(&id).unwrap().project, campus, "nothing moves before the answer");
+        let yes = app.hot["move-confirm"].center();
+        frame(&mut app, vec![egui::Event::PointerMoved(yes), button(yes, true)]);
+        frame(&mut app, vec![button(yes, false)]);
+        let until = Instant::now() + Duration::from_secs(20);
+        while app.toasts.is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+            frame(&mut app, vec![]);
+        }
+        assert_eq!(app.core.lock().thread(&id).unwrap().project, notes);
+        assert_eq!((app.project.as_ref(), app.thread.as_ref()), (Some(&notes), Some(&id)), "the open thread stays open");
+        let Some((_, ToastAction::UndoMove(moved))) = app.toasts.remove(0).action else { panic!("no undo") };
+        app.undo_move(&moved);
+        assert_eq!((app.core.lock().thread(&id).unwrap().project.clone(), app.project.clone()), (campus.clone(), Some(campus)));
     }
 
     #[test]

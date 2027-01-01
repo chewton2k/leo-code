@@ -483,6 +483,7 @@ pub struct ProviderInfo {
     pub(super) path: String,
     path_hint: String,
     pub(super) binary: Option<PathBuf>,
+    off_path: bool,
 }
 
 /// Numbers shown in About > Diagnostics; the process size is read off the UI thread.
@@ -639,7 +640,9 @@ fn checks_copilot(st: &crate::state::State) -> bool {
 
 fn provider_info(provider: Provider, path: String, check_sign_in: bool) -> ProviderInfo {
     if cfg!(test) && provider == Provider::Copilot && path.is_empty() { return ProviderInfo::default(); }
-    let found = crate::env::resolve(provider.name(), "");
+    let on_path = crate::env::resolve(provider.name(), "");
+    let off_path = on_path.is_none() && path.is_empty();
+    let found = on_path.or_else(|| crate::env::resolve(provider.name(), &format!("~/.local/bin/{}", provider.name())));
     let path_hint = found.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Use PATH".into());
     let binary = if path.is_empty() { found.and_then(|p| std::path::absolute(p).ok()) } else { override_binary(&path) };
     let mut info = ProviderInfo { path, path_hint, ..Default::default() };
@@ -694,7 +697,32 @@ fn provider_info(provider: Provider, path: String, check_sign_in: bool) -> Provi
         }
     }
     info.binary = Some(binary);
+    info.off_path = off_path;
     info
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum GitHubCli {
+    Missing,
+    SignedOut,
+    Ready,
+}
+
+pub(super) fn check_github() -> GitHubCli {
+    let Some(gh) = crate::env::resolve("gh", "") else { return GitHubCli::Missing };
+    match cli(&gh, &["auth", "status", "--hostname", "github.com"], CLI_TIMEOUT) {
+        Some((true, _)) => GitHubCli::Ready,
+        _ => GitHubCli::SignedOut,
+    }
+}
+
+pub(super) fn install_command(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Claude => "curl -fsSL https://claude.ai/install.sh | bash",
+        Provider::Codex => "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+        Provider::Agy => "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        Provider::Copilot => "curl -fsSL https://gh.io/copilot-install | bash",
+    }
 }
 
 #[derive(Clone)]
@@ -815,11 +843,46 @@ impl App {
 
     /// Who was signed in at the last finished check; a running recheck keeps the previous answer.
     pub(super) fn signed_in(&mut self) -> [bool; Provider::ALL.len()] {
-        if let Some(info) = self.providers.as_ref().and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|i| i.each_ref().map(|i| i.signed_in))) {
-            self.signed_in = info;
-            self.core.set_signed_in(info);
+        let mut off_path = vec![];
+        if let Some(slot) = &self.providers
+            && let Some(all) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
+            for (provider, info) in Provider::ALL.into_iter().zip(all.iter_mut()) {
+                if std::mem::take(&mut info.off_path)
+                    && let Some(path) = info.binary.as_ref().and_then(|binary| binary.to_str())
+                {
+                    info.path = path.to_owned();
+                    off_path.push((provider, path.to_owned()));
+                }
+            }
+            self.signed_in = all.each_ref().map(|info| info.signed_in);
+            self.core.set_signed_in(self.signed_in);
+        }
+        if !off_path.is_empty() {
+            let mut settings = self.core.lock().settings.clone();
+            for (provider, path) in off_path {
+                let prefs = settings.prefs_mut(provider);
+                if prefs.path.is_empty() {
+                    prefs.path = path;
+                }
+            }
+            self.core.save_settings(settings);
         }
         self.signed_in
+    }
+
+    pub(super) fn recheck_provider(&self, ctx: &egui::Context, provider: Provider) -> Option<Job<()>> {
+        let slot = self.providers.clone()?;
+        let (path, copilot) = {
+            let st = self.core.lock();
+            (st.settings.prefs(provider).path.clone(), checks_copilot(&st))
+        };
+        Some(spawn_job(ctx, move || {
+            let found = provider_info(provider, path, copilot);
+            if let Some(all) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                all[provider_index(provider)] = found;
+            }
+        }))
     }
 
     pub(super) fn recheck_providers(&mut self, ctx: &egui::Context) {
@@ -853,6 +916,11 @@ impl App {
         };
         self.recheck_on_terminal_exit = true;
         self.launch_terminal_command(auth_command(binary, args));
+    }
+
+    pub(super) fn start_provider_install(&mut self, provider: Provider) {
+        self.recheck_on_terminal_exit = true;
+        self.launch_terminal_command(install_command(provider).into());
     }
 
     pub(super) fn turn_on_found(&mut self, info: &[ProviderInfo; Provider::ALL.len()]) {
@@ -3016,6 +3084,37 @@ mod tests {
         app.core.save_settings(off);
         app.turn_on_found(&info);
         assert!(!app.core.lock().settings.copilot.enabled);
+    }
+
+    #[test]
+    fn a_cli_installed_outside_the_path_is_remembered_by_its_location() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.join("data"));
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        app.core.update(|st| st.settings.codex.path = "/mine/codex".into());
+        let mut info: [ProviderInfo; Provider::ALL.len()] = Default::default();
+        for (at, name) in [(0, "claude"), (1, "codex")] {
+            info[at].binary = Some(PathBuf::from(format!("/home/.local/bin/{name}")));
+            info[at].off_path = true;
+        }
+        app.providers = Some(Arc::new(Mutex::new(Some(info))));
+        app.signed_in();
+        let settings = app.core.lock().settings.clone();
+        assert_eq!(settings.claude.path, "/home/.local/bin/claude");
+        assert_eq!(settings.codex.path, "/mine/codex");
+        assert_eq!(settings.agy.path, "");
+        let info = app.providers.as_ref().unwrap().lock().unwrap().clone().unwrap();
+        assert!(info[0].path == settings.claude.path && !info[0].off_path);
+    }
+
+    #[test]
+    fn install_commands_are_plain_https_one_liners_without_sudo() {
+        for provider in Provider::ALL {
+            let command = install_command(provider);
+            assert!(command.starts_with("curl -fsSL https://") && command.lines().count() == 1, "{command}");
+            assert!(!command.contains("sudo") && !command.contains("http://"), "{command}");
+        }
     }
 
     #[test]

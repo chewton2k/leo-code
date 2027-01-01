@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::pr_helper::{self as helper, Action, Answer, Delta, Preview, Session, Target};
+use crate::core::pr_helper::{self as helper, Action, Answer, Delta, Preview, PullEdit, Session, Target};
 use crate::core::{Finding, ReviewFile};
 use crate::git::{CheckState, FileChange, Pr};
 use crate::github::{self, CheckLog, PullInfo};
@@ -7,9 +7,12 @@ use activity::heading;
 use details::take;
 use egui::AtomExt as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use blockers::{Fixes, people_menu, start_fix, word_button};
+pub(super) use blockers::{PullAct, spin};
 use views::{FixLook, IssueView, Sub, branch_thread, check_mark, fix_button, fix_retry, matching, merge_fix_warning};
 
 mod answer;
+mod blockers;
 mod views;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -20,11 +23,11 @@ enum DetailTab {
     Code,
 }
 
-#[derive(Clone, Copy)]
 enum Menu {
     Refresh,
     Comment,
     Describe,
+    Edit(PullEdit),
 }
 
 struct CommitDiff {
@@ -123,6 +126,10 @@ struct Detail {
     sub: Option<Sub>,
     scrolled: bool,
     replies: HashMap<u64, String>,
+    replying: Option<u64>,
+    pending: Option<PullAct>,
+    updating: Option<(String, Instant)>,
+    hurry: Option<Instant>,
     rerun: Option<(String, Job<Result<(), String>>)>,
     check_logs_head: Option<String>,
     check_logs: HashMap<String, Result<CheckLog, String>>,
@@ -572,8 +579,7 @@ fn answer_head(ui: &mut Ui, title: &str, by: Provider, made: &str) {
 }
 
 fn add_to_chat(ui: &mut Ui, app: &mut App, number: u64, who: &str, body: &str) {
-    let button = egui::Button::new(RichText::new("Add to chat").size(12.0).color(p().muted)).frame(false);
-    if ui.add_enabled(!body.is_empty(), button).on_hover_text("Quote this in the message box").clicked() {
+    if word_button(ui, "Add to chat", body.is_empty().then_some("Nothing to quote")) {
         let who = github::one_line(who, 40);
         let block = github::block("comment", &format!("PR #{number} comment by {who}"), body, 4096);
         app.sync_draft();
@@ -953,7 +959,7 @@ impl Detail {
                 ui.ctx().request_repaint();
                 return false;
             }
-        } else if self.header(ui, app) {
+        } else if self.header(ui, app, &target) {
             return true;
         }
         if let Some((name, result)) = self.rerun.as_ref().and_then(|(name, job)| take(job).map(|r| (name.clone(), r))) {
@@ -1017,7 +1023,7 @@ impl Detail {
             && self.edit.is_none()
             && !self.ticking
             && self.loading.is_none()
-            && self.checked.is_none_or(|at| self.error.is_none() && at.elapsed() > Duration::from_secs(60))
+            && self.checked.is_none_or(|at| self.error.is_none() && at.elapsed() > self.reload_every())
         {
             let (cwd, number) = (target.cwd.clone(), self.number);
             self.loading = Some(spawn_job(ui.ctx(), move || github::pull_view(&cwd, number)));
@@ -1079,6 +1085,7 @@ impl Detail {
                 Some(id) => {
                     if self.replies.get(&id) == Some(&body) {
                         self.replies.remove(&id);
+                        self.replying = self.replying.filter(|open| *open != id);
                     }
                 }
                 None => {
@@ -1089,6 +1096,10 @@ impl Detail {
                 }
             }
             (self.loading, self.checked) = (None, None);
+        }
+        self.poll_acts(ui, app, &pull, &session);
+        if self.pending.is_some() {
+            self.run_pending(ui.ctx(), app, &pull);
         }
         let busy = state.running.is_some() || state.posting;
         if let Some(sub) = self.sub.clone() {
@@ -1127,6 +1138,10 @@ impl Detail {
             ui.add_space(4.0);
             match self.tab {
                 DetailTab::Summary => {
+                    self.blockers(ui, app, &target, &pull, &state, &mut start);
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(8.0);
                     focus |= self.summary_tab(ui, app, &target, &pull, &session, &state, busy, &mut start);
                 }
                 DetailTab::Timeline => timeline_tab(ui, &pull),
@@ -1161,7 +1176,7 @@ impl Detail {
     }
 
     /// Back, and the one thing this pull request is waiting for. Returns true to go back.
-    fn header(&mut self, ui: &mut Ui, app: &mut App) -> bool {
+    fn header(&mut self, ui: &mut Ui, app: &mut App, target: &Target) -> bool {
         let pull = self.pull.clone();
         let (mut back, mut menu) = (false, None);
         ui.horizontal(|ui| {
@@ -1189,10 +1204,32 @@ impl Detail {
                     if pull.as_ref().is_some_and(|p| !p.mine) && menu_item(ui, icon::SPARKLE, "Describe with AI", "", p().text).clicked() {
                         menu = Some(Menu::Describe);
                     }
+                    if let Some(url) = &self.url
+                        && menu_item(ui, icon::LINK, "Copy link", "", p().text).clicked()
+                    {
+                        ui.ctx().copy_text(url.clone());
+                        app.toast_as(Tone::Good, "Copied the link");
+                    }
+                    let Some(pull) = pull.as_ref().filter(|p| p.pr.state == "OPEN") else { return };
+                    if pull.standing.can_write {
+                        let ask = egui::containers::menu::SubMenuButton::from_button(egui::Button::new((ico(icon::USERS).size(14.0), "Ask for a review")).right_text(ico(icon::CARET_RIGHT).size(12.0)));
+                        ask.ui(ui, |ui| {
+                            if let Some(who) = people_menu(ui, pull) {
+                                menu = Some(Menu::Edit(PullEdit::AskReview(who)));
+                            }
+                        });
+                    }
+                    if pull.standing.can_edit {
+                        let words = if pull.pr.draft { "Mark as ready" } else { "Turn into a draft" };
+                        if menu_item(ui, icon::PENCIL_SIMPLE, words, "", p().text).clicked() {
+                            menu = Some(Menu::Edit(PullEdit::Draft(!pull.pr.draft)));
+                        }
+                        ui.separator();
+                        if menu_item(ui, icon::X_CIRCLE, "Close pull request", "", p().bad).clicked() {
+                            menu = Some(Menu::Edit(PullEdit::Open(false)));
+                        }
+                    }
                 });
-                if let Some(pull) = &pull {
-                    self.primary_action(ui, app, pull);
-                }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let label = egui::Button::new((ico(icon::CARET_LEFT).size(14.0).color(p().muted), RichText::new(format!("{place} {number}")).size(12.5).color(p().muted).atom_shrink(true)))
                         .frame(false)
@@ -1218,62 +1255,14 @@ impl Detail {
             }
             Some(Menu::Comment) => (self.tab, self.asking, self.focus_box) = (DetailTab::Summary, false, true),
             Some(Menu::Describe) => self.command = Some((Action::Describe, String::new())),
+            Some(Menu::Edit(edit)) => {
+                if let Some(pull) = pull {
+                    app.core.act_on_pull(target.clone(), pull, edit);
+                }
+            }
             None => {}
         }
         back
-    }
-
-    fn primary_action(&mut self, ui: &mut Ui, app: &mut App, pull: &Arc<PullInfo>) {
-        let outline = |glyph: &str, label: &str, ink: Color32| {
-            egui::Button::new((ico(glyph).size(14.0).color(ink), RichText::new(label).size(12.5).color(ink)))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.0, if ink == p().warn { ink.gamma_multiply(0.45) } else { p().line }))
-                .corner_radius(8)
-                .min_size(egui::vec2(0.0, 28.0))
-        };
-        if self.merge_job.is_some() {
-            ui.label(RichText::new("Merging…").size(12.5).color(p().muted));
-        } else if pull.pr.can_merge() {
-            if ui.add(outline(icon::GIT_MERGE, "Merge", p().text)).clicked() {
-                self.merge_error = None;
-                self.confirm_merge = Some((pull.pr.number, pull.pr.head.clone()));
-            }
-        } else if pull.pr.conflicting && pull.pr.state == "OPEN" {
-            let thread = branch_thread(app, pull);
-            let busy = thread.as_ref().is_some_and(|t| app.core.lock().working(&t.id));
-            let base = &pull.pr.base;
-            let plain = !base.is_empty() && !base.starts_with('-') && base.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c));
-            let why = if pull.pr.fork {
-                Some("This pull request comes from a fork, so resolve the conflicts yourself.")
-            } else if busy {
-                Some("Waiting for the agent to finish")
-            } else if !plain {
-                Some("The base branch has an unusual name, so resolve the conflicts yourself.")
-            } else {
-                None
-            };
-            let response = ui.add_enabled(why.is_none(), outline(icon::WARNING, "Resolve conflicts", p().warn));
-            let response = response.on_hover_text(match &thread {
-                Some(_) => "This branch's agent merges the base branch and fixes the conflicts. You review before pushing.",
-                None => "Starts an agent on this branch that merges the base branch and fixes the conflicts. You review before pushing.",
-            });
-            let response = match why {
-                Some(why) => response.on_disabled_hover_text(why),
-                None => response,
-            };
-            if response.clicked() {
-                match thread {
-                    Some(t) => {
-                        app.core.send(&t.id, &resolve_request(base));
-                        app.toast_as(Tone::Good, "Sent to this branch's thread");
-                        if app.thread.as_ref() != Some(&t.id) {
-                            app.open_thread(t.project, t.id);
-                        }
-                    }
-                    None => app.start_asking(ui.ctx(), entry(pull), issues::Ask { pull: pull.pr.clone(), request: resolve_request(base), fixing: None }),
-                }
-            }
-        }
     }
 
     fn dialogs(&mut self, ui: &mut Ui, app: &mut App, target: Target, pull: &Arc<PullInfo>, state: &Session) {
@@ -1356,13 +1345,13 @@ impl Detail {
                     let seen = self.shown_diff().map_or(0, |data| data.0.iter().filter(|f| self.viewed.contains(&self.viewed_key(&pull.pr.head, &f.path))).count());
                     ui.label(RichText::new(format!("{seen} of {files} viewed")).size(12.0).color(p().faint));
                 }
-            } else {
-                self.checks_button(ui, app, target, pull);
+            } else if pull.pr.state != "OPEN" || pull.pr.count(CheckState::Passed) == pull.pr.checks.len() {
+                self.checks_button(ui, app, target, pull, None);
             }
         });
     }
 
-    fn checks_button(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>) {
+    fn checks_button(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, short: Option<String>) {
         let total = pull.pr.checks.len();
         if total == 0 {
             return;
@@ -1376,10 +1365,11 @@ impl Detail {
         } else {
             (icon::CHECK_CIRCLE, p().good, "Checks passed".into(), "All checks passed".into())
         };
-        let button = egui::Button::new((ico(glyph).size(14.0).color(color), RichText::new(word).size(12.0).color(p().muted)))
-            .frame_when_inactive(false)
-            .min_size(egui::vec2(0.0, 26.0));
-        let response = ui.add(button);
+        let button = match &short {
+            Some(short) => egui::Button::new(RichText::new(short).size(12.5).color(p().faint)),
+            None => egui::Button::new((ico(glyph).size(14.0).color(color), RichText::new(word).size(12.0).color(p().muted))),
+        };
+        let response = ui.add(button.frame_when_inactive(false).corner_radius(8).min_size(egui::vec2(0.0, 26.0))).on_hover_text("See every check");
         let open = pull.pr.state == "OPEN";
         let width = (ui.ctx().content_rect().width() - 40.0).clamp(150.0, 260.0);
         let mut log = None;
@@ -1405,7 +1395,7 @@ impl Detail {
                             }
                             if failed && open {
                                 let only = Pr { checks: vec![check.clone()], comments: vec![], ..pull.pr.clone() };
-                                fix_button(ui, app, pull, &only, target, FixLook::Word);
+                                fix_button(ui, app, pull, &only, FixLook::Word);
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 let label = egui::Label::new(RichText::new(&name).size(12.5).color(p().text)).truncate().sense(if failed { Sense::click() } else { Sense::hover() });
@@ -1420,8 +1410,8 @@ impl Detail {
             });
             if open && (failed > 0 || pull.pr.changes_requested && !pull.pr.open_comments(false).is_empty()) {
                 ui.add_space(8.0);
-                fix_button(ui, app, pull, &pull.pr, target, FixLook::Quiet);
-                fix_retry(ui, app, &pull.pr.url, target);
+                fix_button(ui, app, pull, &pull.pr, FixLook::Quiet);
+                fix_retry(ui, app, pull, target);
             }
         });
         if let Some(log) = log {
@@ -1525,13 +1515,14 @@ impl Detail {
                     self.to_top = true;
                 }
             } else {
-                self.comment_field(ui, app, target, pull, state.posting);
+                self.comment_field(ui, app, target, pull, state);
             }
         });
         ui.add_space(8.0);
     }
 
-    fn comment_field(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, posting: bool) {
+    fn comment_field(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, state: &Session) {
+        let posting = state.posting;
         let id = egui::Id::new(("pr-comment", &pull.pr.url));
         let ready = !posting && !self.comment.trim().is_empty();
         let mut send = ready && ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
@@ -1564,6 +1555,7 @@ impl Detail {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let button = icon_button(ui, icon::ARROW_UP, "Post comment", ready, ready).on_hover_text("Post comment  ⌘↵");
                 send |= button.clicked() && !button.double_clicked() && !button.triple_clicked();
+                self.verdict_buttons(ui, app, target, pull, posting);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let words = if posting { "Sending to GitHub…" } else { "Posts to GitHub" };
                     ui.add(egui::Label::new(RichText::new(words).size(12.0).color(p().faint)).truncate());
@@ -1573,6 +1565,39 @@ impl Detail {
         if send {
             self.send_comment(app, target, pull);
         }
+    }
+
+    fn verdict_buttons(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, posting: bool) {
+        let viewer = &pull.standing.viewer;
+        if pull.mine || viewer.is_empty() || pull.pr.state != "OPEN" {
+            return;
+        }
+        let given = pull.reviewers.iter().find(|r| r.login.eq_ignore_ascii_case(viewer)).map_or("", |r| r.state.as_str());
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let mut verdict = None;
+        if given != "APPROVED" && ui.add_enabled(!posting, primary_button("Approve")).on_hover_text("Approves on GitHub, with your comment if you wrote one").clicked() {
+            verdict = Some(true);
+        }
+        if given != "CHANGES_REQUESTED" {
+            let written = !self.comment.trim().is_empty();
+            let button = ui.add_enabled(written && !posting, secondary_button("Request changes"));
+            if button.on_disabled_hover_text("Write what should change first").clicked() {
+                verdict = Some(false);
+            }
+        }
+        let Some(approve) = verdict else { return };
+        if !self.comment.trim().is_empty() {
+            match ready_to_post(&mut self.comment, &mut self.hold_until) {
+                Some(true) => self.adjusted = false,
+                Some(false) => {
+                    self.adjusted = true;
+                    return;
+                }
+                None => return,
+            }
+        }
+        let body = if self.comment.trim().is_empty() { String::new() } else { self.comment.clone() };
+        app.core.act_on_pull(target.clone(), pull.clone(), if approve { PullEdit::Approve(body) } else { PullEdit::AskChanges(body) });
     }
 
     fn send_comment(&mut self, app: &mut App, target: &Target, pull: &Arc<PullInfo>) {
@@ -1677,7 +1702,7 @@ impl Detail {
             }
         }
         section_end(ui);
-        self.comments(ui, app, target, pull);
+        self.comments(ui, app, target, pull, state);
         section_end(ui);
         section_head(ui, icon::SPARKLE, "Agent answers", 0, |ui| audience(ui, icon::LOCK_SIMPLE, "Only you"));
         for (index, answer) in state.answers.iter().enumerate() {
@@ -1724,8 +1749,9 @@ impl Detail {
         focus
     }
 
-    fn comments(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>) {
+    fn comments(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, state: &Session) {
         let now = crate::core::unix_now();
+        let fixes = Fixes::read(app, pull);
         let said = conversation(pull);
         section_head(ui, icon::CHAT_CIRCLE, "Comments", said.len(), |ui| audience(ui, icon::GITHUB_LOGO, "On GitHub"));
         if said.is_empty() {
@@ -1750,13 +1776,32 @@ impl Detail {
                     let Some((who, _, _)) = c.said.first() else { continue };
                     let texts: Vec<(usize, &str, String)> = c.said.iter().enumerate().map(|(i, (by, _, text))| (i, by.as_str(), github::readable(text, 1536))).filter(|(_, _, t)| !t.is_empty()).collect();
                     let quoted: Vec<String> = texts.iter().map(|(i, by, text)| if *i == 0 { text.clone() } else { format!("{by}: {text}") }).collect();
+                    let resolved = match &state.acting {
+                        Some(PullEdit::Resolve(id, done)) if *id == c.id => *done,
+                        _ => c.resolved,
+                    };
+                    if resolved && !c.path.is_empty() {
+                        on_rail(ui, who, more, |ui| {
+                            ui.horizontal(|ui| {
+                                head_line(ui, who, Some("Resolved".into()), |ui| {
+                                    if c.can_resolve && word_button(ui, "Undo", state.posting.then_some("Waiting for GitHub")) {
+                                        app.core.act_on_pull(target.clone(), pull.clone(), PullEdit::Resolve(c.id, false));
+                                    }
+                                    if word_button(ui, "Show", None) {
+                                        self.sub = Some(Sub::Comment(c.id));
+                                    }
+                                });
+                            });
+                        });
+                        continue;
+                    }
                     on_rail(ui, who, more, |ui| {
+                        let place = format!("{}\n{}", c.place(), quoted.join("\n\n"));
+                        let roomy = ui.available_width() >= 420.0;
                         ui.horizontal(|ui| {
                             head_line(ui, who, age(c.times.first().copied().flatten()), |ui| {
-                                add_to_chat(ui, app, pull.pr.number, who, &format!("{}\n{}", c.place(), quoted.join("\n\n")));
-                                if !c.answered && pull.pr.state == "OPEN" {
-                                    let only = Pr { checks: vec![], comments: vec![c.clone()], ..pull.pr.clone() };
-                                    fix_button(ui, app, pull, &only, target, FixLook::Word);
+                                if roomy {
+                                    self.comment_actions(ui, app, target, pull, state, &fixes, c, &place);
                                 }
                             });
                         });
@@ -1773,6 +1818,14 @@ impl Detail {
                             }
                             rich(ui, &mut app.side_md, &format!("review-comment-{}-{i}", c.id), text);
                         }
+                        if !roomy {
+                            ui.add_space(2.0);
+                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 26.0), Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                self.comment_actions(ui, app, target, pull, state, &fixes, c, &place);
+                            });
+                        }
+                        self.reply_box(ui, app, target, pull, state, c);
                     });
                 }
                 Said::Verdict(n) => {
@@ -1795,6 +1848,74 @@ impl Detail {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn comment_actions(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, state: &Session, fixes: &Fixes, c: &github::Comment, quote: &str) {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let open = pull.pr.state == "OPEN";
+        let thread = !c.path.is_empty();
+        if open && thread && c.can_resolve && word_button(ui, "Resolve", state.posting.then_some("Waiting for GitHub")) {
+            app.core.act_on_pull(target.clone(), pull.clone(), PullEdit::Resolve(c.id, true));
+        }
+        add_to_chat(ui, app, pull.pr.number, &c.said[0].0, quote);
+        if thread && word_button(ui, "Reply", None) {
+            self.replying = if self.replying == Some(c.id) { None } else { Some(c.id) };
+        }
+        if c.answered || !open {
+            return;
+        }
+        if fixes.fixed(c.id) {
+            ui.add_space(5.0);
+            ui.label(RichText::new("Fixed").size(12.5).color(p().good));
+        } else if fixes.comments.contains(&c.id) {
+            ui.add_space(5.0);
+            ui.label(RichText::new("Fixing").size(12.5).color(p().running));
+            spin(ui, 12.0, p().running);
+        } else {
+            let only = Pr { checks: vec![], comments: vec![c.clone()], ..pull.pr.clone() };
+            fix_button(ui, app, pull, &only, FixLook::Word);
+        }
+    }
+
+    fn reply_box(&mut self, ui: &mut Ui, app: &mut App, target: &Target, pull: &Arc<PullInfo>, state: &Session, c: &github::Comment) {
+        let failed = state.comment_error.as_ref().filter(|(_, to, _)| *to == Some(c.id));
+        if self.replying != Some(c.id) {
+            return;
+        }
+        ui.add_space(8.0);
+        let id = egui::Id::new(("pr-inline-reply", c.id));
+        let fresh = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or(id.with("open"), 0u64), c.id) != c.id);
+        let mut send = false;
+        compose_frame().inner_margin(Margin { left: 12, right: 6, top: 6, bottom: 6 }).show(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let draft = self.replies.entry(c.id).or_default();
+                let ready = !state.posting && !draft.trim().is_empty();
+                send = ready && !composer::ime_composing_for(ui, id) && ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, Key::Enter));
+                let button = icon_button(ui, icon::ARROW_UP, "Send reply", ready, ready).on_hover_text("Posts to GitHub");
+                send |= button.clicked() && !button.double_clicked() && !button.triple_clicked();
+                let who = c.said.first().map_or("", |s| s.0.as_str());
+                let edit = ui.add_enabled(
+                    !state.posting,
+                    egui::TextEdit::multiline(draft).id(id).hint_text(format!("Reply to {}", github::one_line(who, 40))).frame(Frame::NONE).desired_rows(1).desired_width(ui.available_width()),
+                );
+                if fresh {
+                    edit.request_focus();
+                }
+            });
+        });
+        if let Some((_, _, error)) = failed {
+            ui.add(egui::Label::new(RichText::new(error).size(12.0).color(p().bad)).wrap());
+        }
+        if send && let Some(draft) = self.replies.get_mut(&c.id) {
+            match ready_to_post(draft, &mut self.hold_until) {
+                Some(true) => {
+                    app.core.post_pull_comment(target.clone(), pull.clone(), draft.clone(), Some(c.id));
+                }
+                Some(false) => app.toast_as(Tone::Warn, "Reply adjusted for mentions, hidden comments or length. Check it, then send again."),
+                None => {}
+            }
+        }
+    }
+
     /// Where a review comment sits in the code, which opens it. A review's own text has no line.
     fn place_link(&mut self, ui: &mut Ui, comment: &github::Comment) {
         ui.horizontal_wrapped(|ui| {
@@ -1807,7 +1928,7 @@ impl Detail {
                 }
             }
             if comment.answered {
-                chip(ui, p().faint, "Resolved");
+                chip(ui, p().faint, if comment.resolved { "Resolved" } else { "Answered" });
             }
         });
     }
@@ -2820,6 +2941,7 @@ mod tests {
             said: vec![("mira".into(), true, "Check cancelled state.".into())],
             times: vec![Some(crate::core::unix_now() - 7200)],
             hunk: "@@ -1,3 +1,4 @@\n fn send() {\n+    retry();".into(),
+            ..Default::default()
         }];
         let info = Arc::new(info);
         let diff_raw = "diff --git a/src/upload.rs b/src/upload.rs\n--- a/src/upload.rs\n+++ b/src/upload.rs\n@@ -1,3 +1,4 @@\n fn send() {\n-    post();\n+    retry();\n+    ok();\n }\n";
@@ -3051,7 +3173,7 @@ mod tests {
     fn a_pull_requests_conversation_holds_everyone_oldest_first() {
         let mut info = pull();
         info.comments = vec![github::PullComment { author: "sam".into(), body: "Later".into(), created_at: Some(30) }];
-        let said = |id, path: &str, who: &str, at| github::Comment { id, path: path.into(), line: None, answered: false, said: vec![(who.into(), true, "x".into())], times: vec![Some(at)], hunk: String::new() };
+        let said = |id, path: &str, who: &str, at| github::Comment { id, path: path.into(), line: None, answered: false, said: vec![(who.into(), true, "x".into())], times: vec![Some(at)], ..Default::default() };
         info.pr.comments = vec![said(1, "src/a.rs", "mira", 10), said(2, "", "noor", 20)];
         let verdict = |login: &str, state: &str, at| github::Reviewer { login: login.into(), state: state.into(), at: Some(at), ..Default::default() };
         info.reviewers = vec![verdict("noor", "CHANGES_REQUESTED", 20), verdict("lee", "APPROVED", 40), verdict("kai", "REQUESTED", 50), verdict("ash", "COMMENTED", 60)];
@@ -3275,6 +3397,79 @@ mod tests {
         let legacy_merged = merge_review_files(None, &legacy_issues, None);
         assert_eq!(legacy_merged.len(), 1);
         assert_eq!(legacy_merged[0].nums, vec![(0, 4), (0, 5), (12, 0)]);
+    }
+
+    #[test]
+    fn the_page_lists_what_blocks_the_merge_and_follows_each_step() {
+        let dir = crate::core::tests::TestDir::new();
+        let core = dir.core();
+        let project = core.open_project(dir.0.to_str().unwrap());
+        let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
+        app.project = Some(project.clone());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let target = Target { project: project.clone(), cwd: dir.0.to_string_lossy().into_owned(), thread: None };
+        let mut detail = Detail::default();
+        let mut draw = |app: &mut App, info: &PullInfo| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(350.0, 900.0))), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| {
+                detail.blockers(ui, app, &target, &Arc::new(info.clone()), &Session::default(), &mut None);
+                assert!(ui.min_rect().right() <= 351.0, "{:?}", ui.min_rect());
+            });
+            out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect::<Vec<_>>().join("\n")
+        };
+        let has = |text: &str, all: &[&str], none: &[&str]| {
+            assert!(all.iter().all(|w| text.contains(w)) && !none.iter().any(|w| text.contains(w)), "{text}");
+        };
+        let check = |name: &str, state| crate::git::Check { name: name.into(), state, link: String::new() };
+        let mut info = pull();
+        (info.mine, info.review_needed, info.merge_state) = (true, true, "BLOCKED".into());
+        (info.pr.branch, info.pr.base) = ("sync".into(), "main".into());
+        info.standing = github::Standing { id: "PR_1".into(), viewer: info.author.clone(), can_edit: true, can_write: true, can_update_branch: true, behind: 3, people: vec!["maya".into()] };
+        info.pr.checks = vec![check("test", CheckState::Failed), check("lint", CheckState::Passed)];
+        let said = |id, who: &str| github::Comment { id, path: "a.rs".into(), line: Some(1), said: vec![(who.into(), true, "x".into())], can_resolve: true, ..Default::default() };
+        info.pr.comments = vec![said(7, "maya"), said(8, "theo")];
+        has(&draw(&mut app, &info), &["4 things before this can merge", "Fix all", "Tests failed", "1 of 2 checks", "See log", "2 comments open", "maya, theo", "Fix both", "3 commits behind main", "Update", "No one has approved", "Ask for a review"], &["Merge"]);
+
+        let id = core.new_thread(&project, Provider::Codex, "default", None);
+        core.edit(&id, |t| {
+            (t.status, t.turn, t.harness.pull.number) = (Status::Running, 1, 42);
+            t.harness.from = Some(crate::state::BranchFrom { name: "sync".into(), pull: Some(42), fork: false, url: info.pr.url.clone() });
+            t.worktree_pending = true;
+            t.harness.pull.fixing = Some(crate::state::Fixing { turn: 1, from: Some("abc".into()), checks: true, comments: vec![7, 8], ..Default::default() });
+        });
+        has(&draw(&mut app, &info), &["Codex is fixing the tests", "Codex is answering the comments"], &["Fix both", "Fix all", "Push"]);
+
+        core.edit(&id, |t| {
+            t.status = Status::Idle;
+            t.harness.pull.fixing = None;
+            t.harness.pull.committed = "abc".into();
+            t.harness.pull.made = Some(crate::state::Made { commit: "d".repeat(40), checks: true, comments: vec![7, 8], files: 2 });
+        });
+        has(&draw(&mut app, &info), &["Push 3 fixes", "Test fix ready", "2 files", "Both comments fixed", "See change"], &["Fix all"]);
+
+        info.pr.head = "def".into();
+        info.pr.checks[0].state = CheckState::Pending;
+        info.pr.comments.clear();
+        (info.standing.behind, info.reviewers) = (0, vec![github::Reviewer { login: "maya".into(), state: "REQUESTED".into(), ..Default::default() }]);
+        has(&draw(&mut app, &info), &["2 things", "Tests running", "1 of 2 done", "Waiting for maya"], &["Push", "Fix", "Ask for a review"]);
+
+        info.pr.checks[0].state = CheckState::Passed;
+        (info.review_needed, info.pr.clear) = (false, true);
+        has(&draw(&mut app, &info), &["Ready to merge", "Merge"], &["before this can merge"]);
+        info.pr.draft = true;
+        has(&draw(&mut app, &info), &["1 thing before", "Still a draft", "Mark as ready"], &["Ready to merge"]);
+        info.pr.draft = false;
+
+        (info.mine, info.author, info.standing.viewer) = (false, "sam".into(), "maya".into());
+        has(&draw(&mut app, &info), &["sam asked you to review this", "Explain", "Review", "Ready to merge"], &[]);
+        info.reviewers[0].state = "APPROVED".into();
+        has(&draw(&mut app, &info), &["You approved this"], &["asked you"]);
+        info.pr.state = "CLOSED".into();
+        has(&draw(&mut app, &info), &["Closed without merging", "Reopen"], &["Merge\n"]);
+        info.pr.state = "MERGED".into();
+        has(&draw(&mut app, &info), &["Merged into main"], &["Reopen"]);
     }
 
     #[test]

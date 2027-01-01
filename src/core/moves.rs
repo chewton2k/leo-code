@@ -1,0 +1,248 @@
+use super::*;
+
+pub struct Moved {
+    to: String,
+    before: Vec<Thread>,
+}
+
+fn family<'a>(st: &'a State, thread: &str) -> Vec<&'a Thread> {
+    st.family_ids(thread).iter().filter_map(|id| st.thread(id)).collect()
+}
+
+impl State {
+    pub fn movable(&self, t: &Thread) -> bool {
+        !t.project.is_empty() && !t.archived && !t.is_worker() && !t.is_side_chat() && t.captain.is_none() && t.pair.is_none() && !t.walled && !t.fixing() && !t.worktree_pending
+    }
+
+    pub fn takes_threads(&self, t: &Thread, project: &str) -> bool {
+        t.project != project && self.project(project).is_some_and(|p| !p.archived)
+    }
+}
+
+impl Moved {
+    pub fn thread(&self) -> &str {
+        &self.before[0].id
+    }
+    pub fn project(&self) -> &str {
+        &self.to
+    }
+}
+
+impl Core {
+    pub fn move_block(&self, thread: &str, project: &str) -> Option<String> {
+        self.can_move(&self.lock(), thread, project).err()
+    }
+
+    fn can_move(&self, st: &State, thread: &str, project: &str) -> Result<(String, String), String> {
+        let t = st.thread(thread).ok_or("The thread is gone")?;
+        if !st.movable(t) || !st.takes_threads(t, project) {
+            return Err("This thread can't be moved there".into());
+        }
+        let checking = self.checking.lock().unwrap();
+        let works = |t: &&Thread| t.busy() || t.harness.measuring || !t.harness.awaiting.is_empty() || !t.harness.jobs.is_empty() || t.fixing() || checking.contains_key(&t.id);
+        if family(st, thread).iter().any(works) {
+            return Err("Wait until it finishes, then move it".into());
+        }
+        let name = |id: &str| st.project(id).map(|p| p.name.clone()).ok_or("The project is gone");
+        Ok((name(&t.project)?, name(project)?))
+    }
+
+    /// Runs git: call it off the UI thread.
+    pub fn move_thread(self: &Arc<Self>, thread: &str, project: &str) -> Result<Moved, String> {
+        let (from, _) = self.can_move(&self.lock(), thread, project)?;
+        if self.unlanded(&[thread.to_string()]).is_err() {
+            return Err(format!("It has changes in its own copy that are not in {from} yet. Bring them over first."));
+        }
+        let ids: Vec<String> = {
+            let st = self.lock();
+            std::iter::once(thread.to_string()).chain(st.side_chats(thread).map(|t| t.id.clone())).collect()
+        };
+        ids.iter().for_each(|id| self.ensure_loaded(id));
+        self.update(|st| {
+            let (from, to) = self.can_move(st, thread, project)?;
+            let mut before = Vec::new();
+            for id in &ids {
+                let taken = st.threads.iter().any(|t| t.project == project && st.thread(id).is_some_and(|own| own.name == t.name));
+                let fresh = taken.then(|| pick_name(st, project));
+                let Some(t) = st.thread_mut_if(id, |t| t.loaded) else { return Err("This thread is still loading".to_string()) };
+                before.push(t.clone());
+                let started = t.turn > 0 || !t.items.is_empty();
+                if started || t.inherited.is_some() {
+                    let note = format!("This conversation began in another project, {from}, and continues in {to}. The files it edited are in {from}, not in this folder.");
+                    t.inherited = Some(t.inherited.take().map_or(note.clone(), |old| format!("{note}\n{old}")));
+                }
+                let (provider, model, effort) = (t.provider, t.model.clone(), t.effort.clone());
+                move_to(t, provider, &model, effort.as_deref(), None);
+                t.project = project.to_string();
+                t.name = fresh.unwrap_or_else(|| t.name.clone());
+                (t.cwd, t.worktree_base, t.imported, t.recall) = (None, None, None, None);
+                (t.harness, t.merged, t.settled, t.settled_pull, t.place) = (Harness::default(), false, false, 0, 0);
+                t.touched_paths.clear();
+                t.change_trees.clear();
+                t.items.iter_mut().for_each(|i| i.snapshot = None);
+                if started {
+                    t.items.push(Item::new(Kind::Notice, format!("Moved to {to}. {} continues here with a summary.", provider.spoken())));
+                }
+                self.settle_move(t);
+            }
+            self.store.save_meta(st);
+            Ok(Moved { to: project.to_string(), before })
+        })
+    }
+
+    pub fn undo_move(&self, moved: &Moved) -> Result<String, String> {
+        moved.before.iter().for_each(|t| self.ensure_loaded(&t.id));
+        self.update(|st| {
+            let untouched = |old: &Thread| st.thread(&old.id).is_some_and(|t| {
+                let notice = usize::from(old.turn > 0 || !old.items.is_empty());
+                t.loaded && !t.busy() && t.project == moved.to && t.turn == old.turn && t.items.len() == old.items.len() + notice
+            });
+            if !moved.before.iter().all(untouched) || !moved.before.iter().all(|old| st.project(&old.project).is_some_and(|p| !p.archived)) {
+                return Err("The thread has changed since it moved, so it stays".to_string());
+            }
+            for old in &moved.before {
+                let Some(t) = st.thread_mut(&old.id) else { continue };
+                let rev = t.rev;
+                *t = Thread { rev, touched: t.touched, title: t.title.clone(), pinned: t.pinned, ..old.clone() };
+                self.settle_move(t);
+            }
+            self.store.save_meta(st);
+            Ok(moved.before[0].project.clone())
+        })
+    }
+
+    fn settle_move(&self, t: &Thread) {
+        self.stop_script(&t.id);
+        self.kill_agent(&t.id);
+        self.save_thread(t);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::TestDir;
+    use super::*;
+
+    struct Two {
+        core: Arc<Core>,
+        from: String,
+        to: String,
+        _dir: Arc<TestDir>,
+    }
+
+    fn two() -> Two {
+        let dir = TestDir::new();
+        let core = dir.core();
+        let open = |name: &str| {
+            let path = dir.0.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            core.open_project(path.to_str().unwrap())
+        };
+        let (from, to) = (open("campus"), open("notes"));
+        Two { core, from, to, _dir: dir }
+    }
+
+    fn talked(core: &Arc<Core>, project: &str, provider: Provider) -> String {
+        let id = core.new_thread(project, provider, "default", None);
+        core.edit(&id, |t| {
+            (t.turn, t.session, t.recall) = (2, Some("old-session".into()), Some("campus hint".into()));
+            let mut asked = Item::new(Kind::User, "Open settings from the profile");
+            asked.snapshot = Some("abc@def".into());
+            t.items.extend([asked, Item::new(Kind::Assistant, "Done, it opens now")]);
+            t.touched_paths = vec!["src/profile.rs".into()];
+            t.change_trees.insert("src/profile.rs".into(), ("a".into(), "b".into()));
+        });
+        id
+    }
+
+    #[test]
+    fn a_moved_thread_starts_fresh_in_the_new_folder_with_a_summary_for_every_provider() {
+        for provider in Provider::ALL {
+            let Two { core, from, to, _dir } = two();
+            let id = talked(&core, &from, provider);
+            let side = core.new_thread(&from, provider, "default", None);
+            core.edit(&side, |t| t.side_of = Some(id.clone()));
+            let moved = core.move_thread(&id, &to).unwrap();
+            {
+                let st = core.lock();
+                let t = st.thread(&id).unwrap();
+                assert_eq!((t.project.as_str(), t.provider, t.model.as_str(), &t.session, &t.recall), (to.as_str(), provider, "default", &None, &None));
+                assert_eq!(thread_dir(&st, t), st.project(&to).unwrap().path);
+                assert_eq!(st.thread(&side).unwrap().project, to, "its side chat goes along");
+                let summary = t.handoff.as_deref().unwrap();
+                for part in ["Open settings from the profile", "Done, it opens now", "src/profile.rs", "are in campus, not in this folder"] {
+                    assert!(summary.contains(part), "{part} missing from {summary}");
+                }
+                assert!(t.touched_paths.is_empty() && t.change_trees.is_empty() && t.items.iter().all(|i| i.snapshot.is_none()));
+                assert_eq!(t.items.last().unwrap().text, format!("Moved to notes. {} continues here with a summary.", provider.spoken()));
+            }
+            core.store.flush();
+            let disk = core.store.load();
+            assert_eq!(disk.thread(&id).unwrap().project, to, "the move is saved");
+
+            core.undo_move(&moved).unwrap();
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            assert_eq!((t.project.as_str(), t.session.as_deref(), t.items.len(), &t.handoff), (from.as_str(), Some("old-session"), 2, &None));
+            assert_eq!(t.items[0].snapshot.as_deref(), Some("abc@def"));
+            assert_eq!(st.thread(&side).unwrap().project, from);
+        }
+    }
+
+    #[test]
+    fn threads_that_must_stay_are_refused_and_left_alone() {
+        let Two { core, from, to, _dir } = two();
+        let id = talked(&core, &from, Provider::Claude);
+        let worker = core.new_thread(&from, Provider::Claude, "default", Some(&id));
+        let stay = |core: &Arc<Core>, why: &str| {
+            assert!(core.move_thread(&id, &to).is_err(), "{why}");
+            assert_eq!(core.lock().thread(&id).unwrap().project, from, "{why}");
+        };
+        type Change = fn(&mut Thread, bool);
+        let changes: [(&str, Change); 7] = [
+            ("working", |t, on| t.status = if on { Status::Running } else { Status::Idle }),
+            ("asking", |t, on| t.status = if on { Status::WaitingApproval } else { Status::Idle }),
+            ("walled", |t, on| t.walled = on),
+            ("fixing a pull request", |t, on| t.harness.pull.fixing = on.then(Default::default)),
+            ("one of two attempts", |t, on| t.pair = on.then(|| "x".into())),
+            ("archived", |t, on| t.archived = on),
+            ("still getting its folder", |t, on| t.worktree_pending = on),
+        ];
+        for (why, change) in changes {
+            core.edit(&id, |t| change(t, true));
+            stay(&core, why);
+            core.edit(&id, |t| change(t, false));
+        }
+        core.edit(&worker, |t| t.status = Status::Running);
+        stay(&core, "its agent works");
+        core.edit(&worker, |t| t.status = Status::Idle);
+        assert!(core.move_thread(&worker, &to).is_err() && core.move_thread(&id, &from).is_err() && core.move_thread(&id, "gone").is_err());
+        let moved = core.move_thread(&id, &to).unwrap();
+        assert_eq!(core.lock().thread(&worker).unwrap().project, from, "finished agents stay with their files");
+        core.edit(&id, |t| t.turn += 1);
+        assert!(core.undo_move(&moved).is_err());
+        assert_eq!(core.lock().thread(&id).unwrap().project, to, "undo never throws away a newer message");
+    }
+
+    #[test]
+    fn unsaved_work_in_its_own_copy_keeps_a_thread_in_place() {
+        let Two { core, from, to, _dir } = two();
+        let repo = core.lock().project(&from).unwrap().path.clone();
+        let git = |dir: &str, args: &[&str]| assert!(Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false"]).args(args).current_dir(dir).output().unwrap().status.success(), "{args:?}");
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        let copy = format!("{repo}/.leo/worktrees/one");
+        git(&repo, &["worktree", "add", "-q", "-b", "leo/one", &copy]);
+        let id = talked(&core, &from, Provider::Claude);
+        core.edit(&id, |t| t.cwd = Some(copy.clone()));
+        let file = format!("{copy}/new.txt");
+        std::fs::write(&file, "work").unwrap();
+        assert!(core.move_thread(&id, &to).err().unwrap().contains("not in campus yet"));
+        assert_eq!(core.lock().thread(&id).unwrap().cwd.as_ref(), Some(&copy));
+        std::fs::remove_file(&file).unwrap();
+        let moved = core.move_thread(&id, &to).unwrap();
+        assert!(core.lock().thread(&id).unwrap().cwd.is_none());
+        core.undo_move(&moved).unwrap();
+        assert_eq!(core.lock().thread(&id).unwrap().cwd.as_ref(), Some(&copy));
+    }
+}

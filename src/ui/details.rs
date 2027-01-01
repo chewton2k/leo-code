@@ -21,7 +21,7 @@ const EDITORS: [&str; 12] = [
 const FINDER: &str = "Finder";
 const FINDER_APP: &str = "/System/Library/CoreServices/Finder.app";
 
-type GitRead = (Result<Option<Pr>, String>, Option<(usize, usize)>);
+type GitRead = (Result<Option<Pr>, String>, Option<(usize, usize)>, crate::git::Place);
 
 #[derive(Default)]
 pub(super) struct Side {
@@ -57,6 +57,7 @@ pub(super) struct Side {
 struct GitInfo {
     pr: Option<Pr>,
     totals: Option<(usize, usize)>,
+    place: crate::git::Place,
     loaded: bool,
 }
 
@@ -174,6 +175,10 @@ impl App {
         self.side.git.pr.clone()
     }
 
+    pub(super) fn branch_place(&self) -> Option<crate::git::Place> {
+        self.side.git.loaded.then(|| self.side.git.place.clone())
+    }
+
     pub(super) fn side_totals(&self) -> Option<(usize, usize)> {
         self.side.git.totals
     }
@@ -228,10 +233,10 @@ impl App {
 
     pub(super) fn poll_side(&mut self, ctx: &egui::Context) {
         self.poll_repo_url(ctx);
-        if let Some((pr, totals)) = self.side.git_job.as_ref().and_then(take) {
+        if let Some((pr, totals, place)) = self.side.git_job.as_ref().and_then(take) {
             // A read that failed keeps what was last known.
             let pr = pr.unwrap_or_else(|_| self.side.git.pr.take());
-            self.side.git = GitInfo { pr, totals, loaded: true };
+            self.side.git = GitInfo { pr, totals, place, loaded: true };
             self.side.git_job = None;
         }
         self.side.load = crate::machine::latest().or(self.side.load);
@@ -262,14 +267,14 @@ impl App {
         if self.side.git_job.is_none() && self.side.git_at.is_none_or(|at| at.elapsed() >= every) {
             self.side.git_at = Some(Instant::now());
             let cwd = dir.clone();
-            self.side.git_job = Some(spawn_job(ctx, move || (crate::git::pr_status(&cwd, None), crate::git::branch_totals(&cwd).ok())));
+            self.side.git_job = Some(spawn_job(ctx, move || (crate::git::pr_status(&cwd, None), crate::git::branch_totals(&cwd).ok(), crate::git::place(&cwd))));
         }
     }
 
     pub(super) fn overview_card(&mut self, ui: &mut Ui) {
         let panel = egui::Panel::right("overview-card").frame(Frame::NONE).show_separator_line(false).resizable(false).exact_size(CARD_WIDTH);
         panel.show_collapsible(ui, &mut { self.side.card }, |ui| {
-            Frame::new().outer_margin(Margin { left: 0, right: 12, top: 8, bottom: 8 }).show(ui, |ui| self.overview_content(ui));
+            Frame::new().outer_margin(Margin { left: 0, right: 12, top: 8, bottom: 8 }).show(ui, |ui| self.overview_content(ui, false));
         });
     }
 
@@ -297,7 +302,7 @@ impl App {
         (self.side.git, self.side.git_at) = (GitInfo::default(), None);
     }
 
-    pub(super) fn overview_content(&mut self, ui: &mut Ui) {
+    pub(super) fn overview_content(&mut self, ui: &mut Ui, flat: bool) {
         let ctx = ui.ctx().clone();
         self.poll_side(&ctx);
         egui::ScrollArea::vertical().id_salt("overview-panel").auto_shrink([false, true]).show(ui, |ui| {
@@ -306,7 +311,7 @@ impl App {
             }
             Frame::new().inner_margin(Margin::symmetric(4, 0)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
-                self.panel_sections(ui);
+                self.panel_sections(ui, flat);
             });
         });
     }

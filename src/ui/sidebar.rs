@@ -494,6 +494,8 @@ impl App {
                 self.toast_with_action(format!("Settled {} {threads}", ids.len()), "Undo", ToastAction::Unsettle(ids));
             }
         }
+        self.take_move();
+        self.move_card(ui);
         let listed = self.sidebar_list();
         self.follow_project(&listed);
         let open = !self.sidebar_hidden;
@@ -689,7 +691,7 @@ impl App {
                     self.rename_project_row(ui.ctx(), &proj.id);
                 }
             }
-            self.drop_held(ui, slots, list, &mut HashSet::new(), true);
+            self.drop_held(ui, &slots, list, &mut HashSet::new(), true);
         });
         let add = bar_cell(ui, "Open project", false);
         let ink = if add.hovered() { p().text } else { p().muted };
@@ -900,7 +902,8 @@ impl App {
                     }
                 }
                 let slots = std::mem::take(&mut self.slots);
-                self.drop_held(ui, slots, &listed, &mut collapsed, false);
+                self.drop_held(ui, &slots, &listed, &mut collapsed, false);
+                self.slots = slots;
             }
             if has_remote_macs {
                 self.remote_mac_sections(ui, &filter);
@@ -1559,6 +1562,9 @@ impl App {
             if menu_item(ui, bell_icon, mute_label, "", p().text).clicked() {
                 self.core.set_thread(&t.id, |t| t.muted = !t.muted);
                 ui.close();
+            }
+            if !t.settled && !t.busy() && working + waiting == 0 {
+                self.move_menu(ui, t);
             }
             ui.separator();
             if (t.settled || t.can_fold() && working + waiting == 0)

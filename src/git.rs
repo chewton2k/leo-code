@@ -1371,6 +1371,41 @@ pub fn commit_fix(repo: &str, dir: &str, pr: &Pr, from: &str) -> Result<Option<(
     Ok(Some((made, changed.split_terminator('\0').map(str::to_string).collect())))
 }
 
+pub fn push_fix(repo: &str, pr: &Pr, made: &str) -> Result<(), String> {
+    if pr.fork || pr.state != "OPEN" || pr.branch.is_empty() || pr.branch == pr.base {
+        return Err(format!("#{} changed on GitHub meanwhile", pr.number));
+    }
+    if made.len() < 40 || !made.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("leo lost track of the fix's commit".into());
+    }
+    git_timed(repo, &["merge-base", "--is-ancestor", &pr.head, made], READ_TIMEOUT).map_err(|_| "the fix is no longer on top of this pull request".to_string())?;
+    let remote = remote_of(repo, &pr.url, "(push)")?;
+    let mut command = Command::new("git");
+    command.env("GIT_TERMINAL_PROMPT", "0").args(["-c", NO_HOOKS, "-c", "core.fsmonitor=false", "push", "--recurse-submodules=no", &remote, &format!("{made}:refs/heads/{}", pr.branch)]);
+    timed(command, repo, "git push", ACTION_TIMEOUT, None).map(drop)
+}
+
+pub fn fix_patch(repo: &str, from: &str, made: &str) -> Result<String, String> {
+    if [from, made].iter().any(|id| id.len() < 7 || !id.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err("leo lost track of the fix's commit".into());
+    }
+    git_timed(repo, &["diff-tree", "-r", "-p", "--no-color", "--no-renames", from, made], READ_TIMEOUT)
+}
+
+pub fn catch_up(repo: &str, dir: &str, pr: &Pr) -> Result<(), String> {
+    let folder = fix_folder(repo, dir, pr)?;
+    if folder.head == pr.head {
+        return Ok(());
+    }
+    let read = |args: &[&str]| git_timed_at(&folder.top, args, ACTION_TIMEOUT, Some(&folder.git_dir), None);
+    if !read(&["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=all"])?.is_empty() {
+        return Err("this folder has changes that are not committed".into());
+    }
+    let remote = remote_of(repo, &pr.url, "(fetch)")?;
+    git_timed(repo, &["fetch", "--recurse-submodules=no", &remote, &format!("refs/heads/{}", pr.branch)], ACTION_TIMEOUT)?;
+    read(&["merge", "--ff-only", &pr.head]).map(drop)
+}
+
 /// The command that pushes `made`, a commit from `commit_fix`, for the person to run.
 /// It runs no hooks: the project can keep them in a folder the fix could have written.
 pub fn push_command(repo: &str, pr: &Pr, made: &str) -> Result<String, String> {
@@ -1709,7 +1744,11 @@ pub fn create_pr(cwd: &str, title: &str, body: &str, base: Option<&str>) -> Resu
     if base.is_some() && current_branch(cwd).as_deref() == base {
         return Err(format!("This folder is on {}. A pull request needs its own branch.", base.unwrap_or_default()));
     }
-    git(cwd, &["push", "-u", "origin", "HEAD"])?;
+    push_head(cwd)?;
+    open_pr(cwd, title, body, base)
+}
+
+pub fn open_pr(cwd: &str, title: &str, body: &str, base: Option<&str>) -> Result<String, String> {
     let mut args = vec!["pr".to_string(), "create".into(), format!("--title={title}"), format!("--body={body}")];
     args.extend(base.map(|b| format!("--base={b}")));
     gh(cwd, &args.iter().map(String::as_str).collect::<Vec<_>>(), ACTION_TIMEOUT)
@@ -1727,6 +1766,34 @@ pub fn default_branch(cwd: &str) -> Option<String> {
         .into_iter()
         .find(|b| git_timed(cwd, &["rev-parse", "--verify", "-q", &format!("refs/heads/{b}")], READ_TIMEOUT).is_ok())
         .map(str::to_string)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Place {
+    pub branch: String,
+    pub base: Option<String>,
+    pub remote: bool,
+    pub unpushed: usize,
+    pub own: usize,
+}
+
+pub fn place(cwd: &str) -> Place {
+    let count = |range: &[&str]| {
+        let args: Vec<&str> = ["rev-list", "--count", "HEAD"].into_iter().chain(range.iter().copied()).collect();
+        git_timed(cwd, &args, READ_TIMEOUT).ok().and_then(|n| n.trim().parse().ok()).unwrap_or(0)
+    };
+    Place {
+        branch: current_branch(cwd).unwrap_or_default(),
+        base: default_branch(cwd),
+        remote: git_timed(cwd, &["remote", "get-url", "origin"], READ_TIMEOUT).is_ok(),
+        unpushed: count(&["--not", "--remotes=origin"]),
+        own: merge_base(cwd).map_or(0, |base| count(&["--not", &base])),
+    }
+}
+
+pub fn last_subject(cwd: &str) -> Option<String> {
+    let subject = git_timed(cwd, &["log", "-1", "--format=%s"], READ_TIMEOUT).ok()?;
+    Some(subject.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 pub fn head_commit(cwd: &str) -> Option<String> {

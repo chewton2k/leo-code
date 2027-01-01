@@ -62,6 +62,12 @@ const fileAskBtn = byId("file-ask-btn");
 const prBar = byId("pr-bar");
 const prBarBtn = byId("pr-bar-btn");
 const prBarAlt = byId("pr-bar-alt");
+const reviewBar = document.createElement("div");
+reviewBar.className = "readonly-bar is-single review-bar";
+const reviewBarBtn = document.createElement("button");
+reviewBarBtn.type = "button";
+reviewBar.append(reviewBarBtn);
+prBar.after(reviewBar);
 const actionSheet = byId("action-sheet");
 const actionBackdrop = byId("action-backdrop");
 const actionTitle = byId("action-title");
@@ -182,6 +188,7 @@ const PATHS = {
   chevron: ["M9 5l7 7-7 7"],
   chevronDown: ["M6 9l6 6 6-6"],
   check: ["M5 12.5l4.5 4.5L19 7.5"],
+  alertCircle: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 7.5v5.5", "M12 16.5h.01"],
   shuffle: ["M3 7h12M12 4l3 3-3 3M21 17H9M12 14l-3 3 3 3"],
   star: ["M12 2.8l2.8 5.7 6.3.9-4.55 4.4 1.07 6.26L12 17.1l-5.62 2.96 1.07-6.26L2.9 9.4l6.3-.9z"],
   wrench: ["M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"],
@@ -320,7 +327,7 @@ let reviewThread = "";
 let reviewItem = "";
 let reviewData = null;
 let reviewOpenFiles = new Map();
-let reviewOpenNotes = new Map();
+let reviewNotesOpen = false;
 let reviewSent = new Set();
 let reviewLastRunning = false;
 let keepWorkingData = { mode: "off", at: null, time: "23:00", count: 0, running: 0 };
@@ -1403,12 +1410,10 @@ function loadingPage(page) {
       return loadingBlock(block, loadingGroup(loadingRows("script").slice(0, 2), "Checks"), commands);
     }
     case "review": {
-      const section = el("section", "card rv-summary");
-      const head = el("div", "rv-summary-head");
-      const verdict = el("div", "rv-verdict");
-      verdict.append(loadingMark("24px", "glyph"), loadingLine("38%"));
-      head.append(verdict);
-      section.append(head, ...["86%", "69%"].map((width) => loadingLine(width)));
+      const section = el("section", "block");
+      const verdict = el("div", "rv-flat-verdict");
+      verdict.append(loadingMark("23px", "glyph"), loadingLine("38%"));
+      section.append(verdict, ...["86%", "69%"].map((width) => loadingLine(width)));
       return loadingBlock(section);
     }
     case "run": {
@@ -1477,7 +1482,20 @@ function sprite(name) {
   return svg.cloneNode(true);
 }
 
-const logo = (engine) => el("span", "logo " + engine);
+const COPILOT_LOGO = [
+  "M7.998 15.035c-4.562 0-7.873-2.914-7.998-3.749V9.338c.085-.628.677-1.686 1.588-2.065.013-.07.024-.143.036-.218.029-.183.06-.384.126-.612-.201-.508-.254-1.084-.254-1.656 0-.87.128-1.769.693-2.484.579-.733 1.494-1.124 2.724-1.261 1.206-.134 2.262.034 2.944.765.05.053.096.108.139.165.044-.057.094-.112.143-.165.682-.731 1.738-.899 2.944-.765 1.23.137 2.145.528 2.724 1.261.566.715.693 1.614.693 2.484 0 .572-.053 1.148-.254 1.656.066.228.098.429.126.612.012.076.024.148.037.218.924.385 1.522 1.471 1.591 2.095v1.872c0 .766-3.351 3.795-8.002 3.795Zm0-1.485c2.28 0 4.584-1.11 5.002-1.433V7.862l-.023-.116c-.49.21-1.075.291-1.727.291-1.146 0-2.059-.327-2.71-.991A3.222 3.222 0 0 1 8 6.303a3.24 3.24 0 0 1-.544.743c-.65.664-1.563.991-2.71.991-.652 0-1.236-.081-1.727-.291l-.023.116v4.255c.419.323 2.722 1.433 5.002 1.433ZM6.762 2.83c-.193-.206-.637-.413-1.682-.297-1.019.113-1.479.404-1.713.7-.247.312-.369.789-.369 1.554 0 .793.129 1.171.308 1.371.162.181.519.379 1.442.379.853 0 1.339-.235 1.638-.54.315-.322.527-.827.617-1.553.117-.935-.037-1.395-.241-1.614Zm4.155-.297c-1.044-.116-1.488.091-1.681.297-.204.219-.359.679-.242 1.614.091.726.303 1.231.618 1.553.299.305.784.54 1.638.54.922 0 1.28-.198 1.442-.379.179-.2.308-.578.308-1.371 0-.765-.123-1.242-.37-1.554-.233-.296-.693-.587-1.713-.7Z",
+  "M6.25 9.037a.75.75 0 0 1 .75.75v1.501a.75.75 0 0 1-1.5 0V9.787a.75.75 0 0 1 .75-.75Zm4.25.75v1.501a.75.75 0 0 1-1.5 0V9.787a.75.75 0 0 1 1.5 0Z",
+];
+
+function logo(engine) {
+  const node = el("span", "logo " + engine);
+  if (engine === "copilot") {
+    const svg = shape("svg", { viewBox: "0 0 16 16", "aria-hidden": "true" });
+    svg.append(...COPILOT_LOGO.map((d) => shape("path", { d })));
+    node.append(svg);
+  }
+  return node;
+}
 
 const providerDisplayName = (prov) => (prov?.id === "agy" ? "Antigravity" : prov?.short || prov?.label || prov?.id || "");
 
@@ -2110,13 +2128,13 @@ async function uploadSelectedFiles(files) {
 }
 
 function setBackgroundInert(active) {
-  for (const node of [headerEl, content, tabbar, composer, jumpLatestBtn, readonlyBar, changesBar]) {
+  for (const node of [headerEl, content, tabbar, composer, jumpLatestBtn, readonlyBar, changesBar, reviewBar]) {
     if (active) node.inert = true;
     else if (node === composer) node.inert = !composer.classList.contains("is-visible");
     else if (node === tabbar) node.inert = !tabbar.classList.contains("is-visible");
     else if (node === jumpLatestBtn) node.inert = !jumpLatestBtn.classList.contains("is-visible");
     else if (node === readonlyBar) node.inert = !readonlyBar.classList.contains("is-visible");
-    else if (node === changesBar) node.inert = !changesBar.classList.contains("is-visible");
+    else if (node === changesBar || node === reviewBar) node.inert = !node.classList.contains("is-visible");
     else node.inert = false;
   }
 }
@@ -9923,31 +9941,58 @@ function reviewSuggestionBox(beforeText, afterText) {
   return box;
 }
 
-async function runReviewAction(data, finding, actionName, control) {
-  if (control) control.disabled = true;
-  const path = `/api/threads/${current}/review/${encodeURIComponent(reviewItem)}`;
-  const body = { action: actionName, path: finding.path, line: Number(finding.line) || 0, note: finding.note || "" };
+function reviewFixMessage(f) {
+  let text = `Fix this review finding in \`${f.path}:${f.line}\``;
+  if (f.title) text += ` \u2014 ${f.title}`;
+  text += ":\n\n";
+  if (f.text) text += `\`\`\`\n${f.text}\n\`\`\`\n\n`;
+  text += f.note || "";
+  if (f.suggestion) text += `\n\nSuggested change:\n\`\`\`\n${f.suggestion}\n\`\`\``;
+  return text;
+}
+
+async function runReviewAction(data, findings, actionName, control) {
+  const thread = current;
+  const many = findings.length > 1;
+  const [finding] = findings;
+  let path = `/api/threads/${thread}/review/${encodeURIComponent(reviewItem)}`;
+  let body = { action: actionName, path: finding.path, line: Number(finding.line) || 0, note: finding.note || "" };
+  if (many) {
+    const text = findings.map(reviewFixMessage).join("\n\n");
+    if (tooLong(text)) return note("These are too long to send at once. Fix them one at a time.", "error");
+    path = `/api/threads/${thread}/messages`;
+    body = { text, id: draftId(viewKey(view), text) };
+  }
+  control.disabled = true;
   try {
     await apiAction(path, body, 15000);
+    const threadCacheKey = "thread:" + thread;
+    if (viewCache.has(threadCacheKey)) viewCache.delete(threadCacheKey);
     if (actionName === "fix") {
-      reviewSent.add(reviewFindingKey(finding));
-      note(`Sent fix to ${data.providerLabel || "agent"}`, "good");
+      if (many) draft = null;
+      for (const f of findings) reviewSent.add(reviewFindingKey(f));
+      note(`Sent ${many ? "fixes" : "fix"} to ${data.providerLabel || "agent"}`, "good");
+      if (view.name === "review" && current === thread) showReview({ ...reviewData, busy: true });
     } else {
       note("");
     }
-    const threadCacheKey = "thread:" + current;
-    if (viewCache.has(threadCacheKey)) viewCache.delete(threadCacheKey);
     poll();
   } catch (error) {
     if (error?.status === 401) return signedOut();
     const msg = error?.status === 403
       ? (data.walled ? "Actions on walled threads stay on your Mac." : NOT_ALLOWED)
       : error?.status === 409
-        ? (actionName === "fix" && data.busy ? "Wait for the agent to finish." : "That finding is no longer available.")
+        ? (many ? OFF : actionName === "fix" && data.busy ? "Wait for the agent to finish." : "That finding is no longer available.")
         : "That did not go through. Try again.";
     note(msg, "error");
-    if (control) control.disabled = false;
+    control.disabled = false;
   }
+}
+
+function reviewDelta(f) {
+  if (f.delta === "new") return ["New", "is-bad"];
+  if (f.delta === "back") return ["Back", "is-warn"];
+  return f.delta === "moved" ? ["Moved", "is-quiet"] : null;
 }
 
 function reviewFindingCard(by, f, opts) {
@@ -9958,16 +10003,11 @@ function reviewFindingCard(by, f, opts) {
   const head = el("div", "rv-finding-head");
   const left = el("div", "rv-finding-left");
   left.append(logo(by), isSent ? reviewChip("Sent to agent", "is-good") : reviewChip(sevLabel, sevCls));
-  if (!isSent && f.delta) {
-    const delta = f.delta === "new" ? ["New", "is-bad"]
-      : f.delta === "back" ? ["Back", "is-warn"]
-        : f.delta === "moved" ? ["Moved", "is-quiet"]
-          : null;
-    if (delta) {
-      const chip = reviewChip(delta[0], delta[1]);
-      if (f.delta === "moved" && f.movedFrom) chip.title = `Moved from line ${f.movedFrom}`;
-      left.append(chip);
-    }
+  const delta = !isSent && reviewDelta(f);
+  if (delta) {
+    const chip = reviewChip(delta[0], delta[1]);
+    if (f.delta === "moved" && f.movedFrom) chip.title = `Moved from line ${f.movedFrom}`;
+    left.append(chip);
   }
   head.append(left, el("span", "rv-line-no", `L${Number(f.line) || 0}`));
   card.append(head);
@@ -10007,6 +10047,49 @@ function reviewFindingCard(by, f, opts) {
   return card;
 }
 
+function reviewDiffRows(body, file, findings, isSent, renderFinding) {
+  const matched = new Set();
+  let scroller = null;
+  const lineCount = Math.min(file.lines.length, file.nums.length);
+  for (let idx = 0; idx < lineCount; idx += 1) {
+    const text = String(file.lines[idx] ?? "");
+    const pair = Array.isArray(file.nums[idx]) ? file.nums[idx] : [0, 0];
+    const oldN = Number(pair[0]) || 0;
+    const newN = Number(pair[1]) || 0;
+    const isHunk = text.startsWith("@@");
+    const isAdd = !isHunk && text.startsWith("+");
+    const isDel = !isHunk && text.startsWith("-");
+    const hits = findings.filter((c) => reviewLineMatches(c, pair));
+    const stripe = hits.find((c) => !isSent(c));
+    const row = el(
+      "div",
+      "rv-diff-line"
+        + (isHunk ? " is-hunk" : isAdd ? " is-add" : isDel ? " is-del" : "")
+        + (stripe ? " has-" + (stripe.severity === "bug" ? "bug" : stripe.severity === "note" ? "note" : "risk") : ""),
+    );
+    if (!isHunk) {
+      row.append(el("span", "rv-num", oldN > 0 ? String(oldN) : ""), el("span", "rv-num", newN > 0 ? String(newN) : ""));
+    }
+    row.append(el("span", "rv-code", text));
+    if (!scroller) {
+      scroller = el("div", "rv-code-scroll");
+      body.append(scroller);
+    }
+    scroller.append(row);
+
+    if (hits.length > 0) {
+      scroller = null;
+      const inline = el("div", "rv-inline-findings");
+      for (const c of hits) {
+        matched.add(c);
+        inline.append(renderFinding(c));
+      }
+      body.append(inline);
+    }
+  }
+  return matched;
+}
+
 function reviewFileCard(by, file, fileComments, opts) {
   const primary = fileComments.filter((c) => c.severity !== "note");
   const notes = fileComments.filter((c) => c.severity === "note");
@@ -10030,55 +10113,8 @@ function reviewFileCard(by, file, fileComments, opts) {
   if (!open) return wrap;
 
   const body = el("div", "rv-file-body");
-  const matched = new Array(primary.length).fill(false);
-  const lineCount = Math.min(file.lines.length, file.nums.length);
-  if (lineCount > 0) {
-    let scroller = null;
-    const ensureScroller = () => {
-      if (!scroller) {
-        scroller = el("div", "rv-code-scroll");
-        body.append(scroller);
-      }
-      return scroller;
-    };
-    for (let idx = 0; idx < lineCount; idx += 1) {
-      const text = String(file.lines[idx] ?? "");
-      const pair = Array.isArray(file.nums[idx]) ? file.nums[idx] : [0, 0];
-      const oldN = Number(pair[0]) || 0;
-      const newN = Number(pair[1]) || 0;
-      const isHunk = text.startsWith("@@");
-      const isAdd = !isHunk && text.startsWith("+");
-      const isDel = !isHunk && text.startsWith("-");
-      const hits = [];
-      for (let hi = 0; hi < primary.length; hi += 1) {
-        if (reviewLineMatches(primary[hi], pair)) hits.push(hi);
-      }
-      const stripe = hits.map((hi) => primary[hi]).find((c) => !opts.isSent(c));
-      const row = el(
-        "div",
-        "rv-diff-line"
-          + (isHunk ? " is-hunk" : isAdd ? " is-add" : isDel ? " is-del" : "")
-          + (stripe ? " has-" + (stripe.severity === "bug" ? "bug" : stripe.severity === "note" ? "note" : "risk") : ""),
-      );
-      if (!isHunk) {
-        row.append(el("span", "rv-num", oldN > 0 ? String(oldN) : ""), el("span", "rv-num", newN > 0 ? String(newN) : ""));
-      }
-      row.append(el("span", "rv-code", text));
-      ensureScroller().append(row);
-
-      if (hits.length > 0) {
-        scroller = null;
-        const inline = el("div", "rv-inline-findings");
-        for (const hi of hits) {
-          matched[hi] = true;
-          inline.append(opts.renderFinding(primary[hi]));
-        }
-        body.append(inline);
-      }
-    }
-  }
-
-  const unmatched = primary.filter((_, i) => !matched[i]);
+  const matched = reviewDiffRows(body, file, primary, opts.isSent, opts.renderFinding);
+  const unmatched = primary.filter((c) => !matched.has(c));
   if (unmatched.length > 0) {
     const box = el("div", "rv-inline-findings");
     for (const f of unmatched) box.append(opts.renderFinding(f));
@@ -10120,26 +10156,13 @@ function reviewSummaryCard(opts) {
   }
   const added = files.reduce((sum, f) => sum + f.added, 0);
   const removed = files.reduce((sum, f) => sum + f.removed, 0);
-  const summary = el("section", "card rv-summary" + (opts.isFailed ? " is-failed" : ""));
+  const summary = el("section", "card rv-summary");
   const top = el("div", "rv-summary-head");
   const verdict = el("div", "rv-verdict");
   let badgeIcon = "okCircle";
   let badgeCls = "is-good";
   let verdictText = "No issues found";
-  let pulseBadge = false;
-  if (opts.isRunning) {
-    badgeCls = "is-busy";
-    verdictText = "Reviewing changes…";
-    pulseBadge = true;
-  } else if (opts.isStopped) {
-    badgeIcon = "stopcircle";
-    badgeCls = "is-quiet";
-    verdictText = "Review stopped";
-  } else if (opts.isFailed) {
-    badgeIcon = "badCircle";
-    badgeCls = "is-bad";
-    verdictText = "Couldn’t finish review";
-  } else if (opts.verdictOverride) {
+  if (opts.verdictOverride) {
     badgeIcon = opts.verdictOverride.icon;
     badgeCls = opts.verdictOverride.cls;
     verdictText = opts.verdictOverride.text;
@@ -10161,40 +10184,28 @@ function reviewSummaryCard(opts) {
     verdictText = "Looks good";
   }
   const badge = el("span", "rv-badge " + badgeCls);
-  badge.append(pulseBadge ? el("span", "rv-pulse") : icon(badgeIcon, "rv-badge-ico"));
+  badge.append(icon(badgeIcon, "rv-badge-ico"));
   verdict.append(badge, el("h3", "rv-verdict-title", verdictText));
   top.append(verdict);
-  if (opts.isFound && bugs + risks + notes > 0) {
+  if (bugs + risks + notes > 0) {
     top.append(reviewSeverityChips(bugs, risks, notes));
   }
   summary.append(top);
 
   let metaText = `${opts.byLabel} · read only`;
-  if (opts.isFound && files.length > 0) {
+  if (files.length > 0) {
     metaText += ` · ${files.length} file${reviewPlural(files.length)} · +${added} \u2212${removed}`;
   }
   const meta = el("div", "rv-summary-meta");
   meta.append(logo(opts.by), el("span", "", metaText));
   summary.append(meta);
 
-  if (opts.isFailed && opts.detail) {
-    summary.append(el("p", "rv-summary-text", String(opts.detail).trim()));
-  } else if (opts.isRunning && files.length > 0) {
-    const list = el("div", "rv-reading-list");
-    for (const f of files) {
-      const row = el("div", "rv-reading-row");
-      row.append(el("span", "rv-pulse"), el("span", "rv-file-path", f.path));
-      list.append(row);
-    }
-    summary.append(list);
-  } else if (opts.isFound) {
-    const bodyText = opts.summaryText
-      ? String(opts.summaryText)
-      : (bugs + risks + notes === 0 && opts.foundCount !== 0 ? (opts.emptySummaryText || "All flagged findings are dismissed.") : "");
-    if (bodyText) summary.append(el("p", "rv-summary-text", bodyText));
-  }
+  const bodyText = opts.summaryText
+    ? String(opts.summaryText)
+    : (bugs + risks + notes === 0 && opts.foundCount !== 0 ? "All flagged findings are dismissed." : "");
+  if (bodyText) summary.append(el("p", "rv-summary-text", bodyText));
 
-  if (opts.isFound && files.length > 0) {
+  if (files.length > 0) {
     const fileList = el("div", "rv-file-list");
     for (const f of files) {
       const fComments = comments.filter((c) => c.path === f.path);
@@ -10259,108 +10270,230 @@ function reviewFixedCard(fixed, open, onToggle) {
   return wrap;
 }
 
+function reviewFlatFinding(f, opts) {
+  const [label, , sevCls] = reviewSeverityMeta(f.severity);
+  const done = opts.isSent && !opts.fixing;
+  const row = el("div", "rv-flat " + (done ? "is-good" : sevCls));
+  const head = el("div", "rv-flat-head");
+  head.append(el("h4", "", f.title || f.note || ""));
+  const delta = !opts.isSent && reviewDelta(f);
+  if (delta) {
+    const tag = el("span", "rv-tone " + delta[1], delta[0]);
+    if (f.delta === "moved" && f.movedFrom) tag.title = `Moved from line ${f.movedFrom}`;
+    head.append(tag);
+  }
+  head.append(el("span", "rv-tone " + sevCls, label));
+  row.append(head);
+  if (f.title && f.note) row.append(el("p", "", f.note));
+  row.append(el("span", "rv-flat-place", `${f.path}:${Number(f.line) || 0}`));
+  if (f.suggestion) row.append(reviewSuggestionBox(f.text || "", f.suggestion));
+
+  if (opts.isSent || opts.canFix || opts.canAsk) {
+    const actions = el("div", "rv-flat-actions");
+    if (opts.isSent) {
+      const status = el("span", "rv-flat-status" + (opts.fixing ? " is-busy" : ""));
+      status.append(
+        opts.fixing ? el("span", "rv-pulse") : icon("check", "rv-btn-ico"),
+        el("span", "", opts.fixing ? "Fixing" : "Sent to the agent"),
+      );
+      actions.append(status);
+    } else if (opts.canFix) {
+      const fix = button("", "", () => opts.onFix(fix));
+      fix.disabled = opts.busy;
+      if (opts.busy) fix.title = "Wait for the agent to finish";
+      fix.append(icon("bolt", "rv-btn-ico"), el("span", "", "Fix"));
+      actions.append(fix);
+    }
+    if (opts.canAsk) actions.append(button("Ask", "rv-flat-text", opts.onAsk));
+    if (opts.canFix) {
+      const dismiss = button("Dismiss", "rv-flat-text", () => opts.onDismiss(dismiss));
+      actions.append(dismiss);
+    }
+    row.append(actions);
+  }
+  return row;
+}
+
+function reviewFlatFile(file, comments, opts) {
+  const expandable = file.lines.length > 0;
+  const open = expandable && Boolean(opts.open);
+  const wrap = el("div", "rv-flat-file");
+  const head = expandable ? button("", "rv-flat-file-head", () => opts.onToggle(!open)) : el("div", "rv-flat-file-head");
+  if (expandable) head.setAttribute("aria-expanded", String(open));
+  const name = el("span", "rv-flat-file-name");
+  name.append(el("span", "", file.path));
+  if (file.summary) name.append(el("small", "", file.summary));
+  head.append(expandable ? icon(open ? "chevronDown" : "chevron", "rv-caret") : el("span", "rv-caret"), name);
+  if (opts.isRunning) {
+    head.append(el("span", "rv-pulse"));
+  } else {
+    const dots = el("span", "rv-dots");
+    if (comments.length === 0) dots.append(icon("check", "rv-check-ok"));
+    for (const c of comments.slice(0, 4)) {
+      dots.append(el("span", "rv-dot " + (c.severity === "bug" ? "is-bug" : c.severity === "note" ? "is-note" : "is-risk")));
+    }
+    head.append(dots);
+  }
+  if (file.added > 0 || file.removed > 0) {
+    const counts = el("span", "diff-counts");
+    counts.append(el("span", "add", `+${file.added}`), el("span", "del", `\u2212${file.removed}`));
+    head.append(counts);
+  }
+  wrap.append(head);
+  if (open) {
+    const body = el("div", "rv-flat-code");
+    reviewDiffRows(body, file, comments.filter((c) => opts.notesOpen || c.severity !== "note"), opts.isSent, (c) => {
+      const [label, , sevCls] = reviewSeverityMeta(c.severity);
+      const mark = el("div", "rv-flat rv-flat-mark " + (opts.isSent(c) ? "is-good" : sevCls));
+      mark.append(el("span", "", c.title || c.note || ""), el("span", "rv-tone " + sevCls, label));
+      return mark;
+    });
+    wrap.append(body);
+  }
+  return wrap;
+}
+
+function syncReviewBar(data, open, fixing) {
+  const show = Boolean(data) && (fixing || open.length > 0);
+  reviewBar.classList.toggle("is-visible", show);
+  reviewBar.setAttribute("aria-hidden", String(!show));
+  reviewBar.inert = !show;
+  if (view.name === "review") content.classList.toggle("barred", show);
+  if (!show) {
+    reviewBarBtn.onclick = null;
+    return;
+  }
+  const label = fixing ? "Fixing\u2026" : open.length > 1 ? `Fix all ${open.length}` : "Fix it";
+  reviewBarBtn.replaceChildren(...(fixing ? [] : [icon("bolt", "rv-btn-ico")]), el("span", "", label));
+  reviewBarBtn.disabled = fixing || Boolean(data.busy);
+  reviewBarBtn.onclick = () => runReviewAction(data, open, "fix", reviewBarBtn);
+}
+
 function showReview(data) {
   reviewData = data;
   viewCache.set(viewKey(view), data);
   const by = String(data.by || "codex").toLowerCase();
-  const byLabel = data.byLabel || providerShort(by);
+  const byName = providerDisplayName({ id: by, short: data.byLabel || providerShort(by) });
   const state = data.state;
   const isRunning = state === "Running" && Boolean(data.running);
   const isStopped = state === "Running" && !data.running;
   const isFailed = state === "Failed";
-  const isFound = state && typeof state === "object" && state.Found !== undefined;
-  const foundCount = isFound ? Number(state.Found) || 0 : 0;
-  reviewLastRunning = isRunning;
+  const foundCount = Number(state?.Found) || 0;
 
   byId("title").textContent = "Review";
   subtitle(data.threadTitle || "");
 
   const revObj = data.data || {};
-  const comments = Array.isArray(revObj.comments) ? revObj.comments : [];
+  const rank = (c) => (c.severity === "bug" ? 0 : c.severity === "note" ? 2 : 1);
+  const comments = (Array.isArray(revObj.comments) ? revObj.comments : []).slice().sort((a, b) => rank(a) - rank(b));
   const files = effectiveReviewFiles(revObj);
   const locked = Boolean(data.archived || data.closed);
   const canAsk = !locked && may("send");
   const canAct = canAsk && !data.walled;
+  const isSent = (c) => reviewSent.has(reviewFindingKey(c));
+  const open = comments.filter((c) => !isSent(c));
+  const fixing = Boolean(data.busy) && open.length < comments.length;
+  reviewLastRunning = isRunning || fixing;
+  syncReviewBar(data, canAct ? open : [], canAct && fixing);
 
-  const customKey = JSON.stringify([
-    current,
-    reviewItem,
-    data,
-    canAct,
+  let mark = ["okCircle", "is-good"];
+  let verdict = "No issues found";
+  let sentence = revObj.summary || "";
+  if (isRunning) {
+    mark = null;
+    verdict = "Reviewing changes\u2026";
+    sentence = files.length > 0 ? `${byName} is reading ${files.length} file${reviewPlural(files.length)}.` : `${byName} is reading the changes.`;
+  } else if (isStopped) {
+    mark = ["stopcircle", "is-quiet"];
+    verdict = "Review stopped";
+    sentence = "It stopped before finishing.";
+  } else if (isFailed) {
+    mark = ["badCircle", "is-bad"];
+    verdict = "Couldn\u2019t finish review";
+    sentence = String(data.detail || "").trim();
+  } else if (fixing) {
+    mark = ["alertCircle", "is-bad"];
+    verdict = "Fixing";
+    sentence = "You can close the phone. It keeps going on your Mac.";
+  } else if (open.length > 0) {
+    mark = ["alertCircle", open.some((c) => c.severity === "bug") ? "is-bad" : "is-warn"];
+    verdict = `${open.length} to fix`;
+    sentence ||= open.length === 1 ? "Fix this before merging." : open.length === 2 ? "Fix both before merging." : "Fix these before merging.";
+  } else if (comments.length > 0) {
+    verdict = "Nothing left to send";
+    sentence = "Check the changes on your Mac before you push.";
+  } else if (foundCount > 0) {
+    verdict = "Nothing left to fix";
+    sentence = "All flagged findings are dismissed.";
+  }
+
+  const redraw = () => {
+    if (reviewData) showReview(reviewData);
+  };
+  const ask = (c) => {
+    const key = encodeURIComponent(decodeURIComponent(current));
+    const existing = (unsent.get(key) || "").trimEnd();
+    const quote = reviewAskQuote(c);
+    unsent.set(key, existing ? `${existing}\n\n${quote}` : quote);
+    replace("t=" + encodeURIComponent(decodeURIComponent(current)), "back");
+    requestAnimationFrame(() => message.focus());
+  };
+
+  const notes = comments.filter((c) => c.severity === "note");
+  const finding = (c) => reviewFlatFinding(c, {
+    isSent: isSent(c),
+    fixing: fixing && isSent(c),
+    busy: Boolean(data.busy),
+    canFix: canAct,
     canAsk,
-    [...reviewOpenFiles.entries()],
-    [...reviewOpenNotes.entries()],
-    [...reviewSent.values()],
-  ]);
+    onFix: (control) => runReviewAction(data, [c], "fix", control),
+    onAsk: () => ask(c),
+    onDismiss: (control) => runReviewAction(data, [c], "dismiss", control),
+  });
 
+  const customKey = JSON.stringify([current, reviewItem, data, canAct, canAsk, reviewNotesOpen, [...reviewOpenFiles.entries()], [...reviewSent.values()]]);
   draw(data, () => {
-    const blocks = [];
-    blocks.push(reviewSummaryCard({
-      by,
-      byLabel,
-      isRunning,
-      isStopped,
-      isFailed,
-      isFound,
-      foundCount,
-      detail: data.detail,
-      summaryText: revObj.summary || "",
-      files,
-      comments,
-      onJumpFile: (path) => {
-        reviewOpenFiles.set(path, true);
-        showReview(data);
-        requestAnimationFrame(() => {
-          const target = [...content.querySelectorAll(".rv-file-card")].find((node) => node.dataset.rvFile === path);
-          target?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" });
-        });
-      },
-    }));
-
-    if (!isFailed && files.length > 0) {
-      const hasAnyPrimary = comments.some((c) => c.severity !== "note");
-      files.forEach((f, idx) => {
-        const fComments = comments.filter((c) => c.path === f.path);
-        if (f.lines.length === 0 && fComments.length === 0) return;
-        const open = reviewOpenFiles.has(f.path)
-          ? reviewOpenFiles.get(f.path)
-          : reviewFileOpenDefault(f, fComments, idx === 0, hasAnyPrimary);
-        const notesOpen = Boolean(reviewOpenNotes.get(f.path));
-        blocks.push(reviewFileCard(by, f, fComments, {
-          open,
-          notesOpen,
-          isSent: (c) => reviewSent.has(reviewFindingKey(c)),
-          onToggleFile: (next) => {
-            reviewOpenFiles.set(f.path, next);
-            if (reviewData) showReview(reviewData);
-          },
-          onToggleNotes: (next) => {
-            reviewOpenNotes.set(f.path, next);
-            if (reviewData) showReview(reviewData);
-          },
-          renderFinding: (c) => reviewFindingCard(by, c, {
-            isSent: reviewSent.has(reviewFindingKey(c)),
-            canFix: canAct,
-            fixDisabled: Boolean(data.busy),
-            fixTitle: data.busy ? "Wait for the agent to finish" : "",
-            canAsk,
-            canDismiss: canAct,
-            onFix: (btn) => runReviewAction(data, c, "fix", btn),
-            onAsk: () => {
-              const key = encodeURIComponent(decodeURIComponent(current));
-              const existing = (unsent.get(key) || "").trimEnd();
-              const quote = reviewAskQuote(c);
-              unsent.set(key, existing ? `${existing}\n\n${quote}` : quote);
-              replace("t=" + encodeURIComponent(decodeURIComponent(current)), "back");
-              requestAnimationFrame(() => message.focus());
-            },
-            onDismiss: (btn) => runReviewAction(data, c, "dismiss", btn),
-          }),
-        }));
+    const page = el("div", "rv-page");
+    const head = el("div", "rv-flat-verdict");
+    head.append(
+      mark ? icon(mark[0], "rv-flat-mark-ico rv-tone " + mark[1]) : el("span", "rv-pulse"),
+      el("h3", "", verdict),
+      logo(by),
+      el("span", "rv-flat-by", byName),
+    );
+    page.append(head);
+    if (sentence) page.append(el("p", "rv-flat-sentence", sentence));
+    page.append(...comments.filter((c) => c.severity !== "note").map(finding));
+    if (notes.length > 0) {
+      const toggle = button("", "rv-flat-notes", () => {
+        reviewNotesOpen = !reviewNotesOpen;
+        redraw();
       });
+      toggle.setAttribute("aria-expanded", String(reviewNotesOpen));
+      toggle.append(
+        icon(reviewNotesOpen ? "chevronDown" : "chevron", "rv-caret"),
+        el("span", "", `${notes.length} low-priority note${reviewPlural(notes.length)}`),
+        el("span", "", reviewNotesOpen ? "Hide" : "Show"),
+      );
+      page.append(toggle);
+      if (reviewNotesOpen) page.append(...notes.map(finding));
     }
-
-    return blocks;
+    if (!isFailed && files.length > 0) {
+      page.append(el("div", "rv-flat-label", "Files"));
+      for (const f of files) {
+        page.append(reviewFlatFile(f, comments.filter((c) => c.path === f.path), {
+          notesOpen: reviewNotesOpen,
+          open: reviewOpenFiles.get(f.path),
+          isRunning,
+          isSent,
+          onToggle: (next) => {
+            reviewOpenFiles.set(f.path, next);
+            redraw();
+          },
+        }));
+      }
+    }
+    return [page];
   }, customKey);
 }
 
@@ -10855,10 +10988,6 @@ function showPrDetail(data) {
         sec.append(reviewSummaryCard({
           by,
           byLabel,
-          isRunning: false,
-          isStopped: false,
-          isFailed: false,
-          isFound: true,
           foundCount: rawIssues.length === 0 && fixed.length === 0 ? 0 : Math.max(rawIssues.length, 1),
           verdictOverride,
           summaryText: ans.summary || "",
@@ -11271,6 +11400,7 @@ async function poll() {
     if (at.name === "review") {
       const retry = status === 403 || status === 404 ? null : button("Retry", "plain-action", () => poll());
       const fallback = status === 403 ? "That review cannot be opened from your phone." : status === 404 ? "That review no longer exists." : "Could not reach your Mac.";
+      syncReviewBar(null);
       content.replaceChildren(stateCard("Review unavailable", error?.message || fallback, stateIcon("file"), retry));
       return;
     }
@@ -11369,6 +11499,7 @@ function signedOut(reason) {
   syncChangesBar(null);
   syncFileBar(null);
   syncPrBar(null);
+  syncReviewBar(null);
   changesOpenLogs.clear();
   changesCheckLogs.clear();
   filesData = null;
@@ -11478,7 +11609,7 @@ function route() {
     reviewItem = view.item || "";
     reviewData = null;
     reviewOpenFiles.clear();
-    reviewOpenNotes.clear();
+    reviewNotesOpen = false;
     reviewSent.clear();
     reviewLastRunning = false;
   }
@@ -11562,6 +11693,7 @@ function route() {
   if (view.name !== "changes") syncChangesBar(null);
   if (view.name !== "file") syncFileBar(null);
   syncPrBar(null);
+  syncReviewBar(null);
   applyNavAnimation(termView ? "" : navDir);
   navDir = "";
 

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod checks;
 pub(crate) mod opinion;
+pub(crate) mod moves;
 mod plan;
 mod provider;
 pub(crate) mod pulls;
@@ -2236,12 +2237,7 @@ impl Core {
         self.update(|st| {
             let enabled = st.settings.prefs(provider).enabled;
             let t = st.thread_mut_if(thread, |t| !t.busy())?;
-            let name = match provider {
-                Provider::Claude => "Claude",
-                Provider::Codex => "Codex",
-                Provider::Copilot => "GitHub Copilot",
-        Provider::Agy => "Antigravity",
-            };
+            let name = provider.spoken();
             if !enabled {
                 t.items.push(Item::new(Kind::Notice, format!("{name} is turned off in Settings")));
                 self.save_thread(t);
@@ -4362,12 +4358,7 @@ fn handoff(t: &Thread, resend: Option<&str>) -> String {
 }
 
 fn wrap_handoff(provider: Provider, body: &str) -> String {
-    let name = match provider {
-        Provider::Claude => "Claude",
-        Provider::Codex => "Codex",
-        Provider::Copilot => "GitHub Copilot",
-        Provider::Agy => "Antigravity",
-    };
+    let name = provider.spoken();
     let header = format!("[Earlier in this thread, with {name}. Carried over by leo; the new request follows after the line.]\n");
     let suffix = "\n---";
     let body: String = body.chars().take(HANDOFF_CAP - header.len() - suffix.len()).collect();

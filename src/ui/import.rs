@@ -123,6 +123,23 @@ fn find_chats(data: PathBuf) -> Listing {
     Listing { chats: found.chats, unreadable: found.unreadable, gone }
 }
 
+fn chat_folders(listing: &Listing, home: &Path) -> Vec<(PathBuf, usize)> {
+    let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let mut folders: Vec<(PathBuf, usize)> = vec![];
+    for chat in listing.chats.iter().filter(|chat| !listing.gone.contains(&chat.session)) {
+        let Ok(real) = std::fs::canonicalize(&chat.cwd) else { continue };
+        if home.starts_with(&real) {
+            continue;
+        }
+        match folders.iter_mut().find(|(folder, _)| *folder == real) {
+            Some((_, count)) => *count += 1,
+            None => folders.push((real, 1)),
+        }
+    }
+    folders.truncate(3);
+    folders
+}
+
 impl Listing {
     fn rows(&self, needle: &str, current: Option<&str>) -> Vec<usize> {
         let mut folders: Vec<&str> = vec![];
@@ -279,7 +296,7 @@ fn matching(folders: &[Folder], partial: &str) -> Vec<Folder> {
         .collect()
 }
 
-fn short_name(path: &Path) -> String {
+pub(super) fn short_name(path: &Path) -> String {
     path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |name| name.to_string_lossy().into_owned())
 }
 
@@ -424,6 +441,20 @@ impl App {
         let id = self.register_project(path);
         self.core.set_project_archived(&id, false);
         self.select_project(id);
+    }
+
+    pub(super) fn past_folders(&self, ctx: &egui::Context) -> Job<Vec<(PathBuf, usize)>> {
+        let data = self.core.store.dir().to_path_buf();
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        spawn_job(ctx, move || chat_folders(&find_chats(data), &home))
+    }
+
+    pub(super) fn open_past_folder(&mut self, folder: &Path) {
+        let held = private(self.core.store.dir());
+        match std::fs::canonicalize(folder).ok().filter(|real| real.is_dir() && !chats::within(real, &held)) {
+            Some(real) => self.add_project(&real),
+            None => self.toast_as(Tone::Warn, format!("Could not open {}", short_name(folder))),
+        }
     }
 
     fn add_main_project(&mut self, path: &Path) {
@@ -1427,6 +1458,37 @@ mod tests {
         assert_eq!(listing.rows("", Some("/b")), [1, 0, 2]);
         assert_eq!(listing.rows("gam", None), [2]);
         assert_eq!(listing.rows("/b", None), [1]);
+    }
+
+    #[test]
+    fn past_folders_are_the_three_latest_that_still_exist_with_their_chat_counts() {
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let root = dir.0.canonicalize().unwrap();
+        for name in ["a", "b", "c", "d"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let chat = |folder: PathBuf, session: &str| Chat { provider: Provider::Codex, session: session.into(), path: PathBuf::new(), cwd: folder.to_string_lossy().into_owned(), title: String::new(), model: "default".into(), messages: 1, partial: false, at: 0 };
+        let chats = vec![
+            chat(root.clone(), "home"), chat(root.join("gone"), "gone"), chat(root.join("b"), "1"), chat(root.join("a"), "2"),
+            chat(root.join("a/../b"), "3"), chat(root.join("c"), "4"), chat(root.join("d"), "5"),
+        ];
+        let listing = Listing { chats, gone: HashSet::from(["gone".to_string()]), ..Default::default() };
+        assert_eq!(chat_folders(&listing, &root), [(root.join("b"), 2), (root.join("a"), 1), (root.join("c"), 1)]);
+    }
+
+    #[test]
+    fn a_past_folder_opens_as_a_project_unless_it_is_gone_or_private() {
+        let dir = crate::core::tests::TestDir::new();
+        let folder = dir.0.join("work");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut app = app(&dir);
+        app.open_past_folder(&dir.0.join("gone"));
+        app.open_past_folder(&dir.0.join("data"));
+        assert!(app.project.is_none() && app.core.lock().projects.is_empty());
+        app.open_past_folder(&folder);
+        assert!(app.project.is_some());
+        assert_eq!(app.core.lock().projects[0].path, folder.canonicalize().unwrap().to_str().unwrap());
     }
 
     #[test]

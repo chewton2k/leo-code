@@ -12,6 +12,7 @@ const HEAD: f32 = 34.0;
 const TOOL: f32 = 36.0;
 const PAD: f32 = 12.0;
 const START_WIDTH: f32 = 136.0;
+const FOUND: usize = 6;
 
 type Homes = Vec<(String, String)>;
 type Mark = ((String, String), Provider, String);
@@ -66,6 +67,7 @@ struct Page {
 pub(super) struct Lists {
     pages: [Page; 2],
     homes: Homes,
+    reads: u64,
     pub(super) opened: Option<(String, String)>,
 }
 
@@ -114,7 +116,7 @@ impl Sort {
     }
 }
 
-fn state_icon(row: &Listed) -> (&'static str, Color32, &'static str) {
+pub(super) fn state_icon(row: &Listed) -> (&'static str, Color32, &'static str) {
     match (row.pull, row.pr.state.as_str()) {
         (true, "MERGED") => (icon::GIT_MERGE, p().merged, "Merged"),
         (true, "CLOSED") => (icon::X_CIRCLE, p().bad, "Closed"),
@@ -125,7 +127,7 @@ fn state_icon(row: &Listed) -> (&'static str, Color32, &'static str) {
     }
 }
 
-fn standing(row: &Listed) -> Option<(&'static str, Color32, &'static str)> {
+pub(super) fn standing(row: &Listed) -> Option<(&'static str, Color32, &'static str)> {
     let pr = &row.pr;
     if !row.pull {
         return None;
@@ -341,13 +343,39 @@ impl App {
     }
 
     fn refresh_list(&mut self, ctx: &egui::Context, pull: bool, forced: bool) {
+        let shelf = self.lists.pages[usize::from(pull)].view.shelf();
+        self.refresh_shelf(ctx, pull, shelf, forced);
+    }
+
+    pub(super) fn refresh_open(&mut self, ctx: &egui::Context) -> u64 {
+        for pull in [true, false] {
+            self.refresh_shelf(ctx, pull, Shelf::Open, false);
+        }
+        self.lists.reads
+    }
+
+    pub(super) fn find_open(&self, pull: bool, query: &str) -> Vec<&Listed> {
+        let terms = terms(query);
+        if terms.is_empty() {
+            return vec![];
+        }
+        let found = &self.lists.pages[usize::from(pull)].shelves[Shelf::Open as usize].found;
+        let mut rows: Vec<&Listed> = found.iter().flat_map(|found| &found.rows)
+            .filter(|row| self.lists.homes.iter().any(|(_, home)| github::same_repo(home, &row.pr.url)) && fits(row, &terms))
+            .collect();
+        rows.sort_by_key(|row| (group_of(row), -row.updated));
+        rows.truncate(FOUND);
+        rows
+    }
+
+    fn refresh_shelf(&mut self, ctx: &egui::Context, pull: bool, shelf: Shelf, forced: bool) {
         let projects: Homes = self.core.lock().projects.iter().filter(|p| !p.archived).map(|p| (p.id.clone(), p.path.clone())).collect();
         self.lists.homes.retain(|(id, _)| projects.iter().any(|(open, _)| open == id));
         let page = &mut self.lists.pages[usize::from(pull)];
-        let shelf = page.view.shelf();
         for fetch in &mut page.shelves {
             let Some((homes, result)) = fetch.job.as_ref().and_then(details::take) else { continue };
             fetch.job = None;
+            self.lists.reads += 1;
             self.lists.homes = homes;
             match result {
                 Ok(found) => (fetch.found, fetch.error) = (Some(found), None),
@@ -392,7 +420,7 @@ impl App {
         marks
     }
 
-    fn list_home(&self, url: &str) -> Option<String> {
+    pub(super) fn list_home(&self, url: &str) -> Option<String> {
         let mut homes = self.lists.homes.iter().filter(|(_, home)| github::same_repo(home, url)).map(|(id, _)| id);
         homes.clone().find(|id| self.project.as_ref() == Some(id)).or_else(|| homes.next()).cloned()
     }
@@ -694,7 +722,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::git::{Check, Pr};
 
@@ -745,7 +773,7 @@ mod tests {
         assert_eq!((word(&one), state_icon(&one).2), (None, "Merged"));
     }
 
-    fn seeded(dir: &crate::core::tests::TestDir) -> (App, String) {
+    pub(in crate::ui) fn seeded(dir: &crate::core::tests::TestDir) -> (App, String) {
         let store = crate::store::Store::open(dir.0.clone());
         let lock = store.lock().unwrap();
         let mut app = App::new(Core::new(store, || {}), lock, Default::default());
@@ -757,6 +785,24 @@ mod tests {
             app.lists.pages[usize::from(pull)].shelves[0] = Fetch { projects: projects.clone(), at: Some(Instant::now()), found: Some(found), ..Default::default() };
         }
         (app, project)
+    }
+
+    #[test]
+    fn a_search_finds_open_rows_of_open_projects_only() {
+        let dir = crate::core::tests::TestDir::new();
+        let (mut app, _project) = seeded(&dir);
+        let mut other = row(8, true);
+        other.pr.url = "https://github.com/acme/closed/pull/8".into();
+        app.lists.pages[1].shelves[0].found.as_mut().unwrap().rows.push(other);
+        let numbers = |app: &App, pull, query: &str| app.find_open(pull, query).iter().map(|row| row.pr.number).collect::<Vec<_>>();
+        assert_eq!(numbers(&app, true, "change"), [7]);
+        assert_eq!(numbers(&app, false, "#7"), [7]);
+        assert!(numbers(&app, true, "  ").is_empty());
+        app.lists.pages[1].view = View::Merged;
+        assert_eq!(numbers(&app, true, "change"), [7]);
+        let ctx = egui::Context::default();
+        assert_eq!(app.refresh_open(&ctx), 0);
+        assert!(app.lists.pages.iter().all(|page| page.shelves.iter().all(|fetch| fetch.job.is_none())));
     }
 
     #[test]
