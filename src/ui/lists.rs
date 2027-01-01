@@ -379,7 +379,7 @@ impl App {
         let page = &mut self.lists.pages[usize::from(pull)];
         for fetch in &mut page.shelves {
             let Some((homes, result)) = fetch.job.as_ref().and_then(details::take) else { continue };
-            (fetch.job, fetch.at) = (None, Some(Instant::now()));
+            (fetch.job, fetch.at) = (None, fetch.at.map(|_| Instant::now()));
             self.lists.reads += 1;
             self.lists.homes = homes;
             match result {
@@ -810,6 +810,24 @@ pub(super) mod tests {
         let ctx = egui::Context::default();
         assert_eq!(app.refresh_open(&ctx), 0);
         assert!(app.lists.pages.iter().all(|page| page.shelves.iter().all(|fetch| fetch.job.is_none())));
+    }
+
+    #[test]
+    fn a_refresh_asked_for_during_a_read_is_still_due_after_it() {
+        let dir = crate::core::tests::TestDir::new();
+        let (mut app, _project) = seeded(&dir);
+        for asked in [false, true] {
+            let fetch = &mut app.lists.pages[1].shelves[0];
+            fetch.at = Some(Instant::now());
+            fetch.job = Some(std::sync::Arc::new(std::sync::Mutex::new(Some((vec![], Ok(Found::default()))))));
+            if asked {
+                app.relist_pulls();
+            }
+            app.refresh_shelf(&egui::Context::default(), true, Shelf::Merged, false);
+            let fetch = &app.lists.pages[1].shelves[0];
+            assert!(fetch.job.is_none());
+            assert_eq!(fetch.at.is_none(), asked);
+        }
     }
 
     #[test]

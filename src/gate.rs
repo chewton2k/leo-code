@@ -1669,10 +1669,10 @@ fn git_args_risky(args: &[&str]) -> bool {
     let Some((sub, rest)) = args.get(i..).and_then(<[&str]>::split_first) else { return false };
     let has = |long: &str| rest.iter().any(|a| {
         let flag = a.split('=').next().unwrap_or(a);
-        flag.len() > 3 && long.starts_with(flag)
+        flag.len() > 2 && long.starts_with(flag)
     });
     match *sub {
-        "rebase" => rest.iter().any(|a| a.starts_with("-x") || a.starts_with("--exec")),
+        "rebase" => has("--exec") || rest.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('x')),
         "config" => {
             let mut flags = rest.iter().take_while(|a| a.starts_with('-'));
             let reads = flags.any(|a| a.starts_with("--get") || matches!(*a, "--list" | "-l")) || matches!(rest.first(), Some(&("get" | "list")));
@@ -1686,13 +1686,13 @@ fn git_args_risky(args: &[&str]) -> bool {
         }
         "submodule" => !matches!(rest.iter().find(|a| !a.starts_with('-')), Some(&("update" | "init" | "status" | "sync" | "summary"))),
         "init" if has("--template") => true,
-        "grep" if has("--open-files-in-pager") || rest.iter().take_while(|a| **a != "--").any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('O')) => true,
+        "grep" if has("--open-files-in-pager") || rest.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('O')) => true,
         "status" | "log" | "diff" | "add" | "commit" | "push" | "fetch" | "pull" | "checkout" | "switch" | "branch" | "merge" | "stash" | "tag"
         | "show" | "rev-parse" | "remote" | "worktree" | "ls-files" | "grep" | "blame" | "reset" | "restore" | "clean" | "cherry-pick"
         | "revert" | "mv" | "rm" | "init" | "describe" | "rev-list" | "ls-remote" | "show-ref" | "cat-file" | "shortlog" | "reflog"
         | "merge-base" | "ls-tree" | "for-each-ref" | "apply" | "am" | "format-patch" | "gc" | "notes" | "check-ignore"
         | "symbolic-ref" | "sparse-checkout" | "count-objects" | "fsck" | "name-rev" | "diff-tree" | "diff-index" | "update-index" => {
-            has("--upload-pack") || has("--receive-pack") || *sub == "push" && has("--exec")
+            has("--upload-pack") || has("--receive-pack") || matches!(*sub, "push" | "ls-remote") && has("--exec")
         }
         // Not a known built-in: it may be an alias that runs a shell command.
         _ => true,
@@ -2503,12 +2503,13 @@ date; whoami; pwd; df -h ."##;
             "ls && git -c a=b status", "bash -c \"git -c a=b status\"", "echo $(git -c a=b status)", "GIT_SSH_COMMAND=x git fetch",
             "git fetch --upload-pack=x origin", "git fetch --upload-pa=x origin", "git push --exec=x origin", "git clone -c core.fsmonitor=x a b", "git clone -qc core.fsmonitor=x a b", "git clone -u x a b",
             "git config edit", "git config -e", "git config core.editor x --list", "git config core.editor x --get", "git clone --templ=x a b", "git clone ext::x b", "git init --template=x a", "git grep -Ovim x", "git grep -nO x", "git grep --open-files-in-pager=sh x", "git config core.editor x", "git config user.name x --global", "git archive --remote=. --exec=x HEAD",
+            "git init --t=x a", "git grep -e -- -O./evil", "git grep -n x -- -O", "git ls-remote --exec=./evil .", "git ls-remote --u=./evil .", "git push --e=./evil . main", "git push --r=./evil . main", "git clone --u=./evil . x", "git fetch --u=./evil .", "git rebase --exe=./evil --root", "git rebase -qx ./evil --root",
         ] {
             let v = sandbox_escape(risky, p, p);
             assert_eq!((v, kind(autonomous(v, false))), (reason, "block"), "{risky}");
         }
         for plain in ["git status", "git -C sub log -1", "git commit -m x", "git rebase main", "git config --get user.name", "git push -u origin x", "git config user.name", "git config --list", "git config get user.name", "git bisect start",
-            "git clone --depth 1 https://example.com/a.git b", "git submodule update --init --recursive", "git config user.name Sam", "git gc", "git check-ignore target", "git init a", "git init -b main", "git grep -n x", "git grep -e Or --or -e x", "git grep -n x -- -O"] {
+            "git clone --depth 1 https://example.com/a.git b", "git submodule update --init --recursive", "git config user.name Sam", "git gc", "git check-ignore target", "git init a", "git init -b main", "git grep -n x", "git grep -e Or --or -e x", "git rebase -i main", "git ls-remote --heads origin"] {
             assert_ne!(sandbox_escape(plain, p, p), reason, "{plain}");
         }
     }

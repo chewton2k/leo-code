@@ -134,6 +134,7 @@ pub struct Fence {
     pub git: Vec<std::path::PathBuf>,
     /// A stranger wrote the code in the folder.
     pub foreign: bool,
+    pub temp_closed: bool,
 }
 
 pub(crate) const TEMP_FOLDERS: [&str; 2] = ["/tmp", "/private/tmp"];
@@ -224,7 +225,7 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
         let temp = format!("tmp/claude-{}", unsafe { libc::getuid() });
         settings["sandbox"]["network"] = json!({"allowLocalBinding": true, "allowUnixSockets": [format!("/private/{temp}"), format!("/{temp}")]});
         settings["sandbox"]["enableWeakerNetworkIsolation"] = json!(true);
-        settings["sandbox"]["filesystem"]["allowWrite"] = json!([&TEMP_FOLDERS[..], &PACKAGE_CACHES].concat());
+        settings["sandbox"]["filesystem"]["allowWrite"] = json!([if fence.temp_closed { &[] } else { &TEMP_FOLDERS[..] }, &PACKAGE_CACHES].concat());
     }
     if t.fixing() {
         // Strangers' text started this: no network and no way out of the sandbox, whatever the person's or the project's settings allow.
@@ -348,7 +349,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<Proc>>, St
         _ => None,
     };
     let git = if t.fixing() { fix_denials(&cwd) } else { vec![] };
-    let fence = Fence { walls: walls.clone(), reach: reach.clone(), git, foreign: core.runs_foreign_code(id) };
+    let fence = Fence { walls: walls.clone(), reach: reach.clone(), git, foreign: core.runs_foreign_code(id), temp_closed: core.temp_closed() };
     let mut a = args(&t, &prefs, cfg.as_deref(), core.mcp.get().map(|m| m.dir()), &fence, crate::env::resolve("rtk", "").is_some());
     if suggests {
         a.push("--prompt-suggestions=true".into());
@@ -2187,6 +2188,9 @@ pub(crate) mod tests {
         assert!(sockets.as_array().unwrap().iter().all(|path| path.as_str().unwrap().contains("tmp/claude-")), "{sockets}");
         let writes = sandbox(&t)["filesystem"]["allowWrite"].as_array().unwrap().clone();
         assert!(TEMP_FOLDERS.iter().chain(&PACKAGE_CACHES).all(|path| writes.contains(&json!(path))), "{writes:?}");
+        let closed = Fence { temp_closed: true, ..Default::default() };
+        let closed: Value = serde_json::from_str(args(&t, &Settings::default(), None, None, &closed, false).last().unwrap()).unwrap();
+        assert_eq!(closed["sandbox"]["filesystem"]["allowWrite"], json!(PACKAGE_CACHES));
         t.harness.pull.fixing = Some(Default::default());
         for parent in [None, Some("lead".to_string())] {
             t.parent = parent;

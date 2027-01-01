@@ -4053,7 +4053,9 @@ fn pr_create(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token: &
     }
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
     let hooks = core.ship_hooks(&cwd).map_err(|e| err(409, &e))?;
-    let url = gh_create_pr(remote, &cwd, title, description, hooks).map_err(|e| err(502, &e))?;
+    let issue = core.lock().thread(id).and_then(|t| t.closes());
+    let description = crate::draft::closing(description.into(), issue.as_deref(), &cwd);
+    let url = gh_create_pr(remote, &cwd, title, &description, hooks).map_err(|e| err(502, &e))?;
     let pr = gh_pr_status(remote, &cwd).ok().flatten().map(|p| pr_json(&p, core.lock().settings.merge_method));
     core.log_event("remote", id, json!({"action": "pr create", "url": url, "peer": peer.ip.to_string()}));
     Ok(json!({"url": url, "pr": pr}))

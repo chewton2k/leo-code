@@ -308,7 +308,7 @@ pub(super) struct CodeEditor {
     find_scroll: bool,
     find_query: String,
     find_idx: usize,
-    cached_find_key: (String, usize),
+    cached_find_key: (String, usize, bool),
     cached_matches: Vec<(usize, usize)>,
     cursor_pos: (usize, usize),
 }
@@ -420,7 +420,7 @@ impl CodeEditor {
     }
 
     fn ensure_matches(&mut self) {
-        if self.cached_find_key.0 == self.find_query && self.cached_find_key.1 == self.buffer_rev {
+        if self.cached_find_key.0 == self.find_query && (self.cached_find_key.1, self.cached_find_key.2) == (self.buffer_rev, self.find_open) {
             return;
         }
         self.find_scroll |= self.cached_find_key.0 != self.find_query;
@@ -429,7 +429,7 @@ impl CodeEditor {
         } else {
             Vec::new()
         };
-        self.cached_find_key = (self.find_query.clone(), self.buffer_rev);
+        self.cached_find_key = (self.find_query.clone(), self.buffer_rev, self.find_open);
         if self.cached_matches.is_empty() || self.find_idx >= self.cached_matches.len() {
             self.find_idx = 0;
         }
@@ -1561,7 +1561,6 @@ impl App {
             }
             if close_find {
                 self.editor.find_open = false;
-                self.editor.cached_matches.clear();
             }
         }
         if conflict {
@@ -3259,7 +3258,7 @@ impl App {
         self.draft_job = Some((owner, for_pull, spawn_job(ctx, move || {
             let text = match &diff {
                 Some(diff) => crate::draft::commit(&core, provider, &project, &cwd, diff).map(|title| (title, String::new())),
-                None => crate::draft::pull(&core, provider, &project, &cwd).map(|(title, body)| (title, crate::draft::closing(body, issue.as_deref()))),
+                None => crate::draft::pull(&core, provider, &project, &cwd).map(|(title, body)| (title, crate::draft::closing(body, issue.as_deref(), &cwd))),
             };
             let what = provider.short_label();
             text.map_err(|why| {
@@ -4063,6 +4062,17 @@ mod tests {
         app.core.edit(&whole, |t| t.status = Status::Running);
         app.note_activity(&ctx);
         assert!(app.agents_busy, "a thread in the main project can edit the shown repo");
+    }
+
+    #[test]
+    fn find_shows_its_matches_again_when_it_is_opened_again() {
+        let mut editor = CodeEditor { buffer: "one two one".into(), find_query: "one".into(), ..Default::default() };
+        let mut matches = |open| {
+            editor.find_open = open;
+            editor.ensure_matches();
+            editor.cached_matches.len()
+        };
+        assert_eq!([true, false, true].map(&mut matches), [2, 0, 2]);
     }
 
     #[test]

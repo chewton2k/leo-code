@@ -478,7 +478,8 @@ fn jobs_of(st: &State, home: &str) -> Vec<Value> {
 fn needs(t: &Thread) -> Option<String> {
     let pending = t.items.iter().rev().filter(|_| t.status == Status::WaitingApproval && !t.fixing());
     let asked = pending.into_iter().find(|i| matches!(i.kind, Kind::Approval { answer: None, .. }))?;
-    let what: String = format!("{}: {}", asked.text, asked.detail).chars().take(NEEDS_CHARS).collect();
+    let detail = asked.questions().map(|all| all.into_iter().map(|q| q.question).collect::<Vec<_>>().join(" ")).unwrap_or_else(|| asked.detail.clone());
+    let what: String = format!("{}: {detail}", asked.text).chars().take(NEEDS_CHARS).collect();
     Some(format!("Only the user can answer this, in leo. Tell them, and end your turn if nothing else is left. {what}"))
 }
 
@@ -4640,7 +4641,16 @@ mod tests {
         assert_eq!(first, "waiting_approval,running");
         let asks = |c: &Arc<Core>| run(c, &t, &format!("return leo.status('{child}').needs ?? 'nothing'")).unwrap();
         assert!(asks(&c).contains("Only the user can answer this") && asks(&c).contains("Check this"));
-        c.edit(&child, |t| t.harness.pull.fixing = Some(Default::default()));
+        c.edit(&child, |t| {
+            let mut question = Item::new(Kind::Approval { request: "q".into(), answer: None }, crate::state::QUESTION);
+            question.detail = r#"[{"id":"1","question":"Which colour?","options":[["Red",""]],"multi":false}]"#.into();
+            t.items.push(question);
+        });
+        assert!(asks(&c).ends_with("Question: Which colour?"), "{}", asks(&c));
+        c.edit(&child, |t| {
+            t.items.pop();
+            t.harness.pull.fixing = Some(Default::default());
+        });
         assert_eq!(asks(&c), "nothing");
         c.edit(&child, |t| t.harness.pull.fixing = None);
         assert_eq!(captain_state(c.lock().thread(&other).unwrap(), 9).get("needs"), None);

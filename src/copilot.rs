@@ -687,7 +687,7 @@ fn action(name: &str, input: &Value, servers: &[String]) -> Option<(String, Valu
     Some((tool.into(), input))
 }
 
-fn sandbox(cwd: &str, tokens: &Path, walls: &[PathBuf], reach: &crate::state::Reach, fixing: bool, open: bool) -> Result<sdk::rpc::SandboxConfig, String> {
+fn sandbox(cwd: &str, tokens: &Path, walls: &[PathBuf], reach: &crate::state::Reach, fixing: bool, open: bool, temp: bool) -> Result<sdk::rpc::SandboxConfig, String> {
     let folder = gate::resolve(Path::new(cwd));
     let git: &[&str] = if open { &[".git/hooks", ".git/config"] } else { &[".git"] };
     let mut kept: Vec<_> = git.iter().chain(&[".claude", ".codex", ".agents", ".copilot", ".mcp.json"]).map(|name| folder.join(name)).collect();
@@ -705,7 +705,7 @@ fn sandbox(cwd: &str, tokens: &Path, walls: &[PathBuf], reach: &crate::state::Re
     }
     let mut hidden = vec![tokens.to_path_buf(), gate::resolve(tokens)];
     hidden.extend_from_slice(walls);
-    if open {
+    if open && temp {
         writable.extend(crate::claude::TEMP_FOLDERS.map(PathBuf::from));
     }
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
@@ -809,7 +809,7 @@ impl Host {
             st.thread(&self.id).map(|t| (st.wall_plan(t, self.core.store.dir()), t.fixing())).unzip()
         };
         let (walls, fixing) = (plan.map(WallPlan::find).unwrap_or_default(), fixing.unwrap_or_default());
-        permissions.sandbox = Some(sandbox(cwd, endpoint.dir(), &walls, &self.core.reach(&self.id), fixing, self.custom)?);
+        permissions.sandbox = Some(sandbox(cwd, endpoint.dir(), &walls, &self.core.reach(&self.id), fixing, self.custom, !self.core.temp_closed())?);
         let _ = self.walls.set(walls);
         hooks.handlers = Some(self.clone());
         permissions.on_request = Some(self.clone());
@@ -1882,14 +1882,14 @@ pub(crate) mod tests {
         h.core.edit(&h.id, |t| t.walled = true);
         assert!(h.permit("view", &json!({"path": "notes"}), false).await);
         assert!(!h.permit("view", &theirs, false).await);
-        let config = serde_json::to_value(sandbox("/tmp", &other.0, &[other.0.join("wall")], &Default::default(), true, false).unwrap()).unwrap();
+        let config = serde_json::to_value(sandbox("/tmp", &other.0, &[other.0.join("wall")], &Default::default(), true, false, false).unwrap()).unwrap();
         assert!(config["userPolicy"]["filesystem"]["deniedPaths"].as_array().unwrap().contains(&json!(other.0.join("wall"))));
     }
 
     #[test]
     fn the_sandbox_closes_developer_folders_and_secrets() {
         let dir = TestDir::new();
-        let config = serde_json::to_value(sandbox(dir.0.to_str().unwrap(), &dir.0, &[], &Default::default(), false, false).unwrap()).unwrap();
+        let config = serde_json::to_value(sandbox(dir.0.to_str().unwrap(), &dir.0, &[], &Default::default(), false, false, false).unwrap()).unwrap();
         assert_eq!((&config["allowDevToolAccess"], &config["allowBypass"]), (&json!(false), &json!(false)));
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
         let listed = |key: &str, path: &str| config["userPolicy"]["filesystem"][key].as_array().unwrap().contains(&json!(home.join(path)));
@@ -2364,7 +2364,7 @@ pub(crate) mod tests {
     fn only_ordinary_threads_get_the_network_and_your_servers() {
         let mut h = host();
         let dir = TestDir::new();
-        let base = |fixing, open| sandbox(dir.0.to_str().unwrap(), &dir.0, &[], &Default::default(), fixing, open).unwrap();
+        let base = |fixing, open| sandbox(dir.0.to_str().unwrap(), &dir.0, &[], &Default::default(), fixing, open, true).unwrap();
         let network = |config| serde_json::to_value(config).unwrap()["userPolicy"]["network"].clone();
         assert_eq!(network(base(false, true)), json!({"allowOutbound":true,"allowLocalNetwork":true}));
         assert_eq!(network(base(false, false)), json!({"allowOutbound":false,"allowLocalNetwork":false}));
@@ -2377,6 +2377,11 @@ pub(crate) mod tests {
             assert_eq!(paths(base(false, open), "readwritePaths").contains(".cargo/registry"), commits);
         }
         assert!(paths(base(false, true), "readonlyPaths").contains(&named(".git/hooks")));
+        let temp = |open, temp| {
+            let config = sandbox(dir.0.to_str().unwrap(), &dir.0, &[], &Default::default(), false, open, temp).unwrap();
+            paths(config, "readwritePaths").contains("\"/tmp\"")
+        };
+        assert_eq!((temp(true, true), temp(true, false), temp(false, true)), (true, false, false));
         let thread = |h: &Host| h.core.lock().thread(&h.id).unwrap().summary();
         assert!(unlocked(&h.core, &thread(&h)) && h.keeps_servers());
         h.core.edit(&h.id, |t| t.walled = true);
@@ -2433,7 +2438,7 @@ pub(crate) mod tests {
         let id = core.new_thread(&api, Provider::Copilot, "default", None);
         let web = dir.0.join("shop/web").canonicalize().unwrap();
         let own = dir.0.join("shop/api");
-        let files = |open| serde_json::to_value(sandbox(&own.to_string_lossy(), &dir.0.join("tokens"), &[], &core.reach(&id), false, open).unwrap()).unwrap()["userPolicy"]["filesystem"].clone();
+        let files = |open| serde_json::to_value(sandbox(&own.to_string_lossy(), &dir.0.join("tokens"), &[], &core.reach(&id), false, open, true).unwrap()).unwrap()["userPolicy"]["filesystem"].clone();
         let has = |files: &Value, list: &str, path: &Path| files[list].as_array().unwrap().contains(&json!(path));
         let open = files(true);
         assert!(has(&open, "readwritePaths", &web) && has(&open, "readonlyPaths", &web.join(".git/hooks")));

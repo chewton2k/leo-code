@@ -198,6 +198,10 @@ impl Core {
         inside(&open, path)
     }
 
+    pub(super) fn running_in(&self, serving: &[PathBuf], path: &str) -> bool {
+        inside(serving, path) || self.terminal_in(path)
+    }
+
     fn unused_copy<'a>(&self, st: &'a State, repo: &str, path: &str) -> Option<&'a Thread> {
         let here: Vec<&Thread> = st.threads.iter().filter(|t| t.cwd.as_deref() == Some(path)).collect();
         let own = |t: &&Thread| !State::is_captain_lead(t) && st.project(&t.project).is_some_and(|p| p.path == repo);
@@ -280,7 +284,7 @@ impl Core {
         for copy in copies {
             let (repo, path, merged) = (copy.repo.as_str(), copy.path.as_str(), copy.merged.as_deref());
             let _cleanup = self.worktree_cleanup.lock().unwrap();
-            let free = || !inside(held, path) && !inside(&serving, path) && !self.terminal_in(path) && self.unused_copy(&self.lock(), repo, path).is_some();
+            let free = || !inside(held, path) && !self.running_in(&serving, path) && self.unused_copy(&self.lock(), repo, path).is_some();
             let threads: Vec<String> = self.lock().threads.iter().filter(|t| t.cwd.as_deref() == Some(path)).map(|t| t.id.clone()).collect();
             let ready = free() && crate::git::finished_head(repo, path, merged, true).is_some() && self.end_processes(&threads, vec![]).is_ok();
             let removal = Removal { repo, path, command: self.cleanup_of(repo), clear: true, merged, keep_record: true };

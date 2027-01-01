@@ -18,6 +18,7 @@ const MAX_LINES: usize = 200;
 const KEEP: usize = 80;
 const MAX_COMPACT: u64 = 64 << 20;
 const HOLD: Duration = Duration::from_secs(55);
+const LATEST: Duration = Duration::from_secs(120);
 const RTK_TIMEOUT: Duration = Duration::from_secs(3);
 const RTK_MAX: usize = 4 << 20;
 
@@ -238,7 +239,8 @@ fn show(child: &mut Child, file: File, hold: Duration, whole: bool, out: &mut im
                 let _ = writeln!(out, "[still running after {} s; latest output:]\n{}", total.as_secs(), latest(&file, len));
                 let _ = out.flush();
             }
-            (wait, total) = (total, total * 2);
+            wait = total.min(LATEST);
+            total += wait;
         };
         if seen > 0 {
             let _ = writeln!(out, "[finished; output from the start:]");

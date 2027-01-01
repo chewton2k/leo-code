@@ -272,7 +272,7 @@ fn carry_out(core: &Core, (by, project, issue): (Option<Provider>, &str, Option<
         .or_else(|| crate::git::last_subject(cwd).map(|title| (title, String::new())))
         .ok_or("This branch has no commits yet")?;
     progress.say("Opening the pull request…");
-    crate::git::open_pr(cwd, &title, &crate::draft::closing(body, issue), crate::git::base_branch(cwd).as_deref())
+    crate::git::open_pr(cwd, &title, &crate::draft::closing(body, issue, cwd), crate::git::base_branch(cwd).as_deref())
 }
 
 fn pull_url(said: &str) -> Option<&str> {

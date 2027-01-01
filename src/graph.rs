@@ -440,7 +440,7 @@ fn capped(mut cmd: Command, wait: Duration) -> Option<Vec<u8>> {
 
 fn tracked(base: &Path, keep: fn(&str) -> bool) -> Vec<String> {
     let mut git = Command::new("git");
-    git.arg("--no-optional-locks").arg("-C").arg(base).args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+    git.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"]).arg(base).args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
     let mut v: Vec<String> = match capped(git, GIT_WAIT) {
         Some(o) => String::from_utf8_lossy(&o).split('\0').filter(|s| !s.is_empty()).map(String::from).collect(),
         None => {
@@ -605,11 +605,9 @@ pub fn files(root: &str) -> Vec<String> {
 pub fn every_file(root: &str) -> Vec<String> {
     let base = Path::new(root);
     let mut found = tracked(base, |_| true);
-    found.retain(|path| fs::symlink_metadata(base.join(path)).is_ok_and(|meta| !meta.is_dir()));
     found.sort_unstable();
     found.dedup();
-    found.truncate(MAX_FILES);
-    found
+    found.into_iter().filter(|path| fs::symlink_metadata(base.join(path)).is_ok_and(|meta| !meta.is_dir())).take(MAX_FILES).collect()
 }
 
 fn norm(path: &str) -> Result<String, String> {
@@ -1807,9 +1805,13 @@ mod tests {
             assert!(Command::new("git").arg("-C").arg(&root).args(args).status().unwrap().success());
         }
         fs::remove_file(root.join("gone.txt")).unwrap();
+        let ran = dir.0.join("ran");
+        let hook = format!("touch '{}' #", ran.display());
+        assert!(Command::new("git").arg("-C").arg(&root).args(["config", "core.fsmonitor", &hook]).status().unwrap().success());
         let root = root.to_str().unwrap();
         assert_eq!(every_file(root), [".gitignore", "Cargo.lock", "assets/logo.svg", "build/deploy.sh", "src/main.rs"]);
         assert_eq!(files(root), [".gitignore", "src/main.rs"]);
+        assert!(!ran.exists(), "listing files never runs a program the repository set");
     }
 
     #[test]

@@ -64,9 +64,9 @@ pub fn pull(core: &Core, provider: Provider, project: &str, cwd: &str) -> Result
     Ok((title, body))
 }
 
-pub fn closing(body: String, issue: Option<&str>) -> String {
+pub fn closing(body: String, issue: Option<&str>, cwd: &str) -> String {
     match issue {
-        Some(line) if !body.contains(line) => format!("{body}\n\n{line}").trim_start().to_string(),
+        Some(line) if !body.contains(line) && crate::git::ships_to(cwd, line) => format!("{body}\n\n{line}").trim_start().to_string(),
         _ => body,
     }
 }
@@ -132,11 +132,19 @@ mod tests {
 
     #[test]
     fn a_pull_request_from_an_issue_says_which_one_it_fixes() {
+        let dir = crate::core::tests::TestDir::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let cwd = dir.0.to_str().unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "git@github.com:me/b.git"], &["remote", "add", "upstream", "https://github.com/A/b.git"]] {
+            assert!(std::process::Command::new("git").current_dir(cwd).args(args).status().unwrap().success());
+        }
+        let closing = |body: &str, line| closing(body.into(), line, cwd);
         let line = Some("Fixes a/b#31");
-        assert_eq!(closing("Why it changed.".into(), line), "Why it changed.\n\nFixes a/b#31");
-        assert_eq!(closing(String::new(), line), "Fixes a/b#31");
-        assert_eq!(closing("Fixes a/b#31".into(), line), "Fixes a/b#31");
-        assert_eq!(closing("Why it changed.".into(), None), "Why it changed.");
+        assert_eq!(closing("Why it changed.", line), "Why it changed.\n\nFixes a/b#31");
+        assert_eq!(closing("", line), "Fixes a/b#31");
+        assert_eq!(closing("Fixes a/b#31", line), "Fixes a/b#31");
+        assert_eq!(closing("Why it changed.", None), "Why it changed.");
+        assert_eq!(closing("Why it changed.", Some("Fixes a/private#31")), "Why it changed.", "another repository's issue is never named");
     }
 
     #[test]

@@ -4911,6 +4911,20 @@ fn link_site(url: &str) -> Option<Site> {
     })
 }
 
+fn address_end(text: &str) -> usize {
+    let mut open = vec![];
+    let end = text.char_indices().find(|&(at, c)| match c {
+        '(' => {
+            open.push(at);
+            false
+        }
+        ')' => open.pop().is_none(),
+        _ => c.is_whitespace() || "[]<>\"'".contains(c),
+    });
+    let end = end.map_or(text.len(), |(at, _)| at);
+    open.first().copied().unwrap_or(end)
+}
+
 fn github_links(text: &str) -> std::borrow::Cow<'_, str> {
     const HOST: &str = "https://github.com/";
     let next = |text: &str| [text.find("https://"), text.find("http://")].into_iter().flatten().min();
@@ -4930,8 +4944,7 @@ fn github_links(text: &str) -> std::borrow::Cow<'_, str> {
         while let Some(at) = next(rest) {
             out.push_str(&rest[..at]);
             let tail = &rest[at..];
-            let end = tail.find(|c: char| c.is_whitespace() || "()[]<>\"'".contains(c)).unwrap_or(tail.len());
-            let url = tail[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_']);
+            let url = tail[..address_end(tail)].trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_']);
             rest = &tail[url.len()..];
             let named = out.ends_with("](") || out.ends_with('[') || out.ends_with(|c: char| c.is_alphanumeric() || "=\"'".contains(c));
             let site = url.split_once("://").is_some_and(|(_, host)| host.starts_with(|c: char| c.is_alphanumeric()));
@@ -5176,7 +5189,8 @@ mod tests {
         assert_eq!(github_links(&format!("<{url}>")), format!("[o/r#19]({url})"));
         assert_eq!(github_links(&format!("[the fix]({url})")), format!("[the fix]({url})"));
         assert_eq!(github_links(&format!("[{url}]({url})")), format!("[{url}]({url})"));
-        assert_eq!(github_links("Open https://example.com/a?b=1&c=(2), or http://localhost:3000."), "Open <https://example.com/a?b=1&c=>(2), or <http://localhost:3000>.");
+        assert_eq!(github_links("Open https://example.com/a?b=1&c=(2), or http://localhost:3000."), "Open <https://example.com/a?b=1&c=(2)>, or <http://localhost:3000>.");
+        assert_eq!(github_links("(see https://a.org/Rust_(language)) or https://a.org/x(y z"), "(see <https://a.org/Rust_(language)>) or <https://a.org/x>(y z");
         assert_eq!(github_links("**https://github.com/o/r/tree/main**"), "**<https://github.com/o/r/tree/main>**");
         for same in [
             "`https://github.com/o/r/pull/19`",

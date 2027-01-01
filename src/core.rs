@@ -1284,6 +1284,7 @@ impl Core {
             st.threads.iter().filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?))).collect()
         };
         self.worktrees_kept.lock().unwrap().retain(|kept, _| paths.iter().any(|(_, path)| path == kept));
+        let mut serving = None;
         for (repo, path) in paths {
             let head = (!manual).then(|| self.settled_head(&repo, &path)).flatten();
             let _cleanup = self.worktree_cleanup.lock().unwrap();
@@ -1311,8 +1312,12 @@ impl Core {
                 kept.remove(&path);
             }
             if reclaim {
+                let serving = serving.get_or_insert_with(crate::machine::server_folders);
                 let copy = copies::Removal { repo: &repo, path: &path, command: self.cleanup_of(&repo), clear, merged: head.as_deref(), keep_record: true };
-                let _ = self.remove_copy(&copy, &|| !self.copy_busy(&self.lock(), &path));
+                let free = || !self.running_in(serving, &path) && !self.copy_busy(&self.lock(), &path);
+                if free() {
+                    let _ = self.remove_copy(&copy, &free);
+                }
                 (self.repaint)();
             } else if clear {
                 crate::git::clear_build_files(&repo, &path);
@@ -1576,7 +1581,7 @@ impl Core {
             }
             let t = blank_thread(st, project, chat.provider, &chat.model, None);
             (t.title, t.session, t.imported) = (chat.title.clone(), Some(chat.session.clone()), Some(chat.session.clone()));
-            t.final_text = items.iter().rev().find(|i| i.kind == Kind::Assistant).map(|i| i.text.clone());
+            t.final_text = items.iter().rev().find(|i| i.kind == Kind::Assistant).map(|i| truncate(&i.text, FINAL_CAP));
             (t.items, t.last_active) = (items, unix_now());
             let id = t.id.clone();
             self.store.save_items(&id, &t.items);
@@ -2018,6 +2023,11 @@ impl Core {
             reach.open.clear();
         }
         reach
+    }
+
+    pub(crate) fn temp_closed(&self) -> bool {
+        let temp = |path: &Path| crate::claude::TEMP_FOLDERS.iter().any(|temp| crate::gate::resolve(path).starts_with(temp));
+        temp(self.store.dir()) || self.lock().projects.iter().any(|p| temp(Path::new(&p.path)))
     }
 
     pub(crate) fn runs_free(&self, thread: &str) -> Option<bool> {
@@ -2550,7 +2560,7 @@ impl Core {
                     && t.status == Status::Failed
                     && on
                 {
-                    let images = last_request(&t.items).filter(|i| i.text == text).map(|i| i.attachments.clone()).unwrap_or_default();
+                    let images = unfinished_request(t).filter(|(again, _)| *again == text).map(|(_, images)| images).unwrap_or_default();
                     if text.trim().is_empty() && images.is_empty() {
                         continue;
                     }
@@ -5638,6 +5648,9 @@ pub(crate) mod tests {
         assert!(core.reach(&own).open.is_empty());
         let alone = new(&core.open_project("/tmp"), None);
         assert_eq!(core.reach(&alone), Default::default());
+        assert!(core.temp_closed(), "another project in /tmp stays out of a thread's reach");
+        core.update(|st| st.projects.retain(|p| p.path != "/tmp"));
+        assert!(!core.temp_closed());
     }
 
     fn peer(id: &str, parent: Option<&str>, status: Status, paths: &[&str]) -> Thread {
@@ -6377,7 +6390,12 @@ pub(crate) mod tests {
         core.edit(&worker, |t| t.archived = false);
         set_up_copy(&core, &worker);
         core.edit(&worker, |t| t.archived = true);
+        core.terminals.attach(&eframe::egui::Context::default());
+        let shell = core.terminals.open(&path).unwrap();
         core.clean_worktrees(unix_now(), false);
+        assert!(Path::new(&path).exists() && !log.exists(), "a terminal is open in it");
+        assert!(core.terminals.close(shell));
+        core.clean_worktrees(unix_now() + WORKTREE_RETRY, false);
         assert!(!Path::new(&path).exists() && core.take_cleanup_notes().is_empty());
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "x\n");
 
@@ -8015,13 +8033,14 @@ pub(crate) mod tests {
         let (core, id) = thread(&dir);
         let at = unix_now() + 3600;
         core.edit(&id, |t| {
-            (t.status, t.resume_at, t.resume_text) = (Status::Failed, Some(at), Some("go".into()));
+            (t.status, t.resume_at, t.resume_text) = (Status::Failed, Some(at), Some("go\n\nand the docs".into()));
             t.last_active = at - 7200;
             t.context_tokens = 162_000;
             t.session = Some("cold-session".into());
             let mut request = Item::new(Kind::User, "go");
             request.attachments = vec!["shot.png".into()];
             t.items.push(request);
+            record_steer(t, "and the docs");
         });
         core.checkpoint(&id);
         core.store.flush();
@@ -8029,7 +8048,7 @@ pub(crate) mod tests {
         assert!(core.prepare_due(at - 1).is_empty());
         assert!(!core.lock().thread(&id).unwrap().loaded);
         let starts = core.prepare_due(at);
-        assert_eq!(starts, [(id.clone(), (Provider::Codex, 1, "go".into(), vec!["shot.png".into()]))]);
+        assert_eq!(starts, [(id.clone(), (Provider::Codex, 1, "go\n\nand the docs".into(), vec!["shot.png".into()]))]);
         assert!(core.prepare_due(at + 1).is_empty(), "fires once");
         let st = core.lock();
         let t = st.thread(&id).unwrap();
