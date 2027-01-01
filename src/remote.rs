@@ -2309,7 +2309,7 @@ fn item(provider: Provider, i: &Item, level: Level) -> Value {
         (masked_approval(&i.text), detail)
     } else if open {
         (i.text.clone(), i.detail.clone())
-    } else if approval || i.kind == Kind::Tool {
+    } else if approval || matches!(i.kind, Kind::Tool | Kind::Check { .. }) {
         (truncate(&masked(&[], &crate::github::shown(&i.text)), TEXT_CAP), tool_output(&masked(&paths, &i.detail), live))
     } else {
         (truncate(&crate::github::shown(&i.text), TEXT_CAP), truncate(&i.detail, DETAIL_CAP))
@@ -2572,7 +2572,7 @@ fn transcript(core: &Arc<Core>, remote: &Remote, id: &str, level: Level, since: 
             phone_sky(&state.settings.background),
             revision(t),
             rendered,
-            crate::core::checks::shown_ran_checks(t).into_iter().map(|r| json!({"command": r.command, "output": truncate(r.output, DETAIL_CAP), "failed": r.failed, "stale": r.stale})).collect::<Vec<_>>(),
+            crate::core::checks::shown_ran_checks(t).into_iter().map(|r| json!({"command": masked(&[], r.command), "output": tool_output(r.output, false), "failed": r.failed, "stale": r.stale})).collect::<Vec<_>>(),
             opinions,
             reviews,
         )
@@ -6889,6 +6889,24 @@ mod tests {
         let sent = item(Provider::Codex, &run, Level::Look);
         assert_eq!((sent["live"].as_bool(), sent["seconds"].as_u64()), (Some(false), None));
         assert!(!sent["detail"].as_str().unwrap().contains("c2Vj"));
+    }
+
+    #[test]
+    fn check_output_reaches_a_phone_without_secrets() {
+        let secret = "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let state = Checked::Failed;
+        let mut check = Item::new(Kind::Check { state, ms: 1, then: None }, "cargo test");
+        check.detail = format!("exit 101\n{secret}\n1 failed");
+        let sent = item(Provider::Claude, &check, Level::Look);
+        assert_eq!((sent["text"].as_str(), sent["detail"].as_str()), (Some("cargo test"), Some("exit 101\n[redacted: looks like a secret]\n1 failed")));
+
+        let r = Running::new();
+        let mut ran = Item::new(Kind::Tool, "$ cargo test");
+        ran.detail = format!("{secret}\n1 passed");
+        r.core.edit(&r.id, |t| t.items = vec![Item::new(Kind::User, "go"), Item::new(Kind::Tool, "Edit src/a.rs"), ran]);
+        let sent = r.read();
+        let ran = &sent["ran"];
+        assert_eq!((ran[0]["command"].as_str(), ran[0]["output"].as_str()), (Some("cargo test"), Some("[redacted: looks like a secret]\n1 passed")));
     }
 
     #[test]
