@@ -2093,7 +2093,14 @@ impl Detail {
                 if let Some(note) = file.note {
                     ui.add(egui::Label::new(tag(note)).wrap());
                 }
-                review::diff_rows(ui, store.with(idx), &file.lines, &file.nums, &HashMap::new());
+                let pair = pictures::pair(&target.cwd, &file.path, &file.blob, false).filter(|_| file.lines.is_empty());
+                let Some(pair) = pair else {
+                    review::diff_rows(ui, store.with(idx), &file.lines, &file.nums, &HashMap::new());
+                    return;
+                };
+                if !pictures::show(ui, &pair, ui.ctx().content_rect().height() - review::PAGE_EDGES) && ui.add(secondary_button("Open on GitHub")).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(format!("{}/files", pull.pr.url)));
+                }
             });
             if mark_read && !viewed && !file.viewed.is_empty() && review::being_read(ui, row_resp.rect.top()) {
                 mark_read = false;
@@ -2294,7 +2301,7 @@ impl Detail {
                 let card_id = ui.make_persistent_id(("pr-review-file", &call.pull.pr.url, index, &file.path));
                 let here = self.review_scroll_to.take_if(|(at, path, _)| *at == index && *path == file.path).map(|(.., line)| line);
                 let viewed = (!file.viewed.is_empty()).then(|| self.ticks.contains_key(&file.viewed));
-                let mut card = review::FileCardState { open, scroll_to: here, full, viewed, key: mark_read };
+                let mut card = review::FileCardState { open, scroll_to: here, full, cwd: &call.target.cwd, viewed, key: mark_read };
                 review::file_diff_card(ui, card_id, file, &on_file, &mut card);
                 mark_read = card.key;
                 if card.viewed != viewed {
@@ -2485,6 +2492,7 @@ fn merge_review_files(extra: Option<&helper::ReviewExtra>, issues: &[helper::Iss
             file.added = df.added;
             file.removed = df.removed;
             file.viewed.clone_from(&df.viewed);
+            file.blob.clone_from(&df.blob);
             if !df.lines.is_empty() {
                 full_paths.insert(df.path.as_str());
             }

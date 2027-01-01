@@ -60,8 +60,11 @@ pub(super) struct CommentItem<'a> {
     pub(super) fix: FixState,
 }
 
+pub(super) const PAGE_EDGES: f32 = 200.0;
+
 pub(super) struct FileCardState<'a> {
     pub(super) full: Option<&'a crate::git::FileChange>,
+    pub(super) cwd: &'a str,
     pub(super) open: bool,
     pub(super) scroll_to: Option<LineAt>,
     pub(super) viewed: Option<bool>,
@@ -459,7 +462,9 @@ fn row_size(ui: &Ui) -> (f32, f32) {
 
 pub(super) fn file_diff_card(ui: &mut Ui, id: egui::Id, file: &ReviewFile, comments: &[CommentItem<'_>], state: &mut FileCardState<'_>) {
     let (lines, nums) = state.full.map_or((&file.lines, &file.nums), |full| (&full.lines, &full.nums));
-    let (open, can_open) = (state.open && !lines.is_empty(), !lines.is_empty());
+    let pictures = pictures::pair(state.cwd, &file.path, &file.blob, false).filter(|_| lines.is_empty());
+    let can_open = !lines.is_empty() || pictures.is_some();
+    let open = state.open && can_open;
     let openness = disclosure_openness(ui.ctx(), id, open);
     ui.vertical(|ui| {
         ui.set_width(ui.available_width());
@@ -499,6 +504,11 @@ pub(super) fn file_diff_card(ui: &mut Ui, id: egui::Id, file: &ReviewFile, comme
         disclosure_body(ui, id, open, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(6.0);
+            if let Some(pair) = &pictures {
+                pictures::show(ui, pair, ui.ctx().content_rect().height() - PAGE_EDGES);
+                ui.add_space(8.0);
+                return;
+            }
             let bars = comments
                 .iter()
                 .filter(|c| c.fix == FixState::Open)
@@ -567,6 +577,7 @@ impl App {
         }
         let running = state == Reviewed::Running && self.core.reviewing(&item_id);
         let files = effective_files(&data);
+        let cwd = self.git_dir().unwrap_or_default();
 
         let mut back = false;
         let header = Frame::new()
@@ -648,7 +659,7 @@ impl App {
                             let open = page.open_files.get(&file.path).copied().unwrap_or(false);
                             let scroll_to = page.scroll_to.take_if(|(path, _)| *path == file.path).map(|(_, at)| at);
                             let viewed = (!file.viewed.is_empty()).then(|| ticks.contains_key(&file.viewed));
-                            let mut card = FileCardState { open, scroll_to, full: None, viewed, key };
+                            let mut card = FileCardState { open, scroll_to, full: None, cwd: &cwd, viewed, key };
                             file_diff_card(ui, card_id, file, &on_file, &mut card);
                             key = card.key;
                             if card.viewed != viewed {
@@ -765,7 +776,7 @@ mod tests {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 20000.0))),
                 ..Default::default()
             };
-            let mut state = FileCardState { open: true, scroll_to: Some((650, true)), full: None, viewed: None, key: false };
+            let mut state = FileCardState { open: true, scroll_to: Some((650, true)), full: None, cwd: "", viewed: None, key: false };
             let mut actions = Vec::new();
             let out = ctx.run_ui(input, |ui| {
                 findings_list(ui, id, &items, &mut actions);

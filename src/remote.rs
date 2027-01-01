@@ -1083,6 +1083,10 @@ fn route(core: &Arc<Core>, request: &Request, peer: &Peer) -> Reply {
             Ok((kind, bytes)) => (200, kind, bytes),
             Err(code) => answer(code, json!({})),
         },
+        ("GET", ["api", "threads", id, "picture", scope, idx, side]) => match change_picture(core, id, [*scope, *idx, *side], &request.query) {
+            Ok((kind, bytes)) => (200, kind, bytes),
+            Err(code) => answer(code, json!({})),
+        },
         ("GET", ["api", "projects", id, "icon"]) => match project_icon_png(core, remote, id) {
             Ok(bytes) => (200, "image/png", bytes),
             Err(code) => answer(code, json!({})),
@@ -3263,25 +3267,7 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
             let all_view = all.then(|| crate::git::review_view(&cwd, None)).transpose().map_err(|e| (409, e))?;
             let shown = all_view.as_ref().unwrap_or(&view);
             let folder = all.then(|| thread_folder(core, id)).transpose()?;
-            let root = Path::new(&shown.root);
-            let root = folder.as_ref().and_then(|_| root.canonicalize().ok()).unwrap_or_else(|| root.to_path_buf());
-            let visible: Vec<_> = shown
-                .staged
-                .iter()
-                .map(|f| (f, true))
-                .chain(shown.files.iter().map(|f| (f, false)))
-                .filter(|(f, _)| folder.as_ref().is_none_or(|folder| {
-                    let visible_path = |path: &str| clean_rel_path(path).is_ok_and(|rel| {
-                        let target = root.join(&rel);
-                        !is_secret_rel_path(&rel) && target.starts_with(&folder.cwd) && !in_walls(&target, &folder.walls)
-                            && target.canonicalize().map_or_else(
-                                |error| error.kind() == std::io::ErrorKind::NotFound && !target.is_symlink(),
-                                |real| real.strip_prefix(&folder.cwd).is_ok_and(|path| !is_secret_rel_path(path)) && !in_walls(&real, &folder.walls),
-                            )
-                    });
-                    visible_path(&f.path) && f.renamed_from.as_deref().is_none_or(visible_path)
-                }))
-                .collect();
+            let visible = shown_changes(folder.as_ref(), shown);
             if all {
                 counts.1 = visible.iter().map(|(f, _)| &f.path).collect::<HashSet<_>>().len();
             }
@@ -3291,6 +3277,7 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
                 let mut row = diff_file_json(f, staged, &mut budget, all);
                 row["discard"] = json!(!all && !staged && view.committable.contains(&f.path));
                 row["viewed"] = json!(f.viewed);
+                row["picture"] = json!(picture_sides(f));
                 if viewed.contains_key(&f.viewed) {
                     ticks.push(f.viewed.clone());
                 }
@@ -3340,6 +3327,65 @@ fn thread_changes_json(core: &Arc<Core>, remote: &Remote, id: &str, all: bool) -
         "gitBlocked": git_blocked,
         "undo": undo,
     }))
+}
+
+fn shown_changes<'a>(folder: Option<&ThreadFolder>, view: &'a crate::git::ChangeView) -> Vec<(&'a crate::git::FileChange, bool)> {
+    let root = Path::new(&view.root);
+    let root = folder.and_then(|_| root.canonicalize().ok()).unwrap_or_else(|| root.to_path_buf());
+    let rows = view.staged.iter().map(|f| (f, true)).chain(view.files.iter().map(|f| (f, false)));
+    rows.filter(|(f, _)| folder.is_none_or(|folder| {
+        let visible_path = |path: &str| clean_rel_path(path).is_ok_and(|rel| {
+            let target = root.join(&rel);
+            !is_secret_rel_path(&rel) && target.starts_with(&folder.cwd) && !in_walls(&target, &folder.walls)
+                && target.canonicalize().map_or_else(
+                    |error| error.kind() == std::io::ErrorKind::NotFound && !target.is_symlink(),
+                    |real| real.strip_prefix(&folder.cwd).is_ok_and(|path| !is_secret_rel_path(path)) && !in_walls(&real, &folder.walls),
+                )
+        });
+        visible_path(&f.path) && f.renamed_from.as_deref().is_none_or(visible_path)
+    }))
+    .collect()
+}
+
+fn picture_sides(f: &crate::git::FileChange) -> Option<[bool; 2]> {
+    let kind = media_kind_of(Path::new(&f.path)).filter(|kind| f.lines.is_empty() && matches!(*kind, "png" | "jpeg"));
+    kind.and(crate::git::versions(&f.blob)).map(|sides| sides.map(|id| id.is_some()))
+}
+
+fn change_picture(core: &Arc<Core>, id: &str, [scope, idx, side]: [&str; 3], query: &str) -> Result<(&'static str, Vec<u8>), u16> {
+    let idx: usize = idx.parse().map_err(|_| 400u16)?;
+    let side = ["before", "after"].iter().position(|name| *name == side).ok_or(400u16)?;
+    let folder = thread_folder(core, id).map_err(|(code, _)| code)?;
+    core.ensure_loaded(id);
+    let (cwd, trees, base, paths) = {
+        let state = core.lock();
+        let t = readable(&state, id).ok_or(404u16)?;
+        (crate::state::thread_dir(&state, t), t.change_trees.clone(), t.items.iter().find_map(|i| i.snapshot.clone()), t.touched_paths.clone())
+    };
+    let view = match scope {
+        "all" => crate::git::review_view(&cwd, None),
+        "thread" => thread_view(&cwd, &trees, base.as_deref(), &paths),
+        _ => return Err(400),
+    }
+    .map_err(|_| 409u16)?;
+    let allowed = shown_changes(Some(&folder), &view);
+    let listed = if scope == "all" { allowed.clone() } else { shown_changes(None, &view) };
+    let &(file, staged) = listed.get(idx).ok_or(404u16)?;
+    if file.viewed.is_empty() || query.strip_prefix("key=") != Some(file.viewed.as_str()) {
+        return Err(409);
+    }
+    if !allowed.iter().any(|(f, _)| std::ptr::eq(*f, file)) {
+        return Err(403);
+    }
+    picture_sides(file).ok_or(404u16)?;
+    let blob = crate::git::versions(&file.blob).and_then(|sides| sides[side]).ok_or(404u16)?;
+    let found = crate::git::version_bytes(&view.root, &file.path, blob, side == 1 && file.live && !staged, MEDIA_IMAGE_CAP).ok_or(404u16)?;
+    if found.size > MEDIA_IMAGE_CAP {
+        return Err(413);
+    }
+    let kind = media_kind_of(Path::new(&file.path)).ok_or(403u16)?;
+    let mime = mime_matching_bytes(kind, &found.bytes).ok_or(415u16)?;
+    Ok((mime, found.bytes))
 }
 
 type Trees = std::collections::BTreeMap<String, (String, String)>;
@@ -6068,6 +6114,41 @@ mod tests {
                 assert!(t.cwd.is_none());
             }
         }
+    }
+
+    #[test]
+    fn a_phone_gets_changed_pictures_by_row_and_never_by_path() {
+        let r = Running::new();
+        let repo = r._dir.0.join("pictures");
+        init_git_repo(&repo);
+        let png = |end: &str| [b"\x89PNG\r\n\x1a\n\0".as_slice(), end.as_bytes()].concat();
+        for (name, bytes) in [("shot.png", png("new")), ("fake.png", b"\0text".to_vec())] {
+            std::fs::write(repo.join(name), bytes).unwrap();
+        }
+        std::fs::create_dir_all(repo.join(".ssh")).unwrap();
+        std::fs::write(repo.join(".ssh/id.png"), png("key")).unwrap();
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().into_owned()));
+        let view = crate::git::review_view(repo.to_str().unwrap(), None).unwrap();
+        for scope in ["thread", "all"] {
+            let folder = thread_folder(&r.core, &r.id).unwrap();
+            let rows = shown_changes((scope == "all").then_some(&folder), &view);
+            let ask = |name: &str, side: &str| {
+                let at = rows.iter().position(|(f, _)| f.path == name).unwrap();
+                change_picture(&r.core, &r.id, [scope, &at.to_string(), side], &format!("key={}", rows[at].0.viewed))
+            };
+            assert_eq!(ask("shot.png", "after").unwrap(), ("image/png", png("new")));
+            assert_eq!(ask("shot.png", "before").unwrap_err(), 404, "a new picture has no before");
+            assert_eq!(ask("fake.png", "after").unwrap_err(), 415);
+            assert_eq!(ask("shot.png", "../shot.png").unwrap_err(), 400);
+            match scope {
+                "all" => assert!(!rows.iter().any(|(f, _)| f.path.contains(".ssh"))),
+                _ => assert_eq!(ask(".ssh/id.png", "after").unwrap_err(), 403),
+            }
+            assert_eq!(change_picture(&r.core, &r.id, [scope, "0", "after"], "key=0000000000000000").unwrap_err(), 409, "the list moved");
+            assert_eq!(change_picture(&r.core, &r.id, [scope, "99", "after"], "").unwrap_err(), 404);
+        }
+        let path = format!("/api/threads/{}/picture/all/0/after", r.id);
+        assert_eq!(r.request("GET", &path, "", "").0, 401);
     }
 
     #[test]

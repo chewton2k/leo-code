@@ -1758,6 +1758,38 @@ input:focus,
   100% { background-position: -200% 0; }
 }
 
+.change-pictures {
+  display: grid;
+  gap: 12px;
+  padding: 8px 16px 14px;
+}
+
+.change-picture {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+}
+
+.change-picture figcaption {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.change-picture img {
+  display: block;
+  justify-self: start;
+  max-width: 100%;
+  border-radius: 8px;
+  background: var(--tint);
+}
+
+.change-picture .media-placeholder {
+  position: relative;
+  aspect-ratio: 16 / 10;
+  border-radius: 8px;
+  background-color: var(--tint);
+}
+
 .media-card-foot {
   display: flex;
   align-items: center;

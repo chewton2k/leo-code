@@ -32,7 +32,7 @@ fn key(repo: &str, file: &FileChange) -> String {
     let mut mark = DefaultHasher::new();
     (repo, &file.path, file.digest).hash(&mut mark);
     if file.digest == 0 || file.lines.is_empty() {
-        file.blob.hash(&mut mark);
+        file.blob_key().hash(&mut mark);
     }
     format!("{:016x}", mark.finish())
 }

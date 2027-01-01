@@ -384,10 +384,11 @@ pub(super) enum ImagePreview {
     Ready(Option<egui::TextureHandle>),
 }
 
-const FILE_CAP: u64 = 50 * 1024 * 1024;
+pub(super) const FILE_CAP: u64 = 50 * 1024 * 1024;
+
+static DECODING: Mutex<()> = Mutex::new(());
 
 pub(super) fn decode_preview(path: &Path, max: u32) -> Option<egui::ColorImage> {
-    static DECODING: Mutex<()> = Mutex::new(());
     let _decoding = DECODING.lock().ok()?;
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
@@ -397,6 +398,15 @@ pub(super) fn decode_preview(path: &Path, max: u32) -> Option<egui::ColorImage> 
     if bytes.len() as u64 > FILE_CAP {
         return None;
     }
+    decode(bytes, max)
+}
+
+pub(super) fn decode_bytes(bytes: Vec<u8>, max: u32) -> Option<egui::ColorImage> {
+    let _decoding = DECODING.lock().ok()?;
+    decode(bytes, max)
+}
+
+fn decode(bytes: Vec<u8>, max: u32) -> Option<egui::ColorImage> {
     // shortcut: GIF and WebP use system Preview until inline decoding is needed.
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();

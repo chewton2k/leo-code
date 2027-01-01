@@ -2757,7 +2757,7 @@ function loadMedia(threadId, itemId, entry) {
     const why = `Stays on ${macShortName(macInfo(activeMac())?.name) || "the other Mac"}`;
     return { error: true, ready: true, why, promise: Promise.resolve() };
   }
-  const key = `${threadId}:${itemId}:${entry.index}`;
+  const key = entry.from || `${threadId}:${itemId}:${entry.index}`;
   const cached = mediaCache.get(key);
   if (cached) return cached;
   if (mediaCache.size >= MEDIA_CACHE_CAP) {
@@ -2767,7 +2767,7 @@ function loadMedia(threadId, itemId, entry) {
     mediaCache.delete(oldestKey);
   }
   const slot = { key, kind: entry.kind, url: "", html: "", error: false, ready: false, promise: null };
-  slot.promise = authed(`/api/threads/${encodeURIComponent(threadId)}/media/${encodeURIComponent(itemId)}/${entry.index}`, {})
+  slot.promise = authed(entry.from || `/api/threads/${encodeURIComponent(threadId)}/media/${encodeURIComponent(itemId)}/${entry.index}`, {})
     .then(async (res) => {
       if (res.status === 401) {
         signedOut();
@@ -2789,6 +2789,36 @@ function loadMedia(threadId, itemId, entry) {
     });
   mediaCache.set(key, slot);
   return slot;
+}
+
+function changePictures(data, index, file) {
+  const wrap = el("div", "change-pictures");
+  const thread = current;
+  const load = () => {
+    if (wrap.childElementCount) return;
+    for (const [at, side] of ["before", "after"].entries()) {
+      if (!file.picture[at]) continue;
+      const name = at ? "After" : "Before";
+      const box = el("figure", "change-picture");
+      const spot = el("div", "media-placeholder is-loading");
+      box.append(el("figcaption", "", name), spot);
+      wrap.append(box);
+      const from = `/api/threads/${thread}/picture/${data.scope}/${index}/${side}?key=${file.viewed}`;
+      const slot = loadMedia(thread, "", { kind: "image", from });
+      slot.promise.then(() => {
+        if (!slot.url) {
+          spot.classList.remove("is-loading");
+          spot.textContent = slot.why || "Can't show this picture";
+          return;
+        }
+        const img = el("img");
+        img.alt = `${name}, ${file.path}`;
+        img.src = slot.url;
+        spot.replaceWith(img);
+      });
+    }
+  };
+  return { wrap, load };
 }
 
 function mediaZoomLabel() {
@@ -9332,10 +9362,13 @@ function showChanges(data) {
             diff.append(el("div", cls, text || " "));
           }
         }
-        if (file.note) diff.append(el("div", "diff-note", file.note));
-        if (!file.lines?.length && !file.note) diff.append(el("div", "diff-note", "No textual diff."));
+        const pictures = file.picture && file.viewed ? changePictures(data, index, file) : null;
+        if (isOpen) pictures?.load();
+        if (file.note && !(pictures && file.note === "Binary file changed")) diff.append(el("div", "diff-note", file.note));
+        if (!file.lines?.length && !file.note && !pictures) diff.append(el("div", "diff-note", "No textual diff."));
         const body = el("div", "change-file-body");
-        body.append(diff);
+        if (diff.childElementCount) body.append(diff);
+        if (pictures) body.append(pictures.wrap);
         const actions = el("div", "actions change-file-actions");
         if (may("send") && !data.readonly) actions.append(button("Comment", "", () => {
           const existing = (unsent.get(current) || "").trimEnd();
@@ -9348,6 +9381,7 @@ function showChanges(data) {
         const fold = makeFold(isOpen, body);
         row.addEventListener("click", () => {
           const next = row.getAttribute("aria-expanded") !== "true";
+          if (next) pictures?.load();
           changesOpenFiles.set(fileKey, next);
           toggleFold(row, fold, turn, next);
         });

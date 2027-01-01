@@ -182,6 +182,7 @@ pub(super) struct CodeEditor {
     opened: Vec<RightTab>,
     pub(super) expanded: bool,
     tree_hidden: bool,
+    files_hidden: bool,
     wrap: bool,
     root: Option<String>,
     pub(super) branch: Option<String>,
@@ -2235,7 +2236,7 @@ impl App {
         let opened = selected.clone();
         let reading = opened.as_ref().and_then(|(side, path)| if *side { staged } else { files }.iter().find(|f| f.path == *path)).map(|f| f.viewed.clone());
         let unread = reading.filter(|key| !key.is_empty() && !self.ticks().contains_key(key));
-        if wide {
+        if wide && !self.editor.files_hidden {
             egui::Panel::left("changes-list")
                 .resizable(true)
                 .default_size(260.0)
@@ -2261,7 +2262,7 @@ impl App {
             }
             egui::ScrollArea::vertical().id_salt(("change-detail", chosen, side, &path)).min_scrolled_height(0.0).auto_shrink(false).show(ui, |ui| {
                 Frame::new().inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
-                    self.file_review(ui, file, side, store, &mut asked);
+                    self.file_review(ui, &view.root, file, side, store, &mut asked);
                 });
             });
         } else {
@@ -2424,7 +2425,14 @@ impl App {
         let mut back = false;
         Frame::new().inner_margin(Margin::symmetric(12, 2)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                if !wide {
+                if wide {
+                    let tip = if self.editor.files_hidden { "Show files" } else { "Hide files" };
+                    let toggle = toggle_button(ui, icon::SIDEBAR_SIMPLE, tip, "", false);
+                    self.hot.insert("diff-files", toggle.rect);
+                    if toggle.clicked() {
+                        self.editor.files_hidden = !self.editor.files_hidden;
+                    }
+                } else {
                     let response = toggle_button(ui, icon::ARROW_LEFT, "Back to changes", "", false);
                     self.hot.insert("diff-back", response.rect);
                     back = response.clicked();
@@ -2660,11 +2668,18 @@ impl App {
         }
     }
 
-    fn file_review(&mut self, ui: &mut Ui, file: &FileChange, staged: bool, store: egui::Id, asked: &mut Option<(bool, String, diff::Ask)>) {
+    fn file_review(&mut self, ui: &mut Ui, root: &str, file: &FileChange, staged: bool, store: egui::Id, asked: &mut Option<(bool, String, diff::Ask)>) {
         let layout = {
             let st = self.core.lock();
             (st.settings.diff_split, st.settings.diff_wrap)
         };
+        if let Some(pair) = pictures::pair(root, &file.path, &file.blob, file.live && !staged).filter(|_| file.lines.is_empty()) {
+            if let Some(note) = file.note.filter(|note| *note != crate::git::BINARY_NOTE) {
+                ui.add(egui::Label::new(tag(note)).wrap());
+            }
+            pictures::show(ui, &pair, ui.clip_rect().height() - 16.0);
+            return;
+        }
         let navigate = self.reading(ui);
         let mut hunks = self.hunk_controls(staged, layout, navigate);
         diff::diff_body(ui, file, store, true, Some(&mut hunks));

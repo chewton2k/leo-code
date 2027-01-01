@@ -14,6 +14,7 @@ const READ_CAP: usize = 16 << 20;
 const PREVIEW_CAP: u64 = 64 * 1024;
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const BINARY_NOTE: &str = "Binary file changed";
 const CUT_NOTE: &str = "Diff too large to show in full. Whole-file actions include the changes not shown";
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -40,9 +41,55 @@ pub struct FileChange {
 impl FileChange {
     pub fn by_blob(&mut self) {
         let mut mark = DefaultHasher::new();
-        self.blob.hash(&mut mark);
+        self.blob_key().hash(&mut mark);
         self.digest = if self.blob.is_empty() { 0 } else { mark.finish() };
     }
+
+    pub fn blob_key(&self) -> String {
+        let short = |id: &str| id.chars().take(7).collect::<String>();
+        match self.blob.split_once("..") {
+            Some((before, after)) => format!("{}..{}", short(before), short(after)),
+            None => self.blob.clone(),
+        }
+    }
+}
+
+pub(crate) fn versions(blob: &str) -> Option<[Option<&str>; 2]> {
+    let (before, after) = blob.split_once("..")?;
+    let id = |id: &str| (4..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit());
+    (id(before) && id(after)).then(|| [before, after].map(|id| Some(id).filter(|id| id.bytes().any(|b| b != b'0'))))
+}
+
+pub(crate) struct FileBytes {
+    pub size: u64,
+    pub bytes: Vec<u8>,
+}
+
+const PEEK: u64 = 256 * 1024;
+
+fn blob_bytes(cwd: &str, id: &str, most: u64) -> Option<FileBytes> {
+    let run = |args: &[&str], cap| {
+        let mut command = Command::new("git");
+        command.args(["--no-optional-locks", "-c", NO_HOOKS, "cat-file"]).args(args).env("GIT_TERMINAL_PROMPT", "0").env("GIT_NO_LAZY_FETCH", "1");
+        timed(command, cwd, "git cat-file", READ_TIMEOUT, Some(cap)).ok()
+    };
+    versions(&format!("{id}..{id}"))?;
+    let size: u64 = String::from_utf8(run(&["-s", id], 64)?).ok()?.trim().parse().ok()?;
+    let bytes = run(&["blob", id], if size > most { PEEK } else { size + 1 } as usize)?;
+    Some(FileBytes { size, bytes })
+}
+
+pub(crate) fn version_bytes(root: &str, path: &str, id: &str, disk: bool, most: u64) -> Option<FileBytes> {
+    disk.then(|| disk_bytes(&Path::new(root).join(path), most)).flatten().or_else(|| blob_bytes(root, id, most))
+}
+
+fn disk_bytes(path: &Path, most: u64) -> Option<FileBytes> {
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+    let meta = file.metadata().ok().filter(|meta| meta.is_file())?;
+    let size = meta.len();
+    let mut bytes = Vec::new();
+    file.take(if size > most { PEEK } else { most }).read_to_end(&mut bytes).ok()?;
+    Some(FileBytes { size, bytes })
 }
 
 fn line_mark(mark: &mut DefaultHasher, sign: u8, rest: &str) {
@@ -122,7 +169,7 @@ fn mark_disk(root: &str, files: &mut [FileChange]) {
         return;
     }
     for (at, id) in ask.into_iter().zip(ids) {
-        files[at].blob = blob_mark("0000000", id);
+        files[at].blob = blob_mark(&files[at], id);
         remember_mark(root, &files[at]);
     }
 }
@@ -146,14 +193,13 @@ fn mark_index(root: &str, files: &mut [FileChange]) {
     }).collect();
     for f in files.iter_mut().filter(|f| missing(f)) {
         if let Some(id) = ids.get(f.path.as_str()) {
-            f.blob = blob_mark("0000000", id);
+            f.blob = blob_mark(f, id);
         }
     }
 }
 
-fn blob_mark(before: &str, after: &str) -> String {
-    let short = |id: &str| id.chars().take(7).collect::<String>();
-    format!("{}..{}", short(before), short(after))
+fn blob_mark(file: &FileChange, after: &str) -> String {
+    format!("{}..{after}", if matches!(file.status, 'A' | '?') { "0000000" } else { "" })
 }
 
 #[derive(Default)]
@@ -411,7 +457,7 @@ fn preview_new(cwd: &str, f: &mut FileChange) {
             f.digest = added_digest(&String::from_utf8_lossy(&bytes));
         }
     } else if path.is_file() && !path.is_symlink() {
-        f.note = Some("Binary file changed");
+        f.note = Some(BINARY_NOTE);
     }
 }
 
@@ -518,7 +564,7 @@ pub fn parse_diff(s: &str) -> Vec<FileChange> {
             continue;
         }
         if !in_hunk && let Some((before, after)) = line.strip_prefix("index ").and_then(|ids| ids.split(' ').next()?.split_once("..")) {
-            f.blob = blob_mark(before, after);
+            f.blob = format!("{before}..{after}");
             continue;
         }
         if in_hunk || line.starts_with("@@") {
@@ -700,7 +746,7 @@ fn fill(files: &mut [FileChange], patch: &[u8], cut: bool) {
         let gitlink = header.iter().any(|h| h.lines().any(|l| l.ends_with(" 160000")));
         let whole_file_only = parts.len() > 1 || f.renamed_from.is_some() || gitlink || marked("old mode ") || f.note.is_some();
         if marked("Binary files ") {
-            f.note = Some("Binary file changed");
+            f.note = Some(BINARY_NOTE);
         }
         if last.as_ref() == Some(&f.path) {
             f.note = Some(CUT_NOTE);
@@ -3622,7 +3668,7 @@ mod tests {
         let first = view();
         let listed = |files: &[FileChange]| files.iter().map(|f| (f.status, f.path.clone(), f.hunks.len(), f.note)).collect::<Vec<_>>();
         assert_eq!(listed(&first.staged), [('R', "new name.txt".into(), 0, None)]);
-        assert_eq!(listed(&first.files), [('M', "b.bin".into(), 0, Some("Binary file changed")), ('A', "new file.sh".into(), 0, None)]);
+        assert_eq!(listed(&first.files), [('M', "b.bin".into(), 0, Some(BINARY_NOTE)), ('A', "new file.sh".into(), 0, None)]);
 
         let undo = review(&whole_file(&first, "new file.sh", false), Move::Discard).unwrap().unwrap();
         assert!(!dir.join("new file.sh").exists());
@@ -3709,6 +3755,38 @@ mod tests {
         let binary = |id: &str| key(&format!("diff --git a/p.png b/p.png\nindex 1111111..{id} 100644\nBinary files a/p.png and b/p.png differ\n"));
         assert_ne!(binary("2222222"), binary("3333333"));
         assert_eq!(key("diff --git a/p.png b/p.png\nBinary files a/p.png and b/p.png differ\n"), "", "an unknown change cannot be ticked");
+    }
+
+    #[test]
+    fn both_versions_of_a_picture_are_read_from_where_they_live() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("a.png", b"\x89PNG\0one\nend"), ("gone.png", b"\x89PNG\0gone")]);
+        let read = |f: &FileChange, disk| {
+            versions(&f.blob).unwrap().map(|id| id.map(|id| version_bytes(&cwd, &f.path, id, disk, 1 << 20).unwrap().bytes))
+        };
+        std::fs::write(dir.join("a.png"), b"\x89PNG\0staged").unwrap();
+        git(&cwd, &["add", "-A"]).unwrap();
+        std::fs::write(dir.join("a.png"), b"\x89PNG\0disk").unwrap();
+        std::fs::write(dir.join("new.png"), b"\x89PNG\0new").unwrap();
+        std::fs::remove_file(dir.join("gone.png")).unwrap();
+        let view = review_view(&cwd, None).unwrap();
+        let some = |bytes: &[u8]| Some(bytes.to_vec());
+        assert_eq!(read(&view.staged[0], false), [some(b"\x89PNG\0one\nend"), some(b"\x89PNG\0staged")]);
+        let paths: Vec<_> = view.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a.png", "gone.png", "new.png"]);
+        assert_eq!(read(&view.files[0], true), [some(b"\x89PNG\0staged"), some(b"\x89PNG\0disk")]);
+        assert_eq!(read(&view.files[1], true), [some(b"\x89PNG\0gone"), None]);
+        assert_eq!(read(&view.files[2], true), [None, some(b"\x89PNG\0new")]);
+
+        let id = versions(&view.staged[0].blob).unwrap()[0].unwrap();
+        let large = version_bytes(&cwd, "a.png", id, false, 4).unwrap();
+        assert_eq!(large.size, 12, "a version over the limit still tells its size");
+        assert!(version_bytes(&cwd, "a.png", "1234567", false, 1 << 20).is_none());
+        assert!(version_bytes(&cwd, "a.png", "--textconv", false, 1 << 20).is_none());
+        std::fs::remove_file(dir.join("new.png")).unwrap();
+        std::os::unix::fs::symlink(dir.join("a.png"), dir.join("new.png")).unwrap();
+        assert!(version_bytes(&cwd, "new.png", "1234567", true, 1 << 20).is_none(), "a link is not followed");
     }
 
     #[test]
