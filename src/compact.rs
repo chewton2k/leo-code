@@ -17,7 +17,7 @@ const RUN: &str = "--leo-compact";
 const MAX_LINES: usize = 200;
 const KEEP: usize = 80;
 const MAX_COMPACT: u64 = 64 << 20;
-const HOLD: Duration = Duration::from_secs(60);
+const HOLD: Duration = Duration::from_secs(55);
 const RTK_TIMEOUT: Duration = Duration::from_secs(3);
 const RTK_MAX: usize = 4 << 20;
 
@@ -227,33 +227,32 @@ fn show(child: &mut Child, file: File, hold: Duration, whole: bool, out: &mut im
     let (done, finished) = mpsc::channel();
     std::thread::scope(|scope| {
         scope.spawn(move || done.send(child.wait()));
-        let mut at = 0;
-        let status = match finished.recv_timeout(hold) {
-            Ok(status) => status?,
-            Err(_) => loop {
-                at = relay(&file, at, out);
-                if let Ok(status) = finished.recv_timeout(Duration::from_secs(1)) {
-                    break status?;
-                }
-            },
+        let (mut wait, mut total, mut seen) = (hold, hold, 0);
+        let status = loop {
+            if let Ok(status) = finished.recv_timeout(wait) {
+                break status?;
+            }
+            let len = file.metadata().map_or(seen, |m| m.len());
+            if len > seen {
+                seen = len;
+                let _ = writeln!(out, "[still running after {} s; latest output:]\n{}", total.as_secs(), latest(&file, len));
+                let _ = out.flush();
+            }
+            (wait, total) = (total, total * 2);
         };
-        if at > 0 {
-            relay(&file, at, out);
-        } else {
-            print_capture(file, status.success(), whole, out);
+        if seen > 0 {
+            let _ = writeln!(out, "[finished; output from the start:]");
         }
+        print_capture(file, status.success(), whole, out);
         Ok(status)
     })
 }
 
-fn relay(file: &File, mut at: u64, out: &mut impl Write) -> u64 {
-    let mut chunk = [0; 8192];
-    while let Ok(read @ 1..) = file.read_at(&mut chunk, at) {
-        let _ = out.write_all(&chunk[..read]);
-        at += read as u64;
-    }
-    let _ = out.flush();
-    at
+fn latest(file: &File, len: u64) -> String {
+    let size = len.min(2 * TAIL_BYTES as u64);
+    let mut tail = vec![0; size as usize];
+    let read = file.read_at(&mut tail, len - size).unwrap_or(0);
+    last_lines(&String::from_utf8_lossy(&tail[..read]), 40).join("\n")
 }
 
 fn print_capture(mut file: File, success: bool, whole: bool, out: &mut impl Write) {
@@ -560,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_command_shows_its_output_once_while_it_still_runs() {
+    fn a_long_command_shows_its_latest_lines_while_it_runs_and_the_short_form_at_the_end() {
         struct Opens(std::path::PathBuf, Vec<u8>);
         impl Write for Opens {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -575,11 +574,16 @@ mod tests {
         let dir = crate::core::tests::TestDir::new();
         let seen = std::path::PathBuf::from(dir.file("other", b"")).with_file_name("seen");
         let (file, out, err) = scratch().unwrap();
-        let waits = "echo started; n=0; while [ ! -e \"$0\" ]; do n=$((n+1)); [ $n -gt 100 ] && exit 9; sleep 0.05; done; echo end";
+        let waits = "seq 1 5000; echo started; n=0; while [ ! -e \"$0\" ]; do n=$((n+1)); [ $n -gt 100 ] && exit 9; sleep 0.05; done; echo end";
         let mut child = Command::new("sh").args(["-c", waits]).arg(&seen).stdout(out).stderr(err).spawn().unwrap();
         let mut shown = Opens(seen, vec![]);
         let status = show(&mut child, file, Duration::from_millis(300), false, &mut shown).unwrap();
-        assert_eq!((status.code(), String::from_utf8(shown.1).unwrap().as_str()), (Some(0), "started\nend\n"));
+        let text = String::from_utf8(shown.1).unwrap();
+        let (running, finished) = text.split_once("[finished; output from the start:]\n").unwrap();
+        assert!(status.success() && running.starts_with("[still running after 0 s; latest output:]\n") && running.ends_with("5000\nstarted\n"), "{running}");
+        assert_eq!(running.lines().count(), 41);
+        assert!(finished.starts_with("1\n2\n") && finished.contains(" omitted; ") && finished.ends_with("5000\nstarted\nend\n"), "{finished}");
+        assert!(finished.lines().count() < 170);
     }
 
     #[test]

@@ -1326,7 +1326,7 @@ fn delegate(
         return Err("task is empty: call leo.delegate({ task: \"what to do, where, and how to check it\" })".to_string().into());
     }
     if task.trim().chars().count() < MIN_TASK {
-        return Err("Task too short to run unattended: say what to change, where, and how to check it.".to_string().into());
+        return Err(format!("Task too short to run unattended: say what to change, where, and how to check it, in at least {MIN_TASK} characters.").into());
     }
     // A side question is read-only, so its workers are too.
     let scout = scout || core.lock().thread(parent).is_some_and(|p| p.scout);
@@ -3796,7 +3796,7 @@ mod tests {
         let repo = repo(&[("a.rs", "fn one() {}\n")]);
         let advice = |scout: bool| {
             let lead = lead_in(&c, &repo);
-            let code = format!("return [1, 2].map(n => leo.delegate({{task: 'List each function in a.rs with its line. Acceptance: one line each. ' + n, scout: {scout}}})).map(id => leo.status(id).suggestion ?? null)");
+            let code = format!("return [1, 2].map(n => leo.delegate({{task: 'List each function in a.rs with its line number. Acceptance: one line for each function. ' + n, scout: {scout}}})).map(id => leo.status(id).suggestion ?? null)");
             run_briefly(&c, &lead, &code).unwrap()
         };
         assert!(advice(true).ends_with("[null,null]"));
@@ -4367,7 +4367,7 @@ mod tests {
         let t = parent(&c, 0);
         let script = "try { leo.delegate({task: 'fix the bug'}) } catch (e) { return [e.message, e.retryable] }";
         let err: Value = serde_json::from_str(&run(&c, &t, script).unwrap()).unwrap();
-        assert_eq!(err, json!(["Task too short to run unattended: say what to change, where, and how to check it.", false]));
+        assert_eq!(err, json!(["Task too short to run unattended: say what to change, where, and how to check it, in at least 80 characters.", false]));
         assert_eq!(c.lock().threads.len(), 1, "no worker was created");
     }
 

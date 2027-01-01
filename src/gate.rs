@@ -1685,6 +1685,8 @@ fn git_args_risky(args: &[&str]) -> bool {
             has("--upload-pack") || has("--config") || has("--template") || rest.iter().any(|a| short(a) || a.contains("::"))
         }
         "submodule" => !matches!(rest.iter().find(|a| !a.starts_with('-')), Some(&("update" | "init" | "status" | "sync" | "summary"))),
+        "init" if has("--template") => true,
+        "grep" if has("--open-files-in-pager") || rest.iter().take_while(|a| **a != "--").any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('O')) => true,
         "status" | "log" | "diff" | "add" | "commit" | "push" | "fetch" | "pull" | "checkout" | "switch" | "branch" | "merge" | "stash" | "tag"
         | "show" | "rev-parse" | "remote" | "worktree" | "ls-files" | "grep" | "blame" | "reset" | "restore" | "clean" | "cherry-pick"
         | "revert" | "mv" | "rm" | "init" | "describe" | "rev-list" | "ls-remote" | "show-ref" | "cat-file" | "shortlog" | "reflog"
@@ -2495,13 +2497,13 @@ date; whoami; pwd; df -h ."##;
             "git filter-branch", "git rebase --exec 'make' main", "git rebase -x make main", "git x", "git config alias.x '!sh'",
             "ls && git -c a=b status", "bash -c \"git -c a=b status\"", "echo $(git -c a=b status)", "GIT_SSH_COMMAND=x git fetch",
             "git fetch --upload-pack=x origin", "git fetch --upload-pa=x origin", "git push --exec=x origin", "git clone -c core.fsmonitor=x a b", "git clone -qc core.fsmonitor=x a b", "git clone -u x a b",
-            "git config edit", "git config -e", "git config core.editor x --list", "git config core.editor x --get", "git clone --templ=x a b", "git clone ext::x b", "git config core.editor x", "git config user.name x --global", "git archive --remote=. --exec=x HEAD",
+            "git config edit", "git config -e", "git config core.editor x --list", "git config core.editor x --get", "git clone --templ=x a b", "git clone ext::x b", "git init --template=x a", "git grep -Ovim x", "git grep -nO x", "git grep --open-files-in-pager=sh x", "git config core.editor x", "git config user.name x --global", "git archive --remote=. --exec=x HEAD",
         ] {
             let v = sandbox_escape(risky, p, p);
             assert_eq!((v, kind(autonomous(v, false))), (reason, "block"), "{risky}");
         }
         for plain in ["git status", "git -C sub log -1", "git commit -m x", "git rebase main", "git config --get user.name", "git push -u origin x", "git config user.name", "git config --list", "git config get user.name", "git bisect start",
-            "git clone --depth 1 https://example.com/a.git b", "git submodule update --init --recursive", "git config user.name Sam", "git gc", "git check-ignore target"] {
+            "git clone --depth 1 https://example.com/a.git b", "git submodule update --init --recursive", "git config user.name Sam", "git gc", "git check-ignore target", "git init a", "git init -b main", "git grep -n x", "git grep -e Or --or -e x", "git grep -n x -- -O"] {
             assert_ne!(sandbox_escape(plain, p, p), reason, "{plain}");
         }
     }
