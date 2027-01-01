@@ -157,6 +157,13 @@ fn origin(page: &str) -> &str {
 }
 
 impl Preview {
+    pub(super) fn file(&self) -> Option<&Path> {
+        match &self.target {
+            Some(Target::File(path)) => Some(path),
+            _ => None,
+        }
+    }
+
     pub(super) fn open(&mut self, target: Target) {
         self.drop_view();
         (self.ready, self.loading_since) = (false, None);

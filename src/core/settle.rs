@@ -64,20 +64,23 @@ impl Core {
         t.last_active > 0 && !t.walled && t.snooze.is_none() && t.later.is_empty() && st.place(t).is_some_and(|(_, closed)| !closed) && self.can_settle(st, t, terminals)
     }
 
+    pub(super) fn resting(&self, st: &State, x: &Thread) -> bool {
+        !x.busy() && !x.harness.pull.fix && !x.harness.pull.merge
+            && !self.pulls.lock().unwrap().get(&x.id).is_some_and(|pull| pull.preparing || pull.merging)
+            && !x.harness.jobs.iter().any(|job| st.working(job))
+            && !x.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. }))
+            && !st.settling.contains(&x.id) && !x.uncommitted() && !x.worktree_pending
+            && x.queue.is_empty() && x.resume_at.is_none() && x.resume_text.is_none() && !x.harness.measuring
+            && !x.has_running_helpers() && !self.checking.lock().unwrap().contains_key(&x.id)
+            && !self.script_run(&x.id).is_some_and(|r| r.running())
+    }
+
     fn can_settle(&self, st: &State, t: &Thread, terminals: &[(u64, String)]) -> bool {
         if !t.can_fold() || t.settled { return false; }
         let shared = st.project(&t.project).map_or("", |p| p.path.as_str());
         st.family_ids(&t.id).iter().all(|id| {
             st.thread(id).is_some_and(|x| {
-                !x.busy() && !x.harness.pull.fix && !x.harness.pull.merge
-                    && !self.pulls.lock().unwrap().get(id).is_some_and(|pull| pull.preparing || pull.merging)
-                    && !x.harness.jobs.iter().any(|job| st.working(job))
-                    && !asks(&x.items) && (x.loaded || x.final_text.as_ref().is_none_or(|s| !s.trim_end().ends_with('?')))
-                    && !x.items.iter().any(|i| matches!(i.kind, Kind::Approval { answer: None, .. }))
-                    && !st.settling.contains(id) && !x.uncommitted() && !x.worktree_pending
-                    && x.queue.is_empty() && x.resume_at.is_none() && x.resume_text.is_none() && !x.harness.measuring
-                    && !x.has_running_helpers() && !self.checking.lock().unwrap().contains_key(id)
-                    && !self.script_run(id).is_some_and(|r| r.running())
+                self.resting(st, x) && !asks(&x.items) && (x.loaded || x.final_text.as_ref().is_none_or(|s| !s.trim_end().ends_with('?')))
                     && (thread_dir(st, x) == shared || !terminals.iter().any(|(_, path)| *path == thread_dir(st, x)))
             })
         })

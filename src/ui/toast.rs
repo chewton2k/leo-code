@@ -46,6 +46,7 @@ pub(super) enum ToastAction {
     ShowImport,
     Pull(String),
     UndoDiscard(Box<diff::Undo>),
+    Copy(String),
 }
 
 impl Toast {
@@ -90,6 +91,22 @@ impl Toast {
     }
 }
 
+pub(super) fn decimal_size(bytes: u64) -> String {
+    if bytes >= 999_500_000 { format!("{:.1} GB", bytes as f64 / 1e9) } else { format!("{} MB", ((bytes as f64 / 1e6).round() as u64).max(1)) }
+}
+
+fn removed_text(copies: usize, bytes: u64, in_use: usize) -> String {
+    let words = if copies == 1 { "copy" } else { "copies" };
+    match (copies, in_use) {
+        (0, 1) => "This copy is in use.".into(),
+        (0, _) => "These copies are in use.".into(),
+        (_, 0) if bytes == 0 => format!("Removed {copies} {words}"),
+        (_, 0) => format!("Removed {copies} {words}, {}", decimal_size(bytes)),
+        (_, 1) => format!("Removed {copies} {words}. 1 is in use."),
+        _ => format!("Removed {copies} {words}. {in_use} are in use."),
+    }
+}
+
 impl App {
     pub(super) fn toast(&mut self, text: impl Into<String>) {
         self.toast_as(Tone::Info, text);
@@ -110,6 +127,31 @@ impl App {
         for (thread, number) in self.core.take_settled_pulls() {
             self.refresh_side();
             self.toast_with_action(format!("Merged #{number}. Thread settled."), "Keep open", ToastAction::Unsettle(vec![thread])).tone = Tone::Good;
+        }
+    }
+
+    pub(super) fn show_cleanup_notes(&mut self) {
+        use crate::core::copies::{CHANGED, CleanupNote};
+        let (mut failed, mut kept, mut removed) = (vec![], false, vec![]);
+        for note in self.core.take_cleanup_notes() {
+            match note {
+                CleanupNote::Failed(why, output) => failed.push((why, output)),
+                CleanupNote::Kept => kept = true,
+                CleanupNote::Removed { copies, bytes, in_use } => removed.push((copies, bytes, in_use)),
+            }
+        }
+        if let Some((why, _)) = failed.first() {
+            let what = if why.starts_with("timed out") { "took too long" } else { "failed" };
+            let copies = if failed.len() > 1 { "copies were" } else { "copy was" };
+            let text = format!("Clean-up command {what}. The {copies} removed anyway.");
+            let error = failed.iter().map(|(why, output)| format!("{why}\n{output}").trim().to_string()).collect::<Vec<_>>().join("\n\n");
+            self.toast_with_action(text, "Copy error", ToastAction::Copy(error)).tone = Tone::Warn;
+        }
+        if kept {
+            self.toast_as(Tone::Warn, CHANGED);
+        }
+        for (copies, bytes, in_use) in removed {
+            self.toast(removed_text(copies, bytes, in_use));
         }
     }
 
@@ -285,6 +327,7 @@ impl App {
                     self.toast_with_action(text, label, ToastAction::UndoDiscard(undo));
                 }
                 Some((_, ToastAction::UndoDiscard(_))) => {}
+                Some((_, ToastAction::Copy(text))) => ctx.copy_text(text),
                 None => {}
             }
             ctx.request_repaint();
@@ -343,6 +386,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_copies_are_counted_in_words() {
+        let said = [(4, 3_170_000_000, 0), (1, 640_200_000, 0), (3, 1, 1), (0, 0, 1), (2, 0, 2)].map(|(copies, bytes, in_use)| removed_text(copies, bytes, in_use));
+        assert_eq!(said, ["Removed 4 copies, 3.2 GB", "Removed 1 copy, 640 MB", "Removed 3 copies. 1 is in use.", "This copy is in use.", "Removed 2 copies. 2 are in use."]);
+        assert_eq!([0, 999_400_000, 999_600_000].map(decimal_size), ["1 MB", "999 MB", "1.0 GB"]);
+    }
 
     #[test]
     fn action_extends_toast_lifetime_and_errors_stay() {

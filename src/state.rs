@@ -366,6 +366,8 @@ pub struct Project {
     /// Shell command run once in each new worktree. Set in leo, never read from the repository.
     #[serde(default)]
     pub setup: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cleanup: String,
     #[serde(default)]
     pub scripts: Vec<String>,
     #[serde(default, skip_serializing_if = "Checks::is_off")]
@@ -533,6 +535,10 @@ pub struct Overrides {
     pub worktree: Option<bool>,
     #[serde(deserialize_with = "kept_branch_prefix")]
     pub branch_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_rules: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fresh: Option<bool>,
 }
 
 fn kept_branch_prefix<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Option<String>, D::Error> {
@@ -541,7 +547,7 @@ fn kept_branch_prefix<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Opt
 
 impl Overrides {
     pub fn count(&self) -> usize {
-        [self.model.is_some(), self.autonomous.is_some(), self.worktree.is_some(), self.branch_prefix.is_some()]
+        [self.model.is_some(), self.autonomous.is_some(), self.worktree.is_some(), self.branch_prefix.is_some(), self.write_rules.is_some(), self.fresh.is_some()]
             .into_iter()
             .filter(|set| *set)
             .count()
@@ -557,6 +563,8 @@ impl Overrides {
             autonomous: self.autonomous.or(main.autonomous),
             worktree: self.worktree.or(main.worktree),
             branch_prefix: self.branch_prefix.clone().or_else(|| main.branch_prefix.clone()),
+            write_rules: self.write_rules.clone().or_else(|| main.write_rules.clone()),
+            fresh: self.fresh.or(main.fresh),
         }
     }
 }
@@ -751,6 +759,8 @@ pub struct BranchFrom {
     pub pull: Option<u64>,
     pub fork: bool,
     pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ticket: String,
 }
 
 /// A fix leo asked for: the turn it began with.
@@ -1556,6 +1566,7 @@ pub struct Settings {
     pub task_collapsed: bool,
     pub pr_provider: Option<Provider>,
     pub reduce_motion: bool,
+    pub swipe_back: bool,
     pub remote: bool,
     pub stay_reachable: bool,
     /// System notification when an agent finishes or needs you while leo is in the background.
@@ -1631,9 +1642,15 @@ pub struct Settings {
     pub diff_blue: bool,
     pub diff_spacing: bool,
     pub separate_copy: bool,
+    pub fresh_copies: bool,
     pub merge_method: MergeMethod,
     pub pr_template: bool,
+    pub write_rules: String,
     pub agents_board: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trackers: Vec<crate::trackers::Tracker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<crate::tools::Tool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1720,6 +1737,7 @@ impl Default for Settings {
             task_collapsed: false,
             pr_provider: None,
             reduce_motion: false,
+            swipe_back: true,
             remote: false,
             stay_reachable: true,
             notify: true,
@@ -1780,9 +1798,13 @@ impl Default for Settings {
             diff_blue: false,
             diff_spacing: false,
             separate_copy: false,
+            fresh_copies: true,
             merge_method: MergeMethod::default(),
             pr_template: true,
+            write_rules: String::new(),
             agents_board: false,
+            trackers: vec![],
+            tools: vec![],
             profiles: vec![],
         }
     }
@@ -1977,6 +1999,10 @@ impl State {
             .unwrap_or_else(|| self.settings.separate_copy && self.project(project).is_some_and(|p| crate::git::has_commits(&p.path)))
     }
 
+    pub fn fresh_copies(&self, project: &str) -> bool {
+        self.over(project, |o| o.fresh).unwrap_or(self.settings.fresh_copies)
+    }
+
     pub fn autonomous(&self, t: &Thread) -> bool {
         !t.walled && self.project(&t.project).is_some() && !self.told_to_ask(t) && (!self.asks_first(&t.project) || self.freed(t))
     }
@@ -2033,6 +2059,10 @@ impl State {
 
     pub fn branch_prefix(&self, project: &str) -> &str {
         self.over(project, |o| o.branch_prefix.as_deref()).unwrap_or(BRANCH_PREFIX)
+    }
+
+    pub fn write_rules(&self, project: &str) -> &str {
+        self.over(project, |o| o.write_rules.as_deref()).unwrap_or(&self.settings.write_rules).trim()
     }
 
     pub fn branch_of(&self, worktree: &str) -> String {
@@ -2560,7 +2590,7 @@ mod tests {
             ("walled", |t| t.walled = true),
             ("captain", |t| t.captain = Some(Default::default())),
             ("fixing", |t| t.harness.pull.fixing = Some(Default::default())),
-            ("fork", |t| t.harness.from = Some(super::BranchFrom { name: "x".into(), pull: Some(1), fork: true, url: String::new() })),
+            ("fork", |t| t.harness.from = Some(super::BranchFrom { name: "x".into(), pull: Some(1), fork: true, url: String::new(), ticket: String::new() })),
             ("scout", |t| t.scout = true),
         ];
         for (id, set) in kinds {
@@ -2847,7 +2877,7 @@ mod tests {
             name: id.into(),
             path: "/tmp".into(),
             archived,
-            setup: String::new(),
+            setup: String::new(), cleanup: String::new(),
             scripts: vec![],
             checks: Default::default(),
             muted: false,

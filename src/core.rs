@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod checks;
 pub(crate) mod folders;
+pub(crate) mod copies;
 pub(crate) mod opinion;
 pub(crate) mod moves;
 mod plan;
@@ -707,11 +708,13 @@ pub struct Core {
     /// (thread, pull request) merged and settled that the UI has not shown yet.
     settled_pulls: Mutex<Vec<(String, u64)>>,
     woken: Mutex<Vec<String>>,
+    cleanup_notes: Mutex<Vec<copies::CleanupNote>>,
     /// Async steer failures waiting for the UI to toast on the matching open thread. Not persisted.
     steer_notes: Mutex<Vec<(String, String)>>,
     suggestions: Mutex<suggest::Suggestions>,
     reviews: Mutex<HashSet<String>>,
     checking: Mutex<HashMap<String, String>>,
+    merges: Mutex<HashMap<String, copies::Merge>>,
     pr_helpers: Mutex<pr_helper::Sessions>,
     pub(crate) viewed: crate::viewed::Viewed,
     signed_in: Mutex<[bool; Provider::ALL.len()]>,
@@ -857,10 +860,12 @@ impl Core {
             pulls: Mutex::default(),
             settled_pulls: Mutex::default(),
             woken: Mutex::default(),
+            cleanup_notes: Mutex::default(),
             steer_notes: Mutex::default(),
             suggestions: Mutex::default(),
             reviews: Mutex::default(),
             checking: Mutex::default(),
+            merges: Mutex::default(),
             pr_helpers: Mutex::default(),
             viewed: Default::default(),
             signed_in: Mutex::new([false; Provider::ALL.len()]),
@@ -1243,13 +1248,8 @@ impl Core {
             let _cleanup = self.worktree_cleanup.lock().unwrap();
             let (reclaim, clear, seen) = {
                 let st = self.lock();
-                let claude = self.claude.lock().unwrap();
                 let mut threads = st.threads.iter().filter(|t| t.cwd.as_deref() == Some(path.as_str())).peekable();
-                if threads.peek().is_none() || threads.clone().any(|t| {
-                    t.busy() || t.harness.measuring || claude.contains_key(&t.id) || self.checking.lock().unwrap().contains_key(&t.id)
-                        || t.parent.as_deref().and_then(|id| st.thread(id)).is_some_and(Thread::busy)
-                        || st.descendants(&t.id).iter().any(|id| st.thread(id).is_some_and(Thread::busy))
-                }) {
+                if threads.peek().is_none() || self.copy_busy(&st, &path) {
                     continue;
                 }
                 let merged = |t: &Thread| std::iter::successors(Some(t), |t| st.thread(t.parent.as_deref().or(t.side_of.as_deref())?))
@@ -1269,22 +1269,12 @@ impl Core {
                 }
                 kept.remove(&path);
             }
-            if clear {
-                crate::git::clear_build_files(&repo, &path);
-            }
-            if reclaim && let Some(head) = crate::git::clean_worktree_head(&repo, &path) {
-                {
-                    let mut st = self.lock();
-                    st.reclaimed_worktrees.insert(path.clone(), head.clone());
-                    self.store.save_meta(&st);
-                }
-                if !self.store.worktree_reclaim_saved(&path, &head) {
-                    continue;
-                }
-                if let Err(error) = crate::git::remove_clean_worktree(&repo, &path, &head) {
-                    self.log_event("worktree_remove", "", json!({"path": path, "error": error}));
-                }
+            if reclaim {
+                let copy = copies::Removal { repo: &repo, path: &path, command: self.cleanup_of(&repo), clear, merged: None, keep_record: true };
+                let _ = self.remove_copy(&copy, &|| !self.copy_busy(&self.lock(), &path));
                 (self.repaint)();
+            } else if clear {
+                crate::git::clear_build_files(&repo, &path);
             }
             if !manual && (reclaim || clear) && Path::new(&path).is_dir() {
                 self.worktrees_kept.lock().unwrap().insert(path, (now, seen));
@@ -1423,6 +1413,13 @@ impl Core {
         }
         self.end_processes(&own, pids)?;
         let head = crate::git::commit_worktree(&repo, &path)?;
+        let ran = self.run_cleanup(&repo, &path, &self.cleanup_of(&repo));
+        if matches!(ran, copies::Cleanup::Stopped) {
+            return Err("Leo is closing".into());
+        }
+        if matches!(ran, copies::Cleanup::Ran(_)) && !crate::git::untouched_since(&repo, &path, &head) {
+            return Err(copies::CHANGED.into());
+        }
         {
             let mut st = self.lock();
             st.reclaimed_worktrees.insert(path.clone(), head.clone());
@@ -1431,7 +1428,9 @@ impl Core {
         if !self.store.worktree_reclaim_saved(&path, &head) {
             return Err("its saved commit could not be recorded".into());
         }
-        crate::git::remove_saved_worktree(&repo, &path)
+        crate::git::remove_saved_worktree(&repo, &path)?;
+        self.note_cleanup(ran, false);
+        Ok(())
     }
 
     pub fn open_project(&self, path: &str) -> String {
@@ -1446,7 +1445,7 @@ impl Core {
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
-            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default() });
+            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), cleanup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default() });
             self.store.save_meta(st);
             id
         })
@@ -2599,11 +2598,11 @@ impl Core {
         Ok((path, branch))
     }
 
-    fn add_worktree_from(&self, project: &str, repo: &str, thread: &str, from: &BranchFrom) -> Result<(String, String), String> {
+    fn add_worktree_from(&self, project: &str, repo: &str, thread: &str, from: &BranchFrom, base: Option<&str>) -> Result<(String, String), String> {
         let spare = &thread[..thread.len().min(4)];
         let Some(number) = from.pull else {
             let prefix = self.lock().branch_prefix(project).to_string();
-            return self.add_worktree(project, repo, &crate::git::free_name(repo, &from.name, &prefix, spare), None);
+            return self.add_worktree(project, repo, &crate::git::free_name(repo, &from.name, &prefix, spare), base);
         };
         let (path, branch) = crate::git::add_pull_worktree(repo, &crate::git::free_name(repo, &format!("pr-{number}"), "", spare), from)?;
         self.update(|st| {
@@ -2613,7 +2612,7 @@ impl Core {
         Ok((path, branch))
     }
 
-    fn prepare_worktree(&self, thread: &str, turn: u64) -> bool {
+    fn prepare_worktree(&self, thread: &str, turn: u64, fresh: Option<String>) -> bool {
         let (project, repo, name, from, base) = {
             let st = self.lock();
             let Some(t) = st.thread(thread).filter(|t| t.turn == turn && t.status == Status::Running) else { return false };
@@ -2622,10 +2621,10 @@ impl Core {
             }
             let Some(project) = st.project(&t.project) else { return false };
             let name = worktree_name(&t.name, thread);
-            (project.id.clone(), project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") }, t.harness.from.clone(), t.worktree_base.clone())
+            (project.id.clone(), project.path.clone(), if turn == 1 { name } else { format!("{name}-{turn}") }, t.harness.from.clone(), t.worktree_base.clone().or(fresh))
         };
         let added = match &from {
-            Some(from) => self.add_worktree_from(&project, &repo, thread, from),
+            Some(from) => self.add_worktree_from(&project, &repo, thread, from, base.as_deref()),
             None => self.add_worktree(&project, &repo, &name, base.as_deref()),
         };
         let (path, branch) = match added {
@@ -2699,9 +2698,10 @@ impl Core {
                 core.wake(&id);
                 return;
             }
+            let base = core.choose_start(&id, turn);
             let prepared = {
                 let _cleanup = core.worktree_cleanup.lock().unwrap();
-                core.restore_thread_worktree(&id).map(|()| core.prepare_worktree(&id, turn))
+                core.restore_thread_worktree(&id).map(|()| core.prepare_worktree(&id, turn, base))
             };
             let prepared = prepared.unwrap_or_else(|error| {
                 core.end_turn(&id, turn, TurnEnd::SendFailed(format!("Could not restore the worktree: {error}")));
@@ -2733,12 +2733,16 @@ impl Core {
     /// A new or restored worktree gets the project's local files and runs its setup command, once per command.
     /// False when the turn was stopped meanwhile.
     fn set_up_worktree(self: &Arc<Self>, thread: &str, turn: u64) -> bool {
-        let (repo, path, command, fixing) = {
+        let (repo, path, command, fixing, guarded) = {
             let st = self.lock();
             let Some(t) = st.thread(thread).filter(|t| t.active_turn(turn)) else { return false };
             let (Some(project), Some(path)) = (st.project(&t.project), &t.cwd) else { return true };
-            (project.path.clone(), path.clone(), project.setup.clone(), t.fixing())
+            let guarded = t.fixing() || t.walled || t.harness.from.as_ref().is_some_and(|from| from.fork);
+            (project.path.clone(), path.clone(), project.setup.clone(), t.fixing(), guarded)
         };
+        if guarded && crate::git::managed_worktree(&repo, &path).is_some() {
+            crate::git::never_clean_up(&repo, &path);
+        }
         // A setup command runs the folder's code outside every sandbox. Marked as done, so no later turn runs it on what a fix leaves.
         if fixing {
             if let Ok(dir) = crate::git::worktree_git_dir(&repo, &path) {
@@ -2804,6 +2808,7 @@ impl Core {
         }
         if wanted() {
             let _ = std::fs::write(marker, command);
+            crate::git::allow_clean_up(repo, path);
         }
     }
 
@@ -3458,6 +3463,15 @@ impl Core {
         });
     }
 
+    pub fn set_project_cleanup(&self, project: &str, command: &str) {
+        self.update(|st| {
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
+                p.cleanup = command.trim().to_string();
+            }
+            self.store.save_meta(st);
+        });
+    }
+
     pub fn set_project_overrides(&self, project: &str, overrides: Overrides) {
         self.update(|st| {
             if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
@@ -3640,7 +3654,10 @@ impl Core {
                 endpoint.revoke(thread, &ids);
             }
             let worktrees: HashSet<_> = st.threads.iter().filter(|t| ids.contains(&t.id))
-                .filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.cwd.clone()?))).collect();
+                .filter_map(|t| {
+                    let project = st.project(&t.project)?;
+                    Some((project.path.clone(), t.cwd.clone()?, project.cleanup.clone()))
+                }).collect();
             let undo_refs: Vec<_> = st.threads.iter().filter(|t| ids.contains(&t.id))
                 .filter_map(|t| Some((st.project(&t.project)?.path.clone(), t.id.clone()))).collect();
             for t in st.threads.iter().filter(|t| ids.contains(&t.id) && State::is_captain_lead(t)) {
@@ -3663,8 +3680,8 @@ impl Core {
             if !states.is_empty() {
                 std::thread::spawn(move || states.iter().for_each(|state| drop(std::fs::remove_dir_all(state))));
             }
-            let worktrees: Vec<_> = worktrees.into_iter().filter(|(_, path)| !st.threads.iter().any(|t| t.cwd.as_ref() == Some(path))).collect();
-            for (_, path) in &worktrees {
+            let worktrees: Vec<_> = worktrees.into_iter().filter(|(_, path, _)| !st.threads.iter().any(|t| t.cwd.as_ref() == Some(path))).collect();
+            for (_, path, _) in &worktrees {
                 st.reclaimed_worktrees.remove(path);
                 st.worktree_branches.remove(path);
             }
@@ -3675,7 +3692,7 @@ impl Core {
         if !worktrees.is_empty() || !undo_refs.is_empty() {
             let (core, thread) = (self.clone(), thread.to_string());
             std::thread::spawn(move || {
-                for (_, path) in &worktrees {
+                for (_, path, _) in &worktrees {
                     core.wait_for_setup(path);
                 }
                 let _cleanup = core.worktree_cleanup.lock().unwrap();
@@ -3684,18 +3701,20 @@ impl Core {
                         core.log_event("undo_ref_remove", &id, json!({"error": error}));
                     }
                 }
-                for (repo, path) in worktrees {
-                    let result = if force {
-                        if !Path::new(&path).exists() { continue }
-                        crate::git::remove_worktree(&repo, &path)
-                    } else {
+                for (repo, path, command) in worktrees {
+                    if !Path::new(&path).exists() {
+                        continue;
+                    }
+                    if !force {
                         // Setup installs what would otherwise keep the folder from counting as clean.
-                        crate::git::clear_build_files(&repo, &path);
-                        let Some(head) = crate::git::clean_worktree_head(&repo, &path) else { continue };
-                        crate::git::remove_clean_worktree(&repo, &path, &head)
-                    };
-                    if let Err(error) = result {
-                        core.log_event("worktree_remove", &thread, json!({"path": path, "error": error}));
+                        let copy = copies::Removal { repo: &repo, path: &path, command, clear: true, merged: None, keep_record: false };
+                        let _ = core.remove_copy(&copy, &|| !core.lock().threads.iter().any(|t| t.cwd.as_deref() == Some(path.as_str())));
+                        continue;
+                    }
+                    let ran = core.run_cleanup(&repo, &path, &command);
+                    match crate::git::remove_worktree(&repo, &path) {
+                        Ok(()) => core.note_cleanup(ran, false),
+                        Err(error) => core.log_event("worktree_remove", &thread, json!({"path": path, "error": error})),
                     }
                 }
             });
@@ -4411,7 +4430,7 @@ fn project_place(st: &State, thread: &str) -> (String, Option<String>) {
     (st.memory_project(t).to_string(), note)
 }
 
-fn leads<'a>(st: &'a State, thread: &str) -> impl Iterator<Item = &'a Thread> {
+pub(crate) fn leads<'a>(st: &'a State, thread: &str) -> impl Iterator<Item = &'a Thread> {
     std::iter::successors(st.thread(thread), |t| st.thread(t.parent.as_deref().or(t.side_of.as_deref())?))
 }
 
@@ -5410,7 +5429,7 @@ pub(crate) mod tests {
         };
         let pending = new(&|t| {
             t.worktree_pending = true;
-            t.harness.from = Some(crate::state::BranchFrom { name: "fix".into(), pull: Some(43), fork: true, url: String::new() });
+            t.harness.from = Some(crate::state::BranchFrom { name: "fix".into(), pull: Some(43), fork: true, url: String::new(), ticket: String::new() });
         });
         assert_eq!([&own, &fork, &pending].map(|id| noted(id)), [true, false, false]);
     }
@@ -6116,6 +6135,209 @@ pub(crate) mod tests {
         assert!(!repo.join("work").exists());
         core.restore_thread_worktree(&ids[1]).unwrap();
         assert_eq!(std::fs::read_to_string(Path::new(&paths[1]).join("work")).unwrap(), "loser");
+    }
+
+    fn set_up_copy(core: &Arc<Core>, thread: &str) {
+        let turn = core.update(|st| {
+            let t = st.thread_mut(thread).unwrap();
+            begin_turn(t, "go".into());
+            t.turn
+        });
+        assert!(core.set_up_worktree(thread, turn));
+        core.edit(thread, |t| t.status = Status::Idle);
+    }
+
+    fn clean_up_with(core: &Arc<Core>, command: &str) {
+        let project = core.lock().projects[0].id.clone();
+        core.set_project_cleanup(&project, command);
+    }
+
+    #[test]
+    fn the_clean_up_command_runs_in_the_copy_before_each_kind_of_removal() {
+        use copies::CleanupNote;
+        let wait_gone = |path: &str| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Path::new(path).exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!Path::new(path).exists());
+        };
+        for force in [false, true] {
+            let dir = TestDir::new();
+            let (core, _, worker, path) = isolated_worker(&dir);
+            let log = dir.0.join("ran");
+            set_up_copy(&core, &worker);
+            clean_up_with(&core, &format!("pwd -P >> '{}'; echo broken >&2; exit 1", log.display()));
+            let folder = std::fs::canonicalize(&path).unwrap();
+            if force { core.delete_anyway(&worker) } else { core.delete(&worker).unwrap() }
+            wait_gone(&path);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while core.cleanup_notes.lock().unwrap().is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), folder.to_str().unwrap(), "force: {force}");
+            assert_eq!(core.take_cleanup_notes(), [CleanupNote::Failed("exit 1".into(), "broken".into())]);
+        }
+
+        let dir = TestDir::new();
+        let (core, _, worker, path) = isolated_worker(&dir);
+        let log = dir.0.join("ran");
+        clean_up_with(&core, &format!("echo x >> '{}'", log.display()));
+        core.edit(&worker, |t| t.archived = true);
+        core.clean_worktrees(unix_now(), false);
+        assert!(!Path::new(&path).exists() && !log.exists(), "a copy that was never set up");
+        core.restore_thread_worktree(&worker).unwrap();
+        core.edit(&worker, |t| t.archived = false);
+        set_up_copy(&core, &worker);
+        core.edit(&worker, |t| t.archived = true);
+        core.clean_worktrees(unix_now(), false);
+        assert!(!Path::new(&path).exists() && core.take_cleanup_notes().is_empty());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "x\n");
+
+        let dir = TestDir::new();
+        let (core, _, [winner, loser], [_, other]) = two_attempts(&dir);
+        let log = dir.0.join("ran");
+        set_up_copy(&core, &loser);
+        clean_up_with(&core, &format!("cat work >> '{}'", log.display()));
+        assert_eq!(core.keep(&winner), Ok((crate::git::Brought::Files(1), None)));
+        assert!(!Path::new(&other).exists());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "loser");
+    }
+
+    #[test]
+    fn a_copy_stays_when_the_clean_up_command_changes_files_and_goes_when_it_hangs() {
+        use copies::CleanupNote;
+        for (command, gone) in [
+            ("echo new > new.txt", false),
+            ("git -c user.name=t -c user.email=t@t commit -q --allow-empty -m more", false),
+            ("sleep 300", true),
+        ] {
+            let dir = TestDir::new();
+            let (core, _, worker, path) = isolated_worker(&dir);
+            set_up_copy(&core, &worker);
+            clean_up_with(&core, command);
+            core.edit(&worker, |t| t.archived = true);
+            core.clean_worktrees(unix_now(), false);
+            assert_eq!(!Path::new(&path).exists(), gone, "{command}");
+            let notes = core.take_cleanup_notes();
+            assert!(matches!(&notes[..], [CleanupNote::Kept] if !gone) || matches!(&notes[..], [CleanupNote::Failed(why, _)] if gone && why.starts_with("timed out")), "{command}: {notes:?}");
+        }
+        let dir = TestDir::new();
+        let (core, _, [winner, loser], [_, other]) = two_attempts(&dir);
+        set_up_copy(&core, &loser);
+        clean_up_with(&core, "echo new > new.txt");
+        assert_eq!(core.keep(&winner).unwrap().1.as_deref(), Some(copies::CHANGED));
+        assert_eq!(std::fs::read_to_string(Path::new(&other).join("work")).unwrap(), "loser");
+    }
+
+    fn merged_copy(dir: &TestDir) -> (Arc<Core>, String, String, String) {
+        let (core, lead, id, path) = isolated_worker(dir);
+        core.edit(&id, |t| (t.parent, t.last_active) = (None, unix_now()));
+        std::fs::write(Path::new(&path).join("work.txt"), "work").unwrap();
+        git_in(Path::new(&path), &["add", "."]);
+        git_in(Path::new(&path), &["commit", "-qm", "work"]);
+        let head = crate::git::head_commit(&path).unwrap();
+        core.merges.lock().unwrap().insert(path.clone(), copies::Merge { head, asked: unix_now(), ended: Some(100) });
+        (core, lead, id, path)
+    }
+
+    #[test]
+    fn a_merged_copy_is_offered_removed_and_brought_back_with_its_commit() {
+        let dir = TestDir::new();
+        let (core, _, id, path) = merged_copy(&dir);
+        let head = crate::git::head_commit(&path).unwrap();
+        core.clean_worktrees(unix_now(), false);
+        assert!(Path::new(&path).exists(), "the automatic cleaner leaves an unsettled thread's copy");
+        let found = core.finished_copies(&[]);
+        assert_eq!(found.iter().map(|c| (c.path.as_str(), c.thread.as_str(), c.merged_at)).collect::<Vec<_>>(), [(path.as_str(), id.as_str(), Some(100))]);
+        assert_eq!(core.remove_finished(&found, &[]), [path.clone()]);
+        assert!(!Path::new(&path).exists());
+        assert_eq!(core.take_cleanup_notes(), [copies::CleanupNote::Removed { copies: 1, bytes: 0, in_use: 0 }]);
+        assert!(core.finished_copies(&[]).is_empty());
+        assert_eq!(core.store.load().reclaimed_worktrees.get(&path), Some(&head));
+        git_in(&dir.0.join("repo"), &["gc", "-q", "--prune=now"]);
+        core.restore_thread_worktree(&id).unwrap();
+        assert_eq!(crate::git::head_commit(&path), Some(head));
+        assert_eq!(std::fs::read_to_string(Path::new(&path).join("work.txt")).unwrap(), "work");
+    }
+
+    #[test]
+    fn a_copy_with_work_of_its_own_or_in_use_is_neither_offered_nor_removed() {
+        type Spoil = fn(&Arc<Core>, &str, &str, &str);
+        let spoils: &[(&str, Spoil)] = &[
+            ("a new file", |_, _, _, path| std::fs::write(Path::new(path).join("new.txt"), "").unwrap()),
+            ("an edit", |_, _, _, path| std::fs::write(Path::new(path).join("work.txt"), "edited").unwrap()),
+            ("a commit after the merge", |_, _, _, path| git_in(Path::new(path), &["commit", "-q", "--allow-empty", "-m", "later"])),
+            ("another branch", |_, _, _, path| git_in(Path::new(path), &["switch", "-qc", "side"])),
+            ("a merge under way", |_, _, _, path| {
+                let dir = crate::git::worktree_git_dir(Path::new(path).ancestors().nth(3).unwrap().to_str().unwrap(), path).unwrap();
+                std::fs::write(dir.join("MERGE_HEAD"), "").unwrap();
+            }),
+            ("a running agent", |core, _, id, _| core.edit(id, |t| t.status = Status::Running)),
+            ("a busy lead", |core, lead, id, _| {
+                core.edit(id, |t| t.parent = Some(lead.to_string()));
+                core.edit(lead, |t| t.status = Status::WaitingApproval);
+            }),
+            ("a queued message", |core, _, id, _| core.edit(id, |t| t.queue.push("next".into()))),
+            ("a later resume", |core, _, id, _| core.edit(id, |t| t.resume_at = Some(i64::MAX))),
+            ("an unpushed fix", |core, _, id, _| core.edit(id, |t| t.harness.pull.made = Some(Default::default()))),
+            ("an unread fix", |core, _, _, path| core.update(|st| { st.unread_fixes.insert(path.to_string()); })),
+            ("a pin", |core, _, id, _| core.edit(id, |t| t.pinned = true)),
+            ("an undecided pair", |core, _, id, _| core.edit(id, |t| t.pair = Some("pair".into()))),
+            ("running checks", |core, _, id, _| { core.checking.lock().unwrap().insert(id.to_string(), String::new()); }),
+            ("a schedule", |core, _, id, _| core.update(|st| {
+                let task = json!({"id": "s", "name": "s", "project": st.projects[0].id, "prompt": "go", "enabled": true, "cadence": Cadence::Hours(1), "provider": "codex", "model": "default", "target": id});
+                st.schedules.push(serde_json::from_value(task).unwrap());
+            })),
+        ];
+        for (what, spoil) in spoils {
+            let dir = TestDir::new();
+            let (core, lead, id, path) = merged_copy(&dir);
+            let offered = core.finished_copies(&[]);
+            assert_eq!(offered.len(), 1, "{what}");
+            spoil(&core, &lead, &id, &path);
+            assert!(core.finished_copies(&[]).is_empty(), "{what}");
+            assert!(core.remove_finished(&offered, &[]).is_empty(), "{what}");
+            assert!(Path::new(&path).is_dir(), "{what}");
+            assert_eq!(core.take_cleanup_notes(), [copies::CleanupNote::Removed { copies: 0, bytes: 0, in_use: 1 }], "{what}");
+        }
+        let dir = TestDir::new();
+        let (core, _, _, path) = merged_copy(&dir);
+        let offered = core.finished_copies(&[]);
+        let open = [Path::new(&path).join("src")];
+        assert!(core.finished_copies(&open).is_empty() && core.remove_finished(&offered, &open).is_empty(), "a file open in Leo");
+        core.terminals.attach(&eframe::egui::Context::default());
+        let shell = core.terminals.open(&path).unwrap();
+        assert!(core.remove_finished(&offered, &[]).is_empty() && Path::new(&path).is_dir(), "a terminal");
+        assert!(core.terminals.close(shell));
+        core.merges.lock().unwrap().clear();
+        assert!(core.finished_copies(&[]).is_empty(), "nobody said it was merged");
+    }
+
+    #[test]
+    fn a_copy_that_once_held_a_fix_or_is_walled_never_runs_the_clean_up_command() {
+        for walled in [false, true] {
+            let dir = TestDir::new();
+            let (core, _, worker, path) = isolated_worker(&dir);
+            let log = dir.0.join("ran");
+            clean_up_with(&core, &format!("echo x >> '{}'", log.display()));
+            set_up_copy(&core, &worker);
+            core.edit(&worker, |t| {
+                t.walled = walled;
+                t.harness.pull.fixing = (!walled).then(|| Fixing { turn: 2, ..Default::default() });
+            });
+            set_up_copy(&core, &worker);
+            core.edit(&worker, |t| (t.walled, t.harness.pull.fixing) = (false, None));
+            set_up_copy(&core, &worker);
+            for _ in 0..2 {
+                core.edit(&worker, |t| t.archived = true);
+                core.clean_worktrees(unix_now(), false);
+                assert!(!Path::new(&path).exists() && !log.exists(), "walled: {walled}");
+                core.restore_thread_worktree(&worker).unwrap();
+                core.edit(&worker, |t| t.archived = false);
+                set_up_copy(&core, &worker);
+            }
+        }
     }
 
     #[test]
@@ -8919,7 +9141,7 @@ pub(crate) mod tests {
         let id = core.new_thread(&project, Provider::Codex, "default", None);
         core.edit(&id, |t| t.worktree_pending = true);
         let (_, turn, ..) = core.prepare_send(&id, "implement", vec![]).unwrap();
-        assert!(core.prepare_worktree(&id, turn));
+        assert!(core.prepare_worktree(&id, turn, None));
         let path = core.lock().thread(&id).unwrap().cwd.clone().unwrap();
         let branch = core.lock().branch_of(&path);
         assert!(branch.starts_with("cs/"), "{branch}");
@@ -8927,6 +9149,60 @@ pub(crate) mod tests {
         assert_eq!(crate::git::current_branch(&path), Some(branch.clone()));
         drop(core);
         assert_eq!(Core::new(Store::open(dir.0.clone()), || {}).lock().branch_of(&path), branch);
+    }
+
+    #[test]
+    fn new_copies_start_from_the_latest_main_and_both_halves_of_a_pair_from_one_commit() {
+        let dir = TestDir::new();
+        let (repo, other, origin) = (dir.0.join("repo"), dir.0.join("other"), dir.0.join("origin.git"));
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git_in(&repo, &["clone", "-q", "--bare", ".", origin.to_str().unwrap()]);
+        git_in(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        git_in(&repo, &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        git_in(&other, &["commit", "-q", "--allow-empty", "-m", "team"]);
+        git_in(&other, &["push", "-q", "origin", "HEAD:main"]);
+        let folder = crate::git::head_commit(repo.to_str().unwrap()).unwrap();
+        let team = crate::git::head_commit(other.to_str().unwrap()).unwrap();
+        let core = Core::new(Store::open(dir.0.clone()), || {});
+        let project = core.open_project(repo.to_str().unwrap());
+        let started = |id: &str| {
+            let (_, turn, ..) = core.prepare_send(id, "go", vec![]).unwrap();
+            let base = core.choose_start(id, turn);
+            assert!(core.prepare_worktree(id, turn, base));
+            let path = core.lock().thread(id).unwrap().cwd.clone().unwrap();
+            crate::git::head_commit(&path).unwrap()
+        };
+        let pending = |base: Option<&str>| {
+            let id = core.new_thread(&project, Provider::Codex, "default", None);
+            core.edit(&id, |t| (t.worktree_pending, t.worktree_base) = (true, base.map(str::to_string)));
+            id
+        };
+        let notices = |id: &str| core.lock().thread(id).unwrap().items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.clone()).collect::<Vec<_>>();
+
+        let plain = pending(None);
+        assert_eq!((started(&plain), notices(&plain)), (team.clone(), vec![]));
+        assert_eq!(core.lock().thread(&plain).unwrap().worktree_base, None, "a retry looks again");
+        assert_eq!(started(&pending(Some("main"))), folder, "a chosen branch stays chosen");
+        core.set_project_overrides(&project, Overrides { fresh: Some(false), ..Default::default() });
+        assert_eq!(started(&pending(None)), folder);
+        core.set_project_overrides(&project, Overrides::default());
+        let worker = core.new_thread(&project, Provider::Codex, "default", Some(&plain));
+        core.edit(&worker, |t| t.worktree_pending = true);
+        assert_eq!(started(&worker), folder, "a worker never leaves its lead for main");
+
+        let [one, two] = core.new_pair(&project, [(Provider::Codex, "default", ""), (Provider::Claude, "default", "")]);
+        assert_eq!(started(&one), team);
+        git_in(&repo, &["update-ref", "refs/remotes/origin/main", &folder]);
+        assert_eq!(started(&two), team, "the other half gets the same commit");
+
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        let own = crate::git::head_commit(repo.to_str().unwrap()).unwrap();
+        let [one, two] = core.new_pair(&project, [(Provider::Codex, "default", ""), (Provider::Claude, "default", "")]);
+        assert_eq!((started(&one), started(&two)), (own.clone(), own));
+        let line = "This copy starts from your folder, which has 1 commit that is not on main.";
+        assert_eq!((notices(&one), notices(&two)), (vec![line.to_string()], vec![line.to_string()]));
     }
 
     #[test]
@@ -8953,7 +9229,7 @@ pub(crate) mod tests {
         core.edit(&id, |t| t.worktree_pending = true);
         let (_, turn, ..) = core.prepare_send(&id, "implement", vec![]).unwrap();
         let (preparing, thread) = (core.clone(), id.clone());
-        let preparing = std::thread::spawn(move || preparing.prepare_worktree(&thread, turn));
+        let preparing = std::thread::spawn(move || preparing.prepare_worktree(&thread, turn, None));
         let deadline = Instant::now() + Duration::from_secs(20);
         while !at("waiting").exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -8981,7 +9257,7 @@ pub(crate) mod tests {
         core.edit(&id, |t| t.worktree_pending = true);
         let (_, turn, ..) = core.prepare_send(&id, "implement", vec!["screen.png".into()]).unwrap();
         core.steer(&id, "review").unwrap();
-        assert!(!core.prepare_worktree(&id, turn));
+        assert!(!core.prepare_worktree(&id, turn, None));
         assert_eq!(core.lock().thread(&id).unwrap().status, Status::Failed);
         drop(core);
 
@@ -8999,11 +9275,11 @@ pub(crate) mod tests {
         assert_eq!(request.attachments, ["screen.png"]);
         std::fs::remove_file(repo.join(".leo")).unwrap();
         let (_, retry, ..) = core.prepare_send(&id, &request.text, request.attachments).unwrap();
-        assert!(!core.prepare_worktree(&id, turn));
+        assert!(!core.prepare_worktree(&id, turn, None));
         core.edit(&id, |t| t.status = Status::Stopping);
-        assert!(!core.prepare_worktree(&id, retry));
+        assert!(!core.prepare_worktree(&id, retry, None));
         core.edit(&id, |t| t.status = Status::Running);
-        assert!(core.prepare_worktree(&id, retry), "{:?}", core.lock().thread(&id).unwrap().final_text);
+        assert!(core.prepare_worktree(&id, retry, None), "{:?}", core.lock().thread(&id).unwrap().final_text);
         let st = core.lock();
         let t = st.thread(&id).unwrap();
         assert!(!t.worktree_pending);

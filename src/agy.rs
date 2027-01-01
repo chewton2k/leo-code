@@ -681,6 +681,8 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
     let repos: Vec<String> = core.reach(id).open.iter().map(|repo| repo.display().to_string()).collect();
     let mut launched = launch_key(&thread, &dir, confine.as_ref());
     launched.extend(repos.iter().cloned());
+    let tools = crate::tools::given(core, id);
+    launched.extend(tools.iter().map(|tool| tool.id.clone()));
     let gate = own.join("gate");
     let held = confine.is_some() || gate_untouched(&gate);
     if confine.is_none() {
@@ -736,6 +738,8 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
     core.agy.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), proc.clone());
     let server = (!thread.fixing()).then(|| core.mcp.get().map(|endpoint| endpoint.agy_server(id))).flatten();
     let (token, server) = server.unzip();
+    let theirs = if tools.is_empty() { vec![] } else { crate::tools::agy_own() };
+    let servers: Vec<Value> = server.into_iter().chain(crate::tools::ready(&tools, &theirs).iter().map(crate::tools::Ready::agy)).collect();
     let (core_out, tid, proc_out) = (core.clone(), id.to_string(), proc.clone());
     std::thread::spawn(move || {
         for line in crate::env::lines_lossy(BufReader::new(stdout)) {
@@ -772,7 +776,7 @@ fn ensure(core: &Arc<Core>, id: &str, turn: u64) -> Result<Option<Arc<AgyProc>>,
             core_out.end_turn(&tid, turn, TurnEnd::Failed(msg));
         }
     });
-    if let Err(why) = open(core, id, turn, &proc, &thread, &dir, server) {
+    if let Err(why) = open(core, id, turn, &proc, &thread, &dir, servers) {
         let mut procs = core.agy.lock().unwrap_or_else(|e| e.into_inner());
         if procs.get(id).is_some_and(|p| Arc::ptr_eq(p, &proc)) {
             procs.remove(id);
@@ -789,13 +793,13 @@ fn select(found: &Value, matches: impl Fn(&Value) -> bool) -> Option<(&Value, Ve
     Some((option, option["options"].as_array()?.iter().filter_map(|o| o["value"].as_str()).collect()))
 }
 
-fn open(core: &Arc<Core>, id: &str, turn: u64, p: &AgyProc, t: &Thread, dir: &str, server: Option<Value>) -> Result<(), String> {
+fn open(core: &Arc<Core>, id: &str, turn: u64, p: &AgyProc, t: &Thread, dir: &str, servers: Vec<Value>) -> Result<(), String> {
     p.call("initialize", json!({
         "protocolVersion": 1,
         "clientCapabilities": {"elicitation": {"form": {}}},
         "clientInfo": {"name": "leo", "version": env!("CARGO_PKG_VERSION")},
     }))?;
-    let mut params = json!({"cwd": dir, "mcpServers": server.into_iter().collect::<Vec<_>>(), "_meta": {"antigravity": {"eagerMcpServers": ["leo"]}}});
+    let mut params = json!({"cwd": dir, "mcpServers": servers, "_meta": {"antigravity": {"eagerMcpServers": ["leo"]}}});
     let saved = t.session.as_deref().filter(|s| !s.is_empty());
     let mut found = match saved {
         Some(session) => {

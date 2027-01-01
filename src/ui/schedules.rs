@@ -1037,7 +1037,7 @@ impl App {
     }
 }
 
-fn confirm(ctx: &egui::Context, id: &str, title: &str, body: &str, verb: &str, ink: Color32) -> Option<bool> {
+pub(super) fn confirm(ctx: &egui::Context, id: &str, title: &str, body: &str, verb: &str, ink: Color32) -> Option<bool> {
     let modal = dialog(ctx, egui::Id::new(id)).show(ctx, |ui| {
         ui.set_width(360.0);
         ui.spacing_mut().item_spacing.y = 10.0;

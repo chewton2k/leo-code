@@ -13,7 +13,7 @@ const STORAGE_TTL: Duration = Duration::from_secs(300);
 const ARCHIVED_CAP: usize = 200;
 const ON_MAC: &str = "Change on your Mac";
 
-pub(super) type Usage = (Option<u64>, Vec<(String, Option<u64>)>);
+pub(super) type Usage = (Option<u64>, Vec<(String, Option<u64>)>, (usize, u64));
 
 #[derive(Default)]
 struct Facts {
@@ -28,7 +28,10 @@ fn facts(core: &Arc<Core>, remote: &Remote) -> Facts {
         storage.0 = Some(Instant::now());
         let core = core.clone();
         std::thread::spawn(move || {
-            let usage = core.storage_usage();
+            let finished = core.finished_copies(&[]);
+            let (data, worktrees) = core.storage_usage();
+            let bytes = worktrees.iter().filter(|(path, _)| finished.iter().any(|copy| copy.path == *path)).filter_map(|(_, bytes)| *bytes).sum();
+            let usage = (data, worktrees, (finished.len(), bytes));
             if let Some(remote) = core.remote.get() {
                 remote.storage.lock().unwrap().1 = Some(usage);
             }
@@ -144,6 +147,7 @@ fn groups(state: &State, facts: &Facts) -> Value {
             "value": {"provider": settings.model_provider().name(), "model": settings.model, "effort": settings.effort},
         }),
         json!({"action": "favorites", "label": "Favorites", "value": format!("{} starred", settings.favorite_models.len())}),
+        choice("fresh_copies", "New copies start from", "Falls back to your folder when offline", vec![(json!(true), "Latest main"), (json!(false), "This folder")]),
         choice("terse_replies", "Reply style", "Applies to every agent", vec![(json!(true), "Short"), (json!(false), "Standard")]),
         toggle("auto_continue", "Auto-continue plans", "Nudge an agent that stops with open steps"),
     ];
@@ -165,12 +169,13 @@ fn groups(state: &State, facts: &Facts) -> Value {
     } else {
         locked("Command approvals", "Ask first")
     };
-    let permissions = vec![
+    let mut permissions = vec![
         approvals,
         locked("Let agents use this Mac", on_off(settings.computer_use)),
         locked("Agents running at once", settings.max_procs.to_string()),
         locked("Worker profiles", format!("{} saved", settings.profiles.len())),
     ];
+    permissions.extend(settings.tools.iter().map(|tool| info(&tool.name, "Tool for every agent", on_off(tool.on))));
 
     let projects: Vec<Value> = state
         .projects
@@ -197,9 +202,13 @@ fn groups(state: &State, facts: &Facts) -> Value {
     ];
 
     let (total, storage) = match &facts.storage {
-        Some((data, worktrees)) => {
+        Some((data, worktrees, (finished, freed))) => {
             let total = worktrees.iter().filter_map(|(_, bytes)| *bytes).chain(*data).sum();
             let mut rows = vec![info("Leo data", "", size(*data))];
+            if *finished > 0 {
+                let copies = if *finished == 1 { "copy" } else { "copies" };
+                rows.push(info(&format!("{finished} finished {copies}"), "Remove on your Mac", size(Some(*freed))));
+            }
             rows.extend(worktrees.iter().map(|(path, bytes)| {
                 let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 info(&name, "Worktree", size(*bytes))

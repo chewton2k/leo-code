@@ -538,10 +538,10 @@ fn slash_source(provider: Provider, source: &str) -> &'static str {
 }
 
 pub(super) fn attachment_chip(ui: &mut Ui, glyph: &str, label: &str, tint: Color32, remove_label: &str) -> (egui::Response, bool) {
-    chip_with(ui, None, glyph, label, tint, remove_label)
+    chip(ui, |ui| _ = ui.label(ico(glyph).size(12.5).color(tint)), label, tint, remove_label)
 }
 
-fn chip_with(ui: &mut Ui, picture: Option<egui::load::SizedTexture>, glyph: &str, label: &str, tint: Color32, remove_label: &str) -> (egui::Response, bool) {
+pub(super) fn chip(ui: &mut Ui, lead: impl FnOnce(&mut Ui), label: &str, tint: Color32, remove_label: &str) -> (egui::Response, bool) {
     let max_label = (ui.available_width() - 56.0).clamp(40.0, 220.0);
     let mut remove_clicked = false;
     let shown = Frame::new()
@@ -551,10 +551,7 @@ fn chip_with(ui: &mut Ui, picture: Option<egui::load::SizedTexture>, glyph: &str
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                match picture {
-                    Some(picture) => ui.add(egui::Image::from_texture(picture).fit_to_exact_size(egui::vec2(24.0, 16.0)).corner_radius(3)),
-                    None => ui.label(ico(glyph).size(12.5).color(tint)),
-                };
+                lead(ui);
                 let shown = ui.scope(|ui| {
                     ui.set_max_width(max_label);
                     ui.add(egui::Label::new(RichText::new(label).font(medium(12.0)).color(if tint == p().link { p().link } else { p().muted })).truncate().selectable(false).sense(Sense::click()))
@@ -712,6 +709,7 @@ pub(super) fn skill_layout(text: &str, names: &HashSet<&str>, allow_leading: boo
                 let glyph = match kind {
                     "issue" => icon::CIRCLE,
                     "pull" => icon::GIT_PULL_REQUEST,
+                    "linear" | "jira" => icon::TICKET,
                     _ => icon::QUOTES,
                 };
                 job.append(glyph, 0.0, egui::TextFormat::simple(icon_font(14.0), p().link));
@@ -1176,7 +1174,18 @@ impl App {
             ImagePreview::Ready(Some(texture)) => Some(egui::load::SizedTexture::from_handle(texture)),
             _ => None,
         };
-        let (chip, removed) = chip_with(ui, texture, icon::FILE, &name, p().muted, &format!("Remove {name}"));
+        let (chip, removed) = chip(
+            ui,
+            |ui| {
+                match texture {
+                    Some(picture) => ui.add(egui::Image::from_texture(picture).fit_to_exact_size(egui::vec2(24.0, 16.0)).corner_radius(3)),
+                    None => ui.label(ico(icon::FILE).size(12.5).color(p().muted)),
+                };
+            },
+            &name,
+            p().muted,
+            &format!("Remove {name}"),
+        );
         self.hot.insert("picture-chip", chip.rect);
         if chip.on_hover_text(&name).clicked() {
             self.draw_on(ui.ctx(), owner, path);

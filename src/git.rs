@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -1288,6 +1288,86 @@ pub fn add_worktree_from(repo: &str, name: &str, prefix: &str, base: Option<&str
     Ok((path, branch))
 }
 
+const FETCH_LIMIT: Duration = Duration::from_secs(10);
+const FETCH_SHARED: Duration = Duration::from_secs(30);
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Start {
+    Main(String),
+    Folder,
+    Ahead(usize, String),
+    Offline,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fetched {
+    Done,
+    Gone,
+    Failed,
+}
+
+pub(crate) fn fresh_start(repo: &str) -> Start {
+    let read = |args: &[&str]| git_timed(repo, args, READ_TIMEOUT);
+    if head_commit(repo).is_none() || read(&["remote", "get-url", "origin"]).is_err() {
+        return Start::Folder;
+    }
+    let Some(main) = base_branch(repo).or_else(|| default_branch(repo)).filter(|name| plain_name(name)) else { return Start::Folder };
+    match fetch_main(repo, &main) {
+        Fetched::Done => {}
+        Fetched::Gone => return Start::Folder,
+        Fetched::Failed => return Start::Offline,
+    }
+    let Ok(tip) = read(&["rev-parse", "--verify", "-q", &format!("refs/remotes/origin/{main}^{{commit}}")]) else { return Start::Folder };
+    let tip = tip.trim().to_string();
+    match read(&["rev-list", "--count", "HEAD", "--not", &tip]).ok().and_then(|own| own.trim().parse().ok()) {
+        Some(0) => Start::Main(tip),
+        Some(own) => Start::Ahead(own, main),
+        None => Start::Folder,
+    }
+}
+
+fn fetch_main(repo: &str, main: &str) -> Fetched {
+    type Slot = Arc<Mutex<Option<(Instant, Fetched)>>>;
+    static SLOTS: LazyLock<Mutex<HashMap<(String, String), Slot>>> = LazyLock::new(Default::default);
+    let slot = SLOTS.lock().unwrap().entry((repo.to_string(), main.to_string())).or_default().clone();
+    let mut last = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, fetched)) = *last
+        && at.elapsed() < FETCH_SHARED
+    {
+        return fetched;
+    }
+    let mut command = Command::new("git");
+    command
+        .args(["-c", NO_HOOKS, "-c", "core.fsmonitor=false", "fetch", "--quiet", "--no-tags", "--recurse-submodules=no", "origin"])
+        .arg(format!("+refs/heads/{main}:refs/remotes/origin/{main}"))
+        .envs([("GIT_TERMINAL_PROMPT", "0"), ("GIT_ASKPASS", "/usr/bin/false"), ("SSH_ASKPASS_REQUIRE", "never"), ("LC_ALL", "C")]);
+    let fetched = match timed(command, repo, "git fetch", FETCH_LIMIT, None) {
+        Ok(_) => Fetched::Done,
+        Err(why) if why.contains("couldn't find remote ref") => Fetched::Gone,
+        Err(_) => Fetched::Failed,
+    };
+    *last = Some((Instant::now(), fetched));
+    fetched
+}
+
+fn origin_main(repo: &str) -> Option<String> {
+    let known = |name: &str| git_timed(repo, &["rev-parse", "--verify", "-q", &format!("refs/remotes/origin/{name}^{{commit}}")], READ_TIMEOUT).ok();
+    let tip = match base_branch(repo) {
+        Some(name) => known(&name),
+        None => known("main").or_else(|| known("master")),
+    };
+    tip.map(|tip| tip.trim().to_string())
+}
+
+fn left_at(repo: &str, head: &str, deadline: Instant) -> Result<(String, String), String> {
+    let base = |from: &str| git_timed(repo, &["merge-base", from, head], left(deadline)).map(|s| s.trim().to_string());
+    let folder = base("HEAD")?;
+    let main = origin_main(repo)
+        .and_then(|tip| base(&tip).ok())
+        .filter(|main| git_timed(repo, &["merge-base", "--is-ancestor", &folder, main], left(deadline)).is_ok());
+    Ok((folder.clone(), main.unwrap_or(folder)))
+}
+
 /// Where leo keeps a pull request that comes from a fork, by number.
 pub const FORK_BRANCH: &str = "leo/pr-";
 pub const FROM_FORK: &str = "This pull request comes from a fork, so leo can't push to it";
@@ -1760,6 +1840,8 @@ fn record_branch(repo: &str, path: &str, branch: &str) -> Result<(), String> {
 
 /// Holds, inside a worktree's Git folder, the setup command it was last set up with.
 pub(crate) const SET_UP: &str = "leo-setup";
+const MAY_CLEAN_UP: &str = "leo-clean-up";
+const GUARDED: &str = "leo-guarded";
 /// Lists, inside a worktree's Git folder, the local files leo copied into it.
 const COPIED: &str = "leo-copied";
 
@@ -1867,28 +1949,85 @@ fn managed_branch(repo: &str, path: &str) -> Option<String> {
         .then(|| format!("leo/{name}"))
 }
 
+fn guard_mark(repo: &str, path: &str) -> Result<PathBuf, String> {
+    let common = git_timed(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"], READ_TIMEOUT)?;
+    let name = Path::new(path).file_name().ok_or("worktree path")?;
+    Ok(Path::new(common.trim_end_matches('\n')).join(GUARDED).join(name))
+}
+
+pub(crate) fn never_clean_up(repo: &str, path: &str) {
+    if let Ok(mark) = guard_mark(repo, path) {
+        let _ = mark.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(mark, "");
+    }
+    if let Ok(dir) = worktree_git_dir(repo, path) {
+        let _ = std::fs::remove_file(dir.join(MAY_CLEAN_UP));
+    }
+}
+
+pub(crate) fn allow_clean_up(repo: &str, path: &str) {
+    if let (Ok(mark), Ok(dir)) = (guard_mark(repo, path), worktree_git_dir(repo, path))
+        && !mark.exists()
+    {
+        let _ = std::fs::write(dir.join(MAY_CLEAN_UP), "");
+    }
+}
+
+pub(crate) fn may_clean_up(repo: &str, path: &str) -> bool {
+    managed_worktree(repo, path).is_some_and(|branch| !branch.starts_with(FORK_BRANCH))
+        && guard_mark(repo, path).is_ok_and(|mark| !mark.exists())
+        && worktree_git_dir(repo, path).is_ok_and(|dir| dir.join(MAY_CLEAN_UP).exists())
+}
+
+pub(crate) fn untouched_since(repo: &str, path: &str, head: &str) -> bool {
+    let Ok(dir) = worktree_git_dir(repo, path) else { return false };
+    let read = |args: &[&str]| git_timed_at(path, args, READ_TIMEOUT, Some(&dir), None);
+    read(&["rev-parse", "HEAD"]).is_ok_and(|now| now.trim_end() == head) && read(&["status", "--porcelain", "--untracked-files=all"]).is_ok_and(|out| out.is_empty())
+}
+
 pub(crate) fn clean_worktree_head(repo: &str, path: &str) -> Option<String> {
+    finished_head(repo, path, None, false)
+}
+
+const UNDER_WAY: [&str; 7] = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"];
+
+pub(crate) fn finished_head(repo: &str, path: &str, merged: Option<&str>, builds_go: bool) -> Option<String> {
     let branch = managed_worktree(repo, path)?;
     let dir = worktree_git_dir(repo, path).ok()?;
     let read = |args: &[&str]| git_timed_at(path, args, READ_TIMEOUT, Some(&dir), None).ok();
+    let head = read(&["rev-parse", "HEAD"])?.trim_end().to_owned();
+    let (dirty, ahead) = worktree_counts(repo, path).ok()?;
+    let ignored: String = read(&["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?
+        .split_inclusive('\0')
+        .filter(|path| !builds_go || !["target/", "node_modules/"].iter().any(|folder| path.starts_with(folder)))
+        .collect();
     if read(&["symbolic-ref", "--short", "HEAD"])?.trim_end() != branch
-        || worktree_counts(repo, path).ok()? != (0, 0)
-        || !only_copies(&dir, Path::new(path), &read(&["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?)
+        || UNDER_WAY.iter().any(|name| dir.join(name).exists())
+        || dirty > 0
+        || ahead > 0 && merged != Some(head.as_str())
+        || !only_copies(&dir, Path::new(path), &ignored)
         || read(&["ls-files", "-v"])?.lines().any(|line| !line.starts_with("H "))
     {
         return None;
     }
-    Some(read(&["rev-parse", "HEAD"])?.trim_end().to_owned())
+    Some(head)
 }
 
 pub(crate) fn remove_clean_worktree(repo: &str, path: &str, head: &str) -> Result<(), String> {
+    remove_finished_worktree(repo, path, head, None)
+}
+
+pub(crate) fn remove_finished_worktree(repo: &str, path: &str, head: &str, merged: Option<&str>) -> Result<(), String> {
     let branch = managed_worktree(repo, path).ok_or("Not a leo worktree")?;
-    if clean_worktree_head(repo, path).as_deref() != Some(head) {
+    if finished_head(repo, path, merged, false).as_deref() != Some(head) {
         return Err("Worktree changed during cleanup".into());
     }
     git(repo, &["worktree", "remove", "--", path])?;
     if git(repo, &["rev-parse", "--verify", &format!("refs/heads/{branch}")]).is_ok_and(|oid| oid.trim_end() == head) {
-        let _ = git(repo, &["branch", "-d", "--", &branch]);
+        let kept_by = |base: &str| git_timed(repo, &["merge-base", "--is-ancestor", head, base], READ_TIMEOUT).is_ok();
+        if kept_by("HEAD") || origin_main(repo).is_some_and(|main| kept_by(&main)) {
+            let _ = git(repo, &["branch", "-D", "--", &branch]);
+        }
     }
     Ok(())
 }
@@ -1992,14 +2131,17 @@ pub(crate) fn has_commits(path: &str) -> bool {
         .is_some_and(|git| git.is_file() || ["logs/HEAD", "packed-refs", "reftable"].iter().any(|made| git.join(made).exists()))
 }
 
-/// (uncommitted paths incl. untracked, commits not reachable from the repo's HEAD) in a worktree.
+/// (uncommitted paths incl. untracked, commits not reachable from the repo's HEAD or origin's main branch) in a worktree.
 pub fn worktree_counts(repo: &str, path: &str) -> Result<(usize, usize), String> {
     let git_dir = worktree_git_dir(repo, path)?;
     let dirty = git_timed_at(path, &["status", "--porcelain", "--untracked-files=all"], READ_TIMEOUT, Some(&git_dir), None)?.lines().count();
     let base = git_timed(repo, &["rev-parse", "HEAD"], READ_TIMEOUT)?;
-    let ahead = git_timed_at(path, &["rev-list", "--count", &format!("{}..HEAD", base.trim())], READ_TIMEOUT, Some(&git_dir), None)?;
+    let landed: Vec<String> = std::iter::once(base.trim().to_string()).chain(origin_main(repo)).collect();
+    let mut args = vec!["rev-list", "--count", "HEAD", "--not"];
+    args.extend(landed.iter().map(String::as_str));
+    let ahead = git_timed_at(path, &args, READ_TIMEOUT, Some(&git_dir), None)?;
     let ahead = ahead.trim().parse().map_err(|_| format!("unreadable commit count {ahead:?}"))?;
-    Ok((dirty, if ahead > 0 && landed_as_copy(path, &git_dir, base.trim()) { 0 } else { ahead }))
+    Ok((dirty, if ahead > 0 && landed.iter().any(|base| landed_as_copy(path, &git_dir, base)) { 0 } else { ahead }))
 }
 
 fn landed_as_copy(path: &str, git_dir: &Path, base: &str) -> bool {
@@ -2707,9 +2849,9 @@ pub fn uncommitted_count(cwd: &str) -> Result<usize, String> {
 pub fn worktree_changes(repo: &str, path: &str) -> Result<Vec<FileChange>, String> {
     let deadline = Instant::now() + READ_TIMEOUT;
     let head = git_timed(path, &["rev-parse", "HEAD"], left(deadline))?;
-    let base = git_timed(repo, &["merge-base", "HEAD", head.trim()], left(deadline))?;
+    let (_, base) = left_at(repo, head.trim(), deadline)?;
     let tree = snapshot(path, left(deadline))?;
-    let base = base.trim();
+    let base = base.as_str();
     let counts = git_timed(path, &["diff", "--no-renames", "--numstat", "-z", base, &tree], left(deadline))?;
     let args = ["diff", "--no-renames", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base, &tree];
     let patch = git_timed(path, &args, left(deadline))?;
@@ -2940,7 +3082,7 @@ fn three_trees(root: &str, worktree: &str, thread: &str, deadline: Instant) -> R
         Ok(agreed) => agreed,
         Err(_) => {
             let head = run(worktree, &["rev-parse", "HEAD"])?;
-            let fork = run(root, &["merge-base", "HEAD", &head])?;
+            let (_, fork) = left_at(root, &head, deadline)?;
             run(root, &["rev-parse", &format!("{fork}^{{tree}}")])?
         }
     };
@@ -3011,14 +3153,26 @@ pub fn bring(root: &str, worktree: &str, thread: &str) -> Result<Brought, String
     Ok(Brought::Files(changed.len()))
 }
 
+const BEHIND: &str = "These changes build on newer commits that your folder does not have. Pull them into your folder, then bring the changes again.";
+
 /// Merge the project folder's work into the worktree, conflict markers included, for its agent to resolve.
 /// Returns the conflicted paths.
 pub fn merge_into_worktree(root: &str, worktree: &str, thread: &str) -> Result<Vec<String>, String> {
     let deadline = Instant::now() + ACTION_TIMEOUT;
-    let (base, folder, work) = three_trees(root, worktree, thread, deadline)?;
+    let (base, mut folder, work) = three_trees(root, worktree, thread, deadline)?;
+    let head = git_timed(worktree, &["rev-parse", "HEAD"], left(deadline))?;
+    let (left_folder, left_main) = left_at(root, head.trim(), deadline)?;
+    let behind = left_folder != left_main;
+    if behind {
+        let level = merge_trees(root, &format!("{left_folder}^{{tree}}"), &folder, &format!("{left_main}^{{tree}}"), deadline)?;
+        if !level.clean {
+            return Err(BEHIND.into());
+        }
+        folder = level.tree;
+    }
     let merge = merge_trees(root, &base, &folder, &work, deadline)?;
     if merge.clean {
-        return Ok(vec![]);
+        return if behind { Err(BEHIND.into()) } else { Ok(vec![]) };
     }
     let text = marked(root, &merge.tree, &merge.conflicts, deadline)?;
     if text.is_empty() || text.len() < merge.conflicts.len() {
@@ -3258,7 +3412,7 @@ pub(crate) mod pull_worktree_tests {
         run(&seed, &["commit", "-q", "--allow-empty", "-m", "fix"]);
         run(&seed, &["push", "-q", &bare, "HEAD:fix/uploads", "HEAD:refs/pull/42/head"]);
         let fix = run(&seed, &["rev-parse", "HEAD"]);
-        let from = |name: &str, fork| BranchFrom { name: name.into(), pull: Some(42), fork, url: "https://github.com/orbit/web/pull/42".into() };
+        let from = |name: &str, fork| BranchFrom { name: name.into(), pull: Some(42), fork, url: "https://github.com/orbit/web/pull/42".into(), ticket: String::new() };
 
         let pr = Pr { base: "main".into(), url: from("", false).url, ..Default::default() };
         run(&seed, &["push", "-q", &bare, "HEAD~1:refs/heads/next"]);
@@ -4235,6 +4389,130 @@ mod tests {
         assert_eq!(worktree_counts(root, &tree), Ok((0, 0)));
         std::fs::write(Path::new(&tree).join("two.txt"), "3").unwrap();
         assert_eq!(worktree_counts(root, &tree), Ok((1, 0)));
+    }
+
+    fn published(temp: &TestDir) -> (PathBuf, PathBuf) {
+        let dir = repo(temp);
+        let root = dir.to_str().unwrap();
+        committed(&dir, &[("a.txt", b"one\ntwo\nthree\nfour\nfive\n")]);
+        git(root, &["branch", "-M", "main"]).unwrap();
+        let (origin, other) = (dir.with_file_name("origin.git"), dir.with_file_name("other"));
+        git(root, &["clone", "-q", "--bare", ".", origin.to_str().unwrap()]).unwrap();
+        git(root, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+        git(root, &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]).unwrap();
+        for (key, value) in [("user.name", "o"), ("user.email", "o@o"), ("commit.gpgSign", "false"), ("core.hooksPath", "/dev/null")] {
+            git(other.to_str().unwrap(), &["config", "--local", key, value]).unwrap();
+        }
+        (dir, other)
+    }
+
+    fn published_work(other: &Path, files: &[(&str, &[u8])]) -> String {
+        let cwd = committed(other, files);
+        git(&cwd, &["push", "-q", "origin", "HEAD:main"]).unwrap();
+        head_commit(&cwd).unwrap()
+    }
+
+    #[test]
+    fn a_copy_from_the_latest_main_counts_and_brings_back_only_its_own_work() {
+        let temp = TestDir::new();
+        let (dir, other) = published(&temp);
+        let root = dir.to_str().unwrap();
+        let before = head_commit(root);
+        let tip = published_work(&other, &[("team.txt", b"team\n")]);
+        assert_eq!(fresh_start(root), Start::Main(tip.clone()));
+        assert_eq!((head_commit(root), git(root, &["status", "--porcelain"])), (before, Ok(String::new())), "the folder does not move");
+
+        let (tree, branch) = add_worktree_from(root, "fox-1", "leo/", Some(&tip), true).unwrap();
+        assert!(Path::new(&tree).join("team.txt").exists());
+        assert_eq!(worktree_counts(root, &tree), Ok((0, 0)));
+        std::fs::write(Path::new(&tree).join("own.txt"), "own\n").unwrap();
+        let listed: Vec<String> = worktree_changes(root, &tree).unwrap().into_iter().map(|f| f.path).collect();
+        assert_eq!(listed, ["own.txt"]);
+        assert_eq!(bring(root, &tree, "t"), Ok(Brought::Files(1)));
+        assert!(dir.join("own.txt").exists() && !dir.join("team.txt").exists());
+
+        git(&tree, &["add", "."]).unwrap();
+        git(&tree, &["commit", "-qm", "own"]).unwrap();
+        git(&tree, &["push", "-q", "origin", "HEAD:refs/heads/topic"]).unwrap();
+        git(root, &["fetch", "-q", "origin"]).unwrap();
+        assert!(has_branch(root, &branch) && git(root, &["rev-parse", "--verify", "refs/remotes/origin/topic"]).is_ok());
+        assert_eq!(worktree_counts(root, &tree), Ok((0, 1)), "pushed is not merged");
+        assert_eq!(clean_worktree_head(root, &tree), None);
+        git(&tree, &["push", "-q", "origin", "HEAD:main"]).unwrap();
+        assert_eq!(worktree_counts(root, &tree), Ok((0, 0)));
+        let head = clean_worktree_head(root, &tree).unwrap();
+        remove_clean_worktree(root, &tree, &head).unwrap();
+        assert!(!Path::new(&tree).exists() && !has_branch(root, &branch));
+    }
+
+    #[test]
+    fn a_squash_merge_on_the_latest_main_counts_as_landed_before_the_folder_pulls_it() {
+        let temp = TestDir::new();
+        let (dir, other) = published(&temp);
+        let root = dir.to_str().unwrap();
+        let (tree, _) = add_worktree(root, "fox-1", "leo/").unwrap();
+        committed(Path::new(&tree), &[("own.txt", b"own\n")]);
+        assert_eq!(worktree_counts(root, &tree), Ok((0, 1)));
+        published_work(&other, &[("own.txt", b"own\n"), ("team.txt", b"team\n")]);
+        git(root, &["fetch", "-q", "origin"]).unwrap();
+        assert_eq!(worktree_counts(root, &tree), Ok((0, 0)));
+        committed(Path::new(&tree), &[("later.txt", b"later\n")]);
+        assert_eq!(worktree_counts(root, &tree), Ok((0, 2)));
+        assert_eq!(clean_worktree_head(root, &tree), None);
+    }
+
+    #[test]
+    fn a_new_copy_keeps_to_the_folder_when_main_cannot_stand_in_for_it() {
+        let alone = TestDir::new();
+        let lone = repo(&alone);
+        assert_eq!(fresh_start(lone.to_str().unwrap()), Start::Folder, "no commits");
+        initial_commit(lone.to_str().unwrap());
+        assert_eq!(fresh_start(lone.to_str().unwrap()), Start::Folder, "no remote");
+
+        let temp = TestDir::new();
+        let (dir, other) = published(&temp);
+        let root = dir.to_str().unwrap();
+        let tip = published_work(&other, &[("team.txt", b"1")]);
+        assert_eq!(fresh_start(root), Start::Main(tip.clone()));
+        published_work(&other, &[("team.txt", b"2")]);
+        assert_eq!(fresh_start(root), Start::Main(tip), "one fetch serves copies made together");
+        initial_commit(root);
+        initial_commit(root);
+        assert_eq!(fresh_start(root), Start::Ahead(2, "main".into()));
+
+        let gone = TestDir::new();
+        let (dir, _) = published(&gone);
+        let root = dir.to_str().unwrap();
+        git(root, &["fetch", "-q", "origin"]).unwrap();
+        std::fs::remove_dir_all(dir.with_file_name("origin.git")).unwrap();
+        assert_eq!(fresh_start(root), Start::Offline);
+    }
+
+    #[test]
+    fn a_clash_with_a_folder_behind_main_never_undoes_the_teams_work_in_the_copy() {
+        let temp = TestDir::new();
+        let (dir, other) = published(&temp);
+        let root = dir.to_str().unwrap();
+        let text = |first: &str, last: &str| format!("{first}\ntwo\nthree\nfour\n{last}\n");
+        let tip = published_work(&other, &[("team.txt", b"team\n"), ("a.txt", text("team", "five").as_bytes())]);
+        assert_eq!(fresh_start(root), Start::Main(tip.clone()));
+        let (tree, _) = add_worktree_from(root, "fox-1", "leo/", Some(&tip), true).unwrap();
+        let copy = Path::new(&tree);
+        std::fs::write(dir.join("a.txt"), text("one", "mine")).unwrap();
+        std::fs::write(copy.join("a.txt"), text("team", "agent")).unwrap();
+        assert_eq!(bring(root, &tree, "t"), Ok(Brought::Conflicts(vec!["a.txt".into()])));
+        assert_eq!(merge_into_worktree(root, &tree, "t"), Ok(vec!["a.txt".into()]));
+        assert!(copy.join("team.txt").exists());
+        assert!(std::fs::read_to_string(copy.join("a.txt")).unwrap().starts_with("team\n"));
+        std::fs::write(copy.join("a.txt"), text("team", "both")).unwrap();
+        assert_eq!(bring(root, &tree, "t"), Ok(Brought::Files(1)));
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), text("one", "both"));
+        assert!(!dir.join("team.txt").exists());
+
+        std::fs::write(copy.join("a.txt"), text("agent", "both")).unwrap();
+        assert_eq!(bring(root, &tree, "t"), Ok(Brought::Conflicts(vec!["a.txt".into()])));
+        assert_eq!(merge_into_worktree(root, &tree, "t"), Err(BEHIND.into()));
+        assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), text("agent", "both"));
     }
 
     #[test]

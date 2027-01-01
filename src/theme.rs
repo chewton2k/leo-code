@@ -522,6 +522,14 @@ pub fn provider_logo(provider: crate::state::Provider, size: f32) -> egui::Image
     img.fit_to_exact_size(egui::vec2(size, size))
 }
 
+pub fn tracker_logo(source: crate::trackers::Source, size: f32) -> egui::Image<'static> {
+    let img = match source {
+        crate::trackers::Source::Linear => egui::Image::new(egui::include_image!("../assets/linear.svg")).tint(p().text),
+        crate::trackers::Source::Jira => egui::Image::new(egui::include_image!("../assets/jira.svg")),
+    };
+    img.fit_to_exact_size(egui::vec2(size, size)).alt_text(source.name())
+}
+
 pub fn icon_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("icons".into()))
 }

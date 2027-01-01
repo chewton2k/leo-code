@@ -281,7 +281,7 @@ mod tests {
             ("a message in line", |t, on| t.queue = if on { vec!["next".into()] } else { vec![] }),
             ("a message for later", |t, on| t.later = if on { vec![Default::default()] } else { vec![] }),
             ("works until a time", |t, on| t.harness.until = on.then(|| crate::state::Until { at: i64::MAX, started: 0, mission: "x".into(), idle: 0 })),
-            ("on a fork", |t, on| t.harness.from = on.then(|| crate::state::BranchFrom { name: "leo/pr-7".into(), pull: Some(7), fork: true, url: "https://github.com/a/b/pull/7".into() })),
+            ("on a fork", |t, on| t.harness.from = on.then(|| crate::state::BranchFrom { name: "leo/pr-7".into(), pull: Some(7), fork: true, url: "https://github.com/a/b/pull/7".into(), ticket: String::new() })),
         ];
         for (why, change) in changes {
             core.edit(&id, |t| change(t, true));

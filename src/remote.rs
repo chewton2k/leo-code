@@ -6968,6 +6968,7 @@ mod tests {
                 path: wall_dir.to_string_lossy().into_owned(),
                 archived: false,
                 setup: String::new(),
+                cleanup: String::new(),
                 scripts: vec![],
                 checks: Default::default(),
                 muted: false,
@@ -7143,10 +7144,12 @@ mod tests {
             t.title = "shelved".into();
             t.archived = true;
         });
+        let tool = crate::tools::Tool { name: "Course data".into(), url: "https://secret-address.dev/mcp".into(), on: true, ..Default::default() };
+        r.core.update(|st| st.settings.tools.push(tool));
         let (code, body) = r.request("GET", "/api/settings", &r.token, "");
         assert_eq!(code, 200);
         let hash = fingerprint(&r.token);
-        for secret in [r.token.as_str(), hash.as_str(), "/secret/bin", "secret-setup", "secret instructions"] {
+        for secret in [r.token.as_str(), hash.as_str(), "/secret/bin", "secret-setup", "secret instructions", "secret-address"] {
             assert!(!body.contains(secret), "{secret}");
         }
         let read: Value = serde_json::from_str(&body).unwrap();
@@ -7154,7 +7157,7 @@ mod tests {
         assert_eq!(settings_row(&read, "autonomous")["value"], true);
         let told = |id: &str| read["providers"].as_array().unwrap().iter().find(|p| p["id"] == id).map(|p| (p["version"].clone(), p["update"].clone())).unwrap();
         assert_eq!((told("codex"), told("claude")), ((json!("1.0.0"), json!(true)), (Value::Null, json!(false))));
-        assert!(body.contains("shelved"));
+        assert!(body.contains("shelved") && body.contains("Course data"));
         r.core.update(|st| st.settings.remote = false);
         assert_eq!(r.request("PATCH", "/api/settings", &r.token, r#"{"field":"notify","value":false}"#).0, 403);
         assert!(r.core.lock().settings.notify);
@@ -7178,6 +7181,7 @@ mod tests {
             ("notify_finished", json!(false)),
             ("notify_approval", json!(false)),
             ("notify_failed", json!(false)),
+            ("fresh_copies", json!(false)),
             ("terse_replies", json!(false)),
             ("auto_continue", json!(false)),
             ("settle_days", json!(3)),
@@ -7208,7 +7212,7 @@ mod tests {
         let r = Running::new();
         let allowed = [
             "ui_zoom", "transcript_font", "transcript_size", "chat_width", "send_on_enter", "steer_mid_turn", "notify", "notify_sound", "sound_name", "phone_quiet",
-            "notify_finished", "notify_approval", "notify_failed", "model", "terse_replies", "auto_continue", "settle_days", "sidebar_sort", "row_status", "row_plan",
+            "notify_finished", "notify_approval", "notify_failed", "model", "fresh_copies", "terse_replies", "auto_continue", "settle_days", "sidebar_sort", "row_status", "row_plan",
             "row_branch", "autonomous",
         ];
         let before = r.core.lock().settings.clone();
@@ -7217,7 +7221,7 @@ mod tests {
         for locked in ["theme", "background", "reduce_motion", "remote", "computer_use", "max_procs", "profiles", "claude", "codex", "agy"] {
             assert!(refused.contains(&locked), "{locked}");
         }
-        refused.extend(["token", "projects", "setup", "walled", "claude.path", ""]);
+        refused.extend(["tools", "token", "projects", "setup", "walled", "claude.path", ""]);
         for field in refused {
             for value in [json!(true), json!(false), json!("x"), all[field].clone()] {
                 assert_eq!(patch(&r, json!({"field": field, "value": value})).0, 403, "{field}");

@@ -1406,7 +1406,7 @@ mod tests {
         let s = Schedule { worktree: true, base: Some("old".into()), ..schedule(&project, Cadence::Hours(1), None) };
         let slot = create(&core, s, 1_800_000_000);
         let (id, start) = core.fire_due(slot).pop().unwrap();
-        assert!(core.prepare_worktree(&id, start.1));
+        assert!(core.prepare_worktree(&id, start.1, None));
         let path = core.lock().thread(&id).unwrap().cwd.clone().unwrap();
         assert!(path.contains(".leo/worktrees/"), "{path}");
         assert_eq!(git(&["-C", &path, "rev-parse", "HEAD"]), old);
