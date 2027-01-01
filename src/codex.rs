@@ -645,7 +645,8 @@ pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str, images: &[Strin
         .and_then(|listed| skill_item(text, &listed));
     let prompt = mentioned_files(text, &cwd).map_or(text.to_string(), |files| format!("{text}\n\n{files}"));
     let prompt = if State::starts_fresh_captain(&t) { core.with_journal(id, prompt) } else { prompt };
-    submit_turn(core, &srv, id, number, &codex_id, turn_params(&t, &codex_id, turn_input(&prompt, skill, images), core.runs_foreign_code(id), &core.lock().picks_for(&t)))
+    let picks = core.lock().picks_for(&t);
+    submit_turn(core, &srv, id, number, &codex_id, turn_params(&t, &codex_id, turn_input(&prompt, skill, images), core.runs_foreign_code(id), &picks))
 }
 
 fn turn_params(t: &Thread, codex_id: &str, input: Value, foreign: bool, picks: &Picks) -> Value {
@@ -2018,6 +2019,36 @@ mod tests {
         let mut written = String::new();
         reader.read_to_string(&mut written).unwrap();
         assert!(written.is_empty());
+    }
+
+    #[test]
+    fn a_sent_message_starts_a_turn_with_the_picked_speed() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, reader) = fake_server();
+        srv.models.get_or_init(HashMap::new);
+        srv.loaded.lock().unwrap().insert("warm".into(), Default::default());
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        let speed = Extra { id: options::SPEED.into(), choices: vec![Choice::new("default", "Standard", ""), Choice::new("priority", "Fast", "")], default: "default".into(), ..Default::default() };
+        core.update(|st| {
+            st.offers.insert("gpt-test".into(), Offer { extras: vec![speed], ..Default::default() });
+        });
+        core.edit(&id, |t| {
+            (t.provider, t.model, t.parent) = (Provider::Codex, "gpt-test".into(), Some("lead".into()));
+            (t.session, t.turn, t.status) = (Some("warm".into()), 1, Status::Running);
+            t.options = Picks::from([(options::SPEED.to_string(), "priority".to_string())]);
+        });
+        let (weak, replies) = (Arc::downgrade(&srv), core.clone());
+        let server = std::thread::spawn(move || {
+            let line = BufReader::new(reader).lines().next().unwrap().unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": {"turn": {"id": "turn"}}}));
+            request
+        });
+        assert_eq!(send(&core, &id, 1, "go on", &[]), Ok(()));
+        let sent = server.join().unwrap();
+        assert_eq!((&sent["method"], &sent["params"]["serviceTier"]), (&json!("turn/start"), &json!("priority")));
+        core.codex.lock().unwrap().take();
     }
 
     #[test]
