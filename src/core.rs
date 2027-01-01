@@ -671,6 +671,7 @@ pub struct Core {
     pub remote: OnceLock<crate::remote::Remote>,
     pub terminals: Arc<crate::terminal::Shared>,
     focus: Mutex<Option<String>>,
+    kept: Mutex<Vec<String>>,
     last_used: Mutex<Option<Instant>>,
     /// Thread -> the turn that is a manual compaction. Locked innermost, after `state`.
     compacting: Mutex<HashMap<String, u64>>,
@@ -841,6 +842,7 @@ impl Core {
             remote: OnceLock::new(),
             terminals: Arc::default(),
             focus: Mutex::new(None),
+            kept: Mutex::default(),
             last_used: Mutex::default(),
             compacting: Mutex::new(HashMap::new()),
             setting_up: Mutex::new(HashSet::new()),
@@ -1171,14 +1173,19 @@ impl Core {
         }
     }
 
+    pub fn set_kept(&self, threads: Vec<String>) {
+        *self.kept.lock().unwrap() = threads;
+    }
+
     /// Drop transcripts of threads nobody is looking at and nothing is running in.
     pub fn collect_garbage(&self, idle: Duration) {
         let focus = self.focus.lock().unwrap().clone();
+        let kept = self.kept.lock().unwrap().clone();
         let mut st = self.lock();
         let busy_parents: Vec<String> = st.threads.iter().filter(|t| t.busy()).filter_map(|t| t.parent.clone()).collect();
         for t in &mut st.threads {
             let idle_long = t.touched.is_none_or(|at| at.elapsed() >= idle);
-            if t.loaded && !t.busy() && idle_long && focus.as_deref() != Some(&t.id) && !busy_parents.contains(&t.id) && t.harness.awaiting.is_empty() {
+            if t.loaded && !t.busy() && idle_long && focus.as_deref() != Some(&t.id) && !kept.contains(&t.id) && !busy_parents.contains(&t.id) && t.harness.awaiting.is_empty() {
                 t.items = Vec::new();
                 t.loaded = false;
                 self.store.forget(&t.id);

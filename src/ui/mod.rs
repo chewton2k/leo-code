@@ -51,6 +51,7 @@ mod palette;
 mod picker;
 mod peek;
 mod pictures;
+mod popout;
 mod preview;
 mod pr_helper;
 mod remote_view;
@@ -362,6 +363,7 @@ pub struct App {
     rebind_refused: Option<String>,
     rule_offers: HashMap<String, thread::RuleOffer>,
     nav: nav::Nav,
+    popout: Option<popout::Popout>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -650,6 +652,7 @@ impl App {
             driver: crate::driver::Driver::from_env(),
             hot: Default::default(),
             diag: Default::default(),
+            popout: None,
         };
         match app.editor.restore_recovery(&app.core.store) {
             Ok(files) if !files.is_empty() => app.toast_as(Tone::Good, format!("Recovered editor drafts for {}", files.join(", "))),
@@ -796,7 +799,7 @@ impl App {
     }
 
     fn showing(&self, id: &str) -> bool {
-        self.thread_view_visible() && (self.thread.as_deref() == Some(id) || self.side_chat_on_screen().as_deref() == Some(id))
+        self.popped(id) || self.thread_view_visible() && (self.thread.as_deref() == Some(id) || self.side_chat_on_screen().as_deref() == Some(id))
     }
 
     fn clear_unread(&self, thread: &str) {
@@ -1702,6 +1705,10 @@ impl crate::driver::Host for App {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if raw.viewport_id != egui::ViewportId::ROOT {
+            return self.popout_input(ctx, raw);
+        }
+        self.take_popout_draft();
         // Taken here, once per frame: a discarded pass would otherwise hide the event from `screenshot`.
         if let Some(img) = raw.events.iter().find_map(|e| match e {
             egui::Event::Screenshot { image, .. } => Some(image.clone()),
@@ -1790,19 +1797,30 @@ impl eframe::App for App {
         self.follow_updates(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            crate::mac::hide_app();
+            if self.has_popout() && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+                crate::mac::minimize();
+            } else {
+                crate::mac::hide_app();
+            }
         }
         self.open_clicked_notification(ctx);
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        self.core.note_use(focused, ctx.input(|i| !i.events.is_empty()));
-        self.watch_visit(focused);
+        self.run_popout(ctx);
+        let (front, seen) = ctx.input(|i| (i.viewport().focused.unwrap_or(true), i.viewport().visible() != Some(false)));
+        let in_use = self.in_use(front);
+        let acted = self.acted_in_popout() | ctx.input(|i| !i.events.is_empty());
+        self.core.note_use(in_use, acted);
+        self.watch_visit(front);
+        let focused = in_use && seen;
         self.diag.frame(ctx.input(|i| i.unstable_dt));
         let pending = self.watch_agents(focused);
         self.watch_remote_alerts(focused);
-        crate::mac::set_badge(if pending > 0 && !focused { Some(pending.to_string()) } else { None }.as_deref());
+        crate::mac::set_badge(if pending > 0 && !in_use { Some(pending.to_string()) } else { None }.as_deref());
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if ui.input(|i| i.viewport().visible()) == Some(false) {
+            return;
+        }
         let started = Instant::now();
         self.hot.clear();
         self.preview.start_frame();
@@ -2035,6 +2053,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.put_popout_away();
         self.end_visit();
         self.stop_cloning();
         self.editor.flush_sync();
@@ -2393,7 +2412,7 @@ impl App {
         }
         if notify_enabled && !focused && !self.first_frame {
             let mut sound = false;
-            for id in self.seen_going.difference(&going).filter(|id| !self.seen_stopping.contains(*id)) {
+            for id in self.seen_going.difference(&going).filter(|id| !self.seen_stopping.contains(*id) && !self.popped(id)) {
                 if let Some((name, title, status, _, _, true)) = names.get(id)
                     && alerts_on(&settings, *status)
                 {
@@ -2401,7 +2420,7 @@ impl App {
                     sound = true;
                 }
             }
-            for id in waiting.difference(&self.seen_waiting) {
+            for id in waiting.difference(&self.seen_waiting).filter(|id| !self.popped(id)) {
                 if let Some((name, title, _, _, false, _)) = names.get(id)
                     && alerts_on(&settings, Status::WaitingApproval)
                 {

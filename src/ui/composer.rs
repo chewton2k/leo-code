@@ -39,6 +39,19 @@ pub(super) fn paste_chip(text: &str, taken: &HashMap<String, String>) -> String 
         .unwrap_or_default()
 }
 
+pub(super) fn fold_pastes(ui: &Ui, pastes: &mut HashMap<String, String>) {
+    ui.input_mut(|i| {
+        for event in &mut i.events {
+            if let egui::Event::Paste(text) = event
+                && (text.chars().count() > 2000 || text.lines().count() > 40)
+            {
+                let chip = paste_chip(text, pastes);
+                pastes.insert(chip.clone(), std::mem::replace(text, chip));
+            }
+        }
+    });
+}
+
 pub(super) fn cite_chip(text: &str, taken: &HashMap<String, String>) -> String {
     let first = unmarked(text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default());
     let multi = text.lines().filter(|line| !line.trim().is_empty()).count() > 1;
@@ -1499,16 +1512,7 @@ impl App {
                 });
                 let names = skills.iter().flat_map(|list| list.iter()).map(|skill| skill.name.as_str()).collect();
                 if !terminal_focused && ui.memory(|m| m.focused().is_none_or(|f| f == edit_id)) {
-                    ui.input_mut(|i| {
-                        for event in &mut i.events {
-                            if let egui::Event::Paste(text) = event
-                                && (text.chars().count() > 2000 || text.lines().count() > 40)
-                            {
-                                let chip = paste_chip(text, &self.pastes);
-                                self.pastes.insert(chip.clone(), std::mem::replace(text, chip));
-                            }
-                        }
-                    });
+                    fold_pastes(ui, &mut self.pastes);
                 }
                 handle_chip_keys(ui, edit_id, &mut self.draft, &mut self.pastes, composing);
                 let (pastes, spell) = (&self.pastes, &self.spell);

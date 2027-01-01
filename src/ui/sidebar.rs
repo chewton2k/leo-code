@@ -2016,6 +2016,10 @@ impl App {
                 self.core.set_thread(&t.id, |t| t.muted = !t.muted);
                 ui.close();
             }
+            if popout::can_pop(t) && menu_item(ui, icon::PICTURE_IN_PICTURE, "Pop out", "", p().text).clicked() {
+                self.pop_out(ui.ctx(), &t.id);
+                ui.close();
+            }
             self.folder_menu(ui, t, list);
             self.snooze_menu(ui, t, Some((leave_scope, row_idx, height)));
             if !t.settled && t.snooze.is_none() && !t.busy() && working + waiting == 0 {
