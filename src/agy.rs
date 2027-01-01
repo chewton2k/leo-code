@@ -999,7 +999,7 @@ fn finish(core: &Arc<Core>, id: &str, p: &AgyProc, turn: u64, reply: Reply) {
     core.end_turn(id, turn, end);
 }
 
-fn refused(warning: &str, limits: &[(String, f64, Option<i64>)], now: i64) -> String {
+pub(crate) fn refused(warning: &str, limits: &[(String, f64, Option<i64>)], now: i64) -> String {
     let why = warning.trim_start_matches(['⚠', '\u{fe0f}', ' ']).trim();
     if !why.to_lowercase().contains("quota") || why.contains("Resets in") {
         return why.to_string();
