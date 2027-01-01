@@ -1876,7 +1876,7 @@ impl App {
                                     }
                                     if rich {
                                         ui.style_mut().text_styles.insert(egui::TextStyle::Body, writing(14.0));
-                                        markdown(ui, &mut self.md, &item.id, &hard_breaks(&item.text), ink, hovered);
+                                        markdown_typed(ui, &mut self.md, &item.id, &hard_breaks(&item.text), ink, hovered);
                                     } else if !item.text.is_empty() {
                                         ui.add(egui::Label::new(galley));
                                     }
@@ -1952,7 +1952,7 @@ impl App {
                         for (n, part) in parts.into_iter().enumerate() {
                             match part {
                                 super::media::Part::Text(text) => {
-                                    let asks = Asks { tick: None, shell: shell.as_mut() };
+                                    let asks = Asks { shell: shell.as_mut(), ..Default::default() };
                                     ui.scope(|ui| markdown_asking(ui, &mut self.md, &format!("{}:{n}", item.id), text, ink, hovered, asks));
                                 }
                                 super::media::Part::File { name, target } => {
@@ -3695,7 +3695,7 @@ fn overlaps(st: &State, lead: &str) -> Vec<Overlap> {
 }
 
 /// Faint copy icon at the top right of a message, shown on hover and for 1.2 s as a check after a click.
-fn copy_button(ui: &mut Ui, text: &str, area: egui::Rect, label: &str, id: egui::Id) {
+pub(super) fn copy_button(ui: &mut Ui, text: &str, area: egui::Rect, label: &str, id: egui::Id) {
     let now = ui.input(|i| i.time);
     let copied = ui.data(|d| d.get_temp::<f64>(id)).filter(|at| now - at < 1.2);
     let size = 28.0;
@@ -3723,6 +3723,7 @@ fn copy_button(ui: &mut Ui, text: &str, area: egui::Rect, label: &str, id: egui:
 pub(super) struct Asks<'a> {
     tick: Option<&'a mut Option<usize>>,
     shell: Option<&'a mut ShellAsk>,
+    typed: bool,
 }
 
 struct ShellAsk {
@@ -3745,7 +3746,7 @@ impl ShellAsk {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn corner_button(ui: &Ui, area: egui::Rect, right: &mut f32, glyph: &str, label: &str, words: bool, enabled: bool, id: egui::Id) -> egui::Response {
+pub(super) fn corner_button(ui: &Ui, area: egui::Rect, right: &mut f32, glyph: &str, label: &str, words: bool, enabled: bool, id: egui::Id) -> egui::Response {
     let ink = if enabled { p().muted } else { p().faint };
     let words = words.then(|| ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), ink))
         .filter(|words| *right - area.left() > words.size().x + 42.0);
@@ -3809,8 +3810,24 @@ fn table_paragraph(line: &str) -> bool {
         })
 }
 
-fn markdown_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
-    if !text.contains('|') && !text.contains("```") && !text.contains("~~~") {
+fn formula_at(text: &str) -> Option<(&str, usize, bool)> {
+    let (open, close) = [("$$", "$$"), ("\\[", "\\]")].into_iter().find(|(open, _)| text.starts_with(*open))?;
+    let body = &text[open.len()..];
+    let end = body.match_indices('\n').map(|(at, _)| at).find(|at| body[at + 1..].lines().next().is_none_or(|line| line.trim().is_empty())).unwrap_or(body.len());
+    let body = &body[..end];
+    let Some(at) = body.find(close) else {
+        let alone = body.lines().next().is_none_or(|line| line.trim().is_empty());
+        let growing = alone && text[open.len() + end..].trim().is_empty() && !body.trim().is_empty();
+        return growing.then(|| (body.trim(), text.len(), false));
+    };
+    let after = &body[at + close.len()..];
+    let line = after.find('\n').map_or(after.len(), |at| at + 1);
+    let source = body[..at].trim();
+    (!source.is_empty() && after[..line].trim().is_empty()).then(|| (source, open.len() + at + close.len() + line, true))
+}
+
+fn markdown_blocks(text: &str, formulas: bool) -> Vec<MarkdownBlock<'_>> {
+    if ["|", "```", "~~~", "$$", "\\["].iter().all(|mark| !text.contains(mark)) {
         return vec![MarkdownBlock::Text(text)];
     }
     let mut offset = 0;
@@ -3844,6 +3861,15 @@ fn markdown_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
                 blocks.push(MarkdownBlock::Code(lang, code.strip_suffix("\r\n").or_else(|| code.strip_suffix('\n')).unwrap_or(code), fence.is_none()));
                 rest = lines.peek().map_or(text.len(), |&(start, _)| start);
             }
+            continue;
+        }
+        if formulas && indent == 0 && let Some((source, after, closed)) = formula_at(&text[start..]) {
+            if !text[rest..start].trim().is_empty() {
+                blocks.push(MarkdownBlock::Text(&text[rest..start]));
+            }
+            blocks.push(MarkdownBlock::Code("math", source, closed));
+            rest = start + after;
+            while lines.next_if(|&(at, _)| at < rest).is_some() {}
             continue;
         }
         if indent != 0 || trimmed.starts_with('\t') || !table_paragraph(line) {
@@ -3888,7 +3914,7 @@ fn markdown_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
 
 fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, text: &str, width: f32, mut asks: Asks<'_>) {
     let mut boxes = 0;
-    for (index, block) in markdown_blocks(text).into_iter().enumerate() {
+    for (index, block) in markdown_blocks(text, !asks.typed).into_iter().enumerate() {
         match block {
             MarkdownBlock::Text(text) => {
                 egui::ScrollArea::horizontal().id_salt(("markdown", index)).min_scrolled_width(0.0).show(ui, |ui| {
@@ -3915,6 +3941,12 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
             }
             MarkdownBlock::Code(mark, code, closed) => {
                 let id = ui.make_persistent_id(("copy-code", index));
+                let subject = drawing::subject(mark).filter(|_| closed && !asks.typed && !code.trim().is_empty());
+                let (again, note) = match subject.map(|subject| drawing::show(ui, subject, code, id)) {
+                    Some(drawing::Shown::Drawn) => continue,
+                    Some(drawing::Shown::Code { again, note }) => (again, note),
+                    None => (false, ""),
+                };
                 Frame::new().fill(p().code_bg).stroke(Stroke::new(1.0, p().line)).corner_radius(9)
                     .inner_margin(Margin { left: 12, right: 6, top: 6, bottom: 6 }).show(ui, |ui| {
                         let available = ui.available_width();
@@ -3935,6 +3967,10 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                         let command = asks.shell.as_deref_mut().filter(|_| closed).and_then(|shell| Some((shell, crate::terminal::command_in(mark, code)?)));
                         let odd = matches!(&command, Some((_, Err(_))));
                         copy_button(ui, code, area, if odd { "Copy code. Has hidden characters" } else { "Copy code" }, id);
+                        if again {
+                            let mut right = area.right() - 30.0;
+                            drawing::show_again(ui, area, &mut right, id);
+                        }
                         if let Some((shell, Ok(command))) = command {
                             let missing = ui.rect_contains_pointer(area) && !shell.folder_exists(ui);
                             let tip = if missing { "Folder is missing" } else { "Open in terminal" };
@@ -3946,6 +3982,10 @@ fn markdown_content(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, t
                         }
                         ui.set_width(available);
                     });
+                if !note.is_empty() {
+                    ui.add_space(-6.0);
+                    ui.label(RichText::new(note).size(13.0).color(p().faint));
+                }
             }
             MarkdownBlock::Table(rows) => {
                 ui.push_id(("table", index), |ui| markdown_table(ui, cache, &rows, width));
@@ -4501,7 +4541,11 @@ pub(super) fn markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache
 }
 
 pub(super) fn markdown_ticking(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool, tick: Option<&mut Option<usize>>) {
-    markdown_asking(ui, cache, id, text, ink, hovered, Asks { tick, shell: None });
+    markdown_asking(ui, cache, id, text, ink, hovered, Asks { tick, ..Default::default() });
+}
+
+pub(super) fn markdown_typed(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool) {
+    markdown_asking(ui, cache, id, text, ink, hovered, Asks { typed: true, ..Default::default() });
 }
 
 fn markdown_asking(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, id: &str, text: &str, ink: Color32, hovered: bool, asks: Asks<'_>) {
@@ -4865,12 +4909,35 @@ mod tests {
     }
 
     #[test]
+    fn formulas_stand_alone_and_prices_stay_text() {
+        let split = |text: &str| -> Vec<(bool, String)> {
+            markdown_blocks(text, true).iter().map(|block| match block {
+                MarkdownBlock::Code("math", source, closed) => (*closed, source.to_string()),
+                MarkdownBlock::Code(_, source, _) => (false, format!("code:{source}")),
+                MarkdownBlock::Text(text) => (false, format!("text:{}", text.trim())),
+                MarkdownBlock::Table(_) => (false, "table".into()),
+            }).collect()
+        };
+        let own = |text: &str| (false, format!("text:{text}"));
+        let formula = |text: &str| (true, text.to_string());
+        assert_eq!(split("Rank:\n$$\nS = \\frac{v}{m}\n$$\nwhere"), [own("Rank:"), formula("S = \\frac{v}{m}"), own("where")]);
+        assert_eq!(split("$$x$$\n\\[y\\]"), [formula("x"), formula("y")]);
+        assert_eq!(split("\\[\na \\\\\nb\n\\]"), [formula("a \\\\\nb")]);
+        assert_eq!(split("$$\nx ="), [(false, "x =".to_string())]);
+        assert_eq!(split("```\n$$\nx\n$$\n```"), [(false, "code:$$\nx\n$$".to_string())]);
+        for text in ["It costs $5 and $10", "Set $HOME", "$$x$$ is the score", "$$\n\nx\n$$", "$$$ a lot", "\\[1\\] Smith", "$$"] {
+            assert_eq!(split(text), [own(text)], "{text}");
+        }
+        assert!(matches!(markdown_blocks("$$x$$", false).as_slice(), [MarkdownBlock::Text("$$x$$")]));
+    }
+
+    #[test]
     fn splits_pipe_tables_without_splitting_fenced_code() {
         let code = "Intro\n\n````md\n```\n| fake |\n| --- |\n````\n\n";
         let first = "| **Name** | `Value` |\n| :--- | ---: |\n| a\\|b | [link](https://example.com) |\n";
         let second = "| Only |\n| --- |\nText row\n";
         let text = format!("{code}{first}\nBetween\n\n{second}\nAfter");
-        let blocks = markdown_blocks(&text);
+        let blocks = markdown_blocks(&text, true);
         let [MarkdownBlock::Text(before), MarkdownBlock::Code(_, body, true), MarkdownBlock::Table(first), MarkdownBlock::Text(between),
             MarkdownBlock::Table(second), MarkdownBlock::Text(after)] = blocks.as_slice() else {
             panic!("expected alternating text and tables");
@@ -4883,7 +4950,7 @@ mod tests {
         assert_eq!(second[0], ["Only"]);
         assert_eq!(second[1], ["Text row"]);
         assert_eq!(after.trim(), "After");
-        assert!(matches!(markdown_blocks("| A | B |\n| --- |").as_slice(), [MarkdownBlock::Text(_)]));
+        assert!(matches!(markdown_blocks("| A | B |\n| --- |", true).as_slice(), [MarkdownBlock::Text(_)]));
     }
 
     #[test]

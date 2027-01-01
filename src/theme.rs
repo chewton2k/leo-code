@@ -428,11 +428,18 @@ pub fn medium(size: f32) -> FontId {
 
 /// GitHub's hues, one kept per name, so people are told apart before their name is read.
 pub fn author_color(name: &str) -> Color32 {
+    let at = name.bytes().fold(0u32, |hash, byte| hash.wrapping_mul(31).wrapping_add(u32::from(byte))) % 8;
+    author_hues(is_light())[at as usize]
+}
+
+pub fn author_hues(light: bool) -> [Color32; 8] {
     const DARK: [u32; 8] = [0x58a6ff, 0x3fb950, 0xbc8cff, 0xf0883e, 0xf778ba, 0xd29922, 0x39c5cf, 0xff7b72];
     const LIGHT: [u32; 8] = [0x0969da, 0x1a7f37, 0x8250df, 0xbc4c00, 0xbf3989, 0x9a6700, 0x1b7c83, 0xcf222e];
-    let at = name.bytes().fold(0u32, |hash, byte| hash.wrapping_mul(31).wrapping_add(u32::from(byte))) % 8;
-    let [_, r, g, b] = if p().dark { DARK } else { LIGHT }[at as usize].to_be_bytes();
-    Color32::from_rgb(r, g, b)
+    let hues = if light { LIGHT } else { DARK };
+    hues.map(|color| {
+        let [_, r, g, b] = color.to_be_bytes();
+        Color32::from_rgb(r, g, b)
+    })
 }
 
 pub fn label_color([r, g, b]: [u8; 3]) -> Color32 {
@@ -504,11 +511,13 @@ fn line_metrics(mut font: Vec<u8>, fields: &[(usize, i16)]) -> Vec<u8> {
     font
 }
 
+pub const INTER: [&[u8]; 2] = [include_bytes!("../assets/fonts/Inter-Regular.ttf"), include_bytes!("../assets/fonts/Inter-Medium.ttf")];
+
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     for (name, bytes) in [
-        ("inter", &include_bytes!("../assets/fonts/Inter-Regular.ttf")[..]),
-        ("inter-medium", &include_bytes!("../assets/fonts/Inter-Medium.ttf")[..]),
+        ("inter", INTER[0]),
+        ("inter-medium", INTER[1]),
         ("jbmono", &include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")[..]),
         ("leo-agent", &include_bytes!("../assets/fonts/LeoAgent.ttf")[..]),
     ] {

@@ -24,6 +24,7 @@ mod compare;
 mod composer;
 mod details;
 mod diff;
+mod drawing;
 mod environments;
 mod git_history;
 mod history;
@@ -1818,6 +1819,7 @@ impl eframe::App for App {
         self.shortcuts_overlay(&ctx);
         self.draw_toasts(&ctx);
         self.media_viewer_ui(&ctx);
+        drawing::big(&ctx);
         self.preview.settle(&ctx);
         self.navigate(&ctx, stage);
         if self.draft_key() != self.draft_owner.as_deref() {

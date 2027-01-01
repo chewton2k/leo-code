@@ -1419,7 +1419,7 @@ impl App {
                             ui.label(RichText::new("Nothing to preview").font(writing(14.0)).color(p().faint));
                         } else {
                             let text = super::thread::hard_breaks(&expand_pastes(&self.draft, &self.pastes));
-                            super::thread::markdown(ui, &mut self.md, "draft-preview", &text, p().text, false);
+                            super::thread::markdown_typed(ui, &mut self.md, "draft-preview", &text, p().text, false);
                         }
                     });
                 } else {

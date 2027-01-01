@@ -3018,6 +3018,19 @@ function parseFileLine(line) {
   return { name, isHtml: ext === "html" };
 }
 
+function formulaAt(lines, first) {
+  const close = { "$$": "$$", "\\[": "\\]" }[lines[first].slice(0, 2)];
+  if (!close) return null;
+  for (let last = first; last < lines.length && (last === first || lines[last].trim()); last += 1) {
+    const line = last === first ? lines[last].slice(2) : lines[last];
+    const at = line.indexOf(close);
+    if (at < 0) continue;
+    const source = [lines[first].slice(2), ...lines.slice(first + 1, last + 1)].join("\n").trim().slice(0, -2).trim();
+    return source && !line.slice(at + 2).trim() ? { source, last } : null;
+  }
+  return null;
+}
+
 function markdown(text, mediaOpts) {
   const root = el("div", "assistant");
   const lines = text.split("\n");
@@ -3048,6 +3061,15 @@ function markdown(text, mediaOpts) {
     }
     if (fence) {
       fence.append(line + "\n");
+      continue;
+    }
+    const formula = formulaAt(lines, i);
+    if (formula) {
+      flush();
+      const block = el("pre");
+      block.append(el("code", "", formula.source));
+      root.append(block);
+      i = formula.last;
       continue;
     }
     if (mediaOpts && fileIdx < fileEntries.length && parseFileLine(line)) {
