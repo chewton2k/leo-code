@@ -180,11 +180,13 @@ fn append(path: &Path, bytes: &[u8]) {
 }
 
 /// What a transcript file holds of its finished leading items: how many, their bytes, and a hash that
-/// changes if any of them is edited, so an edited item forces a full rewrite.
+/// changes if any of them is edited, so an edited item forces a rewrite from `turn`, or of the whole file.
 struct Disk {
     count: usize,
     bytes: u64,
     hash: DefaultHasher,
+    /// The same three up to the latest request, which is saved before its snapshot is known.
+    turn: Option<(usize, u64, DefaultHasher)>,
     marks: Option<u64>,
     stamp: Option<Stamp>,
     landing: Landing,
@@ -620,7 +622,7 @@ impl Store {
             self.flush();
         }
         let mut bytes = Vec::new();
-        let mut known = Disk { count: 0, bytes: 0, hash: DefaultHasher::new(), marks: None, stamp: None, landing: Landing::Landed };
+        let mut known = Disk { count: 0, bytes: 0, hash: DefaultHasher::new(), turn: None, marks: None, stamp: None, landing: Landing::Landed };
         let read = match fs::File::open(&path) {
             Ok(mut f) => {
                 known.stamp = f.metadata().ok().filter(|_| fs::OpenOptions::new().write(true).open(&path).is_ok()).map(|m| Stamp::of(&m));
@@ -720,40 +722,50 @@ impl Store {
         }
         let mut disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         let done = items.iter().take_while(|i| settled(i)).count();
-        let mut h = DefaultHasher::new();
-        let keep = disk
-            .get(&path)
-            .filter(|d| {
-                d.count <= done
-                    && match d.landing {
-                        Landing::Landed => d.stamp.is_some() && d.stamp == Stamp::at(&path),
-                        Landing::Queued => true,
-                        Landing::Failed => false,
-                    }
-                    && match (durability, d.marks) {
-                        (Durability::Ordered, Some(known)) => marks(&items[..d.count]) == known,
-                        _ => {
-                            items[..d.count].iter().for_each(|i| feed(&mut h, i));
-                            h.finish() == d.hash.finish()
-                        }
-                    }
-            })
-            .map(|d| (d.count, d.bytes, d.stamp, d.hash.clone()));
-        h = keep.as_ref().map_or_else(DefaultHasher::new, |(.., hash)| hash.clone());
+        let holds = |count: usize, hash: &DefaultHasher| {
+            let mut h = DefaultHasher::new();
+            count <= done && {
+                items[..count].iter().for_each(|i| feed(&mut h, i));
+                h.finish() == hash.finish()
+            }
+        };
+        let known = disk.get(&path).filter(|d| match d.landing {
+            Landing::Landed => d.stamp.is_some() && d.stamp == Stamp::at(&path),
+            Landing::Queued => true,
+            Landing::Failed => false,
+        });
+        let keep = known.and_then(|d| {
+            let whole = match (durability, d.marks) {
+                (Durability::Ordered, Some(known)) => d.count <= done && marks(&items[..d.count]) == known,
+                _ => holds(d.count, &d.hash),
+            };
+            let (count, bytes, hash) = if whole {
+                (d.count, d.bytes, d.hash.clone())
+            } else {
+                d.turn.clone().filter(|(count, _, hash)| *count > 0 && holds(*count, hash))?
+            };
+            Some((count, bytes, d.stamp, hash))
+        });
+        let mut turn = known.filter(|_| keep.is_some()).and_then(|d| d.turn.clone());
+        let mut h = keep.as_ref().map_or_else(DefaultHasher::new, |(.., hash)| hash.clone());
         let (spliced, prefix) = (keep.is_some(), h.finish());
         let (from, offset, stamp) = keep.map(|(count, bytes, stamp, _)| (count, bytes, stamp)).unwrap_or_default();
         let mut bytes = offset;
+        let asked = items[..done].iter().rposition(|i| i.kind == Kind::User);
         let mut out = Vec::new();
         for (n, i) in items.iter().enumerate().skip(from) {
             let Ok(line) = serde_json::to_string(i) else { continue };
             out.extend_from_slice(line.as_bytes());
             out.push(b'\n');
             if n < done {
+                if asked == Some(n) {
+                    turn = Some((n, bytes, h.clone()));
+                }
                 feed(&mut h, i);
                 bytes += line.len() as u64 + 1;
             }
         }
-        disk.insert(path.clone(), Disk { count: done, bytes, hash: h, marks: Some(marks(&items[..done])), stamp, landing: Landing::Queued });
+        disk.insert(path.clone(), Disk { count: done, bytes, hash: h, turn, marks: Some(marks(&items[..done])), stamp, landing: Landing::Queued });
         self.tx.send(if spliced { Job::Splice(path, offset, out, durability, prefix) } else { Job::Write(path, out, durability) });
     }
 
@@ -1866,6 +1878,43 @@ mod tests {
         let [Job::Splice(at, keep, bytes, Durability::Full, _)] = &jobs[..] else { panic!("the whole chat was queued") };
         assert_eq!((at, *keep), (&path, original.len() as u64));
         assert!(original.len() > 4_000_000 && bytes.len() < 300, "{} bytes", bytes.len());
+    }
+
+    #[test]
+    fn a_request_changed_after_its_first_save_rewrites_only_its_own_turn() {
+        let dir = TestDir::new();
+        let chat: Vec<Item> = ["one", "two", "three"].map(|text| Item::new(Kind::Assistant, text)).into();
+        let original = written_elsewhere(&chat);
+        for full in [true, false] {
+            let store = open(&dir);
+            let path = store.thread_path("t");
+            fs::write(&path, &original).unwrap();
+            let mut items = store.read_items("t");
+            let save = |items: &[Item]| {
+                if full { store.save_items("t", items) } else { store.checkpoint_items("t", items) }
+                store.flush();
+            };
+            let expected = |items: &[Item]| [original.clone(), items[3..].iter().flat_map(line).collect()].concat();
+            items.push(Item::new(Kind::User, "go"));
+            save(&items);
+            items[3].snapshot = Some("tree@1".into());
+            items.push(Item::new(Kind::Assistant, "working"));
+            save(&items);
+            assert!(fs::read(&path).unwrap() == expected(&items));
+            items.push(Item::new(Kind::User, "again"));
+            save(&items);
+            items[5].snapshot = Some("tree@2".into());
+            items[4].text = "an older reply, edited".into();
+            save(&items);
+            assert_eq!(rows(&path), values(&items));
+            assert!(rows(&path)[0].get("unknown_field").is_none(), "an edit before the latest request rewrites the file");
+            items.truncate(5);
+            save(&items);
+            items[3].snapshot = Some("tree@30".into());
+            save(&items);
+            assert_eq!(rows(&path), values(&items));
+            assert!(store.read_items("t") == items);
+        }
     }
 
     #[test]
