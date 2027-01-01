@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod checks;
+pub(crate) mod folders;
 pub(crate) mod opinion;
 pub(crate) mod moves;
 mod plan;
@@ -21,6 +22,7 @@ mod review;
 mod run;
 mod settle;
 pub(crate) mod suggest;
+pub(crate) mod snooze;
 pub(crate) mod schedule;
 mod turn;
 pub(crate) use review::{Finding, REVIEW_FIX, ReviewData, ReviewFile, Severity, count_words, model_maker, off_limits, reviewer_for, severity_counts};
@@ -166,7 +168,7 @@ pub(crate) fn worth_telling(st: &State, t: &Thread) -> bool {
 }
 
 pub(crate) fn end_worth_telling(st: &State, t: &Thread) -> bool {
-    let ended = t.status == Status::Failed || t.status == Status::Idle && !ended_by_person(t);
+    let ended = t.status == Status::Failed || t.status == Status::Idle && t.snooze.is_none() && !ended_by_person(t);
     ended && !t.is_worker() && worth_telling(st, t)
 }
 
@@ -701,6 +703,7 @@ pub struct Core {
     pulls: Mutex<HashMap<String, pulls::PullRun>>,
     /// (thread, pull request) merged and settled that the UI has not shown yet.
     settled_pulls: Mutex<Vec<(String, u64)>>,
+    woken: Mutex<Vec<String>>,
     /// Async steer failures waiting for the UI to toast on the matching open thread. Not persisted.
     steer_notes: Mutex<Vec<(String, String)>>,
     suggestions: Mutex<suggest::Suggestions>,
@@ -849,6 +852,7 @@ impl Core {
             usage_warned: Mutex::default(),
             pulls: Mutex::default(),
             settled_pulls: Mutex::default(),
+            woken: Mutex::default(),
             steer_notes: Mutex::default(),
             suggestions: Mutex::default(),
             reviews: Mutex::default(),
@@ -1437,7 +1441,7 @@ impl Core {
             }
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
             let id = uuid::Uuid::new_v4().to_string();
-            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false });
+            st.projects.push(Project { id: id.clone(), name, path: path.to_string(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default() });
             self.store.save_meta(st);
             id
         })
@@ -1596,6 +1600,11 @@ impl Core {
 
     /// `send` with image files attached; they ride the turn to the provider and show on the transcript item.
     pub fn send_with(self: &Arc<Self>, thread: &str, text: &str, images: Vec<std::path::PathBuf>) {
+        self.unsnooze(thread);
+        self.send_asleep(thread, text, images);
+    }
+
+    fn send_asleep(self: &Arc<Self>, thread: &str, text: &str, images: Vec<std::path::PathBuf>) {
         let images = images.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         if let Some(start) = self.prepare_send(thread, text, images) {
             self.launch_asked(thread, start);
@@ -2085,7 +2094,7 @@ impl Core {
         }
         self.ensure_loaded(thread);
         let Some((provider, turn, item)) = self.begin_steer(thread, text)? else {
-            self.send(thread, text);
+            self.send_asleep(thread, text, vec![]);
             return Ok(());
         };
         self.spawn_steer(thread, (provider, turn, item), text.to_string(), usize::MAX);
@@ -2145,7 +2154,7 @@ impl Core {
                 self.steer_notes.lock().unwrap_or_else(|e| e.into_inner()).push((thread.to_string(), format!("Could not send now: {why}")));
                 self.update(|st| self.store.save_meta(st));
             } else {
-                self.send(thread, text);
+                self.send_asleep(thread, text, vec![]);
             }
         }
     }
@@ -2995,7 +3004,8 @@ impl Core {
 
     /// A new thread that continues from before person's message `item`, or from after a reply; returns its id.
     pub fn fork(&self, thread: &str, item: &str) -> Option<String> {
-        self.branch(thread, Some(item), |_| None, |_| {})
+        let folder = self.lock().thread(thread).and_then(|t| t.folder.clone());
+        self.branch(thread, Some(item), |_| None, |t| t.folder = folder)
     }
 
     pub fn rewind(&self, thread: &str, item: &str) -> Option<(String, Vec<String>)> {
@@ -3373,6 +3383,7 @@ impl Core {
             let used = st.threads.iter().any(|t| t.project == main) || st.schedules.iter().any(|s| s.project == main);
             let at = st.projects.iter().position(|p| p.id == main && p.combined()).filter(|_| others.len() < 2 && !used)?;
             let group = st.projects.remove(at);
+            st.folders.retain(|f| f.project != group.id);
             st.projects.iter_mut().filter(|p| others.contains(&p.id)).for_each(|p| p.leave(&group));
             self.store.save_meta(st);
             Some((group, others))
@@ -3381,9 +3392,29 @@ impl Core {
         for other in &others {
             self.memory.copy_into(&self.store, main, other);
         }
+        self.store.remove_icon(main);
         self.memory.forget(&self.store, main);
         self.forget_pr_findings(main);
         let _ = std::fs::remove_dir(&group.path);
+    }
+
+    pub fn set_project_icon(&self, project: &str, icon: Icon) {
+        let own = icon.picture == 0;
+        self.update(|st| {
+            if let Some(p) = st.projects.iter_mut().find(|p| p.id == project) {
+                p.icon = icon;
+            }
+            self.store.save_meta(st);
+        });
+        if own {
+            self.store.remove_icon(project);
+        }
+    }
+
+    pub fn set_project_picture(&self, project: &str, png: &[u8]) -> Result<(), String> {
+        self.store.save_icon(project, png)?;
+        self.set_project_icon(project, Icon { picture: crate::store::now_ms(), ..Default::default() });
+        Ok(())
     }
 
     pub fn set_project_setup(&self, project: &str, command: &str) {
@@ -3459,6 +3490,8 @@ impl Core {
         self.update(|st| {
             st.schedules.retain(|s| !gone.contains(&s.project));
             st.threads.retain(|t| !gone.contains(&t.project));
+            st.folded.retain(|id| !gone.contains(id));
+            st.folders.retain(|f| !gone.contains(&f.project));
             let found_again = st.project(project).is_some_and(|p| p.parent.is_some() && !st.may_leave(p));
             let inside = |p: &Project| p.id == project && found_again;
             st.projects.retain(|p| !gone.contains(&p.id) || inside(p));
@@ -3468,6 +3501,7 @@ impl Core {
             self.store.save_meta(st);
         });
         for id in &gone {
+            self.store.remove_icon(id);
             self.memory.forget(&self.store, id);
             self.forget_pr_findings(id);
         }
@@ -3539,7 +3573,7 @@ impl Core {
             for id in st.family_ids(thread) {
                 if let Some(t) = st.thread_mut(&id) {
                     t.archived = archived;
-                    t.settled = false;
+                    (t.settled, t.snooze) = (false, None);
                 }
             }
             self.store.save_meta(st);
@@ -3844,6 +3878,14 @@ impl Core {
         });
     }
 
+    pub fn set_folded(&self, mut folded: HashSet<String>) {
+        self.update(|st| {
+            folded.retain(|id| st.project(id).is_some());
+            st.folded = folded;
+            self.store.save_meta(st);
+        });
+    }
+
     pub fn add_pid(&self, pid: u32) {
         let started = start_time(pid);
         self.update(|st| {
@@ -4000,7 +4042,7 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         archived: false,
         queue: vec![],
         queue_images: vec![],
-        settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
+        settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
         muted: false,
         unread: false,
         last_active: 0,
@@ -4662,6 +4704,9 @@ fn start_turn(t: &mut Thread, text: String) -> TurnStart {
     t.merged = false;
     t.status = Status::Running;
     t.final_text = None;
+    if let Some(snooze) = &mut t.snooze {
+        snooze.failed = false;
+    }
     (t.resume_at, t.resume_text) = (None, None);
     t.turn += 1;
     t.interactive_turn = None;

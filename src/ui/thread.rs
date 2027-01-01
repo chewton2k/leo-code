@@ -512,21 +512,29 @@ impl App {
         let thread = focused.as_ref().map(|(_, t)| t);
         let available = ui.available_rect_before_wrap();
         let covered = right - available.right();
-        if let Some(t) = thread.filter(|t| t.settled && !t.archived) {
+        if let Some(t) = thread.filter(|t| (t.settled || t.snooze.is_some()) && !t.archived) {
+            let (glyph, text, verb) = match t.snooze {
+                Some(snooze) => (icon::CLOCK, format!("Snoozed until {}", crate::core::snooze::long_label(crate::core::unix_now(), snooze.until)), "Wake"),
+                None => (icon::CHECK, "Settled · Sending a message also brings this thread back.".to_string(), "Unsettle"),
+            };
             ui.add_space(24.0);
             column_beside(ui, covered, |ui| {
                 card(p().tint).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(ico(icon::CHECK).color(p().muted));
+                        ui.label(ico(glyph).color(p().muted));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let button = ui.add(primary_button("Unsettle").min_size(egui::vec2(78.0, 32.0)));
+                            let button = ui.add(primary_button(verb).min_size(egui::vec2(78.0, 32.0)));
                             self.hot.insert("unsettle", button.rect);
                             if button.clicked() {
-                                self.core.set_settled(&t.id, false);
+                                if t.snooze.is_some() {
+                                    self.wake_thread(&t.id);
+                                } else {
+                                    self.core.set_settled(&t.id, false);
+                                }
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(egui::Label::new(RichText::new("Settled · Sending a message also brings this thread back.").font(medium(14.0)).color(p().muted)).wrap());
+                                ui.add(egui::Label::new(RichText::new(&text).font(medium(14.0)).color(p().muted)).wrap());
                             });
                         });
                     });
@@ -1429,6 +1437,7 @@ impl App {
                         let state_info = t.map(|t| {
                             let state = match t.status {
                                 _ if t.settled && !t.archived => "Settled",
+                                _ if t.snooze.is_some() => "Snoozed",
                                 Status::WaitingApproval => "Needs you",
                                 Status::Running => "Working",
                                 Status::Stopping => "Stopping",
@@ -1707,6 +1716,12 @@ impl App {
                             ui.close();
                         }
                     }
+                    ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                        egui::containers::menu::menu_style(ui.style_mut());
+                        menu_rows(ui);
+                        let place = self.snoozing.open_row;
+                        self.snooze_menu(ui, t, place);
+                    });
                 });
                 ui.separator();
                 if let Some(branch) = self.poll_branch(ui.ctx()).map(str::to_owned)

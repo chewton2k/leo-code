@@ -444,6 +444,7 @@ impl App {
         };
         let images = composer::take_images(Some(id));
         if steer && !fixing && images.is_empty() {
+            self.core.unsnooze(id);
             if let Err(why) = self.core.steer(id, &message) {
                 self.toast_as(Tone::Bad, why);
                 return;

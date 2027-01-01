@@ -256,6 +256,8 @@ fn past_threads(st: &State, query: &str) -> Vec<Past> {
                 detail.push_str(" · Archived");
             } else if t.settled {
                 detail.push_str(" · Settled");
+            } else if let Some(snooze) = t.snooze {
+                detail.push_str(&format!(" · Snoozed until {}", crate::core::snooze::long_label(crate::core::unix_now(), snooze.until)));
             }
             let (group, status_label) = agent_classify(st, t);
             let model_label = if t.model.is_empty() || t.model == "default" { String::new() } else { model_label(st, &t.model) };
@@ -685,7 +687,7 @@ mod tests {
             serde_json::from_value::<Thread>(value).unwrap()
         };
         let st = State {
-            projects: vec![Project { id: "p".into(), name: "leo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false }],
+            projects: vec![Project { id: "p".into(), name: "leo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default() }],
             threads: vec![
                 thread("old", "Idle", 10, serde_json::json!({ "final_text": "\n  Fixed the Login bug\nmore" })),
                 thread("shelved", "Idle", 30, serde_json::json!({ "archived": true })),

@@ -233,6 +233,26 @@ mod imp {
         });
     }
 
+    pub fn choose_file(kinds: &[&str], on: impl Fn(std::path::PathBuf) + 'static) {
+        use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel};
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let kinds = objc2_foundation::NSArray::from_vec(kinds.iter().map(|kind| NSString::from_str(kind)).collect());
+        unsafe {
+            let panel = NSOpenPanel::openPanel(mtm);
+            #[allow(deprecated)]
+            panel.setAllowedFileTypes(Some(&kinds));
+            let chosen = panel.clone();
+            let handler = block2::RcBlock::new(move |answer: NSModalResponse| {
+                if answer == NSModalResponseOK
+                    && let Some(path) = chosen.URL().and_then(|url| url.path())
+                {
+                    on(path.to_string().into());
+                }
+            });
+            panel.beginWithCompletionHandler(&handler);
+        }
+    }
+
     pub fn watch_clicks(on: impl Fn() + 'static) {
         use objc2_app_kit::{NSEvent, NSEventMask};
         static INSTALL: std::sync::Once = std::sync::Once::new();
@@ -300,6 +320,12 @@ mod imp {
         let mtm = MainThreadMarker::new()?;
         let win = unsafe { NSApplication::sharedApplication(mtm).windows().firstObject() }?;
         Some(unsafe { win.windowNumber() })
+    }
+
+    pub fn mouse_in_window() -> Option<(f32, f32)> {
+        let win = unsafe { NSApplication::sharedApplication(MainThreadMarker::new()?).windows().firstObject() }?;
+        let (at, content) = (unsafe { win.mouseLocationOutsideOfEventStream() }, win.contentView()?.frame());
+        Some(((at.x - content.origin.x) as f32, (content.origin.y + content.size.height - at.y) as f32))
     }
 
     pub fn set_badge(label: Option<&str>) {
@@ -642,11 +668,15 @@ mod imp {
     pub fn watch_quit(_: impl Fn() -> bool + Send + Sync + 'static) {}
     pub fn come_forward() {}
     pub fn watch_paste(_: impl Fn(super::Pasted) -> bool + 'static) {}
+    pub fn choose_file(_: &[&str], _: impl Fn(std::path::PathBuf) + 'static) {}
     pub fn watch_clicks(_: impl Fn() + 'static) {}
     pub fn watch_page_keys() {}
     pub fn place_traffic_lights(_: f64, _: f64) {}
     pub fn show_for_tests() {}
     pub fn window_number() -> Option<isize> {
+        None
+    }
+    pub fn mouse_in_window() -> Option<(f32, f32)> {
         None
     }
     pub fn set_badge(_: Option<&str>) {}

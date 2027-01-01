@@ -2166,9 +2166,9 @@ ok '{"stopReason":"cancelled"}'; next
         rig.core.edit(&rig.id, |t| t.walled = true);
         rig.core.send(&rig.id, "go");
         assert!(soon(|| rig.own.join("began").exists()));
+        let p = rig.core.agy.lock().unwrap().get(&rig.id).cloned().unwrap();
         rig.core.stop(&rig.id);
         rig.until("stopped", |t| !t.busy());
-        let p = rig.core.agy.lock().unwrap().get(&rig.id).cloned().unwrap();
         assert!(soon(|| p.live().commands.is_empty()));
         std::thread::sleep(Duration::from_millis(300));
         assert!(p.live().notes.is_empty(), "a stopped command must not reach the next turn");

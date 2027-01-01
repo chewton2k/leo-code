@@ -41,7 +41,7 @@ fn provider_handle(provider: Provider) -> egui::Id {
 fn shortcut_group(bound: &Bound) -> usize {
     match bound {
         Bound::Set(Action::NewThread | Action::Threads | Action::Waiting | Action::Agents | Action::Filter, ..)
-        | Bound::Fixed("Ctrl+Tab" | "Ctrl+Shift+Tab") => 0,
+        | Bound::Fixed("Ctrl+Tab" | "Ctrl+Shift+Tab" | "⌘1–9") => 0,
         Bound::Set(Action::SendQueued | Action::ThinkMore | Action::ThinkLess | Action::Files | Action::Symbols | Action::Find | Action::PrevPrompt | Action::NextPrompt | Action::Details, ..)
         | Bound::Fixed("⌘↵" | "esc") => 1,
         Bound::Set(Action::OpenProject | Action::Pulls | Action::Issues | Action::Changes | Action::Terminal | Action::Settings | Action::Palette | Action::Sidebar | Action::Shortcuts, ..)
@@ -1951,7 +1951,8 @@ impl App {
         let home = std::env::var("HOME").unwrap_or_default();
 
         ui.horizontal(|ui| {
-            self.project_icon(ui, project, 32.0);
+            let badge = self.project_icon(ui, project, 32.0);
+            self.icon_menu(ui, project, badge);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 ui.add(egui::Label::new(RichText::new(&project.name).font(medium(15.0)).color(p().text)).truncate());

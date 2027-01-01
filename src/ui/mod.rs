@@ -33,6 +33,7 @@ mod schedules;
 mod keys;
 mod import;
 mod issues;
+mod later;
 mod limits;
 mod lists;
 mod spend;
@@ -220,8 +221,12 @@ pub struct App {
     default_seen: (String, String),
     row_fields: (bool, bool, bool),
     pinned_at: Option<(String, Instant)>,
+    jump: sidebar::Jump,
     settle_job: Option<Job<Vec<String>>>,
+    icon_job: Option<Job<Result<(), String>>>,
+    folder_drag: carry::FolderDrag,
     move_ask: Option<carry::MoveAsk>,
+    snoozing: later::Snoozing,
     move_job: Option<Job<Result<crate::core::moves::Moved, String>>>,
     /// Turn last viewed per thread this session; a finished turn beyond it is unread.
     seen_turn: std::collections::HashMap<String, u64>,
@@ -433,7 +438,7 @@ impl App {
         let settings = st.settings.clone();
         let folds = st.folds.clone();
         let thread = st.threads.iter().rev().find(|t| {
-            t.parent.is_none() && !t.is_side_chat() && !t.archived && !t.settled && st.project(&t.project).is_some_and(|p| !p.archived)
+            t.parent.is_none() && !t.is_side_chat() && !t.archived && !t.settled && t.snooze.is_none() && st.project(&t.project).is_some_and(|p| !p.archived)
         });
         let project = thread.map(|t| t.project.clone()).or_else(|| st.projects.iter().find(|p| !p.archived).map(|p| p.id.clone()));
         let thread = thread.map(|t| t.id.clone());
@@ -513,7 +518,10 @@ impl App {
             cloning: None,
             sidebar_hidden: false,
             settle_job: None,
+            icon_job: None,
+            folder_drag: Default::default(),
             move_ask: None,
+            snoozing: Default::default(),
             move_job: None,
             seen_turn,
             zoom: 1.0,
@@ -521,6 +529,7 @@ impl App {
             compact_sidebar: settings.compact_sidebar,
             slots: vec![],
             pinned_at: None,
+            jump: Default::default(),
             toasts: Vec::new(),
             seen_busy: Default::default(),
             seen_going: Default::default(),
@@ -1072,6 +1081,7 @@ impl App {
         if !self.provider_enabled() {
             return;
         }
+        self.core.unsnooze(&id);
         match self.core.steer(&id, &text) {
             Ok(()) => {
                 self.record_rule_offer(&id, &text);
@@ -1085,6 +1095,7 @@ impl App {
     fn shortcuts(&mut self, ui: &Ui) -> bool {
         use egui::{KeyboardShortcut as K, Modifiers as M};
         let ctx = ui.ctx();
+        self.jump_keys(ctx);
         if let Some(action) = self.recording.filter(|_| self.records_shortcuts()) {
             self.record_shortcut(ctx, action);
             return false;
@@ -1312,24 +1323,18 @@ impl App {
         if let Some(opening) = self.opening.take() {
             self.show_view(opening.to);
         }
-        let Some(project) = &self.project else { return };
+        let Some(project) = self.project.clone() else { return };
+        let list = self.sidebar_list();
         let query = ui.data(|d| d.get_temp::<String>(egui::Id::new(sidebar::FILTER))).unwrap_or_default();
-        let st = self.core.lock();
-        let closed = st.project(project).is_some_and(|p| p.archived);
-        let scope: Vec<_> = st
-            .threads
-            .iter()
-            .rev()
-            .filter(|t| &t.project == project && (!query.is_empty() || !(closed || t.archived)))
-            .collect();
-        let visible = sidebar::matching_threads(&scope, &st.projects, &query);
-        let leads: Vec<_> = scope.iter().copied().filter(|t| t.parent.is_none() && !t.is_side_chat() && visible.contains(t.id.as_str())).collect();
-        let agents = sidebar::agent_counts(&st.threads);
-        let (settled, leads): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| query.is_empty() && t.settled);
-        let mut threads = sidebar::arrange(leads, st.settings.sidebar_sort, |t| agents.get(t.id.as_str()).is_some_and(|c| c.1 > 0), |t| self.thread_unread(t));
-        if ui.data(|d| d.get_temp::<bool>(egui::Id::new(sidebar::SETTLED))).unwrap_or(false) {
-            threads.extend(sidebar::settled_order(settled));
+        let sections = self.rows(&list, None, &query, &Default::default());
+        let mut threads = match sections.of(&project) {
+            Some(section) => section.threads(),
+            None => list.captains().into_iter().filter(|t| t.project == project).collect(),
+        };
+        if query.is_empty() && ui.data(|d| d.get_temp::<bool>(egui::Id::new(sidebar::SETTLED))).unwrap_or(false) {
+            threads.extend(list.settled().filter(|t| t.project == project));
         }
+        threads.retain(|t| t.snooze.is_none());
         let len = threads.len();
         if len == 0 {
             return;
@@ -2229,6 +2234,7 @@ impl App {
                     self.toast_usage(text, left);
                 }
                 self.show_settled_pulls();
+                self.show_woken(focused, notify_enabled);
                 for (thread, text) in self.core.take_steer_notices() {
                     if self.thread.as_deref() == Some(thread.as_str()) {
                         self.toast_as(Tone::Warn, text);
@@ -2238,7 +2244,7 @@ impl App {
             }
             let busy: std::collections::HashSet<String> = st.threads.iter().filter(|t| t.busy()).map(|t| t.id.clone()).collect();
             let held = crate::core::still_working(&st);
-            let unread = |t: &&Thread| self.thread_unread(t) && !t.busy() && !t.settled && !t.is_worker() && !held.contains(t.id.as_str()) && crate::core::worth_telling(&st, t);
+            let unread = |t: &&Thread| self.thread_unread(t) && !t.busy() && !t.settled && t.snooze.is_none() && !t.is_worker() && !held.contains(t.id.as_str()) && crate::core::worth_telling(&st, t);
             let pending = pending_approvals(&st) + st.threads.iter().filter(unread).count();
             let going: HashSet<String> = busy.iter().cloned().chain(held.into_iter().map(str::to_owned)).collect();
             let waiting: std::collections::HashSet<String> =
@@ -2310,6 +2316,7 @@ impl App {
             self.toast_usage(text, left);
         }
         self.show_settled_pulls();
+        self.show_woken(focused, notify_enabled);
         for (thread, text) in self.core.take_steer_notices() {
             if self.thread.as_deref() == Some(thread.as_str()) {
                 self.toast_as(Tone::Warn, text);

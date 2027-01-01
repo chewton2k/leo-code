@@ -457,6 +457,40 @@ impl App {
         }
     }
 
+    pub(super) fn open_dropped(&mut self, folders: &[PathBuf], mut beside: Option<(String, bool)>) -> Option<String> {
+        let held = private(self.core.store.dir());
+        let (mut added, mut last) = (vec![], None);
+        for folder in folders {
+            let Some(real) = std::fs::canonicalize(folder).ok().filter(|real| real.is_dir() && !chats::within(real, &held)) else {
+                self.toast_as(Tone::Warn, format!("Could not open {}", short_name(folder)));
+                continue;
+            };
+            let known = self.project_paths();
+            let listed = same_project(&real, &known).is_some_and(|path| self.core.lock().projects.iter().any(|p| p.path == path && !p.archived));
+            let id = self.register_project(&real);
+            self.core.set_project_archived(&id, false);
+            if !listed {
+                if let Some((by, after)) = &beside {
+                    self.core.move_project(&id, by, *after);
+                }
+                beside = Some((id.clone(), true));
+                added.push(short_name(&real));
+            }
+            last = Some(id);
+        }
+        match &added[..] {
+            [] => {}
+            [name] => self.toast_as(Tone::Good, format!("Added {name}")),
+            names => self.toast_as(Tone::Good, format!("Added {} projects", names.len())),
+        }
+        let id = last?;
+        if self.bar.is_some() {
+            self.show_project(None);
+        }
+        self.select_project(id.clone());
+        Some(id)
+    }
+
     fn add_main_project(&mut self, path: &Path) {
         let tidy: PathBuf = path.components().collect();
         let same = std::fs::canonicalize(&tidy).ok().and_then(|real| same_project(&real, &self.project_paths()));

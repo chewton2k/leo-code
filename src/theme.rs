@@ -435,6 +435,17 @@ pub fn author_color(name: &str) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+pub fn tint_colors(at: u8) -> (Color32, Color32) {
+    const DARK: [(u32, u32); 5] = [(0x4a3a1c, 0xf0c56b), (0x4b2430, 0xf29bb0), (0x35295a, 0xb9a5f7), (0x173f46, 0x7fd3df), (0x1f4128, 0x8fd9a0)];
+    const LIGHT: [(u32, u32); 5] = [(0xf6e5bd, 0x7a5200), (0xfadbe2, 0x97304c), (0xe4dcfb, 0x5a3fb0), (0xcfecf0, 0x135d69), (0xd5eeda, 0x1f6b33)];
+    let (fill, ink) = if p().dark { DARK } else { LIGHT }[usize::from(at) % 5];
+    let color = |hex: u32| {
+        let [_, r, g, b] = hex.to_be_bytes();
+        Color32::from_rgb(r, g, b)
+    };
+    (color(fill), color(ink))
+}
+
 pub fn label_color([r, g, b]: [u8; 3]) -> Color32 {
     readable_ink(Color32::from_rgb(r, g, b), p().dark)
 }

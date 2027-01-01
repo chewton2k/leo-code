@@ -2,7 +2,7 @@ use super::*;
 use crate::skills;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 
 const MENU_ROWS: usize = 8;
 const EFFORT_SETTLES: Duration = Duration::from_millis(600);
@@ -14,8 +14,6 @@ static IMAGES: std::sync::LazyLock<Mutex<HashMap<String, Vec<PathBuf>>>> = std::
 /// Pasted images still being written to disk; a send waits for them so they ride this message, not the next.
 pub(super) static PASTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FILES: skills::Slots<String> = skills::Slots::new();
-/// Frame number + 1 of the last frame a popup was open, so `shortcuts` leaves Esc to it.
-static MENU_FRAME: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn images() -> std::sync::MutexGuard<'static, HashMap<String, Vec<PathBuf>>> {
     IMAGES.lock().unwrap_or_else(|e| e.into_inner())
@@ -390,12 +388,18 @@ pub(super) fn has_images(owner: Option<&str>) -> bool {
     owner.is_some_and(|owner| images().get(owner).is_some_and(|draft| !draft.is_empty()))
 }
 
+/// Frame number + 1 of the last frame a popup was open, so `shortcuts` leaves Esc to it.
+fn menu_frame() -> egui::Id {
+    egui::Id::new("menu-frame")
+}
+
 pub(super) fn menu_open(ctx: &egui::Context) -> bool {
-    ctx.cumulative_frame_nr() <= MENU_FRAME.load(Relaxed)
+    ctx.data(|d| d.get_temp::<u64>(menu_frame())).is_some_and(|until| ctx.cumulative_frame_nr() <= until)
 }
 
 pub(super) fn mark_menu_open(ctx: &egui::Context) {
-    MENU_FRAME.store(ctx.cumulative_frame_nr() + 1, Relaxed);
+    let until = ctx.cumulative_frame_nr() + 1;
+    ctx.data_mut(|d| d.insert_temp(menu_frame(), until));
 }
 
 pub(super) fn cursor_in(ctx: &egui::Context, edit_id: egui::Id, draft: &str) -> usize {

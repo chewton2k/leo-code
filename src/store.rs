@@ -131,7 +131,7 @@ fn splice(path: &Path, keep: u64, mut tail: impl Read, durability: Durability) -
     })
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
@@ -424,6 +424,20 @@ impl Store {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub fn icon_path(&self, project: &str) -> PathBuf {
+        self.dir.join("icons").join(format!("{project}.png"))
+    }
+
+    pub fn save_icon(&self, project: &str, png: &[u8]) -> Result<(), String> {
+        let path = self.icon_path(project);
+        fs::create_dir_all(self.dir.join("icons")).map_err(|e| e.to_string())?;
+        atomic_write(&path, png)
+    }
+
+    pub fn remove_icon(&self, project: &str) {
+        let _ = remove_if_exists(&self.icon_path(project));
     }
 
     pub fn captain_home(&self, thread: &str) -> PathBuf {
@@ -1218,7 +1232,7 @@ mod tests {
         let dir = TestDir::new();
         let store = open(&dir);
         let mut st = State::default();
-        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false });
+        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default() });
         let schedule = serde_json::json!({"id": "s", "name": "n", "project": "p", "prompt": "go", "enabled": true, "cadence": {"Hours": 1}, "provider": "claude", "model": "m"});
         st.schedules.push(serde_json::from_value(schedule).unwrap());
         store.save_meta(&st);
@@ -1239,7 +1253,7 @@ mod tests {
         let dir = TestDir::new();
         let store = open(&dir);
         let mut saved = State::default();
-        saved.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false });
+        saved.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default() });
         store.save_meta(&saved);
         store.flush();
         let primary = store.dir.join("state.json");
@@ -1437,7 +1451,7 @@ mod tests {
         let dir = TestDir::new();
         let store = open(&dir);
         let mut st = State::default();
-        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false });
+        st.projects.push(Project { id: "p".into(), name: "demo".into(), path: "/tmp".into(), archived: false, setup: String::new(), scripts: vec![], checks: Default::default(), muted: false, overrides: Default::default(), parent: None, holds_repos: false, closed_with_main: false, icon: Default::default() });
         st.threads.push(Thread {
             served_models: vec![],
             copilot_account: None,
@@ -1466,7 +1480,7 @@ mod tests {
             archived: false,
             queue: vec![],
             queue_images: vec![],
-            settled: false, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
+            settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
             muted: false,
             unread: false,
             last_active: 0,
