@@ -2050,20 +2050,28 @@ impl App {
 
     pub(super) fn default_second(&self) -> (Provider, String, String) {
         let st = self.core.lock();
-        let provider = Provider::ALL.into_iter().find(|&p| p != self.provider && st.settings.prefs(p).enabled).unwrap_or(self.provider);
-        let prefs = st.settings.prefs(provider);
-        let listed: Vec<String> = match provider {
-            Provider::Claude => CLAUDE_MODELS.iter().map(|m| m.0.into()).collect(),
-            Provider::Codex => st.codex_models.iter().map(|m| m.0.clone()).collect(),
-            Provider::Agy if st.agy_models.is_empty() => AGY_MODELS.iter().map(|m| m.0.into()).collect(),
-            Provider::Copilot => crate::copilot::models(&st).into_iter().map(|m| m.0).collect(),
-        Provider::Agy => st.agy_models.iter().map(|m| m.0.clone()).collect(),
+        let pick = |provider: Provider, fits: &dyn Fn(&str) -> bool| {
+            let listed: Vec<String> = match provider {
+                Provider::Claude => CLAUDE_MODELS.iter().map(|m| m.0.into()).collect(),
+                Provider::Codex => st.codex_models.iter().map(|m| m.0.clone()).collect(),
+                Provider::Copilot => crate::copilot::models(&st).into_iter().map(|m| m.0).collect(),
+                Provider::Agy if st.agy_models.is_empty() => AGY_MODELS.iter().map(|m| m.0.into()).collect(),
+                Provider::Agy => st.agy_models.iter().map(|m| m.0.clone()).collect(),
+            };
+            std::iter::once(st.settings.prefs(provider).model.clone()).chain(listed).find(|m| !m.is_empty() && *m != self.model && fits(m))
         };
-        let model = std::iter::once(prefs.model.clone())
-            .chain(listed)
-            .find(|m| !m.is_empty() && *m != self.model)
-            .unwrap_or_else(|| "default".into());
-        let effort = if prefs.effort.is_empty() { self.effort.clone() } else { prefs.effort.clone() };
+        let maker = crate::core::model_maker;
+        let other_family = |m: &str| maker(m).is_some() && maker(m) != maker(&self.model);
+        let same = (self.provider == Provider::Copilot).then(|| pick(Provider::Copilot, &other_family)).flatten();
+        let (provider, model) = same.map_or_else(
+            || {
+                let provider = Provider::ALL.into_iter().find(|&p| p != self.provider && st.settings.prefs(p).enabled).unwrap_or(self.provider);
+                (provider, pick(provider, &|_| true).unwrap_or_else(|| "default".into()))
+            },
+            |model| (Provider::Copilot, model),
+        );
+        let saved = &st.settings.prefs(provider).effort;
+        let effort = st.fit_effort(provider, &model, if saved.is_empty() { &self.effort } else { saved });
         (provider, model, effort)
     }
 
@@ -2653,6 +2661,38 @@ pub(super) fn shown_failure<'a>(ui: &Ui, t: &'a Thread) -> Option<&'a Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn try_two_offers_a_copilot_model_from_another_family() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.clone());
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let models = ["copilot:auto", "copilot:claude-opus-5", "copilot:claude-sonnet-5", "copilot:gpt-5.5", "copilot:gemini-3-pro"];
+        app.core.update(|st| {
+            let mut account = crate::copilot::tests::spent_but_paid();
+            account.models = models.map(|m| (m.to_string(), m.to_string())).to_vec();
+            st.copilot = Some(account);
+            st.settings.copilot.model = "copilot:claude-opus-5".into();
+        });
+        app.provider = Provider::Copilot;
+        for (first, second) in [
+            ("copilot:claude-opus-5", "copilot:gpt-5.5"),
+            ("copilot:claude-sonnet-5", "copilot:gpt-5.5"),
+            ("copilot:gpt-5.5", "copilot:claude-opus-5"),
+            ("copilot:auto", "copilot:claude-opus-5"),
+        ] {
+            app.model = first.into();
+            let (provider, model, _) = app.default_second();
+            assert_eq!((provider, model.as_str()), (Provider::Copilot, second), "{first}");
+        }
+        app.core.update(|st| st.copilot = None);
+        app.model = "copilot:claude-opus-5".into();
+        assert_ne!(app.default_second().0, Provider::Copilot);
+        app.provider = Provider::Claude;
+        app.model = "claude-opus-5-6".into();
+        assert_ne!(app.default_second().0, Provider::Claude);
+    }
 
     #[test]
     fn a_failure_banner_is_only_as_tall_as_its_words_and_buttons() {
