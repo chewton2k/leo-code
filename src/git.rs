@@ -1011,7 +1011,7 @@ pub fn discard_file(root: &str, file: &FileChange) -> Result<String, String> {
         discard_new(root, path)?;
     } else {
         let paths: Vec<&str> = std::iter::once(path).chain(file.renamed_from.as_deref()).collect();
-        let (patch, cut) = diff_bytes(root, &[], &paths, READ_TIMEOUT)?;
+        let (patch, cut) = diff_bytes(root, &["--binary"], &paths, READ_TIMEOUT)?;
         if cut || patch.is_empty() {
             return Err(format!("{path} is too large to discard from here. Nothing was changed."));
         }
@@ -1767,8 +1767,6 @@ pub fn catch_up(repo: &str, dir: &str, pr: &Pr) -> Result<(), String> {
     read(&["merge", "--ff-only", "--no-overwrite-ignore", &pr.head]).map(drop)
 }
 
-/// The command that pushes `made`, a commit from `commit_fix`, for the person to run.
-/// It runs no hooks: the project can keep them in a folder the fix could have written.
 /// A project can keep its hooks in a tracked folder, and then a pull request brings its own.
 const NO_HOOKS: &str = "core.hooksPath=/dev/null";
 
@@ -4311,6 +4309,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("only_staged.txt")).unwrap(), "staged\n");
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a unstaged\n");
         assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "b edited\n");
+    }
+
+    #[test]
+    fn a_changed_picture_is_discarded_from_the_phone_and_can_be_recovered() {
+        let temp = TestDir::new();
+        let dir = repo(&temp);
+        let cwd = committed(&dir, &[("my pic.png", b"\x89PNG\0before"), ("a.txt", b"a\n")]);
+        std::fs::write(dir.join("my pic.png"), b"\x89PNG\0after").unwrap();
+        std::fs::write(dir.join("a.txt"), "edited\n").unwrap();
+        let view = review_view(&cwd, None).unwrap();
+        let file = view.files.iter().find(|f| f.path == "my pic.png").unwrap();
+        let saved = discard_file(&view.root, file).unwrap();
+        assert_eq!(std::fs::read(dir.join("my pic.png")).unwrap(), b"\x89PNG\0before");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "edited\n");
+        git(&cwd, &["restore", &format!("--source={saved}"), "--", "my pic.png"]).unwrap();
+        assert_eq!(std::fs::read(dir.join("my pic.png")).unwrap(), b"\x89PNG\0after");
     }
 
     #[test]
