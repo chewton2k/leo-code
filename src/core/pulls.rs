@@ -433,6 +433,29 @@ impl Core {
         });
     }
 
+    pub fn resolve_conflicts(self: &Arc<Self>, thread: &str, pr: &Pr) {
+        if self.run_pull(thread, |run| run.merging || std::mem::replace(&mut run.preparing, true)) {
+            self.notice(thread, UNDERWAY);
+            return;
+        }
+        self.run_pull(thread, |run| run.wants = Default::default());
+        let (core, thread, pr) = (self.clone(), thread.to_string(), pr.clone());
+        std::thread::spawn(move || {
+            let dir = {
+                let st = core.lock();
+                st.thread(&thread).map(|t| thread_dir(&st, t)).unwrap_or_default()
+            };
+            match crate::git::fetch_base(&dir, &pr) {
+                Ok(base) => core.send(&thread, &format!(
+                    "This branch conflicts with `{}`. Its latest commit is already fetched as `{base}`. Merge `{base}` into this branch and resolve the conflicts, keeping what both sides meant to do. Run the checks that cover the files you touched, then commit the merge. Do not fetch or push: I will review it first.",
+                    pr.base
+                )),
+                Err(why) => core.notice(&thread, format!("Could not fetch {}, so the conflicts are still there: {}.", pr.base, crate::github::one_line(&why, 300))),
+            }
+            core.run_pull(&thread, |run| run.preparing = false);
+        });
+    }
+
     pub fn fix_in_new_copy(self: &Arc<Self>, thread: &str, pr: &Pr, finding: &str) {
         self.send_fix(thread, &Pr { checks: vec![], comments: vec![], ..pr.clone() }, &crate::github::finding_request(pr.number, finding));
     }

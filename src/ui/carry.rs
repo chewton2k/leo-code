@@ -38,12 +38,41 @@ enum Way {
 }
 
 const JOIN: f32 = 0.25;
+const REST: &str = "bar-rest";
+const REST_FOR: f64 = 0.5;
+
+#[derive(Clone)]
+struct Rest {
+    over: String,
+    at: egui::Pos2,
+    since: f64,
+    done: bool,
+}
 
 pub(super) struct MoveAsk {
     thread: String,
     project: String,
     at: egui::Pos2,
     shown: bool,
+}
+
+fn rested(ctx: &egui::Context, over: Option<&str>, at: egui::Pos2) -> bool {
+    let (id, now) = (egui::Id::new(REST), ctx.input(|i| i.time));
+    let Some(over) = over else {
+        ctx.data_mut(|d| d.remove::<Rest>(id));
+        return false;
+    };
+    let mut rest = ctx.data(|d| d.get_temp::<Rest>(id)).filter(|r| r.over == over).unwrap_or(Rest { over: over.into(), at, since: now, done: false });
+    if !rest.done && rest.at.distance(at) > 4.0 {
+        (rest.at, rest.since) = (at, now);
+    }
+    rest.done |= now - rest.since >= REST_FOR;
+    let done = rest.done;
+    if !done {
+        ctx.request_repaint_after(Duration::from_secs_f64(REST_FOR - (now - rest.since)));
+    }
+    ctx.data_mut(|d| d.insert_temp(id, rest));
+    done
 }
 
 fn over(slots: &[Slot], at: egui::Pos2, bar: bool) -> Option<&Slot> {
@@ -91,6 +120,9 @@ impl App {
         let Some(at) = ui.input(|i| i.pointer.interact_pos()) else { return };
         let edge = if bar { ui.max_rect().right() + 6.0 } else { ui.max_rect().left() - 6.0 };
         if (at.x < edge) != bar {
+            if bar {
+                ui.data_mut(|d| d.remove::<Rest>(egui::Id::new(REST)));
+            }
             return;
         }
         let project = |id: &str| list.projects.iter().find(|p| p.id == id);
@@ -128,11 +160,21 @@ impl App {
             }
             return;
         }
-        let found = (bar || clip.x_range().contains(at.x)).then(|| landing(slots, &held, at.y, joins, leaves)).flatten();
+        let mut found = (bar || clip.x_range().contains(at.x)).then(|| landing(slots, &held, at.y, joins, leaves)).flatten();
+        let mut resting = false;
+        if bar {
+            let over = found.as_ref().filter(|l| l.way == Way::Into).map(|l| slots[l.slot].held.id());
+            resting = over.is_some();
+            if !rested(ui.ctx(), over, at) {
+                found = landing(slots, &held, at.y, false, leaves);
+            }
+        }
+        let grabbed = ui.input(|i| i.pointer.press_origin()).map(|o| (o.x.to_bits(), o.y.to_bits()));
         let mut hint = None;
         if let Some(Landing { slot, way }) = &found {
             let target = &slots[*slot];
-            let painter = ui.painter().with_clip_rect(clip);
+            let mut painter = ui.painter().clone();
+            painter.set_clip_rect(if bar { clip.expand2(egui::vec2(0.0, 4.0)) } else { clip });
             match way {
                 Way::Into => {
                     painter.rect_filled(target.head, 8, p().wash);
@@ -140,10 +182,15 @@ impl App {
                     hint = project(target.held.id()).map(|p| if p.holds_repos { format!("Add to {}", p.name) } else { "Make a project of both".into() });
                 }
                 _ => {
-                    let y = if *way == Way::Before { target.rect.top() - 1.0 } else { target.rect.bottom() + 1.0 };
-                    painter.hline(target.rect.x_range().shrink(8.0), y, Stroke::new(2.0, p().text));
+                    let (gap, inset, width) = if bar { (2.0, 0.0, 3.0) } else { (1.0, 8.0, 2.0) };
+                    let y = if *way == Way::Before { target.rect.top() - gap } else { target.rect.bottom() + gap };
+                    let y = if bar { motion_to(ui.ctx(), egui::Id::new(("bar-line", held.id(), grabbed)), y, 30.0) } else { y };
+                    painter.hline(target.rect.x_range().shrink(inset), y, Stroke::new(width, p().text));
+                    if resting {
+                        hint = Some("Hold to combine".into());
+                    }
                     let parent = project(held.id()).and_then(|p| p.parent.as_deref()).filter(|_| target.within.is_empty());
-                    hint = parent.and_then(project).map(|main| format!("Take out of {}", main.name));
+                    hint = hint.or_else(|| parent.and_then(project).map(|main| format!("Take out of {}", main.name)));
                 }
             }
         }
@@ -152,6 +199,7 @@ impl App {
             return;
         }
         DragAndDrop::clear_payload(ui.ctx());
+        ui.data_mut(|d| d.remove::<Rest>(egui::Id::new(REST)));
         let Some(Landing { slot, way }) = found else { return };
         let target = &slots[slot];
         match &*held {

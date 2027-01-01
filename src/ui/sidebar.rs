@@ -144,7 +144,7 @@ fn guarded_modal(ctx: &egui::Context, id: egui::Id, title: &str, body: &str, ver
 
 pub(super) fn toggle_x(ui: &Ui) -> f32 {
     let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
-    if full || !cfg!(target_os = "macos") { 20.0 } else { 84.0 / ui.ctx().zoom_factor().min(1.0) }
+    if full || !cfg!(target_os = "macos") { 8.0 + BAR_CELL / 2.0 - 12.0 } else { 84.0 / ui.ctx().zoom_factor().min(1.0) }
 }
 
 pub(super) fn under_toggle(ui: &Ui) -> f32 {
@@ -357,6 +357,22 @@ fn bar_cell(ui: &mut Ui, name: &str, on: bool) -> egui::Response {
         ui.painter().rect_stroke(rect, 9, Stroke::new(2.0, p().text), egui::StrokeKind::Inside);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn glide(ui: &mut Ui, id: &str, held: bool, cell: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    let place = ui.cursor().min;
+    let origin = ui.min_rect().top();
+    let key = egui::Id::new(("bar-place", id));
+    let y = match ui.input(|i| i.pointer.interact_pos()).filter(|_| held) {
+        Some(at) => {
+            ui.data_mut(|d| d.insert_temp(key, at.y - BAR_CELL / 2.0 - origin));
+            place.y
+        }
+        None => motion_to(ui.ctx(), key, place.y - origin, 18.0) + origin,
+    };
+    let size = egui::Vec2::splat(BAR_CELL);
+    ui.allocate_exact_size(size, Sense::hover());
+    cell(&mut ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(egui::Rect::from_min_size(egui::pos2(place.x, y), size))))
 }
 
 fn bar_dot(ui: &Ui, cell: egui::Rect, news: News) {
@@ -671,8 +687,8 @@ impl App {
         egui::ScrollArea::vertical().id_salt("project-bar").max_height(height).auto_shrink(true).show(ui, |ui| {
             for proj in list.projects.iter().filter(|proj| !proj.archived && list.main_of(&proj.id) == proj.id) {
                 let on = self.bar.as_deref() == Some(&proj.id);
-                let cell = bar_cell(ui, &proj.name, on);
                 let held = Held::Project(proj.id.clone());
+                let cell = glide(ui, &proj.id, Self::holding(ui.ctx(), &held), |ui| bar_cell(ui, &proj.name, on));
                 let mark = egui::Rect::from_center_size(cell.rect.center(), egui::Vec2::splat(22.0));
                 let art = &mut ui.new_child(egui::UiBuilder::new().max_rect(mark));
                 if Self::holding(ui.ctx(), &held) {
@@ -2162,5 +2178,86 @@ mod tests {
         assert_eq!(app.project.as_deref(), Some(solo.as_str()), "a new thread starts in the project on show");
         core.update(|st| st.projects.iter_mut().find(|p| p.id == solo).unwrap().archived = true);
         assert_eq!(follow(&mut app, &web, None), None, "a removed project shows every project again");
+    }
+
+    #[test]
+    fn the_project_bar_reorders_on_a_drag_and_combines_only_after_a_rest() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.join("data"));
+        let lock = store.lock().unwrap();
+        let core = Core::new(store, || {});
+        let mut app = App::new(core.clone(), lock, Default::default());
+        for name in ["api", "web", "docs"] {
+            let path = dir.0.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            core.open_project(&path.to_string_lossy());
+        }
+        let order = || core.lock().projects.iter().filter(|p| p.parent.is_none()).map(|p| p.name.clone()).collect::<Vec<_>>();
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.05;
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 900.0)));
+            let output = ctx.run_ui(egui::RawInput { screen_rect, time: Some(time), events, ..Default::default() }, |ui| app.sidebar(ui));
+            output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, stroke } if stroke.width == 3.0 => Some(points[0].y),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        let first = app.hot["bar-all"].bottom() + 13.0 + BAR_CELL / 2.0;
+        let cell = |n: usize| egui::pos2(app_bar_x(), first + n as f32 * (BAR_CELL + 4.0));
+        let mut drag = |app: &mut App, from: usize, to: egui::Pos2, rest: usize| {
+            let a = cell(from);
+            frame(app, vec![egui::Event::PointerMoved(a)]);
+            frame(app, vec![press(a, true)]);
+            frame(app, vec![egui::Event::PointerMoved(a + (to - a) / 2.0)]);
+            frame(app, vec![egui::Event::PointerMoved(to)]);
+            for _ in 0..4 + rest {
+                frame(app, vec![]);
+            }
+            let lines = frame(app, vec![]);
+            frame(app, vec![press(to, false)]);
+            for _ in 0..6 {
+                frame(app, vec![]);
+            }
+            lines
+        };
+        let before = order();
+        let moved = |from: usize, to: usize| {
+            let mut names = before.clone();
+            let name = names.remove(from);
+            names.insert(to, name);
+            names
+        };
+        let lines = drag(&mut app, 2, cell(0) - egui::vec2(0.0, 4.0), 0);
+        assert_eq!(lines, [cell(0).y - BAR_CELL / 2.0 - 2.0], "a line shows where it will go");
+        assert_eq!(order(), moved(2, 0), "near the middle of an icon still reorders");
+        let lines = drag(&mut app, 0, cell(2) + egui::vec2(0.0, 4.0), 0);
+        assert_eq!(lines, [cell(2).y + BAR_CELL / 2.0 + 2.0]);
+        assert_eq!(order(), before, "and back to the end");
+        drag(&mut app, 1, cell(1), 20);
+        assert_eq!(order(), before, "dropped on itself nothing changes");
+        assert!(core.lock().projects.iter().all(|p| p.parent.is_none()));
+        let lines = drag(&mut app, 2, cell(0), 20);
+        assert!(lines.is_empty());
+        assert_eq!(core.lock().projects.iter().filter(|p| p.parent.is_some()).count(), 2, "resting on an icon combines the two");
+    }
+
+    fn app_bar_x() -> f32 {
+        8.0 + BAR_CELL / 2.0
+    }
+
+    #[test]
+    fn in_full_screen_the_sidebar_button_lines_up_with_the_projects() {
+        let ctx = egui::Context::default();
+        let mut at = 0.0;
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(input.viewport_id).or_default().fullscreen = Some(true);
+        let _ = ctx.run_ui(input, |ui| at = toggle_x(ui));
+        assert_eq!(at + 12.0, app_bar_x());
     }
 }

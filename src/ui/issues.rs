@@ -36,6 +36,18 @@ pub(super) struct Issues {
     ask: Option<Ask>,
 }
 
+#[cfg(test)]
+impl Issues {
+    pub(super) fn starts(&self, number: u64) -> bool {
+        self.picking.as_ref().is_some_and(|(entry, _)| entry.number == number) && self.ask.is_some()
+    }
+
+    pub(super) fn answer(&mut self, ctx: &egui::Context, picked: Picked) {
+        let (entry, _) = self.picking.take().expect("a pick is being read");
+        self.picking = Some((entry, spawn_job(ctx, move || Ok(picked))));
+    }
+}
+
 pub(super) struct Ask {
     pub(super) pull: crate::git::Pr,
     pub(super) request: String,
@@ -202,7 +214,8 @@ impl App {
     pub(super) fn start_asking(&mut self, ctx: &egui::Context, entry: Entry, ask: Ask) {
         let Some(project) = self.git_project_id() else { return };
         let Some(dir) = self.core.lock().project(&project).map(|p| p.path.clone()) else { return };
-        if !self.core.lock().settings.prefs(self.choice_for(&project).0).enabled {
+        let provider = self.choice_for(&project).0;
+        if !self.core.lock().settings.prefs(provider).enabled {
             self.toast_as(Tone::Warn, "Enable the provider in Settings before sending.");
             return;
         }
@@ -227,7 +240,7 @@ impl App {
             (t.title, t.worktree_pending, t.harness.from) = (picked.title, !here, Some(picked.from));
         });
         let Some(started) = ask.fixing else {
-            self.core.send(&id, &ask.request);
+            self.core.resolve_conflicts(&id, &ask.pull);
             self.toast_as(Tone::Good, "Asked an agent on this branch");
             self.open_thread(project.into(), id);
             return;
@@ -981,7 +994,7 @@ mod tests {
         app.show_project(Some(shown));
         app.draft = "Mine.".into();
         let url = "https://github.com/team/repo/pull/42".to_string();
-        let pull = crate::git::Pr { number: 42, url: url.clone(), head: "abc".into(), branch: "topic".into(), state: "OPEN".into(), ..Default::default() };
+        let pull = crate::git::Pr { number: 42, url: url.clone(), head: "abc".into(), branch: "topic".into(), base: "main".into(), state: "OPEN".into(), ..Default::default() };
         let from = crate::state::BranchFrom { name: "topic".into(), pull: Some(42), fork: false, url };
         let told = Arc::new(Mutex::new(None));
         for findings in [true, false] {
@@ -990,15 +1003,15 @@ mod tests {
             let picked = Picked { title: "Retry".into(), block: "the description".into(), from: from.clone(), here: false };
             app.start_asked(&own, picked, Ask { pull: pull.clone(), request: "Close the file.".into(), fixing });
         }
+        assert!(core.wait_until(std::time::Duration::from_secs(20), |st| st.threads.iter().all(|t| !t.items.is_empty())));
         let st = core.lock();
         let [fix, resolve] = &st.threads[..] else { panic!("{} threads", st.threads.len()) };
         assert_eq!(told.lock().unwrap().as_ref(), Some(&fix.id));
         let guard = crate::state::Fixing { turn: 1, from: Some("abc".into()), ..Default::default() };
         assert_eq!((fix.project.as_str(), fix.harness.pull.number, fix.harness.pull.fixing.as_ref()), (own.as_str(), 42, Some(&guard)));
         assert!(!resolve.fixing() && resolve.project == own && app.thread.as_ref() == Some(&resolve.id));
-        for t in [fix, resolve] {
-            assert!(t.items[0].text.contains("Close the file.") && !t.items[0].text.contains("the description"), "{}", t.items[0].text);
-        }
+        assert!(fix.items[0].text.contains("Close the file.") && !fix.items[0].text.contains("the description"), "{}", fix.items[0].text);
+        assert!(resolve.items[0].kind == Kind::Notice && resolve.items[0].text.starts_with("Could not fetch main"), "{}", resolve.items[0].text);
         assert_eq!(app.draft, "Mine.");
     }
 }

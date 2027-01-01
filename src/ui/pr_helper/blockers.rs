@@ -783,13 +783,13 @@ impl Detail {
             }
             Some(Do::Resolve) => match &fixes.thread {
                 Some(t) => {
-                    app.core.send(&t.id, &resolve_request(&pr.base));
+                    app.core.resolve_conflicts(&t.id, pr);
                     app.toast_as(Tone::Good, "Sent to this branch's thread");
                     if app.thread.as_ref() != Some(&t.id) {
                         app.open_thread(t.project.clone(), t.id.clone());
                     }
                 }
-                None => app.start_asking(ui.ctx(), entry(pull), issues::Ask { pull: pr.clone(), request: resolve_request(&pr.base), fixing: None }),
+                None => app.start_asking(ui.ctx(), entry(pull), issues::Ask { pull: pr.clone(), request: String::new(), fixing: None }),
             },
             Some(Do::Merge) => {
                 self.merge_error = None;

@@ -373,10 +373,6 @@ fn compose_frame() -> Frame {
     Frame::new().stroke(Stroke::new(1.0, p().line)).fill(p().raised).corner_radius(12).inner_margin(Margin::symmetric(10, 8))
 }
 
-fn resolve_request(base: &str) -> String {
-    format!("This branch conflicts with `{base}`. Fetch `origin/{base}`, merge it into this branch and resolve the conflicts, keeping what both sides meant to do. Run the checks that cover the files you touched, then commit the merge. Do not push: I will review it first.")
-}
-
 fn entry(pull: &PullInfo) -> github::Entry {
     let pr = &pull.pr;
     github::Entry { pull: true, number: pr.number, title: pr.title.clone(), tag: String::new(), url: pr.url.clone() }
@@ -3388,6 +3384,14 @@ mod tests {
         has(&click(&mut app, &info, "Approval").0, &["No one has approved", "Ask for a review", "maya"], &["Update"]);
         click(&mut app, &info, "Approval");
 
+        let mut stuck = info.clone();
+        (stuck.pr.conflicting, stuck.pr.checks, stuck.pr.comments) = (true, vec![], vec![]);
+        for (pull, word) in [(&stuck, "Resolve conflicts"), (&info, "Fix all")] {
+            click(&mut app, pull, word);
+            let issues = app.issues.take().unwrap_or_else(|| panic!("{word} started nothing"));
+            assert!(issues.starts(42), "{word}");
+        }
+
         let id = core.new_thread(&project, Provider::Codex, "default", None);
         core.edit(&id, |t| {
             (t.status, t.turn, t.harness.pull.number) = (Status::Running, 1, 42);
@@ -3435,6 +3439,126 @@ mod tests {
         has(&look(&mut app, &info), &["Closed without merging", "Reopen"], &["Merge\n"]);
         info.pr.state = "MERGED".into();
         has(&look(&mut app, &info), &["Merged into main"], &["Reopen"]);
+    }
+
+    fn git(cwd: &str, args: &[&str]) -> String {
+        let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(cwd).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    struct RealPull {
+        app: App,
+        target: Target,
+        info: PullInfo,
+        detail: Detail,
+        ctx: egui::Context,
+        bare: String,
+        seed: String,
+        _dir: Arc<crate::core::tests::TestDir>,
+    }
+
+    impl Drop for RealPull {
+        fn drop(&mut self) {
+            self.app.core.shutdown();
+        }
+    }
+
+    impl RealPull {
+        fn new() -> Self {
+            let dir = crate::core::tests::TestDir::new();
+            std::fs::create_dir_all(dir.0.join("orbit")).unwrap();
+            let at = |name: &str| dir.0.join(name).to_string_lossy().into_owned();
+            let (bare, seed, repo) = (at("orbit/web.git"), at("seed"), at("repo"));
+            git(&at(""), &["init", "-q", "--bare", "-b", "main", &bare]);
+            git(&at(""), &["init", "-q", "-b", "main", &seed]);
+            let core = Core::new(crate::store::Store::open(at("data").into()), || {});
+            let mut app = App::new(core.clone(), core.store.lock().unwrap(), Default::default());
+            app.own_choice = Some((Provider::Claude, "claude-haiku-5-5".into(), String::new()));
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            ctx.all_styles_mut(|s| s.animation_time = 0.0);
+            let mut real = Self { app, target: Target { project: String::new(), cwd: repo.clone(), thread: None }, info: pull(), detail: Detail::default(), ctx, bare, seed, _dir: dir.clone() };
+            real.write("hello", "main");
+            git(&at(""), &["clone", "-q", &real.bare, &repo]);
+            git(&real.seed, &["checkout", "-q", "-b", "topic"]);
+            real.write("hello from BRANCH", "fix/uploads");
+            git(&real.seed, &["checkout", "-q", "main"]);
+            real.write("hello from MAIN", "main");
+            crate::git::pull_worktree_tests::local_github(&repo, &dir.0);
+            let project = core.open_project(&repo);
+            (real.app.project, real.target.project) = (Some(project.clone()), project);
+            let pr = &mut real.info.pr;
+            (pr.url, pr.branch, pr.base) = ("https://github.com/orbit/web/pull/42".into(), "fix/uploads".into(), "main".into());
+            pr.head = git(&real.bare, &["rev-parse", "fix/uploads"]);
+            (real.info.mine, real.info.standing.can_write) = (true, true);
+            real
+        }
+
+        fn write(&self, text: &str, to: &str) {
+            std::fs::write(std::path::Path::new(&self.seed).join("greeting.txt"), text).unwrap();
+            git(&self.seed, &["add", "."]);
+            git(&self.seed, &["commit", "-q", "-m", text]);
+            git(&self.seed, &["push", "-q", &self.bare, &format!("HEAD:{to}")]);
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+            let Self { app, target, info, detail, ctx, .. } = self;
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 900.0))), events, ..Default::default() };
+            let out = ctx.run_ui(input, |ui| {
+                detail.head(ui, app, target, &Arc::new(info.clone()), &Session::default());
+                app.issues_ui(ui.ctx());
+            });
+            out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_string(), t.pos + t.galley.size() / 2.0)) } else { None }).collect()
+        }
+
+        fn click(&mut self, word: &str) {
+            let words = self.frame(vec![]);
+            let pos = words.iter().find(|(text, _)| text == word).unwrap_or_else(|| panic!("no {word} in {words:?}")).1;
+            let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            for event in [egui::Event::PointerMoved(pos), press(true), press(false)] {
+                self.frame(vec![event]);
+            }
+        }
+
+        fn until(&mut self, what: &str, seconds: u64, done: impl Fn(&Thread) -> bool) -> Thread {
+            let deadline = Instant::now() + std::time::Duration::from_secs(seconds);
+            loop {
+                let first = self.app.core.lock().threads.first().cloned();
+                if let Some(t) = first.as_ref().filter(|t| done(t)) {
+                    println!("{what}: {:#?}", t.items.iter().map(|i| format!("{:?} {} | {}", i.kind, i.text, i.detail.chars().take(160).collect::<String>())).collect::<Vec<_>>());
+                    return t.clone();
+                }
+                assert!(Instant::now() < deadline, "{what}: {:?}", first.map(|t| (t.status, t.items.into_iter().map(|i| i.text).collect::<Vec<_>>())));
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                self.frame(vec![]);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn e2e_claude_resolves_conflicts_from_the_button_with_and_without_a_thread() {
+        let mut real = RealPull::new();
+        real.info.pr.conflicting = true;
+        for (turn, word) in [(1, "MAIN"), (2, "AGAIN")] {
+            if turn == 2 {
+                real.write("hello from MAIN, AGAIN", "main");
+            }
+            real.click("Resolve conflicts");
+            if let Some(issues) = &mut real.app.issues {
+                let from = crate::state::BranchFrom { name: "fix/uploads".into(), pull: Some(42), fork: false, url: real.info.pr.url.clone() };
+                issues.answer(&real.ctx, github::Picked { title: "Greet".into(), block: String::new(), from, here: false });
+            }
+            let t = real.until("resolved", 240, |t| t.turn == turn && t.status == crate::state::Status::Idle);
+            assert_eq!((real.app.core.lock().threads.len(), real.app.thread.as_ref()), (1, Some(&t.id)));
+            let copy = t.cwd.clone().unwrap();
+            let text = std::fs::read_to_string(std::path::Path::new(&copy).join("greeting.txt")).unwrap();
+            assert!(text.contains("BRANCH") && text.contains(word) && !text.contains("<<<<"), "{text}");
+            assert_eq!(git(&copy, &["status", "--porcelain"]), "");
+            git(&copy, &["merge-base", "--is-ancestor", &git(&real.seed, &["rev-parse", "main"]), "HEAD"]);
+            assert_eq!(git(&real.bare, &["rev-parse", "fix/uploads"]), real.info.pr.head, "only the person pushes");
+        }
     }
 
     #[test]

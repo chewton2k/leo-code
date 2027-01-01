@@ -1518,6 +1518,14 @@ pub fn add_pull_worktree(repo: &str, name: &str, from: &crate::state::BranchFrom
     Ok((path, branch.to_string()))
 }
 
+pub fn fetch_base(repo: &str, pr: &Pr) -> Result<String, String> {
+    let base = &pr.base;
+    git_timed(repo, &["check-ref-format", "--branch", base], READ_TIMEOUT).map_err(|_| format!("{base:?} is not a usable branch name"))?;
+    let remote = remote_of(repo, &pr.url, "(fetch)")?;
+    git(repo, &["fetch", &remote, &format!("+refs/heads/{base}:refs/remotes/{remote}/{base}")])?;
+    Ok(format!("{remote}/{base}"))
+}
+
 const BRANCH: &str = "leo-branch";
 
 fn record_branch(repo: &str, path: &str, branch: &str) -> Result<(), String> {
@@ -2906,6 +2914,14 @@ pub(crate) mod pull_worktree_tests {
         run(&seed, &["push", "-q", &bare, "HEAD:fix/uploads", "HEAD:refs/pull/42/head"]);
         let fix = run(&seed, &["rev-parse", "HEAD"]);
         let from = |name: &str, fork| BranchFrom { name: name.into(), pull: Some(42), fork, url: "https://github.com/orbit/web/pull/42".into() };
+
+        let pr = Pr { base: "main".into(), url: from("", false).url, ..Default::default() };
+        run(&seed, &["push", "-q", &bare, "HEAD~1:refs/heads/next"]);
+        assert_eq!(fetch_base(&repo, &Pr { base: "next".into(), ..pr.clone() }).as_deref(), Ok("origin/next"));
+        assert_eq!(run(&repo, &["rev-parse", "origin/next"]), run(&seed, &["rev-parse", "HEAD~1"]));
+        for wrong in [Pr { base: "--all".into(), ..pr.clone() }, Pr { base: "gone".into(), ..pr.clone() }, Pr { url: "https://github.com/else/web/pull/1".into(), ..pr }] {
+            assert!(fetch_base(&repo, &wrong).is_err(), "{wrong:?}");
+        }
 
         let (path, branch) = add_pull_worktree(&repo, "pr-42", &from("fix/uploads", false)).unwrap();
         assert_eq!((branch.as_str(), run(&path, &["rev-parse", "HEAD"])), ("fix/uploads", fix.clone()));

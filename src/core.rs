@@ -838,8 +838,21 @@ impl Core {
         std::mem::take(&mut self.steer_notes.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    #[track_caller]
     pub fn lock(&self) -> MutexGuard<'_, State> {
+        #[cfg(debug_assertions)]
+        self.expect_unlocked();
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(debug_assertions)]
+    #[track_caller]
+    fn expect_unlocked(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(self.state.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+            assert!(Instant::now() < deadline, "the state stayed locked for 5 seconds: does this thread already hold it?");
+            std::thread::sleep(Duration::from_micros(200));
+        }
     }
 
     /// Changes with every `update`, so a view of the state can be kept until it does.

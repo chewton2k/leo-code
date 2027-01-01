@@ -18,6 +18,18 @@ pub(super) fn motion_linear(ctx: &egui::Context, id: egui::Id, target: bool, dur
     ctx.animate_bool_with_time(id, target, duration)
 }
 
+pub(super) fn motion_to(ctx: &egui::Context, id: egui::Id, target: f32, speed: f32) -> f32 {
+    let from = ctx.data(|d| d.get_temp::<f32>(id)).unwrap_or(target);
+    let step = 1.0 - (-speed * ctx.input(|i| i.stable_dt).min(0.05)).exp();
+    let still = ctx.global_style().animation_time == 0.0 || (target - from).abs() < 0.5;
+    let now = if still { target } else { egui::lerp(from..=target, step) };
+    if !still {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(id, now));
+    now
+}
+
 /// Opacity/motion progress (0..=1) for a short entrance animation; respects `reduce_motion` and stops repainting once settled.
 pub fn reveal(ctx: &egui::Context, started: Instant, duration: f32) -> f32 {
     if ctx.global_style().animation_time == 0.0 || duration <= 0.0 {
