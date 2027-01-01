@@ -88,6 +88,7 @@ fn file_mark(name: &str) -> (&'static str, Color32) {
 const TAB_WIDTH: f32 = 44.0;
 const TAB_SNUG: f32 = 30.0;
 const TAB_MIN: f32 = 24.0;
+const BESIDE_TITLE: f32 = 176.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileSig {
@@ -143,6 +144,7 @@ pub(super) enum RightTab {
     Agents,
     Pulls,
     SideChat,
+    Beside,
 }
 
 impl RightTab {
@@ -166,6 +168,7 @@ impl RightTab {
             Self::Agents => ("Agents", icon::ROBOT, "tab-agents"),
             Self::Pulls => ("Pull requests", icon::GIT_PULL_REQUEST, "tab-pulls"),
             Self::SideChat => ("Side chat", icon::CHAT_CIRCLE, "tab-side-chat"),
+            Self::Beside => ("Chat beside", icon::CHATS, "tab-beside"),
         }
     }
 }
@@ -253,7 +256,7 @@ fn faint_folder(ui: &mut Ui, path: &str) {
 #[derive(Default)]
 pub(super) struct CodeEditor {
     pub(super) tab: RightTab,
-    opened: Vec<RightTab>,
+    pub(super) opened: Vec<RightTab>,
     pub(super) expanded: bool,
     tree_hidden: bool,
     files_hidden: bool,
@@ -2181,6 +2184,11 @@ impl App {
     }
 
     fn tab_title(&self, ui: &Ui, surface: RightTab) -> std::sync::Arc<egui::Galley> {
+        if let Some((title, _)) = self.beside_tab().filter(|_| surface == RightTab::Beside) {
+            let mut job = egui::text::LayoutJob::simple_singleline(title, medium(12.5), p().text);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(BESIDE_TITLE);
+            return ui.painter().layout_job(job);
+        }
         let label = match surface {
             RightTab::GitHistory => "Git",
             RightTab::SideChat => "Chat",
@@ -2209,8 +2217,11 @@ impl App {
                 let spare = strip - (self.tabs_width(ui, 0.0));
                 let narrow = (spare / others).floor().clamp(TAB_MIN, TAB_WIDTH);
                 let outside = self.no_project();
+                let beside = self.beside_tab();
                 for &surface in self.editor.opened.iter().filter(|surface| !outside || !surface.of_project()) {
                     let (name, glyph, hot) = surface.describe();
+                    let beside = beside.as_ref().filter(|_| surface == RightTab::Beside);
+                    let name = beside.map_or(name, |(title, _)| title.as_str());
                     let selected = self.editor.tab == surface;
                     let attention = surface == RightTab::Code && self.editor.has_attention();
                     let title = selected.then(|| self.tab_title(ui, surface));
@@ -2232,7 +2243,11 @@ impl App {
                     }
                     let ink = if attention { p().danger } else if selected { p().text } else { p().muted };
                     let centre = if selected { body.left_center() + egui::vec2(16.0, 0.0) } else { rect.center() };
-                    ui.painter().text(centre, egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(15.0), ink);
+                    if let Some((_, art)) = beside.filter(|(_, art)| sprites::has(art)) {
+                        sprites::paint(ui, egui::Rect::from_center_size(centre, egui::Vec2::splat(16.0)), art, sprites::Pose::Still);
+                    } else {
+                        ui.painter().text(centre, egui::Align2::CENTER_CENTER, glyph, crate::theme::icon_font(15.0), ink);
+                    }
                     if let Some(title) = title {
                         let at = egui::pos2(centre.x + 14.0, centre.y - title.size().y / 2.0);
                         ui.painter().galley(at, title, p().text);
@@ -2276,6 +2291,9 @@ impl App {
             }
         });
         if let Some(surface) = close {
+            if surface == RightTab::Beside {
+                self.beside = None;
+            }
             self.close_surface(surface);
             if self.editor.opened.is_empty() {
                 self.set_panel(false);
@@ -2420,6 +2438,11 @@ impl App {
             RightTab::SideChat => {
                 self.changes = changes;
                 self.side_chat_content(ui);
+                return;
+            }
+            RightTab::Beside => {
+                self.changes = changes;
+                self.beside_content(ui);
                 return;
             }
             RightTab::Agents | RightTab::Pulls => {

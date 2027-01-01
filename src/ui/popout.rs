@@ -142,8 +142,23 @@ impl App {
         self.popout.is_some()
     }
 
-    pub(super) fn popout_draft_mark(&self) -> Option<(&String, &Pastes)> {
-        self.popout.as_ref().and_then(|popout| self.draft_for(&popout.thread))
+    fn other_chats(&self) -> [Option<&str>; 2] {
+        [self.popout.as_ref().map(|popout| popout.thread.as_str()), self.beside.as_ref().map(|beside| beside.thread.as_str())]
+    }
+
+    pub(super) fn other_drafts(&self) -> [Option<(&String, &Pastes)>; 2] {
+        self.other_chats().map(|id| self.draft_for(id?))
+    }
+
+    pub(super) fn keep_loaded(&self) {
+        self.core.set_kept(self.other_chats().into_iter().flatten().map(str::to_owned).collect());
+    }
+
+    pub(super) fn read_turn(&mut self, id: &str, turn: u64) {
+        if self.seen_turn.get(id) != Some(&turn) {
+            self.seen_turn.insert(id.to_owned(), turn);
+            self.clear_unread(id);
+        }
     }
 
     pub(super) fn pop_out(&mut self, ctx: &egui::Context, id: &str) {
@@ -177,7 +192,6 @@ impl App {
     pub(super) fn put_popout_away(&mut self) {
         self.take_popout_draft();
         let Some(popout) = self.popout.take() else { return };
-        self.core.set_kept(vec![]);
         let settings = self.core.lock().settings.clone();
         if popout.moved_to.is_some() && popout.moved_to != settings.popout_pos {
             self.core.save_settings(Settings { popout_pos: popout.moved_to, ..settings });
@@ -279,10 +293,8 @@ impl App {
             return;
         };
         self.load_transcript(ctx, &id);
-        self.core.set_kept(vec![id.clone()]);
-        if rests && self.popout.as_ref().is_some_and(|popout| popout.focused && popout.visible) && self.seen_turn.get(&id) != Some(&turn) {
-            self.seen_turn.insert(id.clone(), turn);
-            self.clear_unread(&id);
+        if rests && self.popout.as_ref().is_some_and(|popout| popout.focused && popout.visible) {
+            self.read_turn(&id, turn);
         }
         self.tick_drafts(ctx);
         let Some(popout) = &mut self.popout else { return };
@@ -357,8 +369,21 @@ impl App {
             let (draft, pastes) = self.drafts.remove(&owner).unwrap_or_default();
             (std::mem::replace(&mut self.draft, draft), std::mem::replace(&mut self.pastes, pastes), std::mem::replace(&mut self.draft_owner, owner.clone()))
         });
+        let side_chips = self.side_drafts.remove(id).unwrap_or_default();
+        let side = (
+            std::mem::replace(&mut self.side_draft, side_chips.0),
+            std::mem::replace(&mut self.side_pastes, side_chips.1),
+            std::mem::replace(&mut self.side_draft_owner, owner.clone()),
+            self.side_choice.take(),
+        );
         (self.project, self.thread, self.composing) = (Some(project), owner.clone(), false);
         run(self);
+        let text = std::mem::replace(&mut self.side_draft, side.0);
+        let chips = std::mem::replace(&mut self.side_pastes, side.1);
+        if let Some(to) = std::mem::replace(&mut self.side_draft_owner, side.2).filter(|_| !text.is_empty()) {
+            self.side_drafts.insert(to, (text, chips));
+        }
+        self.side_choice = side.3;
         let went = (self.thread != owner).then(|| self.view());
         if let Some((draft, pastes, draft_owner)) = held {
             let (text, chips, to) = (std::mem::replace(&mut self.draft, draft), std::mem::replace(&mut self.pastes, pastes), std::mem::replace(&mut self.draft_owner, draft_owner));
@@ -377,7 +402,7 @@ impl App {
     }
 }
 
-enum Line {
+pub(super) enum Line {
     Needs,
     Failed(String),
     Working(String),
@@ -412,16 +437,18 @@ fn step_of(t: &Thread) -> String {
     tool.map_or_else(|| "Working".into(), |tool| super::thread::working_step(tool.text.lines().next().unwrap_or("")))
 }
 
-fn look_at(st: &State, id: &str) -> Option<Seen> {
-    let t = st.thread(id)?;
+fn asker_of<'a>(st: &'a State, t: &'a Thread) -> &'a Thread {
     let own = composer::pending_approval(t).is_some() || composer::pending_question(t).is_some();
-    let asker = if own { t } else { st.asking_worker(id).unwrap_or(t) };
-    let question = (asker.status == Status::WaitingApproval).then(|| composer::pending_question(asker)).flatten();
-    let question = question.and_then(|(_, asked)| asked.first().map(|first| first.question.clone()));
-    let asks = composer::pending_approval(asker).filter(|_| question.is_none()).map(|item| (asker.list_entry(), item.clone()));
-    let mine = t.items.iter().rposition(|item| item.kind == Kind::User && item.detail != crate::core::AUTO_DETAIL);
-    let reply = t.items.iter().rposition(|item| item.kind == Kind::Assistant && !item.text.trim().is_empty());
-    let line = if asker.status == Status::WaitingApproval {
+    if own { t } else { st.asking_worker(&t.id).unwrap_or(t) }
+}
+
+pub(super) fn line_of(st: &State, t: &Thread) -> Line {
+    let spoke = |item: &Item| match item.kind {
+        Kind::User => item.detail != crate::core::AUTO_DETAIL,
+        Kind::Assistant => !item.text.trim().is_empty(),
+        _ => false,
+    };
+    if asker_of(st, t).status == Status::WaitingApproval {
         Line::Needs
     } else if t.status == Status::Failed {
         let why = composer::failure_notice(t).and_then(|notice| notice.text.lines().next()).unwrap_or("Stopped with an error");
@@ -430,16 +457,26 @@ fn look_at(st: &State, id: &str) -> Option<Seen> {
         Line::Working(step_of(t))
     } else if t.status == Status::Cancelled || t.last_turn_stopped {
         Line::Quiet("Stopped")
-    } else if mine.is_none() && reply.is_none() && t.final_text.is_none() && t.turn == 0 {
+    } else if t.turn == 0 && t.final_text.is_none() && !t.items.iter().any(spoke) {
         Line::Quiet("No messages yet")
     } else {
         Line::Quiet("Finished")
-    };
+    }
+}
+
+fn look_at(st: &State, id: &str) -> Option<Seen> {
+    let t = st.thread(id)?;
+    let asker = asker_of(st, t);
+    let question = (asker.status == Status::WaitingApproval).then(|| composer::pending_question(asker)).flatten();
+    let question = question.and_then(|(_, asked)| asked.first().map(|first| first.question.clone()));
+    let asks = composer::pending_approval(asker).filter(|_| question.is_none()).map(|item| (asker.list_entry(), item.clone()));
+    let mine = t.items.iter().rposition(|item| item.kind == Kind::User && item.detail != crate::core::AUTO_DETAIL);
+    let reply = t.items.iter().rposition(|item| item.kind == Kind::Assistant && !item.text.trim().is_empty());
     Some(Seen {
         title: crate::github::one_line(&t.title, 200),
         face: face(t),
         provider: t.provider,
-        line,
+        line: line_of(st, t),
         mine: mine.map(|at| composer::fold_data(&t.items[at].text, &mut Pastes::new())),
         reply: reply.map(|at| t.items[at].text.clone()).or_else(|| t.final_text.clone().filter(|_| !t.loaded)),
         mine_last: mine > reply,
@@ -513,19 +550,21 @@ fn status(ui: &mut Ui, line: &Line, asks: &mut Vec<Ask>) {
         if matches!(line, Line::Needs | Line::Failed(_)) && ui.add(secondary_button("Open")).on_hover_text("Open in Leo").clicked() {
             asks.push(Ask::Open);
         }
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            let (words, color) = match line {
-                Line::Needs => ("Needs you", p().warn),
-                Line::Failed(why) => (why.as_str(), p().bad),
-                Line::Working(step) => {
-                    blot(ui, 12.0, p().running);
-                    (step.as_str(), p().running)
-                }
-                Line::Quiet(words) => (*words, p().faint),
-            };
-            ui.add(egui::Label::new(RichText::new(words).color(color)).truncate());
-        });
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| line_words(ui, line));
     });
+}
+
+pub(super) fn line_words(ui: &mut Ui, line: &Line) {
+    let (words, color) = match line {
+        Line::Needs => ("Needs you", p().warn),
+        Line::Failed(why) => (why.as_str(), p().bad),
+        Line::Working(step) => {
+            blot(ui, 12.0, p().running);
+            (step.as_str(), p().running)
+        }
+        Line::Quiet(words) => (*words, p().faint),
+    };
+    ui.add(egui::Label::new(RichText::new(words).color(color)).truncate());
 }
 
 fn words(ui: &mut Ui, core: &Arc<Core>, id: &str, seen: &Seen, md: &mut egui_commonmark::CommonMarkCache) {

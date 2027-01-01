@@ -113,7 +113,7 @@ impl App {
     pub(super) fn left_off<'a>(&'a self, t: &'a Thread) -> Option<&'a str> {
         let reading = self.visit.thread.as_ref() == Some(&t.id);
         let after = if reading { self.visit.after.as_deref() } else { t.read_to.as_deref() };
-        after.filter(|_| marks(t) && !self.in_side_chat)
+        after.filter(|_| marks(t) && !self.in_side_chat && !self.in_beside)
     }
 
     pub(super) fn first_new<'a>(&self, t: &'a Thread, after: &str) -> Option<&'a str> {

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 mod agents;
 pub(crate) use agents::{activity as agent_activity, classify as agent_classify};
 mod avatar;
+mod beside;
 pub(crate) use avatar::find as project_icon;
 use avatar::{login_face, person};
 mod captains;
@@ -364,6 +365,8 @@ pub struct App {
     rule_offers: HashMap<String, thread::RuleOffer>,
     nav: nav::Nav,
     popout: Option<popout::Popout>,
+    beside: Option<beside::Beside>,
+    in_beside: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -653,6 +656,8 @@ impl App {
             hot: Default::default(),
             diag: Default::default(),
             popout: None,
+            beside: None,
+            in_beside: false,
         };
         match app.editor.restore_recovery(&app.core.store) {
             Ok(files) if !files.is_empty() => app.toast_as(Tone::Good, format!("Recovered editor drafts for {}", files.join(", "))),
@@ -799,7 +804,7 @@ impl App {
     }
 
     fn showing(&self, id: &str) -> bool {
-        self.popped(id) || self.thread_view_visible() && (self.thread.as_deref() == Some(id) || self.side_chat_on_screen().as_deref() == Some(id))
+        self.popped(id) || self.thread_view_visible() && (self.thread.as_deref() == Some(id) || self.side_chat_on_screen().as_deref() == Some(id) || self.beside_on_screen() == Some(id))
     }
 
     fn clear_unread(&self, thread: &str) {
@@ -1239,7 +1244,7 @@ impl App {
             }
             return false;
         }
-        if self.remote_approval_shortcut(ui) || self.approval_shortcut(ui) {
+        if self.remote_approval_shortcut(ui) || self.beside_shortcut(ui) || self.approval_shortcut(ui) {
             return false;
         }
         if self.keys.consume(ctx, Action::Sidebar) {
@@ -1805,6 +1810,7 @@ impl eframe::App for App {
         }
         self.open_clicked_notification(ctx);
         self.run_popout(ctx);
+        self.keep_loaded();
         let (front, seen) = ctx.input(|i| (i.viewport().focused.unwrap_or(true), i.viewport().visible() != Some(false)));
         let in_use = self.in_use(front);
         let acted = self.acted_in_popout() | ctx.input(|i| !i.events.is_empty());
@@ -1891,6 +1897,7 @@ impl eframe::App for App {
         self.sidebar(ui);
         self.hold_view(&ctx);
         self.sync_draft();
+        let stop_shortcut = self.follow_beside(&ctx, stop_shortcut);
         let bare = self.on_page(Overview::History) || self.compare.is_some() || self.captain_form.is_some() || self.review_page.is_some();
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let sidebar_shown = ctx.animate_bool_responsive(egui::Id::new("sidebar").with("animation"), !self.sidebar_hidden);
@@ -1969,7 +1976,9 @@ impl eframe::App for App {
                     sky::paint(ui, full, &background, &background_strength, reading);
                 }
                 self.side.card = card;
+                let held = self.beside_active().then(|| beside::hold_keys(&ctx));
                 self.main(ui, stop_shortcut);
+                beside::give_back(&ctx, held);
             }
         }).response.rect;
         let overlay_slide = ctx.animate_bool_responsive(

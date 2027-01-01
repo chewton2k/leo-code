@@ -1354,7 +1354,7 @@ impl App {
 
     pub(super) fn approval_shortcut(&self, ui: &Ui) -> bool {
         let ctx = ui.ctx();
-        let Some((key, modifiers)) = approval_key(ui) else { return false };
+        let Some((key, modifiers)) = approval_key(ui).filter(|_| self.in_beside == self.beside_active()) else { return false };
         let Some(thread) = self.thread.as_deref() else { return false };
         let edit = draft_id().with(thread);
         if !self.draft.is_empty() || has_images(self.draft_key()) || self.links.contains_key(thread) || PASTING.load(Relaxed) > 0
@@ -1374,10 +1374,10 @@ impl App {
         let ctx = ui.ctx();
         self.page_open() || self.show_settings || self.issues.is_some() || self.import.is_some()
             || self.usage_window.is_some() || self.selection_bar.is_some() || self.review.confirm.is_some()
-            || self.terminal_focused() || self.opening.is_some() || self.editor.expanded && self.show_changes
+            || self.terminal_focused() || self.opening.is_some() || !self.in_beside && self.editor.expanded && self.show_changes
             || self.escape_text_edit.is_some_and(|id| id != edit) || ctx.memory(|m| m.focused().is_some_and(|id| id != edit))
             || egui::Popup::is_any_open(ctx) || menu_open(ctx) || self.sidebar_wants_escape(ctx)
-            || ctx.memory(|m| m.top_modal_layer().is_some()) || self.show_changes && ctx.viewport_rect().width() < changes::OVERLAY_BELOW
+            || ctx.memory(|m| m.top_modal_layer().is_some()) || !self.in_beside && self.show_changes && ctx.viewport_rect().width() < changes::OVERLAY_BELOW
             || ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new("lineage-open-id")).and_then(|id| d.get_temp::<bool>(id)).unwrap_or(false))
             || ui.input(|i| !i.raw.dropped_files.is_empty() || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::Text(_))))
     }
@@ -1526,7 +1526,7 @@ impl App {
                 let outside = self.no_project();
                 let edit = egui::TextEdit::multiline(&mut self.draft)
                     .id(edit_id)
-                    .hint_text(RichText::new(if suggestion.is_some() { "" } else if linked { "Or say what you want done" } else if outside { "Ask anything" } else { "Describe the task, / for skills, @ for files" }).font(writing(14.0)).color(p().faint))
+                    .hint_text(RichText::new(if suggestion.is_some() { "" } else if linked { "Or say what you want done" } else if self.in_beside { "Message this thread" } else if outside { "Ask anything" } else { "Describe the task, / for skills, @ for files" }).font(writing(14.0)).color(p().faint))
                     .font(writing(14.0))
                     .layouter(&mut layouter)
                     .desired_rows(2)

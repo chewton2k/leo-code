@@ -40,15 +40,15 @@ pub(super) struct Find {
 
 const FIND_EDIT: &str = "thread-find-edit";
 /// Temp data: (item id, frames spent scrolling) while a match is being scrolled to.
-const FIND_JUMP: &str = "thread-find-jump";
+pub(super) const FIND_JUMP: &str = "thread-find-jump";
 const READING: &str = "thread-reading";
-const SCROLL_SHIFT: &str = "transcript-scroll-shift";
+pub(super) const SCROLL_SHIFT: &str = "transcript-scroll-shift";
 /// Temp data: true from opening a thread until its first frame has settled.
 const SETTLING: &str = "transcript-settling";
 const OPEN_AT_LAST: &str = "transcript-open-at-last";
-const SCROLL_STUCK: &str = "transcript-stuck-to-end";
+pub(super) const SCROLL_STUCK: &str = "transcript-stuck-to-end";
 /// Temp data: (item id, time) of the match to flash.
-const FIND_HIT: &str = "thread-find-hit";
+pub(super) const FIND_HIT: &str = "thread-find-hit";
 pub(super) const FIND_FLASH: f64 = 1.5;
 const HIGHLIGHT_CAP: usize = 20_000;
 #[cfg(test)]
@@ -1180,7 +1180,7 @@ impl App {
         });
     }
 
-    fn rule_offer_card(&mut self, ui: &mut Ui, thread: Option<&Thread>) {
+    pub(super) fn rule_offer_card(&mut self, ui: &mut Ui, thread: Option<&Thread>) {
         let Some(t) = thread else { return };
         if t.is_worker() || t.walled || t.fixing() || t.project.is_empty() {
             return;
@@ -3115,6 +3115,7 @@ impl App {
         }
         let keys = answer.is_none()
             && !self.in_side_chat
+            && self.in_beside == self.beside_active()
             && !self.links.contains_key(&t.id)
             && self.draft.is_empty()
             && !composer::has_images(self.draft_key())
