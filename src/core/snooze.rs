@@ -55,7 +55,7 @@ impl State {
         !t.archived && self.project(&t.project).is_some() && t.parent.is_none() && !t.is_side_chat() && !Self::is_captain_lead(t)
     }
 
-    fn attempts(&self, id: &str) -> Vec<String> {
+    pub(super) fn attempts(&self, id: &str) -> Vec<String> {
         let pair = self.thread(id).and_then(|t| t.pair.as_deref());
         self.threads.iter().filter(|t| t.id == id || pair.is_some() && t.pair.as_deref() == pair).map(|t| t.id.clone()).collect()
     }

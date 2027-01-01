@@ -6,13 +6,14 @@ use std::path::Path;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Held {
     Project(String),
+    Folder(String),
     Thread(String),
 }
 
 impl Held {
     fn id(&self) -> &str {
         match self {
-            Self::Project(id) | Self::Thread(id) => id,
+            Self::Project(id) | Self::Folder(id) | Self::Thread(id) => id,
         }
     }
 }
@@ -112,6 +113,31 @@ fn landing(slots: &[Slot], held: &Held, y: f32, joins: bool, leaves: bool) -> Op
     (!own || near(s) > 0.0 || y < s.head.center().y).then(|| if own && y < s.head.center().y { Landing { slot, way: Way::Before } } else { beside(slot) })
 }
 
+struct Filing<'a> {
+    folder: Option<&'a str>,
+    head: Rect,
+    hint: String,
+}
+
+fn filing<'a>(slots: &'a [Slot], list: &SidebarList, thread: &str, at: egui::Pos2) -> Option<Filing<'a>> {
+    let t = list.get(thread).filter(|t| !t.pinned)?;
+    let project = over(slots, at, false).filter(|s| s.held.id() == t.project)?;
+    let own = list.home(t);
+    let under = slots.iter().find(|s| matches!(s.held, Held::Folder(_)) && s.rect.y_range().expand(2.0).contains(at.y));
+    if let Some(slot) = under {
+        let folder = list.folders.iter().find(|f| f.id == slot.held.id() && own.is_none_or(|own| own.id != f.id))?;
+        return Some(Filing { folder: Some(slot.held.id()), head: slot.head, hint: format!("Add to {}", folder.name) });
+    }
+    let pinned = format!("{}/true", t.project);
+    let own = own.filter(|_| !slots.iter().any(|s| s.within == pinned && s.rect.y_range().contains(at.y)))?;
+    Some(Filing { folder: None, head: project.head, hint: format!("Take out of {}", own.name) })
+}
+
+fn outline(painter: &egui::Painter, head: Rect) {
+    painter.rect_filled(head, 8, p().wash);
+    painter.rect_stroke(head, 8, Stroke::new(1.5, p().text), egui::StrokeKind::Inside);
+}
+
 fn folder_spot(slots: &[Slot], y: f32) -> Option<(usize, bool)> {
     let before = level(slots, "", true).find(|(_, s)| y < s.rect.top() + (s.rect.height() / 2.0).min(60.0));
     before.map(|(at, _)| (at, false)).or_else(|| level(slots, "", true).last().map(|(at, _)| (at, true)))
@@ -161,8 +187,7 @@ impl App {
         };
         let spot = folder_spot(slots, at.y);
         if let Some(own) = own {
-            ui.painter().rect_filled(own.head, 8, p().wash);
-            ui.painter().rect_stroke(own.head, 8, Stroke::new(1.5, p().text), egui::StrokeKind::Inside);
+            outline(ui.painter(), own.head);
         } else {
             let (x, y) = match spot {
                 Some((at, after)) => (slots[at].rect.x_range(), if after { slots[at].rect.bottom() + 2.0 } else { slots[at].rect.top() - 2.0 }),
@@ -211,19 +236,37 @@ impl App {
                 let st = self.core.lock();
                 st.project(id).map_or((false, false), |p| (!p.holds_repos && p.parent.is_none(), st.may_leave(p)))
             }
-            Held::Thread(_) => (false, false),
+            Held::Folder(_) | Held::Thread(_) => (false, false),
         };
         let clip = ui.clip_rect();
         scroll_near_edge(ui, clip, at.y);
         if let Held::Thread(id) = &*held
-            && (bar || clip.contains(at))
-            && let Some(target) = over(slots, at, bar)
-            && list.threads.iter().any(|t| t.id == *id && t.project != target.held.id())
+            && !bar && clip.contains(at)
+            && let Some(Filing { folder, head, hint }) = filing(slots, list, id, at)
         {
-            self.held_card(ui.ctx(), &held, list, at, Some("Threads stay in their project".into()));
+            outline(ui.painter(), head);
+            self.held_card(ui.ctx(), &held, list, at, Some(hint));
             if ui.input(|i| i.pointer.any_released()) {
                 DragAndDrop::clear_payload(ui.ctx());
-                self.toast("Threads stay in their project. Right-click to move one.");
+                if let Some(t) = list.get(id) {
+                    self.file_thread(t, folder);
+                }
+            }
+            return;
+        }
+        let home = match &*held {
+            Held::Project(_) => None,
+            Held::Folder(id) => list.folders.iter().find(|f| f.id == *id).map(|f| (&f.project, "Folders stay in their project", "")),
+            Held::Thread(id) => list.get(id).map(|t| (&t.project, "Threads stay in their project", ". Right-click to move one.")),
+        };
+        if let Some((home, stays, how)) = home
+            && (bar || clip.contains(at))
+            && over(slots, at, bar).is_some_and(|target| target.held.id() != home)
+        {
+            self.held_card(ui.ctx(), &held, list, at, Some(stays.into()));
+            if ui.input(|i| i.pointer.any_released()) {
+                DragAndDrop::clear_payload(ui.ctx());
+                self.toast(format!("{stays}{how}"));
             }
             return;
         }
@@ -244,8 +287,7 @@ impl App {
             painter.set_clip_rect(if bar { clip.expand2(egui::vec2(0.0, 4.0)) } else { clip });
             match way {
                 Way::Into => {
-                    painter.rect_filled(target.head, 8, p().wash);
-                    painter.rect_stroke(target.head, 8, Stroke::new(1.5, p().text), egui::StrokeKind::Inside);
+                    outline(&painter, target.head);
                     hint = project(target.held.id()).map(|p| if p.holds_repos { format!("Add to {}", p.name) } else { "Make a project of both".into() });
                 }
                 _ => {
@@ -271,6 +313,7 @@ impl App {
         let target = &slots[slot];
         match &*held {
             Held::Thread(id) => self.place_thread(id, target.held.id(), way == Way::After, list),
+            Held::Folder(id) => self.core.move_folder(id, target.held.id(), way == Way::After),
             Held::Project(id) if way == Way::Into => {
                 let made = !project(target.held.id()).is_some_and(|p| p.holds_repos);
                 match self.core.combine_projects(id, target.held.id()) {
@@ -455,6 +498,7 @@ impl App {
     fn held_card(&mut self, ctx: &egui::Context, held: &Held, list: &SidebarList, at: egui::Pos2, hint: Option<String>) {
         let title = match held {
             Held::Project(id) => list.projects.iter().find(|p| p.id == *id).map(|p| p.name.clone()),
+            Held::Folder(id) => list.folders.iter().find(|f| f.id == *id).map(|f| f.name.clone()),
             Held::Thread(id) => list.threads.iter().find(|t| t.id == *id).map(|t| t.title.clone()),
         };
         let Some(title) = title else { return };
@@ -467,6 +511,9 @@ impl App {
                             if let Some(project) = list.projects.iter().find(|p| p.id == *id) {
                                 self.project_badge(ui, project, 16.0, Sense::hover());
                             }
+                        }
+                        Held::Folder(_) => {
+                            ui.label(ico(icon::FOLDER_SIMPLE).color(p().muted));
                         }
                         Held::Thread(id) => {
                             if let Some(t) = list.threads.iter().find(|t| t.id == *id) {
@@ -667,6 +714,66 @@ mod tests {
         assert_eq!(drag(&mut app, top, &[root.join("data")]), (0, 0));
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some("Could not open data"), "leo's own folder is refused");
         assert_eq!(names(&app).len(), 3);
+    }
+
+    #[test]
+    fn a_thread_is_dragged_into_a_folder_and_out_and_keeps_its_sort() {
+        let dir = crate::core::tests::TestDir::new();
+        let store = crate::store::Store::open(dir.0.join("data"));
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let open = |app: &App, name: &str| {
+            let path = dir.0.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            app.core.open_project(path.to_str().unwrap())
+        };
+        let (campus, notes) = (open(&app, "campus"), open(&app, "notes"));
+        let id = app.core.new_thread(&campus, Provider::Codex, "default", None);
+        let folders = ["Later", "Bugs"].map(|name| {
+            let folder = app.core.new_folder(&campus, None).unwrap();
+            app.core.rename_folder(&folder, name);
+            folder
+        });
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.4;
+            let screen = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0)));
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: screen, time: Some(time), events, ..Default::default() }, |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(296.0, 900.0))), |ui| app.sidebar(ui));
+            });
+        };
+        let mut drag = |app: &mut App, held: Held, onto: Held, down: f32| {
+            for _ in 0..4 {
+                frame(app, vec![]);
+            }
+            let place = |held: &Held| app.slots.iter().find(|s| s.held == *held).unwrap().head.center();
+            let (from, onto) = (place(&held), place(&onto) + egui::vec2(0.0, down));
+            let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            frame(app, vec![egui::Event::PointerMoved(from), button(from, true)]);
+            for step in 1..=4 {
+                frame(app, vec![egui::Event::PointerMoved(from.lerp(onto, step as f32 / 4.0))]);
+            }
+            frame(app, vec![button(onto, false)]);
+            frame(app, vec![]);
+            app.toasts.pop().map(|t| t.text)
+        };
+        let label = |app: &App| app.core.lock().thread(&id).unwrap().folder.clone();
+        let [later, bugs] = folders.clone().map(Held::Folder);
+        let (thread, project) = (Held::Thread(id.clone()), Held::Project(campus.clone()));
+        assert_eq!(drag(&mut app, thread.clone(), later.clone(), 0.0).as_deref(), Some("Added to Later"));
+        assert_eq!(label(&app).as_ref(), Some(&folders[0]));
+        assert_eq!(drag(&mut app, thread.clone(), bugs.clone(), 0.0).as_deref(), Some("Added to Bugs"));
+        assert_eq!(drag(&mut app, thread.clone(), project, 0.0).as_deref(), Some("Took out of Bugs"));
+        assert_eq!(label(&app), None);
+        assert_eq!(app.core.lock().settings.sidebar_sort, SidebarSort::Created);
+
+        assert_eq!(drag(&mut app, later.clone(), bugs, 24.0), None);
+        let order = |app: &App| app.core.lock().folders.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        assert_eq!(order(&app), ["Bugs", "Later"]);
+        assert_eq!(drag(&mut app, later, Held::Project(notes), 0.0).as_deref(), Some("Folders stay in their project"));
+        assert_eq!(order(&app), ["Bugs", "Later"]);
     }
 
     #[test]

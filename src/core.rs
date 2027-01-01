@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod checks;
+pub(crate) mod folders;
 pub(crate) mod opinion;
 pub(crate) mod moves;
 mod plan;
@@ -2873,7 +2874,8 @@ impl Core {
 
     /// A new thread that continues from before person's message `item`, or from after a reply; returns its id.
     pub fn fork(&self, thread: &str, item: &str) -> Option<String> {
-        self.branch(thread, Some(item), |_| None, |_| {})
+        let folder = self.lock().thread(thread).and_then(|t| t.folder.clone());
+        self.branch(thread, Some(item), |_| None, |t| t.folder = folder)
     }
 
     pub fn rewind(&self, thread: &str, item: &str) -> Option<(String, Vec<String>)> {
@@ -3248,6 +3250,7 @@ impl Core {
             let used = st.threads.iter().any(|t| t.project == main) || st.schedules.iter().any(|s| s.project == main);
             let at = st.projects.iter().position(|p| p.id == main && p.combined()).filter(|_| others.len() < 2 && !used)?;
             let group = st.projects.remove(at);
+            st.folders.retain(|f| f.project != group.id);
             st.projects.iter_mut().filter(|p| others.contains(&p.id)).for_each(|p| p.leave(&group));
             self.store.save_meta(st);
             Some((group, others))
@@ -3355,6 +3358,7 @@ impl Core {
             st.schedules.retain(|s| !gone.contains(&s.project));
             st.threads.retain(|t| !gone.contains(&t.project));
             st.folded.retain(|id| !gone.contains(id));
+            st.folders.retain(|f| !gone.contains(&f.project));
             let found_again = st.project(project).is_some_and(|p| p.parent.is_some() && !st.may_leave(p));
             let inside = |p: &Project| p.id == project && found_again;
             st.projects.retain(|p| !gone.contains(&p.id) || inside(p));
@@ -3903,7 +3907,7 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         archived: false,
         queue: vec![],
         queue_images: vec![],
-        settled: false, snooze: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
+        settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
         muted: false,
         unread: false,
         last_active: 0,

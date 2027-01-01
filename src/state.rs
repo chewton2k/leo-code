@@ -348,6 +348,15 @@ pub struct Project {
     pub icon: Icon,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Folder {
+    pub id: String,
+    pub project: String,
+    pub name: String,
+    pub closed: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Snooze {
@@ -833,6 +842,8 @@ pub struct Thread {
     pub settled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snooze: Option<Snooze>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     #[serde(default)]
     pub asked_at: i64,
     #[serde(default)]
@@ -1188,6 +1199,7 @@ impl Thread {
             archived: self.archived,
             settled: self.settled,
             snooze: self.snooze,
+            folder: self.folder.clone(),
             asked_at: self.asked_at,
             kept: self.kept,
             settled_pull: self.settled_pull,
@@ -1379,6 +1391,8 @@ pub struct State {
     pub folds: std::collections::HashMap<String, bool>,
     #[serde(default, skip_serializing_if = "std::collections::HashSet::is_empty")]
     pub folded: std::collections::HashSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<Folder>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schedules: Vec<Schedule>,
     /// Codex models as (id, display name), from the app-server's `model/list`; kept so the
@@ -2496,7 +2510,7 @@ mod tests {
             archived,
             queue: vec![],
             queue_images: vec![],
-            settled: false, snooze: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
+            settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
             muted: false,
             unread: false,
             last_active: 0,
@@ -2628,7 +2642,7 @@ mod tests {
                 archived: false,
                 queue: vec![],
                 queue_images: vec![],
-                settled: false, snooze: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
+                settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
                 muted: false,
                 unread: false,
                 last_active: 0,

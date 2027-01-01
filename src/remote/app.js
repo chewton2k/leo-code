@@ -188,6 +188,7 @@ const PATHS = {
   chevron: ["M9 5l7 7-7 7"],
   chevronDown: ["M6 9l6 6 6-6"],
   check: ["M5 12.5l4.5 4.5L19 7.5"],
+  minus: ["M5 12h14"],
   alertCircle: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 7.5v5.5", "M12 16.5h.01"],
   shuffle: ["M3 7h12M12 4l3 3-3 3M21 17H9M12 14l-3 3 3 3"],
   star: ["M12 2.8l2.8 5.7 6.3.9-4.55 4.4 1.07 6.26L12 17.1l-5.62 2.96 1.07-6.26L2.9 9.4l6.3-.9z"],
@@ -3192,6 +3193,10 @@ function snooze(thread, when, macId = activeMac()) {
   return act(thread, "snooze", { when }, "snooze" + thread, { 409: when ? "It needs an answer first." : "It is already awake." }, macId);
 }
 
+function moveToFolder(thread, folder, macId = activeMac()) {
+  return act(thread, "folder", { folder }, "folder" + thread, { 409: "That folder is gone." }, macId);
+}
+
 async function reply(item, body, control, thread = current, macId = activeMac()) {
   const controls = [...control.parentElement.children];
   for (const other of controls) other.disabled = true;
@@ -3449,6 +3454,7 @@ function draw(data, nodes, customKey) {
 }
 
 const expandedFolds = new Set();
+const closedFolders = new Set();
 const projectFolds = new Map();
 let agentFilter = "all";
 let searchingAgents = false;
@@ -3530,9 +3536,10 @@ function showHome(data) {
       nodes.push(segWrap);
     }
 
-    function appendThreads(listEl, roots, key, mac, offline, render, children) {
-      const appendRoot = (root) => {
+    function appendThreads(listEl, roots, key, mac, offline, render, children, folders = []) {
+      const appendRoot = (root, inside = false) => {
         const row = el("div", root.settled || root.snoozed ? "thread-line settled" : "thread-line");
+        row.classList.toggle("in-folder", inside);
         row.append(render(root));
         if (!offline && !root.captain && mayOn("send", mac)) {
           const action = (glyph, label, run) => {
@@ -3552,7 +3559,25 @@ function showHome(data) {
         }
         listEl.append(row, ...(root.snoozed ? [] : children(root)));
       };
-      roots.filter((t) => !t.settled && !t.snoozed).forEach(appendRoot);
+      const active = roots.filter((t) => !t.settled && !t.snoozed);
+      const home = (t) => (!t.pinned && folders.some((f) => f.id === t.folderId) ? t.folderId : null);
+      if (folders.length) active.filter((t) => t.pinned).forEach((t) => appendRoot(t));
+      for (const folder of folders) {
+        const rows = active.filter((t) => home(t) === folder.id);
+        const open = !closedFolders.has(folder.id);
+        const fold = button("", "row settled-fold folder-fold", () => {
+          if (open) closedFolders.add(folder.id);
+          else closedFolders.delete(folder.id);
+          shown = "";
+          showHome(data);
+        });
+        fold.setAttribute("aria-expanded", String(open));
+        fold.append(icon(open ? "chevronDown" : "chevron", "row-chevron"), icon("folder", "glyph"), el("span", "name", folder.name), el("span", "meta", String(rows.length)));
+        listEl.append(fold);
+        if (open) rows.forEach((t) => appendRoot(t, true));
+        if (open && !rows.length) listEl.append(el("p", "hint in-folder", "No threads"));
+      }
+      active.filter((t) => !home(t) && !(folders.length && t.pinned)).forEach((t) => appendRoot(t));
       for (const [name, rows] of [["Snoozed", roots.filter((t) => t.snoozed)], ["Settled", roots.filter((t) => t.settled)]]) {
         if (!rows.length) continue;
         const foldKey = name + key;
@@ -3566,7 +3591,7 @@ function showHome(data) {
         fold.setAttribute("aria-expanded", String(open));
         fold.append(icon(open ? "chevronDown" : "chevron", "row-chevron"), el("span", "", `${name} · ${rows.length}`));
         listEl.append(fold);
-        if (open) rows.forEach(appendRoot);
+        if (open) rows.forEach((t) => appendRoot(t));
       }
     }
 
@@ -3609,6 +3634,7 @@ function showHome(data) {
       for (const [index, project] of projects.entries()) {
         const listEl = el("div", "flat-list");
         listEl.dataset.project = project.id;
+        const folders = (data.folders || []).filter((f) => f.project === project.id);
         const head = el("div", "project");
         const roots = sortThreadsList(threads.filter((t) => !t.captain && t.project === project.id && !leadOf(t)));
         const start = button("", "project-add", () => {
@@ -3632,8 +3658,8 @@ function showHome(data) {
         if (may("send")) head.append(start);
         listEl.append(head);
         if (open) {
-          appendThreads(listEl, roots, project.id, "home", false, (t) => worker([t, 0], false), (t) => under(t.id, 1).map((found) => worker(found, false)));
-          if (!roots.length) listEl.append(el("p", "hint", "No threads yet."));
+          appendThreads(listEl, roots, project.id, "home", false, (t) => worker([t, 0], false), (t) => under(t.id, 1).map((found) => worker(found, false)), folders);
+          if (!roots.length && !folders.length) listEl.append(el("p", "hint", "No threads yet."));
         }
         section.append(listEl);
       }
@@ -6884,6 +6910,24 @@ function openSnoozeSheet(thread, macId) {
   openActionSheet("Snooze", [card]);
 }
 
+function openFolderSheet(thread, macId) {
+  const card = el("div", "group flat");
+  const own = thread.folderId || null;
+  for (const folder of [...thread.folders, { id: null, name: "No folder" }]) {
+    const on = folder.id === own;
+    const row = button("", "row", async () => {
+      closeActionSheet(false);
+      if (on || !(await moveToFolder(thread.id, folder.id, macId))) return;
+      const text = !folder.id ? "Took out of the folder" : thread.pinned ? `Goes to ${folder.name} when unpinned` : `Added to ${folder.name}`;
+      note(text, "good", () => moveToFolder(thread.id, own, macId), "Undo");
+    });
+    row.setAttribute("aria-pressed", String(on));
+    row.append(icon(folder.id ? "folder" : "minus", "glyph"), el("span", "name", folder.name), ...(on ? [icon("check", "glyph")] : []));
+    card.append(row);
+  }
+  openActionSheet("Move to folder", [card]);
+}
+
 function openThreadActionsSheet() {
   const thread = activeThread;
   if (!thread || view.name !== "thread") return;
@@ -6967,6 +7011,12 @@ function openThreadActionsSheet() {
       el("span", "meta meta-clip", busy ? (modelSummary ? `Available after this turn · ${modelSummary}` : "Available after this turn") : modelSummary),
     );
     row.append(ico, label, icon("chevron", "row-chevron"));
+    card.append(row);
+  }
+
+  if (caps.showModel && thread.folders?.length) {
+    const row = button("", "row", () => openFolderSheet(thread, caps.macId));
+    row.append(icon("folder", "glyph"), el("span", "name", "Move to folder"), chevron());
     card.append(row);
   }
 

@@ -7,6 +7,7 @@ const SNOOZED: &str = "sidebar-snoozed";
 const RENAME: &str = "sidebar-rename";
 pub(super) const DELETE: &str = "sidebar-delete";
 const PROJECT_RENAME: &str = "sidebar-project-rename";
+const FOLDER_RENAME: &str = "sidebar-folder-rename";
 pub(super) const REMOVE: &str = "sidebar-remove-project";
 pub(super) const FILTER_EDIT: &str = "sidebar-filter-edit";
 /// Below this height the menu scrolls with the threads and usage takes one line, or no thread would fit.
@@ -17,6 +18,7 @@ pub(super) struct SidebarList {
     revision: u64,
     pub(super) projects: Vec<Project>,
     pub(super) threads: Vec<Thread>,
+    pub(super) folders: Vec<Folder>,
     index: HashMap<String, usize>,
     settled: Vec<usize>,
     snoozed: Vec<usize>,
@@ -30,8 +32,20 @@ impl SidebarList {
         parent.filter(|main| main.holds_repos && !main.archived).map_or(id, |main| &main.id)
     }
 
-    fn get(&self, id: &str) -> Option<&Thread> {
+    pub(super) fn get(&self, id: &str) -> Option<&Thread> {
         self.index.get(id).map(|&at| &self.threads[at])
+    }
+
+    fn folder_of(&self, t: &Thread) -> Option<&Folder> {
+        self.folders.iter().find(|f| t.folder.as_ref() == Some(&f.id) && f.project == t.project)
+    }
+
+    pub(super) fn home(&self, t: &Thread) -> Option<&Folder> {
+        self.folder_of(t).filter(|_| !t.pinned || t.snooze.is_some())
+    }
+
+    fn lead<'a>(&'a self, id: &str) -> Option<&'a Thread> {
+        std::iter::successors(self.get(id), |t| self.get(t.parent.as_deref()?)).last()
     }
 
     pub(super) fn agents(&self, lead: &str) -> (usize, usize) {
@@ -61,19 +75,27 @@ fn standing(t: &Thread) -> bool {
     t.captain.as_ref().is_some_and(|c| c.home.is_none())
 }
 
+struct Group<'a> {
+    folder: &'a Folder,
+    open: bool,
+    all: Vec<&'a Thread>,
+    rows: Vec<&'a Thread>,
+}
+
 pub(super) struct Section<'a> {
     pub(super) project: &'a Project,
     inside: bool,
     folded: bool,
     had_threads: bool,
     pinned: Vec<&'a Thread>,
+    folders: Vec<Group<'a>>,
     loose: Vec<&'a Thread>,
     repos: Vec<Section<'a>>,
 }
 
 impl<'a> Section<'a> {
     pub(super) fn threads(&self) -> Vec<&'a Thread> {
-        self.pinned.iter().chain(&self.loose).copied().collect()
+        self.pinned.iter().chain(self.folders.iter().flat_map(|g| &g.rows)).chain(&self.loose).copied().collect()
     }
 }
 
@@ -440,12 +462,7 @@ fn glide(ui: &mut Ui, id: &str, held: bool, cell: impl FnOnce(&mut Ui) -> egui::
 }
 
 fn bar_dot(ui: &Ui, cell: egui::Rect, news: News) {
-    let color = match news {
-        News::None => return,
-        News::Unread => p().text,
-        News::Working => p().running,
-        News::NeedsYou => p().warn,
-    };
+    let Some(color) = news.color() else { return };
     let at = cell.right_top() + egui::vec2(-7.0, 7.0);
     ui.painter().circle_filled(at, 6.0, p().ground);
     ui.painter().circle_filled(at, 4.0, color);
@@ -461,6 +478,15 @@ enum News {
 }
 
 impl News {
+    fn color(self) -> Option<Color32> {
+        match self {
+            Self::None => None,
+            Self::Unread => Some(p().text),
+            Self::Working => Some(p().running),
+            Self::NeedsYou => Some(p().warn),
+        }
+    }
+
     fn words(self) -> &'static str {
         match self {
             Self::None => "",
@@ -469,6 +495,16 @@ impl News {
             Self::NeedsYou => " · Needs you",
         }
     }
+}
+
+fn start_rename(ctx: &egui::Context, key: &str, id: &str, name: String) {
+    let rename = egui::Id::new(key);
+    let mut field = egui::text_edit::TextEditState::default();
+    let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(name.chars().count()));
+    field.cursor.set_char_range(Some(all));
+    field.store(ctx, rename.with(id));
+    ctx.data_mut(|data| data.insert_temp(rename, (id.to_string(), name)));
+    ctx.memory_mut(|memory| memory.request_focus(rename.with(id)));
 }
 
 fn sidebar_divider(ui: &mut Ui) {
@@ -483,6 +519,7 @@ impl App {
                 || data.get_temp::<String>(egui::Id::new(REMOVE)).is_some()
                 || data.get_temp::<(String, String)>(egui::Id::new(RENAME)).is_some()
                 || data.get_temp::<(String, String)>(egui::Id::new(PROJECT_RENAME)).is_some()
+                || data.get_temp::<(String, String)>(egui::Id::new(FOLDER_RENAME)).is_some()
                 || data.get_temp::<String>(egui::Id::new(FILTER)).is_some_and(|filter| !filter.is_empty())
         }) || ctx.memory(|memory| memory.has_focus(egui::Id::new(FILTER_EDIT)))
     }
@@ -523,7 +560,7 @@ impl App {
             let mut snoozed: Vec<&Thread> = threads.iter().filter(|t| !t.settled && t.snooze.is_some() && lead(t)).collect();
             snoozed.sort_by_key(|t| (t.snooze.map(|s| s.until), t.pair.clone()));
             let snoozed = snoozed.iter().map(|t| index[&t.id]).collect();
-            Arc::new(SidebarList { revision: self.core.revision(), projects: st.projects.clone(), threads, index, agents, settled, snoozed })
+            Arc::new(SidebarList { revision: self.core.revision(), projects: st.projects.clone(), folders: st.folders.clone(), threads, index, agents, settled, snoozed })
         };
         self.listed = Some(list.clone());
         list
@@ -772,6 +809,12 @@ impl App {
                 self.core.set_folded(folded);
             }
         }
+        if let Some(lead) = self.thread.as_deref().and_then(|id| list.lead(id))
+            && !lead.settled && lead.snooze.is_none()
+            && let Some(folder) = list.home(lead).filter(|f| f.closed)
+        {
+            self.core.close_folder(&folder.id, false);
+        }
         let main = self.project.as_deref().filter(|id| list.projects.iter().any(|p| p.id == *id && !p.archived)).map(|id| list.main_of(id));
         if self.bar.is_some() && main.is_some() && self.bar.as_deref() != main {
             self.show_project(main.map(str::to_owned));
@@ -795,6 +838,20 @@ impl App {
             }
         }
         news
+    }
+
+    fn folder_news(&self, list: &SidebarList, threads: &[&Thread]) -> News {
+        threads.iter().fold(News::None, |seen, t| {
+            let (working, waiting) = list.agents(&t.id);
+            let state = match t.status {
+                Status::WaitingApproval => News::NeedsYou,
+                _ if waiting > 0 => News::NeedsYou,
+                _ if t.busy() || working > 0 => News::Working,
+                _ if !t.muted && self.thread_unread(t) => News::Unread,
+                _ => News::None,
+            };
+            if state > seen { state } else { seen }
+        })
     }
 
     fn project_bar(&mut self, ui: &mut Ui, list: &SidebarList) {
@@ -956,6 +1013,7 @@ impl App {
                 || ui.data_mut(|data| {
                     data.remove_temp::<(String, String)>(rename_id).is_some()
                         || data.remove_temp::<(String, String)>(egui::Id::new(PROJECT_RENAME)).is_some()
+                        || data.remove_temp::<(String, String)>(egui::Id::new(FOLDER_RENAME)).is_some()
                 });
             if !handled {
                 filter.clear();
@@ -1105,18 +1163,35 @@ impl App {
             (filtering || !(t.archived || closed.contains(t.project.as_str()))) && within(&t.project) && !t.is_side_chat()
                 && !captains.contains(t.id.as_str()) && !t.parent.as_deref().is_some_and(|lead| captains.contains(lead))
         }).collect();
-        let visible = matching_threads(&scope, &list.projects, &query);
+        let mut visible = matching_threads(&scope, &list.projects, &query);
+        let called = |f: &Folder| filtering && f.name.to_lowercase().contains(&query);
+        visible.extend(scope.iter().filter(|t| t.parent.is_none() && list.folder_of(t).is_some_and(called)).map(|t| t.id.as_str()));
+        let open = self.picked_thread().and_then(|id| list.lead(id)).map(|t| t.id.as_str());
         let shown: Vec<&'a Project> = list.projects.iter().filter(|p| (filtering || !p.archived) && within(&p.id)).collect();
         let named = |p: &Project| filtering && p.name.to_lowercase().contains(&query);
-        let hit = |p: &Project| !filtering || named(p) || scope.iter().any(|t| t.project == p.id && visible.contains(t.id.as_str()));
+        let hit = |p: &Project| !filtering || named(p) || list.folders.iter().any(|f| f.project == p.id && called(f)) || scope.iter().any(|t| t.project == p.id && visible.contains(t.id.as_str()));
         let held = |p: &Project| shown.iter().any(|main| main.holds_repos && p.parent.as_ref() == Some(&main.id));
         let section = |project: &'a Project, inside: bool, repos: Vec<Section<'a>>| {
             let mut leads: Vec<&'a Thread> = scope.iter().copied().filter(|t| t.project == project.id && t.parent.is_none() && visible.contains(t.id.as_str())).rev().collect();
             let had_threads = !leads.is_empty();
             leads.retain(|t| filtering || !t.settled && t.snooze.is_none());
             let leads = arrange(leads, sort, |t| list.agents(&t.id).1 > 0, |t| self.thread_unread(t));
-            let (pinned, loose) = leads.into_iter().partition(|t| t.pinned && t.snooze.is_none());
-            Section { project, inside, folded: !filtering && folded.contains(&project.id), had_threads, pinned, loose, repos }
+            let (pinned, rest): (Vec<_>, Vec<_>) = leads.into_iter().partition(|t| t.pinned && t.snooze.is_none());
+            let mut folders: Vec<Group<'a>> = list.folders.iter().filter(|f| f.project == project.id)
+                .map(|folder| Group { folder, open: filtering || !folder.closed, all: vec![], rows: vec![] }).collect();
+            let mut loose = vec![];
+            for t in rest {
+                let home = list.home(t).map(|f| f.id.as_str());
+                match folders.iter_mut().find(|g| home == Some(g.folder.id.as_str())) {
+                    Some(group) => group.all.push(t),
+                    None => loose.push(t),
+                }
+            }
+            folders.retain(|g| !filtering || !g.all.is_empty() || called(g.folder));
+            for group in &mut folders {
+                group.rows = group.all.iter().copied().filter(|t| group.open || open == Some(t.id.as_str())).collect();
+            }
+            Section { project, inside, folded: !filtering && folded.contains(&project.id), had_threads, pinned, folders, loose, repos }
         };
         let sections = shown.iter().copied().filter(|p| !held(p)).filter_map(|main| {
             let repos: Vec<_> = shown.iter().copied()
@@ -1163,7 +1238,7 @@ impl App {
         let mut header = None;
         let mut settle = false;
         let can_settle = !proj.archived && list.threads.iter().any(|t| t.project == proj.id && !t.settled && t.snooze.is_none() && !t.kept && t.can_fold() && !self.thread_unread(t));
-        let hidden_threads = if folded { section.pinned.len() + section.loose.len() } else { 0 };
+        let hidden_threads = if folded { section.pinned.len() + section.folders.iter().map(|g| g.all.len()).sum::<usize>() + section.loose.len() } else { 0 };
         let fold_id = egui::Id::new(("project-fold", &proj.id));
         let openness = disclosure_openness(ui.ctx(), fold_id, !folded);
         let held = Held::Project(proj.id.clone());
@@ -1283,7 +1358,7 @@ impl App {
         disclosure_body(ui, fold_id, proj_open, |ui| {
             let archived_leads = list.threads.iter().filter(|t| t.project == proj.id && t.parent.is_none() && !t.is_side_chat() && t.archived).count();
             let bare = !section.had_threads && (inside || !section.repos.is_empty());
-            if section.pinned.is_empty() && section.loose.is_empty() && !bare {
+            if section.pinned.is_empty() && section.folders.is_empty() && section.loose.is_empty() && !bare {
                 let empty_msg = if section.had_threads {
                     "No active threads".to_string()
                 } else if archived_leads > 0 && !filtering {
@@ -1303,10 +1378,16 @@ impl App {
                     ui.label(RichText::new("Pinned").size(11.5).color(p().faint));
                 });
                 self.thread_rows(ui, &section.pinned, list);
-                if !section.loose.is_empty() {
+                if !section.folders.is_empty() || !section.loose.is_empty() {
                     let (gap, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), Sense::hover());
                     ui.painter().hline(gap.shrink2(egui::vec2(8.0, 0.0)).x_range(), gap.center().y, Stroke::new(1.0, p().line));
                 }
+            }
+            for group in &section.folders {
+                self.folder_group(ui, group, list, filtering);
+            }
+            if !section.folders.is_empty() && !section.loose.is_empty() {
+                ui.add_space(5.0);
             }
             self.thread_rows(ui, &section.loose, list);
             for repo in &section.repos {
@@ -1321,13 +1402,170 @@ impl App {
 
     pub(super) fn rename_project_row(&self, ctx: &egui::Context, id: &str) {
         let Some(name) = self.core.lock().project(id).map(|p| p.name.clone()) else { return };
-        let rename = egui::Id::new(PROJECT_RENAME);
-        let mut field = egui::text_edit::TextEditState::default();
-        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(name.chars().count()));
-        field.cursor.set_char_range(Some(all));
-        field.store(ctx, rename.with(id));
-        ctx.data_mut(|data| data.insert_temp(rename, (id.to_string(), name)));
-        ctx.memory_mut(|memory| memory.request_focus(rename.with(id)));
+        start_rename(ctx, PROJECT_RENAME, id, name);
+    }
+
+    fn rename_folder_row(&self, ctx: &egui::Context, id: &str) {
+        let Some(name) = self.core.lock().folder(id).map(|f| f.name.clone()) else { return };
+        start_rename(ctx, FOLDER_RENAME, id, name);
+    }
+
+    fn start_folder(&mut self, ctx: &egui::Context, project: &str, thread: Option<&str>) {
+        let Some(id) = self.core.new_folder(project, thread) else { return };
+        let list = self.sidebar_list();
+        let main = list.main_of(project);
+        let mut folded = self.core.lock().folded.clone();
+        if folded.remove(project) | folded.remove(main) {
+            self.core.set_folded(folded);
+        }
+        if self.bar.as_deref().is_some_and(|bar| bar != main) {
+            self.show_project(Some(main.to_string()));
+        }
+        ctx.data_mut(|data| data.remove::<String>(egui::Id::new(FILTER)));
+        self.rename_folder_row(ctx, &id);
+    }
+
+    fn folder_group(&mut self, ui: &mut Ui, group: &Group, list: &SidebarList, filtering: bool) {
+        let folder = group.folder;
+        let fold_id = egui::Id::new(("folder-fold", &folder.id));
+        let openness = disclosure_openness(ui.ctx(), fold_id.with("caret"), group.open);
+        let rename_id = egui::Id::new(FOLDER_RENAME);
+        let edit_id = rename_id.with(&folder.id);
+        let mut draft = ui.data(|data| data.get_temp::<(String, String)>(rename_id)).filter(|(id, _)| id == &folder.id).map(|(_, name)| name);
+        let renaming = draft.is_some();
+        let news = if group.open { News::None } else { self.folder_news(list, &group.all) };
+        let held = Held::Folder(folder.id.clone());
+        let opacity = ui.opacity();
+        if Self::holding(ui.ctx(), &held) {
+            ui.multiply_opacity(0.4);
+        }
+        let height = if self.compact_sidebar { 26.0 } else { 32.0 };
+        let mut edit = None;
+        let row = row_of(ui, height, &format!("{}{}", folder.name, news.words()), false, 0.0, |ui| {
+            ui.spacing_mut().interact_size.y = 20.0;
+            let (space, _) = ui.allocate_exact_size(egui::vec2(12.0, 16.0), Sense::hover());
+            disclosure_caret(ui, space, openness, p().faint, 12.0);
+            ui.add_sized([16.0, 16.0], egui::Label::new(ico(icon::FOLDER_SIMPLE).color(p().faint)));
+            if let Some(name) = &mut draft {
+                edit = Some(ui.add(egui::TextEdit::singleline(name).id(edit_id).desired_width(f32::INFINITY)));
+                return;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(group.all.len().to_string()).size(12.0).color(p().faint));
+                if let Some(color) = news.color() {
+                    let (at, _) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), Sense::hover());
+                    ui.painter().circle_filled(at.center(), 4.0, color);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&folder.name).color(p().muted)).truncate().selectable(false));
+                });
+            });
+        });
+        ui.set_opacity(opacity);
+        if renaming && !ui.is_rect_visible(row.rect) {
+            ui.scroll_to_rect(row.rect, None);
+        }
+        let slot = self.slots.len();
+        self.slots.push(carry::Slot { held: held.clone(), within: format!("{}/folders", folder.project), rect: row.rect, head: row.rect });
+        if !renaming && !filtering {
+            self.hold(&row, held);
+        }
+        if let Some((edit, name)) = edit.zip(draft) {
+            if edit.lost_focus() {
+                self.core.rename_folder(&folder.id, &name);
+                ui.data_mut(|data| data.remove::<(String, String)>(rename_id));
+            } else if edit.changed() {
+                ui.data_mut(|data| data.insert_temp(rename_id, (folder.id.clone(), name)));
+            }
+        } else if row.clicked() && !filtering {
+            self.core.close_folder(&folder.id, group.open);
+        }
+        row.context_menu(|ui| {
+            menu_rows(ui);
+            ui.set_width(204.0);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            if menu_item(ui, icon::PENCIL_SIMPLE, "Rename", "", p().text).clicked() {
+                self.rename_folder_row(ui.ctx(), &folder.id);
+                ui.close();
+            }
+            let settle = ui.add_enabled_ui(self.settle_job.is_none(), |ui| menu_item(ui, icon::CHECK, "Settle finished", "", p().text)).inner;
+            if settle.clicked() {
+                let (core, project, id) = (self.core.clone(), folder.project.clone(), folder.id.clone());
+                self.settle_job = Some(spawn_job(ui.ctx(), move || core.settle_folder(&project, &id)));
+                ui.close();
+            }
+            ui.separator();
+            if menu_item(ui, icon::X, "Remove folder", "", p().text).clicked() {
+                if let Some(undo) = self.core.remove_folder(&folder.id) {
+                    self.toast_with_action(format!("Removed {}", folder.name), "Undo", ToastAction::Refile(undo));
+                }
+                ui.close();
+            }
+        });
+        let rows = if group.open || group.rows.is_empty() { &group.all } else { &group.rows };
+        disclosure_body(ui, fold_id, group.open || !group.rows.is_empty(), |ui| {
+            if rows.is_empty() {
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.add_space(24.0);
+                    ui.add(egui::Label::new(RichText::new("No threads").color(p().faint)).truncate());
+                });
+            }
+            self.thread_rows(ui, rows, list);
+        });
+        let bottom = ui.min_rect().bottom();
+        if let Some(slot) = self.slots.get_mut(slot) {
+            slot.rect.max.y = bottom.max(slot.head.bottom());
+        }
+    }
+
+    pub(super) fn file_thread(&mut self, t: &Thread, folder: Option<&str>) {
+        let (new, old) = {
+            let st = self.core.lock();
+            let name = |f: Option<&Folder>| f.map(|f| f.name.clone()).unwrap_or_default();
+            (name(folder.and_then(|id| st.folder(id))), name(st.folder_of(t)))
+        };
+        let Some(undo) = self.core.file_thread(&t.id, folder) else { return };
+        let text = match (folder.is_some(), t.pinned) {
+            (true, true) => format!("Goes to {new} when unpinned"),
+            (true, false) => format!("Added to {new}"),
+            (false, true) => "Took out of the folder".to_string(),
+            (false, false) => format!("Took out of {old}"),
+        };
+        self.toast_with_action(text, "Undo", ToastAction::Refile(undo));
+    }
+
+    fn folder_menu(&mut self, ui: &mut Ui, t: &Thread, list: &SidebarList) {
+        if t.settled || t.snooze.is_some() || t.archived || !self.core.lock().fileable(t) {
+            return;
+        }
+        let own = list.folder_of(t).map(|f| f.id.as_str());
+        let (mut picked, mut make) = (None, false);
+        let more = egui::containers::menu::SubMenuButton::from_button(egui::Button::new((ico(icon::FOLDER_SIMPLE).size(14.0), "Move to folder")).right_text(ico(icon::CARET_RIGHT).size(12.0)));
+        more.ui(ui, |ui| {
+            menu_rows(ui);
+            ui.set_width(204.0);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for folder in list.folders.iter().filter(|f| f.project == t.project) {
+                    if menu_choice(ui, Some(ico(icon::FOLDER_SIMPLE).size(14.0).into()), &folder.name, "", own == Some(folder.id.as_str())).clicked() {
+                        picked = Some(Some(folder.id.as_str()));
+                    }
+                }
+            });
+            if menu_choice(ui, Some(ico(icon::MINUS).size(14.0).into()), "No folder", "", own.is_none()).clicked() {
+                picked = Some(None);
+            }
+            ui.separator();
+            make = menu_item(ui, icon::FOLDER_PLUS, "New folder…", "", p().text).clicked();
+        });
+        if make || picked.is_some() {
+            egui::Popup::close_all(ui.ctx());
+        }
+        if make {
+            self.start_folder(ui.ctx(), &t.project, Some(&t.id));
+        } else if let Some(folder) = picked {
+            self.file_thread(t, folder);
+        }
     }
 
     fn project_menu(&mut self, ui: &mut Ui, proj: &Project) -> bool {
@@ -1337,6 +1575,10 @@ impl App {
         ui.spacing_mut().item_spacing.y = 1.0;
         if !proj.archived && menu_item(ui, icon::PLUS, "New thread", "", p().text).clicked() {
             self.select_project(proj.id.clone());
+            ui.close();
+        }
+        if !proj.archived && menu_item(ui, icon::FOLDER_PLUS, "New folder", "", p().text).clicked() {
+            self.start_folder(ui.ctx(), &proj.id, None);
             ui.close();
         }
         if menu_item(ui, icon::PENCIL_SIMPLE, "Rename", "", p().text).clicked() {
@@ -1403,7 +1645,7 @@ impl App {
             });
             let paired = t.pair.is_some() && rows.iter().any(|x| x.id != t.id && x.pair == t.pair);
             if paired && (i == 0 || rows[i - 1].pair != t.pair) {
-                self.pair_row(ui, t);
+                self.pair_row(ui, t, if list.home(t).is_some() && !t.settled && t.snooze.is_none() { 16.0 } else { 0.0 });
             }
             self.thread_row(ui, t, list, paired, leave_scope, i);
         }
@@ -1418,12 +1660,12 @@ impl App {
         if self.compact_sidebar { 25.0 } else { CARD_ROW }
     }
 
-    fn pair_row(&mut self, ui: &mut Ui, t: &Thread) {
+    fn pair_row(&mut self, ui: &mut Ui, t: &Thread, indent: f32) {
         let Some(pair) = t.pair.clone() else { return };
         let selected = !self.show_agents && self.compare.as_ref().is_some_and(|c| c.pair == pair);
         let color = if selected { p().text } else { p().muted };
         let height = if self.compact_sidebar { 25.0 } else { 32.0 };
-        let resp = row_of(ui, height, &format!("Compare: {}", t.title), selected, 0.0, |ui| {
+        let resp = row_of(ui, height, &format!("Compare: {}", t.title), selected, indent, |ui| {
             ui.add_sized([10.0, 16.0], egui::Label::new(ico(icon::GIT_FORK).size(13.0).color(p().faint)));
             ui.add(egui::Label::new(RichText::new(&t.title).color(color)).truncate());
         });
@@ -1442,6 +1684,7 @@ impl App {
         let away = (t.settled || t.snooze.is_some()) && !filtering;
         let (show_status, show_plan, show_branch) = self.row_fields;
         let card = !away && !self.compact_sidebar;
+        let folder = list.home(t).filter(|_| !away);
         let running = show_status && matches!(t.status, Status::Running | Status::Stopping) && !t.archived;
         let height = if away { SETTLED_HEIGHT } else { self.thread_row_height() };
         let slot = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), height));
@@ -1454,7 +1697,8 @@ impl App {
         }
         let held = Held::Thread(t.id.clone());
         if !away && !paired {
-            self.slots.push(carry::Slot { held: held.clone(), within: format!("{}/{}", t.project, t.pinned), rect: slot, head: slot });
+            let within = folder.map_or_else(|| format!("{}/{}", t.project, t.pinned), |f| format!("{}/f/{}", t.project, f.id));
+            self.slots.push(carry::Slot { held: held.clone(), within, rect: slot, head: slot });
         }
         if !away && t.snooze.is_none() && self.jump.since.is_none() && !self.sidebar_hidden && self.jump.rows.len() < picker::KEYS.len() && ui.clip_rect().expand(4.0).contains_rect(slot) {
             self.jump.rows.push(t.id.clone());
@@ -1635,7 +1879,7 @@ impl App {
                 title_rect = Some(ui.add(egui::Label::new(title).truncate()).rect);
             });
         };
-        let resp = row_of(ui, height, &t.title, selected, if paired { 16.0 } else { 0.0 }, |ui| {
+        let resp = row_of(ui, height, &t.title, selected, if paired { 16.0 } else { 0.0 } + if folder.is_some() { 16.0 } else { 0.0 }, |ui| {
             if !renaming && !ui.is_rect_visible(ui.max_rect()) {
                 return;
             }
@@ -1747,6 +1991,7 @@ impl App {
                 self.core.set_thread(&t.id, |t| t.muted = !t.muted);
                 ui.close();
             }
+            self.folder_menu(ui, t, list);
             self.snooze_menu(ui, t, Some((leave_scope, row_idx, height)));
             if !t.settled && t.snooze.is_none() && !t.busy() && working + waiting == 0 {
                 self.move_menu(ui, t);
@@ -2165,6 +2410,81 @@ mod tests {
 
         stage.core.wake_due(now + 7200, false);
         assert_eq!(stage.titles(), ["Two", "Three", "One"]);
+    }
+
+    #[test]
+    fn a_thread_in_a_folder_is_drawn_once_and_pins_snoozes_and_settling_come_first() {
+        let mut stage = Stage::new();
+        let project = stage.project("campus");
+        let ids: Vec<String> = ["One", "Two", "Three", "Four"].iter().map(|title| stage.thread(&project, title)).collect();
+        assert_eq!(stage.titles(), ["Four", "Three", "Two", "One"]);
+        let later = stage.core.new_folder(&project, None).unwrap();
+        stage.core.rename_folder(&later, "Later ideas");
+        place_of(&stage.rest(), "No threads");
+        for id in &ids[..2] {
+            stage.core.file_thread(id, Some(&later)).unwrap();
+        }
+        let inside = ["Two", "One", "Four", "Three"];
+        assert_eq!(stage.titles(), inside);
+        let walk = |stage: &mut Stage| {
+            let list = stage.app.sidebar_list();
+            stage.app.rows(&list, None, "", &Default::default()).of(&project).unwrap().threads().iter().map(|t| t.title.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(walk(&mut stage), inside);
+
+        stage.core.set_thread(&ids[0], |t| t.pinned = true);
+        assert_eq!(stage.titles(), ["One", "Two", "Four", "Three"]);
+        stage.core.set_thread(&ids[0], |t| t.pinned = false);
+        let now = crate::core::unix_now();
+        assert!(stage.core.snooze(&ids[0], now + 3600));
+        assert_eq!(stage.titles(), ["Two", "Four", "Three"]);
+        assert!(stage.core.wake(&ids[0]) && stage.core.set_settled(&ids[0], true));
+        assert_eq!(stage.titles(), ["Two", "Four", "Three"]);
+        stage.core.set_settled(&ids[0], false);
+        assert_eq!(stage.titles(), inside, "each returns to its folder");
+
+        stage.app.open_thread(project.clone(), ids[1].clone());
+        stage.rest();
+        stage.core.close_folder(&later, true);
+        assert_eq!(stage.titles(), ["Two", "Four", "Three"], "the open thread stays in sight");
+        assert_eq!((walk(&mut stage).len(), stage.app.jump.rows.len()), (3, 3));
+        stage.app.open_thread(project.clone(), ids[3].clone());
+        assert_eq!(stage.titles(), ["Four", "Three"]);
+        stage.app.open_thread(project.clone(), ids[0].clone());
+        assert_eq!(stage.titles(), inside, "opening a thread opens its folder");
+
+        stage.core.close_folder(&later, true);
+        for (filter, want) in [("later", vec!["Two", "One"]), ("two", vec!["Two"]), ("four", vec!["Four"])] {
+            stage.ctx.data_mut(|d| d.insert_temp(egui::Id::new(FILTER), filter.to_string()));
+            assert_eq!(stage.titles(), want, "{filter}");
+            assert_eq!(stage.rest().iter().any(|(text, _)| text == "Later ideas"), filter != "four", "{filter}");
+        }
+        assert!(stage.core.lock().folder(&later).unwrap().closed, "filtering leaves the folder as it was");
+        stage.ctx.data_mut(|d| d.remove::<String>(egui::Id::new(FILTER)));
+
+        stage.core.remove_folder(&later);
+        assert_eq!(stage.titles(), ["Four", "Three", "Two", "One"]);
+    }
+
+    #[test]
+    fn a_new_folder_waits_for_its_name_and_a_click_folds_it() {
+        let mut stage = Stage::new();
+        let project = stage.project("campus");
+        let id = stage.thread(&project, "One");
+        stage.rest();
+        let ctx = stage.ctx.clone();
+        stage.app.start_folder(&ctx, &project, Some(&id));
+        stage.frame(Default::default(), vec![]);
+        stage.frame(Default::default(), vec![egui::Event::Text("Later".into())]);
+        stage.frame(Default::default(), vec![egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        let shown = stage.rest();
+        let at = place_of(&shown, "Later");
+        assert!(at.y < place_of(&shown, "One").y);
+        for pressed in [true, false] {
+            stage.frame(Default::default(), vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+        assert!(stage.titles().is_empty());
+        assert!(stage.core.lock().folders[0].closed);
     }
 
     #[test]

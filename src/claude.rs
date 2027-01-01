@@ -1732,7 +1732,7 @@ pub(crate) mod tests {
             archived: false,
             queue: vec![],
             queue_images: vec![],
-            settled: false, snooze: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
+            settled: false, snooze: None, folder: None, asked_at: 0, kept: false, settled_pull: 0, merged: false, pinned: false, place: 0,
             muted: false,
             unread: false,
             last_active: 0,

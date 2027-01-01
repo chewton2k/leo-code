@@ -69,11 +69,15 @@ impl Core {
     }
 
     pub fn settle_finished(&self, project: Option<&str>) -> Vec<String> {
-        self.settle_where(project, |_| true)
+        self.settle_where(project, None, |_| true)
+    }
+
+    pub(crate) fn settle_folder(&self, project: &str, folder: &str) -> Vec<String> {
+        self.settle_where(Some(project), Some(folder), |_| true)
     }
 
     pub(super) fn settle_scan(&self, checked: &mut HashMap<String, Instant>) {
-        self.settle_where(None, |id| {
+        self.settle_where(None, None, |id| {
             let fresh = checked.get(id).is_some_and(|at| at.elapsed() < RECHECK);
             if !fresh {
                 checked.insert(id.to_string(), Instant::now());
@@ -82,7 +86,7 @@ impl Core {
         });
     }
 
-    fn settle_where(&self, project: Option<&str>, mut may_check: impl FnMut(&str) -> bool) -> Vec<String> {
+    fn settle_where(&self, project: Option<&str>, folder: Option<&str>, mut may_check: impl FnMut(&str) -> bool) -> Vec<String> {
         let terminals = self.terminals.list();
         let bulk = project.is_some();
         let candidates: Vec<_> = {
@@ -90,7 +94,7 @@ impl Core {
             let days = st.settings.settle_days;
             st.threads.iter()
                 .filter(|t| project.is_none_or(|p| t.project == p) && self.eligible(&st, t, &terminals))
-                .filter(|t| !t.kept && (!bulk || !t.unread))
+                .filter(|t| !t.kept && (!bulk || !t.unread) && folder.is_none_or(|id| !t.pinned && t.folder.as_deref() == Some(id)))
                 .map(|t| {
                     let dir = thread_dir(&st, t);
                     let own = st.project(&t.project).is_some_and(|p| p.path != dir);

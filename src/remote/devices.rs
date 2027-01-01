@@ -57,7 +57,7 @@ pub(super) fn needs(method: &str, parts: &[&str]) -> Level {
         (m, ["api", "envs", _, rest @ ..]) => super::envs::forward_needs(m, rest).unwrap_or(Approve),
         ("PATCH", ["api", "push", "prefs"]) => Look,
         ("POST", ["api", "attachments" | "keep-working"] | ["api", "projects", _, "threads"]) => Send,
-        ("POST", ["api", "threads", _, "messages" | "stop" | "model" | "archive" | "unarchive" | "settle" | "unsettle" | "snooze" | "plan"]) => Send,
+        ("POST", ["api", "threads", _, "messages" | "stop" | "model" | "archive" | "unarchive" | "settle" | "unsettle" | "snooze" | "folder" | "plan"]) => Send,
         ("POST", ["api", "threads", _, "jobs", _, "stop"]) => Send,
         ("POST", ["api", "threads", _, "rules"] | ["api", "threads", _, "rules", "undo"]) => Send,
         ("POST", ["api", "threads", _, "pr", "fix" | "ask" | "dismiss"]) => Send,

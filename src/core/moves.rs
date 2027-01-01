@@ -103,7 +103,7 @@ impl Core {
                 t.project = project.to_string();
                 t.name = fresh.unwrap_or_else(|| t.name.clone());
                 (t.cwd, t.worktree_base, t.imported, t.recall) = (None, None, None, None);
-                (t.harness, t.merged, t.settled, t.settled_pull, t.place) = (Harness::default(), false, false, 0, 0);
+                (t.harness, t.merged, t.settled, t.settled_pull, t.place, t.folder) = (Harness::default(), false, false, 0, 0, None);
                 t.touched_paths.clear();
                 t.change_trees.clear();
                 t.items.iter_mut().for_each(|i| i.snapshot = None);

@@ -636,6 +636,7 @@ pub(super) enum ForwardKind {
     Settle(String),
     Unsettle(String),
     Snooze(String),
+    Folder(String),
     Approval(String, String),
     NewThread(String),
 }
@@ -665,6 +666,7 @@ pub(super) fn forward_spec(method: &str, rest: &[&str]) -> Option<ForwardSpec> {
         ("POST", ["threads", id, "settle"]) if valid_seg(id) => spec(Settle((*id).into()), Send, format!("/api/threads/{id}/settle"), "/api/threads/:id/settle"),
         ("POST", ["threads", id, "unsettle"]) if valid_seg(id) => spec(Unsettle((*id).into()), Send, format!("/api/threads/{id}/unsettle"), "/api/threads/:id/unsettle"),
         ("POST", ["threads", id, "snooze"]) if valid_seg(id) => spec(Snooze((*id).into()), Send, format!("/api/threads/{id}/snooze"), "/api/threads/:id/snooze"),
+        ("POST", ["threads", id, "folder"]) if valid_seg(id) => spec(Folder((*id).into()), Send, format!("/api/threads/{id}/folder"), "/api/threads/:id/folder"),
         ("POST", ["threads", id, "archive"]) if valid_seg(id) => spec(Archive((*id).into()), Send, format!("/api/threads/{id}/archive"), "/api/threads/:id/archive"),
         ("POST", ["threads", id, "unarchive"]) if valid_seg(id) => spec(Unarchive((*id).into()), Send, format!("/api/threads/{id}/unarchive"), "/api/threads/:id/unarchive"),
         ("POST", ["threads", id, "approvals", item]) if valid_seg(id) && valid_seg(item) => {
@@ -743,6 +745,10 @@ fn sanitize_forward_body(spec: &ForwardSpec, raw: &[u8]) -> Result<Option<String
         Snooze(_) => {
             let v = parse_obj()?;
             Ok(Some(copy_fields(&v, &["when"])))
+        }
+        Folder(_) => {
+            let v = parse_obj()?;
+            Ok(Some(copy_fields(&v, &["folder"])))
         }
         Model(_) => {
             let v = parse_obj()?;
@@ -2155,7 +2161,7 @@ pub(super) mod tests {
         assert!(forward_spec("GET", &["usage"]).is_some());
         assert!(forward_spec("GET", &["settings"]).is_some());
         assert!(forward_spec("POST", &["history"]).is_some());
-        for action in ["messages", "settle", "unsettle", "snooze"] {
+        for action in ["messages", "settle", "unsettle", "snooze", "folder"] {
             assert_eq!(forward_needs("POST", &["threads", "t1", action]), Some(Level::Send));
         }
         assert_eq!(forward_needs("POST", &["threads", "t1", "approvals", "i1"]), Some(Level::Approve));

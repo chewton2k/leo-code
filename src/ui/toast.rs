@@ -39,6 +39,7 @@ pub(super) enum ToastAction {
     Restart(PathBuf), Unarchive(String),
     Unsettle(Vec<String>),
     Unsnooze(String, bool),
+    Refile(crate::core::folders::Refile),
     UndoMove(Box<crate::core::moves::Moved>),
     OpenProject(String),
     ShowImport,
@@ -272,6 +273,7 @@ impl App {
                     self.core.undo_snooze(&id, settled);
                     self.pinned_at = Some((id, Instant::now()));
                 }
+                Some((_, ToastAction::Refile(undo))) => self.core.undo_refile(undo),
                 Some((_, ToastAction::UndoMove(moved))) => self.undo_move(&moved),
                 Some((_, ToastAction::Unarchive(id))) => self.core.set_archived(&id, false),
                 Some((_, ToastAction::OpenProject(id))) => self.select_project(id),

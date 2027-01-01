@@ -1501,6 +1501,7 @@ fn summary(state: &State, t: &Thread) -> Value {
         "who": who,
         "captain": captain.filter(|_| State::is_captain_lead(t)).map(|c| json!({"name": c.name, "role": c.role, "chief": c.chief})),
         "pinned": t.pinned,
+        "folderId": state.folder_of(t).map(|f| &f.id),
         "turn": t.turn,
         "keepWorking": keep_working_eligible(state, t).then(|| thread_keep_mode(t)).flatten(),
         "keepWorkingAt": keep_working_eligible(state, t).then(|| t.harness.until.as_ref().map(|u| u.at)).flatten(),
@@ -1845,6 +1846,9 @@ fn opened(core: &Arc<Core>, remote: &Remote, state: &State, signed: [bool; Provi
         out["snoozeWaits"] = json!(state.needs_answer(&t.id));
         out["snoozeTimes"] = snooze::times(now).into_iter().map(|(name, at)| json!({"name": name, "at": snooze::clock(at), "until": snooze::long_label(now, at)})).collect();
     }
+    if state.fileable(t) && !t.settled && !t.archived && t.snooze.is_none() {
+        out["folders"] = state.folders.iter().filter(|f| f.project == t.project).map(|f| json!({"id": f.id, "name": f.name})).collect();
+    }
     out["scriptRunning"] = json!(core.script_run(&t.id).is_some_and(|r| r.running()));
     out["changes"] = totals.map_or(Value::Null, |(added, removed)| json!({"added": added, "removed": removed}));
     out["planOffer"] = plan_offer_json(state, signed, t);
@@ -2103,6 +2107,7 @@ fn listing(state: &State, level: Level) -> Value {
         "api": 1,
         "threads": threads,
         "projects": projects,
+        "folders": state.folders.iter().map(|f| json!({"id": f.id, "name": f.name, "project": f.project})).collect::<Vec<_>>(),
         "providers": providers_json(state),
         "favorites": state.settings.favorite_models,
         "provider": state.settings.provider().name(),
@@ -4745,6 +4750,14 @@ fn act(core: &Arc<Core>, remote: &Remote, id: &str, action: &[&str], body: &Valu
             if !done { return Err(409); }
             "snooze"
         }
+        ["folder"] => {
+            let folder = match &body["folder"] {
+                Value::Null => None,
+                folder => Some(folder.as_str().ok_or(400u16)?),
+            };
+            core.file_thread(id, folder).ok_or(409u16)?;
+            "folder"
+        }
         ["archive"] => {
             let modes = {
                 let state = core.lock();
@@ -5537,6 +5550,7 @@ mod tests {
                 ("POST", at("settle"), Value::Null, Send, 202),
                 ("POST", at("unsettle"), Value::Null, Send, 202),
                 ("POST", at("snooze"), json!({"when": "Tomorrow morning"}), Send, 202),
+                ("POST", at("folder"), json!({"folder": "gone"}), Send, 409),
                 ("POST", at("archive"), Value::Null, Send, 202),
                 ("POST", at("unarchive"), Value::Null, Send, 202),
                 ("POST", at("pr/fix"), json!({}), Send, 409),
@@ -5756,6 +5770,14 @@ mod tests {
         assert_eq!(r.post("snooze", Value::Null), 202);
         assert_eq!(r.read()["thread"]["snoozed"], Value::Null);
         assert_eq!(r.post("snooze", Value::Null), 409);
+        let project = r.core.lock().thread(&r.id).unwrap().project.clone();
+        let folder = r.core.new_folder(&project, None).unwrap();
+        assert_eq!((r.post("folder", json!({"folder": "gone"})), r.post("folder", json!({"folder": 1}))), (409, 400));
+        assert_eq!(r.post("folder", json!({"folder": folder})), 202);
+        let filed = r.read()["thread"].clone();
+        assert_eq!((&filed["folderId"], &filed["folders"]), (&json!(folder), &json!([{"id": folder, "name": "New folder"}])));
+        assert_eq!(r.post("folder", json!({"folder": null})), 202);
+        assert_eq!(r.read()["thread"]["folderId"], Value::Null);
         assert_eq!(ids(json!({"shelf": "settled"})), (0, 0));
         assert_eq!(r.request("POST", &format!("/api/threads/{}/archive", r.id), "wrong", "").0, 401);
         r.core.edit(&r.id, |t| t.harness.until = Some(crate::state::Until { at: i64::MAX, started: 0, mission: String::new(), idle: 0 }));
