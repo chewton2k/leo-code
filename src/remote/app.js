@@ -2942,9 +2942,9 @@ function loadDiagram(source, light) {
 
 function drawDiagram(box) {
   const slot = loadDiagram(box.source, !isDark());
-  box.slot = slot;
+  box.drawn = slot;
   const apply = () => {
-    if (slot.error || box.slot !== slot) return;
+    if (slot.error || box.drawn !== slot) return;
     const hit = el("button");
     hit.type = "button";
     hit.setAttribute("aria-label", "Open the diagram");

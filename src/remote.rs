@@ -7489,6 +7489,44 @@ mod tests {
         assert!(context.with(|ctx| ctx.eval::<bool, _>(format!("{}{test}{success}{later}{check}", &script[start..end])).unwrap()));
     }
 
+    fn page_part(from: &str) -> &'static str {
+        let script = include_str!("remote/app.js");
+        let part = &script[script.find(from).unwrap()..];
+        &part[..part.find("\n}").unwrap() + 2]
+    }
+
+    fn page_says(script: String) -> bool {
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        context.with(|ctx| ctx.eval::<bool, _>(script)).unwrap()
+    }
+
+    #[test]
+    fn a_drawn_diagram_takes_the_place_of_its_code() {
+        let page = r#"
+            class Node {
+                constructor() { this.kids = ["code"]; this.named = ""; }
+                get slot() { return this.named; }
+                set slot(name) { this.named = String(name); }
+                setAttribute() {}
+                addEventListener() {}
+                append(kid) { this.kids.push(kid); }
+                replaceChildren(...kids) { this.kids = kids; }
+            }
+            const el = () => new Node(), isDark = () => true, openMediaViewer = () => {};
+            const loadDiagram = (source) => ({ ready: true, error: source === "bad", url: "blob:1" });
+            const good = new Node(), bad = new Node();
+            good.source = "graph LR";
+            bad.source = "bad";
+        "#;
+        let check = r#"
+            drawDiagram(good);
+            drawDiagram(bad);
+            good.kids.length === 1 && good.kids[0].kids.at(-1).src === "blob:1" && bad.kids[0] === "code"
+        "#;
+        assert!(page_says(format!("{page}{}{check}", page_part("function drawDiagram("))));
+    }
+
     #[test]
     fn a_phone_gets_a_diagram_as_a_picture_that_holds_no_page() {
         let r = Running::new();
