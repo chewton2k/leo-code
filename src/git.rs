@@ -1853,6 +1853,7 @@ pub struct Place {
     pub github: bool,
     pub borrowed: bool,
     pub unpushed: usize,
+    pub tip: String,
     pub own: usize,
     pub dirty: bool,
 }
@@ -1872,6 +1873,7 @@ pub fn place(cwd: &str) -> Place {
         remote: git_timed(cwd, &["remote", "get-url", "origin"], READ_TIMEOUT).is_ok(),
         github: false,
         unpushed: count(&["--not", "--remotes=origin"]),
+        tip: head_commit(cwd).unwrap_or_default(),
         own: merge_base(cwd).map_or(0, |base| count(&["--not", &base])),
         dirty: is_dirty(cwd),
     }

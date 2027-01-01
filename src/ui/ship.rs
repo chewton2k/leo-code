@@ -298,10 +298,18 @@ impl App {
     }
 
     pub(super) fn ship_read(&mut self, ctx: &egui::Context) {
-        let Some(way) = self.ship_asked.take() else { return };
+        let Some((way, branch)) = self.ship_asked.take() else { return };
         let Some(read) = self.changes.take() else { return };
+        let here = self.branch_place().map(|place| place.branch).unwrap_or_default();
+        let busy = self.git_project.clone().is_some_and(|dir| self.folder_busy(&dir));
         match &read {
-            Ok(view) if !view.staged.is_empty() || !view.committable.is_empty() || self.branch_place().is_some_and(|place| way.waits(&place)) => self.ship(ctx, view, way),
+            Ok(_) if busy || here != branch => self.toast_as(Tone::Warn, if busy { "An agent started working here, so nothing was committed".into() } else { format!("This folder moved from {branch} to {here}, so nothing was committed") }),
+            Ok(view) if !view.staged.is_empty() => {
+                self.editor.tab = RightTab::Changes;
+                self.set_panel(true);
+                self.toast_as(Tone::Warn, "Some changes are staged. Check them here, then commit");
+            }
+            Ok(view) if !view.committable.is_empty() || self.branch_place().is_some_and(|place| way.waits(&place)) => self.ship(ctx, view, way),
             Ok(_) => self.toast_as(Tone::Warn, if self.git_thread.is_some() { "This thread has no changes to commit" } else { "Nothing to commit" }),
             Err(why) => self.toast_as(Tone::Bad, format!("Could not read the changes: {}", crate::github::one_line(why, 200))),
         }
@@ -352,7 +360,7 @@ impl App {
 
     pub(super) fn ship_row(&mut self, ui: &mut Ui) {
         let owner = notes_id(&self.git_project, &self.git_thread);
-        if let Some(step) = self.ship_step(owner).or(self.ship_asked.map(|_| "Reading the changes…")) {
+        if let Some(step) = self.ship_step(owner).or(self.ship_asked.as_ref().map(|_| "Reading the changes…")) {
             return card_row(ui, |ui| step_row(ui, step, HEIGHT));
         }
         let Some((place, dir)) = self.branch_place().zip(self.git_project.clone()) else { return };
@@ -360,10 +368,13 @@ impl App {
         let open = pr.as_ref().filter(|pr| pr.state == "OPEN");
         let commits = place.dirty;
         let way = first_way(ui.data(|d| d.get_temp::<Way>(owner.with("ship-way"))), commits, Some(&place), open);
-        if !commits && (!way.waits(&place) || way == Way::Pull && pr.is_some()) {
+        let shipped = pr.as_ref().is_some_and(|pr| pr.state == "OPEN" || place.unpushed == 0 || place.tip == pr.head);
+        if !commits && (!way.waits(&place) || way == Way::Pull && shipped) {
             return;
         }
-        let off = if self.git_job.is_some() || self.review.busy() {
+        let off = if self.draft_job.as_ref().is_some_and(|(of, pull, _)| *of == owner && !*pull) {
+            Some("Waiting for the message")
+        } else if self.git_job.is_some() || self.review.busy() {
             Some("Waiting for Git")
         } else if self.folder_busy(&dir) {
             Some("Waiting for the agent to finish")
@@ -378,7 +389,7 @@ impl App {
         self.hot.insert("card-ship", main);
         self.hot.insert("card-ship-more", caret);
         if let Some(pressed) = pressed {
-            self.ship_asked = Some(if let Pressed::Picked(other) = pressed { other } else { way });
+            self.ship_asked = Some((if let Pressed::Picked(other) = pressed { other } else { way }, place.branch.clone()));
             (self.changes_job, self.changes_at) = (None, None);
             ui.ctx().request_repaint();
         }
@@ -489,7 +500,7 @@ mod tests {
     use super::*;
 
     fn at(branch: &str) -> Place {
-        Place { branch: branch.into(), base: Some("main".into()), remote: true, github: true, borrowed: false, unpushed: 0, own: 1, dirty: false }
+        Place { branch: branch.into(), base: Some("main".into()), remote: true, github: true, borrowed: false, unpushed: 0, tip: String::new(), own: 1, dirty: false }
     }
 
     #[test]
@@ -575,6 +586,14 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
+        let dirty = |app: &mut App| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while !app.branch_place().is_some_and(|place| place.dirty) {
+                assert!(Instant::now() < until, "the change never showed");
+                frame(app, vec![]);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
         let click = |app: &mut App, pos: egui::Pos2| {
             let press = |pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default() };
             for event in [egui::Event::PointerMoved(pos), press(true), press(false)] {
@@ -597,9 +616,7 @@ mod tests {
 
         std::fs::write(repo.join("a.txt"), "two").unwrap();
         app.refresh_side();
-        while !app.branch_place().unwrap().dirty {
-            frame(&mut app, vec![]);
-        }
+        dirty(&mut app);
         app.commit_msg = "Change a".into();
         settle(&mut app);
         let pos = app.hot["card-ship-more"].center();
@@ -611,14 +628,48 @@ mod tests {
         assert!(run(&["ls-remote", "origin", "fix"]).starts_with(&run(&["rev-parse", "HEAD"])));
         assert!(!app.hot.contains_key("card-ship"), "nothing is left to do");
 
+        std::fs::write(repo.join("a.txt"), "staged").unwrap();
+        run(&["add", "a.txt"]);
+        app.refresh_side();
+        dirty(&mut app);
+        app.commit_msg = "Staged".into();
+        settle(&mut app);
+        assert!(!app.show_changes);
+        let pos = app.hot["card-ship"].center();
+        click(&mut app, pos);
+        settle(&mut app);
+        assert!(app.show_changes && app.editor.tab == RightTab::Changes, "staged files are shown before they are committed");
+        assert_eq!(run(&["log", "-1", "--format=%s"]), "Change a");
+        (app.show_changes, app.commit_msg) = (false, String::new());
+        run(&["reset", "-q"]);
+
+        run(&["switch", "-qc", "other"]);
+        app.ship_asked = Some((Way::Commit, "fix".into()));
+        (app.changes_job, app.changes_at) = (None, None);
+        app.refresh_side();
+        let until = Instant::now() + Duration::from_secs(20);
+        while app.ship_asked.is_some() || app.branch_place().is_none_or(|place| place.branch != "other") {
+            assert!(Instant::now() < until, "the read never finished");
+            frame(&mut app, vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(run(&["log", "-1", "--format=%s"]), "Change a", "a press never follows the folder to another branch");
+        run(&["switch", "-q", "fix"]);
+        app.refresh_side();
+        let until = Instant::now() + Duration::from_secs(20);
+        while app.branch_place().is_none_or(|place| place.branch != "fix") {
+            assert!(Instant::now() < until, "the branch never came back");
+            frame(&mut app, vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
         let thread = core.new_thread(&project, Provider::Claude, "default", None);
         std::fs::write(repo.join("a.txt"), "not from the thread").unwrap();
         app.open_thread(project, thread.clone());
         app.refresh_side();
-        while !app.branch_place().is_some_and(|place| place.dirty) {
-            frame(&mut app, vec![]);
-        }
+        dirty(&mut app);
         core.edit(&thread, |t| t.status = crate::state::Status::Running);
+        settle(&mut app);
         let pos = app.hot["card-ship"].center();
         click(&mut app, pos);
         assert!(app.ship_asked.is_none(), "it waits for the agent");
@@ -667,7 +718,7 @@ mod tests {
         assert_eq!((run(&["log", "-1", "--format=%s"]), committed()), ("init".into(), false));
 
         assert!(go(load("one"), Way::Commit).unwrap().ends_with("one"));
-        assert_eq!(crate::git::place(cwd), Place { branch: "fix".into(), base: Some("main".into()), remote: true, github: false, borrowed: false, unpushed: 1, own: 1, dirty: false });
+        assert_eq!(crate::git::place(cwd), Place { branch: "fix".into(), base: Some("main".into()), remote: true, github: false, borrowed: false, unpushed: 1, tip: run(&["rev-parse", "HEAD"]), own: 1, dirty: false });
         assert!(run(&["ls-remote", "origin", "fix"]).is_empty(), "Commit never pushes");
 
         assert_eq!(go(load("two"), Way::Push), Ok("fix".into()));

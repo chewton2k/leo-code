@@ -228,7 +228,7 @@ pub struct App {
     bringing: bool,
     pulling: bool,
     shipping: Option<ship::Run>,
-    ship_asked: Option<ship::Way>,
+    ship_asked: Option<(ship::Way, String)>,
     shipped: Option<ship::Shipped>,
     conflicts: Conflicts,
     second: Option<(Provider, String, String)>,

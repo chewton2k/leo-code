@@ -461,12 +461,22 @@ impl Core {
         std::thread::spawn(move || {
             core.ensure_loaded(&thread);
             core.notice(&thread, format!("Fetching {} from GitHub…", pr.base));
-            let (repo, dir) = {
+            let (repo, dir, waits) = {
                 let st = core.lock();
-                let found = st.thread(&thread).and_then(|t| Some((st.project(&t.project)?.path.clone(), thread_dir(&st, t))));
+                let found = st.thread(&thread).and_then(|t| Some((st.project(&t.project)?.path.clone(), thread_dir(&st, t), t.worktree_pending)));
                 found.unwrap_or_default()
             };
-            let _ = crate::git::catch_up(&repo, &dir, &pr);
+            if !waits && std::path::Path::new(&dir).exists() {
+                let on = crate::git::current_branch(&dir).unwrap_or_default();
+                if on != pr.branch {
+                    core.run_pull(&thread, |run| run.preparing = false);
+                    core.notice(&thread, format!("This folder is on {on}, not {}, so nobody was asked to resolve the conflicts. Switch it back and try again.", pr.branch));
+                    return;
+                }
+                if let Err(why) = crate::git::catch_up(&repo, &dir, &pr) {
+                    core.notice(&thread, format!("This folder was not updated from GitHub first: {}.", crate::github::one_line(&why, 300)));
+                }
+            }
             let fetched = crate::git::fetch_base(&repo, &pr);
             if core.lock().thread(&thread).is_none_or(|t| t.archived) {
                 core.run_pull(&thread, |run| run.preparing = false);
@@ -475,8 +485,8 @@ impl Core {
             }
             match fetched {
                 Ok(base) => core.send(&thread, &format!(
-                    "This branch conflicts with `{}`. Its latest commit is already fetched as `{base}`. Merge `{base}` into this branch and resolve the conflicts, keeping what both sides meant to do. Run the checks that cover the files you touched, then commit the merge. Do not fetch or push: I will review it first.",
-                    pr.base
+                    "This branch, `{}`, conflicts with `{}`. The latest commit of `{}` is already fetched as `{base}`. Merge `{base}` into this branch and resolve the conflicts, keeping what both sides meant to do. Run the checks that cover the files you touched, then commit the merge. Do not fetch or push: I will review it first.",
+                    pr.branch, pr.base, pr.base
                 )),
                 Err(why) => core.notice(&thread, format!("Could not fetch {}, so the conflicts are still there: {}.", pr.base, crate::github::one_line(&why, 300))),
             }
@@ -1179,7 +1189,22 @@ mod tests {
         let (said, queue) = asked(&conflicting);
         assert!(said.contains("archived") && queue.is_empty(), "{said}");
         rig.core.edit(&rig.id, |t| t.archived = false);
-        run(&rig.at("repo"), &["worktree", "remove", "--force", &rig.folder]);
+        run(&rig.folder, &["switch", "-qc", "elsewhere"]);
+        let (said, queue) = asked(&conflicting);
+        assert!(said.contains("on elsewhere, not fix") && queue.is_empty(), "{said}");
+        run(&rig.folder, &["switch", "-q", "fix"]);
+        let repo = rig.at("repo");
+        run(&repo, &["switch", "-q", "--detach"]);
+        let before = run(&repo, &["rev-parse", "HEAD"]);
+        let folder = rig.core.lock().thread(&rig.id).unwrap().cwd.clone();
+        rig.core.edit(&rig.id, |t| (t.cwd, t.worktree_pending) = (None, true));
+        asked(&conflicting);
+        assert_eq!(run(&repo, &["rev-parse", "HEAD"]), before, "the person's own checkout stays where it is");
+        rig.core.edit(&rig.id, |t| {
+            (t.cwd, t.worktree_pending) = (folder, false);
+            t.queue.clear();
+        });
+        run(&repo, &["worktree", "remove", "--force", &rig.folder]);
         let (_, queue) = asked(&conflicting);
         let [text] = &queue[..] else { panic!("{queue:?}") };
         assert!(text.contains("Merge `refs/remotes/origin/main` into this branch") && text.contains("Do not fetch or push"), "{text}");
