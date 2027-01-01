@@ -2216,6 +2216,7 @@ impl Core {
             return None;
         }
         let t = st.thread_mut_if(thread, |t| t.turn == turn && t.status == Status::Running
+            && !(t.provider == Provider::Agy && t.fixing())
             && !t.context.warned && t.context.rebuilding == 0 && t.context_percent() >= 85)?;
         t.context.warned = true;
         Some((t.provider, t.context_percent()))
@@ -7078,6 +7079,9 @@ pub(crate) mod tests {
         assert_eq!(core.take_context_warning(&id, 2), None);
         core.edit(&id, |t| t.context.rebuilding = 0);
         assert_eq!(core.take_context_warning(&id, 1), None);
+        core.edit(&id, |t| (t.provider, t.harness.pull.fixing) = (Provider::Agy, Some(Default::default())));
+        assert_eq!(core.take_context_warning(&id, 2), None, "Antigravity has no leo tools while it fixes a pull request");
+        core.edit(&id, |t| (t.provider, t.harness.pull.fixing) = (Provider::Codex, None));
         assert_eq!(core.take_context_warning(&id, 2), Some((Provider::Codex, 85)));
     }
 
