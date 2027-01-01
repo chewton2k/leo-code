@@ -2505,6 +2505,7 @@ mod tests {
             status: Status::Idle,
             session: None,
             imported: None,
+            left: None,
             depth: 1,
             final_text: None,
             last_turn_stopped: false,

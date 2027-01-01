@@ -4272,7 +4272,6 @@ fn tool_path(text: &str) -> Option<String> {
 
 pub(super) fn model_switch_notice(text: &str) -> bool {
     matches!(text.strip_prefix("Continuing with "), Some("Claude" | "Codex" | "Antigravity" | "GitHub Copilot"))
-        || text.strip_prefix("Next turn uses ").is_some_and(|settings| settings.contains(" · "))
         || text.split_once(" hit its usage limit, so this task moved to ").is_some_and(|(from, to)| {
             Provider::ALL.iter().any(|p| p.short_label() == from)
                 && Provider::ALL.iter().any(|p| p.short_label() == to)
@@ -4989,7 +4988,6 @@ mod tests {
             "Continuing with Claude",
             "Continuing with Codex",
             "Continuing with Antigravity",
-            "Next turn uses sonnet · default effort",
             "Claude hit its usage limit, so this task moved to AGY",
         ] {
             assert!(model_switch_notice(notice), "{notice}");
@@ -5002,7 +5000,7 @@ mod tests {
         })).unwrap();
         thread.items = vec![
             Item::new(Kind::Notice, "Provider disconnected"),
-            Item::new(Kind::Notice, "Next turn uses sonnet · default effort"),
+            Item::new(Kind::Notice, "Continuing with Codex"),
         ];
         let _ = egui::Context::default().run_ui(Default::default(), |ui| {
             assert_eq!(composer::shown_failure(ui, &thread).map(|i| i.text.as_str()), Some("Provider disconnected"));

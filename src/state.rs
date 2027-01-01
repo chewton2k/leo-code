@@ -904,6 +904,19 @@ pub struct Captain {
     pub home: Option<String>,
 }
 
+/// The session a thread left for another provider, kept until the next message in case it comes back.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Left {
+    pub provider: Provider,
+    pub turn: u64,
+    pub session: Option<String>,
+    pub handoff: Option<String>,
+    pub context: AgentContext,
+    pub context_tokens: u64,
+    pub context_window: u64,
+    pub notice: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Thread {
     #[serde(default)]
@@ -1040,6 +1053,8 @@ pub struct Thread {
     /// Local summary of the earlier conversation, prefixed to the next prompt after a provider or session change.
     #[serde(default)]
     pub handoff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<Left>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited: Option<String>,
     #[serde(default)]
@@ -1189,6 +1204,7 @@ impl Thread {
     }
 
     pub(crate) fn reset_context(&mut self) {
+        self.left = None;
         self.context.start = self.items.len();
         self.context.collapses.clear();
         self.context.rebuilding = 0;
@@ -1387,6 +1403,7 @@ impl Thread {
             resume_at: self.resume_at,
             resume_text: None,
             handoff: None,
+            left: None,
             inherited: None,
             recall: None, project_note: None, rebrief: None,
             pair: self.pair.clone(),
@@ -2838,6 +2855,7 @@ mod tests {
             status,
             session: None,
             imported: None,
+            left: None,
             depth: 0,
             final_text: None,
             last_turn_stopped: false,
@@ -2975,6 +2993,7 @@ mod tests {
                 status: Status::Idle,
                 session: None,
                 imported: None,
+                left: None,
                 depth: 0,
                 final_text: None,
                 last_turn_stopped: false,

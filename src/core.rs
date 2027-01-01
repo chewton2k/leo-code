@@ -98,6 +98,7 @@ const LIFTED_DETAIL: &str = "lifted";
 /// Start of the notice an undo leaves; the last such notice carries the Redo button.
 pub(crate) const UNDONE: &str = "Files restored to before this message";
 const STILL_REMEMBERS: &str = " The agent still remembers later turns.";
+const CONTINUING: &str = "Continuing with ";
 pub(crate) const REWOUND: &str = "Rewound: the agent starts again from here. Files are unchanged.";
 
 pub(crate) const JOB_PREFIX: &str = "[leo] A job from captain";
@@ -1144,6 +1145,7 @@ impl Core {
         self.update(|st| {
             let Some(t) = st.thread_mut_if(thread, |t| !t.loaded) else { return };
             t.items = items;
+            tidy_switches(t);
             t.loaded = true;
             t.touched = Some(std::time::Instant::now());
         });
@@ -2344,15 +2346,11 @@ impl Core {
             return switched;
         }
         self.update(|st| {
-            let named = model_label(st, model);
             let Some(t) = st.thread_mut_if(thread, |t| !t.busy()) else { return false };
             if t.provider != provider {
                 return false;
             }
             (t.model, t.effort, t.context_window, t.auto) = (model.into(), effort.map(str::to_string), 0, false);
-            if t.turn > 0 || !t.items.is_empty() {
-                t.items.push(Item::new(Kind::Notice, format!("Next turn uses {named} · {}", effort.map_or_else(|| "default effort".into(), effort_label))));
-            }
             self.kill_agent(thread);
             self.save_thread(t);
             self.store.save_meta(st);
@@ -2417,10 +2415,11 @@ impl Core {
                 return None;
             }
             let resend = (t.status == Status::Failed).then(|| unfinished_request(t)).flatten();
-            let started = t.turn > 0 || !t.items.is_empty();
             move_to(t, provider, model, effort, resend.as_ref().map(|(text, _)| text.as_str()));
-            if started {
-                t.items.push(Item::new(Kind::Notice, format!("Continuing with {name}")));
+            if let Some(left) = &mut t.left {
+                let notice = Item::new(Kind::Notice, format!("{CONTINUING}{name}"));
+                left.notice = Some(notice.id.clone());
+                t.items.push(notice);
             }
             self.kill_agent(thread);
             self.save_thread(t);
@@ -4103,6 +4102,7 @@ pub(crate) fn blank_thread<'a>(st: &'a mut State, project: &str, provider: Provi
         status: Status::Idle,
         session: None,
         imported: None,
+        left: None,
         depth,
         final_text: None,
         last_turn_stopped: false,
@@ -4247,14 +4247,76 @@ fn auto_next(st: &State, t: &Thread) -> Option<AutoNext> {
     Some(AutoNext { model: auto_model(st, provider), provider, why, ask })
 }
 
+fn switch_line(item: &Item) -> bool {
+    item.kind == Kind::Notice && item.text.strip_prefix(CONTINUING).is_some_and(|name| Provider::ALL.iter().any(|p| p.spoken() == name))
+}
+
+/// Older chats kept a line for every model and provider picked; only the last switch before a message stays.
+fn tidy_switches(t: &mut Thread) {
+    let mut drop = vec![false; t.items.len()];
+    let (mut now, mut run) = (None::<String>, Vec::new());
+    for n in 0..=t.items.len() {
+        let item = t.items.get(n);
+        if let Some(item) = item.filter(|i| i.kind == Kind::Notice) {
+            if item.text.starts_with("Next turn uses ") && item.text.contains(" · ") {
+                drop[n] = true;
+            } else if switch_line(item) {
+                run.push(n);
+            }
+            continue;
+        }
+        if let Some(last) = run.pop() {
+            let back = now.as_deref() == Some(t.items[last].text.as_str());
+            run.drain(..).chain(back.then_some(last)).for_each(|n| drop[n] = true);
+            now = Some(t.items[last].text.clone());
+        }
+    }
+    if !drop.contains(&true) {
+        return;
+    }
+    let kept = |to: usize| drop[..to.min(drop.len())].iter().filter(|gone| !**gone).count();
+    t.context.start = kept(t.context.start);
+    for part in &mut t.context.collapses {
+        (part.from, part.to) = (kept(part.from), kept(part.to));
+    }
+    if let Some(at) = t.read_to.as_ref().and_then(|id| t.items.iter().position(|i| i.id == *id)).filter(|&at| drop[at]) {
+        t.read_to = (0..at).rev().find(|&n| !drop[n]).map(|n| t.items[n].id.clone());
+    }
+    let mut gone = drop.into_iter();
+    t.items.retain(|_| !gone.next().unwrap_or_default());
+}
+
 /// Hand the conversation to another provider: it starts a new session with a summary.
+/// Coming back before a message was sent picks up the session it left.
 fn move_to(t: &mut Thread, provider: Provider, model: &str, effort: Option<&str>, resend: Option<&str>) {
-    let started = t.turn > 0 || !t.items.is_empty();
-    t.handoff = if started { Some(handoff(t, resend)) } else { t.inherited.as_deref().map(|carried| wrap_handoff(t.provider, carried)) };
-    t.reset_context();
-    t.context_window = 0;
+    let mut left = t.left.take().filter(|left| left.turn == t.turn);
+    if let Some(notice) = left.as_mut().and_then(|left| left.notice.take()) {
+        t.items.retain(|i| i.id != notice);
+    }
     (t.resume_at, t.resume_text) = (None, None);
-    (t.provider, t.model, t.effort, t.session) = (provider, model.into(), effort.map(str::to_string), None);
+    (t.model, t.effort) = (model.into(), effort.map(str::to_string));
+    if let Some(back) = left.take_if(|left| left.provider == provider) {
+        (t.provider, t.session, t.handoff) = (provider, back.session, back.handoff);
+        (t.context, t.context_tokens, t.context_window) = (back.context, back.context_tokens, back.context_window);
+        return;
+    }
+    let started = t.turn > 0 || !t.items.is_empty();
+    let left = left.or_else(|| {
+        started.then(|| Left {
+            provider: t.provider,
+            turn: t.turn,
+            session: t.session.take(),
+            handoff: t.handoff.take(),
+            context: t.context.clone(),
+            context_tokens: t.context_tokens,
+            context_window: t.context_window,
+            notice: None,
+        })
+    });
+    let from = left.as_ref().map_or(t.provider, |left| left.provider);
+    t.handoff = if started { Some(wrap_handoff(from, &handoff_body(t, resend))) } else { t.inherited.as_deref().map(|carried| wrap_handoff(from, carried)) };
+    t.reset_context();
+    (t.provider, t.session, t.context_window, t.left) = (provider, None, 0, left);
 }
 
 pub(crate) fn side_chat_defaults(settings: &Settings) -> (Provider, String, String) {
@@ -8044,7 +8106,7 @@ pub(crate) mod tests {
             let st = core.lock();
             let t = st.thread(&id).unwrap();
             assert_eq!((t.model.as_str(), t.effort.as_deref(), t.session.as_deref()), ("gpt-x", Some("low"), Some("s")));
-            assert!(t.items.last().unwrap().text.starts_with("Next turn uses gpt-x"));
+            assert_eq!(t.items.last().unwrap().text, "hello", "a model change adds no line");
         }
         core.edit(&id, |t| t.status = Status::Running);
         core.set_model(&id, Provider::Codex, "gpt-y", None);
@@ -8061,6 +8123,79 @@ pub(crate) mod tests {
         core.edit(&id, |t| t.walled = true);
         assert!(core.set_model(&id, Provider::Agy, "gemini-helium", None));
         assert_eq!(core.lock().thread(&id).unwrap().items.last().unwrap().text, "Continuing with Antigravity");
+    }
+
+    #[test]
+    fn switching_back_before_a_message_keeps_the_session_and_leaves_no_line() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.update(|st| st.settings.agy.enabled = true);
+        core.edit(&id, |t| {
+            t.items.extend([Item::new(Kind::User, "hello"), Item::new(Kind::Assistant, "hi")]);
+            (t.turn, t.context.start, t.context_tokens, t.context_window) = (1, 1, 900, 1000);
+            t.session = Some("first".into());
+        });
+        let look = || {
+            let st = core.lock();
+            let t = st.thread(&id).unwrap();
+            (t.provider, t.session.clone(), t.context.start, t.context_tokens, t.items.iter().skip(2).map(|i| i.text.clone()).collect::<Vec<_>>())
+        };
+        assert!(core.set_model(&id, Provider::Claude, "default", None));
+        assert!(core.set_model(&id, Provider::Claude, "claude-haiku-5-5", None));
+        assert!(core.set_model(&id, Provider::Agy, "gemini-helium", None));
+        assert_eq!(look(), (Provider::Agy, None, 2, 0, vec!["Continuing with Antigravity".into()]));
+        let handoff = core.lock().thread(&id).unwrap().handoff.clone().unwrap();
+        assert!(handoff.contains("with Codex") && handoff.contains("hello"), "{handoff}");
+        assert!(core.set_model(&id, Provider::Codex, "gpt-x", Some("low")));
+        assert_eq!(look(), (Provider::Codex, Some("first".into()), 1, 900, vec![]));
+        assert!(core.lock().thread(&id).unwrap().handoff.is_none());
+
+        core.set_model(&id, Provider::Claude, "default", None);
+        core.edit(&id, |t| {
+            t.turn += 1;
+            t.session = Some("second".into());
+            t.items.push(Item::new(Kind::User, "go on"));
+        });
+        core.set_model(&id, Provider::Codex, "gpt-x", None);
+        let (provider, session, _, _, lines) = look();
+        assert_eq!((provider, session), (Provider::Codex, None), "a session that missed a message is not picked up again");
+        assert_eq!(lines, ["Continuing with Claude", "go on", "Continuing with Codex"]);
+    }
+
+    #[test]
+    fn a_session_that_read_a_fix_is_not_picked_up_after_the_fix_ends() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        core.edit(&id, |t| {
+            t.items.push(Item::new(Kind::User, "fix it"));
+            (t.turn, t.session, t.harness.pull.fixing) = (1, Some("fix".into()), Some(Default::default()));
+        });
+        core.set_model(&id, Provider::Claude, "default", None);
+        core.edit(&id, lift_fix);
+        core.set_model(&id, Provider::Codex, "gpt-x", None);
+        assert_eq!(core.lock().thread(&id).unwrap().session, None);
+    }
+
+    #[test]
+    fn old_chats_lose_their_piles_of_switch_lines() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let note = |text: &str| Item::new(Kind::Notice, text);
+        core.edit(&id, |t| {
+            t.items = vec![
+                Item::new(Kind::User, "one"), note("Continuing with Codex"), note("Next turn uses gpt-x · High"), note("Continuing with Claude"),
+                Item::new(Kind::User, "two"), note("Continuing with Codex"), note("The check passed"), note("Continuing with Claude"),
+                Item::new(Kind::User, "three"), note("Continuing with Codex"), note("Next turn uses gpt-x · Low"),
+            ];
+            t.context.start = 8;
+            t.context.collapses = vec![Collapse { from: 4, to: 8, summary: "s".into() }];
+            t.read_to = Some(t.items[7].id.clone());
+            tidy_switches(t);
+            let text: Vec<_> = t.items.iter().map(|i| i.text.as_str()).collect();
+            assert_eq!(text, ["one", "Continuing with Claude", "two", "The check passed", "three", "Continuing with Codex"]);
+            assert_eq!((t.context.start, t.context.collapses[0].from, t.context.collapses[0].to), (4, 2, 4));
+            assert_eq!(t.read_to.as_deref(), Some(t.items[3].id.as_str()));
+        });
     }
 
     #[test]

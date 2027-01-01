@@ -142,6 +142,7 @@ impl Core {
                 }
                 let (provider, model, effort) = (t.provider, t.model.clone(), t.effort.clone());
                 move_to(t, provider, &model, effort.as_deref(), None);
+                t.left = None;
                 t.project = project.to_string();
                 t.approvals = t.approvals.filter(|free| !free);
                 t.name = fresh.unwrap_or_else(|| t.name.clone());

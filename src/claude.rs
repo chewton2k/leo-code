@@ -1808,6 +1808,7 @@ pub(crate) mod tests {
             status: Status::Idle,
             session: Some("s".into()),
             imported: None,
+            left: None,
             depth: 1,
             final_text: None,
             last_turn_stopped: false,
