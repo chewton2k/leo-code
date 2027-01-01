@@ -22,7 +22,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,7 @@ const FILES_LIST_CAP: usize = 300;
 const FILES_SCAN_CAP: usize = 20_000;
 const FILE_READ_BYTES: usize = 128 * 1024;
 const FILE_READ_LINES: usize = 2_000;
+const FOUND_READ_BYTES: u64 = 1 << 20;
 const FILE_QUERY_CAP: usize = 120;
 const FILE_NAME_CAP: usize = 80;
 const DRAIN_CAP: usize = 256 * 1024;
@@ -2935,6 +2936,32 @@ fn list_files_walk(folder: &ThreadFolder, dir_rel: &Path, query: &str) -> Result
     Ok((entries, more))
 }
 
+fn found_lines(folder: &ThreadFolder, words: &str) -> (Vec<Value>, bool) {
+    if words.chars().count() < 3 {
+        return (vec![], false);
+    }
+    let found = crate::git::grep(&folder.cwd.to_string_lossy(), words, Duration::from_secs(5), &AtomicBool::new(false));
+    let needle = words.to_lowercase();
+    let (mut shown, mut lines) = (String::new(), Vec::new());
+    let mut out = Vec::new();
+    for hit in found.hits {
+        if shown != hit.path {
+            let text = safe_canonical_child(folder, Path::new(&hit.path)).and_then(|_| crate::graph::read_inside(&folder.cwd, &hit.path, FOUND_READ_BYTES));
+            lines = text.map_or(vec![], |text| redact_secret_lines(text.split('\n').collect()).0);
+            shown.clone_from(&hit.path);
+        }
+        let Some(line) = hit.line.checked_sub(1).and_then(|at| lines.get(at)).filter(|line| line.to_lowercase().contains(&needle)) else { continue };
+        out.push(json!({
+            "path": hit.path,
+            "name": file_name_str(&hit.path),
+            "dir": parent_dir_str(&hit.path),
+            "line": hit.line,
+            "text": crate::git::around(line, words).0,
+        }));
+    }
+    (out, found.more)
+}
+
 fn thread_files_json(core: &Core, id: &str, query: &str) -> Result<Value, (u16, String)> {
     let folder = thread_folder(core, id)?;
     let dir_rel = clean_rel_path(&query_param(query, "dir").unwrap_or_default())?;
@@ -2964,6 +2991,7 @@ fn thread_files_json(core: &Core, id: &str, query: &str) -> Result<Value, (u16, 
     } else {
         list_files_walk(&folder, &dir_rel, &search)?
     };
+    let (lines, lines_more) = found_lines(&folder, &search);
     Ok(json!({
         "title": folder.title,
         "dir": dir_s,
@@ -2971,6 +2999,8 @@ fn thread_files_json(core: &Core, id: &str, query: &str) -> Result<Value, (u16, 
         "hasRepo": is_git,
         "entries": entries,
         "more": more,
+        "lines": lines,
+        "linesMore": lines_more,
     }))
 }
 
@@ -8361,6 +8391,37 @@ mod tests {
         }
 
         assert_eq!(r.get(&format!("/api/threads/{}/file?path=src/ok.rs", r.id)).0, 200);
+    }
+
+    #[test]
+    fn words_in_files_reach_a_phone_without_secrets_ignored_files_or_walls() {
+        let r = Running::new();
+        let repo = r._dir.0.join("repo-words");
+        init_git_repo(&repo);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let key = format!("-----BEGIN RSA {}-----\nneedleinsidekey\n-----END RSA {}-----", "PRIVATE KEY", "PRIVATE KEY");
+        std::fs::write(repo.join("src/a.rs"), format!("one\n    let Needle = 2;\n{key}\nlet k = \"sk-needle{}\";\n", "a1B2c3D4".repeat(5))).unwrap();
+        std::fs::write(repo.join(".gitignore"), "ignored.txt\n").unwrap();
+        for hidden in ["ignored.txt", ".env", "server.key"] {
+            std::fs::write(repo.join(hidden), "needle\n").unwrap();
+        }
+        r.core.edit(&r.id, |t| t.cwd = Some(repo.to_string_lossy().to_string()));
+        let lines = |q: &str| {
+            let (code, found) = r.get(&format!("/api/threads/{}/files?q={q}", r.id));
+            assert_eq!(code, 200);
+            found["lines"].as_array().unwrap().clone()
+        };
+        let found = lines("needle");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0]["path"].as_str(), found[0]["line"].as_u64(), found[0]["text"].as_str()), (Some("src/a.rs"), Some(2), Some("let Needle = 2;")));
+        assert!(lines("ne").is_empty());
+
+        let wall = repo.join("walled");
+        std::fs::create_dir_all(&wall).unwrap();
+        std::fs::write(wall.join("note.txt"), "needle\n").unwrap();
+        let folder = |walls| ThreadFolder { title: "t".into(), cwd: repo.canonicalize().unwrap(), walls, readonly: false };
+        assert_eq!(found_lines(&folder(vec![]), "needle").0.len(), 2);
+        assert_eq!(found_lines(&folder(vec![wall.canonicalize().unwrap()]), "needle").0.len(), 1);
     }
 
     #[test]

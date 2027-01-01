@@ -4,6 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,29 @@ pub fn run_tail(cmd: &mut Command, limit: Duration, max_bytes: usize) -> std::io
 /// `run_capped` with `input` on stdin.
 pub fn run_fed(cmd: &mut Command, input: &[u8], limit: Duration, max_bytes: usize) -> std::io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     run_with(cmd.stdin(Stdio::piped()), Some(input.to_vec()), limit, max_bytes, false)
+}
+
+pub fn run_until(cmd: &mut Command, limit: Duration, max_bytes: usize, stop: &AtomicBool) -> std::io::Result<(Option<ExitStatus>, Vec<u8>)> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).spawn()?;
+    let (out, reader) = drain(child.stdout.take().expect("stdout is piped"), max_bytes, false);
+    let end = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if stop.load(Ordering::Relaxed) || Instant::now() >= end || out.lock().unwrap().len() >= max_bytes {
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let grace = Instant::now() + Duration::from_millis(100);
+    while !reader.is_finished() && Instant::now() < grace {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let bytes = std::mem::take(&mut *out.lock().unwrap());
+    Ok((status, bytes))
 }
 
 fn run_with(cmd: &mut Command, input: Option<Vec<u8>>, limit: Duration, max_bytes: usize, tail: bool) -> std::io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
@@ -205,6 +229,19 @@ mod tests {
             unsafe { libc::kill(pid, 0) != 0 }
         });
         assert!(gone, "the background child of a timed-out command is still alive");
+    }
+
+    #[test]
+    fn run_until_ends_on_a_stop_or_a_full_buffer_and_keeps_what_was_read() {
+        let run = |script: &str, max, stop: &AtomicBool| {
+            let started = Instant::now();
+            let (status, out) = run_until(Command::new("sh").args(["-c", script]), Duration::from_secs(20), max, stop).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(10), "{script} was left running");
+            (status.and_then(|status| status.code()), out)
+        };
+        assert_eq!(run("echo hi; exit 3", 100, &AtomicBool::new(false)), (Some(3), b"hi\n".to_vec()));
+        assert_eq!(run("exec yes", 10, &AtomicBool::new(false)), (None, b"y\ny\ny\ny\ny\n".to_vec()));
+        assert_eq!(run("exec sleep 30", 10, &AtomicBool::new(true)).0, None);
     }
 
     #[test]

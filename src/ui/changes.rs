@@ -4,10 +4,12 @@ use crate::core::auto_reviewer;
 use crate::store::{EditorDraft, Store};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 const MAX_EDIT_BYTES: u64 = 1 << 20;
 const TREE_INDENT: f32 = 12.0;
+const SEARCH_PAUSE: Duration = Duration::from_millis(150);
 const EDITOR_GUTTER_GAP: f32 = 12.0;
 const EDITOR_CONTENT_MARGIN: Margin = Margin::symmetric(12, 10);
 
@@ -175,6 +177,74 @@ struct Tree {
     rows: Arc<Vec<TreeRow>>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct Hit {
+    path: String,
+    line: usize,
+    text: String,
+    mark: Option<std::ops::Range<usize>>,
+    large: bool,
+}
+
+type Hits = (Vec<Hit>, bool);
+
+struct Search {
+    root: String,
+    words: String,
+    due: Instant,
+    stop: Arc<AtomicBool>,
+    job: Option<Job<Hits>>,
+    found: Option<Arc<Hits>>,
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn find_hits(root: &str, words: &str, stop: &AtomicBool) -> Hits {
+    let found = crate::git::grep(root, words, crate::git::READ_TIMEOUT, stop);
+    let large = |path: &str| std::fs::symlink_metadata(std::path::Path::new(root).join(path)).is_ok_and(|meta| meta.len() > MAX_EDIT_BYTES);
+    let hits = found.hits.into_iter().map(|hit| {
+        let (text, mark) = crate::git::around(&hit.text, words);
+        Hit { large: large(&hit.path), path: hit.path, line: hit.line, text, mark }
+    });
+    (hits.collect(), found.more)
+}
+
+fn word_near(text: &str, line: usize, words: &str) -> std::ops::Range<usize> {
+    let (mut seen, mut at) = (0_usize, 1_usize);
+    let found = super::syntax::find_matches(text, words).into_iter().map(|(start, end)| {
+        at += text[seen..start].matches('\n').count();
+        seen = start;
+        (at.abs_diff(line), start, end)
+    }).min_by_key(|found| found.0);
+    let (start, end) = found.map_or_else(|| {
+        let start: usize = text.split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum();
+        (start, start)
+    }, |(_, start, end)| (start, end));
+    let chars = |at: usize| text[..at].chars().count();
+    chars(start)..chars(end)
+}
+
+fn marked(text: &str, mark: Option<std::ops::Range<usize>>, font: egui::FontId, color: Color32) -> egui::text::LayoutJob {
+    let plain = egui::text::TextFormat::simple(font, color);
+    let mark = mark.filter(|mark| text.get(mark.clone()).is_some()).unwrap_or(0..0);
+    let lit = egui::text::TextFormat { color: p().text, background: p().find_highlight(false).0, ..plain.clone() };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&text[..mark.start], 0.0, plain.clone());
+    job.append(&text[mark.clone()], 0.0, lit);
+    job.append(&text[mark.end..], 0.0, plain);
+    job
+}
+
+fn faint_folder(ui: &mut Ui, path: &str) {
+    if let Some((folder, _)) = path.rsplit_once('/') {
+        ui.add(egui::Label::new(RichText::new(folder).size(13.0).color(p().faint)).truncate());
+    }
+}
+
 /// State for the right-hand panel (Overview metadata, git Changes, and visual Code editor).
 #[derive(Default)]
 pub(super) struct CodeEditor {
@@ -193,6 +263,10 @@ pub(super) struct CodeEditor {
     files_loaded: bool,
     files_job: Option<(String, Job<Vec<String>>)>,
     filter: String,
+    filter_focus: bool,
+    search: Option<Search>,
+    picked: usize,
+    jump: Option<(String, usize, String)>,
     collapsed_dirs: HashSet<String>,
     /// Dropped whenever `files` changes; the rest of its key is compared each frame.
     tree: Option<Tree>,
@@ -291,6 +365,43 @@ impl CodeEditor {
         let drafts = drafts.into_iter().map(str::to_string).collect();
         self.tree = Some(Tree { drafts, query, collapsed: self.collapsed_dirs.clone(), rows: rows.clone() });
         rows
+    }
+
+    fn look(&mut self, ctx: &egui::Context) -> Option<Arc<Hits>> {
+        let words = self.filter.trim();
+        let Some(root) = self.root.as_ref().filter(|_| words.chars().count() >= 3) else {
+            self.search = None;
+            return None;
+        };
+        if self.search.as_ref().is_none_or(|search| search.words != words || search.root != *root) {
+            let due = Instant::now() + SEARCH_PAUSE;
+            self.search = Some(Search { root: root.clone(), words: words.to_owned(), due, stop: Arc::default(), job: None, found: None });
+        }
+        let search = self.search.as_mut()?;
+        if let Some(hits) = search.job.as_ref().and_then(details::take) {
+            (search.job, search.found) = (None, Some(Arc::new(hits)));
+        } else if search.job.is_none() && search.found.is_none() {
+            let left = search.due.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let (root, words, stop) = (search.root.clone(), search.words.clone(), search.stop.clone());
+                search.job = Some(spawn_job(ctx, move || find_hits(&root, &words, &stop)));
+            } else {
+                ctx.request_repaint_after(left);
+            }
+        }
+        search.found.clone()
+    }
+
+    pub(super) fn find_in_files(&mut self, ctx: &egui::Context) {
+        self.tab = RightTab::Code;
+        if !self.expanded && self.open_path.is_some() {
+            self.stash_draft();
+            self.flush_current(ctx, false);
+            (self.open_path, self.load_job, self.note) = (None, None, None);
+            (self.load_error, self.find_open) = (false, false);
+        }
+        (self.tree_hidden, self.filter_focus) = (false, true);
+        self.filter.clear();
     }
 
     pub(super) fn open_find(&mut self) {
@@ -795,6 +906,7 @@ impl App {
         self.editor.tab = RightTab::Code;
         let root = self.code_dir();
         self.editor.reset_root(ctx, root.clone());
+        self.editor.jump = None;
         let Some(root) = root else { return };
         if self.editor.root.as_deref() == Some(root.as_str()) && self.editor.open_path.as_deref() == Some(rel.as_str()) {
             return;
@@ -834,6 +946,26 @@ impl App {
         self.editor.conflict = false;
         self.editor.note = None;
         self.editor.load_job = Some((rel.clone(), spawn_job(ctx, move || read_editable_file(&root, &rel))));
+    }
+
+    fn open_hit(&mut self, ctx: &egui::Context, hit: Hit) {
+        if !hit.large {
+            let words = self.editor.filter.trim().to_owned();
+            self.open_in_editor(ctx, hit.path.clone());
+            self.editor.jump = Some((hit.path, hit.line, words));
+            return;
+        }
+        let Some(root) = self.editor.root.clone() else { return };
+        let app = self.editors().first().copied();
+        self.toast(app.map_or("Large file. Shown in Finder".to_owned(), |app| format!("Large file. Opens in {}", details::editor_name(app))));
+        std::thread::spawn(move || {
+            let Ok(path) = resolve_inside(&root, &hit.path) else { return };
+            let path = path.to_string_lossy().into_owned();
+            match app {
+                Some(app) => details::open_in(Some(app), path),
+                None => reveal_in_finder(path),
+            }
+        });
     }
 
     /// Cached current git branch for the focused thread/project; never blocks the UI thread.
@@ -1089,27 +1221,61 @@ impl App {
         if let Some(Ok(v)) = &self.changes {
             git_status.extend(v.staged.iter().chain(&v.files).map(|f| (self.in_code_dir(&f.path), f.status)));
         }
+        let field = egui::Id::new("code-files-filter");
+        if self.escape_text_edit == Some(field) && !self.editor.filter.is_empty() {
+            self.editor.filter.clear();
+            self.editor.filter_focus = true;
+        }
+        let typing = !self.editor.filter.trim().is_empty() && ctx.memory(|m| m.has_focus(field));
+        let [up, down, enter] = [Key::ArrowUp, Key::ArrowDown, Key::Enter].map(|key| typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)));
         Frame::new().inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let pad = ((28.0 - ui.text_style_height(&egui::TextStyle::Body)) / 2.0).round() as i8;
-                ui.add(
+                let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.editor.filter)
-                        .hint_text("Filter files…")
+                        .id(field)
+                        .hint_text("Find files or words…")
                         .background_color(p().tint)
-                        .margin(Margin::symmetric(12, pad))
+                        .margin(Margin { left: 12, right: 32, top: pad, bottom: pad })
                         .desired_width((ui.available_width() - 28.0).max(80.0)),
                 );
+                self.hot.insert("files-filter", edit.rect);
+                if std::mem::take(&mut self.editor.filter_focus) {
+                    edit.request_focus();
+                }
+                if edit.changed() {
+                    self.editor.picked = 0;
+                }
+                if !self.editor.filter.is_empty() {
+                    let at = egui::Rect::from_center_size(edit.rect.right_center() - egui::vec2(16.0, 0.0), egui::Vec2::splat(20.0));
+                    if close_button(&mut ui.new_child(egui::UiBuilder::new().id_salt("files-filter-clear").max_rect(at)), "Clear", false, 20.0).on_hover_text("Clear").clicked() {
+                        self.editor.filter.clear();
+                        edit.request_focus();
+                    }
+                }
                 let refresh = ui.add_enabled(self.editor.files_job.is_none(), egui::Button::new(ico(icon::ARROW_CLOCKWISE).color(p().muted)).frame(false));
                 if refresh.on_hover_text("Refresh file list").clicked() {
+                    self.editor.search = None;
                     self.refresh_editor_files(ctx);
                 }
             });
         });
         let rows = self.editor.tree_rows();
+        let words = self.editor.filter.trim().to_lowercase();
+        let found = self.editor.look(ctx);
+        let looking = self.editor.search.is_some() && found.is_none();
+        let (hits, more) = found.as_ref().map_or((&[][..], false), |found| (&found.0[..], found.1));
+        let last = (rows.len() + hits.len()).saturating_sub(1);
+        self.editor.picked = (self.editor.picked.min(last) + usize::from(down)).saturating_sub(usize::from(up)).min(last);
+        let picked = (!words.is_empty()).then_some(self.editor.picked);
+        let mut open = picked.filter(|_| enter && self.editor.root.is_some()).and_then(|at| at.checked_sub(rows.len())).and_then(|at| hits.get(at)).cloned();
+        if enter && let Some((_, false, path, _)) = picked.and_then(|at| rows.get(at)) {
+            pick = Some(path.clone());
+        }
         let mut toggle_dir = None;
-        egui::ScrollArea::vertical().id_salt("code-explorer-tree").min_scrolled_height(0.0).auto_shrink(false).content_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(if words.is_empty() { "code-explorer-tree" } else { "code-explorer-found" }).min_scrolled_height(0.0).auto_shrink(false).content_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            if rows.is_empty() {
+            if rows.is_empty() && (words.is_empty() || self.editor.files_job.is_some() && hits.is_empty()) {
                 if self.editor.files_job.is_some() {
                     let skeleton = Skeleton::new(ui, ui.id().with("editor-files-loading"));
                     for (depth, directory, fraction) in [(0, true, 0.46), (1, true, 0.52), (2, false, 0.64), (1, false, 0.52), (0, false, 0.45)] {
@@ -1124,10 +1290,8 @@ impl App {
                 } else {
                     let msg = if self.editor.root.is_none() {
                         "Open a project to browse files"
-                    } else if self.editor.filter.is_empty() {
-                        "No files found"
                     } else {
-                        "No matching files"
+                        "No files found"
                     };
                     Frame::new().inner_margin(12).show(ui, |ui| {
                         empty_state(ui, icon::FOLDER_OPEN, msg, "", None);
@@ -1135,8 +1299,8 @@ impl App {
                 }
             }
             let mut recorded_first_file = false;
-            for &(depth, is_dir, ref full, ref name) in rows.iter() {
-                let active = !is_dir && self.editor.open_path.as_deref() == Some(full.as_str());
+            for (at, &(depth, is_dir, ref full, ref name)) in rows.iter().enumerate() {
+                let active = picked.map_or_else(|| !is_dir && self.editor.open_path.as_deref() == Some(full.as_str()), |picked| picked == at);
                 let indent = (depth as f32) * TREE_INDENT;
                 let resp = row(ui, full, active, 8.0 + indent, |ui| {
                     if is_dir {
@@ -1150,7 +1314,14 @@ impl App {
                     } else {
                         let (glyph, color) = file_mark(name);
                         ui.label(ico(glyph).size(14.0).color(color));
-                        ui.add(egui::Label::new(RichText::new(name).color(if active { p().text } else { p().muted })).truncate());
+                        let ink = if active { p().text } else { p().muted };
+                        if words.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(name).color(ink)).truncate());
+                        } else {
+                            let lower = name.to_lowercase();
+                            let mark = lower.find(&words).filter(|_| lower.len() == name.len()).map(|at| at..at + words.len());
+                            ui.add(egui::Label::new(marked(name, mark, egui::TextStyle::Body.resolve(ui.style()), ink)).truncate());
+                        }
                         if let Some(&st) = git_status.get(full) {
                             let color = match st {
                                 'A' | '?' => p().good,
@@ -1159,10 +1330,18 @@ impl App {
                             };
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(RichText::new(st.to_string()).font(mono(11.0)).color(color));
+                                if !words.is_empty() {
+                                    faint_folder(ui, full);
+                                }
                             });
+                        } else if !words.is_empty() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| faint_folder(ui, full));
                         }
                     }
                 });
+                if active && (up || down) {
+                    resp.scroll_to_me(None);
+                }
                 if !is_dir && !recorded_first_file {
                     recorded_first_file = true;
                     self.hot.insert("code-first-file", resp.rect);
@@ -1175,7 +1354,69 @@ impl App {
                     }
                 }
             }
+            if words.is_empty() {
+                return;
+            }
+            let digits = hits.iter().map(|hit| hit.line).max().unwrap_or(0).to_string().len();
+            let gutter = ui.fonts_mut(|f| f.glyph_width(&code_mono(12.0), '0')) * digits as f32;
+            let mut shown = "";
+            for (at, hit) in hits.iter().enumerate() {
+                if at == 0 {
+                    Frame::new().inner_margin(Margin { left: 8, right: 8, top: 12, bottom: 4 }).show(ui, |ui| ui.label(tag("In files")));
+                }
+                if shown != hit.path {
+                    shown = &hit.path;
+                    let name = shown.rsplit('/').next().unwrap_or(shown);
+                    let size = egui::vec2(ui.available_width(), ROW_HEIGHT);
+                    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_min_size(size);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_space(8.0);
+                        let (glyph, color) = file_mark(name);
+                        ui.label(ico(glyph).size(14.0).color(color));
+                        ui.add(egui::Label::new(RichText::new(name).color(p().text)).truncate());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(8.0);
+                            faint_folder(ui, shown);
+                        });
+                    });
+                }
+                let active = picked == Some(rows.len() + at);
+                let label = format!("{}, line {}: {}", hit.path, hit.line, hit.text);
+                let resp = row_of(ui, 28.0, &label, active, 0.0, |ui| {
+                    let (number, _) = ui.allocate_exact_size(egui::vec2(gutter, 28.0), Sense::hover());
+                    ui.painter().text(number.right_center(), egui::Align2::RIGHT_CENTER, hit.line, code_mono(12.0), p().faint);
+                    ui.add(egui::Label::new(marked(&hit.text, hit.mark.clone(), code_mono(12.0), p().muted)).truncate());
+                });
+                if at == 0 {
+                    self.hot.insert("files-hit", resp.rect);
+                }
+                if active && (up || down) {
+                    resp.scroll_to_me(None);
+                }
+                if resp.clicked() {
+                    open = Some(hit.clone());
+                }
+            }
+            let note = if looking {
+                "Searching…"
+            } else if more && hits.is_empty() {
+                "Search took too long. Type more to narrow."
+            } else if more {
+                "More matches. Type more to narrow."
+            } else if hits.is_empty() && rows.is_empty() && self.editor.files_job.is_none() {
+                "No matches"
+            } else {
+                return;
+            };
+            Frame::new().inner_margin(Margin { left: 8, right: 8, top: 12, bottom: 12 }).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(note).size(13.0).color(p().muted)).wrap());
+            });
         });
+        if let Some(hit) = open {
+            self.open_hit(ctx, hit);
+            return;
+        }
         if let Some(dir) = toggle_dir {
             if !self.editor.collapsed_dirs.remove(&dir) {
                 self.editor.collapsed_dirs.insert(dir);
@@ -1412,7 +1653,7 @@ impl App {
                         ui.add_space(EDITOR_GUTTER_GAP);
                         let line_x = column.right() + EDITOR_GUTTER_GAP / 2.0;
                         let width = if wrap { ui.available_width() } else { f32::INFINITY };
-                        let output = egui::TextEdit::multiline(&mut self.editor.buffer)
+                        let mut output = egui::TextEdit::multiline(&mut self.editor.buffer)
                             .code_editor()
                             .font(code_mono(12.5))
                             .layouter(&mut layouter)
@@ -1453,6 +1694,18 @@ impl App {
                         }
                         if let Some(cr) = output.cursor_range {
                             self.editor.cursor_pos = super::syntax::cursor_line_col(&self.editor.buffer, cr.primary.index.into());
+                        }
+                        if !ui.input(|i| i.key_down(Key::Enter))
+                            && let Some((_, line, words)) = self.editor.jump.take_if(|jump| jump.0 == open_path)
+                        {
+                            let word = word_near(&self.editor.buffer, line, &words);
+                            let [start, end] = [word.start, word.end].map(egui::text::CCursor::new);
+                            let at = output.galley.pos_from_cursor(start).translate(output.galley_pos.to_vec2());
+                            output.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(start, end)));
+                            output.state.store(ui.ctx(), output.response.id);
+                            output.response.request_focus();
+                            ui.scroll_to_rect(at, Some(Align::Center));
+                            ui.ctx().request_repaint();
                         }
                     });
                 });
@@ -3512,6 +3765,87 @@ mod tests {
         assert!(read_editable_file(root, "blob.bin").err().unwrap().contains("Binary"));
         assert!(read_editable_file(root, "../outside").is_err());
         assert!(write_editable_file(root, "../outside", None, "nope").is_err());
+    }
+
+    #[test]
+    fn a_found_word_is_the_one_nearest_its_line() {
+        let text = "é word\nx\na Word word\n\nword";
+        assert_eq!(word_near(text, 3, "word"), 11..15);
+        assert_eq!(word_near(text, 1, "word"), 2..6);
+        assert_eq!(word_near(text, 99, "word"), text.chars().count() - 4..text.chars().count());
+        assert_eq!(word_near(text, 2, "gone"), 7..7);
+        assert_eq!(word_near("", 9, "gone"), 0..0);
+    }
+
+    #[test]
+    fn words_in_files_open_at_their_line_and_escape_brings_the_tree_back() {
+        let dir = crate::core::tests::TestDir::new();
+        let root = dir.0.join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("needle.md"), "nothing\n").unwrap();
+        std::fs::write(root.join("src/deep.rs"), format!("{}let a = Needle;\n", "fill\n".repeat(200))).unwrap();
+        std::fs::write(root.join("big.txt"), format!("needle\n{}", "x\n".repeat(600_000))).unwrap();
+        let store = Store::open(dir.0.join("data"));
+        let lock = store.lock().unwrap();
+        let mut app = App::new(Core::new(store, || {}), lock, Default::default());
+        let project = app.core.open_project(&root.to_string_lossy());
+        app.select_project(project);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 700.0));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            app.hot.remove("files-hit");
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| app.code_content(ui));
+        };
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let until = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !done(app) {
+                assert!(Instant::now() < end, "the files view never got there");
+                std::thread::sleep(Duration::from_millis(5));
+                frame(app, vec![]);
+            }
+        };
+
+        app.editor.find_in_files(&ctx);
+        frame(&mut app, vec![]);
+        until(&mut app, &|app| app.editor.files_loaded);
+        frame(&mut app, vec![egui::Event::Text("ne".into())]);
+        assert!(app.editor.search.is_none(), "two letters only look at names");
+        frame(&mut app, vec![egui::Event::Text("e".into())]);
+        let old = app.editor.search.as_ref().unwrap().stop.clone();
+        frame(&mut app, vec![egui::Event::Text("dle".into())]);
+        assert!(old.load(Ordering::Relaxed), "typing on ends the old search");
+        until(&mut app, &|app| app.editor.search.as_ref().is_some_and(|search| search.found.is_some()));
+        let found = app.editor.search.as_ref().unwrap().found.clone().unwrap();
+        let places: Vec<_> = found.0.iter().map(|hit| (hit.path.as_str(), hit.line, hit.large)).collect();
+        assert_eq!((places, found.1), (vec![("big.txt", 1, true), ("src/deep.rs", 201, false)], false));
+
+        frame(&mut app, vec![]);
+        assert!(app.hot.contains_key("files-hit"));
+        for _ in 0..5 {
+            frame(&mut app, vec![key(Key::ArrowDown, true), key(Key::ArrowDown, false)]);
+        }
+        frame(&mut app, vec![key(Key::Enter, true)]);
+        assert_eq!(app.editor.open_path.as_deref(), Some("src/deep.rs"));
+        until(&mut app, &|app| app.editor.load_job.is_none() && !app.editor.buffer.is_empty());
+        frame(&mut app, vec![]);
+        assert!(app.editor.jump.is_some(), "a held Return never types over the selected word");
+        frame(&mut app, vec![key(Key::Enter, false)]);
+        frame(&mut app, vec![]);
+        assert!(app.editor.jump.is_none());
+        assert_eq!(app.editor.cursor_pos, (201, 15));
+        assert!(!app.editor.is_dirty());
+
+        app.editor.find_in_files(&ctx);
+        assert!(app.editor.open_path.is_none() && app.editor.filter.is_empty());
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("needle".into())]);
+        assert_eq!(app.editor.filter, "needle");
+        app.escape_text_edit = Some(egui::Id::new("code-files-filter"));
+        frame(&mut app, vec![]);
+        assert!(app.editor.filter.is_empty() && app.editor.search.is_none());
     }
 
     #[test]

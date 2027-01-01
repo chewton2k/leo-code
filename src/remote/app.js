@@ -8984,8 +8984,9 @@ function filesHash(thread, dir) {
   return dir ? base + "&dir=" + encodeURIComponent(dir) : base;
 }
 
-function fileHash(thread, path) {
-  return "file=" + encodeURIComponent(decodeURIComponent(thread)) + "&path=" + encodeURIComponent(path);
+function fileHash(thread, path, line) {
+  const base = "file=" + encodeURIComponent(decodeURIComponent(thread)) + "&path=" + encodeURIComponent(path);
+  return line ? base + "&line=" + line : base;
 }
 
 function syncFileBar(data) {
@@ -9017,7 +9018,7 @@ function renderFilesList(entries, query, more, depth = 0) {
   if (!entries.length) {
     frag.append(
       stateCard(
-        query ? "No matching files" : "No files here",
+        query ? "No matches" : "No files here",
         query ? "Try a different search. Ignored and secret files are hidden." : "Ignored and secret files are hidden.",
         stateIcon("file"),
       ),
@@ -9071,6 +9072,49 @@ function renderFilesList(entries, query, more, depth = 0) {
   return frag;
 }
 
+function withWord(text, word) {
+  const code = el("span", "found-text");
+  const lower = text.toLowerCase();
+  const at = lower.length === text.length ? lower.indexOf(word.toLowerCase()) : -1;
+  if (at < 0) {
+    code.textContent = text;
+    return code;
+  }
+  code.append(text.slice(0, at), el("mark", "", text.slice(at, at + word.length)), text.slice(at + word.length));
+  return code;
+}
+
+function foundLines(lines, query, more) {
+  const block = el("div", "found-lines");
+  block.append(sectionLabel("In files"));
+  const card = el("div", "files-list");
+  let shownPath = "";
+  for (const hit of lines) {
+    if (hit.path !== shownPath) {
+      shownPath = hit.path;
+      const head = el("div", "found-file");
+      head.append(icon("file", "glyph"), el("span", "name", hit.name));
+      if (hit.dir) head.append(el("span", "meta meta-clip", hit.dir));
+      card.append(head);
+    }
+    const row = button("", "found-line", () => go(fileHash(current, hit.path, hit.line)));
+    row.setAttribute("aria-label", `${hit.path}, line ${hit.line}: ${hit.text}`);
+    row.append(el("span", "file-ln", String(hit.line)), withWord(hit.text, query));
+    card.append(row);
+  }
+  block.append(card);
+  if (more) block.append(el("p", "files-footnote", "More matches. Type more to narrow."));
+  return block;
+}
+
+function filesNodes(data) {
+  const entries = Array.isArray(data.entries) ? data.entries : [];
+  const lines = Array.isArray(data.lines) ? data.lines : [];
+  const nodes = entries.length || !lines.length ? [renderFilesList(entries, data.query || "", Boolean(data.more))] : [];
+  if (lines.length) nodes.push(foundLines(lines, data.query || "", Boolean(data.linesMore)));
+  return nodes;
+}
+
 function filesLoading(searching) {
   const rows = loadingRows(searching ? "file-search" : "file");
   if (!searching) {
@@ -9113,7 +9157,7 @@ async function fetchFilesResults(q) {
     if (seq !== filesReqSeq || view.name !== "files" || current !== thread || filesDir !== dir) return;
     filesData = data;
     if (filesResultsEl) {
-      filesResultsEl.replaceChildren(renderFilesList(Array.isArray(data.entries) ? data.entries : [], data.query || "", Boolean(data.more)));
+      filesResultsEl.replaceChildren(...filesNodes(data));
     }
   } catch (error) {
     if (seq !== filesReqSeq || view.name !== "files" || current !== thread || filesDir !== dir) return;
@@ -9134,10 +9178,10 @@ function showFiles(data) {
     const input = document.createElement("input");
     input.type = "search";
     input.className = "files-search";
-    input.placeholder = "Search files";
+    input.placeholder = "Find files or words…";
     input.autocomplete = "off";
     input.autocapitalize = "none";
-    input.setAttribute("aria-label", "Search files");
+    input.setAttribute("aria-label", "Find files or words");
     input.value = filesQuery;
     input.hidden = !filesQuery;
     filesSearchBtn.setAttribute("aria-expanded", String(!input.hidden));
@@ -9153,8 +9197,7 @@ function showFiles(data) {
   }
   filesSearchBtn.hidden = false;
   headerActions.hidden = false;
-  const entries = Array.isArray(data.entries) ? data.entries : [];
-  filesResultsEl.replaceChildren(renderFilesList(entries, data.query || "", Boolean(data.more)));
+  filesResultsEl.replaceChildren(...filesNodes(data));
 }
 
 function showFile(data) {
@@ -9164,8 +9207,8 @@ function showFile(data) {
   if (data.dir) subParts.push(data.dir);
   subParts.push("read only");
   subtitle(subParts.join(" · "));
-  const drawKey = "file:" + JSON.stringify([current, data.path, data.size, data.binary, data.cut, data.redacted, data.readonly]);
-  draw(data, () => {
+  const drawKey = "file:" + JSON.stringify([current, data.path, data.size, data.binary, data.cut, data.redacted, data.readonly, view.line]);
+  const drawn = draw(data, () => {
     const nodes = [];
     if (data.binary) {
       nodes.push(stateCard("Binary file", "This file cannot be shown as text on your phone.", stateIcon("file")));
@@ -9186,13 +9229,14 @@ function showFile(data) {
     viewer.setAttribute("role", "region");
     viewer.setAttribute("aria-label", data.name || "File contents");
     for (let i = 0; i < lines.length; i += 1) {
-      const row = el("div", "file-line");
+      const row = el("div", i + 1 === view.line ? "file-line is-found" : "file-line");
       row.append(el("span", "file-ln", String(i + 1)), el("span", "file-code", lines[i]));
       viewer.append(row);
     }
     nodes.push(viewer);
     return nodes;
   }, drawKey);
+  if (drawn) content.querySelector(".file-line.is-found")?.scrollIntoView({ block: "center" });
   syncFileBar(data);
 }
 
@@ -11732,7 +11776,7 @@ function parse(hash) {
   if (hash.get("run")) return { name: "run", arg: encodeURIComponent(hash.get("run")), mac: "" };
   if (hash.get("terminal")) return { name: "terminal", arg: encodeURIComponent(hash.get("terminal")), mac: "" };
   if (hash.get("files")) return { name: "files", arg: encodeURIComponent(hash.get("files")), dir: hash.get("dir") || "", mac: "" };
-  if (hash.get("file")) return { name: "file", arg: encodeURIComponent(hash.get("file")), path: hash.get("path") || "", mac: "" };
+  if (hash.get("file")) return { name: "file", arg: encodeURIComponent(hash.get("file")), path: hash.get("path") || "", line: Number(hash.get("line")) || 0, mac: "" };
   if (hash.get("pulls")) return { name: "pulls", arg: encodeURIComponent(hash.get("pulls")), mac: "" };
   if (hash.get("pr")) return { name: "pr", arg: encodeURIComponent(hash.get("pr")), number: Number(hash.get("n")) || 0, mac: "" };
   if (hash.get("review")) return { name: "review", arg: encodeURIComponent(hash.get("review")), item: hash.get("i") || "", mac: "" };
@@ -12008,7 +12052,7 @@ function route() {
       content.replaceChildren(...(preview ? [preview] : []));
     }
     if (prevView.name !== view.name || prevView.arg !== view.arg) {
-      if (!chatView) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
+      if (!chatView && !view.line) content.scrollTop = scrolled.get(view.name + view.arg) || 0;
     }
   } else if (pairing) {
     byId("title").textContent = "Leo Code";

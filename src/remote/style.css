@@ -3866,6 +3866,62 @@ main.pairing-screen > .loading-preview {
   line-height: 1.4;
 }
 
+.found-file,
+.found-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 0 12px;
+}
+
+.found-file {
+  min-height: 44px;
+}
+
+.found-file .name {
+  flex: none;
+  max-width: 70%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.found-file .meta {
+  flex: 1;
+  min-width: 0;
+  text-align: right;
+}
+
+.found-line {
+  min-height: 44px;
+  background: none;
+  border: 0;
+  text-align: left;
+  font: var(--code-size)/1.4 var(--mono);
+}
+
+.found-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.found-text mark {
+  border-radius: 3px;
+  background: var(--tint);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.file-line.is-found {
+  background: var(--tint);
+}
+
 .file-note {
   margin: 0;
   padding: 10px 14px;

@@ -7,6 +7,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const DIFF_CAP: usize = 1 << 20;
@@ -2793,6 +2794,108 @@ fn git_answer(root: &str, args: &[&str], limit: Duration) -> Result<(bool, Strin
     }
 }
 
+const GREP_FILE: usize = 20;
+const GREP_ALL: usize = 500;
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Hit {
+    pub(crate) path: String,
+    pub(crate) line: usize,
+    pub(crate) text: String,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Found {
+    pub(crate) hits: Vec<Hit>,
+    pub(crate) more: bool,
+}
+
+impl Found {
+    fn add(&mut self, hit: Hit) {
+        let in_file = self.hits.iter().rev().take_while(|had| had.path == hit.path).count();
+        if in_file == GREP_FILE || self.hits.len() == GREP_ALL {
+            self.more = true;
+        } else {
+            self.hits.push(hit);
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.more && self.hits.len() == GREP_ALL
+    }
+}
+
+pub(crate) fn grep(root: &str, words: &str, limit: Duration, stop: &AtomicBool) -> Found {
+    let mut command = Command::new("git");
+    command
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", NO_HOOKS, "-c", "grep.fallbackToNoIndex=false", "grep", "-n", "-I", "-z"])
+        .args(["--fixed-strings", "--ignore-case", "--untracked", "--no-recurse-submodules", "--no-textconv", "--no-color", "--no-column", "--no-full-name"])
+        .args(["--no-heading", "--no-break", "-e", words])
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("PATH", crate::env::login_path());
+    match crate::env::run_until(&mut command, limit, READ_CAP, stop) {
+        Ok((None, bytes)) => Found { more: true, ..grep_hits(&bytes) },
+        Ok((Some(status), bytes)) if matches!(status.code(), Some(0 | 1)) => grep_hits(&bytes),
+        _ => grep_files(root, words, limit, stop),
+    }
+}
+
+fn grep_hits(mut rest: &[u8]) -> Found {
+    let mut found = Found::default();
+    while let Some((hit, after)) = grep_hit(rest)
+        && !found.full()
+    {
+        found.add(hit);
+        rest = after;
+    }
+    found
+}
+
+fn grep_hit(bytes: &[u8]) -> Option<(Hit, &[u8])> {
+    let name = bytes.iter().position(|&b| b == 0)?;
+    let numbered = &bytes[name + 1..];
+    let digits = numbered.iter().take_while(|b| b.is_ascii_digit()).count();
+    let line = std::str::from_utf8(&numbered[..digits]).ok()?.parse().ok()?;
+    let text = numbered.get(digits + 1..)?;
+    let end = text.iter().position(|&b| b == b'\n')?;
+    let lossy = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    Some((Hit { path: lossy(&bytes[..name]), line, text: lossy(&text[..end]) }, &text[end + 1..]))
+}
+
+fn grep_files(root: &str, words: &str, limit: Duration, stop: &AtomicBool) -> Found {
+    let (mut found, words, end) = (Found::default(), words.to_lowercase(), Instant::now() + limit);
+    let Ok(base) = Path::new(root).canonicalize() else { return found };
+    for path in crate::graph::list(&base).0 {
+        if stop.load(Ordering::Relaxed) || Instant::now() >= end {
+            found.more = true;
+            break;
+        }
+        let Some(text) = crate::graph::read_inside(&base, &path, READ_CAP as u64).filter(|text| !text.contains('\0')) else { continue };
+        for (at, line) in text.lines().enumerate().filter(|(_, line)| line.to_lowercase().contains(&words)) {
+            found.add(Hit { path: path.clone(), line: at + 1, text: line.to_owned() });
+        }
+        if found.full() {
+            break;
+        }
+    }
+    found
+}
+
+pub(crate) fn around(text: &str, words: &str) -> (String, Option<std::ops::Range<usize>>) {
+    let text = text.trim();
+    let (lower, words) = (text.to_lowercase(), words.to_lowercase());
+    let word = lower.find(&words).filter(|_| lower.len() == text.len()).map(|at| at..at + words.len()).filter(|word| text.get(word.clone()).is_some());
+    let before = word.as_ref().map_or(0, |word| text[..word.start].chars().count());
+    let skip = if before > 30 { before - 18 } else { 0 };
+    let cut = text.char_indices().nth(skip).map_or(0, |(at, _)| at);
+    let mut out = String::from(if skip > 0 { "…" } else { "" });
+    let lead = out.len();
+    out.extend(text[cut..].chars().take(200));
+    let word = word.map(|word| word.start - cut + lead..(word.end - cut + lead).min(out.len()));
+    (out, word)
+}
+
 struct Merge {
     tree: String,
     clean: bool,
@@ -3459,6 +3562,71 @@ mod tests {
             git(cwd, &["config", "--local", key, value]).unwrap();
         }
         path
+    }
+
+    fn places(found: &Found) -> Vec<(&str, usize, &str)> {
+        found.hits.iter().map(|hit| (hit.path.as_str(), hit.line, hit.text.as_str())).collect()
+    }
+
+    #[test]
+    fn words_are_found_as_plain_text_and_ignored_files_are_skipped() {
+        let dir = TestDir::new();
+        let path = repo(&dir);
+        let cwd = path.to_str().unwrap();
+        for (key, value) in [("grep.column", "true"), ("grep.lineNumber", "false"), ("grep.fullName", "true"), ("grep.patternType", "perl"), ("color.ui", "always"), ("grep.heading", "true")] {
+            git(cwd, &["config", "--local", key, value]).unwrap();
+        }
+        std::fs::create_dir(path.join("sub dir")).unwrap();
+        std::fs::write(path.join(".gitignore"), "hidden.txt\n").unwrap();
+        std::fs::write(path.join("a.txt"), "one\nrun --HELP now\n\"$(x) `id` a.c\nabc\n").unwrap();
+        std::fs::write(path.join("sub dir/b:1.txt"), "x --help").unwrap();
+        std::fs::write(path.join("hidden.txt"), "--help\n").unwrap();
+        std::fs::write(path.join("data.bin"), b"--help\0\n").unwrap();
+        git(cwd, &["add", "a.txt"]).unwrap();
+        let look = |root: &str, words: &str| grep(root, words, READ_TIMEOUT, &AtomicBool::new(false));
+
+        let found = look(cwd, "--help");
+        assert_eq!((places(&found), found.more), (vec![("a.txt", 2, "run --HELP now"), ("sub dir/b:1.txt", 1, "x --help")], false));
+        assert_eq!(places(&look(cwd, "\"$(x) `id`")), [("a.txt", 3, "\"$(x) `id` a.c")]);
+        assert_eq!(places(&look(cwd, "a.c")), [("a.txt", 3, "\"$(x) `id` a.c")], "a dot is a dot");
+        assert_eq!(places(&look(path.join("sub dir").to_str().unwrap(), "--help")), [("b:1.txt", 1, "x --help")]);
+        assert_eq!(look(cwd, "--no-index"), Found::default());
+    }
+
+    #[test]
+    fn a_folder_without_git_is_searched_too() {
+        let dir = TestDir::new();
+        let root = dir.0.join("plain");
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::write(root.join("a.md"), "first\nRun --Help\n").unwrap();
+        std::fs::write(root.join("node_modules/b.js"), "--help\n").unwrap();
+        std::fs::write(dir.0.join("outside.md"), "--help\n").unwrap();
+        std::os::unix::fs::symlink(dir.0.join("outside.md"), root.join("link.md")).unwrap();
+        let found = grep_files(root.to_str().unwrap(), "--help", READ_TIMEOUT, &AtomicBool::new(false));
+        assert_eq!((places(&found), found.more), (vec![("a.md", 2, "Run --Help")], false));
+        let stopped = grep_files(root.to_str().unwrap(), "--help", READ_TIMEOUT, &AtomicBool::new(true));
+        assert_eq!(stopped, Found { hits: vec![], more: true });
+    }
+
+    #[test]
+    fn a_search_stops_at_its_limits_and_says_there_is_more() {
+        let lines = |file: usize, count: usize| (1..=count).map(|n| format!("f{file}\0{n}\0word\n")).collect::<String>();
+        let found = grep_hits(format!("{}{}", lines(1, 21), lines(2, 3)).as_bytes());
+        assert_eq!((found.hits.len(), found.more, found.hits[20].path.as_str()), (23, true, "f2"));
+        let exact = grep_hits((0..25).map(|file| lines(file, 20)).collect::<String>().as_bytes());
+        assert_eq!((exact.hits.len(), exact.more), (500, false));
+        let over = grep_hits((0..26).map(|file| lines(file, 20)).collect::<String>().as_bytes());
+        assert_eq!((over.hits.len(), over.more), (500, true));
+        assert_eq!(places(&grep_hits(b"old\x0012:text\ncut\x003\x00half")), [("old", 12, "text")]);
+    }
+
+    #[test]
+    fn a_long_line_is_cut_around_the_word() {
+        assert_eq!(around("\t let Word = 1;", "word"), ("let Word = 1;".into(), Some(4..8)));
+        let (text, word) = around(&format!("{}é needle {}", "a".repeat(90), "b".repeat(900)), "NEEDLE");
+        assert_eq!((text.chars().count(), &text[word.unwrap()]), (201, "needle"));
+        assert!(text.starts_with("…a"));
+        assert_eq!(around("İ word", "word"), ("İ word".into(), None));
     }
 
     #[cfg(unix)]

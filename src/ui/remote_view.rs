@@ -3121,7 +3121,7 @@ mod tests {
         let mut app = App::new(Core::new(store, || {}), lock, Default::default());
         app.open_remote_thread("mac-1".into(), "t1".into());
         let shown = app.palette_labels_for_test();
-        for hidden in ["Add file to draft", "Add symbol to draft", "Toggle Changes and checkpoints", "Open Code editor", "Open Code workspace (expanded)", "Toggle Terminal"] {
+        for hidden in ["Add file to draft", "Add symbol to draft", "Find in files…", "Toggle Changes and checkpoints", "Open Code editor", "Open Code workspace (expanded)", "Toggle Terminal"] {
             assert!(!shown.iter().any(|l| l == hidden), "{hidden} should be hidden");
         }
         assert!(shown.iter().any(|l| l == "Settings"));
