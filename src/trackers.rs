@@ -336,7 +336,8 @@ impl Door {
 }
 
 fn without_files(text: &str, files: &mut Vec<String>) -> String {
-    let (mut out, mut rest) = (String::new(), text);
+    let text = github::clip(text, 4 * BODY_CAP);
+    let (mut out, mut rest) = (String::new(), text.as_str());
     while let Some(at) = rest.find('[') {
         let (before, tail) = (&rest[..at], &rest[at + 1..]);
         let link = tail.split_once("](").filter(|(name, _)| !name.contains(['[', '\n'])).and_then(|(name, tail)| tail.split_once(')').map(|(url, after)| (name, url, after)));
