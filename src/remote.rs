@@ -7528,6 +7528,67 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_on_the_page_is_never_dropped_to_make_room() {
+        let page = r#"
+            const MEDIA_CACHE_CAP = 3, gone = [], URL = { revokeObjectURL: (url) => gone.push(url) };
+            const document = { images: [{ src: "blob:a" }] };
+            const mediaCache = new Map([["a", { ready: true, url: "blob:a" }], ["b", { ready: false, url: "" }], ["c", { ready: true, url: "blob:c" }]]);
+        "#;
+        let check = r#"
+            roomForMedia();
+            gone.join() === "blob:c" && [...mediaCache.keys()].join() === "a,b"
+        "#;
+        assert!(page_says(format!("{page}{}{check}", page_part("function roomForMedia("))));
+    }
+
+    #[test]
+    fn a_chat_seen_again_keeps_its_messages_and_checks() {
+        let script = include_str!("remote/app.js");
+        let show = page_part("function showThread(");
+        let keep = show.lines().find(|line| line.contains("viewCache.set(")).unwrap();
+        let page = r#"
+            const viewCache = new Map(), view = "a", viewKey = (v) => v, rev = "r1";
+            const items = [{ id: "i" }], ran = [{ command: "cargo test" }];
+            let shown = "x", activeThread = { id: "a" }, drawn = null;
+            const showThread = (data) => (drawn = data);
+            const data = { thread: activeThread, rev, items: null };
+        "#;
+        let check = r#"
+            redrawThread();
+            const kept = viewCache.get("a");
+            kept.items === items && kept.ran === ran && kept.rev === "r1" && drawn.items === items && drawn.ran === ran
+        "#;
+        assert!(page_says(format!("{page}{keep}{}{check}", page_part("function redrawThread("))));
+        assert!(script.contains("  items = [];\n  ran = [];\n  built.clear();"));
+    }
+
+    #[test]
+    fn a_time_chosen_before_the_key_question_is_asked_again_not_dropped() {
+        let page = r#"
+            let heldKeys, answers, later = 0;
+            const keyRowEl = { replaceChildren() {} }, unsent = new Map(), message = { value: "", focus() {} };
+            const keyQuestion = (found, remove, keep) => (answers = [remove, keep]), withoutKeys = () => "use it";
+            const keepKeys = () => {}, updateComposerControls = () => {}, openLaterSheet = () => (later += 1);
+            const activeThread = { laterTimes: [] };
+        "#;
+        let check = r#"
+            const counts = [];
+            for (const when of ["Tomorrow morning", null]) {
+                for (const which of [0, 1]) {
+                    message.value = "use sk-live";
+                    later = 0;
+                    holdKeys({ key: "a", found: [], when });
+                    answers[which]();
+                    counts.push(later);
+                }
+            }
+            counts.join() === "1,1,0,0"
+        "#;
+        assert!(page_says(format!("{page}{}{check}", page_part("function holdKeys("))));
+        assert!(include_str!("remote/app.js").contains("holdKeys({ key, found, when })"));
+    }
+
+    #[test]
     fn a_phone_gets_a_diagram_as_a_picture_that_holds_no_page() {
         let r = Running::new();
         let source = "graph LR\n  A[\"<script>alert(1)</script>\"] -->|yes| B\n  click B \"javascript:alert(1)\"";
