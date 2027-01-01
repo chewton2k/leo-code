@@ -103,11 +103,10 @@ impl App {
             n => Some(format!("{n} turns")),
         };
         let pulls = self.links_of(&ctx, t);
-        let (branch, model) = {
+        let (branch, model, effort) = {
             let st = self.core.lock();
-            (sidebar::worktree_branch(&st, t), model_label(&st, &t.model))
+            (sidebar::worktree_branch(&st, t), model_label(&st, &t.model), st.level_word(t).map(|level| format!(" {level}")).unwrap_or_default())
         };
-        let effort = t.effort.as_deref().map(|effort| format!(" {}", crate::state::effort_label(effort))).unwrap_or_default();
         let peek = Peek {
             title: &t.title,
             status,

@@ -2365,14 +2365,19 @@ impl Core {
         if !self.lock().thread(thread).is_some_and(|t| t.provider == provider) {
             let switched = self.switch_provider(thread, provider, model, effort);
             if switched {
-                self.edit(thread, |t| t.auto = false);
+                let picks = self.lock().last_picks(model);
+                self.edit(thread, |t| (t.auto, t.options) = (false, picks));
             }
             return switched;
         }
         self.update(|st| {
+            let picks = st.last_picks(model);
             let Some(t) = st.thread_mut_if(thread, |t| !t.busy()) else { return false };
             if t.provider != provider {
                 return false;
+            }
+            if t.model != model || t.auto {
+                t.options = picks;
             }
             (t.model, t.effort, t.context_window, t.auto) = (model.into(), effort.map(str::to_string), 0, false);
             self.kill_agent(thread);

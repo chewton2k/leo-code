@@ -393,8 +393,9 @@ impl App {
                     ui.data_mut(|d| d.insert_temp(composer::draft_id(), owner.clone()));
                 }
                 let composing = composer::ime_composing_for(ui, edit_id);
+                let ultracode = t.is_some_and(|t| crate::options::ultracode(&self.core.lock().picks_for(t)));
                 if focused && !composing && self.side_draft.is_empty()
-                    && let Some(next) = self.think(ui.ctx(), edit_id, busy, &choice)
+                    && let Some(next) = self.think(ui.ctx(), edit_id, busy, ultracode, &choice)
                 {
                     self.pick_effort(t, next, &mut choice);
                 }

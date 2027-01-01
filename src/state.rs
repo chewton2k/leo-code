@@ -2903,7 +2903,7 @@ mod tests {
         t.items = (0..n).map(|i| Item {
             id: i.to_string(), kind: if i % 2 == 0 { Kind::User } else { Kind::Assistant },
             text: format!("Reply {i}.\n\n- one `x_{i}`\n- two\n\n```rust\nfn f{i}() {{}}\n```"), detail: "d".repeat(200), done: true,
-            attachments: vec![], approval_generation: None, promoted_turn: None, snapshot: None, dispatch: None, diff: String::new(), pictures: vec![], running: None,
+            attachments: vec![], approval_generation: None, promoted_turn: None, snapshot: None, dispatch: None, diff: String::new(), pictures: vec![], running: None, peer: None,
         }).collect();
         t
     }

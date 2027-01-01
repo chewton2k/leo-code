@@ -1803,10 +1803,19 @@ function pickedOptions(providerId, modelId, picks) {
   return Object.fromEntries(offered.map((option) => [option.id, valid(option, picks?.[option.id]) ? picks[option.id] : picks ? option.default : option.value]));
 }
 
+function ultracodeOn(choice) {
+  return choice.model !== "auto" && pickedOptions(choice.provider, choice.model, choice.options)?.ultracode === "on";
+}
+
+function levelWord(choice) {
+  if (choice.model === "auto") return "";
+  return ultracodeOn(choice) ? "Ultracode" : labelForEffort(choice.provider, choice.effort, choice.effortLabel, choice.model);
+}
+
 function optionWords(choice) {
   if (choice.model === "auto") return "";
   const picks = pickedOptions(choice.provider, choice.model, choice.options) || {};
-  const changed = offeredOptions(choice.provider, choice.model).filter((option) => picks[option.id] !== option.default);
+  const changed = offeredOptions(choice.provider, choice.model).filter((option) => option.id !== "ultracode" && picks[option.id] !== option.default);
   return changed.map((option) => option.choices.find((c) => c.id === picks[option.id])?.label || option.label).join(" · ");
 }
 
@@ -1918,7 +1927,7 @@ function updateComposerControls(animateLayout) {
     const choice = currentChoice();
     const prov = providerInfo(choice.provider);
     const modelText = labelForModel(choice.provider, choice.model, choice.modelLabel);
-    const effortText = choice.model === "auto" ? "" : labelForEffort(choice.provider, choice.effort, choice.effortLabel, choice.model);
+    const effortText = levelWord(choice);
     const extraText = optionWords(choice);
     const chipLabel = `Model: ${prov?.short || choice.provider} ${modelText} ${effortText} ${extraText}`.trim();
     const chipSig = `${macId}|${choice.provider}|${modelText}|${effortText}|${extraText}|${Boolean(current && busy)}|${pickerOpen}`;
@@ -2809,14 +2818,16 @@ function renderPicker() {
 
   const shown = choiceInView(providers, choice);
   const activeProv = forModel(effortProvider(providers, choice), shown.model);
-  if (!activeProv?.efforts?.length) {
+  const extras = activeProv ? optionsInView(shown) : [];
+  if (!activeProv?.efforts?.length && !extras.length) {
     pickerOptions.hidden = true;
     pickerEffort.replaceChildren();
     pickerExtras.replaceChildren();
     return;
   }
   pickerOptions.hidden = false;
-  pickerExtras.replaceChildren(...extraRows(shown));
+  pickerExtras.replaceChildren(...extraRows(shown, extras.filter((option) => option.id !== "ultracode")));
+  pickerEffort.closest(".option-row").hidden = !activeProv.efforts.length;
   const activeEffort = activeProv.efforts.some((e) => e.id === shown.effort)
     ? shown.effort
     : activeProv.defaultEffort && activeProv.efforts.some((e) => e.id === activeProv.defaultEffort)
@@ -2829,6 +2840,11 @@ function renderPicker() {
     opt.value = effort.id;
     return opt;
   });
+  if (extras.some((option) => option.id === "ultracode")) {
+    const opt = el("option", "", "Ultracode");
+    opt.value = "ultracode";
+    opts.push(opt);
+  }
   if (shown !== choice) {
     const unset = el("option", "", "Choose");
     unset.value = "";
@@ -2836,15 +2852,19 @@ function renderPicker() {
     opts.unshift(unset);
   }
   pickerEffort.replaceChildren(...opts);
-  pickerEffort.value = shown === choice ? activeEffort : "";
+  pickerEffort.value = shown !== choice ? "" : ultracodeOn(choice) && extras.some((option) => option.id === "ultracode") ? "ultracode" : activeEffort;
 }
 
-function extraRows(choice) {
+function optionsInView(choice) {
   if (view.name === "setting" || choice.model === "auto") return [];
+  const own = view.name !== "new" && activeThread?.model === choice.model && activeThread.options;
+  return offeredOptions(choice.provider, choice.model).filter((option) => !own || option.id in own);
+}
+
+function extraRows(choice, offered) {
   const picks = pickedOptions(choice.provider, choice.model, choice.options) || {};
   const pick = (id, value) => applyModelChoice(choice.provider, choice.model, choice.effort, { ...picks, [id]: value });
-  const own = view.name !== "new" && activeThread?.model === choice.model && activeThread.options;
-  return offeredOptions(choice.provider, choice.model).filter((option) => !own || option.id in own).map((option) => {
+  return offered.map((option) => {
     if (!option.choices.length) {
       const on = picks[option.id] === "on";
       const row = button("", "option-row", () => pick(option.id, on ? "" : "on"));
@@ -7812,7 +7832,7 @@ function openThreadActionsSheet() {
     const choice = currentChoice();
     const prov = providerInfo(choice.provider);
     const modelText = labelForModel(choice.provider, choice.model, choice.modelLabel);
-    const effortText = choice.model === "auto" ? "" : labelForEffort(choice.provider, choice.effort, choice.effortLabel, choice.model);
+    const effortText = levelWord(choice);
     const modelSummary = [prov ? providerDisplayName(prov) : "", modelText, effortText, optionWords(choice)].filter(Boolean).join(" · ");
     const busy = Boolean(thread.busy);
     const row = button("", "row", () => {
@@ -13421,7 +13441,10 @@ pickerEffort.addEventListener("change", () => {
   const choice = currentChoice();
   if (!effortProvider(providers, choice)) return;
   const shown = choiceInView(providers, choice);
-  applyModelChoice(shown.provider, shown.model, pickerEffort.value, shown.options || null);
+  const picks = pickedOptions(shown.provider, shown.model, shown.options || null);
+  const ultracode = pickerEffort.value === "ultracode";
+  if (picks && "ultracode" in picks) picks.ultracode = ultracode ? "on" : "";
+  applyModelChoice(shown.provider, shown.model, ultracode ? shown.effort : pickerEffort.value, picks || null);
 });
 function clearSentDraft(key, sent) {
   if ((unsent.get(key) || "") !== sent) return false;

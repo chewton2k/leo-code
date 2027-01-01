@@ -1484,7 +1484,11 @@ impl App {
                     && ui.input_mut(|input| consume_bare(input, Key::Enter));
                 if !composing && self.draft.is_empty() && ui.memory(|m| m.has_focus(edit_id)) {
                     let mut choice = t.map_or_else(|| (self.provider, self.model.clone(), self.effort.clone()), |t| self.thread_choice(t));
-                    if let Some(next) = self.think(ui.ctx(), edit_id, busy, &choice) {
+                    let ultracode = {
+                        let st = self.core.lock();
+                        crate::options::ultracode(&t.map_or_else(|| st.draft_picks(choice.0, &choice.1), |t| st.picks_for(t)))
+                    };
+                    if let Some(next) = self.think(ui.ctx(), edit_id, busy, ultracode, &choice) {
                         self.pick_effort(t, next, &mut choice);
                         if t.is_none() {
                             self.effort = choice.2;
@@ -2046,13 +2050,13 @@ impl App {
         }
     }
 
-    pub(super) fn think(&mut self, ctx: &egui::Context, edit_id: egui::Id, busy: bool, choice: &Choice) -> Option<Choice> {
+    pub(super) fn think(&mut self, ctx: &egui::Context, edit_id: egui::Id, busy: bool, ultracode: bool, choice: &Choice) -> Option<Choice> {
         let more = self.keys.consume(ctx, Action::ThinkMore);
         if !more && !self.keys.consume(ctx, Action::ThinkLess) {
             return None;
         }
-        if choice.1 == AUTO || busy {
-            let note = if choice.1 == AUTO { "Auto picks this" } else { "Change this after the current turn" };
+        if choice.1 == AUTO || busy || ultracode {
+            let note = if choice.1 == AUTO { "Auto picks this" } else if busy { "Change this after the current turn" } else { "Ultracode is on. Pick a level to leave it" };
             self.effort_note = Some((edit_id, note, Instant::now()));
             return None;
         }

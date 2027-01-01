@@ -202,13 +202,15 @@ pub fn args(t: &Thread, prefs: &Settings, mcp_config: Option<&std::path::Path>, 
     if t.walled {
         settings["permissions"]["ask"] = json!(["Bash", "Edit", "Write", "NotebookEdit"]);
     }
-    if let Some(effort) = t.run_effort() {
-        a.extend(["--effort".into(), effort.clone()]);
+    let picks = options::picks(t, options::claude(t.run_model()));
+    let ultracode = !fence.foreign && options::ultracode(&picks);
+    if let Some(effort) = if ultracode { Some("xhigh") } else { t.run_effort().map(String::as_str) } {
+        a.extend(["--effort".into(), effort.into()]);
     }
-    for (option, value) in options::picks(t, options::claude(t.run_model())) {
+    for (option, value) in picks {
         match option.as_str() {
             options::SPEED => settings["fastMode"] = json!(value == options::FAST),
-            options::ULTRACODE if !fence.foreign => settings["ultracode"] = json!(value == options::ON),
+            options::ULTRACODE if !fence.foreign => settings["ultracode"] = json!(ultracode),
             _ => {}
         }
     }
@@ -1867,11 +1869,16 @@ pub(crate) mod tests {
         assert_eq!(sent(&t, &Fence::default()), (json!(false), json!(false)));
         t.options = [(options::SPEED, options::FAST), (options::ULTRACODE, options::ON)].map(|(id, value)| (id.to_string(), value.to_string())).into();
         assert_eq!(sent(&t, &Fence::default()), (json!(true), json!(true)));
+        let level = |t: &Thread, fence: &Fence| args(t, &Settings::default(), None, None, fence, true).windows(2).find(|w| w[0] == "--effort").map(|w| w[1].clone());
+        t.effort = Some("low".into());
+        assert_eq!(level(&t, &Fence::default()).as_deref(), Some("xhigh"), "Ultracode is a level of its own");
+        assert_eq!(level(&t, &Fence { foreign: true, ..Default::default() }).as_deref(), Some("low"));
         assert_eq!(sent(&t, &Fence { foreign: true, ..Default::default() }).1, Value::Null);
         t.model = "claude-opus-5-6".into();
         assert_eq!(sent(&t, &Fence::default()), (Value::Null, json!(true)), "this model has no fast speed");
         t.walled = true;
         assert_eq!(sent(&t, &Fence::default()).1, Value::Null);
+        assert_eq!(level(&t, &Fence::default()).as_deref(), Some("low"));
     }
 
     #[test]

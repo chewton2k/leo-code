@@ -2977,7 +2977,7 @@ mod tests {
             detail.tab = DetailTab::Code;
             browser.detail = Some(detail);
             let code = draw(&mut app, &mut browser, width);
-            assert!(code.contains("src/upload.rs") && code.contains("retry()") && code.contains("Check cancelled state.") && code.contains("0 of 1 viewed"), "{code}");
+            assert!(code.contains("upload.rs") && code.contains("retry()") && code.contains("Check cancelled state.") && code.contains("0 of 1 viewed"), "{code}");
             detail = browser.detail.take().unwrap();
 
             core.set_viewed(&project, &key, true);

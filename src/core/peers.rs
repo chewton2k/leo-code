@@ -387,7 +387,8 @@ mod tests {
     #[test]
     fn walled_scout_fix_fork_worker_side_and_try_two_threads_stay_out_of_it() {
         let fork = |t: &mut Thread| t.harness.from = Some(BranchFrom { name: "x".into(), pull: Some(4), fork: true, url: String::new(), ticket: String::new() });
-        let apart: [(&str, &dyn Fn(&mut Thread)); 8] = [
+        type Change<'a> = &'a dyn Fn(&mut Thread);
+        let apart: [(&str, Change); 8] = [
             ("walled", &|t| t.walled = true),
             ("scout", &|t| t.scout = true),
             ("fix", &|t| t.harness.pull.fixing = Some(Default::default())),

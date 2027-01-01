@@ -43,6 +43,7 @@ pub struct Account {
 }
 
 const LONG: &str = "long_context";
+const ROUTED: &str = "routed:";
 
 struct Contexts {
     usual: u64,
@@ -1187,7 +1188,9 @@ fn event(store: &crate::store::Store, t: &mut Thread, servers: &[String], kind: 
             let model = field(d, "responseModel").filter(|s| *s != "auto").unwrap_or(required("model")?);
             if model != "auto" && !t.served_models.iter().any(|m| m == model) {
                 t.served_models.push(model.into());
-                t.items.push(Item::new(Kind::Notice, format!("Copilot used {model}")));
+                if routed(t) != Some(model) {
+                    t.items.push(Item::new(Kind::Notice, format!("Copilot used {model}")));
+                }
             }
             let count = |key: &str| d[key].as_u64().unwrap_or_default();
             let cache_read = count("cacheReadTokens");
@@ -1278,6 +1281,18 @@ fn event(store: &crate::store::Store, t: &mut Thread, servers: &[String], kind: 
         _ => {}
     }
     Ok(())
+}
+
+fn routed(t: &Thread) -> Option<&str> {
+    t.items.iter().rev().find_map(|i| i.id.strip_prefix(ROUTED)?.rsplit_once(':')).map(|(model, _)| model)
+}
+
+fn show_route(t: &mut Thread, d: &Value, name: &str) {
+    let Some(model) = field(d, "chosenModel").filter(|m| t.model == "copilot:auto" && routed(t) != Some(*m)) else { return };
+    let said = field(d, "selectionReason").and_then(|s| s.lines().map(str::trim).find(|line| !line.is_empty()));
+    let mut i = Item::new(Kind::Notice, said.map_or_else(|| format!("Routing to {name}"), |line| truncate(line, 300).to_string()));
+    i.id = format!("{ROUTED}{model}:{}", i.id);
+    t.items.push(i);
 }
 
 impl Host {
@@ -1472,6 +1487,11 @@ impl Host {
                 && let Ok(Ok(todos)) = timeout(Duration::from_secs(3), session.rpc().plan().read_sql_todos()).await
             {
                 self.core.apply_plan(&self.id, self.turn, |plan| *plan = steps(todos.rows));
+            }
+            if e.event_type == "session.auto_mode_resolved" && e.agent_id.is_none() {
+                let id = format!("copilot:{}", field(d, "chosenModel").unwrap_or_default());
+                let name = crate::state::model_label(&self.core.lock(), &id).trim_start_matches("copilot:").to_string();
+                self.core.edit_turn(&self.id, self.turn, |t| show_route(t, d, &name));
             }
             let mut result = Ok(());
             if !self.core.edit_turn(&self.id, self.turn, |t| result = event(&self.core.store, t, self.servers(), &e.event_type, d)) {
@@ -2092,6 +2112,33 @@ pub(crate) mod tests {
             assert_eq!(t.items.last().unwrap().text, crate::state::COMPACTED);
             event(&h.core.store, t, &[], "session.compaction_complete", &json!({"success":true,"preCompactionTokens":1_240_000,"postCompactionTokens":99_400})).unwrap();
             assert_eq!((t.items.last().unwrap().text.as_str(), t.context_tokens), ("Context compacted 1.2M → 99K tokens", 99_400));
+        });
+    }
+
+    #[test]
+    fn auto_says_where_it_routed_before_the_reply_and_only_when_that_changes() {
+        let h = host();
+        h.core.edit_turn(&h.id, h.turn, |t| {
+            let lines = |t: &Thread| t.items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.clone()).collect::<Vec<_>>();
+            let before = lines(t).len();
+            let luna = json!({"chosenModel": "gpt-6-luna", "selectionReason": " Routing task to gpt-6-luna\n"});
+            show_route(t, &luna, "GPT-6 Luna");
+            event(&h.core.store, t, &[], "assistant.message", &json!({"messageId": "m", "content": "Hi"})).unwrap();
+            event(&h.core.store, t, &[], "assistant.usage", &json!({"model": "auto", "responseModel": "gpt-6-luna"})).unwrap();
+            show_route(t, &luna, "GPT-6 Luna");
+            assert_eq!(lines(t)[before..], ["Routing task to gpt-6-luna"], "GitHub's own words, once");
+            let at = |t: &Thread, wanted: &str| t.items.iter().position(|i| i.text == wanted).unwrap();
+            assert!(at(t, "Routing task to gpt-6-luna") < at(t, "Hi"));
+            assert_eq!(t.served_models, ["gpt-6-luna"]);
+            show_route(t, &json!({"chosenModel": "claude-opus-5.6"}), "Claude Opus 5.6");
+            event(&h.core.store, t, &[], "assistant.usage", &json!({"model": "auto", "responseModel": "gpt-5"})).unwrap();
+            show_route(t, &luna, "GPT-6 Luna");
+            assert_eq!(lines(t)[before + 1..], ["Routing to Claude Opus 5.6", "Copilot used gpt-5", "Routing task to gpt-6-luna"]);
+            let shown = t.items.len();
+            show_route(t, &json!({}), "");
+            t.model = "copilot:gpt-5".into();
+            show_route(t, &json!({"chosenModel": "gpt-5"}), "GPT-5");
+            assert_eq!(t.items.len(), shown, "a picked model is never announced");
         });
     }
 

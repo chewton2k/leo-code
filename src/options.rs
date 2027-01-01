@@ -57,6 +57,10 @@ pub struct Offer {
     pub extras: Vec<Extra>,
 }
 
+pub fn ultracode(picks: &Picks) -> bool {
+    picks.get(ULTRACODE).is_some_and(|value| value == ON)
+}
+
 pub fn claude(model: &str) -> Vec<Extra> {
     let mut extras = vec![];
     if ["claude-fable-5-2", "claude-opus-5-5", "claude-opus-5"].contains(&model) {
@@ -115,6 +119,15 @@ impl State {
 
     pub fn picks_for(&self, t: &Thread) -> Picks {
         picks(t, self.offer(t.provider, t.run_model()).extras)
+    }
+
+    pub fn level_word(&self, t: &Thread) -> Option<String> {
+        if ultracode(&self.picks_for(t)) { Some("Ultracode".into()) } else { t.effort.as_deref().map(effort_label) }
+    }
+
+    pub fn draft_picks(&self, provider: Provider, model: &str) -> Picks {
+        let last = self.last_picks(model);
+        self.offer(provider, model).extras.into_iter().map(|extra| (extra.id.clone(), extra.value(&last))).collect()
     }
 
     pub fn last_picks(&self, model: &str) -> Picks {

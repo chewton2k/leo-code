@@ -587,7 +587,7 @@ fn short_path(path: &str, fits: impl Fn(&str) -> bool) -> String {
 pub(super) fn path_label(ui: &mut Ui, path: &str, font: egui::FontId, ink: Color32) -> egui::Response {
     let room = ui.available_width();
     let fits = |text: &str| ui.painter().layout_no_wrap(text.to_string(), font.clone(), ink).size().x <= room;
-    let (shown, whole) = (short_path(path, &fits), fits(path));
+    let (shown, whole) = (short_path(path, fits), fits(path));
     let label = ui.add(egui::Label::new(RichText::new(shown).font(font).color(ink)).truncate().show_tooltip_when_elided(false));
     if whole { label } else { label.on_hover_text(path) }
 }
