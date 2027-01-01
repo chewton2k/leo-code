@@ -376,8 +376,8 @@ impl Core {
             if st.thread(thread).is_some_and(|t| t.parent.is_some()) {
                 st.settling.insert(thread.to_string());
             }
-            // Codex collaborators are only reported while their lead's turn runs.
-            if let Some(t) = st.thread_mut(thread).filter(|t| t.provider == Provider::Codex) {
+            // Codex collaborators are only reported while their lead's turn runs, and Copilot's end with its process.
+            if let Some(t) = st.thread_mut(thread).filter(|t| matches!(t.provider, Provider::Codex | Provider::Copilot)) {
                 t.stop_helpers();
             }
             let settings = st.settings.clone();

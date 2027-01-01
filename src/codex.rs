@@ -2,7 +2,7 @@ use crate::core::{Core, TurnEnd, spawn, with_stderr};
 use crate::options::{self, Choice, Extra, Offer, Picks};
 use crate::state::*;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Write};
 use std::path::Path;
 use std::process::ChildStdin;
@@ -50,6 +50,9 @@ pub struct Server {
     loaded: Mutex<HashMap<String, Opened>>,
     restored_usage: Mutex<HashMap<String, [u64; 3]>>,
     tool_starts: Mutex<HashMap<String, HashMap<String, bool>>>,
+    early_notices: Mutex<HashMap<String, Vec<String>>>,
+    told: Mutex<HashSet<String>>,
+    read_only_web: OnceLock<bool>,
     shell_hook: OnceLock<Value>,
     models: OnceLock<HashMap<&'static str, String>>,
     pub(crate) pid: u32,
@@ -177,6 +180,9 @@ fn start_server(core: &Arc<Core>) -> Result<Arc<Server>, String> {
         loaded: Mutex::new(HashMap::new()),
         restored_usage: Default::default(),
         tool_starts: Default::default(),
+        early_notices: Default::default(),
+        told: Default::default(),
+        read_only_web: OnceLock::new(),
         shell_hook: OnceLock::new(),
         models: OnceLock::new(),
         pid,
@@ -393,6 +399,37 @@ fn distrust(params: &mut Value, cwd: &str) {
     }
 }
 
+fn limits_web(features: &Value, rules: &Value) -> bool {
+    let listed = features["data"].as_array().into_iter().flatten().any(|f| f["name"] == "network_proxy" && f["stage"] != "removed");
+    listed && rules["requirements"]["featureRequirements"]["network_proxy"] != false
+}
+
+impl Server {
+    fn limits_web(&self) -> bool {
+        if let Some(known) = self.read_only_web.get() {
+            return *known;
+        }
+        let ask = |method, params| self.request(method, params, Duration::from_secs(5)).ok();
+        let Some(features) = ask("experimentalFeature/list", json!({"names": ["network_proxy"]})) else { return false };
+        let Some(rules) = ask("configRequirements/read", Value::Null) else { return false };
+        *self.read_only_web.get_or_init(|| limits_web(&features, &rules))
+    }
+}
+
+fn open_up(config: &mut Value, home: &Path, web: bool) {
+    let leo = &mut config["permissions"]["leo"];
+    for cache in crate::claude::PACKAGE_CACHES {
+        leo["filesystem"][cache] = json!("write");
+    }
+    if web {
+        for path in crate::state::login_files(home) {
+            leo["filesystem"][path.to_string_lossy().as_ref()] = json!("none");
+        }
+        leo["network"] = json!({"enabled": true, "mode": "limited", "allow_local_binding": true, "domains": {"*": "allow"}});
+        config["features"]["network_proxy"] = json!(true);
+    }
+}
+
 fn thread_params(t: &Thread, cwd: &str, mcp: Option<&crate::mcp::Endpoint>, user_servers: &[String], walls: &[std::path::PathBuf], reach: &crate::state::Reach) -> Value {
     let mut p = json!({
         "cwd": cwd,
@@ -500,9 +537,11 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
         params["config"]["features"]["multi_agent_v2"] = json!(false);
         params["config"]["permissions"]["leo"]["filesystem"][SANDBOX_ANCHOR] = json!("none");
         distrust(&mut params, &cwd);
-    } else if !t.walled && !t.fixing() && !t.scout {
-        for cache in crate::claude::PACKAGE_CACHES {
-            params["config"]["permissions"]["leo"]["filesystem"][cache] = json!("write");
+    } else if !t.walled && !t.fixing() {
+        params["config"]["web_search"] = json!("live");
+        if !t.scout {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            open_up(&mut params["config"], home.as_deref().unwrap_or(Path::new("/")), home.is_some() && srv.limits_web());
         }
     }
     set_reply_style(&mut params, core.lock().settings.terse_replies, t.is_worker());
@@ -550,6 +589,8 @@ fn open(core: &Arc<Core>, id: &str, number: u64) -> Result<Option<Session>, Stri
     }) {
         return Ok(None);
     }
+    let early = srv.early_notices.lock().unwrap().remove(&codex_id).unwrap_or_default();
+    early.into_iter().for_each(|text| notice_once(core, &srv, id, text));
     // A resumed session was stored before the fix, so its settings alone do not keep it out of Codex's memories.
     if t.fixing() && t.session.is_some() && srv.request("thread/memoryMode/set", json!({"threadId": codex_id, "mode": "disabled"}), Duration::from_secs(10)).is_err() {
         core.notice(id, "Codex could not keep this fix out of its memories. Turn Codex memories off if you use them.");
@@ -964,6 +1005,52 @@ pub fn reap_idle(core: &Arc<Core>, idle: Duration) {
     }
 }
 
+fn warning(v: &Value) -> Option<String> {
+    let p = &v["params"];
+    let home = std::env::var("HOME").unwrap_or_default();
+    let said = |text: &Value| {
+        let text = text.as_str().unwrap_or_default();
+        let short = if home.is_empty() { text.into() } else { text.replace(&home, "~") };
+        crate::memory::hide_secrets(&crate::github::one_line(&short, 200), "••••", &|_| false)
+    };
+    let text = match v["method"].as_str()? {
+        "warning" | "guardianWarning" => said(&p["message"]),
+        "mcpServer/startupStatus/updated" if p["status"] == "failed" => {
+            let why = said(&p["error"]);
+            let why = why.split(" failed: ").last().and_then(|why| why.split(" [").next()).unwrap_or_default();
+            let why = why.get(..why.len().saturating_sub(2) / 2).filter(|half| format!("{half}: {half}") == why).unwrap_or(why);
+            format!("could not start the tool {}{}{why}", crate::github::one_line(p["name"].as_str()?, 60), if why.is_empty() { "" } else { ": " })
+        }
+        _ => return None,
+    };
+    (!text.is_empty()).then(|| if text.starts_with("Codex ") { text } else { format!("Codex: {text}") })
+}
+
+fn notice_once(core: &Core, srv: &Server, id: &str, text: String) {
+    let new = core.lock().thread(id).is_some_and(|t| t.loaded && !t.items.iter().any(|i| i.kind == Kind::Notice && i.text == text));
+    if new {
+        srv.told.lock().unwrap().insert(text.clone());
+        core.notice(id, text);
+    }
+}
+
+fn warn(core: &Core, srv: &Server, session: &str, text: String) {
+    let known = {
+        let mut early = srv.early_notices.lock().unwrap();
+        let known = core.lock().threads.iter().find(|t| t.provider == Provider::Codex && t.session.as_deref() == Some(session)).map(|t| t.id.clone());
+        if known.is_none() {
+            let held = early.entry(session.into()).or_default();
+            if held.len() < 20 {
+                held.push(text.clone());
+            }
+        }
+        known
+    };
+    if let Some(id) = known {
+        notice_once(core, srv, &id, text);
+    }
+}
+
 fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
     *srv.last_used.lock().unwrap() = std::time::Instant::now();
     // An unloaded thread must be resumed again before its next turn.
@@ -972,6 +1059,13 @@ fn dispatch(core: &Arc<Core>, srv: &Arc<Server>, v: &Value) {
     {
         srv.loaded.lock().unwrap().remove(sid);
         srv.tool_starts.lock().unwrap().remove(sid);
+        srv.early_notices.lock().unwrap().remove(sid);
+    }
+    if let (Some(session), Some(text)) = (v["params"]["threadId"].as_str(), warning(v)) {
+        let about_settings = v["method"] == "warning" && !srv.turns.lock().unwrap().contains_key(session);
+        if !about_settings || !srv.told.lock().unwrap().contains(&text) {
+            warn(core, srv, session, text);
+        }
     }
     if v["method"] == "mcpServer/startupStatus/updated" {
         if let (Some(sid), Some(name)) = (v["params"]["threadId"].as_str(), v["params"]["name"].as_str()) {
@@ -1395,6 +1489,15 @@ fn call_input(item: &Value, max: usize) -> String {
     String::new()
 }
 
+fn web_row(item: &Value) -> String {
+    let action = &item["action"];
+    if let Some(url) = action["url"].as_str() {
+        return format!("WebFetch {url}");
+    }
+    let asked = [&item["query"], &action["query"], &action["queries"][0]].into_iter().find_map(|q| q.as_str().filter(|q| !q.is_empty()));
+    format!("Search {}", asked.unwrap_or_default())
+}
+
 pub fn events(v: &Value) -> Vec<Ev> {
     let p = &v["params"];
     let item = &p["item"];
@@ -1421,7 +1524,7 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 }
                 evs
             }
-            "webSearch" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("Search {}", item["query"].as_str().unwrap_or("")) }],
+            "webSearch" => vec![Ev::Started { id, kind: Kind::Tool, text: web_row(item) }],
             "imageView" => vec![Ev::Started { id, kind: Kind::Tool, text: format!("View {}", item["path"].as_str().unwrap_or("")) }],
             "imageGeneration" => vec![Ev::Started { id, kind: Kind::Tool, text: "Create picture".into() }],
             "collabAgentToolCall" | "subAgentActivity" => helpers(item),
@@ -1471,7 +1574,8 @@ pub fn events(v: &Value) -> Vec<Ev> {
                 if matches!(status, "failed" | "declined") || !item["error"].is_null() {
                     detail = Some(format!("[tool failed]\n{}", detail.unwrap_or_else(|| status.into())));
                 }
-                let mut evs = vec![Ev::Completed { id: id.clone(), text: None, detail }];
+                let text = (item["type"] == "webSearch").then(|| web_row(item));
+                let mut evs = vec![Ev::Completed { id: id.clone(), text, detail }];
                 if item["type"] == "fileChange" {
                     evs.extend(change_diff(&id, item));
                     evs.push(Ev::Edited(changed_path_list(item)));
@@ -1539,6 +1643,11 @@ pub fn events(v: &Value) -> Vec<Ev> {
             };
             let steps = p["plan"].as_array().into_iter().flatten();
             vec![Ev::Plan(steps.filter_map(|s| Some(Step { text: s["step"].as_str()?.into(), status: status(&s["status"])? })).collect())]
+        }
+        "model/rerouted" => {
+            let name = |key: &str, unknown: &str| crate::github::one_line(p[key].as_str().unwrap_or(unknown), 60);
+            let (from, to) = (name("fromModel", "the picked model"), name("toModel", "another model"));
+            vec![Ev::Error(format!("Codex used {to} instead of {from}, because this looked like security work"))]
         }
         "error" if p["willRetry"] == true => vec![Ev::Retry(p["error"]["message"].as_str().unwrap_or("Codex reported an error").into())],
         "error" => vec![Ev::Error(p["error"]["message"].as_str().unwrap_or("Codex reported an error").into())],
@@ -2013,6 +2122,9 @@ mod tests {
             loaded: Mutex::new(HashMap::new()),
             restored_usage: Default::default(),
         tool_starts: Default::default(),
+            early_notices: Default::default(),
+            told: Default::default(),
+            read_only_web: OnceLock::from(true),
             shell_hook: OnceLock::new(),
             models: OnceLock::new(),
             pid: 0,
@@ -2132,27 +2244,33 @@ mod tests {
     }
 
     #[test]
-    fn only_an_ordinary_thread_may_fill_the_package_caches() {
-        for (walled, scout) in [(false, false), (true, false), (false, true)] {
+    fn only_an_ordinary_thread_gets_the_package_caches_and_the_web() {
+        for (walled, scout, fixing) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
             let dir = TestDir::new();
             let (core, id) = thread(&dir);
             let (srv, reader) = fake_server();
             srv.models.get_or_init(HashMap::new);
             *core.codex.lock().unwrap() = Some(srv.clone());
-            core.edit(&id, |t| (t.turn, t.status, t.walled, t.scout) = (1, Status::Running, walled, scout));
+            core.edit(&id, |t| {
+                (t.turn, t.status, t.walled, t.scout) = (1, Status::Running, walled, scout);
+                t.harness.pull.fixing = fixing.then(Default::default);
+            });
             let (weak, replies) = (Arc::downgrade(&srv), core.clone());
             let server = std::thread::spawn(move || {
                 for line in BufReader::new(reader).lines() {
                     let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
                     dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": {"thread": {"id": "new"}, "config": {}}}));
                     if request["method"] == "thread/start" {
-                        return request["params"]["config"]["permissions"]["leo"]["filesystem"]["~/.cache/uv"] == "write";
+                        let config = &request["params"]["config"];
+                        let leo = &config["permissions"]["leo"];
+                        return (leo["filesystem"]["~/.cache/uv"] == "write", leo["network"]["enabled"] == true, config["web_search"] == "live");
                     }
                 }
-                false
+                (false, false, false)
             });
             open(&core, &id, 1).unwrap().unwrap();
-            assert_eq!(server.join().unwrap(), !walled && !scout);
+            let ordinary = !walled && !scout && !fixing;
+            assert_eq!(server.join().unwrap(), (ordinary, ordinary, !walled && !fixing), "{walled} {scout} {fixing}");
             core.codex.lock().unwrap().take();
         }
     }
@@ -3074,6 +3192,63 @@ mod tests {
         let card = st.thread(&id).unwrap().items.iter().find(|i| matches!(i.kind, Kind::Approval { .. })).unwrap();
         assert!(card.detail.starts_with("mcp__notes__create_pull_request"));
         assert!(matches!(card.kind, Kind::Approval { answer: Some(false), .. }));
+    }
+
+    #[test]
+    fn ordinary_threads_read_the_web_with_logins_hidden() {
+        let listed = |data: Value| limits_web(&json!({"data": data}), &json!({"requirements": null}));
+        assert!(listed(json!([{"name": "network_proxy", "stage": "underDevelopment", "enabled": false}])));
+        assert!(!listed(json!([])) && !listed(json!([{"name": "network_proxy", "stage": "removed"}])));
+        let pinned = |on: bool| limits_web(&json!({"data": [{"name": "network_proxy", "stage": "beta"}]}), &json!({"requirements": {"featureRequirements": {"network_proxy": on}}}));
+        assert!(pinned(true) && !pinned(false), "a company that turns the limit off gets no web at all");
+        let config = |web| {
+            let mut config = json!({"permissions": {"leo": {"filesystem": {}}}});
+            open_up(&mut config, Path::new("/home"), web);
+            config
+        };
+        let (open, closed) = (config(true), config(false));
+        assert_eq!(open["permissions"]["leo"]["network"], json!({"enabled": true, "mode": "limited", "allow_local_binding": true, "domains": {"*": "allow"}}));
+        assert_eq!(open["features"]["network_proxy"], true);
+        for secret in crate::state::SECRETS {
+            assert_eq!(open["permissions"]["leo"]["filesystem"][format!("/home/{secret}")], "none");
+        }
+        assert!(closed["permissions"]["leo"].get("network").is_none() && closed.get("features").is_none(), "without the limit, the web stays closed");
+        assert_eq!(closed["permissions"]["leo"]["filesystem"]["~/.npm/_cacache"], "write");
+    }
+
+    #[test]
+    fn a_warning_shows_once_even_before_its_session_is_known() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, _reader) = fake_server();
+        let warned = json!({"method": "warning", "params": {"threadId": "s", "message": "Two\nlines"}});
+        let elsewhere = json!({"method": "warning", "params": {"threadId": "s2", "message": "Two lines"}});
+        let failed = json!({"method": "mcpServer/startupStatus/updated", "params": {"threadId": "s", "name": "notes", "status": "failed", "error": "MCP client for `notes` failed to start: MCP startup failed: no such file [a::b::C]"}});
+        let ready = json!({"method": "mcpServer/startupStatus/updated", "params": {"threadId": "s", "name": "docs", "status": "ready"}});
+        let notices = || core.lock().thread(&id).unwrap().items.iter().filter(|i| i.kind == Kind::Notice).map(|i| i.text.clone()).collect::<Vec<_>>();
+        dispatch(&core, &srv, &warned);
+        assert!(notices().is_empty());
+        assert_eq!(srv.early_notices.lock().unwrap()["s"], ["Codex: Two lines"]);
+        assert!(srv.told.lock().unwrap().is_empty(), "nobody has seen it yet");
+        core.edit(&id, |t| (t.provider, t.session) = (Provider::Codex, Some("s".into())));
+        dispatch(&core, &srv, &warned);
+        dispatch(&core, &srv, &elsewhere);
+        assert!(!srv.early_notices.lock().unwrap().contains_key("s2"), "one about your settings is not repeated in every chat");
+        active(&srv, "s", &id, 1, 1);
+        for v in [&warned, &failed, &ready, &warned, &failed] {
+            dispatch(&core, &srv, v);
+        }
+        assert_eq!(notices(), ["Codex: Two lines", "Codex: could not start the tool notes: no such file"]);
+        let leaky = json!({"method": "warning", "params": {"message": format!("bad key ghp_{}", "a1".repeat(18))}});
+        assert_eq!(warning(&leaky).unwrap(), "Codex: bad key ••••");
+        assert_eq!(warning(&json!({"method": "warning", "params": {"message": "Codex is ignoring 2 settings"}})).unwrap(), "Codex is ignoring 2 settings");
+        let twice = json!({"method": "mcpServer/startupStatus/updated", "params": {"name": "notes", "status": "failed", "error": "MCP startup failed: closed: hello: closed: hello"}});
+        assert_eq!(warning(&twice).unwrap(), "Codex: could not start the tool notes: closed: hello");
+        let moved = events(&json!({"method": "model/rerouted", "params": {"threadId": "s", "turnId": "r", "fromModel": "a", "toModel": "b"}}));
+        assert!(matches!(&moved[..], [Ev::Error(text)] if text.starts_with("Codex used b instead of a")));
+        let row = |item: Value| web_row(&item);
+        assert_eq!(row(json!({"query": "", "action": {"type": "search", "queries": ["iana"]}})), "Search iana");
+        assert_eq!(row(json!({"query": "x", "action": {"type": "openPage", "url": "https://iana.org"}})), "WebFetch https://iana.org");
     }
 
     #[test]
