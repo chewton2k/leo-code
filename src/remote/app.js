@@ -3361,7 +3361,7 @@ function chartNumber(text) {
     if (kind !== "t") break;
     rest = rest.slice(word.length).trimStart();
   }
-  if (/\d/.test(rest) || !Number.isFinite(total)) return null;
+  if (/\d/.test(rest) || !(total <= 1e300)) return null;
   return [negative ? -total : total, unit];
 }
 

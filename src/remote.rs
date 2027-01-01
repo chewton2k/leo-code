@@ -3710,7 +3710,8 @@ fn git_discard(core: &Arc<Core>, remote: &Remote, id: &str, body: &Value, token:
         .ok_or_else(|| refused((409, MOVED.into())))?;
     ensure_allowed(core, remote, token, peer.machine_id.as_deref(), Level::Approve)?;
     let saved = crate::git::discard_file(&view.root, file).map_err(|e| refused((409, e)))?;
-    core.notice(id, format!("Discarded {path} from your phone. To recover it: git -C \"{}\" restore --source={saved} -- \"{path}\"", view.root));
+    let plain = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
+    core.notice(id, format!("Discarded {path} from your phone. To recover it: git -C {} restore --source={saved} -- {}", plain(&view.root), plain(path)));
     core.log_event("remote", id, json!({"action": "discard", "path": path, "peer": peer.ip.to_string()}));
     Ok(json!({"path": path}))
 }

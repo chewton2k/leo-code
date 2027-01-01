@@ -20,7 +20,7 @@ pub const EXHAUSTED: &str = "Monthly Copilot usage limit reached";
 const UNATTENDED_HINT: &str = " To let it go on, turn on Unattended use under GitHub Copilot in Settings.";
 const WAIT: Duration = Duration::from_secs(30);
 const COMPACT_LIMIT: Duration = Duration::from_secs(600);
-const DENIED: &str = "Denied by leo's tool gate";
+const DENIED: &str = "leo blocked this: this task may only use files and commands inside its project. Use a full path there, or do the task another way.";
 const TOOLS: [&str; 7] = ["view", "skill", "edit", "create", "bash", "ask_user", "exit_plan_mode"];
 const OPEN_TOOLS: [&str; 5] = ["grep", "glob", "web_fetch", "web_search", "sql"];
 const LEO_RUN: &str = "leo-leo_run";
@@ -813,7 +813,8 @@ impl Host {
                     format!("Copilot blocked an unsupported or malformed action: {}", truncate(name, 80)),
                 ))
             });
-            return Err("leo does not support this tool or these arguments. Do it another way.".into());
+            let given = raw.as_object().map(|args| args.keys().map(String::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+            return Err(format!("leo cannot run {} with these arguments: {}. Leave out the unusual ones or use another tool.", truncate(name, 80), truncate(&given, 200)));
         };
         let tool = tool.as_str();
         let home = std::env::var_os("HOME").map(PathBuf::from);

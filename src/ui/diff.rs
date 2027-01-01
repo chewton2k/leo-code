@@ -970,18 +970,18 @@ mod tests {
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| diff_body(ui, &file, store, true, Some(&mut hunks)));
                 });
                 let says = |word: &str| out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().trim_start_matches('+') == word));
-                (out.shapes.len(), says("line number 1"), says("line number 3000"))
+                (out.shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Text(_))).count(), says("line number 1"), says("line number 3000"))
             };
             frame(vec![]);
-            let (shapes, first, last) = frame(vec![]);
-            assert!(shapes < 1000 && first && !last, "split {split}: {shapes} {first} {last}");
+            let (texts, first, last) = frame(vec![]);
+            assert!(texts < 300 && first && !last, "split {split}: {texts} {first} {last}");
             let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -1.0e7), phase: egui::TouchPhase::Move, modifiers: Default::default() };
             frame(vec![egui::Event::PointerMoved(pos2(200.0, 300.0)), wheel]);
             for _ in 0..60 {
                 frame(vec![]);
             }
-            let (shapes, _, last) = frame(vec![]);
-            assert!(shapes < 1000 && last, "split {split}: {shapes} {last}");
+            let (texts, _, last) = frame(vec![]);
+            assert!(texts < 300 && last, "split {split}: {texts} {last}");
         }
     }
 

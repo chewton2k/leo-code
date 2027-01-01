@@ -1646,6 +1646,7 @@ fn apply(core: &Arc<Core>, srv: &Server, id: &str, number: u64, ev: Ev) {
                 core.log_event("approval", id, json!({"how": "scout"}));
                 core.edit_turn(id, number, |t| t.items.push(Item::new(Kind::Notice, "Declined: this worker is read-only")));
                 answer(srv, &request, false);
+                explain_block(core, id, number, "needs more than this read-only task allows");
                 return;
             }
             let fixing = core.lock().thread(id).filter(|t| t.fixing()).map(Thread::summary);

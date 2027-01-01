@@ -432,7 +432,7 @@ const CHIP_PIXELS: u32 = 96;
 const TILE_PIXELS: u32 = 640;
 
 pub(super) fn decode_preview(path: &Path, max: u32) -> Option<egui::ColorImage> {
-    let _decoding = DECODING.lock().ok()?;
+    let _decoding = DECODING.lock().unwrap_or_else(|e| e.into_inner());
     decode(picture_bytes(path)?, max)
 }
 
@@ -446,7 +446,7 @@ pub(super) fn picture_bytes(path: &Path) -> Option<Vec<u8>> {
 }
 
 pub(super) fn decode_bytes(bytes: Vec<u8>, max: u32) -> Option<egui::ColorImage> {
-    let _decoding = DECODING.lock().ok()?;
+    let _decoding = DECODING.lock().unwrap_or_else(|e| e.into_inner());
     decode(bytes, max)
 }
 
@@ -2126,7 +2126,7 @@ impl App {
                 Provider::Agy if st.agy_models.is_empty() => AGY_MODELS.iter().map(|m| m.0.into()).collect(),
                 Provider::Agy => st.agy_models.iter().map(|m| m.0.clone()).collect(),
             };
-            std::iter::once(st.settings.prefs(provider).model.clone()).chain(listed).find(|m| !m.is_empty() && *m != self.model && fits(m))
+            std::iter::once(st.settings.prefs(provider).model.clone()).chain(listed).find(|m| !m.is_empty() && *m != self.model && !st.settings.left_out(provider, m) && fits(m))
         };
         let maker = crate::core::model_maker;
         let other_family = |m: &str| maker(m).is_some() && maker(m) != maker(&self.model);
@@ -3249,7 +3249,7 @@ mod tests {
         assert_eq!(d.app.thread_choice(&thread).2, "xhigh");
         d.press(Key::ArrowDown, egui::Modifiers::SHIFT);
         d.app.settle_effort();
-        assert_eq!((effort(&d).as_deref(), notices(&d)), (Some("high"), 1));
+        assert_eq!((effort(&d).as_deref(), notices(&d)), (Some("high"), 0));
         for _ in 0..9 {
             d.press(Key::ArrowUp, egui::Modifiers::SHIFT);
         }
