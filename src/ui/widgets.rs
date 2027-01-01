@@ -384,7 +384,7 @@ pub(super) fn menu_list(ui: &mut Ui) {
 
 pub(super) fn slim_bar(ui: &mut Ui) {
     let scroll = &mut ui.spacing_mut().scroll;
-    scroll.floating = false;
+    scroll.floating_allocated_width = 8.0;
     scroll.bar_width = 5.0;
 }
 

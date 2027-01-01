@@ -637,8 +637,10 @@ impl App {
                     ui.add(provider_logo(s.provider, 13.0));
                     ui.add(Label::new(RichText::new(&found.model).size(12.0).color(p().muted)).truncate());
                     ui.label(RichText::new("·").size(12.0).color(p().faint));
-                    ui.label(ico(icon::CLOCK).size(12.5).color(p().muted));
-                    ui.add(Label::new(RichText::new(cadence_label(s.cadence)).size(12.0).color(p().muted)).truncate());
+                    let mut words = egui::text::LayoutJob::default();
+                    words.append(icon::CLOCK, 0.0, egui::TextFormat { valign: Align::Center, ..egui::TextFormat::simple(icon_font(12.5), p().muted) });
+                    words.append(&cadence_label(s.cadence), 6.0, egui::TextFormat { valign: Align::Center, ..egui::TextFormat::simple(egui::FontId::proportional(12.0), p().muted) });
+                    ui.add(Label::new(words).truncate());
                     if let Some(next) = s.next_at.filter(|_| s.enabled && !matches!(s.cadence, Cadence::Once { .. })) {
                         ui.label(RichText::new("·").size(12.0).color(p().faint));
                         ui.add(Label::new(RichText::new(format!("Next {}", stamp(next))).size(12.0).color(p().faint)).truncate());

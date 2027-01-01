@@ -1757,7 +1757,7 @@ impl App {
                 });
                 ui.separator();
                 if let Some(branch) = self.poll_branch(ui.ctx()).map(str::to_owned)
-                    && ui.add(egui::Button::new((ico(icon::GIT_BRANCH).color(p().muted), tag(&branch))).truncate().frame(false)).on_hover_text("Open Overview").clicked()
+                    && ui.add(egui::Button::new((ico(icon::GIT_BRANCH).color(p().muted), tag(&branch).atom_shrink(true))).truncate().frame(false)).on_hover_text("Open Overview").clicked()
                 {
                     self.show_changes = true;
                     self.editor.tab = super::changes::RightTab::Overview;
@@ -1765,7 +1765,7 @@ impl App {
                 }
                 if let Some(pr) = self.branch_pr().filter(|_| !self.picks_repo()) {
                     let label = format!("#{} {}", pr.number, crate::github::one_line(&pr.title, 80));
-                    if ui.add(egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(p().link), tag(&label))).truncate().frame(false)).on_hover_text("Open pull request").clicked() {
+                    if ui.add(egui::Button::new((ico(icon::GIT_PULL_REQUEST).color(p().link), tag(&label).atom_shrink(true))).truncate().frame(false)).on_hover_text("Open pull request").clicked() {
                         self.open_pull(pr.url);
                         ui.close();
                     }

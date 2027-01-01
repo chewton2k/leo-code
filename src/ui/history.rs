@@ -204,8 +204,9 @@ fn portrait_tile(ui: &mut Ui, (art, who): &(String, String), provider: Provider,
     if elevated {
         ui.painter().add(lift().as_shape(tile, corner));
     }
-    ui.painter().rect_filled(tile, corner, if elevated { p().raised } else { p().tint });
-    ui.painter().rect_stroke(tile, corner, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
+    if elevated {
+        ui.painter().rect(tile, corner, p().raised, Stroke::new(1.0, p().line), egui::StrokeKind::Inside);
+    }
     let portrait = sprites::has(art);
     if portrait {
         let art_rect = egui::Rect::from_center_size(tile.center(), egui::Vec2::splat(sprite_size));

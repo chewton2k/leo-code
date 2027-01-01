@@ -2686,7 +2686,7 @@ impl App {
             let st = self.core.lock();
             (st.settings.diff_spacing, st.settings.diff_wrap)
         };
-        let spacing = menu_switch(ui, "Hide spacing changes", &mut hidden).inner.0;
+        let spacing = menu_switch(ui, "Ignore spacing", &mut hidden).inner.0;
         let wrapped = menu_switch(ui, "Wrap long lines", &mut wrap).inner.0;
         if spacing || wrapped {
             self.core.update(|st| (st.settings.diff_spacing, st.settings.diff_wrap) = (hidden, wrap));

@@ -112,7 +112,7 @@ fn split_button(ui: &mut Ui, split: &Split, more: impl FnOnce(&mut Ui)) -> (Opti
         };
         let radius = |left: bool| if left { CornerRadius { nw: 9, sw: 9, ne: 0, se: 0 } } else { CornerRadius { nw: 0, sw: 0, ne: 9, se: 9 } };
         let room = (ui.available_width() - 33.0).max(0.0);
-        let button = egui::Button::new((ico(way.glyph()).size(15.0).color(ink), RichText::new(split.label).font(medium(13.0)).color(ink)))
+        let button = egui::Button::new((ico(way.glyph()).size(15.0).color(ink), egui::AtomExt::atom_shrink(RichText::new(split.label).font(medium(13.0)).color(ink), true)))
             .fill(fill)
             .stroke(Stroke::NONE)
             .corner_radius(radius(true))
