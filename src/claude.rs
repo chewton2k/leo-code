@@ -35,6 +35,7 @@ struct BackgroundTasks {
     finished: HashSet<String>,
     // Tool-use ID -> what it runs, for the list the person can open.
     labels: HashMap<String, String>,
+    blocking: HashMap<String, (String, String)>,
 }
 
 /// A background task or terminal the person can see: its id and what it runs.
@@ -48,7 +49,7 @@ pub(crate) struct BgTask {
 
 impl BackgroundTasks {
     fn end(&mut self, task: Option<&str>, tool: Option<&str>) -> bool {
-        if task.is_some_and(|id| self.finished.contains(id)) {
+        if task.is_some_and(|id| self.blocking.remove(id).is_some() || self.finished.contains(id)) {
             return false;
         }
         let key = if let Some(tool) = tool {
@@ -670,6 +671,18 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
     }
     for ev in events(v) {
         match ev {
+            Ev::ForegroundStarted { task, tool, description } => {
+                proc.background.lock().unwrap().blocking.insert(task, (tool, description));
+            }
+            Ev::BackgroundMoved(task) => {
+                let mut background = proc.background.lock().unwrap();
+                if let Some((tool, description)) = background.blocking.remove(&task) {
+                    background.running.insert(tool.clone(), Some(task));
+                    background.labels.insert(tool, description);
+                    drop(background);
+                    core.update(|_| ());
+                }
+            }
             Ev::BackgroundStarted { task, tool, description } => {
                 let mut background = proc.background.lock().unwrap();
                 if !background.finished.contains(&task) {
@@ -979,6 +992,8 @@ pub enum Ev {
     ToolUse { id: String, name: String, input: Value },
     ToolResult { id: String, output: String, error: bool },
     BackgroundStarted { task: String, tool: String, description: String },
+    ForegroundStarted { task: String, tool: String, description: String },
+    BackgroundMoved(String),
     BackgroundEnded { task: Option<String>, tool: Option<String> },
     Permission { request: String, name: String, input: Value },
     Usage { input: u64, writes: u64, cached: u64, output: u64 },
@@ -1167,11 +1182,14 @@ fn turn_events(v: &Value) -> Vec<Ev> {
     match v["type"].as_str() {
         Some("system") if v["subtype"] == "init" => s("/session_id").map(Ev::Session).into_iter().collect(),
         Some("system") if v["subtype"] == "task_started" && v["task_type"] == "local_bash" => {
+            let description = s("/description").unwrap_or_default();
             match (s("/task_id"), s("/tool_use_id")) {
-                (Some(task), Some(tool)) => vec![Ev::BackgroundStarted { task, tool, description: s("/description").unwrap_or_default() }],
+                (Some(task), Some(tool)) if v["is_backgrounded"] == false => vec![Ev::ForegroundStarted { task, tool, description }],
+                (Some(task), Some(tool)) => vec![Ev::BackgroundStarted { task, tool, description }],
                 _ => vec![],
             }
         }
+        Some("system") if v["subtype"] == "task_updated" && v["patch"]["is_backgrounded"] == true => s("/task_id").map(Ev::BackgroundMoved).into_iter().collect(),
         Some("system") if (v["subtype"] == "task_notification" && matches!(v["status"].as_str(), Some("completed" | "failed" | "killed" | "stopped")))
             || (v["subtype"] == "task_updated" && matches!(v["patch"]["status"].as_str(), Some("completed" | "failed" | "killed"))) =>
         {
@@ -1296,7 +1314,7 @@ fn failure_text(v: &Value, text: Option<&str>) -> String {
     if body.is_empty() {
         body = "Claude ended the turn with an error".into();
     }
-    if let Some(sub) = v["subtype"].as_str().filter(|s| !s.is_empty()) {
+    if let Some(sub) = v["subtype"].as_str().filter(|s| !matches!(*s, "" | "success")) {
         body = format!("{body} ({sub})");
     }
     let low = body.to_lowercase();
@@ -1462,7 +1480,7 @@ pub(crate) mod tests {
         for ev in lines.flat_map(|line| events(&serde_json::from_str(line).unwrap())) {
             match ev {
                 Ev::Helpers(seen) => core.see_helpers(&id, seen),
-                Ev::BackgroundEnded { .. } => {}
+                Ev::BackgroundEnded { .. } | Ev::ForegroundStarted { .. } | Ev::BackgroundMoved(_) => {}
                 other => panic!("a sub-agent line reached the thread: {other:?}"),
             }
         }
@@ -2241,7 +2259,7 @@ pub(crate) mod tests {
         let reply = &written[0]["response"]["response"];
         assert_eq!(reply["behavior"], "deny");
         let text = reply["message"].as_str().unwrap();
-        assert!(text.contains("- Which db?: postgres\n- Which extras?: tls, ipv6"), "{text}");
+        assert!(text.contains("- Which db? postgres\n- Which extras? tls, ipv6"), "{text}");
         assert!(question_reply(&asked, &[]).contains("chose not to answer"));
     }
 
@@ -2287,6 +2305,13 @@ pub(crate) mod tests {
 
         core.edit(&id, |t| t.status = Status::Running);
         proc.turn.lock().unwrap().ready = true;
+        let blocking = |task, tool| json!({"type": "system", "subtype": "task_started", "task_type": "local_bash", "task_id": task, "tool_use_id": tool, "description": "Sleep", "is_backgrounded": false});
+        send(tool("front", "Bash", json!({"command": "sleep 25"})), 0);
+        send(blocking("front1", "front"), 0);
+        send(json!({"type": "system", "subtype": "task_updated", "task_id": "front1", "patch": {"status": "completed"}}), 0);
+        send(blocking("front2", "moved"), 0);
+        send(json!({"type": "system", "subtype": "task_updated", "task_id": "front2", "patch": {"is_backgrounded": true}}), 1);
+        send(json!({"type": "system", "subtype": "task_updated", "task_id": "front2", "patch": {"status": "completed"}}), 0);
         send(tool("shell2", "Bash", json!({"run_in_background": true})), 1);
         send(tool("kill", "KillShell", json!({"shell_id": "shell2"})), 0);
         send(tool("watch2", "Monitor", json!({})), 1);

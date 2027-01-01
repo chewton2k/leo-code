@@ -219,6 +219,21 @@ impl Link {
     ) {
         let Self { destination, text } = self;
 
+        let unbroken = |t: &RichText| {
+            t.text().split_whitespace().any(|word| word.len() > 20)
+                && egui::WidgetText::from(t.clone())
+                    .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default)
+                    .size()
+                    .x
+                    > ui.available_size_before_wrap().x
+        };
+        if ui.cursor().left() > ui.max_rect().left() + 1.0 && text.iter().any(unbroken) {
+            let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
+            ui.end_row();
+            ui.spacing_mut().item_spacing.y = gap;
+            ui.set_row_height(ui.text_style_height(&egui::TextStyle::Body));
+        }
+
         let mut layout_job = LayoutJob::default();
         if !text.is_empty()
             && let Some(icon) = options.link_icon.and_then(|icon| icon(&destination))

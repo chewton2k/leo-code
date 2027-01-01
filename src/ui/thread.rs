@@ -1052,6 +1052,12 @@ impl App {
                 self.captain_starters(ui);
                 return;
             }
+            if self.focused.as_ref().is_some_and(|(_, t)| !is_new_thread && t.inherited.is_some()) {
+                ui.label(RichText::new("What next?").font(medium(22.0)).color(p().text));
+                ui.add_space(4.0);
+                ui.label(RichText::new("The agent already knows the earlier chat this continues from.").color(p().muted));
+                return;
+            }
             if outside {
                 ui.label(RichText::new("What do you want to know?").font(medium(22.0)).color(p().text));
                 return;
@@ -4906,7 +4912,8 @@ fn link_site(url: &str) -> Option<Site> {
 
 fn github_links(text: &str) -> std::borrow::Cow<'_, str> {
     const HOST: &str = "https://github.com/";
-    if !text.contains(HOST) {
+    let next = |text: &str| [text.find("https://"), text.find("http://")].into_iter().flatten().min();
+    if next(text).is_none() {
         return text.into();
     }
     let mut out = String::with_capacity(text.len() + 64);
@@ -4919,13 +4926,15 @@ fn github_links(text: &str) -> std::borrow::Cow<'_, str> {
             continue;
         }
         let mut rest = part;
-        while let Some(at) = rest.find(HOST) {
+        while let Some(at) = next(rest) {
             out.push_str(&rest[..at]);
             let tail = &rest[at..];
             let end = tail.find(|c: char| c.is_whitespace() || "()[]<>\"'".contains(c)).unwrap_or(tail.len());
             let url = tail[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_']);
             rest = &tail[url.len()..];
-            let mut path = url[HOST.len()..].split(['/', '#']);
+            let named = out.ends_with("](") || out.ends_with('[') || out.ends_with(|c: char| c.is_alphanumeric() || "=\"'".contains(c));
+            let site = url.split_once("://").is_some_and(|(_, host)| host.starts_with(|c: char| c.is_alphanumeric()));
+            let mut path = url.strip_prefix(HOST).unwrap_or_default().split(['/', '#']);
             let (owner, repo, kind) = (path.next(), path.next(), path.next());
             let number = path.next().filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
             if keeps_its_url(&out) {
@@ -4933,10 +4942,13 @@ fn github_links(text: &str) -> std::borrow::Cow<'_, str> {
                 continue;
             }
             let (Some(owner), Some(repo), Some("pull" | "issues"), Some(number)) = (owner, repo, kind, number) else {
-                out.push_str(url);
+                let line = &out[out.rfind('\n').map_or(0, |at| at + 1)..];
+                let label = line.rfind('[').is_some_and(|open| !line[open..].contains(']')) && rest.lines().next().is_some_and(|rest| rest.contains("]("));
+                let bare = site && !named && !label && !out.ends_with('<');
+                out.push_str(&if bare { format!("<{url}>") } else { url.to_owned() });
                 continue;
             };
-            if out.ends_with("](") || out.ends_with('[') {
+            if named {
                 out.push_str(url);
             } else {
                 if out.ends_with('<') && rest.starts_with('>') {
@@ -5163,9 +5175,14 @@ mod tests {
         assert_eq!(github_links(&format!("<{url}>")), format!("[o/r#19]({url})"));
         assert_eq!(github_links(&format!("[the fix]({url})")), format!("[the fix]({url})"));
         assert_eq!(github_links(&format!("[{url}]({url})")), format!("[{url}]({url})"));
+        assert_eq!(github_links("Open https://example.com/a?b=1&c=(2), or http://localhost:3000."), "Open <https://example.com/a?b=1&c=>(2), or <http://localhost:3000>.");
+        assert_eq!(github_links("**https://github.com/o/r/tree/main**"), "**<https://github.com/o/r/tree/main>**");
         for same in [
             "`https://github.com/o/r/pull/19`",
-            "https://github.com/o/r/tree/main",
+            "[docs](https://example.com) and [https://example.com](https://example.com)",
+            "[see https://example.com for more](https://example.com)",
+            "<https://example.com> and <a href=\"https://example.com\">",
+            "https:// is a scheme",
             "plain text",
             "[1]: https://github.com/o/r/pull/19",
             "    curl https://github.com/o/r/pull/19",

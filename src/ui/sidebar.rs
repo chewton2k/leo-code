@@ -2105,8 +2105,7 @@ impl App {
             self.open_thread(t.project.clone(), t.id.clone());
         }
         if rename {
-            ui.data_mut(|data| data.insert_temp(rename_id, (t.id.clone(), t.title.clone())));
-            ui.memory_mut(|memory| memory.request_focus(edit_id));
+            start_rename(ui.ctx(), RENAME, &t.id, t.title.clone());
         }
     }
 }

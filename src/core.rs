@@ -113,7 +113,21 @@ pub(crate) fn unfinished_request(t: &Thread) -> Option<(String, Vec<String>)> {
     if t.harness.self_started {
         return Some(("Continue where you left off.".into(), vec![]));
     }
-    last_request(&t.items[lifted_floor(t)..]).map(|i| (i.text.clone(), i.attachments.clone()))
+    let (items, unheard) = split_unheard(&t.items[lifted_floor(t)..]);
+    last_request(items).map(|i| (with_unheard(i.text.clone(), unheard), i.attachments.clone()))
+}
+
+fn split_unheard(items: &[Item]) -> (&[Item], &[Item]) {
+    let heard = items.iter().rposition(|i| i.kind != Kind::Notice && !steer(i)).map_or(0, |at| at + 1);
+    items.split_at(heard)
+}
+
+fn steer(i: &Item) -> bool {
+    i.kind == Kind::User && i.detail == STEER_DETAIL
+}
+
+fn with_unheard(text: String, unheard: &[Item]) -> String {
+    unheard.iter().filter(|i| steer(i)).fold(text, |text, i| format!("{text}\n\n{}", i.text))
 }
 
 pub(crate) fn last_request(items: &[Item]) -> Option<&Item> {
@@ -124,11 +138,12 @@ pub(crate) fn last_request(items: &[Item]) -> Option<&Item> {
 const CUT_OFF: &str = "Continue where you left off. Your last turn was cut short when leo closed, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, check whether it already took effect.";
 
 fn after_restart(t: &Thread) -> Option<String> {
-    let request = last_request(&t.items).filter(|i| i.text != CUT_OFF)?;
-    let last = t.items.iter().rposition(|i| i.kind != Kind::Notice)?;
-    let replayed = last > 0 && t.items[last - 1].text == RESUMING;
-    let unheard = t.items[last].id == request.id && !t.harness.self_started && !replayed;
-    Some(if unheard { request.text.clone() } else { CUT_OFF.into() })
+    let (items, unheard) = split_unheard(&t.items);
+    let request = last_request(items).filter(|i| !i.text.starts_with(CUT_OFF))?;
+    let last = items.len() - 1;
+    let replayed = last > 0 && items[last - 1].text == RESUMING;
+    let unread = items[last].id == request.id && !t.harness.self_started && !replayed;
+    Some(with_unheard(if unread { request.text.clone() } else { CUT_OFF.into() }, unheard))
 }
 
 /// Index of the user message that opened the latest turn; a steer lands mid-turn.
@@ -4806,11 +4821,18 @@ fn handoff_body(t: &Thread, resend: Option<&str>) -> String {
     let clip = |s: &str, n: usize| -> String { s.chars().take(n).collect() };
     // What the agent said and what leo fed back from workers during a fix can repeat instructions strangers wrote.
     let (mut fix, mut asked, mut said) = (false, Vec::new(), Vec::new());
-    for i in &t.items[lifted_floor(t)..] {
+    let items = &t.items[lifted_floor(t)..];
+    let (_, unheard) = split_unheard(items);
+    let (sent, mut joined) = (resend.map(str::trim), false);
+    for i in items {
         let fixing = fix_step(&mut fix, i);
         let text = i.text.trim();
-        if i.kind == Kind::User && Some(text) != resend.map(str::trim) && !(fixing && i.detail == AUTO_DETAIL) {
-            asked.push(text);
+        if i.kind == Kind::User && !(fixing && i.detail == AUTO_DETAIL) {
+            joined |= sent.is_some_and(|sent| sent != text && sent.starts_with(text) && sent == with_unheard(i.text.clone(), unheard).trim());
+            let again = sent.is_some_and(|sent| sent.starts_with(text) && (sent == text || joined)) || joined && unheard.iter().any(|late| late.id == i.id);
+            if !again {
+                asked.push(text);
+            }
         } else if i.kind == Kind::Assistant && !fixing {
             said.push(text);
         }
@@ -4853,7 +4875,7 @@ fn reset_label(at: i64) -> String {
     let tm = local_tm(at);
     let day = match at - unix_now() {
         ..=43_200 => String::new(),
-        ..=crate::ui::DATED => ["Sun ", "Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat "][tm.tm_wday as usize % 7].to_string(),
+        43_201..=crate::ui::DATED => ["Sun ", "Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat "][tm.tm_wday as usize % 7].to_string(),
         _ => format!("{} ", crate::ui::short_date(at)),
     };
     format!("{day}{}", crate::theme::format_time(tm.tm_hour, tm.tm_min, true))
@@ -6728,7 +6750,7 @@ pub(crate) mod tests {
         let start = core.finish_turn(&worker, 2, TurnEnd::Failed("You've hit your limit · resets 3pm".into()));
         let (provider, turn, text, images) = start.expect("the task is sent again");
         assert_eq!((provider, turn, images), (Provider::Codex, 3, vec![shot]));
-        assert!(text.contains("with Claude") && text.ends_with("\n\nWrite more tests"), "{text}");
+        assert!(text.contains("with Claude") && text.ends_with("\n\nWrite more tests\n\nuse the cache"), "{text}");
         {
             let st = core.lock();
             let t = st.thread(&worker).unwrap();
@@ -6950,6 +6972,19 @@ pub(crate) mod tests {
         assert_eq!(text(reopened(|t| t.items.push(Item::new(Kind::Notice, "Was due 09:00")))).as_deref(), Some("first"));
         assert_eq!(text(reopened(|t| t.items.push(Item::new(Kind::Tool, "ls")))).as_deref(), Some(CUT_OFF));
         assert_eq!(text(reopened(|t| t.items.insert(0, Item::new(Kind::Notice, RESUMING)))).as_deref(), Some(CUT_OFF));
+        let late = |t: &mut Thread| drop(record_steer(t, "and the docs"));
+        assert_eq!(text(reopened(late)).as_deref(), Some("first\n\nand the docs"));
+        let working = |t: &mut Thread| {
+            t.items.push(Item::new(Kind::Tool, "sleep 60"));
+            late(t);
+        };
+        assert_eq!(text(reopened(working)), Some(format!("{CUT_OFF}\n\nand the docs")));
+        assert_eq!(unfinished_request(&reopened(working)).unwrap().0, "first\n\nand the docs");
+        let read = reopened(|t| {
+            working(t);
+            t.items.push(Item::new(Kind::Assistant, "Docs next"));
+        });
+        assert_eq!((unfinished_request(&read).unwrap().0.as_str(), text(read).as_deref()), ("first", Some(CUT_OFF)));
     }
 
     #[test]
@@ -8081,7 +8116,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn resume_skips_workers_and_archived_threads_and_resends_the_request_not_the_steer() {
+    fn resume_skips_workers_and_archived_threads_and_resends_the_request_with_what_the_agent_had_not_read() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
         let now = unix_now();
@@ -8103,7 +8138,7 @@ pub(crate) mod tests {
         let turn = core.lock().thread(&id).unwrap().turn;
         core.edit(&id, |t| (t.status, t.turn) = (Status::Running, turn));
         core.finish_turn(&id, turn, TurnEnd::Failed("You've hit your usage limit.".into()));
-        assert_eq!(core.lock().thread(&id).unwrap().resume_text.as_deref(), Some("go"));
+        assert_eq!(core.lock().thread(&id).unwrap().resume_text.as_deref(), Some("go\n\nuse the cache"));
 
         core.edit(&id, |t| t.archived = true);
         assert!(core.prepare_due(now + 10_000).is_empty());
@@ -8128,8 +8163,8 @@ pub(crate) mod tests {
         let start = core.finish_turn(&worker, 2, TurnEnd::Failed("You've hit your usage limit.".into()));
         let (provider, _, prompt, _) = start.expect("rerouted to Claude");
         assert_eq!(provider, Provider::Claude);
-        assert!(prompt.contains("first request") && prompt.ends_with("\n\nfix the parser"), "{prompt}");
-        assert_eq!(prompt.matches("fix the parser").count(), 1, "{prompt}");
+        assert!(prompt.contains("first request") && prompt.ends_with("\n\nfix the parser\n\nalso adjust logging"), "{prompt}");
+        assert_eq!((prompt.matches("fix the parser").count(), prompt.matches("adjust logging").count()), (1, 1), "{prompt}");
     }
 
     #[test]

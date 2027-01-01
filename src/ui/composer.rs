@@ -3102,7 +3102,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let st = app.core.lock();
-        assert_eq!(st.thread(&id).unwrap().items.last().unwrap().detail, "- Which db?: postgres\n- Which extras?: sqlite, postgres");
+        assert_eq!(st.thread(&id).unwrap().items.last().unwrap().detail, "- Which db? postgres\n- Which extras? sqlite, postgres");
         assert_eq!(app.draft, "half typed");
     }
 

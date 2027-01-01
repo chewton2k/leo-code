@@ -9,6 +9,7 @@ pub(super) struct Visit {
     pending: bool,
     after: Option<String>,
     sent: Option<String>,
+    beside: Option<String>,
 }
 
 fn last_sent(t: &Thread) -> Option<&str> {
@@ -80,15 +81,26 @@ pub(super) fn new_line(ui: &mut Ui, t: &Thread, after: &str) {
 
 impl App {
     pub(super) fn watch_visit(&mut self, focused: bool) {
+        let beside = self.beside_on_screen().filter(|_| focused);
+        if beside != self.visit.beside.as_deref() {
+            let beside = beside.map(str::to_owned);
+            if let Some(left) = std::mem::replace(&mut self.visit.beside, beside) {
+                let read = self.core.lock().thread(&left).filter(|t| marks(t)).and_then(|t| t.items.iter().rev().find(|i| i.done).map(|i| i.id.clone()));
+                if read.is_some() {
+                    self.core.set_thread(&left, |t| t.read_to = read);
+                }
+            }
+        }
         let here = self.thread.clone().filter(|_| focused && self.thread_view_visible() && !self.remote_open());
         if here != self.visit.thread {
             self.end_visit();
-            self.visit = Visit { pending: here.is_some(), thread: here, ..Default::default() };
+            self.visit = Visit { pending: here.is_some(), thread: here, beside: self.visit.beside.take(), ..Default::default() };
         }
     }
 
     pub(super) fn end_visit(&mut self) {
-        let Visit { thread: Some(left), pending: false, .. } = std::mem::take(&mut self.visit) else { return };
+        let beside = self.visit.beside.take();
+        let Visit { thread: Some(left), pending: false, .. } = std::mem::replace(&mut self.visit, Visit { beside, ..Default::default() }) else { return };
         let Some((_, t)) = self.focused.as_ref().filter(|(_, t)| t.id == left && marks(t)) else { return };
         let Some(read) = t.items.iter().rev().find(|i| i.done).map(|i| i.id.clone()) else { return };
         if t.read_to.as_ref() != Some(&read) {
@@ -210,6 +222,31 @@ mod tests {
         app.core.edit(&a, |t| t.items.truncate(2));
         say(&app, Kind::Assistant, "After the rewind");
         assert_eq!(line(&visit(&mut app, &a)), None);
+    }
+
+    #[test]
+    fn a_chat_read_beside_has_no_line_when_it_becomes_the_main_one() {
+        let dir = TestDir::new();
+        let (mut app, project, [a, b]) = app(&dir);
+        let ctx = stage();
+        let say = |app: &App, text: &str| app.core.edit(&a, |t| t.items.push(Item::new(Kind::Assistant, text)));
+        let step = |app: &mut App| {
+            app.watch_visit(true);
+            seen(&ctx, app)
+        };
+        say(&app, "Reply one");
+        app.open_thread(project.clone(), a.clone());
+        step(&mut app);
+        app.open_thread(project.clone(), b);
+        step(&mut app);
+        app.open_beside(&a);
+        step(&mut app);
+        say(&app, "Reply two");
+        step(&mut app);
+        app.open_thread(project, a);
+        app.beside = None;
+        let words = step(&mut app);
+        assert!(at(&words, "Reply two").is_some() && at(&words, "New").is_none(), "{words:?}");
     }
 
     #[test]

@@ -6527,7 +6527,7 @@ mod tests {
         assert_eq!(r.post(&path, json!({"answers": []})), 400);
         assert_eq!(r.post(&path, json!({"answers": [[" "]]})), 400);
         assert_eq!(r.post(&path, json!({"answers": [["A"]]})), 202);
-        assert_eq!(r.core.lock().thread(&r.id).unwrap().items[0].detail, "- Which?: A");
+        assert_eq!(r.core.lock().thread(&r.id).unwrap().items[0].detail, "- Which? A");
         let mut second = question();
         second.id = "second".into();
         second.kind = Kind::Approval { request: "2".into(), answer: None };

@@ -1830,12 +1830,17 @@ fn reader(segment: &str) -> bool {
     // The shell drops quotes and backslashes anywhere in a word, so `-"exec"` is `-exec`: strip them all before matching.
     let words: Vec<String> = shell_split(segment, char::is_whitespace).filter(|w| !w.is_empty()).map(clean).collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let (rtk, words) = match &words[..] {
+        ["rtk", rest @ ..] => (true, rest),
+        all => (false, all),
+    };
     let Some((name, args)) = words.split_first() else { return true };
     match *name {
-        "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "pwd" => true,
+        "ls" | "cat" | "head" | "tail" | "wc" | "pwd" => true,
+        "read" => rtk,
         "sed" => matches!(args, ["-n", script, files @ ..] if print_only(script) && !files.iter().any(|a| a.starts_with('-'))),
         // `--hostname-bin` runs a program when hyperlinks are on.
-        "rg" => !args.iter().any(|a| a.starts_with("--pre") || a.starts_with("--hostname-bin")),
+        "rg" | "grep" => !args.iter().any(|a| a.starts_with("--pre") || a.starts_with("--hostname-bin")),
         "find" => !args.iter().any(|a| matches!(*a, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fprint" | "-fprint0" | "-fprintf" | "-fls")),
         "git" => git_reads(if args.first() == Some(&"--no-pager") { &args[1..] } else { args }),
         _ => false,
@@ -2004,7 +2009,7 @@ pub fn judge_for<'a>(t: &Thread, tool: &str, input: &Value, project: impl Into<B
         "Bash" if t.scout && {
             let cmd = input["command"].as_str().unwrap_or("");
             let cmd = crate::compact::unwrap(cmd).unwrap_or_else(|| cmd.to_string());
-            !read_only(cmd.strip_prefix("rtk ").unwrap_or(&cmd))
+            !read_only(&cmd)
         } => {
             Verdict::Block("is not a read-only command, and this worker is read-only")
         }
@@ -2505,6 +2510,20 @@ date; whoami; pwd; df -h ."##;
         for plain in ["git status", "git -C sub log -1", "git commit -m x", "git rebase main", "git config --get user.name", "git push -u origin x", "git config user.name", "git config --list", "git config get user.name", "git bisect start",
             "git clone --depth 1 https://example.com/a.git b", "git submodule update --init --recursive", "git config user.name Sam", "git gc", "git check-ignore target", "git init a", "git init -b main", "git grep -n x", "git grep -e Or --or -e x", "git grep -n x -- -O"] {
             assert_ne!(sandbox_escape(plain, p, p), reason, "{plain}");
+        }
+    }
+
+    #[test]
+    fn a_read_rewritten_for_rtk_is_judged_like_the_read_itself() {
+        let project = "/leo-gate-none/project";
+        let bash = |cmd: &str| judge("Bash", &json!({"command": cmd}), project);
+        for read in ["find . -name orders.py -not -path '*/.git/*'", "grep -rn x --exclude-dir=.git .", "ls -la .git", "read .git/HEAD --head-lines 20"] {
+            assert_eq!(bash(&format!("rtk {read}")), Verdict::Allow, "{read}");
+            assert!(read_only(&format!("rtk {read}")), "{read}");
+        }
+        for risky in ["rtk find . -path '.git/hooks/*' -delete", "rtk grep --pre=./run x .git/hooks", "rtk tee .git/hooks/x", "read .git/hooks/x"] {
+            assert_ne!(bash(risky), Verdict::Allow, "{risky}");
+            assert!(!read_only(risky), "{risky}");
         }
     }
 

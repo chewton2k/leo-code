@@ -366,7 +366,7 @@ impl Question {
     /// One "- question: answers" line per answered question.
     pub fn summary(asked: &[Question], answers: &[Vec<String>]) -> String {
         let lines = asked.iter().zip(answers).filter(|(_, a)| !a.is_empty());
-        lines.map(|(q, a)| format!("- {}: {}", q.question, a.join(", "))).collect::<Vec<_>>().join("\n")
+        lines.map(|(q, a)| format!("- {}{} {}", q.question, if q.question.ends_with('?') { "" } else { ":" }, a.join(", "))).collect::<Vec<_>>().join("\n")
     }
 }
 

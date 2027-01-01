@@ -2931,7 +2931,7 @@ function siteMark(href) {
   return svg;
 }
 
-const INLINE_RE = /(`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*\n]+\*\*|(?<!\*)\*[^*\n*]+\*(?!\*)|(?<![\w_])_[^_\n_]+_(?![\w_]))/g;
+const INLINE_RE = /(`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|\*\*[^*\n]+\*\*|(?<!\*)\*[^*\n*]+\*(?!\*)|(?<![\w_])_[^_\n_]+_(?![\w_])|(?<![\w"'=])https?:\/\/[^\s()<>[\]"'`*]*[^\s()<>[\]"'`*.,;:!?_])/g;
 
 function inline(node, text, plain) {
   let at = 0;
@@ -2950,7 +2950,19 @@ function inline(node, text, plain) {
         a.target = "_blank";
         a.rel = "noopener noreferrer";
         a.append(siteMark(href));
-        inline(a, label);
+        inline(a, label, true);
+        node.append(a);
+      } else {
+        node.append(token);
+      }
+    } else if (token.startsWith("http")) {
+      const href = !plain && safeHref(token);
+      if (href) {
+        const a = el("a", "", token);
+        a.href = href;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.prepend(siteMark(href));
         node.append(a);
       } else {
         node.append(token);

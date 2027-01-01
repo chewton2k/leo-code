@@ -116,7 +116,7 @@ impl PickTime {
                 let names = [0, 1, 2].map(|ahead| day_name(now, ahead));
                 full_choice(ui, &mut self.day, &[(0, names[0].as_str()), (1, names[1].as_str()), (2, names[2].as_str())]);
                 ui.horizontal(|ui| {
-                    let field = text_field(egui::TextEdit::singleline(&mut self.time)).id(id.with("time")).char_limit(8).desired_width(72.0);
+                    let field = text_field(egui::TextEdit::singleline(&mut self.time)).id(id.with("time")).char_limit(8).desired_width(96.0);
                     let field = ui.add(field).on_hover_text("Time");
                     if fresh {
                         field.request_focus();

@@ -225,6 +225,7 @@ fn agent_sections(st: &State, seen_turn: &HashMap<String, u64>) -> [Vec<AgentRow
                 }
             })
         }).flatten();
+        let label = if approval.as_ref().is_some_and(|a| a.is_question) { "Question" } else { label };
         let section = if captain.is_some() { AgentGroup::Captains } else { group };
         sections[section.index()].push(AgentRow {
             id: t.id.clone(),
