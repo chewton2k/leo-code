@@ -868,7 +868,7 @@ impl App {
     }
 
     fn agent_and_context_rows(&mut self, ui: &mut Ui) {
-        let Some(thread) = self.focused.as_ref().map(|(_, t)| t.clone()) else { return };
+        let Some(thread) = self.focused.as_ref().map(|(_, t)| t.list_entry()) else { return };
         let mut open_agent = None;
         if let Some(agents) = self.lineage_agents(&thread) {
             let id = egui::Id::new(("overview-prev", &agents[0].id));
