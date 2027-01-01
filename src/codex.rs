@@ -645,7 +645,8 @@ pub fn send(core: &Arc<Core>, id: &str, number: u64, text: &str, images: &[Strin
         .and_then(|listed| skill_item(text, &listed));
     let prompt = mentioned_files(text, &cwd).map_or(text.to_string(), |files| format!("{text}\n\n{files}"));
     let prompt = if State::starts_fresh_captain(&t) { core.with_journal(id, prompt) } else { prompt };
-    submit_turn(core, &srv, id, number, &codex_id, turn_params(&t, &codex_id, turn_input(&prompt, skill, images), core.runs_foreign_code(id), &core.lock().picks_for(&t)))
+    let picks = core.lock().picks_for(&t);
+    submit_turn(core, &srv, id, number, &codex_id, turn_params(&t, &codex_id, turn_input(&prompt, skill, images), core.runs_foreign_code(id), &picks))
 }
 
 fn turn_params(t: &Thread, codex_id: &str, input: Value, foreign: bool, picks: &Picks) -> Value {
@@ -727,7 +728,7 @@ fn recover_start(core: &Arc<Core>, srv: &Arc<Server>, session: &str, request: u6
 
 fn thread_missing(e: &str) -> bool {
     let e = e.to_lowercase();
-    ["not found", "no such", "unknown thread"].iter().any(|k| e.contains(k))
+    ["not found", "no such", "unknown thread", "no rollout found"].iter().any(|k| e.contains(k))
 }
 
 /// Open a thread; a Codex that refuses leo's hook config gets the same request without it.
@@ -2050,6 +2051,36 @@ mod tests {
     }
 
     #[test]
+    fn a_message_is_sent_with_the_speed_that_was_picked() {
+        let dir = TestDir::new();
+        let (core, id) = thread(&dir);
+        let (srv, reader) = fake_server();
+        srv.models.get_or_init(HashMap::new);
+        *core.codex.lock().unwrap() = Some(srv.clone());
+        let listed = json!({"data": [{"id": "fast-one", "supportedReasoningEfforts": [{"reasoningEffort": "high"}], "serviceTiers": [{"id": "priority", "name": "Fast"}]}]});
+        core.update(|st| st.offers = model_offers(&listed).into_iter().collect());
+        core.edit(&id, |t| {
+            (t.turn, t.status, t.model) = (1, Status::Running, "fast-one".into());
+            t.options.insert(options::SPEED.into(), "priority".into());
+        });
+        let (weak, replies) = (Arc::downgrade(&srv), core.clone());
+        let server = std::thread::spawn(move || {
+            for line in BufReader::new(reader).lines() {
+                let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                if request["method"] == "turn/start" {
+                    dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": {"turn": {"id": "one"}}}));
+                    return request["params"]["serviceTier"].clone();
+                }
+                dispatch(&replies, &weak.upgrade().unwrap(), &json!({"id": request["id"], "result": {"thread": {"id": "new"}, "config": {}}}));
+            }
+            Value::Null
+        });
+        send(&core, &id, 1, "hi", &[]).unwrap();
+        assert_eq!(server.join().unwrap(), "priority");
+        core.codex.lock().unwrap().take();
+    }
+
+    #[test]
     fn turn_start_rechecks_local_turn_before_writing() {
         let dir = TestDir::new();
         let (core, id) = thread(&dir);
@@ -2470,7 +2501,7 @@ mod tests {
             events(&plan),
             vec![Ev::Plan(vec![step("Inspect the parser", StepStatus::Done), step("Patch it", StepStatus::Active), step("Test", StepStatus::Pending)])]
         );
-        assert!(thread_missing("Thread not found: abc") && thread_missing("No such thread"));
+        assert!(thread_missing("Thread not found: abc") && thread_missing("No such thread") && thread_missing("no rollout found for thread id 01a2"));
         assert!(!thread_missing(&format!("{TIMED_OUT}thread/resume")));
     }
 
