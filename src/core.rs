@@ -6394,6 +6394,10 @@ pub(crate) mod tests {
         core.clean_worktrees(unix_now(), false);
         assert!(Path::new(&path).exists() && !log.exists(), "a terminal is open in it");
         assert!(core.terminals.close(shell));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while core.terminal_in(&path) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         core.clean_worktrees(unix_now() + WORKTREE_RETRY, false);
         assert!(!Path::new(&path).exists() && core.take_cleanup_notes().is_empty());
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "x\n");
