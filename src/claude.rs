@@ -561,6 +561,7 @@ pub fn answer(core: &Core, id: &str, turn: u64, request: &str, allow: bool) -> b
 
 /// Leads the reason, which has the first line of an approval's detail to itself.
 pub const NEEDS_APPROVAL: &str = "Needs approval because it ";
+pub(crate) const NOBODY: &str = "No one can answer questions here. Decide, state your assumption in your reply, and continue.";
 
 /// Answer an `AskUserQuestion` by denying the tool with the person's answers as the reason, which the model reads.
 pub fn answer_question(core: &Core, id: &str, turn: u64, request: &str, asked: &[Question], answers: &[Vec<String>]) -> bool {
@@ -840,9 +841,8 @@ fn handle(core: &Arc<Core>, id: &str, proc: &Proc, v: &Value) {
                 if name == "AskUserQuestion" {
                     let asked = if core.lock().may_ask(id) { questions_of(&input) } else { vec![] };
                     if asked.is_empty() {
-                        let msg = "No one can answer questions here. Decide, state your assumption in your reply, and continue.";
                         core.log_event("approval", id, json!({"how": "deny", "rule": name}));
-                        let _ = proc.write(&deny_response(&request, msg));
+                        let _ = proc.write(&deny_response(&request, NOBODY));
                         continue;
                     }
                     core.log_event("approval", id, json!({"how": "ask", "rule": name}));

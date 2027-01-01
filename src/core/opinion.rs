@@ -1,4 +1,4 @@
-use super::review::{failure, json_list, spent_until};
+use super::review::{failure, json_list};
 use super::*;
 use serde::{Deserialize, Serialize};
 
@@ -213,7 +213,7 @@ impl Core {
             if !self.reviews.lock().unwrap().remove(item) {
                 return;
             }
-            let resets = spent_until(st);
+            let outcome = outcome.map_err(|why| failure(st, by, &why, unix_now()));
             let Some(t) = st.thread_mut(thread) else { return };
             let Some(i) = t.item_mut(item) else { return };
             let mut opinion = i.opinion();
@@ -224,7 +224,7 @@ impl Core {
                     state
                 }
                 Err(why) => {
-                    opinion.error = failure(by, &why, resets, unix_now()).replace(" Nothing was reviewed.", "");
+                    opinion.error = why.replace(" Nothing was reviewed.", "");
                     Reviewed::Failed
                 }
             };

@@ -2,7 +2,7 @@
 
 A lead thread delegates through one tool, `leo_run`. The lead writes a short JavaScript program against a small `leo` API (`delegate`, `wait`, `waitAll`, `status`, `cancel`). It runs in an embedded QuickJS sandbox with no filesystem or network access. Only the program's result goes back into the lead's context — not the workers' tool calls or thinking.
 
-Only top-level threads can delegate this way. A main thread can also use its provider's own subagents. Captains, pull request fixes and forks can't, so everything they start goes through Leo.
+Only top-level threads can delegate this way. A main thread can also use its provider's own subagents, except with GitHub Copilot, whose own subagents Leo turns off. Captains, pull request fixes and forks can't, so everything they start goes through Leo.
 
 ## Choosing a model
 

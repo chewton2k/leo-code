@@ -499,6 +499,7 @@ pub fn read_usage(core: &Arc<Core>) -> bool {
         return false;
     }
     for (window, used, reset) in &limits {
+        core.usage_warn("AGY", window, *used, *reset);
         if crate::ui::plan_window(window) == Some("7d") {
             core.week_reading(Provider::Agy, *used, *reset);
         }
@@ -991,11 +992,14 @@ fn finish(core: &Arc<Core>, id: &str, p: &AgyProc, turn: u64, reply: Reply) {
         },
     };
     let over = if matches!(end, TurnEnd::Completed(_)) && !stopping { HelperStatus::Done } else { HelperStatus::Stopped };
-    core.edit_turn(id, turn, |t| t.end_helpers(over));
+    core.edit_turn(id, turn, |t| {
+        t.end_helpers(over);
+        t.usage.turns = t.usage.turns.saturating_add(u64::from(reply.is_ok()));
+    });
     core.end_turn(id, turn, end);
 }
 
-fn refused(warning: &str, limits: &[(String, f64, Option<i64>)], now: i64) -> String {
+pub(crate) fn refused(warning: &str, limits: &[(String, f64, Option<i64>)], now: i64) -> String {
     let why = warning.trim_start_matches(['⚠', '\u{fe0f}', ' ']).trim();
     if !why.to_lowercase().contains("quota") || why.contains("Resets in") {
         return why.to_string();
@@ -1539,7 +1543,7 @@ fn question(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, param
     }
     if !core.lock().may_ask(id) {
         core.log_event("approval", id, json!({"how": "deny", "rule": "ask_question"}));
-        let nobody = vec!["No one can answer questions here. Decide, state your assumption in your reply, and continue.".to_string()];
+        let nobody = vec![crate::claude::NOBODY.to_string()];
         p.respond(request, json!({"action": "accept", "content": filled(form, &asked, &vec![nobody; asked.len()])}));
         return;
     }
@@ -1550,19 +1554,21 @@ fn question(core: &Arc<Core>, id: &str, p: &Arc<AgyProc>, request: &Value, param
 }
 
 fn blocks(core: &Core, id: &str, turn: u64, text: &str, images: &[String]) -> Vec<Value> {
-    let hints = {
-        let st = core.lock();
-        let first = st.thread(id).filter(|t| t.session.as_deref().is_none_or(str::is_empty) && !text.starts_with('/'));
-        first.and_then(|t| crate::state::system_hints(st.settings.terse_replies, t.is_worker()))
-    };
     let (pictures, notices) = crate::claude::image_blocks(images, crate::claude::IMAGE_CAP);
     if !notices.is_empty() {
         core.edit_turn(id, turn, |t| t.items.extend(notices.into_iter().map(|n| Item::new(Kind::Notice, n))));
     }
     let pictures = pictures.iter().map(|b| json!({"type": "image", "mimeType": b["source"]["media_type"], "data": b["source"]["data"]}));
-    let blocks: Vec<Value> = (!text.is_empty()).then(|| text_block(text)).into_iter().chain(pictures).collect();
-    let hints = hints.filter(|_| !blocks.is_empty()).map(|hints| text_block(&hints));
-    blocks.into_iter().chain(hints).collect()
+    (!text.is_empty()).then(|| text_block(text)).into_iter().chain(pictures).collect()
+}
+
+fn hints(core: &Core, id: &str) -> Option<Value> {
+    core.update(|st| {
+        let terse = st.settings.terse_replies;
+        let t = st.thread_mut(id).filter(|t| t.harness.hinted != t.session)?;
+        t.harness.hinted.clone_from(&t.session);
+        crate::state::system_hints(terse, t.is_worker()).map(|hints| text_block(&hints))
+    })
 }
 
 pub(crate) fn background(core: &Core, id: &str) -> Vec<crate::claude::BgTask> {
@@ -1590,7 +1596,7 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
     if text.is_empty() && images.is_empty() {
         return Err("empty message".into());
     }
-    let blocks = blocks(core, id, turn, text, images);
+    let mut blocks = blocks(core, id, turn, text, images);
     if blocks.is_empty() {
         return Err("no picture in this message could be sent".into());
     }
@@ -1612,6 +1618,9 @@ pub fn send(core: &Arc<Core>, id: &str, turn: u64, text: &str, images: &[String]
         live.compacting = compact;
     }
     if !stopped() {
+        if !text.starts_with('/') {
+            blocks.extend(hints(core, id));
+        }
         p.prompt(blocks, None).inspect_err(|_| p.live().busy = false)?;
     }
     if stopped() {
@@ -1884,8 +1893,21 @@ next
         rig.done("again");
         let t = rig.thread();
         assert_eq!((t.usage.input, t.usage.cached, t.usage.output, t.final_text.as_deref()), (1510, 720, 43, Some("four")));
+        assert_eq!(t.usage.turns, 2);
         assert_eq!(rig.log().matches("\"method\":\"initialize\"").count(), 1, "the process is reused");
         assert_eq!(rig.log().matches("draws pictures and HTML mockups").count(), 1, "the first message alone says what the app can show");
+    }
+
+    #[test]
+    fn a_chat_that_opens_with_a_command_says_what_the_app_can_show_in_its_next_message() {
+        let rig = Rig::new("next; text step-1 one; end; next; text step-2 two; end; next; text step-3 three; end; next");
+        let heard = || rig.log().matches("draws pictures and HTML mockups").count();
+        rig.done("/tidy the parser");
+        assert_eq!(heard(), 0, "{}", rig.log());
+        rig.done("go on");
+        assert_eq!(heard(), 1, "{}", rig.log());
+        rig.done("and again");
+        assert_eq!((heard(), rig.thread().final_text.as_deref()), (1, Some("three")));
     }
 
     #[test]
@@ -1893,6 +1915,7 @@ next
         let rig = Rig::new("next; end; next");
         rig.core.edit(&rig.id, |t| {
             (t.model, t.effort, t.session) = ("gemini-carbon-low".into(), Some("high".into()), Some("saved-1".into()));
+            t.harness.hinted = Some("s".into());
         });
         let shot = rig._dirs[1].0.join("shot.png");
         std::fs::write(&shot, b"png").unwrap();
@@ -2167,6 +2190,22 @@ next"#);
         std::fs::write(rig.own.join("over"), "").unwrap();
         assert!(soon(|| background(&rig.core, &rig.id).is_empty()));
         assert!(idle_out(&p.live(), Duration::ZERO));
+    }
+
+    #[test]
+    fn a_nearly_used_plan_warns_once_per_window() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let core = dir.core();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let script = dir.0.join("agy");
+        std::fs::write(&script, "#!/bin/sh\nprintf 'Weekly Limit Remaining\\t62%%\\t2027-01-03T08:42:05Z\\nFive Hour Limit Remaining\\t4%%\\t2026-12-29T11:29:24Z\\n'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.update(|st| st.settings.agy.path = script.to_string_lossy().into_owned());
+        assert!(read_usage(&core) && read_usage(&core));
+        let warnings = core.take_usage_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].0.starts_with("AGY plan has 4% left"), "{warnings:?}");
     }
 
     #[test]

@@ -412,6 +412,7 @@ fn remember(core: &Core, result: Result<Account, String>) -> bool {
     if let Ok(q) = &result
         && q.unverified.is_none()
     {
+        core.usage_warn("Copilot", "month", 100.0 - q.left, Some(q.reset));
         core.week_reading(Provider::Copilot, 100.0 - q.left, Some(q.reset));
     }
     core.update(|st| match result {
@@ -863,6 +864,9 @@ impl Host {
             return Err(format!("leo cannot run {} with these arguments: {}. Leave out the unusual ones or use another tool.", truncate(name, 80), truncate(&given, 200)));
         };
         let tool = tool.as_str();
+        if tool == "AskUserQuestion" && !self.core.lock().may_ask(&self.id) {
+            return Err(crate::claude::NOBODY.into());
+        }
         let home = std::env::var_os("HOME").map(PathBuf::from);
         if matches!(tool, "Read" | "Write" | "Edit")
             && let (Some(session), Some(file), Some(home)) = (self.session.get(), field(&input, "file_path"), &home)
@@ -2047,6 +2051,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_nearly_used_allowance_warns_once_and_an_unverified_one_never() {
+        let dir = TestDir::new();
+        let core = dir.core();
+        let warned = |left: f64, unverified: Option<String>| {
+            assert!(remember(&core, Ok(Account { left, reset: 4_000_000_000, unverified, ..quota() })));
+            core.take_usage_warnings().into_iter().map(|(text, _)| text).collect::<Vec<_>>()
+        };
+        assert!(warned(50.0, None).is_empty());
+        assert!(warned(4.0, Some("no balance".into())).is_empty());
+        assert!(warned(4.0, None)[0].starts_with("Copilot plan has 4% left"));
+        assert!(warned(3.0, None).is_empty());
+    }
+
+    #[test]
     fn copilot_is_available_until_its_allowance_runs_low_or_resets() {
         let mut st = State { copilot: Some(quota()), ..Default::default() };
         assert!(!available(&st));
@@ -2595,6 +2613,16 @@ pub(crate) mod tests {
             judged.await
         });
         (result, asked)
+    }
+
+    #[test]
+    fn a_question_nobody_can_answer_is_refused_with_what_to_do_instead() {
+        let h = host();
+        let question = || json!({"question": "Which database?"});
+        assert_eq!(approve(&h, "ask_user", question(), |_| ()), (Ok(()), false));
+        h.core.update(|st| st.settings.autonomous = true);
+        h.core.edit(&h.id, |t| t.parent = Some("lead".into()));
+        assert_eq!(approve(&h, "ask_user", question(), |_| ()), (Err(crate::claude::NOBODY.into()), false));
     }
 
     #[test]

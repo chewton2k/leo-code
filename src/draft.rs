@@ -111,20 +111,11 @@ pub(crate) fn small_model(core: &Core, provider: Provider, prompt: &str) -> Resu
     let dir = if provider == Provider::Agy { crate::agy::reader_dir(core.store.dir(), false)? } else { std::env::temp_dir() };
     command.env("PATH", crate::env::login_path()).current_dir(dir);
     let (status, out, err) = crate::env::run_fed(&mut command, prompt.as_bytes(), LIMIT, 64 * 1024).map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(String::from_utf8_lossy(&err).trim().to_string());
-    }
-    if provider == Provider::Codex {
-        return Ok(String::from_utf8_lossy(&out).into_owned());
-    }
-    let v: serde_json::Value = serde_json::from_slice(&out).map_err(|e| e.to_string())?;
-    let (text, ok) = match provider {
-        Provider::Agy => (v["response"].as_str(), v["status"] == "SUCCESS"),
-        _ => (v["result"].as_str(), v["is_error"] != true),
-    };
-    match text {
-        Some(text) if ok => Ok(text.to_string()),
-        other => Err(other.unwrap_or("no reply").to_string()),
+    let (out, err) = (String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+    match provider {
+        Provider::Codex if status.success() => Ok(out.into_owned()),
+        Provider::Codex => Err(err.trim().to_string()),
+        _ => crate::core::review_reply(provider, &out, &err),
     }
 }
 
@@ -180,6 +171,12 @@ mod tests {
         let broken = fake("claude", "echo no >&2; exit 1");
         core.update(|st| st.settings.claude.path = broken);
         assert_eq!(commit(&core, Provider::Claude, "", "", "x"), Err("no".into()));
+        let claude = fake("claude", "echo '{\"is_error\":true,\"result\":\"Model not found\"}'; exit 1");
+        let agy = fake("agy", "echo '{\"status\":\"ERROR\",\"error\":\"Model not found\"}'; exit 1");
+        core.update(|st| (st.settings.claude.path, st.settings.agy.path) = (claude, agy));
+        for provider in [Provider::Claude, Provider::Agy] {
+            assert_eq!(commit(&core, provider, "", "", "x"), Err("Model not found".into()), "{provider:?}");
+        }
     }
 
     #[test]

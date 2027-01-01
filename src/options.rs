@@ -147,7 +147,7 @@ impl State {
     }
 
     pub fn level_word(&self, t: &Thread) -> Option<String> {
-        if ultracode(&self.picks_for(t)) { Some("Ultracode".into()) } else { t.effort.as_deref().map(effort_label) }
+        if ultracode(&self.picks_for(t)) { Some("Ultracode".into()) } else { t.effort.as_deref().filter(|effort| !effort.is_empty()).map(effort_label) }
     }
 
     pub fn draft_picks(&self, provider: Provider, model: &str) -> Picks {
@@ -190,6 +190,8 @@ mod tests {
         assert_eq!(st.picks_for(&t).get(ULTRACODE), None, "it splits work outside leo's own walls");
         (t.walled, t.cwd) = (false, Some("/Users/x/.leo/worktrees/pr-7".into()));
         assert_eq!((st.picks_for(&t).get(ULTRACODE), st.level_word(&t)), (None, None), "a stranger's files never get it, so it is not shown");
+        t.effort = Some(String::new());
+        assert_eq!(st.level_word(&t), None, "a task moved to Copilot has no level to name");
         (t.walled, t.cwd) = (true, None);
         assert!(!serde_json::to_string(&Thread { options: Picks::new(), ..t }).unwrap().contains("options"));
     }

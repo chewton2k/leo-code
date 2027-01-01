@@ -3,7 +3,7 @@ use crate::core::snooze::{clock, long_label, on_day, short_label, times};
 use crate::core::unix_now;
 
 const HOLD: f64 = 0.4;
-const DATED: i64 = 6 * 86_400;
+pub(crate) const DATED: i64 = 6 * 86_400;
 
 pub(super) enum Pick {
     At(i64),
@@ -33,7 +33,7 @@ enum Sending {
     Ask,
 }
 
-fn date(at: i64) -> String {
+pub(crate) fn date(at: i64) -> String {
     let tm = crate::core::local_tm(at);
     format!("{} {}", tm.tm_mday, schedules::MONTHS[tm.tm_mon as usize % 12])
 }

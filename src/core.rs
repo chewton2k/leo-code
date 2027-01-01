@@ -30,7 +30,7 @@ pub(crate) mod suggest;
 pub(crate) mod snooze;
 pub(crate) mod schedule;
 mod turn;
-pub(crate) use review::{Finding, REVIEW_FIX, ReviewData, ReviewFile, Severity, count_words, model_maker, off_limits, reviewer_for, severity_counts};
+pub(crate) use review::{Finding, REVIEW_FIX, ReviewData, ReviewFile, Severity, count_words, model_maker, off_limits, reply as review_reply, reviewer_for, severity_counts};
 #[cfg(test)]
 use provider::codex_for_tier;
 
@@ -2216,6 +2216,7 @@ impl Core {
             return None;
         }
         let t = st.thread_mut_if(thread, |t| t.turn == turn && t.status == Status::Running
+            && !(t.provider == Provider::Agy && t.fixing())
             && !t.context.warned && t.context.rebuilding == 0 && t.context_percent() >= 85)?;
         t.context.warned = true;
         Some((t.provider, t.context_percent()))
@@ -4847,10 +4848,14 @@ pub(crate) fn clock(at: i64) -> String {
     crate::theme::format_time(tm.tm_hour, tm.tm_min, false)
 }
 
-/// Local `6:02 AM` of a unix time, with the weekday when it is more than half a day away.
+/// Local `6:02 AM` of a unix time, with the weekday when it is more than half a day away and the date when it is more than six days away.
 fn reset_label(at: i64) -> String {
     let tm = local_tm(at);
-    let day = if at - unix_now() > 43_200 { ["Sun ", "Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat "][tm.tm_wday as usize % 7] } else { "" };
+    let day = match at - unix_now() {
+        ..=43_200 => String::new(),
+        ..=crate::ui::DATED => ["Sun ", "Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat "][tm.tm_wday as usize % 7].to_string(),
+        _ => format!("{} ", crate::ui::short_date(at)),
+    };
     format!("{day}{}", crate::theme::format_time(tm.tm_hour, tm.tm_min, true))
 }
 
@@ -7074,6 +7079,9 @@ pub(crate) mod tests {
         assert_eq!(core.take_context_warning(&id, 2), None);
         core.edit(&id, |t| t.context.rebuilding = 0);
         assert_eq!(core.take_context_warning(&id, 1), None);
+        core.edit(&id, |t| (t.provider, t.harness.pull.fixing) = (Provider::Agy, Some(Default::default())));
+        assert_eq!(core.take_context_warning(&id, 2), None, "Antigravity has no leo tools while it fixes a pull request");
+        core.edit(&id, |t| (t.provider, t.harness.pull.fixing) = (Provider::Codex, None));
         assert_eq!(core.take_context_warning(&id, 2), Some((Provider::Codex, 85)));
     }
 
@@ -7885,6 +7893,15 @@ pub(crate) mod tests {
             begin_turn(t, "go".into());
         });
         core.lock().thread(id).unwrap().turn
+    }
+
+    #[test]
+    fn a_reset_weeks_away_is_told_by_its_date() {
+        let now = unix_now();
+        let day = |at: i64| local_tm(at).tm_mday.to_string();
+        assert!(reset_label(now + 20 * 86_400).starts_with(&format!("{} ", day(now + 20 * 86_400))));
+        assert!(!reset_label(now + 3 * 86_400).starts_with(&format!("{} ", day(now + 3 * 86_400))));
+        assert!(reset_label(now + 3600).starts_with(|c: char| c.is_ascii_digit()));
     }
 
     #[test]
