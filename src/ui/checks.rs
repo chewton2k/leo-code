@@ -78,20 +78,8 @@ pub(super) fn verdict<'a>(by: Provider, state: Reviewed, running: bool, note: &'
         Reviewed::Found(0) => (Tone::Good, "No issues".into()),
         Reviewed::Found(n) => {
             let label = data.map(|d| {
-                let (bugs, risks, notes) = d.counts();
-                if bugs + risks + notes == 0 {
-                    return "No issues".into();
-                }
-                let parts: Vec<String> = [
-                    (bugs, "bug", "bugs"),
-                    (risks, "risk", "risks"),
-                    (notes, "note", "notes"),
-                ]
-                .into_iter()
-                .filter(|&(count, ..)| count > 0)
-                .map(|(count, one, many)| format!("{count} {}", if count == 1 { one } else { many }))
-                .collect();
-                parts.join(" · ")
+                let parts = crate::core::count_words(d.counts());
+                if parts.is_empty() { "No issues".into() } else { parts.join(" · ") }
             }).unwrap_or_else(|| if n == 1 { "1 comment".into() } else { format!("{n} comments") });
             let tone = if label == "No issues" { Tone::Good } else { Tone::Warn };
             (tone, label)

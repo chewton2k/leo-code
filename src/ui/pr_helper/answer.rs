@@ -91,7 +91,7 @@ fn shape(text: &str) -> Option<Shape> {
     (!out.headline.is_empty() && out.headline.chars().count() <= HEADLINE).then_some(out)
 }
 
-fn styled(text: &str, size: f32, ink: Color32, lead: Color32) -> LayoutJob {
+pub(in crate::ui) fn styled(text: &str, size: f32, ink: Color32, lead: Color32) -> LayoutJob {
     let mut job = LayoutJob::default();
     let balanced = text.matches('`').count() % 2 == 0;
     for (n, part) in text.split(|c| balanced && c == '`').enumerate() {

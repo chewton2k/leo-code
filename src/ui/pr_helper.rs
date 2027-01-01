@@ -11,7 +11,7 @@ use blockers::{Fixes, people_menu, reviewing, start_fix};
 pub(super) use blockers::{PullAct, spin};
 use views::{IssueView, Sub, branch_thread, check_mark, fix_retry, merge_fix_warning};
 
-mod answer;
+pub(super) mod answer;
 mod blockers;
 mod views;
 
@@ -2098,17 +2098,16 @@ impl Detail {
             if let Some((answer_idx, answer)) = review {
                 let dismissed = state.dismissed.get(&answer_idx);
                 for (issue_idx, issue) in answer.issues.iter().enumerate().filter(|(n, i)| i.file == file.path && dismissed.is_none_or(|d| !d.contains(n))) {
-                    let (word, _, color, _) = review::severity_style(issue.severity);
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(RichText::new(word).font(medium(12.0)).color(color));
+                        ui.label(RichText::new(issue.severity.label()).font(medium(12.0)).color(review::severity_ink(issue.severity)));
                         ui.label(RichText::new(format!("line {} · from review", issue.line)).size(12.0).color(p().muted));
                         if let Some(word) = delta_word(issue.delta).filter(|_| answer.repeat) {
                             ui.label(RichText::new(word).font(medium(12.0)).color(p().faint));
                         }
                     });
-                    ui.add(egui::Label::new(RichText::new(github::clean_text(&issue.comment, 2000)).color(p().text)).wrap());
+                    ui.add(egui::Label::new(answer::styled(&github::clean_text(&issue.comment, 2000), 14.0, p().text, p().text)).wrap());
                     if ui.add(egui::Button::new(RichText::new("Ask about it").size(12.0).color(p().link)).frame(false)).clicked() {
                         self.finding = Some((answer_idx, issue_idx));
                         self.question = format!("How would I fix finding {} on line {}?", issue_idx + 1, issue.line);
@@ -2527,7 +2526,7 @@ fn fixed_findings_card(ui: &mut Ui, id: egui::Id, fixed: &[helper::FixedIssue], 
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 2.0;
             for item in fixed {
-                ui.add(egui::Label::new(RichText::new(github::clean_text(&item.comment, 2000)).size(13.0).color(p().muted)).wrap());
+                ui.add(egui::Label::new(answer::styled(&github::clean_text(&item.comment, 2000), 13.0, p().muted, p().text)).wrap());
                 ui.add(egui::Label::new(RichText::new(format!("{}:{}", item.file, item.line)).font(mono(12.0)).color(p().faint)).wrap());
                 ui.add_space(8.0);
             }
@@ -2767,7 +2766,7 @@ mod tests {
                 question: String::new(),
                 text: String::new(),
                 issues: vec![helper::Issue {
-                    severity: Severity::Bug,
+                    severity: Severity::High,
                     file: "src/ui/an_unusually_long_path_that_needs_to_wrap_on_a_narrow_panel.rs".into(),
                     line: 87,
                     comment: "An empty selection still starts a job.".into(),
@@ -2802,7 +2801,7 @@ mod tests {
             );
             let finding = draw(&mut app, &mut browser, width);
             assert!(
-                finding.contains("Needs attention, 1 bug")
+                finding.contains("Needs attention, 1 high")
                     && !finding.contains("New")
                     && finding.contains("Starts background job")
                     && finding.contains("Empty selection runs")
@@ -3188,7 +3187,7 @@ mod tests {
             moved_from,
         };
         let fixed_issue = helper::FixedIssue {
-            severity: Severity::Risk,
+            severity: Severity::Medium,
             file: "tests.rs".into(),
             line: 112,
             comment: "Timing test".into(),
@@ -3205,10 +3204,10 @@ mod tests {
                 question: String::new(),
                 text: String::new(),
                 issues: vec![
-                    make_issue(42, Severity::Bug, Delta::New, None, "New problem"),
-                    make_issue(18, Severity::Bug, Delta::Back, None, "Returned problem"),
-                    make_issue(94, Severity::Risk, Delta::Moved, Some(80), "Moved problem"),
-                    make_issue(10, Severity::Note, Delta::Plain, None, "Minor note"),
+                    make_issue(42, Severity::High, Delta::New, None, "New problem"),
+                    make_issue(18, Severity::High, Delta::Back, None, "Returned problem"),
+                    make_issue(94, Severity::Medium, Delta::Moved, Some(80), "Moved problem"),
+                    make_issue(10, Severity::Low, Delta::Plain, None, "Minor note"),
                 ],
                 skipped: 0,
                 repeat: true,
@@ -3217,7 +3216,7 @@ mod tests {
             s.review_extras.clear();
         }
         let repeat = draw(&mut app, &mut browser, 320.0);
-        for expected in ["Needs attention, 2 bugs, 1 risk, 1 note", "New", "Back", "Moved", "Minor note", "Fix all 4", "1 fixed since the last review", "Post to GitHub"] {
+        for expected in ["Needs attention, 2 high, 1 medium, 1 low", "New", "Back", "Moved", "Minor note", "Fix all 4", "1 fixed since the last review", "Post to GitHub"] {
             assert!(repeat.contains(expected), "missing {expected} in {repeat}");
         }
         assert!(!repeat.contains("Timing test"), "fixed findings should start collapsed");
@@ -3259,7 +3258,7 @@ mod tests {
                 cut: false,
                 question: String::new(),
                 text: String::new(),
-                issues: vec![make_issue(1, Severity::Bug, Delta::New, None, "Old finding")],
+                issues: vec![make_issue(1, Severity::High, Delta::New, None, "Old finding")],
                 skipped: 0,
                 repeat: false,
                 fixed: vec![],
@@ -3300,7 +3299,7 @@ mod tests {
 
         let legacy_issues = vec![
             helper::Issue {
-                severity: Severity::Bug,
+                severity: Severity::High,
                 file: "b.rs".into(),
                 line: 5,
                 comment: "One".into(),
@@ -3311,7 +3310,7 @@ mod tests {
                 moved_from: None,
             },
             helper::Issue {
-                severity: Severity::Risk,
+                severity: Severity::Medium,
                 file: "b.rs".into(),
                 line: 12,
                 comment: "Two".into(),

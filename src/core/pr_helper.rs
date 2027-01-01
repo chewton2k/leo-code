@@ -498,8 +498,7 @@ fn parse_review(reply: &str, diff: &str) -> Result<(Vec<Issue>, ReviewExtra, usi
     let total = raw_comments.len();
     let mut paired = Vec::with_capacity(total);
     for r in raw_comments {
-        let severity = review::strict_severity(r.severity.as_deref())
-            .ok_or("The reviewer did not return a list of findings.")?;
+        let severity = review::parse_severity(r.severity.as_deref());
         let Some(file) = files.iter().find(|f| f.path == r.file) else { continue };
         let on_line = |&(old, new): &(usize, usize)| {
             r.line > 0 && if r.deleted { old == r.line && new == 0 } else { new == r.line }
@@ -598,9 +597,7 @@ fn prompt(action: Action, pull: &PullInfo, diff: &str, cut: bool, history: &[Arc
         Action::Describe => {
             "Draft a pull request. First line: a title of at most 72 characters. Then a blank line and one to three short paragraphs on what changed and why. Never invent test results or attribution. Reply with that text only."
         }
-        Action::Review => {
-            r#"Review concrete problems introduced in this diff. Reply only with a JSON object: {"summary":"one or two sentences","files":[{"file":"src/main.rs","summary":"one short line"}],"comments":[{"severity":"bug","file":"src/main.rs","line":12,"deleted":false,"title":"short title","comment":"Explain the problem and its consequence.","suggestion":"optional replacement line"}]}. Use severity bug, risk or note. Omit suggestion when there is no replacement line. Use comments: [] if none, up to 30 comments. Use exact paths and new file line numbers from the diff. For a removed line set deleted to true and use its old number."#
-        }
+        Action::Review => &format!("{}\n{}", review::GUIDE, review::REPLY_SHAPE),
     };
     let style = if matches!(action, Action::Explain | Action::Ask(_)) { "Use bold only as shown and `code` for names. No links, images or tables." } else { "Use plain text." };
     let mut out = format!(
@@ -608,7 +605,12 @@ fn prompt(action: Action, pull: &PullInfo, diff: &str, cut: bool, history: &[Arc
     );
     out.push_str(&github::block("pull", &pull.pr.title, &format!("{}\n{}", pull.pr.title, pull.body), 9000));
     out.push_str(&github::block("comments", "Discussion", &pull.discussion, 6000));
-    out.push_str(&github::block("diff", if cut { "Partial diff, rest omitted" } else { "Diff" }, diff, github::PULL_DIFF_CAP));
+    let name = if cut { "Partial diff, rest omitted" } else { "Diff" };
+    if action == Action::Review {
+        out.push_str(&github::block("diff", name, &review::numbered_diff(&crate::git::parse_diff(diff)), 4 * github::PULL_DIFF_CAP));
+    } else {
+        out.push_str(&github::block("diff", name, diff, github::PULL_DIFF_CAP));
+    }
     if let Action::Ask(selection) = action {
         for answer in history.iter().rev().take(4).rev() {
             out.push_str(&github::block("history", answer.action.label(), &format!("{}\n{}", answer.question, answer.text), 4000));
@@ -1340,7 +1342,7 @@ mod tests {
     fn a_suggestion_that_fit_is_saved_whole() {
         let suggestion = "é".repeat(600);
         let issue = Issue {
-            severity: Severity::Bug,
+            severity: Severity::High,
             file: "upload.rs".into(),
             line: 1,
             comment: String::new(),
@@ -1457,9 +1459,9 @@ mod tests {
     fn review_comments_require_real_diff_lines_and_the_reviewed_head() {
         let mut a = answer(Action::Review);
         a.issues = issues(&format!("Found [3] problems:\n{REVIEW}"), DIFF).unwrap().0;
-        assert_eq!(a.issues.iter().map(|i| i.severity).collect::<Vec<_>>(), [Severity::Bug, Severity::Risk, Severity::Note]);
+        assert_eq!(a.issues.iter().map(|i| i.severity).collect::<Vec<_>>(), [Severity::High, Severity::Medium, Severity::Low]);
         assert_eq!(a.issues[0].lines.last().unwrap(), &(8, "+new".into()));
-        assert!(issues(&REVIEW.replace("bug", "other"), DIFF).is_err());
+        assert_eq!(issues(&REVIEW.replace("bug", "other"), DIFF).unwrap().0.iter().filter(|i| i.severity == Severity::Medium).count(), 2);
         assert!(issues(&REVIEW.replace("a.rs", "b.rs"), DIFF).is_err());
         assert_eq!(issues(&REVIEW.replace(":8", ":99"), DIFF).unwrap().1, 2);
         let history = [Arc::new(a)];
@@ -1586,7 +1588,7 @@ mod tests {
             file: file.into(),
             line,
             code_line: code_line.into(),
-            severity: Severity::Bug,
+            severity: Severity::High,
             comment: comment.into(),
             deleted: false,
         }
@@ -1694,7 +1696,7 @@ mod tests {
             let mut r1 = answer(Action::Review);
             r1.head = "h1".into();
             r1.issues = vec![Issue {
-                severity: Severity::Bug,
+                severity: Severity::High,
                 file: "upload.rs".into(),
                 line: 18,
                 comment: "Old wording".into(),
@@ -1711,7 +1713,7 @@ mod tests {
             r2.head = "h2".into();
             r2.issues = vec![
                 Issue {
-                    severity: Severity::Bug,
+                    severity: Severity::High,
                     file: "upload.rs".into(),
                     line: 22,
                     comment: "Moved wording".into(),
@@ -1722,7 +1724,7 @@ mod tests {
                     moved_from: None,
                 },
                 Issue {
-                    severity: Severity::Risk,
+                    severity: Severity::Medium,
                     file: "upload.rs".into(),
                     line: 42,
                     comment: "New problem".into(),
@@ -1757,7 +1759,7 @@ mod tests {
             (cut.head, cut.cut) = ("h3".into(), true);
             let other = "https://github.com/team/repo/pull/43";
             let mut seen = answer(Action::Review);
-            seen.issues = vec![Issue { severity: Severity::Bug, file: "a.rs".into(), line: 1, comment: "x".into(), deleted: false, lines: vec![], code_line: "x".into(), delta: Delta::Plain, moved_from: None }];
+            seen.issues = vec![Issue { severity: Severity::High, file: "a.rs".into(), line: 1, comment: "x".into(), deleted: false, lines: vec![], code_line: "x".into(), delta: Delta::Plain, moved_from: None }];
             core.record_review(&project, other, &mut seen, None);
             core.record_review(&project, other, &mut cut, None);
             assert!(cut.repeat && cut.fixed.is_empty());
@@ -1820,7 +1822,7 @@ mod tests {
             r.head = "h1".into();
             r.issues = vec![
                 Issue {
-                    severity: Severity::Bug,
+                    severity: Severity::High,
                     file: "a.rs".into(),
                     line: 1,
                     comment: "first".into(),
@@ -1831,7 +1833,7 @@ mod tests {
                     moved_from: None,
                 },
                 Issue {
-                    severity: Severity::Risk,
+                    severity: Severity::Medium,
                     file: "a.rs".into(),
                     line: 2,
                     comment: "second".into(),
@@ -1942,6 +1944,18 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_review_gets_the_shared_guide_and_numbered_lines() {
+        let text = prompt(Action::Review, &pull(), DIFF, false, &[], "");
+        assert!(text.starts_with(review::GUIDE));
+        for line in ["=== a.rs", "    7  keep", "    8 -old", "    8 +new"] {
+            assert!(text.contains(&format!("\n{line}\n")), "{line}");
+        }
+        let long = format!("diff --git a/a.rs b/a.rs\n@@ -0,0 +1,45000 @@\n{}", "+\n".repeat(44_000));
+        assert!(prompt(Action::Review, &pull(), &long, false, &[], "").contains("\n44000 +\n"), "numbers must not push lines out");
+        assert!(prompt(Action::Explain, &pull(), DIFF, false, &[], "").contains("@@ -7,2 +7,2 @@\n keep\n-old\n+new"));
+    }
+
+    #[test]
     fn structured_pr_reviews_sanitize_keep_hunks_and_load_legacy_history() {
         let reply = r#"```json
 {"summary":"One bug.\u001b[31m<!--hide-->","files":[{"file":"a.rs","summary":"Swaps old value\u200b"}],"comments":[{"severity":"bug","file":"a.rs","line":8,"deleted":false,"title":"Bad value<!--x-->","comment":"Check @org/team.","suggestion":"let x = 2;\u001b[0m"}]}
@@ -1949,7 +1963,7 @@ mod tests {
         let (parsed, extra, skipped) = parse_review(reply, DIFF).unwrap();
         assert_eq!(skipped, 0);
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].severity, Severity::Bug);
+        assert_eq!(parsed[0].severity, Severity::High);
         assert_eq!(parsed[0].comment, "Check ＠org/team.");
         assert_eq!(extra.summary, "One bug.");
         assert_eq!(extra.files.len(), 1);

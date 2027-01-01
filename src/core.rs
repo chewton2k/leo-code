@@ -21,7 +21,7 @@ mod run;
 mod settle;
 pub(crate) mod schedule;
 mod turn;
-pub(crate) use review::{Finding, REVIEW_FIX, ReviewData, ReviewFile, Severity, model_maker, off_limits, reviewer_for};
+pub(crate) use review::{Finding, REVIEW_FIX, ReviewData, ReviewFile, Severity, count_words, model_maker, off_limits, reviewer_for, severity_counts};
 #[cfg(test)]
 use provider::codex_for_tier;
 

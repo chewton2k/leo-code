@@ -1,5 +1,6 @@
 use super::*;
-use crate::core::{Finding, ReviewData, ReviewFile, Severity};
+use super::pr_helper::answer::styled;
+use crate::core::{Finding, ReviewData, ReviewFile, Severity, count_words, severity_counts};
 use egui::{pos2, vec2};
 
 const MAX_PAGE_WIDTH: f32 = 920.0;
@@ -73,18 +74,18 @@ pub(super) struct SummaryView<'a> {
     pub(super) comments: &'a [Finding],
 }
 
-pub(super) fn severity_style(severity: Severity) -> (&'static str, &'static str, Color32, Color32) {
+pub(super) fn severity_ink(severity: Severity) -> Color32 {
     match severity {
-        Severity::Bug => ("Bug", "Bugs", p().bad, p().bad.gamma_multiply(0.12)),
-        Severity::Risk => ("Risk", "Risks", p().warn, p().warn.gamma_multiply(0.12)),
-        Severity::Note => ("Note", "Notes", p().link, p().link.gamma_multiply(0.12)),
+        Severity::Critical => p().bad,
+        Severity::High => p().orange,
+        Severity::Medium => p().warn,
+        Severity::Low => p().link,
     }
 }
 
 pub(super) fn severity_count_chip(ui: &mut Ui, severity: Severity, count: usize) {
-    let (one, many, fg, bg) = severity_style(severity);
-    let text = format!("{count} {}", if count == 1 { one } else { many });
-    chip(ui, &text, fg, bg);
+    let ink = severity_ink(severity);
+    chip(ui, &format!("{count} {}", severity.label().to_lowercase()), ink, ink.gamma_multiply(0.12));
 }
 
 pub(super) fn plural(n: usize) -> &'static str {
@@ -170,8 +171,8 @@ pub(super) fn part_title(ui: &mut Ui, text: &str) {
 }
 
 pub(super) fn summary_card(ui: &mut Ui, view: &SummaryView<'_>) {
-    let count = |severity: Severity| view.comments.iter().filter(|c| c.severity == severity).count();
-    let (bugs, risks, notes) = (count(Severity::Bug), count(Severity::Risk), count(Severity::Note));
+    let counts = severity_counts(view.comments);
+    let [critical, high, medium, _] = counts;
     let found = matches!(view.state, Reviewed::Found(_));
     let (color, mark, mut title) = match view.state {
         _ if view.verdict.is_some() => view.verdict.map(|(color, mark, title)| (color, mark, title.to_string())).unwrap(),
@@ -179,16 +180,13 @@ pub(super) fn summary_card(ui: &mut Ui, view: &SummaryView<'_>) {
         Reviewed::Running => (p().muted, icon::MINUS_CIRCLE, "Review stopped".into()),
         Reviewed::Failed => (p().bad, icon::WARNING_CIRCLE, "Couldn’t finish review".into()),
         Reviewed::Found(0) => (p().good, icon::CHECK_CIRCLE, "No issues found".into()),
-        Reviewed::Found(_) if bugs > 0 => (p().bad, icon::WARNING_CIRCLE, "Needs attention".into()),
-        Reviewed::Found(_) if risks > 0 => (p().warn, icon::WARNING, "Worth a look".into()),
+        Reviewed::Found(_) if critical + high > 0 => (p().bad, icon::WARNING_CIRCLE, "Needs attention".into()),
+        Reviewed::Found(_) if medium > 0 => (p().warn, icon::WARNING, "Worth a look".into()),
         Reviewed::Found(_) => (p().good, icon::CHECK_CIRCLE, "Looks good".into()),
     };
     if found {
-        for (severity, n) in [(Severity::Bug, bugs), (Severity::Risk, risks), (Severity::Note, notes)] {
-            if n > 0 {
-                let (one, many, ..) = severity_style(severity);
-                title.push_str(&format!(", {n} {}", if n == 1 { one } else { many }.to_lowercase()));
-            }
+        for words in count_words(counts) {
+            title.push_str(&format!(", {words}"));
         }
     }
     ui.vertical(|ui| {
@@ -211,7 +209,7 @@ pub(super) fn summary_card(ui: &mut Ui, view: &SummaryView<'_>) {
             _ => "",
         };
         if !body.is_empty() {
-            ui.add(egui::Label::new(RichText::new(body).size(13.0).color(p().muted)).selectable(true).wrap());
+            ui.add(egui::Label::new(styled(body, 13.0, p().muted, p().text)).selectable(true).wrap());
         }
         if view.state == Reviewed::Running && view.running {
             for file in view.files {
@@ -219,6 +217,12 @@ pub(super) fn summary_card(ui: &mut Ui, view: &SummaryView<'_>) {
             }
         }
     });
+}
+
+fn flush_left(code: &str) -> impl Iterator<Item = &str> {
+    let pad = |line: &str| line.len() - line.trim_start_matches([' ', '\t']).len();
+    let common = code.lines().filter(|l| !l.trim().is_empty()).map(pad).min().unwrap_or(0);
+    code.lines().map(move |l| l.get(common..).unwrap_or_default())
 }
 
 fn suggestion_box(ui: &mut Ui, id: egui::Id, before: &str, after: &str, actions: &mut Vec<CardAction>) {
@@ -244,7 +248,7 @@ fn suggestion_box(ui: &mut Ui, id: egui::Id, before: &str, after: &str, actions:
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.spacing_mut().interact_size.y = 0.0;
                 if !before.is_empty() {
-                    for line in before.lines() {
+                    for line in flush_left(before) {
                         Frame::new().fill(p().bad.gamma_multiply(0.10)).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
@@ -255,7 +259,7 @@ fn suggestion_box(ui: &mut Ui, id: egui::Id, before: &str, after: &str, actions:
                         });
                     }
                 }
-                for line in after.lines() {
+                for line in flush_left(after) {
                     Frame::new().fill(p().good.gamma_multiply(0.10)).inner_margin(Margin::symmetric(6, 2)).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -311,7 +315,7 @@ fn place(ui: &mut Ui, finding: &Finding, actions: &mut Vec<CardAction>) {
 
 fn finding_card(ui: &mut Ui, id: egui::Id, item: &CommentItem<'_>, only: bool, actions: &mut Vec<CardAction>) {
     let finding = item.finding;
-    let (severity, _, ink, _) = severity_style(finding.severity);
+    let ink = severity_ink(finding.severity);
     let width = ui.available_width();
     let frame = Frame::new().outer_margin(Margin { left: 0, right: 0, top: 4, bottom: 8 }).inner_margin(Margin { left: 14, right: 0, top: 2, bottom: 2 });
     let drawn = frame.show(ui, |ui| {
@@ -319,8 +323,8 @@ fn finding_card(ui: &mut Ui, id: egui::Id, item: &CommentItem<'_>, only: bool, a
         ui.spacing_mut().item_spacing.y = 6.0;
         let (title, note) = if finding.title.is_empty() { (finding.note.as_str(), "") } else { (finding.title.as_str(), finding.note.as_str()) };
         let mut head = egui::text::LayoutJob::default();
-        head.append(title, 0.0, egui::TextFormat::simple(strong(13.0), p().text));
-        head.append(severity, 8.0, egui::TextFormat::simple(medium(12.0), ink));
+        head.append(&title.replace('`', ""), 0.0, egui::TextFormat::simple(strong(13.0), p().text));
+        head.append(finding.severity.label(), 8.0, egui::TextFormat::simple(medium(12.0), ink));
         if let Some((word, _)) = &item.status {
             head.append(word, 8.0, egui::TextFormat::simple(medium(12.0), p().faint));
         }
@@ -344,10 +348,11 @@ fn finding_card(ui: &mut Ui, id: egui::Id, item: &CommentItem<'_>, only: bool, a
             place(ui, finding, actions);
         }
         if !note.is_empty() {
-            ui.add(egui::Label::new(RichText::new(note).size(13.0).color(p().muted)).selectable(true).wrap());
+            ui.add(egui::Label::new(styled(note, 13.0, p().muted, p().text)).selectable(true).wrap());
         }
         if let Some(suggestion) = finding.suggestion.as_deref().filter(|s| !s.is_empty()) {
-            suggestion_box(ui, id.with("sugg"), &finding.text, suggestion, actions);
+            let before = if finding.new_side { finding.text.as_str() } else { "" };
+            suggestion_box(ui, id.with("sugg"), before, suggestion, actions);
         }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
@@ -467,7 +472,7 @@ pub(super) fn file_diff_card(ui: &mut Ui, id: egui::Id, file: &ReviewFile, comme
             let bars = comments
                 .iter()
                 .filter(|c| c.fix == FixState::Open)
-                .filter_map(|c| Some((row_of(nums, (c.finding.line, c.finding.new_side))?, severity_style(c.finding.severity).2)))
+                .filter_map(|c| Some((row_of(nums, (c.finding.line, c.finding.new_side))?, severity_ink(c.finding.severity))))
                 .collect();
             diff_rows(ui, id, lines, nums, &bars);
             ui.add_space(8.0);
@@ -662,6 +667,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_suggestion_lines_up_with_the_line_it_replaces() {
+        let lines = |code: &str| flush_left(code).map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(lines("    if a:\n        go()\n\n    end"), ["if a:", "    go()", "", "end"]);
+        assert_eq!(lines("go()"), ["go()"]);
+        assert_eq!(lines("    é\n  \n     x"), ["é", "", " x"]);
+    }
+
+    #[test]
     fn large_review_diff_shows_late_lines_and_findings_without_expanding() {
         let mut lines = vec!["@@ -1,700 +1,700 @@".to_string()];
         let mut nums = vec![(0, 0)];
@@ -683,7 +696,7 @@ mod tests {
             new_side: true,
             text: "line-650".into(),
             note: "Late finding on line 650".into(),
-            severity: Severity::Bug,
+            severity: Severity::High,
             title: "Late bug".into(),
             suggestion: None,
         };
